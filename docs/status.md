@@ -141,7 +141,10 @@ accepting the derived decimals path in `depends` and refusing money inside a nes
 `Scale::Currency`), the write check and re-fit in inserts and updates (`Fit`, `render/money.rs`) and the run-time
 currency checks of `Recompute` and `Adjust` (`Mix`, `AdjustMix`), proven by the `currency` and `fit` vectors, the
 exact SQL of each form and by hand on Postgres (`crates/zn-sql/tests/money.rs`), with the page that re-cuts money
-stored before the fit (`Tx::recut`) and a bench of the cut's render (`zn-sql/currency_cut`). Next: MO2b (the wiring), then MO2c.
+stored before the fit (`Tx::recut`) and a bench of the cut's render (`zn-sql/currency_cut`). MO2b (the wiring): the
+formula compiler renders the currency cut and the mix check (`zn_engine::compile::formula`), and every write path asks
+`zn_engine::money::fits` which money its statement fits (`ZN-H873` for a currency's decimals named by an update). Next:
+MO2c.
 
 Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's

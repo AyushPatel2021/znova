@@ -17,7 +17,9 @@
 use std::sync::LazyLock;
 
 use zn_sql::Ident;
-use zn_sql::query::{Col, Expr, Related, Rows, Scale, Stored, Sum, TableRef};
+use zn_sql::query::{
+    Col, CurrencyTable, Expr, Mix, Money, Related, Rows, Scale, Stored, Sum, TableRef,
+};
 use zn_sql::render::MAX_EXPR_NODES;
 
 use super::{CompileError, Compiler, Ctx, Date, INLINE_COMPANIES};
@@ -59,6 +61,20 @@ struct Walk {
     depth: usize,
     /// Nodes built so far, as zn-sql counts them once rendered.
     nodes: usize,
+    /// What a sum of money met here is checked against (docs/decisions.md 7.20 part 5): the
+    /// formula's own target, or the inlined formula's being compiled.
+    into: Into,
+}
+
+/// The target a sum of children's money adds into, for its currency check ([`Mix`]).
+#[derive(Clone)]
+enum Into {
+    /// Not a number target that holds money (or inside a sum's term): no check.
+    Unchecked,
+    /// A `decimal`: the rows in one currency.
+    Decimal,
+    /// A `money` field: every row in the currency its `ref` column (on the formula's row) names.
+    Money(Col),
 }
 
 impl<'a> Compiler<'a> {
@@ -102,12 +118,16 @@ impl<'a> Compiler<'a> {
             );
             return self.finish(fallback);
         };
+        let Some(target) = m.field(field) else {
+            return self.finish(fallback);
+        };
         let mut walk = Walk {
             next: 1,
             depth: 0,
             nodes: 0,
+            into: Into::Unchecked,
         };
-        let expr = self.formula_node(m, alias, formula, "", &mut walk);
+        let expr = self.money_formula(m, target, alias, formula, "", &mut walk);
         self.finish(expr.unwrap_or(fallback))
     }
 
@@ -189,15 +209,10 @@ impl<'a> Compiler<'a> {
                     return None;
                 }
             }
-            // The decimals operand of a currency cut comes with its SQL rendering
-            // (docs/decisions.md 7.20 part 5); until then a module cannot build one (the SDK refuses it).
-            Some(FormulaScale::Currency) => {
-                self.internal(
-                    &format!("{at}/scale"),
-                    "a cut to the currency's decimals does not compile to SQL yet".to_owned(),
-                );
-                return None;
-            }
+            // The decimals of the nearest enclosing money ([`Compiler::money_formula`] wraps every
+            // money formula that cuts to its currency), read once per record (docs/decisions.md 7.20
+            // part 5).
+            Some(FormulaScale::Currency) => Some(Scale::Currency),
         };
         let mut args = args.into_iter();
         let (a, b) = (args.next()?, args.next());
@@ -278,7 +293,7 @@ impl<'a> Compiler<'a> {
                     return None;
                 };
                 let a = self.formula_alias(walk)?;
-                let of = self.formula_node(target, &a, of, &format!("{at}/of"), walk)?;
+                let (of, mix) = self.sum_term(target, &a, of, &format!("{at}/of"), walk)?;
                 Some(Expr::Sum(Box::new(Sum {
                     rows: Rows::Children {
                         from: TableRef {
@@ -288,14 +303,14 @@ impl<'a> Compiler<'a> {
                         inverse,
                     },
                     of,
-                    mix: None,
+                    mix,
                 })))
             }
             ([], Leaf::Sum(of), FieldKind::RefMany { .. }, Storage::Link(link), Some(target)) => {
                 let l = self.formula_alias(walk)?;
                 let a = self.formula_alias(walk)?;
                 let (source, target_col) = (self.ident(LINK_SOURCE)?, self.ident(LINK_TARGET)?);
-                let of = self.formula_node(target, &a, of, &format!("{at}/of"), walk)?;
+                let (of, mix) = self.sum_term(target, &a, of, &format!("{at}/of"), walk)?;
                 Some(Expr::Sum(Box::new(Sum {
                     rows: Rows::Links {
                         link: TableRef {
@@ -310,7 +325,7 @@ impl<'a> Compiler<'a> {
                         },
                     },
                     of,
-                    mix: None,
+                    mix,
                 })))
             }
             ([_, ..], _, FieldKind::Ref { .. }, Storage::Column(c), Some(target)) => {
@@ -357,7 +372,7 @@ impl<'a> Compiler<'a> {
         };
         // The field node read here is replaced by the formula, not rendered itself.
         walk.nodes = walk.nodes.saturating_sub(1);
-        self.formula_node(model, alias, formula, at, walk)
+        self.money_formula(model, field, alias, formula, at, walk)
     }
 
     /// Charges `n` nodes; `false` (with `ZN-E271`) once the formula passes [`MAX_EXPR_NODES`], so a
@@ -389,6 +404,137 @@ impl<'a> Compiler<'a> {
 
     fn internal(&mut self, at: &str, message: String) {
         self.error(code::INTERNAL, at, message, None);
+    }
+
+    // ── Money (docs/decisions.md 7.20 part 5, MO2b) ──
+
+    /// `formula`, the formula of `field` on `model` at `alias`, with the money check of what it adds
+    /// into: its sums of children's money get their [`Mix`] against `field` (a `money` field's
+    /// currency, a `decimal`'s one currency), and a money formula that cuts to its currency is
+    /// wrapped in an [`Expr::Money`] naming that currency, so its cuts read the record's decimals once
+    /// (an inlined money formula of another field wraps its own: the innermost money wins).
+    fn money_formula(
+        &mut self,
+        model: &'a Model,
+        field: &Field,
+        alias: &Ident,
+        formula: &Formula,
+        at: &str,
+        walk: &mut Walk,
+    ) -> Option<Expr> {
+        let currency = match &field.kind {
+            FieldKind::Money { currency } => {
+                let Some(column) = model.field(currency).and_then(Field::column).cloned() else {
+                    self.internal(at, format!("the currency {currency:?} is not a column"));
+                    return None;
+                };
+                Some(Col {
+                    alias: alias.clone(),
+                    column,
+                })
+            }
+            _ => None,
+        };
+        let into = match (&field.kind, &currency) {
+            (_, Some(c)) => Into::Money(c.clone()),
+            (FieldKind::Decimal { .. }, None) => Into::Decimal,
+            _ => Into::Unchecked,
+        };
+        let outer = std::mem::replace(&mut walk.into, into);
+        let value = self.formula_node(model, alias, formula, at, walk);
+        walk.into = outer;
+        let value = value?;
+        let Some(currency) = currency.filter(|_| formula.has_currency_cut()) else {
+            return Some(value);
+        };
+        // The hop to the decimals: one node and the currency column it reads (zn-sql adds its two
+        // fences, which `zn check`'s `ZN-E271` counts on this expression).
+        if !self.formula_spend(walk, 2, at) {
+            return None;
+        }
+        let table = self.currency_table(at)?;
+        Some(Expr::Money(Box::new(Money {
+            currency,
+            table,
+            value,
+        })))
+    }
+
+    /// A sum's term `of` on the `term` rows at `alias`, compiled with no check of its own (`zn check`
+    /// refuses money read in a sum inside a sum, `ZN-E472`), and the sum's [`Mix`] when the term reads
+    /// money and the sum adds into money or a decimal: its rows' currency column against the target's.
+    fn sum_term(
+        &mut self,
+        term: &'a Model,
+        alias: &Ident,
+        of: &Formula,
+        at: &str,
+        walk: &mut Walk,
+    ) -> Option<(Expr, Option<Mix>)> {
+        let outer = std::mem::replace(&mut walk.into, Into::Unchecked);
+        let value = self.formula_node(term, alias, of, at, walk);
+        walk.into = outer;
+        let value = value?;
+        let owner = match &walk.into {
+            Into::Unchecked => return Some((value, None)),
+            Into::Decimal => None,
+            Into::Money(c) => Some(c.clone()),
+        };
+        let Some(currency) = money_read(term, of) else {
+            return Some((value, None));
+        };
+        let Some(column) = term.field(currency).and_then(Field::column).cloned() else {
+            self.internal(at, format!("the currency {currency:?} is not a column"));
+            return None;
+        };
+        // The check is one node more than the sum, and into money the owner's currency read.
+        let extra = if owner.is_some() { 2 } else { 1 };
+        if !self.formula_spend(walk, extra, at) {
+            return None;
+        }
+        Some((
+            value,
+            Some(Mix {
+                term: column,
+                owner,
+            }),
+        ))
+    }
+
+    /// The currency model's table and decimals column; an internal error without the capability
+    /// (`zn check` refuses a money field then, `ZN-E473`).
+    fn currency_table(&mut self, at: &str) -> Option<CurrencyTable> {
+        let currency = self.reg.currency();
+        let found = currency.and_then(|c| {
+            let model = self.reg.get(c.model)?;
+            let decimals = model.field(&c.decimals).and_then(Field::column)?.clone();
+            Some(CurrencyTable {
+                table: model.table.clone(),
+                decimals,
+            })
+        });
+        if found.is_none() {
+            self.internal(
+                at,
+                "a currency cut with no model holding currencies (capabilities.currency)"
+                    .to_owned(),
+            );
+        }
+        found
+    }
+}
+
+/// The currency field (on `model`) of the money a sum's term `of` reads on its own row, if any:
+/// `zn check` admits money of one currency only there (`ZN-E472`), so the first one met is it.
+fn money_read<'m>(model: &'m Model, of: &Formula) -> Option<&'m str> {
+    match of {
+        Formula::Value(_) | Formula::Sum(_) => None,
+        Formula::Field(n) if n.field.contains('.') => None,
+        Formula::Field(n) => match &model.field(&n.field)?.kind {
+            FieldKind::Money { currency } => Some(currency.as_str()),
+            _ => None,
+        },
+        Formula::Op(o) => o.args.iter().find_map(|a| money_read(model, a)),
     }
 }
 

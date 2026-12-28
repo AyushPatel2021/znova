@@ -133,16 +133,15 @@ fn a_currency_cut_needs_a_money_target() {
         formula_errors(RECORD, "taxed", &cut(inner, json!(2))),
         vec![(code::CURRENCY_CUT, format!("{taxed}/args/0/args/0/scale"))]
     );
-    // Into money it is the cut part 5 designs, refused until MO2 renders it in SQL (`ZN-E471`).
-    let total = formula_at(RECORD, "total");
+    // Into money it is the cut part 5 designs, rendered in SQL since MO2.
     assert_eq!(
         formula_errors(RECORD, "total", &cut(field("amount"), json!("currency"))),
-        vec![(code::MONEY_TARGET, format!("{total}/scale"))]
+        vec![]
     );
     let inner = add(cut(field("fee"), json!("currency")), json!({"value": "1"}));
     assert_eq!(
         formula_errors(RECORD, "total", &cut(inner, json!(2))),
-        vec![(code::MONEY_TARGET, format!("{total}/args/0/args/0/scale"))]
+        vec![]
     );
 }
 
@@ -150,10 +149,14 @@ fn a_currency_cut_needs_a_money_target() {
 fn a_money_target_takes_its_currency_or_a_known_scale() {
     let total = formula_at(RECORD, "total");
     let charges = sum("lines", "charge");
-    // A sum of the children's money has no known scale: cut it (to digits until MO2).
+    // A sum of the children's money has no known scale: cut it, to the currency or to digits.
     assert_eq!(
         formula_errors(RECORD, "total", &charges),
         vec![(code::MONEY_TARGET, total.clone())]
+    );
+    assert_eq!(
+        formula_errors(RECORD, "total", &cut(charges.clone(), json!("currency"))),
+        vec![]
     );
     assert_eq!(
         formula_errors(RECORD, "total", &cut(charges, json!(2))),
@@ -717,8 +720,7 @@ fn a_currency_cut_depends_on_its_currencys_decimals_last() {
         json!("currency"),
     );
     let paths = |p: &[&str]| Some(p.iter().map(|s| (*s).to_owned()).collect());
-    // The decimals last: only the interim refusal until MO2 renders the cut (`ZN-E471`).
-    let interim = (code::MONEY_TARGET, format!("{total}/scale"));
+    // The decimals last: clean.
     assert_eq!(
         compute_errors(
             formulas_json(),
@@ -727,18 +729,15 @@ fn a_currency_cut_depends_on_its_currencys_decimals_last() {
             &rated,
             paths(&["fee", "rate", "currency.decimals"])
         ),
-        vec![interim.clone()]
+        vec![]
     );
     // Without them, or not last: depends are not what the build derives (`ZN-E230`).
     for wrong in [
         paths(&["fee", "rate"]),
         paths(&["currency.decimals", "fee", "rate"]),
     ] {
-        let mut found = compute_errors(formulas_json(), RECORD, "total", &rated, wrong);
-        found.sort();
-        let mut want = vec![(code::FORMULA, depends.clone()), interim.clone()];
-        want.sort();
-        assert_eq!(found, want);
+        let found = compute_errors(formulas_json(), RECORD, "total", &rated, wrong);
+        assert_eq!(found, vec![(code::FORMULA, depends.clone())]);
     }
     // A path the formula reads already is not listed twice.
     let reads = cut(
@@ -753,7 +752,7 @@ fn a_currency_cut_depends_on_its_currencys_decimals_last() {
             &reads,
             paths(&["fee", "currency.decimals"])
         ),
-        vec![interim.clone()]
+        vec![]
     );
     // Read first, it stays where the formula reads it: never moved last (rv853 S2).
     let first = cut(
@@ -768,19 +767,16 @@ fn a_currency_cut_depends_on_its_currencys_decimals_last() {
             &first,
             paths(&["currency.decimals", "fee"])
         ),
-        vec![interim.clone()]
+        vec![]
     );
-    let mut moved = compute_errors(
+    let moved = compute_errors(
         formulas_json(),
         RECORD,
         "total",
         &first,
         paths(&["fee", "currency.decimals"]),
     );
-    moved.sort();
-    let mut want = vec![(code::FORMULA, depends.clone()), interim];
-    want.sort();
-    assert_eq!(moved, want);
+    assert_eq!(moved, vec![(code::FORMULA, depends.clone())]);
     // A formula without a cut lists only what it reads.
     assert_eq!(
         compute_errors(
@@ -836,4 +832,47 @@ fn money_inside_a_sum_inside_a_sum_is_refused() {
         compute_errors(priced_parts(), RECORD, "taxed", &cut(costs, json!(2)), None),
         vec![]
     );
+}
+
+// ── A computed money field follows its currency (ZN-E473, O5) ──
+
+/// The formula fixture with `fee` computed by a logic function with `depends` (`store` as given).
+fn computed_fee(depends: &[&str], store: bool) -> Vec<(&'static str, String)> {
+    let mut m = formulas_json();
+    let i = index(&m, RECORD, "fee");
+    let slot = at(&mut m, &format!("/models/{RECORD}/fields/{i}"));
+    set(slot, "/readonly", json!(true));
+    set(
+        slot,
+        "/compute",
+        json!({"function": "computeFee", "depends": depends, "store": store}),
+    );
+    let exports = at(&mut m, "/logic/exports")
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("no exports"));
+    exports.push(json!("computeFee"));
+    exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    errors(vec![m])
+        .into_iter()
+        .map(|(code, _, pointer)| (code, pointer))
+        .collect()
+}
+
+#[test]
+fn a_stored_money_compute_depends_on_its_currency() {
+    let i = index(&formulas_json(), RECORD, "fee");
+    let depends = format!("/models/{RECORD}/fields/{i}/compute/depends");
+    assert_eq!(
+        computed_fee(&["quantity", "price"], true),
+        vec![(code::CURRENCY_REF, depends)]
+    );
+    // The reference itself or a path through it; a name that only starts with it is not.
+    assert_eq!(computed_fee(&["quantity", "currency"], true), vec![]);
+    assert_eq!(computed_fee(&["currency.decimals"], true), vec![]);
+    assert_eq!(
+        computed_fee(&["currencyish"], true).first().map(|f| f.0),
+        Some(code::CURRENCY_REF)
+    );
+    // Not stored, nothing is written, so nothing needs re-fitting.
+    assert_eq!(computed_fee(&["quantity"], false), vec![]);
 }

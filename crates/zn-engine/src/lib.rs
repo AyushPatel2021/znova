@@ -16,3 +16,5 @@ pub mod view_types;
 // and the components registry.
 pub mod view_components;
 pub mod views;
+// Appended: the write check of money (docs/decisions.md 7.20 part 4).
+pub mod money;

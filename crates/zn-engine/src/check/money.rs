@@ -8,12 +8,12 @@
 //!   field into a decimal (the run-time check holds the rest); money read inside a sum inside a sum
 //!   is refused there, since no check covers a grandchild's currency;
 //! - `ZN-E473`: a `money` field's or argument's currency `ref` does not point at the currency model,
-//!   is not required, or no model declares the currency capability;
+//!   is not required, or no model declares the currency capability; or a stored money field computed
+//!   by a logic function does not depend on its currency, so a currency switch would keep its old
+//!   value unfitted (a switch re-fits only the money nobody computes, O5);
 //! - `ZN-E474`: the currency capability declared by more than one model, or naming a field that is not
 //!   what its key needs (`registry::currency::problems`);
-//! - `ZN-E479`: a module's source `language` that is not a BCP 47 tag, or written as `en`;
-//! - `ZN-E471` (until MO2): a cut to the currency's decimals into a `money` target, which no SQL renders
-//!   yet, at the cut's `scale` (`zn-build` refuses it as `ZN-M047`; MO2 removes this refusal).
+//! - `ZN-E479`: a module's source `language` that is not a BCP 47 tag, or written as `en`.
 //!
 //! `ZN-E471` for the money target's result scale is in `formula.rs` with `ZN-E270`; `ZN-E478`, the
 //! principal's language, is checked while the registry is built (`registry/principal.rs`). Nothing here
@@ -27,6 +27,7 @@ use crate::registry::{Field, Model, Registry, currency};
 pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
     capability(reg, findings);
     currency_refs(reg, findings);
+    computed_money(reg, findings);
     for model in reg.models() {
         for field in model.fields() {
             let Some(formula) = field.compute.as_ref().and_then(|c| c.formula.as_ref()) else {
@@ -268,12 +269,10 @@ impl<'r> Walk<'r, '_> {
                 self.node(term, &s.of, Some(&inner), &At::Of(at));
             }
             Formula::Op(o) => {
-                if o.scale == Some(FormulaScale::Currency) {
-                    if matches!(self.target, Target::Money(_)) {
-                        self.cut_not_rendered(at);
-                    } else {
-                        self.currency_cut(at);
-                    }
+                if o.scale == Some(FormulaScale::Currency)
+                    && !matches!(self.target, Target::Money(_))
+                {
+                    self.currency_cut(at);
                 }
                 for (i, arg) in o.args.iter().enumerate() {
                     self.node(model, arg, sums, &At::Arg(at, i));
@@ -359,21 +358,6 @@ impl<'r> Walk<'r, '_> {
             .fix("compute amounts of one currency only: the target's own, read on the same record or summed over its children"),
         );
     }
-
-    /// `ZN-E471` until MO2 renders a currency cut in SQL (docs/decisions.md 7.20 "As built", D1): an
-    /// install would otherwise answer it as an internal error.
-    fn cut_not_rendered(&mut self, at: &At<'_>) {
-        let pointer = format!("{}/scale", self.pointer(at));
-        self.findings.push(
-            Finding::error(
-                code::MONEY_TARGET,
-                &self.field.origin.module,
-                pointer,
-                "a currency cut does not render in SQL yet: round to a fixed scale for now".to_owned(),
-            )
-            .fix("cut to a number of digits, such as round(2), until the currency cut renders in SQL"),
-        );
-    }
 }
 
 /// The model and field a dotted path ends at, through `ref`, `ref_many` and `children` fields.
@@ -453,4 +437,44 @@ pub(crate) fn is_tag(tag: &str) -> bool {
         (matches!(v.len(), 5..=8) && alnum(v))
             || (v.len() == 4 && v.as_bytes()[0].is_ascii_digit() && alnum(v))
     })
+}
+
+// ── A computed money field follows its currency (ZN-E473, O5) ──
+
+/// `ZN-E473` for a stored money field a logic function computes whose `depends` do not reach its
+/// currency (the reference itself, or a path through it): a currency switch re-fits only the money
+/// nobody computes (decisions 7.20 part 4), so such a field must be recomputed, and written through
+/// the fit, in the switch's transaction. Formula computes derive their `depends` (`ZN-E230`).
+fn computed_money(reg: &Registry, findings: &mut Vec<Finding>) {
+    for model in reg.models() {
+        for field in model.fields() {
+            let (FieldKind::Money { currency }, Some(compute)) = (&field.kind, &field.compute)
+            else {
+                continue;
+            };
+            if !compute.store || compute.formula.is_some() {
+                continue;
+            }
+            let reaches = compute.depends.iter().any(|d| {
+                d == currency
+                    || d.strip_prefix(currency.as_str())
+                        .is_some_and(|rest| rest.starts_with('.'))
+            });
+            if reaches {
+                continue;
+            }
+            findings.push(
+                Finding::error(
+                    code::CURRENCY_REF,
+                    &field.origin.module,
+                    format!("{}/compute/depends", field.origin.pointer),
+                    format!(
+                        "{:?} is money computed by {:?}, but its depends do not name its currency {currency:?}: a currency switch would keep the old amount",
+                        field.name, compute.function
+                    ),
+                )
+                .fix(format!("add {currency:?} (or {currency}.<field>) to its depends")),
+            );
+        }
+    }
 }
