@@ -99,7 +99,8 @@ fn grouped_in(
     }
     let mut w = Writer::new(g.tenant.0);
     let mark = w.sql.len();
-    group_page(&mut w, q, scoped)?;
+    let scan = q.records.path == KeyPath::Scan;
+    group_page(&mut w, q, scoped, !scan)?;
     let page = w.sql.split_off(mark);
     let mut refs = Vec::with_capacity(q.key_refs.len());
     for r in &q.key_refs {
@@ -169,9 +170,7 @@ fn grouped_in(
         w.push(") AS \"zn$g\"");
         w.push(&joins);
     } else {
-        w.push("(");
         w.push(&page);
-        w.push(") AS \"zn$g\"");
         w.push(&joins);
         w.push(&records);
     }
@@ -199,13 +198,18 @@ fn key_out(w: &mut Writer, n: &mut usize) {
     *n += 1;
 }
 
-/// `SELECT <keys> AS "c<i>", <measures> AS "c<k+j>" FROM <table> AS <alias> WHERE <tenant> AND
-/// <filter> GROUP BY <keys> ORDER BY <keys> ASC NULLS LAST LIMIT $g`, which the caller wraps: a
-/// subquery `"zn$g"`, or the `"zn$p"` of a partitioned scan.
-fn group_page(w: &mut Writer, q: &GroupedRead, scoped: bool) -> Result<(), RenderError> {
+/// `(SELECT <keys> AS "c<i>", <measures> AS "c<k+j>" FROM <table> AS <alias> WHERE <tenant> AND
+/// <filter> GROUP BY <keys> ORDER BY <keys> ASC NULLS LAST LIMIT $g) AS "zn$g"`; without the
+/// parentheses and the alias unless `wrap`, for the `"zn$p"` of a partitioned scan.
+fn group_page(
+    w: &mut Writer,
+    q: &GroupedRead,
+    scoped: bool,
+    wrap: bool,
+) -> Result<(), RenderError> {
     let page = &q.groups;
     w.enter(&page.from.alias)?;
-    w.push("SELECT ");
+    w.push(if wrap { "(SELECT " } else { "SELECT " });
     let mut at = 0;
     for column in &page.group_by {
         if at > 0 {
@@ -241,6 +245,9 @@ fn group_page(w: &mut Writer, q: &GroupedRead, scoped: bool) -> Result<(), Rende
     if let Some(limit) = page.limit {
         w.push(" LIMIT ");
         w.value(&Value::Int(limit.into()));
+    }
+    if wrap {
+        w.push(") AS \"zn$g\"");
     }
     w.leave();
     Ok(())
