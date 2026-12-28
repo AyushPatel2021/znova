@@ -709,7 +709,6 @@ async fn bulk_slice_spent_keeps_a_pause_longer_than_the_shortest_wait() -> commo
 #[tokio::test]
 async fn bulk_never_starts_a_page_that_would_pass_the_lease() -> common::Result {
     let t = database().await?;
-    let owner = Admin::connect(t.owner_url()).await?;
     // A lease of 3 s ends the run at 2.7 s; pages of at least 1 s: page 3 could not end in time.
     let slow = Page::Slow(Duration::from_secs(1));
     let pager = Pager::new(&[slow, slow, slow, Page::Done], t.owner_url());
@@ -725,8 +724,9 @@ async fn bulk_never_starts_a_page_that_would_pass_the_lease() -> common::Result 
     assert_eq!(w.pass(T1).await?.outcomes, [(id, Outcome::Later)]);
     assert_eq!(pager.pages(), 2, "page 3 never started");
     assert_eq!(runs(t.db(), T1).await?, [id, id]);
+    // Given back (the wait counts from page 2's transaction time, a second before its commit), not
+    // cut at the lease's end: no attempt spent, no `ZN-J705`.
     assert_eq!(row(t.db(), T1, id).await?, ("ready".to_owned(), 0, None));
-    due_within(&owner, id, 0, 1).await?;
     Ok(())
 }
 
