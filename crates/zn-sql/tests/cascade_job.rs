@@ -1233,7 +1233,7 @@ async fn cleanup_pages_work_then_values_2cap_plus_1() -> Result {
 // ── 8. tenants, the across check, the migration ──
 
 /// Every statement of the delete job as the code sends it (captured with [`capture`], never a
-/// copy, #897), EXPLAINed with its own parameters as `zn_app` of tenant 77 with sequential scans
+/// copy, #897), explained with its own parameters as `zn_app` of tenant 77 with sequential scans
 /// off: each one reads our tables by an index whose condition leads with the tenant, given as the
 /// statement's own value (`'77'`) or joined from a row already led by it, never by the row
 /// policy's setting alone. Tenant 77 appears nowhere else (job ids, users and roots are small), so
@@ -1333,17 +1333,7 @@ async fn job_statements_tenant_led() -> Result {
     status?;
     statements.push(("the route", sent));
     tx.rollback().await?;
-    let c = raw(t.app_url(), 77).await?;
-    c.batch_execute("SET enable_seqscan = off").await?;
-    for (what, sent) in statements {
-        assert!(!sent.is_empty(), "{what}: nothing sent");
-        for st in sent {
-            let plan = explained(&c, "EXPLAIN (COSTS OFF)", &st).await?;
-            let shown = format!("{what}\n{}\n{}", st.sql, plan.join("\n"));
-            tenant_led(&plan, 77, what != "the start").map_err(|e| format!("{e}\n{shown}"))?;
-        }
-    }
-    Ok(())
+    all_tenant_led(&raw(t.app_url(), 77).await?, statements).await
 }
 
 #[tokio::test]
@@ -1496,6 +1486,21 @@ fn one(what: &str, sent: zn_testkit::Counts) -> Result {
 }
 
 // ── the statements as sent, explained (#897) ──
+
+/// Each statement of `statements` (by what it is), explained on `c` (tenant 77) with sequential scans
+/// off, is [`tenant_led`]; every step sent at least one.
+async fn all_tenant_led(c: &Client, statements: Vec<(&str, Vec<Statement>)>) -> Result {
+    c.batch_execute("SET enable_seqscan = off").await?;
+    for (what, sent) in statements {
+        assert!(!sent.is_empty(), "{what}: nothing sent");
+        for st in sent {
+            let plan = explained(c, "EXPLAIN (COSTS OFF)", &st).await?;
+            let shown = format!("{what}\n{}\n{}", st.sql, plan.join("\n"));
+            tenant_led(&plan, 77, what != "the start").map_err(|e| format!("{e}\n{shown}"))?;
+        }
+    }
+    Ok(())
+}
 
 /// `head` (`EXPLAIN (...)`) of `st` on `c`, with the statement's own parameters bound as the client
 /// binds them: the plan's lines.
