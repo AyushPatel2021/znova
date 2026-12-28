@@ -161,19 +161,7 @@ fn grouped_in(
         ", \"zn$r\".\"a\" FROM "
     });
     if scoped {
-        w.push("(SELECT set_config('");
-        w.push(TENANT_SETTING);
-        w.push("', (");
-        w.push(TENANT);
-        w.push(")::text, true) AS \"t\"");
-        if let Some(until) = guard {
-            w.push(" WHERE \"");
-            w.push(crate::control::GUARD_FUNCTION);
-            w.push("\"(");
-            w.bound(Value::Text(until.to_owned()), "text", "");
-            w.push(") = 0");
-        }
-        w.push(") AS \"zn$t\" CROSS JOIN LATERAL ");
+        tenant_gate(&mut w, guard);
     }
     if scan {
         w.push("(WITH \"zn$p\" AS MATERIALIZED (");
@@ -198,6 +186,24 @@ fn grouped_in(
         w.leave();
     }
     w.finish()
+}
+
+/// `(SELECT set_config('zn.tenant_id', $1::text, true) AS "t" [WHERE <guard>($u) = 0]) AS "zn$t"
+/// CROSS JOIN LATERAL `: the scoped form's gate, every table read after it.
+fn tenant_gate(w: &mut Writer, guard: Option<&str>) {
+    w.push("(SELECT set_config('");
+    w.push(TENANT_SETTING);
+    w.push("', (");
+    w.push(TENANT);
+    w.push(")::text, true) AS \"t\"");
+    if let Some(until) = guard {
+        w.push(" WHERE \"");
+        w.push(crate::control::GUARD_FUNCTION);
+        w.push("\"(");
+        w.bound(Value::Text(until.to_owned()), "text", "");
+        w.push(") = 0");
+    }
+    w.push(") AS \"zn$t\" CROSS JOIN LATERAL ");
 }
 
 /// `"zn$g"."c<i>"`: group key `i` as the group page answers it.
@@ -656,11 +662,11 @@ fn array_agg(w: &mut Writer, r: &GroupRecords) {
 ///   them per group in the records' order (which ends in a unique column, so the cut is stable),
 ///   and drops the rows past `cap + 1` before the `ref` and file joins, so those run for the kept
 ///   rows only. It sorts at most `rows` rows a group. With no such group the semi join's inner side
-///   is empty and the hash join ends before it reads the table.
+///   is empty and the hash join ends after the one row of the table it fetches first.
 /// - `"zn$l"`, the larger groups: the laterals of [`records_lateral`] on `"zn$p"`'s keys, every
 ///   branch gated on `"zn$p"."c<k>" > $s`, so a small group's lateral reads nothing. A large group
-///   holds more than `rows` of the filter's rows, so its lateral stops at the cap after about `cap
-///   + 1` times its share of them.
+///   holds more than `rows` of the filter's rows, so its lateral stops at the cap after about
+///   `cap + 1` times its share of them.
 ///
 /// A nullable key is compared on the scan side as `ARRAY[<key>]`: array equality takes two nulls
 /// as equal and still hashes, so the null group is one more key of the same semi join and the same
