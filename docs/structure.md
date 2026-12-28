@@ -1457,6 +1457,15 @@ jobs, the first on the first round; a
 reactivation no round saw is caught within
 one pass; ZN-J748; decisions 2.3 "Parked
 jobs of a suspended tenant");
+bulk jobs, decisions 2.3 "Bulk jobs":
+ZN_BULK_RUN_S 30 (1..290, below the
+default lease less its margin; seconds one
+run of a bulk job goes before it gives its
+slot back, cut at the lease's deadline;
+ZN-H516), ZN_BULK_PAUSE_MS 50 (0..60000;
+the pause between its pages, holding only
+its writer slot; 1000 or more gives the
+job back for the pause; ZN-H517);
 the framework sweep, decisions 2.3 "The
 session sweep": ZN_JOBS_KEEP_DONE_H 168
 (24..8760; hours a done job is kept),
@@ -1805,7 +1814,9 @@ when it lands): the job scanners' lane `ZN_JOBS_SCANNERS` 4 (2 to 256), `ZN_JOBS
 at most `ZN_FILES_SPOOL_TENANT_BYTES`), `ZN_EXPORT_MIN_READ_BYTES_PER_S` 4194304 (65536 to
 1073741824); the rows file's `ZN_IMPORT_ROWS_FILE_BYTES` 4294967296 (67108864 to 17592186044416); the import
 worker's `ZN_IMPORT_WORKER_WALL_S` 3600 (10 to 86400). The start checks between them answer `ZN-H648`. The other import and export settings are listed in
-decisions 3.1 "Limits".
+decisions 3.1 "Limits". The search and embedding settings are listed in decisions 7.21 part 12, with SE1's
+measured defaults and its new `ZN_LAUNCHER_RANK_ROWS` 1000 (100 to 100000), `ZN_SEARCH_PRESCAN_CANDIDATES` 400 (10 to
+10000) and `ZN_FIND_PRESCAN_ROWS` 1000000 (10000 to 1000000000); each search build pull request moves its own here.
 
 Test and bench settings (read only by tests, test helpers and the bench examples, never by a server or a CLI command
 in production; listed so every `ZN_*` name the code reads is documented, `check_code_settings`):
@@ -2195,7 +2206,7 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   warnings as errors and tests against Postgres 18, and, in its own job (`members`), checks each member's library
   alone (`cargo check -p <member> --lib`: features unify across the workspace build, so a crate that builds only
   beside others fails).
-- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all` (a quoted `.` or `*` too),
+- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all` (`./` and a quoted `.`, `./` or `*` too),
   `--no-verify` and every shortened form from `--no-v` (git accepts them; `--no-verbose` passes; a quoted whole
   option counts; an alias's value is judged as the command it stands for), force, mirror and deleting pushes (`--delete`, `-d`, a
   `:ref` refspec), another config file for git (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, a moved `HOME`, an
@@ -2233,8 +2244,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `grep -m`, `rg -q`, `rg -m` (or `--quiet`, `--silent`, `--max-count`), a `sed` whose script holds a `q` or `Q`
   command (read command by command past addresses, so a `q` inside an address, a substitution, a `y` or the text of
   `a`, `i` or `c` is none) or an `awk` whose program calls `exit` outside its `END` blocks (strings, regex literals
-  and comments aside, a `/` read as a regex where an operand may start), each also after assignments and wrappers
-  (`LC_ALL=C`, `env`, `stdbuf`, `nice`, `timeout`, `command`, `nohup`, `unbuffer`), is refused, since the run stops
+  and comments aside, a `/` read as a regex where an operand may start or after `print`, `printf`, `return` or
+  `in`), each also after assignments and wrappers (`LC_ALL=C`, `env` with `-u NAME`, `stdbuf` with `-o L`, `nice`,
+  `timeout`, `time`, `exec`, `command`, `nohup`, `unbuffer`), is refused, since the run stops
   at the first lines and the pipeline exits 0 (`cut_run_reason` and `program_stops`, on the command with quoted text
   blanked, a `sed` or `awk` program read back from its quotes, and on a command substitution's text, there too with
   the program read back from its quotes; a plain `grep`, `grep -c`, `tail`, a `sed` or `awk` that reads to the end
@@ -2243,8 +2255,10 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   refused unless it is the worktree's own: relative or `$PWD`- or `$(pwd)`-based without a `..` part (nor another
   `$` or bracket after `$PWD` or `$(pwd)`, nor a command substitution in a relative one), or, made absolute and
   normalised, with the worktree's folder (`git rev-parse --show-toplevel` of the hook's `cwd`, also inside `bash
-  -c`, `eval` and a shell's heredoc) as one whole path part (`target_dir_reason`; one directory for several
-  worktrees mixed their branches' crates and built falsely green). A shell reading a heredoc is a whole word
+  -c`, `eval` and a shell's heredoc, or of the directory a `cd` earlier in the same command moved to, read as the
+  cargo lock rule reads it, a subshell's `cd` ending with it; #888) as one whole path part (`target_dir_reason`,
+  `value_worktree`; after a `cd` into no repository or one that cannot be resolved an absolute value is refused; one
+  directory for several worktrees mixed their branches' crates and built falsely green). A shell reading a heredoc is a whole word
   (`bash`, `/bin/sh`), never a file name ending in `.sh`, so a script written with `cat > s.sh <<'EOF'` is data.
   The shared cargo lock (`cargo_lock_reason`, #884): `flock /tmp/zn-cargo.lock` (any flock options, also `-c`)
   around a cargo build, test, clippy, check, bench, doc, fix or llvm-cov of more than one package is refused, so a

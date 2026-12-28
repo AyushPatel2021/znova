@@ -90,6 +90,9 @@ pub struct Handlers {
     callers: Option<Arc<dyn Callers>>,
     /// The host's keyed digest of effect keys: effect kinds need one (`ZN-J713`).
     keys: Option<Arc<dyn EffectKeyer>>,
+    /// The host's admission check, asked before every page of a bulk job: bulk kinds need one
+    /// (`ZN-J713`, #898).
+    admission: Option<Arc<dyn crate::Admission>>,
 }
 
 impl Handlers {
@@ -328,7 +331,7 @@ impl Handlers {
                 "effect kinds need the host's key source (Handlers::with_effect_keys)".to_owned(),
             ));
         }
-        Ok(())
+        self.check_bulk()
     }
 
     /// The host's keyed digest of effect keys ([`crate::EffectKeys`]): the server's is HMAC-SHA256
@@ -418,6 +421,43 @@ impl Handlers {
             },
         );
         self
+    }
+
+    /// The host's admission check ([`crate::Admission`]), asked again before every page of a bulk
+    /// job, as an import's is between pages: bulk kinds need one ([`crate::Worker::new`] refuses
+    /// them without it, `ZN-J713`).
+    #[must_use]
+    pub fn with_admission(mut self, admission: impl crate::Admission) -> Self {
+        self.admission = Some(Arc::new(admission));
+        self
+    }
+
+    pub(crate) fn admission(&self) -> Option<&Arc<dyn crate::Admission>> {
+        self.admission.as_ref()
+    }
+
+    /// `ZN-J713` when there is a bulk kind and no admission check, or a bulk kind's pace is outside
+    /// its range ([`crate::Pace::check`]).
+    fn check_bulk(&self) -> Result<(), JobsError> {
+        let mut bulk: Vec<(&String, &crate::Pace)> = self
+            .kinds
+            .iter()
+            .filter_map(|(kind, e)| match &e.runs {
+                Runs::Bulk(_, pace) => Some((kind, pace)),
+                _ => None,
+            })
+            .collect();
+        bulk.sort_by_key(|(kind, _)| *kind);
+        if !bulk.is_empty() && self.admission.is_none() {
+            return Err(JobsError::Misuse(
+                "bulk kinds need the host's admission check (Handlers::with_admission)".to_owned(),
+            ));
+        }
+        for (kind, pace) in bulk {
+            pace.check()
+                .map_err(|why| JobsError::Misuse(format!("the bulk kind {kind:?}: {why}")))?;
+        }
+        Ok(())
     }
 }
 
@@ -597,5 +637,73 @@ mod tests {
         // A kind no handler runs is judged by its name alone, as the worker's burial judges it.
         assert_eq!(h.fits("zn.other", &RunAs::Framework), Ok(()));
         assert!(h.fits("zn.other", &RunAs::User(3)).is_err());
+    }
+
+    struct Paged;
+
+    impl crate::BulkHandler for Paged {
+        fn page<'a>(&'a self, _job: &'a Job, _tx: &'a Tx) -> crate::Paging<'a> {
+            Box::pin(async { Ok(crate::Step::Done) })
+        }
+    }
+
+    #[test]
+    fn bulk_kinds_need_an_admission_check_and_a_pace_in_range() {
+        let misuse = |h: &Handlers| h.check().map_err(|e| e.to_string());
+        let h = Handlers::new().with_bulk("zn.walk", Paged, crate::Pace::default());
+        assert!(h.admission().is_none());
+        let refused = misuse(&h);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.starts_with("ZN-J713: ") && e.contains("with_admission")),
+            "{refused:?}"
+        );
+        let h = h.with_admission(|_| crate::Admit::All);
+        assert!(
+            h.admission()
+                .is_some_and(|a| a.admit(TenantId(1)) == crate::Admit::All)
+        );
+        assert_eq!(h.check(), Ok(()));
+        // The pace at its edges, and one past each.
+        let paced = |run, pause| {
+            Handlers::new()
+                .with_bulk("zn.walk", Paged, crate::Pace::new(run, pause))
+                .with_admission(|_| crate::Admit::All)
+        };
+        let ms = Duration::from_millis;
+        assert_eq!(paced(crate::MIN_BULK_RUN, Duration::ZERO).check(), Ok(()));
+        assert_eq!(
+            paced(crate::MAX_BULK_RUN, crate::MAX_BULK_PAUSE).check(),
+            Ok(())
+        );
+        for (run, pause, setting) in [
+            (
+                crate::MIN_BULK_RUN.saturating_sub(ms(1)),
+                Duration::ZERO,
+                "ZN_BULK_RUN_S",
+            ),
+            (crate::MAX_BULK_RUN + ms(1), Duration::ZERO, "ZN_BULK_RUN_S"),
+            (
+                crate::BULK_RUN,
+                crate::MAX_BULK_PAUSE + ms(1),
+                "ZN_BULK_PAUSE_MS",
+            ),
+        ] {
+            let out = misuse(&paced(run, pause));
+            assert!(
+                out.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-J713: the bulk kind \"zn.walk\": ")
+                        && e.contains(setting)),
+                "{out:?}"
+            );
+        }
+        // An admission check alone, with no bulk kind, is fine.
+        assert_eq!(
+            Handlers::new()
+                .with_admission(|_| crate::Admit::All)
+                .check(),
+            Ok(())
+        );
     }
 }

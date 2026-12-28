@@ -29,7 +29,9 @@ use zn_sql::cascade::{
 };
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
-use zn_sql::query::TenantId;
+use zn_sql::meter::capture;
+use zn_sql::param::{texts, typed};
+use zn_sql::query::{Statement, TenantId};
 use zn_sql::{Db, DbConfig, DbError, End, Ident, Wave};
 use zn_testkit::{Budget, TestDb, measure};
 
@@ -1262,101 +1264,109 @@ async fn cleanup_pages_work_then_values_2cap_plus_1() -> Result {
 
 // ── 8. tenants, the across check, the migration ──
 
+/// Every statement of the delete job as the code sends it (captured with [`capture`], never a
+/// copy, #897), explained with its own parameters as `zn_app` of tenant 77 with sequential scans
+/// off: each one reads our tables by an index whose condition leads with the tenant, given as the
+/// statement's own value (`'77'`) or joined from a row already led by it, never by the row
+/// policy's setting alone. Tenant 77 appears nowhere else (job ids, users and roots are small), so
+/// a condition on another parameter shows.
 #[tokio::test]
 async fn job_statements_tenant_led() -> Result {
     let (t, owner, db) = migrated(100).await?;
-    // Both tenants hold project 1 with tasks 1 and 2.
     owner
         .batch_execute(
-            "INSERT INTO zt_project VALUES (1, 1), (2, 1); \
-             INSERT INTO zt_task VALUES (1, 1, 1, NULL), (1, 2, NULL, 1), (2, 1, 1, NULL), \
-             (2, 2, NULL, 1);",
+            "INSERT INTO zt_project VALUES (77, 1), (78, 1); \
+             INSERT INTO zt_task VALUES (77, 1, 1, NULL), (77, 2, NULL, 1), (78, 1, 1, NULL), \
+             (78, 2, NULL, 1);",
         )
         .await?;
-    let job = start(&db, 1, "zt_project", &[1]).await?;
-    generation(&db, 1, job, 100).await?;
-    assert_eq!(work(&owner, 1, job).await?.len(), 3);
-    assert_eq!(
-        int(
-            &owner,
-            "SELECT count(*) FROM zn_cascade_work WHERE tenant_id = 2"
-        )
-        .await?,
-        0,
-        "nothing of tenant 2 stamped"
-    );
-    // Each statement's index conditions lead with the tenant.
-    let c = raw(t.app_url(), 1).await?;
-    let plans = [
-        format!("SELECT * FROM zn_cascade WHERE tenant_id = 1 AND id = {job} FOR NO KEY UPDATE"),
-        format!(
-            "SELECT id FROM zn_cascade_work WHERE tenant_id = 1 AND job = {job} AND round = 1 \
-             AND model = 'zt_task' ORDER BY id LIMIT 10"
-        ),
-        format!(
-            "SELECT model, id FROM zn_cascade_work WHERE tenant_id = 1 AND job = {job} AND round > 0 \
-             AND round < 3 ORDER BY round, model, id LIMIT 10"
-        ),
-        format!(
-            "SELECT model, id FROM zn_cascade_work WHERE tenant_id = 1 AND job = {job} \
-             ORDER BY model, id LIMIT 10"
-        ),
-        "SELECT c.id FROM zt_task c WHERE c.tenant_id = 1 AND c.parent = 1 ORDER BY c.id LIMIT 10"
-            .to_owned(),
-        // The values' clean-up page, by the job.
-        format!(
-            "SELECT model, id FROM zn_cascade_value WHERE tenant_id = 1 AND job = {job} \
-             ORDER BY model, id LIMIT 10"
-        ),
-        // The phase move's two reads, over the live jobs' index.
-        format!(
-            "SELECT o.id FROM zn_cascade o WHERE o.tenant_id = 1 AND o.state IN ({}) \
-             AND o.id <> {job} ORDER BY o.id LIMIT 1",
-            quoted(&zn_sql::cascade::PHASE)
-        ),
-        format!(
-            "SELECT o.id FROM zn_cascade o JOIN zn_job q ON q.tenant_id = o.tenant_id \
-             AND q.id = o.queue_job WHERE o.tenant_id = 1 AND o.state = 'fencing' \
-             AND q.state IN ({}) ORDER BY o.created_at, o.id LIMIT 1",
-            quoted(&zn_sql::cascade::LIVE_QUEUE)
-        ),
-        // The route's read and its two joins.
-        format!(
-            "SELECT j.state, a.state, q.state FROM zn_cascade j \
-             LEFT JOIN zn_cascade a ON (a.tenant_id, a.id) = (j.tenant_id, j.ahead) \
-             LEFT JOIN zn_job q ON (q.tenant_id, q.id) = (a.tenant_id, a.queue_job) \
-             WHERE j.tenant_id = 1 AND j.id = {job} AND j.starter = 7"
-        ),
-        // The forget's probes of what is left.
-        format!(
-            "DELETE FROM zn_cascade j WHERE j.tenant_id = 1 AND j.id = {job} \
-             AND j.state IN ('refused', 'done') \
-             AND NOT EXISTS (SELECT 1 FROM zn_cascade_work w WHERE w.tenant_id = 1 AND w.job = {job}) \
-             AND NOT EXISTS (SELECT 1 FROM zn_cascade_value v WHERE v.tenant_id = 1 AND v.job = {job})"
-        ),
-    ];
-    c.batch_execute("SET enable_seqscan = off").await?;
-    for sql in plans {
-        let plan: Vec<String> = c
-            .query(&format!("EXPLAIN (COSTS OFF) {sql}"), &[])
-            .await?
-            .iter()
-            .map(|r| r.get::<_, String>(0))
-            .collect();
-        // With sequential scans off, one left in a plan means no index serves the statement.
-        assert!(!plan.iter().any(|l| l.contains("Seq Scan")), "{plan:?}");
-        let conds: Vec<&String> = plan.iter().filter(|l| l.contains("Index Cond:")).collect();
-        assert!(!conds.is_empty(), "{plan:?}");
-        for line in conds {
-            // `(tenant_id = 1)` alone, or first of several: `((tenant_id = 1) AND ...)`.
-            assert!(
-                line.contains("Index Cond: ((tenant_id = ")
-                    || line.contains("Index Cond: (tenant_id = "),
-                "{plan:?}"
-            );
-        }
-    }
-    Ok(())
+    let (job, sent) = capture(start(&db, 77, "zt_project", &[1])).await;
+    let job = job?;
+    // The start writes its rows (each `tenant_id` its `$1`, under the policy's check) and reads the
+    // catalog and its tenant's live jobs (`ZN_CASCADE_LIVE_JOBS`, #833 step 5b).
+    let mut statements: Vec<(&str, Vec<Statement>)> = vec![("the start", sent)];
+    let edges = Edges::new();
+    let list = edges.list();
+    let tables = strings(&["zt_project", "zt_task"]);
+    let expected = strings(&EXPECTED);
+    let reach = Reach {
+        schema: "public",
+        tables: &tables,
+        expected: &expected,
+    };
+    let tx = db.begin(TenantId(77)).await?;
+    let (row, sent) = capture(tx.cascade_job(job)).await;
+    statements.push(("the job read", sent));
+    let Some(Cursor::Walk(at)) = row?.and_then(|r| r.cursor) else {
+        return Err("a walking job".into());
+    };
+    let next = Cursor::Walk(Walk { edge: 1, ..at });
+    let (adopted, sent) = capture(tx.cascade_adopt(
+        job,
+        &[7; 32],
+        &[7; 32],
+        &reach,
+        &Cursor::start(),
+        &Cursor::Recount,
+    ))
+    .await;
+    adopted?;
+    statements.push(("the adoption", sent));
+    let (walked, sent) = capture(tx.cascade_walk(job, list[0], &at, 100, &next)).await;
+    walked?;
+    statements.push(("the walk", sent));
+    // The walk resumed inside an edge: the keyset's other branch.
+    let resumed = Walk {
+        after: Some(After { src: 1, child: 1 }),
+        ..at
+    };
+    let (walked, sent) = capture(tx.cascade_walk(job, list[1], &resumed, 100, &next)).await;
+    walked?;
+    statements.push(("the walk after a keyset", sent));
+    let escape = Cursor::Escape {
+        s0: at.s0,
+        joined: 0,
+        escapees: 0,
+    };
+    let (gone, sent) = capture(tx.cascade_escape(job, &escape)).await;
+    gone?;
+    statements.push(("an escapee page", sent));
+    let (fenced, sent) = capture(tx.cascade_fence(job, &Cursor::Fence)).await;
+    fenced?;
+    statements.push(("the fence", sent));
+    let (moved, sent) = capture(tx.cascade_phase(job, &Cursor::Clear)).await;
+    moved?;
+    statements.push(("the phase move", sent));
+    let (moved, sent) = capture(tx.cascade_move(
+        job,
+        &[JobState::Checking],
+        JobState::Refused,
+        &Cursor::Refused {
+            refusal: Some(Refusal {
+                model: "zt_task".to_owned(),
+                constraint: "zt_task__parent__fk".to_owned(),
+            }),
+            clean: Clean::Work,
+        },
+    ))
+    .await;
+    moved?;
+    statements.push(("a state move", sent));
+    let (gone, sent) = capture(tx.cascade_clean_work(job, Some(&Cursor::Await))).await;
+    gone?;
+    statements.push(("the work clean-up", sent));
+    let (gone, sent) = capture(tx.cascade_clean_values(job, Some(&Cursor::Await))).await;
+    gone?;
+    statements.push(("the values clean-up", sent));
+    let (forgot, sent) = capture(tx.cascade_forget(job)).await;
+    forgot?;
+    statements.push(("the forget", sent));
+    let (status, sent) = capture(tx.cascade_status(job, 5)).await;
+    status?;
+    statements.push(("the route", sent));
+    tx.rollback().await?;
+    all_tenant_led(&raw(t.app_url(), 77).await?, statements).await?;
+    stamps_its_own(&db, &owner, job).await
 }
 
 #[tokio::test]
@@ -1497,15 +1507,6 @@ async fn values_cleared_in_pages_while_fencing_then_await() -> Result {
     Ok(())
 }
 
-/// `'a', 'b'`: fixed lowercase words as SQL literals.
-fn quoted(values: &[&str]) -> String {
-    values
-        .iter()
-        .map(|v| format!("'{v}'"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// Fails unless `sent` is one statement in one round trip (rule 17; the page budgets of step 5b
 /// add these up).
 fn one(what: &str, sent: zn_testkit::Counts) -> Result {
@@ -1514,6 +1515,261 @@ fn one(what: &str, sent: zn_testkit::Counts) -> Result {
         round_trips: 1,
     }
     .check(what, sent)?;
+    Ok(())
+}
+
+// ── the statements as sent, explained (#897) ──
+
+/// Each statement of `statements` (by what it is), explained on `c` (tenant 77) with sequential scans
+/// off, is [`tenant_led`]; every step sent at least one.
+async fn all_tenant_led(c: &Client, statements: Vec<(&str, Vec<Statement>)>) -> Result {
+    c.batch_execute("SET enable_seqscan = off").await?;
+    for (what, sent) in statements {
+        assert!(!sent.is_empty(), "{what}: nothing sent");
+        for st in sent {
+            let plan = explained(c, "EXPLAIN (COSTS OFF)", &st).await?;
+            let shown = format!("{what}\n{}\n{}", st.sql, plan.join("\n"));
+            tenant_led(&plan, 77, true).map_err(|e| format!("{e}\n{shown}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// `head` (`EXPLAIN (...)`) of `st` on `c`, with the statement's own parameters bound as the client
+/// binds them: the plan's lines.
+async fn explained(c: &Client, head: &str, st: &Statement) -> Result<Vec<String>> {
+    let texts = texts(&st.params);
+    let refs = typed(&texts, &st.sql);
+    Ok(c.query_typed(&format!("{head} {}", st.sql), &refs)
+        .await?
+        .iter()
+        .map(|r| r.get::<_, String>(0))
+        .collect())
+}
+
+/// Fails unless `plan` reads at least one of our tables (`zn_`, `zt_`) when it `reads`, none by a
+/// sequential scan, and every index condition on them leads with `tenant_id` equal to `tenant` (as
+/// the statement's own value) or to another row's `tenant_id` (a join from a row already led by
+/// it). The row policy's setting alone (`current_setting(...)`) is no lead: a statement relying on
+/// it filters nothing itself. A scan of ours with no index condition at all (a whole index read in
+/// its order) fails too; only a bitmap heap scan takes its condition from the index scan under it.
+fn tenant_led(plan: &[String], tenant: i64, reads: bool) -> std::result::Result<(), String> {
+    let own = format!("tenant_id = '{tenant}'::bigint)");
+    let mut ours = false;
+    let mut read = 0;
+    // The scan of ours whose `Index Cond` line has not come yet.
+    let mut bare: Option<String> = None;
+    for line in plan {
+        let node = line.trim_start().trim_start_matches("->").trim_start();
+        let next_node = line.contains("->") || node.split_once(" on ").is_some();
+        if next_node && let Some(name) = bare.take() {
+            return Err(format!("a scan of {name} with no index condition"));
+        }
+        if let Some((kind, rest)) = node.split_once(" on ") {
+            let name = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches('"');
+            ours = kind.contains("Scan") && (name.starts_with("zn_") || name.starts_with("zt_"));
+            if ours {
+                read += 1;
+                if kind.contains("Seq Scan") {
+                    return Err(format!("a sequential scan of {name}"));
+                }
+                if !kind.contains("Bitmap Heap Scan") {
+                    bare = Some(name.to_owned());
+                }
+            }
+        } else if line.contains("->") {
+            ours = false;
+        }
+        if ours && let Some(cond) = node.strip_prefix("Index Cond: ") {
+            bare = None;
+            let first = cond.trim_start_matches('(');
+            let led = first.starts_with(own.trim_end_matches(')'))
+                || first.strip_prefix("tenant_id = ").is_some_and(|r| {
+                    r.split(')')
+                        .next()
+                        .is_some_and(|o| o.ends_with(".tenant_id"))
+                });
+            if !led {
+                return Err(format!("not led by tenant {tenant}: {cond}"));
+            }
+        }
+    }
+    if let Some(name) = bare {
+        return Err(format!("a scan of {name} with no index condition"));
+    }
+    if reads && read == 0 {
+        return Err("no table of ours read".to_owned());
+    }
+    Ok(())
+}
+
+/// The walk statement over wide sources (#897): 50 tasks under the project, each the parent of
+/// `cap` subtasks, walked along the parent edge at the tasks' level. The statement keeps at most
+/// `cap` children; EXPLAIN ANALYZE of it as sent (rolled back) shows the sources' order kept into
+/// an incremental sort under the page's limit, so the subtask index is read for the sources the
+/// page needs and the one after (measured: 2 sources, 200 rows), never a lateral for every source
+/// (50 x `cap`). Each lateral still reads all of its own source's children, since the foreign key
+/// index holds no `id` (`F^2 / cap` over a source of `F` children: accepted, decisions 2.2).
+#[tokio::test]
+async fn a_walk_over_wide_sources_reads_about_its_page() -> Result {
+    const CAP: u32 = 100;
+    let (t, owner, db) = migrated(CAP).await?;
+    owner
+        .batch_execute(&format!(
+            "INSERT INTO zt_project VALUES (1, 1); \
+             INSERT INTO zt_task SELECT 1, g, 1, NULL FROM generate_series(1, 50) g; \
+             INSERT INTO zt_task SELECT 1, 100 + g, NULL, 1 + (g - 1) / {CAP} \
+             FROM generate_series(1, 50 * {CAP}) g; \
+             ANALYZE zt_project; ANALYZE zt_task;"
+        ))
+        .await?;
+    let job = start(&db, 1, "zt_project", &[1]).await?;
+    let edges = Edges::new();
+    let list = edges.list();
+    // Walk on until the cursor stands at the tasks' level, on the parent edge, at its start.
+    let mut sent = None;
+    for _ in 0..10 {
+        let tx = db.begin(TenantId(1)).await?;
+        let row = tx.cascade_job(job).await?.ok_or("the job")?;
+        let Some(Cursor::Walk(at)) = row.cursor else {
+            return Err(format!("not walking: {:?}", row.cursor).into());
+        };
+        let edge = usize::try_from(at.edge)?;
+        let next = if edge + 1 < list.len() {
+            Walk {
+                edge: at.edge + 1,
+                after: None,
+                ..at
+            }
+        } else {
+            Walk {
+                level: at.level + 1,
+                edge: 0,
+                after: None,
+                ..at
+            }
+        };
+        if at.level == 1 && at.edge == 1 && at.after.is_none() {
+            let (walked, statements) =
+                capture(tx.cascade_walk(job, list[edge], &at, CAP, &Cursor::Walk(next))).await;
+            assert_eq!(walked?.hits, CAP, "a full page");
+            tx.rollback().await?;
+            sent = Some(statements);
+            break;
+        }
+        tx.cascade_walk(job, list[edge], &at, CAP, &Cursor::Walk(next))
+            .await?;
+        tx.commit().await?;
+    }
+    let sent = sent.ok_or("the cursor never reached the tasks' parent edge")?;
+    let [st] = sent.as_slice() else {
+        return Err(format!("one statement, not {}", sent.len()).into());
+    };
+    let c = raw(t.app_url(), 1).await?;
+    c.batch_execute("BEGIN").await?;
+    let plan = explained(&c, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF)", st).await?;
+    c.batch_execute("ROLLBACK").await?;
+    let shown = plan.join("\n");
+    // The subtasks read: every scan of the task table's parent index, its rows times its loops.
+    let read: f64 = plan
+        .iter()
+        .filter(|l| l.contains("zt_task__parent__ix"))
+        .filter_map(|l| {
+            let rows: f64 = l
+                .split("rows=")
+                .nth(1)?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()?;
+            let loops: f64 = l
+                .split("loops=")
+                .nth(1)?
+                .trim_end_matches(')')
+                .parse()
+                .ok()?;
+            Some(rows * loops)
+        })
+        .sum();
+    assert!(read > 0.0, "the parent index read nothing\n{shown}");
+    assert!(
+        read <= f64::from(2 * CAP),
+        "read {read} subtasks for a page of {CAP}\n{shown}"
+    );
+    Ok(())
+}
+
+/// [`tenant_led`] on written plans: each way a plan fails, and the shapes that pass.
+#[test]
+fn tenant_led_reads_plans() {
+    let plan = |lines: &[&str]| lines.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+    let led = plan(&[
+        "Index Scan using zn_cascade_pkey on zn_cascade j",
+        "  Index Cond: ((tenant_id = '77'::bigint) AND (id = '5'::bigint))",
+        "  ->  Index Scan using zn_job_pkey on zn_job q",
+        "        Index Cond: ((tenant_id = j.tenant_id) AND (id = j.queue_job))",
+    ]);
+    assert_eq!(tenant_led(&led, 77, true), Ok(()));
+    let bitmap = plan(&[
+        "Bitmap Heap Scan on zn_cascade_work w",
+        "  Recheck Cond: (tenant_id = '77'::bigint)",
+        "  ->  Bitmap Index Scan on zn_cascade_work_pkey",
+        "        Index Cond: (tenant_id = '77'::bigint)",
+    ]);
+    assert_eq!(tenant_led(&bitmap, 77, true), Ok(()));
+    let whole = plan(&[
+        "Limit",
+        "  ->  Index Scan using zn_cascade_pkey on zn_cascade j",
+        "        Filter: (id = '5'::bigint)",
+        "  ->  Index Scan using zn_job_pkey on zn_job q",
+        "        Index Cond: ((tenant_id = '77'::bigint) AND (id = 1))",
+    ]);
+    assert_eq!(
+        tenant_led(&whole, 77, true),
+        Err("a scan of zn_cascade with no index condition".to_owned())
+    );
+    let last = plan(&["Index Only Scan using zt_task_pkey on zt_task c"]);
+    assert_eq!(
+        tenant_led(&last, 77, true),
+        Err("a scan of zt_task with no index condition".to_owned())
+    );
+    let other = plan(&[
+        "Index Scan using zn_cascade_pkey on zn_cascade j",
+        "  Index Cond: ((tenant_id = '78'::bigint) AND (id = 5))",
+    ]);
+    assert!(tenant_led(&other, 77, true).is_err_and(|e| e.starts_with("not led by tenant 77")));
+    let seq = plan(&["Seq Scan on zn_cascade j"]);
+    assert_eq!(
+        tenant_led(&seq, 77, true),
+        Err("a sequential scan of zn_cascade".to_owned())
+    );
+    let writes = plan(&["Insert on zn_cascade", "  ->  Result"]);
+    assert_eq!(tenant_led(&writes, 77, false), Ok(()));
+    assert_eq!(
+        tenant_led(&writes, 77, true),
+        Err("no table of ours read".to_owned())
+    );
+}
+
+/// The behaviour beside [`job_statements_tenant_led`]'s plans: the job's generation (after the
+/// captures, rolled back, so their cursor stood undisturbed) stamps tenant 77's project and its two
+/// tasks, and nothing of tenant 78, which holds the same ids.
+async fn stamps_its_own(db: &Db, owner: &Client, job: i64) -> Result {
+    generation(db, 77, job, 100).await?;
+    assert_eq!(work(owner, 77, job).await?.len(), 3);
+    assert_eq!(
+        int(
+            owner,
+            "SELECT count(*) FROM zn_cascade_work WHERE tenant_id = 78"
+        )
+        .await?,
+        0,
+        "nothing of tenant 78 stamped"
+    );
     Ok(())
 }
 
