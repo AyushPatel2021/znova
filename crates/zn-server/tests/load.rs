@@ -340,3 +340,99 @@ fn a_hidden_set_null_hop_without_an_own_column_read_keeps_its_row() -> Result {
         Ok(())
     })?
 }
+
+#[test]
+fn a_hiding_load_at_the_widest_model_stays_in_its_statements() -> Result {
+    zn_sql::block_on(async {
+        // `sales:wide`: 32 `cascade` references to orders, so its hiding term probes 33 times.
+        let s =
+            common::shop::shop_patched(zn_sql::db::LOCK_CAP, &|sales: &mut serde_json::Value| {
+                let mut fields = vec![json!({
+                    "name": "name", "stable_id": 1, "label": "Name", "help": "Its name",
+                    "type": {"kind": "string", "max": 40}, "pii": false
+                })];
+                for i in 1..=32 {
+                    fields.push(json!({
+                        "name": format!("r{i}"), "stable_id": i + 1, "label": format!("R{i}"),
+                        "help": "An order it goes with",
+                        "type": {"kind": "ref", "target": "sales:order", "on_delete": "cascade"}
+                    }));
+                }
+                sales["models"]
+                    .as_array_mut()
+                    .ok_or("no models")?
+                    .push(json!({
+                        "id": "sales:wide", "stable_id": 99, "label": "Wide",
+                        "help": "A row going with many orders", "fields": fields
+                    }));
+                Ok(())
+            })
+            .await?;
+        let a = s.acme.0;
+        let refs: Vec<String> = (1..=32).map(|i| format!("r{i}")).collect();
+        let row = |id: i64, order: i64| {
+            let orders = vec![order.to_string(); 32].join(", ");
+            format!("({a}, {id}, 'W{id}', {orders})")
+        };
+        // Wide row 1 points every reference at order 1, row 2 at order 2.
+        s.owner(&format!(
+            "SELECT set_config('zn.tenant_id', '{a}', false);
+             INSERT INTO sales_order (tenant_id, id, number, customer, currency, salesperson, state,
+               total) VALUES ({a}, 1, 'S1', 1, 1, 1, 'draft', 0), ({a}, 2, 'S2', 1, 1, 1, 'draft', 0);
+             INSERT INTO sales_wide (tenant_id, id, name, {}) VALUES {}, {};",
+            refs.join(", "),
+            row(1, 1),
+            row(2, 2)
+        ))
+        .await?;
+        let registry = s.state.registry();
+        let wide = registry.model("sales:wide").ok_or("no wide model")?;
+        let mut paths = vec!["name".to_owned()];
+        paths.extend(refs.iter().map(|r| format!("{r}.number")));
+        let load = |hidden: bool| {
+            let (s, paths) = (&s, &paths);
+            async move {
+                let tx = s.db.db().begin(s.acme).await?;
+                let loader = Loader {
+                    tx: &tx,
+                    registry,
+                    visible: &Trusted,
+                    input_bytes: u64::MAX,
+                    hidden,
+                };
+                let tree = Tree::of(paths.iter().map(String::as_str));
+                let (batch, sent) =
+                    zn_testkit::measure(loader.load(wide, &[1, 2], &tree, true)).await;
+                tx.rollback().await?;
+                Result::Ok((batch?, sent.statements))
+            }
+        };
+        let (plain, sent) = load(false).await?;
+        assert_eq!(load(true).await?, (plain.clone(), sent), "no job: the same");
+        // A job deleting order 1: wide row 1 goes with it, through any of its references.
+        s.owner(&format!(
+            "SELECT set_config('zn.tenant_id', '{a}', false);
+             WITH job AS (INSERT INTO zn_cascade (tenant_id, model, state, edges)
+                          VALUES ({a}, 'sales_order', 'deleting', decode(repeat('00', 32), 'hex'))
+                          RETURNING id)
+             INSERT INTO zn_cascade_work (tenant_id, model, id, job)
+               VALUES ({a}, 'sales_order', 1, (SELECT id FROM job));"
+        ))
+        .await?;
+        let (hidden, sent_hidden) = load(true).await?;
+        assert_eq!(
+            sent_hidden, sent,
+            "33 probes ride in the statements already sent"
+        );
+        assert_ne!(hidden, plain, "wide row 1 read as gone");
+        // What it read is the data once row 1 and order 1 are gone.
+        s.owner(&format!(
+            "SELECT set_config('zn.tenant_id', '{a}', false);
+             DELETE FROM zn_cascade WHERE tenant_id = {a};
+             DELETE FROM sales_wide WHERE tenant_id = {a} AND id = 1;"
+        ))
+        .await?;
+        assert_eq!(load(false).await?.0, hidden, "as once it is gone");
+        Ok(())
+    })?
+}
