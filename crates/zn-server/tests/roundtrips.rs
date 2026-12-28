@@ -203,9 +203,11 @@ fn user_cases() -> Vec<Case> {
             json!({ "login": "bob.b@example.org" }),
         ),
         Case {
-            what: "delete a user: the credential's read, and its record rides the commit wave (its \
-                   walk a cursor declared with its first page behind the lock of what it reaches, \
-                   two statements more than the capped read before, in the same round trip; #741)",
+            what: "delete a user without a credential: the credential's keyed delete (the read it \
+                   replaced cost the same; a user with one saves the second statement, #833), and its \
+                   record rides the commit wave (its walk a cursor declared with its first page \
+                   behind the lock of what it reaches, two statements more than the capped read \
+                   before, in the same round trip; #741)",
             route: DELETE,
             budget: budget(10, 6),
             method: Method::DELETE,
@@ -274,7 +276,7 @@ fn post(what: &'static str, route: &'static str, budget: Budget, verb: &str, bod
 
 /// The reads: each is one statement, whatever it joins, nests or counts.
 fn read_cases(id: i64) -> Vec<Case> {
-    vec![
+    let mut cases = vec![
         Case {
             what: "read one order",
             route: GET,
@@ -362,7 +364,9 @@ fn read_cases(id: i64) -> Vec<Case> {
             "search",
             json!({ "limit": 10_000, "fields": ["lines"], "related_limit": 1000 }),
         ),
-    ]
+    ];
+    cases.extend(unindexed_group_cases());
+    cases
 }
 
 /// The next pages after cursors (`next`, `more`) the reads before them answered: each one statement;
@@ -2012,4 +2016,31 @@ fn a_caller_check_costs_one_statement_and_no_round_trip() -> Result {
         run(&s, &caller_cases(id, &read["record"]["version"]), false).await?;
         Ok(())
     })?
+}
+
+/// The groupings no index leads with (#841, #881): one statement whatever reads the large groups.
+fn unindexed_group_cases() -> Vec<Case> {
+    vec![
+        // A grouping no index leads with: the small groups' records by one partitioned scan and
+        // the large ones walked along the default order's index, in the same one statement (#841,
+        // #881).
+        post(
+            "group orders by an unindexed field with records",
+            GROUP,
+            budget(1, 1),
+            "group",
+            json!({ "group_by": ["terms"],
+                    "records": { "fields": ["number", "customer"], "limit": 5 } }),
+        ),
+        // The same in an order no index holds: the large groups by their laterals (#881).
+        post(
+            "group orders by an unindexed field with records in an unindexed order",
+            GROUP,
+            budget(1, 1),
+            "group",
+            json!({ "group_by": ["terms"],
+                    "records": { "fields": ["number", "customer"],
+                                 "order": [{ "field": "quoted_on" }], "limit": 5 } }),
+        ),
+    ]
 }

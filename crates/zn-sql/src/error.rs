@@ -62,6 +62,15 @@ pub enum RenderError {
     /// [`crate::query::Expr::Money`], which gives them (docs/decisions.md 7.20 part 5). Never
     /// reached after a clean `zn check`.
     NoDecimals,
+    /// `ZN-S398`: a delete job's overlay read ([`crate::query::OverlaySelect`]) or term
+    /// ([`crate::query::CascadeTerm`]) asked out of shape (`why` says how: no column, a column
+    /// twice, a key column, a type the overlay cannot hold, a column the select does not read, a
+    /// filter or order on an overlaid column, a job id below 1, a term naming nothing).
+    Overlay(&'static str),
+    /// `ZN-S399`: a delete job's statement asked out of shape (`why` says how: a cursor above
+    /// its octets, a walk page of no rows, a next place or adoption cursor that is no walk, an
+    /// escapee page without its cursor, a start without roots).
+    Cascade(&'static str),
 }
 
 impl RenderError {
@@ -86,6 +95,8 @@ impl RenderError {
             Self::WrongMethod(_) => "ZN-S315",
             Self::Sequence(_) => "ZN-S350",
             Self::NoDecimals => "ZN-S360",
+            Self::Overlay(_) => "ZN-S398",
+            Self::Cascade(_) => "ZN-S399",
         }
     }
 }
@@ -129,6 +140,8 @@ impl fmt::Display for RenderError {
             Self::NoDecimals => f.write_str(
                 "a formula cuts to the currency's decimals outside the money node that reads them",
             ),
+            Self::Overlay(why) => write!(f, "a delete job's overlay or term is malformed: {why}"),
+            Self::Cascade(why) => write!(f, "a delete job's statement is malformed: {why}"),
         }
     }
 }
@@ -213,8 +226,8 @@ pub enum DbError {
     /// `ZN-S334`: a [`crate::query::Lock`] matched more rows than its `cap`; the statement failed in
     /// SQL, so its wave did not commit. The work belongs in a job.
     LockCap { cap: u32 },
-    /// `ZN-S334`: a [`crate::query::Lock`] asks a `cap` above the pool's
-    /// [`crate::DbConfig::lock_cap`]; refused before anything is sent.
+    /// `ZN-S334`: a [`crate::query::Lock`] asks a `cap`, or a [`crate::query::DeleteKeyed`] names
+    /// more keys, than the pool's [`crate::DbConfig::lock_cap`]; refused before anything is sent.
     LockCapSetting { asked: u32, max: u32 },
     /// `ZN-S335`: a read could not get the answer memory it needed within its wait
     /// ([`crate::DbConfig::answer_memory`]): before it was sent (nothing sent), or for its first row.
@@ -517,7 +530,8 @@ impl fmt::Display for DbError {
             ),
             Self::LockCapSetting { asked, max } => write!(
                 f,
-                "a lock asks a cap of {asked} rows; this pool locks at most {max} (lock_cap)"
+                "a statement asks to lock or delete {asked} rows (a lock's cap or a keyed \
+                 delete's keys); this pool takes at most {max} (lock_cap)"
             ),
             Self::AnswerMemory {
                 tenant_share,

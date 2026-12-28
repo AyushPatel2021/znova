@@ -103,6 +103,7 @@ fn as_field(param: &Param) -> Field {
         lookup: false,
         erase: None,
         ai: false,
+        untrusted: false,
         subject: None,
         default: param.default.clone(),
         compute: None,

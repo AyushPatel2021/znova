@@ -35,20 +35,35 @@ fn shop_numbered(path: &common::ModulePath, version: Shop) -> Result<Vec<Module>
     path.load()
 }
 
-/// The tenant table with tenants 1 to `n` (the count of repeated numbers pages through it).
+/// The tenant table with tenants 1 to `n` (the count of repeated numbers pages through it). The
+/// runs move tenants 1 and 2 only; the others stand for tenants every run moved, so their finished
+/// targets never read as behind a release (#849).
 async fn tenants(t: &zn_testkit::TestDb, n: u32) -> Result {
+    // The table itself comes with the listings a fresh database applies (#849).
     let m = Migrator::connect(t.owner_url(), 2000).await?;
     m.lock().await?;
-    m.apply(&zn_sql::ddl::FrameworkMigration {
-        id: "test-0001-tenants",
-        ops: zn_sql::control::tenant_tables(None)?,
-    })
-    .await?;
+    if !m
+        .applied()
+        .await?
+        .iter()
+        .any(|id| id == common::TENANT_MIGRATION)
+    {
+        m.apply(&zn_sql::ddl::FrameworkMigration {
+            id: common::TENANT_MIGRATION,
+            ops: zn_sql::control::tenant_tables(None)?,
+        })
+        .await?;
+    }
     m.unlock().await?;
     Admin::connect(t.owner_url())
         .await?
         .script(&format!(
-            "INSERT INTO zn_tenant (name) SELECT 't' || i FROM generate_series(1, {n}) AS i"
+            "INSERT INTO zn_tenant (id, name) SELECT i, 't' || i FROM generate_series(1, {n}) AS i \
+             ON CONFLICT (id) DO NOTHING; \
+             SELECT setval(pg_get_serial_sequence('zn_tenant', 'id'), \
+             (SELECT max(id) FROM zn_tenant)); \
+             INSERT INTO zn_tenant_sync (tenant_id, sync_sha256, synced_at) \
+             SELECT i, 'moved', 'infinity' FROM generate_series(3, {n}) AS i"
         ))
         .await?;
     Ok(())
@@ -181,6 +196,9 @@ async fn numbers_held_twice_hold_their_tenants_while_the_rest_upgrade() -> Resul
     let path = common::ModulePath::new()?;
     let modules = shop_numbered(&path, Shop::V1)?;
     run(&executor, &modules).await?;
+    // The last tenant, outside every later run, finished release 1 in a run of its own (its row
+    // the run's, not one made by hand), so whether it holds back a contract is the executor's.
+    run_for(&executor, &modules, &[TenantId(501)]).await?;
     installed_before(&t).await?;
     // Two numbers twice in T1 (and unnumbered rows, which never clash), one three times in T2,
     // one twice in the last tenant: four numbers held more than once.
@@ -235,6 +253,9 @@ async fn numbers_held_twice_hold_their_tenants_while_the_rest_upgrade() -> Resul
         lines.iter().all(|l| !l.contains("N0")),
         "a number value in the log: {lines:#?}"
     );
+    // Each held tenant holds the key no target has; the last one had finished the run's own
+    // target, so it is stamped as up to date with release 2 (#849).
+    synced(&t, &[1, 2, 501], HELD, 2, true).await?;
     // From the same per-tenant read the operator can run again.
     assert_eq!(
         repeated(&t).await?,
@@ -270,6 +291,7 @@ async fn numbers_held_twice_hold_their_tenants_while_the_rest_upgrade() -> Resul
     assert!(repeated(&t).await?.is_empty(), "none left to fix");
     let built = run(&executor, &modules).await?;
     assert!(built.release.is_some());
+    assert_eq!(built.contracted, Some(2), "no held tenant behind release 2");
     assert!(built.held.is_empty(), "{:?}", built.held);
     assert_eq!(index(&owner).await?, Some(true));
     assert!(newest_numbered(&t).await?);
@@ -1043,4 +1065,220 @@ async fn a_run_asked_to_contract_reuses_the_reads_of_the_tenants_held_outside_it
         "{more:?}"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn a_release_with_the_target_unchanged_lets_the_next_plain_run_contract_it() -> Result {
+    let (t, executor) = database().await?;
+    tenants(&t, 2).await?;
+    let path = common::ModulePath::new()?;
+    let v1 = shop_numbered(&path, Shop::V1)?;
+    assert_eq!(run(&executor, &v1).await?.release, Some(1));
+    installed_before(&t).await?;
+    // The same target again: release 2 builds only the index (`changes_alone`), keeps the sync key
+    // and so skips both tenants, which keep the rows they had from release 1.
+    let same = run(&executor, &v1).await?;
+    assert_eq!(same.release, Some(2));
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script(
+            "DO $zn$ BEGIN IF (SELECT count(*) FROM zn_tenant_sync AS s, zn_schema_release AS r \
+             WHERE r.id = 2 AND s.tenant_id IN (1, 2) AND s.synced_at < r.created_at \
+             AND s.sync_sha256 = r.sync_sha256) <> 2 THEN \
+             RAISE EXCEPTION 'both tenants hold release 2''s key in a row older than it'; \
+             END IF; END $zn$",
+        )
+        .await?;
+    // A new target, one plain run: release 2's contract runs first (no tenant is behind it, as
+    // each holds its key), then release 3 is recorded (#849).
+    let v2 = shop_numbered(&path, Shop::V2)?;
+    let next = run(&executor, &v2).await?;
+    assert_eq!((next.contracted, next.release), (Some(2), Some(3)));
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    let newest = m.latest_releases(2).await?;
+    let phases: Vec<(i64, ReleasePhase)> = newest.iter().map(|r| (r.id, r.phase)).collect();
+    assert_eq!(
+        phases,
+        [(3, ReleasePhase::Expanded), (2, ReleasePhase::Contracted)]
+    );
+    Ok(())
+}
+
+// ── a tenant held for its numbers is recorded, never forgotten | #849 ──
+
+/// [`zn_sql::control::migrator::HELD_NUMBERS_KEY`].
+const HELD: &str = zn_sql::control::migrator::HELD_NUMBERS_KEY;
+
+/// Fails unless every one of `tenants` has a row of `zn_tenant_sync` holding `key`, written at or
+/// after release `release` (`after`) or before it.
+async fn synced(
+    t: &zn_testkit::TestDb,
+    tenants: &[i64],
+    key: &str,
+    release: i64,
+    after: bool,
+) -> Result {
+    let ids = tenants
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let n = tenants.len();
+    let cmp = if after { ">=" } else { "<" };
+    Admin::connect(t.owner_url())
+        .await?
+        .script(&format!(
+            "DO $zn$ BEGIN IF (SELECT count(*) FROM zn_tenant_sync AS s, zn_schema_release AS r \
+             WHERE r.id = {release} AND s.tenant_id IN ({ids}) AND s.sync_sha256 = '{key}' \
+             AND s.synced_at {cmp} r.created_at) <> {n} THEN \
+             RAISE EXCEPTION 'tenants {ids}: not all hold key {key} {cmp} release {release}'; \
+             END IF; END $zn$"
+        ))
+        .await?;
+    Ok(())
+}
+
+/// Deletes the rows of `zn_tenant_sync` of `tenants`, as the framework before #849 did to a tenant
+/// held for its numbers (when it held it, and again before the walk that moved it).
+async fn forget(t: &zn_testkit::TestDb, tenants: &[i64]) -> Result {
+    let ids = tenants
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Admin::connect(t.owner_url())
+        .await?
+        .script(&format!(
+            "DELETE FROM zn_tenant_sync WHERE tenant_id IN ({ids})"
+        ))
+        .await?;
+    Ok(())
+}
+
+/// Gives every tenant's items numbers of their own.
+async fn fix_all_numbers(t: &zn_testkit::TestDb) -> Result {
+    Admin::connect(t.owner_url())
+        .await?
+        .script(
+            "DO $zn$ DECLARE n int8; BEGIN FOR n IN SELECT id FROM zn_tenant LOOP \
+             PERFORM set_config('zn.tenant_id', n::text, true); \
+             UPDATE shop_item SET number = 'M' || n || '-' || id \
+             WHERE tenant_id = n AND number IS NOT NULL; END LOOP; END $zn$",
+        )
+        .await?;
+    Ok(())
+}
+
+/// A tenant held for its numbers whose data never moved under the release finished without the
+/// index (outside every run, created after release 1) holds back that release's contract like any
+/// tenant behind it, asked for or run first by a new target, and a plain run of the installed
+/// target never refuses for it: it plans nothing, so nothing is recorded and no contract
+/// runs, until a run moves it. Then the build runs, contracting release 2 first (#849).
+#[tokio::test]
+async fn a_tenant_held_for_its_numbers_that_never_moved_holds_back_the_contract() -> Result {
+    let (t, executor, path) = repeating_in(false).await?;
+    let modules = shop_numbered(&path, Shop::V1)?;
+    // Tenant 3 is created after release 1 and never moved: no row at all.
+    let t3 = new_tenant(&t, 3).await?;
+    numbered(&t, t3, &[Some("N0007"), Some("N0007")]).await?;
+    let first = run(&executor, &modules).await?;
+    assert_eq!(first.release, Some(2));
+    assert_eq!(held_counts(&first.held), [(1, 2), (3, 1)]);
+    // T1's data moved (it was up to date), so it is stamped; tenant 3 still has no row.
+    synced(&t, &[1], HELD, 2, true).await?;
+    fix_all_numbers(&t).await?;
+    // Asked to contract, or a new target: refused for tenant 3 alone, nothing changed.
+    let releases = release_rows(&t).await?;
+    let asked = executor.run(&modules, &[T1, T2], &contract()).await;
+    assert!(
+        matches!(&asked, Err(zn_install::InstallError::ContractBehind { release: 2, tenants, new_target: false }) if tenants == &[3]),
+        "{asked:?}"
+    );
+    let v2 = shop_numbered(&path, Shop::V2)?;
+    let new = run(&executor, &v2).await;
+    assert!(
+        matches!(&new, Err(zn_install::InstallError::ContractBehind { release: 2, tenants, new_target: true }) if tenants == &[3]),
+        "{new:?}"
+    );
+    assert_eq!(release_rows(&t).await?, releases, "nothing recorded");
+    // A plain run of the installed target is not refused: the build waits, the run's tenants move.
+    let plain = run(&executor, &modules).await?;
+    assert_eq!(
+        (plain.release, plain.contracted, plain.ran),
+        (None, None, 0)
+    );
+    assert_eq!(index(&Admin::connect(t.owner_url()).await?).await?, None);
+    // Once a run moves tenant 3, the next run builds the index after release 2's contract.
+    run_for(&executor, &modules, &[t3]).await?;
+    synced(&t, &[3], HELD, 2, true).await?;
+    let built = run(&executor, &modules).await?;
+    assert_eq!((built.contracted, built.release), (Some(2), Some(3)));
+    assert_eq!(
+        index(&Admin::connect(t.owner_url()).await?).await?,
+        Some(true)
+    );
+    Ok(())
+}
+
+/// An upgrade from the framework before #849, which deleted the row of a tenant held for its
+/// numbers and wrote none when the walk moved it: such a tenant reads as behind the release finished
+/// without the index. The contract's check runs in the schema half, before the walk, so the first
+/// run of the installed target once the numbers are fixed would contract release 2 first and be
+/// refused for it, as would every run after it, the walk never reached. Instead that run plans
+/// without the build, records nothing, and its walk moves the tenants and records them with the
+/// held key; the next run contracts release 2, builds and releases them. A new target first is
+/// refused for them, and the same plain run is the way out.
+#[tokio::test]
+async fn tenants_held_for_numbers_by_the_framework_before_move_then_contract() -> Result {
+    let (t, executor, path) = repeating().await?;
+    let modules = shop_numbered(&path, Shop::V1)?;
+    let first = run(&executor, &modules).await?;
+    assert_eq!(first.release, Some(2));
+    assert_eq!(held_counts(&first.held), [(1, 2), (2, 1)]);
+    // As the framework before left them: no row for either held tenant.
+    forget(&t, &[1, 2]).await?;
+    fix_all_numbers(&t).await?;
+    // A new target first: refused for both, nothing recorded.
+    let releases = release_rows(&t).await?;
+    let v2 = shop_numbered(&path, Shop::V2)?;
+    let new = run(&executor, &v2).await;
+    assert!(
+        matches!(&new, Err(zn_install::InstallError::ContractBehind { release: 2, tenants, new_target: true }) if tenants == &[1, 2]),
+        "{new:?}"
+    );
+    assert_eq!(release_rows(&t).await?, releases, "nothing recorded");
+    // The first plain run: no build and no contract, both tenants moved and recorded, still held.
+    let moving = run(&executor, &modules).await?;
+    assert_eq!(
+        (moving.release, moving.contracted, moving.ran),
+        (None, None, 0)
+    );
+    assert_eq!(release_rows(&t).await?, releases, "nothing recorded");
+    assert_eq!(held_counts(&moving.holds), [(1, 2), (2, 1)]);
+    synced(&t, &[1, 2], HELD, 2, true).await?;
+    // The next run contracts release 2, builds the index and releases both.
+    let built = run(&executor, &modules).await?;
+    assert_eq!((built.contracted, built.release), (Some(2), Some(3)));
+    assert_eq!(
+        index(&Admin::connect(t.owner_url()).await?).await?,
+        Some(true)
+    );
+    assert!(built.holds.is_empty(), "{:?}", built.holds);
+    let moved: Vec<i64> = built.tenants.iter().map(|r| r.tenant.0).collect();
+    assert_eq!(moved, [1, 2]);
+    // And the new target then installs.
+    let next = run(&executor, &v2).await?;
+    assert_eq!(next.release, Some(4));
+    Ok(())
+}
+
+/// A plain run of `modules` for `tenants`.
+async fn run_for(
+    executor: &zn_install::Executor,
+    modules: &[Module],
+    tenants: &[TenantId],
+) -> std::result::Result<zn_install::Outcome, zn_install::InstallError> {
+    executor
+        .run(modules, tenants, &zn_install::Options::default())
+        .await
 }

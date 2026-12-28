@@ -50,6 +50,13 @@ pub enum LogicFault {
         field: Option<String>,
         error: DbError,
     },
+    /// A settle of an outside write (a request, an action, a schedule: [`crate::Effects::meets_jobs`])
+    /// met a row of `model` whose computed values or constraint a delete job in
+    /// `zn_sql::cascade::PHASE` relies on (`zn_cascade_value`; docs/decisions.md 2.2, part 3b; the
+    /// server answers `409 ZN-H446`). Nothing was written. `job` is the job holding the value, for the
+    /// log only, never an answer; `None` when it left the phase between the read that left the row
+    /// out and the read that names the job (refused all the same: a retry passes).
+    Relied { model: String, job: Option<i64> },
 }
 
 impl LogicFault {
@@ -86,6 +93,9 @@ impl fmt::Display for LogicFault {
                 field,
                 error,
             } => write!(f, "{model}.{}: {error}", field.as_deref().unwrap_or("?")),
+            Self::Relied { model, .. } => {
+                write!(f, "a delete job relies on a value of {model}")
+            }
         }
     }
 }

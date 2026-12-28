@@ -36,3 +36,6 @@ pub use runtime::{Runtime, SettleStats};
 
 // Appended: the logic input limit setting (RT-5).
 pub use runtime::InputBytes;
+
+// Appended: what an outside write's logic loads read as gone while a delete job deletes (#833).
+mod hide;

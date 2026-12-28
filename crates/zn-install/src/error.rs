@@ -228,6 +228,19 @@ pub enum InstallError {
         target: String,
         checked: Vec<zn_logic::effects::Checked>,
     },
+    /// `ZN-M091`: the contract of the pending `release` (asked for with `zn migrate --contract`, or
+    /// run first by a new target, `new_target`) while `tenants` of the database, by id, in the run
+    /// or not, held or not (but for the holds that refuse with [`InstallError::ContractHeld`]),
+    /// have not finished its data steps: their last finished target was recorded before the
+    /// release for another target, or never (a run left them unmoved, `ZN-M096`, stopped part way
+    /// or never reached them). Refused before
+    /// the contract lock, nothing changed; the release stays expanded and serves
+    /// (docs/decisions.md 5 "A contract waits for every tenant of its release").
+    ContractBehind {
+        release: i64,
+        tenants: Vec<i64>,
+        new_target: bool,
+    },
 }
 
 /// Why a relax was refused (`ZN-M162`).
@@ -298,7 +311,9 @@ impl InstallError {
             Self::Data(_) => "ZN-M088",
             Self::DataBroken { .. } => "ZN-M089",
             Self::DataRefused { .. } => "ZN-M090",
-            Self::ContractHeld { .. } | Self::ContractJobs { .. } => "ZN-M091",
+            Self::ContractHeld { .. } | Self::ContractJobs { .. } | Self::ContractBehind { .. } => {
+                "ZN-M091"
+            }
             Self::PageRows { .. } => "ZN-M110",
             Self::PageLock { .. } => "ZN-M112",
             Self::PageLimit(_) => "ZN-M130",
@@ -374,6 +389,15 @@ impl From<zn_logic::LogicFault> for InstallError {
                     error,
                 }))
             }
+            // Never on the install, which does not meet delete jobs (`Effects::meets_jobs`, #833):
+            // a framework bug if it ever comes, named as such.
+            zn_logic::LogicFault::Relied { model, .. } => Self::Value {
+                model,
+                field: String::new(),
+                message: "a delete job's reliance refused an install write, which never meets \
+                          delete jobs (a framework bug)"
+                    .to_owned(),
+            },
         }
     }
 }
@@ -469,12 +493,7 @@ impl fmt::Display for InstallError {
             | Self::ReleaseNotNow { .. } => self.fmt_hold(f),
             Self::DeleteJobs { .. } => self.fmt_delete_jobs(f),
             Self::Frozen { model, target, .. } => Self::fmt_frozen(f, model, target),
-            Self::ContractJobs {
-                release,
-                tenants,
-                new_target,
-                ..
-            } => Self::fmt_contract_jobs(f, *release, tenants, *new_target),
+            Self::ContractJobs { .. } | Self::ContractBehind { .. } => self.fmt_contract(f),
         }?;
         self.fmt_waited(f)
     }
@@ -987,6 +1006,71 @@ impl InstallError {
     }
 }
 
+// ── a contract waits for every tenant of its release | #849 ──
+
+impl InstallError {
+    /// The text of a contract refused for delete jobs or for tenants behind its release
+    /// (`ZN-M091`).
+    fn fmt_contract(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ContractJobs {
+                release,
+                tenants,
+                new_target,
+                ..
+            } => Self::fmt_contract_jobs(f, *release, tenants, *new_target),
+            Self::ContractBehind {
+                release,
+                tenants,
+                new_target,
+            } => Self::fmt_contract_behind(f, *release, tenants, *new_target),
+            _ => Ok(()),
+        }
+    }
+
+    /// The text of a contract refused for tenants behind its release (`ZN-M091`): the first
+    /// tenants by id, then how many more, and the way out, which for a new target (`new_target`)
+    /// is the installed release run again.
+    fn fmt_contract_behind(
+        f: &mut fmt::Formatter<'_>,
+        release: i64,
+        tenants: &[i64],
+        new_target: bool,
+    ) -> fmt::Result {
+        let named = tenants
+            .iter()
+            .take(DELETE_JOBS_NAMED)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = match tenants.len().saturating_sub(DELETE_JOBS_NAMED) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        let behind = format!(
+            "tenant(s) {named}{more} have not finished its data steps (a run left them unmoved, \
+             for delete jobs, or stopped part way)"
+        );
+        if new_target {
+            write!(
+                f,
+                "a new target first runs the contract of release {release}, which cannot run \
+                 while {behind}; nothing was changed and release {release} stays expanded and \
+                 serves. Run zn migrate with the installed release again once any delete jobs \
+                 they have end (GET /api/v1/jobs/{{id}}), so those tenants move, then deploy the \
+                 new one"
+            )
+        } else {
+            write!(
+                f,
+                "the contract of release {release} cannot run while {behind}; nothing was \
+                 changed. Run zn migrate without --contract once any delete jobs they have end \
+                 (GET /api/v1/jobs/{{id}}), so those tenants move, then contract"
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1448,5 +1532,61 @@ mod tests {
                 .with_waits(waits(5))
                 .to_string()
         );
+    }
+
+    #[test]
+    fn a_contract_refused_for_tenants_behind_names_them_and_the_way_out() {
+        let text = |tenants: Vec<i64>, new_target: bool| {
+            InstallError::ContractBehind {
+                release: 7,
+                tenants,
+                new_target,
+            }
+            .to_string()
+        };
+        let first = text(vec![3, 4], true);
+        assert!(
+            first.starts_with(
+                "ZN-M091: a new target first runs the contract of release 7, which cannot run \
+                 while tenant(s) 3, 4 have not finished its data steps"
+            ),
+            "{first}"
+        );
+        assert!(
+            first.contains("nothing was changed and release 7 stays expanded and serves"),
+            "{first}"
+        );
+        assert!(
+            first.ends_with("so those tenants move, then deploy the new one"),
+            "{first}"
+        );
+        assert!(!first.contains("--contract"), "{first}");
+        let asked = text((1..=12).collect(), false);
+        assert!(
+            asked.starts_with(
+                "ZN-M091: the contract of release 7 cannot run while tenant(s) 1, 2, 3, 4, 5, \
+                 6, 7, 8, 9, 10 and 2 more have not finished its data steps"
+            ),
+            "{asked}"
+        );
+        assert!(
+            asked.ends_with(
+                "Run zn migrate without --contract once any delete jobs they have end (GET \
+                 /api/v1/jobs/{id}), so those tenants move, then contract"
+            ),
+            "{asked}"
+        );
+        // Not a refusal for delete jobs waited for: no time is added or said.
+        let waited = InstallError::ContractBehind {
+            release: 7,
+            tenants: vec![3],
+            new_target: true,
+        }
+        .with_waits(crate::cascade::CascadeWaits {
+            waited_ms: 500,
+            refused: 0,
+        })
+        .to_string();
+        assert!(!waited.contains("waited"), "{waited}");
     }
 }

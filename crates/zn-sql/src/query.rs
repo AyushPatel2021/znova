@@ -133,6 +133,10 @@ pub enum Cond {
         op: CmpOp,
         at: LocalTime,
     },
+    /// A condition about delete jobs on a row of the enclosing statement ([`CascadeTerm`]: the
+    /// rows a job's records hide, the `ZN-H446` probe), rendered by zn-sql alone from the job
+    /// tables' constants (docs/decisions.md 2.2 "Deletes too big for one request", part 3b).
+    Cascade(Box<CascadeTerm>),
 }
 
 /// A correlated subquery used for related-record paths such as `group.name`.
@@ -446,6 +450,7 @@ impl Cond {
                 cols: cols.iter().map(col).collect(),
                 rows: rows.clone(),
             },
+            Self::Cascade(t) => Self::Cascade(Box::new(t.map_cols(&col))),
         }
     }
 }
@@ -1064,6 +1069,10 @@ pub struct GroupRecords {
     pub cap: u32,
     /// The byte lengths of the names each column's value is written under ([`Names`]).
     pub names: Vec<u32>,
+    /// How the groups' records are read: one index range per group, or one partitioned scan for
+    /// the whole page when no index leads with the keys (docs/decisions.md section 5, *A view's
+    /// grouping*, #841).
+    pub path: KeyPath,
 }
 
 /// A page of groups, each with its count, its measures and its first records, in one statement
@@ -1205,4 +1214,229 @@ pub struct Recut {
     pub rows: u64,
     pub recut: u64,
     pub unfit: Vec<u64>,
+}
+
+/// How a [`GroupRecords`] reads each group's records (docs/decisions.md section 5, *A view's
+/// grouping*, #841). Chosen by the caller from the indexes the planner builds, never guessed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyPath {
+    /// An index the planner builds leads, after `tenant_id`, with exactly the key columns (in any
+    /// order): each group's records are read by a lateral of their own, one index range each,
+    /// stopping at the cap.
+    Index,
+    /// No index leads with the key columns, so each group of the page goes by its own count (the
+    /// group page's first measure, `count(*)`): the groups of at most `rows` records are read by
+    /// one scan of the rows the groups count, restricted to those groups' keys, which numbers each
+    /// group's rows in the records' order (`row_number() OVER (PARTITION BY <keys> ...)`) and keeps
+    /// the first `cap + 1` of each; each larger group by a lateral of its own, as [`Self::Index`],
+    /// which reads the filter in the records' order up to the group's `cap + 1`-th row: about
+    /// `cap + 1` times its share of the rows when its rows are spread evenly along the order, but
+    /// up to the whole filter when the key follows the order (a period or batch field on records
+    /// ordered by a sequence or date); [`Walk::Order`] bounds each large group's read by its count
+    /// when an index holds the records' whole order. A lateral per small group would read the
+    /// whole range of the filter once per group (groups x rows); a scan of a large group would
+    /// sort all of its rows to keep `cap + 1`. Both sides sit in the one
+    /// statement; a side no group of the page takes reads nothing. `rows` is the server's
+    /// `ZN_GROUP_SCAN_ROWS`; 0 sends every group to its lateral, or to its walk under
+    /// [`Walk::Order`]. `walk` says how a large group is read ([`Walk`]).
+    Scan { rows: u32, walk: Walk },
+}
+
+// ── Rows removed by a key column (docs/decisions.md 2.2 "Removing users", #833 step 3) ──
+
+/// Deletes the rows of `from` whose `key` column is one of `keys` and answers the key of each row
+/// it deleted: `DELETE FROM <table> AS <alias> WHERE <alias>.tenant_id = $1 AND <alias>.<key> =
+/// ANY($keys::int8[]) RETURNING <alias>.<key>`. One statement and no read before it, whatever the
+/// number of keys (one array parameter, sorted and without repeats). Rows that reference the
+/// deleted ones through a cascading foreign key go with them. The caller removing users' credentials
+/// is the use (`zn_auth::credential::remove_users`). [`crate::Tx::delete_keyed`] refuses more keys
+/// than the pool's lock cap before anything is sent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeleteKeyed {
+    pub tenant: TenantId,
+    pub from: TableRef,
+    /// The `int8` column the rows are picked by, and its values.
+    pub key: Ident,
+    pub keys: Vec<i64>,
+}
+
+// ── delete jobs: the hiding term, the `ZN-H446` probe and the overlay read (#833 step 2) ──
+
+/// A condition about delete jobs on one row of the enclosing statement ([`Cond::Cascade`]). Each
+/// term probes a key prefix of a job table on the row's own columns and costs no statement: the
+/// caller composes it into a statement it already sends (docs/decisions.md 2.2 "Deletes too big
+/// for one request", part 3b). A new kind of term is a new variant here, never of [`Cond`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CascadeTerm {
+    /// The row is not hidden by the jobs' records ([`Without`]).
+    Without(Without),
+    /// No delete job but the caller's own relies on the row's computed values ([`NotRelied`]).
+    NotRelied(NotRelied),
+}
+
+impl CascadeTerm {
+    /// Every column of the enclosing statement the term reads, so a caller walking a [`Cond`]
+    /// for the columns it reads (a stored compute, an alias) sees the term's too.
+    #[must_use]
+    pub fn cols(&self) -> Vec<&Col> {
+        match self {
+            Self::Without(w) => w
+                .row
+                .iter()
+                .map(|(_, id)| id)
+                .chain(w.refs.iter().map(|(c, _)| c))
+                .collect(),
+            Self::NotRelied(p) => vec![&p.id],
+        }
+    }
+
+    /// The same term with every column it reads passed through `col` ([`Cond::rebase`]).
+    fn map_cols(&self, col: &dyn Fn(&Col) -> Col) -> Self {
+        match self {
+            Self::Without(w) => Self::Without(Without {
+                jobs: w.jobs,
+                row: w.row.as_ref().map(|(table, id)| (table.clone(), col(id))),
+                refs: w.refs.iter().map(|(c, t)| (col(c), t.clone())).collect(),
+            }),
+            Self::NotRelied(p) => Self::NotRelied(NotRelied {
+                table: p.table.clone(),
+                id: col(&p.id),
+                own_job: p.own_job,
+            }),
+        }
+    }
+}
+
+/// Which delete jobs' records a [`Without`] term hides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Jobs {
+    /// One job's, whatever its state: the job's own check pass and delete pages.
+    One(i64),
+    /// Every job of the tenant past its point of no return (`zn_sql::cascade::HIDING`:
+    /// `deleting`, and `blocked`, which is deleting, waiting): what an outside write's logic loads
+    /// read, so a write sees the tree as gone, as the check pass did. Behind one uncorrelated
+    /// gate, evaluated once per statement, so with no such job the term costs that probe alone.
+    Hiding,
+}
+
+/// `Visibility::Without(job)`: the row is not hidden by the records of [`Without::jobs`]. A row
+/// is hidden when it is one of the records (a work row names it: a member or a root), or when one
+/// of [`Without::refs`] points at one (an attached row's cascade reference to a member, a link
+/// row's source or target). Which columns those are is the catalog's knowledge, so the caller
+/// names them; the renderer knows only the job tables. One work-key probe per named column,
+/// composed into the read (docs/decisions.md 2.2, part 3b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Without {
+    pub jobs: Jobs,
+    /// The row's own record, `(its table, its id column)`; `None` for a link row, no record.
+    pub row: Option<(Ident, Col)>,
+    /// The row's columns that point at a record a job may hold, each with that record's table.
+    pub refs: Vec<(Col, Ident)>,
+}
+
+/// The `ZN-H446` probe: no delete job in `zn_sql::cascade::PHASE` (`checking`, `deleting`,
+/// `blocked`) other than `own_job` holds a check-pass value of the row (`zn_cascade_value`), so a
+/// write may change the row's computed values. Composed into a recompute `UPDATE`'s filter and a
+/// constraint load's root filter: a row it leaves out is a row a job relies on, told by the rows
+/// affected falling short (`LogicFault::Relied`, `409 ZN-H446`). It reads the value table's
+/// primary key prefix `(tenant_id, model, id)`, behind one uncorrelated gate on the tenant's jobs
+/// in the phase, so with no such job it costs the gate alone (docs/decisions.md 2.2, part 3b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotRelied {
+    /// The row's table, as the value rows name it.
+    pub table: Ident,
+    /// The row's id column.
+    pub id: Col,
+    /// The job whose own pages write: its values never refuse its own writes. `None` outside a
+    /// job (a request, an import, an action, a schedule).
+    pub own_job: Option<i64>,
+}
+
+/// The overlay of a delete job's check pass: the stored computed columns of [`OverlaySelect`]'s
+/// table, each read from the job's value of the row (`zn_cascade_value.vals`) when it holds one,
+/// else from the live column. Private to the job's own check-pass loads: every other read reads
+/// the live column (docs/decisions.md 2.2, part 3b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Overlay {
+    /// The job whose values the read takes.
+    pub job: i64,
+    /// The overlaid columns of the root table, each with its type (`CASE WHEN vals ? key THEN
+    /// (vals ->> key)::<type> ELSE <column> END`; `jsonb` reads its wrapped value). At most once
+    /// each, never `id` or `tenant_id`, each one the select reads from its root table.
+    pub columns: Vec<(Ident, crate::ddl::ColumnType)>,
+}
+
+/// A [`Select`] whose root table reads [`Overlay`]'s columns through the job's values: one
+/// lateral `LIMIT 1` read of the value table by its whole key per row, no statement more. Rendered by
+/// `zn_sql::render::overlay_select`; an overlay out of shape is `ZN-S398`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlaySelect {
+    pub select: Select,
+    pub overlay: Overlay,
+}
+
+// ── outside writes meet the delete job: which rows a job relies on (#833 step 4) ──
+
+/// Which of a page's live rows a delete job relies on: for each row of [`Reliance::from`] among
+/// [`Reliance::ids`] that also passes [`Reliance::filter`], its id, the job in
+/// `zn_sql::cascade::PHASE` (other than [`Reliance::own_job`]) holding a check-pass value of it or
+/// none, and [`Reliance::columns`] ([`RelianceRow`]). An outside write's settle reads it instead of
+/// a plain read in the same one statement: a constraint page's live ids, a recompute page's stored
+/// values (so every due row is probed, changed or not), and, after a recompute write fell short,
+/// whether a job took a row meanwhile (`ZN-H446`) or it was deleted. Rendered by
+/// `zn_sql::render::reliance` with the text of the [`NotRelied`] probe (docs/decisions.md 2.2,
+/// part 3b).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reliance {
+    pub tenant: TenantId,
+    /// The rows' table, as the value rows name it, and the alias the filter reads it by.
+    pub from: TableRef,
+    /// More columns of the root table to read after the id and the job, in order (may be empty).
+    pub columns: Vec<Col>,
+    /// The rows asked about, at most [`crate::render::MAX_ROW_IN_ROWS`] (the caller's page); an
+    /// empty list sends nothing.
+    pub ids: Vec<i64>,
+    /// The job whose own pages ask: its values never count. `None` outside a job.
+    pub own_job: Option<i64>,
+    /// More the rows must pass (a hiding term, or [`Cond::True`]).
+    pub filter: Cond,
+}
+
+/// A row a [`Reliance`] read answers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelianceRow {
+    pub id: i64,
+    /// The job in the phase holding a value of the row, or none.
+    pub job: Option<i64>,
+    /// [`Reliance::columns`], in order.
+    pub values: Vec<Option<Value>>,
+}
+
+// ── How a large group of an unindexed grouping is read (docs/decisions.md section 5, #881) ──
+
+/// How [`KeyPath::Scan`] reads a group of more than its `rows` records. Chosen by the caller from
+/// the indexes the planner builds (`Model::held`), never from names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Walk {
+    /// No index the planner builds holds the records' whole order: a lateral per large group reads
+    /// the filter in the records' order up to its `cap + 1`-th row.
+    Laterals,
+    /// An index the planner builds holds the records' whole order: each large group walks it from
+    /// its seek ([`Seek`]), reading at most its own count of rows, and a walk that comes back short
+    /// sends its group to the scan of the small ones.
+    Order { seek: Seek },
+}
+
+/// Where a large group's walk ([`Walk::Order`]) starts: the first order term's extreme over the
+/// group's filtered rows, by the aggregate its type has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seek {
+    /// `min` for an ascending first term, `max` for a descending one.
+    Extreme,
+    /// `bool_and` for an ascending `bool` first term, `bool_or` for a descending one (Postgres has
+    /// no `min` or `max` for `bool`).
+    Bool,
+    /// The first term's type has neither: the walk starts at the tenant's first row, still bounded
+    /// by the group's count.
+    None,
 }

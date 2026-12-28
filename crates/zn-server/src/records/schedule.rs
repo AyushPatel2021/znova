@@ -133,6 +133,8 @@ pub async fn run(
                 registry,
                 visible: &sees,
                 input_bytes: state.runtime().input_bytes(),
+                // A schedule's batch reads what its role reads; its writes still meet the jobs.
+                hidden: false,
             };
             let batch = loader.load(model, &ids, &tree, true).await.map_err(fault)?;
             (batch, ids)

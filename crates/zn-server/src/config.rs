@@ -17,8 +17,9 @@ use zn_sql::{DbConfig, Ident, Waits};
 
 use crate::proxy::TrustedProxies;
 use crate::records::{
-    CURSOR_MAX_BYTES, GROUP_TERMS, Idempotency, KEYSET_SPLIT_BRANCHES, MAX_KEYSET_SPLIT_BRANCHES,
-    MAX_TERMS_SETTING, ORDER_TERMS, PAGE_MAX, RELATED_PAGE_MAX, Reads, key,
+    CURSOR_MAX_BYTES, GROUP_SCAN_ROWS, GROUP_TERMS, Idempotency, KEYSET_SPLIT_BRANCHES,
+    MAX_GROUP_SCAN_ROWS, MAX_KEYSET_SPLIT_BRANCHES, MAX_TERMS_SETTING, ORDER_TERMS, PAGE_MAX,
+    RELATED_PAGE_MAX, Reads, key,
 };
 use crate::tenant::{
     DEFAULT_PER_MINUTE, HostBounds, HostRate, MAX_KNOWN, MAX_NETWORKS, MAX_PER_MINUTE, MAX_UNKNOWN,
@@ -381,6 +382,10 @@ pub struct Config {
     /// ZN-H731`, refused unless it and `ZN_DB_RANGE_STATEMENT_TIMEOUT_MS` stay below
     /// `ZN_REQUEST_TIMEOUT_MS` (`zn_sql::DbConfig::aggregates`).
     pub aggregates: zn_sql::db::AggregateShare,
+    /// `ZN_JOBS_RELIED_GIVE_UP_H` (24, 1 to 720 hours, else `ZN-H519`): how long after its enqueue a
+    /// job page refused by a delete job's reliance (`ZN-H446`, a schedule page) keeps waiting for
+    /// the job before it is buried (docs/decisions.md 2.2, part 3b; #833).
+    pub jobs_relied_give_up: Duration,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -528,6 +533,7 @@ impl fmt::Debug for Config {
             .field("jobs_relist_max", &self.jobs_relist_max)
             .field("jobs_unpark", &self.jobs_unpark)
             .field("aggregates", &self.aggregates)
+            .field("jobs_relied_give_up", &self.jobs_relied_give_up)
             .finish()
     }
 }
@@ -674,6 +680,7 @@ impl Config {
             jobs_relist_max: jobs_relist_max(&get)?,
             jobs_unpark: jobs_unpark(&get)?,
             aggregates: aggregate_share(&get, if scanners == 0 { readers } else { scanners })?,
+            jobs_relied_give_up: jobs_relied_give_up(&get)?,
         };
         config.relax_fits()?;
         config.blocking_fits()?;
@@ -783,7 +790,8 @@ fn jobs_switch(get: &impl Fn(&str) -> Option<String>) -> Result<bool, ConfigErro
 }
 
 /// `ZN_PAGE_MAX`, `ZN_RELATED_PAGE_MAX`, `ZN_COMPANIES_INLINE`, `ZN_CURSOR_MAX_BYTES`,
-/// `ZN_ORDER_TERMS`, `ZN_GROUP_TERMS`, the `ZN_FILTER_*` limits and `ZN_KEYSET_SPLIT_BRANCHES`.
+/// `ZN_ORDER_TERMS`, `ZN_GROUP_TERMS`, the `ZN_FILTER_*` limits, `ZN_KEYSET_SPLIT_BRANCHES` and
+/// `ZN_GROUP_SCAN_ROWS` (out of its range `ZN-H733` inside `ZN-H430`, as the aggregate reads').
 fn read_settings(get: &impl Fn(&str) -> Option<String>) -> Result<Reads, ConfigError> {
     Ok(Reads {
         page_max: page(number(
@@ -833,6 +841,17 @@ fn read_settings(get: &impl Fn(&str) -> Option<String>) -> Result<Reads, ConfigE
             )?,
             "ZN_KEYSET_SPLIT_BRANCHES",
         )?,
+        group_scan_rows: u32::try_from(
+            number(
+                get,
+                "ZN_GROUP_SCAN_ROWS",
+                u64::from(GROUP_SCAN_ROWS),
+                0,
+                u64::from(MAX_GROUP_SCAN_ROWS),
+            )
+            .map_err(|e| err(e.var, format!("ZN-H733: {}", e.reason)))?,
+        )
+        .unwrap_or(MAX_GROUP_SCAN_ROWS),
     })
 }
 
@@ -2692,6 +2711,23 @@ fn aggregate_fits(config: &Config) -> Result<(), ConfigError> {
     ))
 }
 
+// ── a job page a delete job's reliance refused | #833 step 4 ──
+
+/// `ZN_JOBS_RELIED_GIVE_UP_H`: 1 to 720 hours ([`crate::jobs::MAX_RELIED_GIVE_UP`]),
+/// [`crate::jobs::RELIED_GIVE_UP`] when unset, else `ZN-H519`.
+fn jobs_relied_give_up(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    let hours = |d: Duration| d.as_secs() / 3600;
+    number(
+        get,
+        "ZN_JOBS_RELIED_GIVE_UP_H",
+        hours(crate::jobs::RELIED_GIVE_UP),
+        1,
+        hours(crate::jobs::MAX_RELIED_GIVE_UP),
+    )
+    .map(|h| Duration::from_secs(h * 3600))
+    .map_err(|e| err(e.var, format!("ZN-H519: {}", e.reason)))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -2957,6 +2993,7 @@ mod tests {
             ("ZN_CURSOR_MAX_BYTES", "1024"),
             ("ZN_ORDER_TERMS", "1"),
             ("ZN_GROUP_TERMS", "1"),
+            ("ZN_GROUP_SCAN_ROWS", "0"),
         ])
         .map(|c| (c.reads, c.request_pool().answer_cells));
         assert_eq!(
@@ -2971,6 +3008,7 @@ mod tests {
                     group_terms: 1,
                     filter: zn_engine::compile::FilterLimits::DEFAULT,
                     keyset_split_branches: crate::records::KEYSET_SPLIT_BRANCHES,
+                    group_scan_rows: 0,
                 },
                 1000
             ))
@@ -2983,8 +3021,28 @@ mod tests {
             ("ZN_CURSOR_MAX_BYTES", "1048576"),
             ("ZN_ORDER_TERMS", "256"),
             ("ZN_GROUP_TERMS", "256"),
+            ("ZN_GROUP_SCAN_ROWS", "1000000"),
         ]);
         assert!(top.is_ok(), "{top:?}");
+        assert_eq!(
+            top.map(|c| c.reads.group_scan_rows).ok(),
+            Some(MAX_GROUP_SCAN_ROWS)
+        );
+        assert_eq!(Reads::default().group_scan_rows, GROUP_SCAN_ROWS);
+        // Past the top, or below 0: refused with the aggregate reads' code, never clamped.
+        for value in ["1000001", "-1"] {
+            assert_eq!(
+                with(&[("ZN_GROUP_SCAN_ROWS", value)])
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                Err(
+                    "ZN-H430: ZN_GROUP_SCAN_ROWS: ZN-H733: expected a whole number from 0 to \
+                     1000000"
+                        .to_owned()
+                ),
+                "{value}"
+            );
+        }
         for (var, value) in [
             ("ZN_ANSWER_CELLS", "999"),
             ("ZN_ANSWER_CELLS", "2500001"),
@@ -5787,5 +5845,31 @@ mod tests {
         );
         assert_eq!(sum("0", "9999", "10000"), Ok((2, 1, 0)));
         assert!(sum("1", "9999", "10000").is_err());
+    }
+
+    // ── a job page a delete job's reliance refused | #833 step 4 ──
+
+    #[test]
+    fn the_relied_give_up_is_a_setting_checked_at_its_limits() {
+        let give_up = |v: &str| {
+            with(&[("ZN_JOBS_RELIED_GIVE_UP_H", v)])
+                .map(|c| c.jobs_relied_give_up)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            with(&[]).map(|c| c.jobs_relied_give_up),
+            Ok(Duration::from_hours(24))
+        );
+        assert_eq!(give_up("1"), Ok(Duration::from_hours(1)));
+        assert_eq!(give_up("720"), Ok(Duration::from_hours(720)));
+        for value in ["0", "721", "1.5", "x", "-1"] {
+            let refused = give_up(value);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_RELIED_GIVE_UP_H: ZN-H519")),
+                "{value}: {refused:?}"
+            );
+        }
     }
 }

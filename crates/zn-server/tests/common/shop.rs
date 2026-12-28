@@ -39,6 +39,8 @@
 //!   rounded sum of its orders' totals), `jobTerms` (sets order 1's terms) and the constraint
 //!   function `lineFits` (no line breaks it), for the settle page tests that add those fields
 //!   (`tests/common/settle.rs`);
+//! - the compute function `crewOf`, how many people (contacts whose `parent` it is) an order's
+//!   customer has, for a test that adds that stored field (`tests/cascade.rs`);
 //! - the action function `takeDeposit`, which writes its `amount` argument to the `deposit` of each
 //!   of its orders, for the money tests that add that field and action (`tests/money.rs`).
 //!
@@ -193,6 +195,10 @@ export function jobTerms() {
 export function lineFits() {
   return [];
 }
+const __crewS = __znRecords.frozenJson("{\"customer\":{\"k\":\"ref\",\"s\":{\"people\":{\"k\":\"children\",\"s\":{\"name\":{\"k\":\"string\"}}}}}}");
+export function crewOf(batch) {
+  return __znRecords.compute((r) => r.customer === null ? null : r.customer.people.length, "crew", { k: "int" }, __crewS, batch);
+}
 export function takeDeposit(batch, params) {
   return { ops: Array.from(batch.cols.id, (id) => ({ op: "update", model: "sales:order", id: String(id), values: { deposit: params.args.amount } })) };
 }
@@ -344,6 +350,11 @@ async fn shop_pooled(
         zn_sql::sequence::framework_migrations(&app_role()?)?,
         // The delete jobs' tables, which every write checks (docs/decisions.md 2.2).
         zn_sql::cascade::framework_migrations(&app_role()?)?,
+        // The check pass's value rows, which every write's settle probes (2.2 part 3b step 4).
+        zn_sql::cascade::tenant_migrations(
+            &app_role()?,
+            &zn_sql::ddl::AppRole::new(zn_sql::Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?,
+        )?,
         // The money functions every write of an order's money calls (docs/decisions.md 7.20).
         zn_sql::money::framework_migrations(&app_role()?)?,
     ];

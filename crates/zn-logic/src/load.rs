@@ -99,13 +99,14 @@ fn offset(model: &Model, field: &str, n: usize) -> Result<u32, LogicFault> {
 
 /// Reads `columns` of the rows `ids` of `table` under `budget`, each row counted at `cost`; rows by
 /// id. With `lock`, only the rows that also meet it (a condition on [`ROOT_ALIAS`]), locked until
-/// the transaction ends, in id order.
+/// the transaction ends, in id order. With `hide`, only the rows a hiding delete job leaves
+/// ([`crate::hide::hidden`], in the same statement).
 async fn rows_by_id(
     tx: &Tx,
     model: &Model,
     columns: &[Ident],
     ids: &[i64],
-    lock: Option<&Cond>,
+    (lock, hide): (Option<&Cond>, Option<&Registry>),
     (budget, cost): (&mut ReadBudget, Cost<'_>),
 ) -> Result<HashMap<i64, Vec<Option<Value>>>, LogicFault> {
     let table = &model.table;
@@ -129,9 +130,16 @@ async fn rows_by_id(
             alias: alias.clone(),
         },
         columns: select_cols,
-        filter: match lock {
-            Some(when) => Cond::And(vec![of_ids, when.clone()]),
-            None => of_ids,
+        filter: match (lock, hide) {
+            (None, None) => of_ids,
+            (lock, hide) => {
+                let mut all = vec![of_ids];
+                all.extend(lock.cloned());
+                if let Some(registry) = hide {
+                    all.push(crate::hide::hidden(registry, model, &alias, None)?);
+                }
+                Cond::And(all)
+            }
         },
         // Locks are taken in id order, so two runs lock the records they share in the same order.
         order: match lock {
@@ -246,12 +254,14 @@ struct Relation<'a> {
 }
 
 /// The offsets per row and the related ids, in row order, that the load may see, counted in
-/// `budget` (the offsets, and the related ids the nested batch holds as `id`).
+/// `budget` (the offsets, and the related ids the nested batch holds as `id`). With `hide`, a
+/// `children` or `ref_many` hop leaves out the rows a hiding delete job takes, in its own
+/// statement ([`crate::hide`]); a `ref` hop is cut by its target's read ([`Loader::level`]).
 async fn related(
     tx: &Tx,
     f: &zn_engine::registry::Field,
     r: &Relation<'_>,
-    visible: &dyn Visible,
+    (visible, hide): (&dyn Visible, Option<&Registry>),
     budget: &mut ReadBudget,
 ) -> Result<(Vec<u32>, Vec<i64>), LogicFault> {
     let (model, name) = (r.model, r.name);
@@ -292,18 +302,7 @@ async fn related(
                     let source = col(&at, &ident(model, LINK_SOURCE)?);
                     let target = col(&at, &ident(model, LINK_TARGET)?);
                     // The link's target must meet the scope: an `EXISTS` on the target table.
-                    let scope = if scope == Cond::True {
-                        scope
-                    } else {
-                        Cond::Exists(Box::new(Exists {
-                            from: TableRef {
-                                table: r.target.table.clone(),
-                                alias: root.clone(),
-                            },
-                            join: vec![(col(&root, &ident(model, "id")?), target.clone())],
-                            filter: scope,
-                        }))
-                    };
+                    let scope = link_scope((model, r.target), (&at, &root), scope, hide)?;
                     let from = TableRef {
                         table: link.clone(),
                         alias: at,
@@ -336,6 +335,7 @@ async fn related(
                         alias: root.clone(),
                     };
                     let cols = (col(&root, column), col(&root, &ident(model, "id")?));
+                    let scope = children_scope((model, r.target), (&root, column), scope, hide)?;
                     let read = (r.unique, scope);
                     pairs(tx, r.target, from, cols, read, (budget, &per_parent)).await?
                 }
@@ -429,8 +429,24 @@ async fn assemble(
             times,
             refs: &refs,
         };
-        let (offsets, child_ids) = related(l.tx, f, &rel, l.visible, budget).await?;
-        let child = l.level(budget, target, &child_ids, sub, true).await?;
+        let hide = l.hidden.then_some(l.registry);
+        let (mut offsets, mut child_ids) =
+            related(l.tx, f, &rel, (l.visible, hide), budget).await?;
+        // While hiding, a `ref` to a row a hiding job takes reads as null: its target's read
+        // (sent anyway when the sub-paths read an own column of it) leaves it out, and so does the
+        // batch. With no own column there is no read to cut, and none is added: the hops below
+        // are cut by their own statements.
+        let read = match (&f.kind, hide) {
+            (FieldKind::Ref { .. }, Some(_)) => {
+                let rows = l.level_rows(budget, target, &child_ids, sub, true).await?;
+                if let Some(rows) = &rows {
+                    (offsets, child_ids) = kept(model, name, &offsets, &child_ids, rows)?;
+                }
+                rows
+            }
+            _ => None,
+        };
+        let child = l.level(budget, target, &child_ids, sub, true, read).await?;
         let children = Children::new(offsets, child).map_err(|e| shape(model, name, e.message))?;
         push(&mut batch, name, Column::new(Values::Children(children)))?;
     }
@@ -592,6 +608,15 @@ pub struct Loader<'a> {
     pub visible: &'a dyn Visible,
     /// The largest batch a load may build ([`zn_runtime::Limits::input_bytes`]).
     pub input_bytes: u64,
+    /// Whether the load reads the records of every delete job past its point of no return
+    /// (`deleting`, `blocked`), and the rows that go with them, as gone ([`crate::hide`]): an
+    /// outside write's computes and constraints, so they see the tree as the job's check pass did
+    /// (docs/decisions.md 2.2, part 3b). Each term rides in a statement the load sends anyway: a
+    /// level's read, a `children` or `ref_many` hop's; a `ref` to such a row reads as null when
+    /// its target's read is sent. Never through [`Visible`]: a scope other than [`Cond::True`]
+    /// sends a statement per `ref` hop even with no job. Off for the install and for action and
+    /// schedule batches, which read what their caller reads.
+    pub hidden: bool,
 }
 
 impl Loader<'_> {
@@ -613,7 +638,9 @@ impl Loader<'_> {
         if with_id {
             count(model, &mut budget, bytes_of(ids.len(), ID_BYTES))?;
         }
-        let batch = self.level(&mut budget, model, ids, tree, with_id).await;
+        let batch = self
+            .level(&mut budget, model, ids, tree, with_id, None)
+            .await;
         self.fits(model, batch)
     }
 
@@ -646,7 +673,7 @@ impl Loader<'_> {
             model,
             &idents,
             &unique,
-            Some(when),
+            (Some(when), self.hidden.then_some(self.registry)),
             (&mut budget, &cost),
         )
         .await
@@ -706,7 +733,8 @@ impl Loader<'_> {
         Ok(batch)
     }
 
-    /// One level of a load: [`Loader::load`] under the load's `budget`.
+    /// One level of a load: [`Loader::load`] under the load's `budget`, its own columns from `read`
+    /// when the caller read them already ([`Loader::level_rows`]).
     fn level<'b>(
         &'b self,
         budget: &'b mut ReadBudget,
@@ -714,18 +742,19 @@ impl Loader<'_> {
         ids: &'b [i64],
         tree: &'b Tree,
         with_id: bool,
+        read: Option<HashMap<i64, Vec<Option<Value>>>>,
     ) -> Loading<'b> {
         Box::pin(async move {
             let columns = columns_of(model, tree)?;
             let unique = unique_ids(ids);
             let times = Times::of_ids(ids);
-            let idents: Vec<Ident> = columns.iter().map(|(_, c)| c.clone()).collect();
-            let rows = if idents.is_empty() {
-                HashMap::new()
+            let rows = if let Some(rows) = read {
+                rows
             } else {
-                let costs = costs(model, tree, &columns, with_id);
-                let cost = |row: &Row| row_cost(&costs, &times, row);
-                rows_by_id(self.tx, model, &idents, &unique, None, (budget, &cost)).await?
+                let own = (&columns[..], &unique[..], &times);
+                self.own_rows(budget, model, own, tree, with_id)
+                    .await?
+                    .unwrap_or_default()
             };
             let root = Root {
                 ids,
@@ -796,7 +825,9 @@ impl Loader<'_> {
             }
             count(model, budget, bytes_of(offsets.len(), OFFSET_BYTES))?;
             count(model, budget, bytes_of(child_ids.len(), ID_BYTES))?;
-            let child = self.level(budget, target, &child_ids, sub, true).await?;
+            let child = self
+                .level(budget, target, &child_ids, sub, true, None)
+                .await?;
             let children =
                 Children::new(offsets, child).map_err(|e| shape(model, name, e.message))?;
             push(&mut batch, name, Column::new(Values::Children(children)))?;
@@ -892,5 +923,144 @@ fn root_fault(model: &Model, e: LogicFault) -> LogicFault {
             read,
         },
         other => other,
+    }
+}
+
+// ── Loads that read a hiding delete job's rows as gone | #833 step 4 ──
+
+/// `conds` as one condition: [`Cond::True`] for none, the one itself, else all of them.
+fn all_of(mut conds: Vec<Cond>) -> Cond {
+    match conds.len() {
+        0 => Cond::True,
+        1 => conds.pop().unwrap_or(Cond::True),
+        _ => Cond::And(conds),
+    }
+}
+
+/// The filter of a `ref_many` hop's link rows (read as `at`) from rows of `model` to `target`:
+/// the target must meet `scope`, the caller's read scope, through an `EXISTS` on the target table
+/// (read as `root`); with `hide`, neither end may be a hiding job's record and the target not
+/// attached to one. [`Cond::True`] when there is nothing to check.
+fn link_scope(
+    (model, target): (&Model, &Model),
+    (at, root): (&Ident, &Ident),
+    scope: Cond,
+    hide: Option<&Registry>,
+) -> Result<Cond, LogicFault> {
+    let mut on_target = Vec::new();
+    if scope != Cond::True {
+        on_target.push(scope);
+    }
+    let mut all = Vec::new();
+    if let Some(registry) = hide {
+        all.push(crate::hide::link(model, target, at)?);
+        on_target.extend(crate::hide::unattached(registry, target, root));
+    }
+    if !on_target.is_empty() {
+        let id = |alias: &Ident, column: &str| -> Result<Col, LogicFault> {
+            Ok(Col {
+                alias: alias.clone(),
+                column: ident(model, column)?,
+            })
+        };
+        all.push(Cond::Exists(Box::new(Exists {
+            from: TableRef {
+                table: target.table.clone(),
+                alias: root.clone(),
+            },
+            join: vec![(id(root, "id")?, id(at, LINK_TARGET)?)],
+            filter: all_of(on_target),
+        })));
+    }
+    Ok(all_of(all))
+}
+
+/// The filter of a `children` hop's rows of `target` (read as `root`) under `model`, whose
+/// `column` points at the parent: `scope`, and with `hide` the hiding term, the parent's join
+/// column named whatever its delete action, so a hiding job's record has no children either.
+fn children_scope(
+    (model, target): (&Model, &Model),
+    (root, column): (&Ident, &Ident),
+    scope: Cond,
+    hide: Option<&Registry>,
+) -> Result<Cond, LogicFault> {
+    let Some(registry) = hide else {
+        return Ok(scope);
+    };
+    let term = crate::hide::hidden(registry, target, root, Some((column, &model.table)))?;
+    Ok(all_of(
+        [scope, term]
+            .into_iter()
+            .filter(|c| *c != Cond::True)
+            .collect(),
+    ))
+}
+
+/// The offsets and related ids of a `ref` hop (`offsets`, `ids`) without the ids `rows` (its
+/// target's read) did not return.
+fn kept(
+    model: &Model,
+    field: &str,
+    offsets: &[u32],
+    ids: &[i64],
+    rows: &HashMap<i64, Vec<Option<Value>>>,
+) -> Result<(Vec<u32>, Vec<i64>), LogicFault> {
+    let mut out_offsets = Vec::with_capacity(offsets.len());
+    let mut out_ids = Vec::with_capacity(ids.len());
+    out_offsets.push(0);
+    for pair in offsets.windows(2) {
+        let [from, to] = pair else { continue };
+        let at = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+        let row = ids.get(at(*from)..at(*to)).unwrap_or_default();
+        out_ids.extend(row.iter().copied().filter(|id| rows.contains_key(id)));
+        out_offsets.push(offset(model, field, out_ids.len())?);
+    }
+    Ok((out_offsets, out_ids))
+}
+
+impl Loader<'_> {
+    /// The own columns `tree` reads of the rows `ids` of `model`, read under `budget` (cut by the
+    /// hiding term when [`Loader::hidden`]); `None` when it reads no own column (no statement).
+    async fn level_rows(
+        &self,
+        budget: &mut ReadBudget,
+        model: &Model,
+        ids: &[i64],
+        tree: &Tree,
+        with_id: bool,
+    ) -> Result<Option<HashMap<i64, Vec<Option<Value>>>>, LogicFault> {
+        let columns = columns_of(model, tree)?;
+        let unique = unique_ids(ids);
+        let times = Times::of_ids(ids);
+        self.own_rows(budget, model, (&columns, &unique, &times), tree, with_id)
+            .await
+    }
+
+    /// [`Loader::level_rows`] with the level's own columns, its ids once each and their repeats.
+    async fn own_rows(
+        &self,
+        budget: &mut ReadBudget,
+        model: &Model,
+        (columns, unique, times): (&[(String, Ident)], &[i64], &Times),
+        tree: &Tree,
+        with_id: bool,
+    ) -> Result<Option<HashMap<i64, Vec<Option<Value>>>>, LogicFault> {
+        let idents: Vec<Ident> = columns.iter().map(|(_, c)| c.clone()).collect();
+        if idents.is_empty() {
+            return Ok(None);
+        }
+        let costs = costs(model, tree, columns, with_id);
+        let cost = |row: &Row| row_cost(&costs, times, row);
+        let hide = self.hidden.then_some(self.registry);
+        rows_by_id(
+            self.tx,
+            model,
+            &idents,
+            unique,
+            (None, hide),
+            (budget, &cost),
+        )
+        .await
+        .map(Some)
     }
 }

@@ -32,7 +32,7 @@ use crate::tenant::manifest_sha256;
 /// Raised by hand with a change outside [`SOURCES`] (another crate's code the data half calls) that
 /// changes what it writes for the same target, so every tenant runs it once more after an upgrade of
 /// the framework. A change inside [`SOURCES`] needs nothing: it changes the key by itself.
-pub const SYNC_VERSION: u32 = 2;
+pub const SYNC_VERSION: u32 = 3;
 
 /// The data half's own sources, by path under `src/`, compiled in: every file whose code decides what
 /// a tenant's data half writes. A test fails on a file of this crate that is neither here nor in

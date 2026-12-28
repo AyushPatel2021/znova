@@ -8,8 +8,9 @@ Text posted on the public repository (issue, pull request and comment bodies and
 with `tools/guard.sh --text` first (`gh_text_verdict`): an inline body is refused, a body file is checked.
 
 Lessons as gates (RO6, #348; at the end of this file): a `gh` call that cannot work here (`gh_broken_reason`), a test
-run piped into something that stops reading it (`cut_run_reason`) and a Cargo target directory shared across worktrees
-(`target_dir_reason`).
+run piped into something that stops reading it (`cut_run_reason`, a `sed` or `awk` by `program_stops`) and a Cargo
+target directory shared across worktrees (`target_dir_reason`). The shared cargo lock held around more than one
+package is refused too (`cargo_lock_reason`).
 """
 
 import json
@@ -24,7 +25,7 @@ from pathlib import Path
 
 # (pattern, reason). Patterns run on each shell segment, so `cd x && git add -A` is caught too.
 RULES = [
-    (r"\bgit\s+add\b.*\s(-A|--all|\.|:/|\*)(\s|$)",
+    (r"\bgit\s+add\b.*\s(-A|--all|\./?|:/|\*)(\s|$)",
      "stage explicit paths (git add <path>...) and review `git status --short` first; -A/./--all once "
      "committed nested agent worktrees"),
     # git accepts a shortened long option: `git am --no-v` and `git commit --no-veri` skip the hooks (#676).
@@ -70,6 +71,8 @@ SEGMENTS = re.compile(r"&&|\|\||;|\||\n")
 # A quoted refspec is still a refspec: `git push origin ':x'` deletes x, `'+x'` forces it (#689).
 QUOTED_REFSPEC = re.compile(r"(?<![^\s;&|(])\$?([\"'])([:+][^\s\"']*)\1(?![^\s;&|)])")
 QUOTED_OPTION = re.compile(r"(?<![^\s;&|(])\$?([\"'])(-{1,2}[\w-]+)(=(?:(?!\1).)*)?\1(?![^\s;&|)])")
+# A quoted `.`, `./` or `*` is still that pathspec: `git add "."` stages everything, as `git add .` does (rv899).
+QUOTED_PATHSPEC = re.compile(r"(?<![^\s;&|(])\$?([\"'])(\./?|\*)\1(?![^\s;&|)])")
 # An alias runs its command under another name, so its value is judged as that command: `git config alias.x '...'` or
 # `git -c alias.x=...`.
 ALIAS = re.compile(r"\bgit\b[^\n|;&\"']*?(?:\sconfig\b[^\n|;&\"']*?\s|\s-c\s*)"
@@ -100,7 +103,7 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
     for doc in HEREDOC.finditer(command):
         line = command[: doc.start()].rsplit("\n", 1)[-1]
         if SHELL_HEREDOC.search(line) or SHELL_PIPE.search(doc[3]):
-            reason = verdict(doc[4], cwd)
+            reason = verdict(doc[4], cwd) or heredoc_lock_reason(line, doc[4], cwd)
             if reason:
                 return reason
     # Command substitutions, judged before any quoted text is blanked. A quoted delimiter's heredoc body is data.
@@ -131,12 +134,15 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
         reason = verdict(inner[1] if inner[1] is not None else inner[2], cwd)
         if reason:
             return reason
-    reason = target_dir_reason(command, cwd)
+    reason = target_dir_reason(command, cwd) or cargo_lock_reason(command, cwd)
     if reason:
         return reason
     command = QUOTED_REFSPEC.sub(lambda q: q[2], command)
-    blanked = blank_quoted(QUOTED_OPTION.sub(lambda q: q[2] + ("=''" if q[3] else ""), command))
-    return cut_run_reason(blanked) or segment_reason(blanked)
+    command = QUOTED_OPTION.sub(lambda q: q[2] + ("=''" if q[3] else ""), command)
+    command = QUOTED_PATHSPEC.sub(lambda q: q[2], command)
+    blanked = blank_quoted(command)
+    kept: list[str] = []
+    return cut_run_reason(blank_quoted(command, kept), kept) or segment_reason(blanked)
 
 
 def segment_reason(text: str) -> str | None:
@@ -164,6 +170,9 @@ def alias_reason(alias: re.Match[str], cwd: str | None) -> str | None:
 
 def self_test() -> None:
     blocked = ["git add -A", "cd x && git add .", "git add --all", "git commit --no-verify -m x",
+               # A quoted pathspec is still the pathspec (rv899).
+               'git add "."', "git add '.'", "cd x && git add \"*\"", "git add -- '.'",
+               "git add ./", 'git add "./"', "git add './' && ls",
                "git commit -n -m x", "git push --force",
                "git am --no-v x.patch", 'git commit "--no-verify" -m x', 'git commit "--no-verif"',
                "git commit '-n' -m x", 'git push "--force" origin x', "git config alias.cc 'commit --no-verify'",
@@ -221,6 +230,8 @@ def self_test() -> None:
                "bash -c 'git stash pop'", "git stash -u", "git stash --include-untracked", "git stash -k",
                "git stash drop", "git stash drop stash@{1}", "git checkout -f main", "git checkout --force x"]
     allowed = ["git add docs/status.md", "git add ./tools/guard.sh", "git commit -m 'no -n here'",
+               "git commit -m '.'", 'echo "*"', "git add './tools/guard.sh'", "git add 'a b.md'",
+               "git add ./tools", "git add ./.github/workflows/ci.yml", "git add '.github'",
                "git commit --no-verbose -m x", "git commit -m 'about --no-veri'",
                "git config alias.st 'status --no-verbose'", 'git commit "--message=a -n b"',
                "git commit -m 'git config alias.cc --no-verify'",
@@ -261,6 +272,7 @@ def self_test() -> None:
     broken_gh_self_test()
     cut_run_self_test()
     target_dir_self_test()
+    cargo_lock_self_test()
     print("pre_bash self-test passed")
 
 
@@ -570,7 +582,11 @@ def tail_reason(tail: str, cwd: str | None) -> str | None:
         return "never skip the hooks; fix what the guard or checks report"
     # Quotes and brackets become spaces, so a flag at a substitution's end or in quotes is still a flag.
     text = re.sub(r"""[$()`"'{}]""", " ", tail)
-    return cut_run_reason(text) or segment_reason(text)
+    # A `sed` or `awk` program keeps its quotes as a marker, so `"$(cargo test | awk 'NR>1{exit}')"` is read whole.
+    kept: list[str] = []
+    marked = re.sub(r"""[$()`"{}]""", " ", blank_quoted(tail, kept))
+    return (cut_run_reason(text) or cut_run_reason(marked, kept) or segment_reason(text)
+            or cargo_lock_reason(text, cwd))
 
 
 def quote_spans(text: str) -> list[tuple[int, int, str]]:
@@ -624,11 +640,16 @@ def quote_spans(text: str) -> list[tuple[int, int, str]]:
     return spans
 
 
-def blank_quoted(text: str) -> str:
-    """`text` with every quoted span and comment replaced by `''`."""
+def blank_quoted(text: str, kept: list[str] | None = None) -> str:
+    """`text` with every quoted span and comment replaced by `''`; with `kept`, a quoted span becomes a marker
+    (QUOTE_MARK) and its text, quotes off, goes in `kept`, so a program given to `sed` or `awk` can be read back."""
     parts, at = [], 0
-    for start, end, _ in quote_spans(text):
-        parts += [text[at:start], "''"]
+    for start, end, kind in quote_spans(text):
+        mark = "''"
+        if kept is not None and kind != "#":
+            mark = f"'\x01{len(kept)}\x01'"
+            kept.append(text[start + (2 if kind == "$" else 1):end - 1])
+        parts += [text[at:start], mark]
         at = end
     return "".join(parts) + text[at:]
 
@@ -667,7 +688,9 @@ def broken_gh_self_test() -> None:
 
 # A test run piped into something that stops reading: `cargo test | head -N` ends the run at line N and the pipeline
 # exits 0 (its last command's status), so a failure after that line reads as a pass. `grep -q` and `grep -m` (and
-# `rg -q`, `rg -m`) stop early the same way; a plain `grep`, `tail` or a file read the whole run. Judged per pipeline
+# `rg -q`, `rg -m`) stop early the same way, and so do a `sed` whose script holds a `q` or `Q` command and an `awk`
+# whose program calls `exit` outside its `END` block (`program_stops`, which reads the quoted program back); a plain
+# `grep`, `tail`, a `sed` or `awk` that reads to the end, or a file read the whole run. Judged per pipeline
 # (`|` and `|&` join, also across a line break after the pipe; `;`, `&&`, `||` and other line breaks split) on the
 # command with quoted text blanked. A subshell or brace group piped on is one stage, at any depth: `{ cargo test; } |
 # head`, `( ( cargo test ); ls ) | head`. Cargo's global options may stand before the subcommand (`cargo -q test`,
@@ -680,7 +703,12 @@ CARGO_OPTIONS = (r"(?:(?:(?:-[CZj]|--(?:color|config|jobs))\s+[^\s|;&()]+"
 TEST_RUN = re.compile(r"(?:^|[\s;&|(])(?:(?:\S*/)?cargo\s+(?:\+\S+\s+)?" + CARGO_OPTIONS + r"(?:test|nextest|t)"
                       r"|pnpm\s+(?:-\S+\s+(?:\S+\s+)?)*(?:run\s+)?test"
                       r"|npm\s+(?:run\s+)?test|node\s+(?:\S+\s+)*--test)(?:\s|$|\))")
-STOPS_READING = re.compile(r"^\s*(?:\S*/)?(?:head(?:\s|$)|(?:[ef]?grep|rg)\b.*\s(?:-[a-zA-Z]*[qm]"
+# What may stand before the command that stops reading and still runs it: assignments and wrappers (rv899:
+# `| LC_ALL=C sed 5q`, `| stdbuf -oL head`).
+WRAPPERS = (r"^\s*(?:(?:\w+=\S*|(?:\S*/)?env(?:\s+(?:-u\s+\S+|-\S+))*|(?:\S*/)?stdbuf(?:\s+(?:-[ioe]\s+\S+|-\S+))*"
+            r"|(?:\S*/)?(?:command|nohup|unbuffer|time|exec)(?:\s+-\S+)*"
+            r"|(?:\S*/)?nice(?:\s+-n\s*\S+|\s+-\S+)*|(?:\S*/)?timeout(?:\s+(?:-[sk]\s+\S+|-\S+))*\s+\d\S*)\s+)*")
+STOPS_READING = re.compile(WRAPPERS + r"(?:\S*/)?(?:head(?:\s|$)|(?:[ef]?grep|rg)\b.*\s(?:-[a-zA-Z]*[qm]"
                            r"|--(?:quiet|silent|max-count)\b))")
 
 
@@ -721,15 +749,17 @@ def ungroup(text: str) -> str:
     return expand(text)
 
 
-def cut_run_reason(text: str) -> str | None:
+def cut_run_reason(text: str, kept: list[str] | None = None) -> str | None:
     text = re.sub(r"(\|&?)[ \t]*\n\s*", r"\1 ", text)
     text = ungroup(text)
     for pipeline in re.split(r"&&|\|\||;|\n", text):
         stages = re.split(r"\|&?", pipeline)
         for i, stage in enumerate(stages[:-1]):
-            if TEST_RUN.search(stage) and any(STOPS_READING.match(later) for later in stages[i + 1:]):
-                return ("a test run piped into head, grep -q or grep -m (or rg) stops at the first lines and exits 0, so a "
-                        "failure after them reads as a pass: pipe into a plain grep or tail, or write the run to a file")
+            if TEST_RUN.search(stage) and any(STOPS_READING.match(later) or program_stops(later, kept or [])
+                                              for later in stages[i + 1:]):
+                return ("a test run piped into head, grep -q or grep -m (or rg), a sed with a q command or an awk "
+                        "with exit stops at the first lines and exits 0, so a failure after them reads as a pass: pipe "
+                        "into a plain grep or tail, or write the run to a file")
     return None
 
 
@@ -754,7 +784,27 @@ def cut_run_self_test() -> None:
                # Groups at any depth, and a shell's heredoc (a path-prefixed shell too) read as commands.
                "( ( cargo test; ls ) ) | head", "( ( cargo test ); ls ) | head", "{ { cargo test; }; ls; } | head",
                "( x=$(ls); cargo test ) | head", "( { cargo test; } | head )",
-               "bash <<'EOF'\ngit add -A\nEOF", "/bin/bash <<'EOF'\ncargo test | head\nEOF"]
+               "bash <<'EOF'\ngit add -A\nEOF", "/bin/bash <<'EOF'\ncargo test | head\nEOF",
+               # A sed script with a q or Q command, an awk program that calls exit before its END block.
+               "cargo test | sed 5q", "cargo test 2>&1 | sed -n '1,20p;20q'", "cargo test | sed -e '/FAILED/q'",
+               "cargo test | sed '/x/{p;q}'", "cargo test | sed -ne 10q", "pnpm test | sed --expression=3q",
+               "cargo test | sed '$!N;5Q'", "cargo test | /bin/sed -n 's/a/b/p;3q'", "cargo test | sed 0~4q",
+               "cargo test | sed -e 's/a/b/' -e 4q", "cargo test | sed '/a/,/b/ q'", "x=$(cargo test | sed 5q)",
+               "cargo test | awk 'NR>5{exit}'", "cargo test | awk '/FAILED/ {print; exit 1}'",
+               "cargo test | /usr/bin/awk -F: '{print} NR==3 {exit}'", "cargo test | gawk -v n=3 'NR>n{exit}'",
+               "cargo test | awk '{print} END {n=1} /x/ {exit}'", "node --test a.test.ts | mawk -- 'NR==2{exit}'",
+               # rv899: a `#` in a regex literal, a division beside an exit, a quoted substitution, a wrapper first.
+               "cargo test | awk '/#/ {exit}'", "cargo test | awk '{ x = a / 2 } NR>1 {exit}'",
+               "cargo test | awk '$0 ~ /a#b/ {exit}'", "x=\"$(cargo test | awk 'NR>1{exit}')\"",
+               "x=\"$(cargo test | sed '5q')\"", "cargo test | LC_ALL=C sed 5q", "cargo test | stdbuf -oL head",
+               "cargo test | env LC_ALL=C grep -q ok", "cargo test | nice -n 5 head -3", "cargo test | timeout 5 head",
+               "cargo test | /usr/bin/env -i LANG=C awk 'NR>1{exit}'", "cargo test | timeout -s KILL 9 sed 2q",
+               # Review of #901: a regex after print, printf, return or in; env -u, stdbuf -o VALUE, time and exec.
+               "cargo test | awk '{print /#/} NR>1{exit}'", "cargo test | awk '{printf /#/} NR>1{exit}'",
+               "cargo test | awk 'function f(){return /#/} NR>1{exit}'", "cargo test | awk '{b = 1 in /#/} NR>1{exit}'",
+               "cargo test | awk '{ y = prints / 2 } NR>1 {exit}'", "cargo test | env -u FOO head",
+               "cargo test | stdbuf -o L head", "cargo test | stdbuf -i 0 -o L grep -q ok", "cargo test | time head -3",
+               "cargo test | exec head", "cargo test | time -p sed 5q", "cargo test | env -u A -u B awk 'NR>1{exit}'"]
     allowed = ["cargo test -p zn-cli 2>&1 | grep -E 'test result|FAILED'", "cargo test | tail -30",
                "cargo test > /tmp/t.log 2>&1; head -5 /tmp/t.log", "cargo build | head", "pnpm typecheck | head",
                "cargo test; ls | head", "git log | head -3", "cargo test -p x | grep -c ok",
@@ -771,7 +821,20 @@ def cut_run_self_test() -> None:
                # A script written with a quoted delimiter is data, even when its file name ends in `.sh`.
                "cat > /tmp/s.sh <<'EOF'\ncargo test | head\ngit add -A\nEOF", "tee run.sh <<'EOF'\ngit add -A\nEOF",
                # A value-taking cargo option takes its value, even one spelled like a subcommand.
-               "cargo -C test build | head", "cargo --color test build | head", "cargo -j t build | head"]
+               "cargo -C test build | head", "cargo --color test build | head", "cargo -j t build | head",
+               # A sed or awk that reads to the end, a q inside a substitution, an exit in END or in a string.
+               "cargo test | sed -n '/test result/p'", "cargo test | sed 's/q/x/'", "cargo test | sed -e 's;a;q;g'",
+               "cargo test 2>&1 | sed -n '1,20p'", "cargo test | sed y/q/Q/", "cargo test | sed '/quit/d'",
+               "cargo test | sed 'a quit'", "cargo test | sed -f /tmp/s.sed", "cargo test | sed 's/x/y/w /tmp/q'",
+               "git log | sed 5q", "cargo build | sed 5q", "cargo test | awk '/FAILED/'",
+               "cargo test | awk '{n++} END {print n; exit n == 0}'", "cargo test | awk '/x/ {print \"exit\"}'",
+               "cargo test | awk -f /tmp/p.awk", "cargo test | awk '{exits++}'", "git log | awk 'NR>5{exit}'",
+               "cargo test | sed 's/a;q/b/'", "cargo test | sed '/a;q/d'", "cargo test | sed '\\;q;d'",
+               "cargo test | awk '/#/ {print}'", "cargo test | awk '{ x = a / 2 } { print } # exit'",
+               "x=\"$(cargo test | awk 'END{exit}')\"", "cargo test | LC_ALL=C sed -n '/x/p'",
+               "cargo test | stdbuf -oL tail", "cargo test | env grep ok", "git log | stdbuf -oL head",
+               "cargo test | awk '{print /#/}'", "cargo test | env -u FOO tail", "cargo test | stdbuf -o L tail",
+               "cargo test | time tail", "cargo test | awk '{ y = prints / 2 } { print } # exit'"]
     for cmd in refused:
         assert verdict(cmd), f"should block: {cmd}"
     for cmd in allowed:
@@ -782,8 +845,10 @@ def cut_run_self_test() -> None:
 # crates of different branches, and a build went falsely green. A target directory (`CARGO_TARGET_DIR=` or
 # `CARGO_BUILD_TARGET_DIR=`, also exported or under `env`, cargo's `--target-dir`, or `--config build.target-dir=`)
 # passes when it is the worktree's own: relative (inside the directory the command runs in), `$PWD`-based, or, once
-# made absolute and normalised, with the worktree's folder (`git rev-parse --show-toplevel` of `cwd`) as one of its
-# path parts (`<worktree>/target`, `/tmp/g348b/target`). A relative or `$PWD`-based value with a `..` part can leave
+# made absolute and normalised, with the worktree's folder (`git rev-parse --show-toplevel` of `cwd`, or of the
+# directory a `cd` earlier in the command moved to, #888: `value_worktree`) as one of its path parts
+# (`<worktree>/target`, `/tmp/g348b/target`). After a `cd` into no repository, or one that cannot be resolved, an
+# absolute value is refused. A relative or `$PWD`-based value with a `..` part can leave
 # the worktree, so it is refused; any other path is the same from every worktree and is refused, and so is one written
 # with another variable unless the worktree's folder is one of its parts (it cannot be resolved here). An unquoted value
 # reads through a `$(...)`; after the `$PWD` or `$(pwd)` part no other `$` or bracket may follow, and a relative value
@@ -805,38 +870,39 @@ def worktree_root(cwd: str | None) -> Path:
     return Path(top or here)
 
 
-def target_dirs(command: str) -> list[str]:
-    """The target directory values `command` sets, outside quoted text and comments."""
+def target_dirs(command: str) -> list[tuple[str, int]]:
+    """The target directory values `command` sets, outside quoted text and comments, each with where it stands."""
     quoted = [(start, end) for start, end, _ in quote_spans(command)]
     values = []
     for found in TARGET_DIR.finditer(command):
         if not any(a < found.start() < b for a, b in quoted):
-            values.append(next((g for g in found.groups() if g is not None), ""))
+            values.append((next((g for g in found.groups() if g is not None), ""), found.start()))
     for found in CONFIG_ARG.finditer(command):
         if any(a < found.start() < b for a, b in quoted):
             continue
         arg = found[1].replace('\\"', '"') if found[1] is not None else found[2] if found[2] is not None else found[3]
         setting = CONFIG_TARGET_DIR.fullmatch(arg)
         if setting:
-            values.append(next((g for g in setting.groups() if g is not None), ""))
+            values.append((next((g for g in setting.groups() if g is not None), ""), found.start()))
     return values
 
 
 def target_dir_reason(command: str, cwd: str | None) -> str | None:
-    for value in target_dirs(command):
+    for value, at in target_dirs(command):
         if not value:
             continue
         pwd = re.match(r"\$(?:\{PWD\}|PWD(?![\w])|\(pwd\))", value)
+        root = value_worktree(command, at, cwd)
         if pwd or not value.startswith(("/", "~", "$")):
             rest = value[pwd.end() if pwd else 0:]
             if ".." not in re.split(r"/+", rest) and not re.search(r"[$()`]" if pwd else r"\$\(|`", rest):
                 continue  # inside the directory the command runs in
-        elif worktree_root(cwd).name in Path(os.path.normpath(os.path.expanduser(value))).parts:
+        elif root is not None and root.name in Path(os.path.normpath(os.path.expanduser(value))).parts:
             continue
-        root = worktree_root(cwd)
+        mine = f"a path with {root.name} as one of its parts" if root is not None else "a path inside it"
         return (f"a Cargo target directory shared across worktrees ({value}) mixes the workspace crates of their "
-                f"branches and can build falsely green: use the worktree's own (under it, relative without `..`, or a "
-                f"path with {root.name} as one of its parts)")
+                f"branches and can build falsely green: use the worktree's own (under it, relative without `..`, or "
+                f"{mine})")
     return None
 
 
@@ -895,6 +961,473 @@ def target_dir_self_test() -> None:
         plain.mkdir()
         assert verdict(f"CARGO_TARGET_DIR={plain}/t cargo build", str(plain)) is None
         assert verdict("CARGO_TARGET_DIR=/tmp/t cargo build", str(plain))
+        # #888: a `cd` earlier in the command moves the worktree; a subshell's `cd` ends with it; after a `cd` that
+        # leaves every repository, or cannot be resolved, an absolute value is refused.
+        assert verdict(f"cd {here} && CARGO_TARGET_DIR={here}/target cargo test -p x", str(short)) is None
+        assert verdict(f"cd {here}; cargo build --target-dir {here}/t", str(short)) is None
+        assert verdict(f"cd {here}/sub && CARGO_TARGET_DIR={here}/target cargo build", str(short)) is None
+        assert verdict(f"cd {here} && CARGO_TARGET_DIR={tmp}/other/target cargo test", str(short))
+        assert verdict(f"cd {short} && CARGO_TARGET_DIR={here}/target cargo build", here)
+        assert verdict(f"(cd {here}) && CARGO_TARGET_DIR={here}/target cargo build", str(short))
+        assert verdict(f"cd {plain} && CARGO_TARGET_DIR={plain}/t cargo build", here)
+        assert verdict(f'cd "$X" && CARGO_TARGET_DIR={here}/target cargo build', here)
+        assert verdict(f'cd "$X" && CARGO_TARGET_DIR=target cargo build', here) is None
+        assert verdict(f"cd {here} && CARGO_TARGET_DIR=target cargo build", str(short)) is None
+        assert verdict(f"cd {short} && cd {here} && CARGO_TARGET_DIR={here}/target cargo build", str(short)) is None
+        assert verdict(f"CARGO_TARGET_DIR={here}/target cargo build && cd {short}", here) is None
+        # Quotes the reader cannot close before the value: the directory is unknown, so an absolute value is refused.
+        assert verdict(f"echo $'a\\'b'; cd {short} && CARGO_TARGET_DIR={here}/target cargo build", here)
+
+# ── The cargo lock around more than one package | #884 ──
+# One builder's five-package test run held /tmp/zn-cargo.lock for 40 minutes while pre-push hooks timed out behind it,
+# so each package takes the lock in its own command. A command under `flock /tmp/zn-cargo.lock` (any flock options,
+# also as `-c 'script'`) is read through `timeout`, `env` and other prefixes, `bash -c`, `sh -c`, `eval` and a shell's
+# heredoc: all the cargo build, test, clippy, check, bench, doc, fix and llvm-cov runs held by that one lock may name one package
+# together.
+# `--workspace`, `--all`, a package glob, or no `-p` at the workspace root counts as every package. `git push` takes the
+# lock itself (`.githooks/pre-push` refuses it around flock). Not covered: the descriptor form (`flock 9` inside
+# `( ... ) 9>/tmp/zn-cargo.lock`), a lock path held in a variable, a loop over packages inside one held script and a
+# script file run under the lock (`flock ... ./x.sh`, `bash script.sh`).
+CARGO_LOCK = "/tmp/zn-cargo.lock"
+CARGO_LOCK_FIX = ("the cargo lock held around more than one package makes every other builder and the pre-push hook "
+                  f"wait: take {CARGO_LOCK} per package, one command each (flock {CARGO_LOCK} cargo test -p <crate>), "
+                  "and test only what the change touches")
+EVERY_PACKAGE = "every package"
+LOCKED_SUBCOMMANDS = {"build", "b", "test", "t", "clippy", "check", "c", "bench", "nextest", "doc", "d", "fix",
+                      "llvm-cov"}
+
+
+def shell_calls(script: str, cwd: str) -> list[tuple[list[str], str | None]]:
+    """Each simple command of `script` with the directory it runs in (None after a `cd` that cannot be resolved).
+    Raises ValueError when the quotes do not close."""
+    for start, end, kind in reversed(quote_spans(script)):
+        if kind == "#":
+            script = script[:start] + script[end:]
+    lexer = shlex.shlex(script.replace("\\\n", " ").replace("\n", " ; "), posix=True, punctuation_chars=";&|()<>")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    calls: list[tuple[list[str], str | None]] = []
+    words: list[str] = []
+    here: str | None = cwd
+    outer: list[str | None] = []
+    substitutions, skip = 0, False
+
+    def end_call() -> None:
+        nonlocal here, words
+        if words[:1] == ["cd"]:
+            target = os.path.expanduser(words[-1])
+            here = None if len(words) != 2 or "$" in target or here is None else os.path.join(here, target)
+        elif words:
+            calls.append((words, here))
+        words = []
+
+    for token in lexer:
+        if substitutions:
+            substitutions += token.count("(") - token.count(")")
+        elif set(token) <= set(";&|()<>") and ("<" in token or ">" in token):
+            skip = True  # a redirection: its target is no argument
+            if words and words[-1].isdigit():
+                words.pop()  # `2>/dev/null`: the descriptor is no argument either
+        elif token.startswith("(") and words and words[-1].endswith("$"):
+            substitutions = token.count("(") - token.count(")")  # `-j $(nproc)` does not end the command
+        elif set(token) <= set(";&|()"):
+            end_call()
+            for char in token:
+                if char == "(":
+                    outer.append(here)
+                elif char == ")" and outer:
+                    here = outer.pop()
+        elif skip:
+            skip = False
+        else:
+            words.append(token)
+    end_call()
+    return calls
+
+
+def lock_command(words: list[str]) -> list[str] | None:
+    """The words `flock` runs while holding the cargo lock (`-c script` kept as such), or None."""
+    at = next((i for i, word in enumerate(words) if os.path.basename(word) == "flock"), None)
+    if at is None:
+        return None
+    script: list[str] = []
+    i = at + 1
+    while i < len(words) and words[i].startswith("-"):
+        if words[i] in ("-c", "--command"):
+            script = words[i:i + 2]
+            i += 2
+        elif re.fullmatch(r"-[a-zA-Z]*[wE]|--(?:wait|timeout|conflict-exit-code)", words[i]):
+            i += 2
+        else:
+            i += 1
+    if i >= len(words) or os.path.normpath(words[i]) != CARGO_LOCK:
+        return None
+    return script + words[i + 1:]
+
+
+def member_of(folder: str | None) -> str:
+    """The package cargo picks in `folder` with no `-p`: EVERY_PACKAGE at the workspace root or when unknown."""
+    if folder is None:
+        return EVERY_PACKAGE
+    start = Path(os.path.normpath(folder))
+    for place in (start, *start.parents):
+        try:
+            text = (place / "Cargo.toml").read_text()
+        except OSError:
+            continue
+        name = re.search(r'^name\s*=\s*"([^"]+)"', text, re.M)
+        return EVERY_PACKAGE if re.search(r"^\[workspace\]", text, re.M) or not name else name[1]
+    return EVERY_PACKAGE
+
+
+def cargo_packages(args: list[str], here: str | None) -> set[str]:
+    """The packages the cargo call with `args` builds; empty when its subcommand is not in LOCKED_SUBCOMMANDS."""
+    i = 0
+    while i < len(args) and args[i].startswith(("-", "+")):
+        if args[i] == "-C" and i + 1 < len(args) and here is not None:
+            here = os.path.join(here, args[i + 1])
+        i += 2 if args[i] in ("-C", "-Z", "-j", "--color", "--config", "--jobs") else 1
+    if i >= len(args) or args[i] not in LOCKED_SUBCOMMANDS:
+        return set()
+    packages: set[str] = set()
+    rest = iter(args[i + 1:])
+    for arg in rest:
+        if arg == "--":
+            break
+        short = re.fullmatch(r"-[qvr]*p=?(.*)", arg)
+        if arg in ("--workspace", "--all"):
+            return {EVERY_PACKAGE}
+        if arg == "--package" or (short and not short[1]):
+            packages.add(next(rest, EVERY_PACKAGE))
+        elif short or arg.startswith("--package="):
+            packages.add(short[1] if short else arg.partition("=")[2])
+        elif arg == "--manifest-path" or arg.startswith("--manifest-path="):
+            path = arg.partition("=")[2] or next(rest, "")
+            here = None if here is None or "$" in path else os.path.dirname(os.path.join(here, path))
+    if any(set("*?[") & set(name) for name in packages):
+        return {EVERY_PACKAGE}
+    return packages or {member_of(here)}
+
+
+def held_packages(words: list[str], here: str | None) -> set[str]:
+    """The packages built by `words`, one command that runs under the lock."""
+    for i, word in enumerate(words):
+        name = os.path.basename(word)
+        script = None
+        if word in ("-c", "--command") and i == 0:
+            script = " ".join(words[1:2])
+        elif name in ("bash", "sh", "zsh", "dash"):
+            flag = next((j for j in range(i + 1, len(words)) if re.fullmatch(r"-[a-zA-Z]*c", words[j])), None)
+            script = None if flag is None else " ".join(words[flag + 1:flag + 2])
+        elif word == "eval":
+            script = " ".join(words[i + 1:])
+        elif name == "cargo":
+            return cargo_packages(words[i + 1:], here)
+        if script is not None:
+            return script_packages(script, here)
+    return set()
+
+
+def script_packages(script: str, here: str | None) -> set[str]:
+    """The packages built by a script that runs under the lock as a whole."""
+    found: set[str] = set()
+    for words, folder in shell_calls(script, here or "/"):
+        found |= held_packages(words, None if here is None else folder)
+    return found
+
+
+def too_many(packages: set[str]) -> bool:
+    return EVERY_PACKAGE in packages or len(packages) > 1
+
+
+def cargo_lock_reason(command: str, cwd: str | None) -> str | None:
+    if "flock" not in command or os.path.basename(CARGO_LOCK) not in command:
+        return None
+    try:
+        for words, here in shell_calls(command, cwd or os.getcwd()):
+            held = lock_command(words)
+            if held is not None and too_many(held_packages(held, here)):
+                return CARGO_LOCK_FIX
+    except ValueError:
+        return f"a command around {CARGO_LOCK} whose quotes cannot be read cannot be checked: simplify its quoting"
+    return None
+
+
+def heredoc_lock_reason(line: str, body: str, cwd: str | None) -> str | None:
+    """`flock <lock> bash <<EOF`: the whole body of a shell's heredoc runs under the lock."""
+    try:
+        for words, here in shell_calls(line, cwd or os.getcwd()):
+            if lock_command(words) is not None and too_many(script_packages(body, here)):
+                return CARGO_LOCK_FIX
+    except ValueError:
+        return None
+    return None
+
+
+def cargo_lock_self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp, "ws")
+        for name, text in ((".", '[package]\nname = "root"\n[workspace]\n'), ("a", '[package]\nname = "zn-a"\n'),
+                           ("b", '[package]\nname = "zn-b"\n'), ("docs", None)):
+            (root / name).mkdir(parents=True, exist_ok=True)
+            if text:
+                (root / name / "Cargo.toml").write_text(text)
+        here = str(root)
+        lock = f"flock {CARGO_LOCK}"
+        two = "cargo test -p zn-a -p zn-b"
+        refused = [
+            f"{lock} {two}", f"{lock} cargo build -p zn-a --package zn-b", f"{lock} cargo clippy -pzn-a -pzn-b",
+            f"{lock} cargo check --package=zn-a --package=zn-b", f"{lock} cargo bench -p=zn-a -qp zn-b",
+            f"{lock} cargo test --workspace", f"{lock} cargo clippy --all --all-targets", f"{lock} cargo test",
+            f"{lock} cargo test -p 'zn-*'", f"{lock} cargo nextest run", f"{lock} cargo t --no-fail-fast",
+            f"{lock} cargo +nightly -q test", f"{lock} cargo -j 2 clippy --all-targets -- -D warnings",
+            f"{lock} timeout 900 {two}", f"{lock} env A=b {two}", f"{lock} nice -n 5 {two}",
+            f"flock -w 600 -E 75 {CARGO_LOCK} {two}", f"flock -n --timeout=5 {CARGO_LOCK} {two}",
+            f"/usr/bin/flock -x {CARGO_LOCK} {two}", f"timeout 900 {lock} {two}", f"A=b {lock} {two}",
+            f"{lock} -c '{two}'", f"flock -c '{two}' {CARGO_LOCK}", f"{lock} bash -c '{two}'",
+            f"{lock} sh -lc 'cargo test --workspace'", f"{lock} eval '{two}'", f"bash -c '{lock} {two}'",
+            f"bash -c \"{lock} cargo test\"", f"eval '{lock} {two}'", f"eval \"{lock} {two}\"",
+            f"{lock} \\\n {two}", f"{lock} cargo test \\\n -p zn-a \\\n -p zn-b", f"echo ok\n{lock} {two}",
+            f"# it's slow\n{lock} {two}", f"x=$({lock} {two})", f'x="$({lock} {two})"',
+            f"{lock} {two} 2>&1 | tail", f"{lock} cargo test -j $(nproc) -p zn-a -p zn-b",
+            f"{lock} cargo test 2>&1 -p zn-a -p zn-b",
+            # One lock around several runs of different packages.
+            f"{lock} bash -c 'cargo test -p zn-a && cargo test -p zn-b'",
+            f"{lock} sh -c 'cargo test -p zn-a\ncargo test -p zn-b'",
+            f"{lock} bash -c 'cd a && cargo test && cd ../b && cargo test'",
+            f"{lock} bash <<EOF\ncargo test -p zn-a\ncargo test -p zn-b\nEOF",
+            f"bash <<EOF\n{lock} {two}\nEOF",
+            # The workspace root, reached in other ways.
+            f"cd docs && {lock} cargo test", f"cd a && {lock} cargo test --manifest-path ../Cargo.toml",
+            f"(cd a && ls); {lock} cargo test", f'cd "$X" && {lock} cargo test',
+            f'cd a && cd "$X" && {lock} cargo test', f'cd "$X" && cd a && {lock} cargo test',
+            f"cd a && {lock} cargo test --all", f'cd a && {lock} cargo test --manifest-path "$X/Cargo.toml"',
+            f"{lock} --command '{two}'", f"flock --command '{two}' {CARGO_LOCK}", f"{lock} cargo b --workspace",
+            f"{lock} cargo c", f"{lock} cargo check", f"{lock} cargo bench", f"{lock} cargo build",
+            f"{lock} cargo doc", f"{lock} cargo d", f"{lock} cargo fix", f"{lock} cargo llvm-cov",
+        ]
+        allowed = [
+            f"{lock} cargo test -p zn-a", f"{lock} cargo clippy -p zn-a --all-targets --all-features -- -D warnings",
+            f"{lock} timeout 900 env A=b cargo +nightly test --package=zn-a", f"flock -w 600 {CARGO_LOCK} cargo b -pzn-a",
+            f"{lock} cargo test -p zn-a -- -p x --workspace", f"{lock} cargo test -p zn-a 2>&1 | tail",
+            f"{lock} cargo test -p zn-a && {lock} cargo test -p zn-b", f"{lock} cargo test -p zn-a; cargo test -p zn-b",
+            f"{lock} bash -c 'cargo clippy -p zn-a && cargo test -p zn-a'", f"bash -c '{lock} cargo test -p zn-a'",
+            f"eval '{lock} cargo test -p zn-a'", f"{lock} \\\n cargo test -p zn-a",
+            f"cd a && {lock} cargo test", f"cd a && {lock} bash -c 'cargo clippy -p zn-a && cargo test'",
+            f"{lock} cargo test --manifest-path a/Cargo.toml", f"{lock} cargo -C a test",
+            f"{lock} cargo fmt --all --check", f"{lock} cargo metadata", f"{lock} python3 tools/bench.py check",
+            f"flock /tmp/other.lock {two}", two, "cargo test --workspace", "git push -u origin fix/x",
+            f"git commit -m '{lock} {two}'", f"cargo test # {lock} {two}",
+            f"cat <<'EOF'\n{lock} {two}\nEOF",
+            f"{lock} cargo test -j $(nproc) -p zn-a", f"cd a 2>/dev/null && {lock} cargo test",
+            f"{lock} cargo doc -p zn-a", f"{lock} cargo llvm-cov -p zn-a",
+        ]
+        for cmd in refused:
+            assert verdict(cmd, here), f"should block: {cmd}"
+        for cmd in allowed:
+            assert verdict(cmd, here) is None, f"should allow: {cmd} ({verdict(cmd, here)})"
+        assert verdict(f"{lock} cargo test", str(root / "a")) is None
+        assert verdict(f"{lock} {two}", here) == CARGO_LOCK_FIX
+
+
+# ── A sed or awk that stops reading (#272 review 2026-12-28b): read by `cut_run_reason` ──
+
+# A quoted span left as a marker by `blank_quoted(text, kept)`: its index in `kept`.
+QUOTE_MARK = re.compile("'\x01(\\d+)\x01'")
+
+
+def program_stops(stage: str, kept: list[str]) -> bool:
+    """Whether the pipeline stage `stage` is a `sed` whose script quits (`q`, `Q`) or an `awk` whose program calls
+    `exit` outside `END`: either stops reading its input. A script from a file (`-f`) cannot be read: it passes."""
+    stage = re.sub(WRAPPERS, "", stage, count=1)
+    words = [QUOTE_MARK.sub(lambda m: kept[int(m[1])] if int(m[1]) < len(kept) else "", w) for w in stage.split()]
+    if not words:
+        return False
+    name = os.path.basename(words[0])
+    if name == "sed":
+        return any(sed_quits(script) for script in program_texts(words[1:], "e", "fl", ("--expression",)))
+    if name in ("awk", "gawk", "mawk", "nawk"):
+        return any(awk_exits(program) for program in program_texts(words[1:], "e", "fvF", ("--source",)))
+    return False
+
+
+def program_texts(args: list[str], script_flags: str, value_flags: str, script_options: tuple[str, ...]) -> list[str]:
+    """The scripts a `sed` or `awk` call runs: each `-e` (or a long `script_options` form), else its first operand;
+    none when one comes from a file (`-f`, `--file`), which cannot be read here."""
+    scripts: list[str] = []
+    operands: list[str] = []
+    from_file = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            operands += args[i + 1:]
+            break
+        if arg.startswith("--"):
+            option, eq, value = arg.partition("=")
+            takes = option in script_options or option in ("--file", "--line-length", "--assign", "--field-separator")
+            if takes and not eq:
+                i += 1
+                value = args[i] if i < len(args) else ""
+            if option in script_options:
+                scripts.append(value)
+            from_file |= option == "--file"
+        elif arg.startswith("-") and len(arg) > 1:
+            for j, flag in enumerate(arg[1:], start=1):
+                if flag in script_flags or flag in value_flags:
+                    value = arg[j + 1:]
+                    if not value:
+                        i += 1
+                        value = args[i] if i < len(args) else ""
+                    if flag in script_flags:
+                        scripts.append(value)
+                    from_file |= flag == "f"
+                    break
+                if flag == "i":
+                    break
+        else:
+            operands.append(arg)
+        i += 1
+    if from_file:
+        return []
+    return scripts or operands[:1]
+
+
+def sed_quits(script: str) -> bool:
+    """Whether a sed script holds a `q` or `Q` command, read command by command past each address, so a `q` inside
+    an address, a substitution, a `y` or the text of `a`, `i` or `c` is not one."""
+    n = len(script)
+
+    def delimited(i: int, close: str) -> int:
+        while i < n and script[i] != close:
+            i += 2 if script[i] == "\\" else 1
+        return i + 1
+
+    def address(i: int) -> int:
+        if i < n and (script[i].isdigit() or script[i] in "+~"):
+            i += 1
+            while i < n and (script[i].isdigit() or script[i] == "~"):
+                i += 1
+        elif i < n and script[i] == "$":
+            i += 1
+        elif i < n and script[i] == "/":
+            i = delimited(i + 1, "/")
+        elif i + 1 < n and script[i] == "\\":
+            i = delimited(i + 2, script[i + 1])
+        while i < n and script[i] in "IM":
+            i += 1
+        return i
+
+    def to_end(i: int, stops: str) -> int:
+        while i < n and script[i] not in stops:
+            i += 1
+        return i
+
+    i = 0
+    while i < n:
+        if script[i] in " \t\n;{}!":
+            i += 1
+            continue
+        i = address(i)
+        while i < n and script[i] in " \t":
+            i += 1
+        if i < n and script[i] == ",":
+            i = address(i + 1)
+        while i < n and script[i] in " \t!":
+            i += 1
+        if i >= n:
+            break
+        command = script[i]
+        i += 1
+        if command in "qQ":
+            return True
+        if command in "sy" and i < n:
+            i = delimited(delimited(i + 1, script[i]), script[i])
+            i = to_end(i, ";\n}")
+        elif command in "aicrRwWe#":
+            i = to_end(i, "\n")
+        elif command not in "{}":
+            i = to_end(i, ";\n}")
+    return False
+
+
+def awk_exits(program: str) -> bool:
+    """Whether an awk program calls `exit` outside its `END` blocks (strings, regex literals and comments read as
+    nothing)."""
+    text = awk_code(program)
+    for end in reversed(list(re.finditer(r"\bEND\s*\{", text))):
+        depth, j = 1, end.end()
+        while j < len(text) and depth:
+            depth += {"{": 1, "}": -1}.get(text[j], 0)
+            j += 1
+        text = text[:end.start()] + " " + text[j:]
+    return re.search(r"\bexit\b", text) is not None
+
+
+# ── awk's strings, regex literals and comments (rv899: a `#` inside `/.../` is no comment) ──
+
+# The awk words after which a `/` starts a regex literal, not a division (review of #901).
+AWK_OPERAND_WORDS = frozenset(("print", "printf", "return", "in"))
+
+def awk_code(program: str) -> str:
+    """`program` with its strings, regex literals and comments blanked. A `/` opens a regex where an operand may
+    start (at the start, after a newline, after one of `(,~!{};&|=?:` or after the word `print`, `printf`, `return`
+    or `in`), and is a division elsewhere."""
+    out: list[str] = []
+    n, i, prev, word = len(program), 0, "", ""
+    while i < n:
+        char = program[i]
+        operand = prev == "" or prev in "(,~!{};&|=?:\n" or word in AWK_OPERAND_WORDS
+        if char == '"' or (char == "/" and operand):
+            j = i + 1
+            while j < n and program[j] not in (char, "\n"):
+                j += 2 if program[j] == "\\" else 1
+            out.append(" ")
+            i, prev, word = j + 1, char, ""
+        elif char == "#":
+            j = program.find("\n", i)
+            i = n if j < 0 else j
+        else:
+            if char.isalnum() or char == "_":
+                word = word + char if out and (out[-1].isalnum() or out[-1] == "_") else char
+            elif not char.isspace() or char == "\n":
+                word = ""
+            out.append(char)
+            if not char.isspace() or char == "\n":
+                prev = char
+            i += 1
+    return "".join(out)
+
+
+
+# ── The worktree a target directory is set in follows `cd` | #888 ──
+
+def git_top(here: str) -> Path | None:
+    """The top level of the git worktree `here` is in, or None outside every repository."""
+    try:
+        top = subprocess.run(["git", "-C", here, "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                             check=False, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        top = ""
+    return Path(top) if top else None
+
+
+def value_worktree(command: str, at: int, cwd: str | None) -> Path | None:
+    """The worktree of the command that sets the target directory standing at `at` in `command`: the directory it runs
+    in follows every `cd` before it, as the cargo lock rule reads them (`shell_calls`; a subshell's `cd` ends with the
+    subshell). Without a `cd` it is `worktree_root(cwd)`; after one, git's top level of the new directory, and None
+    when that is in no repository, the `cd` cannot be resolved (`cd "$X"`) or the quotes before the value cannot be
+    read, so an absolute value is refused."""
+    start = cwd or os.getcwd()
+    try:
+        calls = shell_calls(command[:at] + " ; true", start)
+    except ValueError:
+        return None
+    here = calls[-1][1] if calls else start
+    if here is None:
+        return None
+    return worktree_root(here) if os.path.normpath(here) == os.path.normpath(start) else git_top(here)
+
 
 if __name__ == "__main__":
     sys.exit(main())

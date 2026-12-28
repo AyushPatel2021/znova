@@ -162,6 +162,8 @@ pub struct Job {
     acting: Option<Acting>,
     /// When this attempt ends ([`Job::deadline`]).
     deadline: Instant,
+    /// How long ago the job was enqueued, at its lease ([`Job::age`]).
+    age: Duration,
 }
 
 /// Never prints the payload (it may carry user data or secrets), rules 11 and 19.
@@ -189,6 +191,7 @@ impl std::fmt::Debug for Job {
             .field("max_attempts", &self.max_attempts)
             .field("acting", &self.acting)
             .field("deadline", &self.deadline)
+            .field("age", &self.age)
             .finish_non_exhaustive()
     }
 }
@@ -239,6 +242,7 @@ impl Job {
             max_attempts: row.max_attempts,
             acting: None,
             deadline,
+            age: row.age,
         })
     }
 
@@ -247,6 +251,13 @@ impl Job {
     #[must_use]
     pub fn deadline(&self) -> Instant {
         self.deadline
+    }
+
+    /// How long ago the job was enqueued, at its lease, by the database clock: a handler that keeps
+    /// waiting ([`crate::Failure::Later`]) holds its own deadline against it (#833).
+    #[must_use]
+    pub fn age(&self) -> Duration {
+        self.age
     }
 }
 
@@ -373,6 +384,7 @@ mod tests {
             max_attempts: 5,
             token: "t".into(),
             waited: std::time::Duration::ZERO,
+            age: std::time::Duration::from_secs(90),
         }
     }
 
@@ -389,8 +401,8 @@ mod tests {
         assert_eq!(run_as(Some(4), Some("sales:manager")), None);
         let job = Job::of(t, &leased(None, None), Instant::now());
         assert_eq!(
-            job.map(|j| (j.id, j.tenant, j.attempt, j.max_attempts)),
-            Some((7, t, 2, 5))
+            job.map(|j| (j.id, j.tenant, j.attempt, j.max_attempts, j.age())),
+            Some((7, t, 2, 5, Duration::from_secs(90)))
         );
     }
 

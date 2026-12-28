@@ -46,6 +46,7 @@ async fn migrated() -> Result<(TestDb, Migrator)> {
         ops: [
             control::release_tables()?,
             control::migrator::release_numbered_column()?,
+            control::migrator::release_sync_column()?,
         ]
         .concat(),
     })
@@ -183,8 +184,7 @@ async fn the_mark_caps_the_trust_and_a_lowered_wait_keeps_the_one_before_as_the_
 
     let id = m
         .insert_release_marked(
-            ReleasePhase::Expanding,
-            "sha",
+            (ReleasePhase::Expanding, "sha", "key"),
             serde_json::json!({}),
             30_000,
         )

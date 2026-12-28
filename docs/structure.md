@@ -127,7 +127,8 @@ znova/
                                   decisions 7.8 "As built, step 3b"); gapless numbering on the
                                   write paths (`records/sequence.rs`, the draw and the
                                   `sequence.explicit` record in `records/key.rs`' commit, decisions
-                                  7.17), `tests/sequence.rs`; caller checks on the write path
+                                  7.17, the draws' meter `SequenceMeter` read by `metrics.rs`
+                                  `Sequences`), `tests/sequence.rs`; caller checks on the write path
                                   (`records/callers.rs`: which checks a written row runs, judged in
                                   the write's transaction, `422 ZN-H950`; decisions 2.2), unit tests
                                   in `records/callers/tests.rs`, live in `tests/callers.rs`;
@@ -349,12 +350,30 @@ znova/
                                   renderer, the draw, the date fills, `Numbering` with a
                                   create's numbering and its `sequence.explicit` record;
                                   decisions 7.17), unit tests in `sequence/tests.rs`, live in
-                                  `tests/sequence.rs`; `cascade` (the delete jobs' tables
+                                  `tests/sequence.rs`, the render benches `benches/sequence_draw.rs`,
+                                  `benches/sequence_draw_page.rs` and `benches/sequence_format.rs`
+                                  (#557); `cascade` (the delete jobs' tables
                                   `zn_cascade` and `zn_cascade_work`, migration
                                   `sql-0011-cascade`, the checks `frozen_row`, `free_row`,
                                   `frozen_targets` and `free_targets` every write composes in;
-                                  decisions 2.2 "Deletes too big for one request"), unit tests
-                                  in `cascade/tests.rs`, live in zn-server's `tests/cascade.rs`;
+                                  decisions 2.2 "Deletes too big for one request"; the
+                                  check-pass values' encoding `encode`, `vals` and the hiding
+                                  states `HIDING` in `cascade/encode.rs` and `cascade.rs`; the
+                                  job terms, `overlay_select` and `Tx::overlay_select` in
+                                  `render/cascade.rs`, decisions 2.2 "The query model of the
+                                  delete job"), unit tests in `cascade/tests.rs`,
+                                  `cascade/encode/tests.rs` and `render/cascade/tests.rs`, live
+                                  in zn-sql's own `tests/cascade.rs` and zn-server's
+                                  `tests/cascade.rs`; the delete job's statements (decisions 2.2
+                                  "The delete job's statements (part 3b step 5a)"): the typed
+                                  cursor `cascade/cursor.rs`, the start `cascade/start.rs`, the
+                                  edge gate `cascade/edges.rs`, a page's statements
+                                  `cascade/job.rs`, the route's read `cascade/route.rs`, migration
+                                  `sql-0023-cascade-walk` (`walk_migrations`), unit tests in
+                                  `cascade/cursor/tests.rs` and `cascade/job/tests.rs`, live in
+                                  `tests/cascade_job.rs`; the held queue guards
+                                  `queue/held.rs` (`release_held`, `lease_held`,
+                                  `ENQUEUE_COLUMNS`);
                                   `principal` (the principal read: a
                                   session or a user with its companies and roles in one
                                   statement, `Db::principal`, text in `render/principal.rs`,
@@ -476,7 +495,9 @@ znova/
                                   `spec/vectors/formula.json`; the bench `benches/currency_cut.rs`
                                   (one record's cut to the currency); `tests/delta.rs` proves the delta
                                   equals a full recompute over 1,000 random child writes, with
-                                  currencies too
+                                  currencies too; `hide` (the hiding terms an outside write's loads
+                                  ride while a delete job deletes, `Loader::hidden`,
+                                  `Effects::meets_jobs`; decisions 2.2 part 3b)
     zn-jobs/                    ● background jobs and schedules: `enqueue` (idempotency keys), the
                                   `Worker` (lease with SKIP LOCKED, one transaction per job with its
                                   completion, retry with backoff, dead letter, timeout, panic left to
@@ -498,7 +519,10 @@ znova/
                                   `metrics.rs` (rule 20: outcomes, retries, run time, queue wait and
                                   module logic time per kind, a registry of the worker's own, the
                                   kind label capped with `other`; the queue depth;
-                                  `tests/metrics.rs`)
+                                  `tests/metrics.rs`); bulk jobs (`bulk.rs`: `BulkHandler`,
+                                  `Step`, `Pace`, pages committed one by one inside one lease;
+                                  `Handlers::with_bulk`; decisions 2.3 "Bulk jobs";
+                                  `tests/bulk.rs`)
     zn-egress/                  ● the only outbound network path: `Egress::send` to a `Destination`
                                   (`Public`: https only, DNS once, every answer checked against the
                                   blocked ranges in `ranges.rs`, pinned connect, certificate for the
@@ -1465,6 +1489,12 @@ kinds labelled by name, the rest other),
 ZN_JOBS_DEPTH_MS 15000 (1000..3600000; the
 queue depth read, one statement, jittered),
 ZN_JOBS_DEPTH_CAP 10000 (1..100000);
+a job page a delete job relies on, decisions
+2.2 part 3b: ZN_JOBS_RELIED_GIVE_UP_H 24
+(1..720; hours after its enqueue a page
+refused by ZN-H446 keeps waiting, 15 to
+45 s at a time, before it is buried;
+ZN-H519);
 reads, decisions 3 "No data caps":
 ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
 ZN_RELATED_PAGE_MAX 1000,
@@ -1488,6 +1518,15 @@ index range: the arms of an or times each
 arm's keyset split; 1 sends the nested form
 and no arms; decisions 3 "Keyset pages split
 by runs", 5 *One branch per rule*);
+ZN_GROUP_SCAN_ROWS 2000 (0..1000000; a
+group of a grouping no index leads with is
+read by the page's one partitioned scan while
+its count is at most this; above it, walked
+along the records' order when an index holds
+it whole (#881), else by its own lateral; 0
+walks (or reads by its lateral) every group
+first; out of range ZN-H733 inside ZN-H430;
+decisions 5 *A view's grouping*);
 writes, decisions 8 "Waves":
 ZN_LOCK_CAP 10000 (1 to 1000000; also cuts
 a write set's runs, decisions 2.3
@@ -1767,7 +1806,9 @@ when it lands): the job scanners' lane `ZN_JOBS_SCANNERS` 4 (2 to 256), `ZN_JOBS
 at most `ZN_FILES_SPOOL_TENANT_BYTES`), `ZN_EXPORT_MIN_READ_BYTES_PER_S` 4194304 (65536 to
 1073741824); the rows file's `ZN_IMPORT_ROWS_FILE_BYTES` 4294967296 (67108864 to 17592186044416); the import
 worker's `ZN_IMPORT_WORKER_WALL_S` 3600 (10 to 86400). The start checks between them answer `ZN-H648`. The other import and export settings are listed in
-decisions 3.1 "Limits".
+decisions 3.1 "Limits". The search and embedding settings are listed in decisions 7.21 part 12, with SE1's
+measured defaults and its new `ZN_LAUNCHER_RANK_ROWS` 1000 (100 to 100000), `ZN_SEARCH_PRESCAN_CANDIDATES` 400 (10 to
+10000) and `ZN_FIND_PRESCAN_ROWS` 1000000 (10000 to 1000000000); each search build pull request moves its own here.
 
 Test and bench settings (read only by tests, test helpers and the bench examples, never by a server or a CLI command
 in production; listed so every `ZN_*` name the code reads is documented, `check_code_settings`):
@@ -2135,8 +2176,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   It runs with the server flags of `dev/compose.yaml` (`pg_stat_statements` preloaded, which `answers.rs` reads).
   Its tests build in one step (`cargo test --frozen --no-run`, its JSON messages written to a file that names the
   test binaries; the run step fails unless their number is that of cargo metadata's test targets) and run in the next under their own 14-minute
-  `timeout-minutes`, inside the job's 26. There the built test binaries run in two groups at once, `zn-server` and
-  `zn-cli` against the rest (#563), one binary at a time per group, each group against its own Postgres (54318 and
+  `timeout-minutes`, inside the job's 26. There the built test binaries run in two groups at once, `zn-server`,
+  `zn-cli` and `zn-jobs` against the rest (#563; `zn-jobs` joined the first group to even the two, #272), one binary at a time per group, each group against its own Postgres (54318 and
   54319: tests change server-wide state), and `cargo clippy --all-targets -- -D warnings` runs as a third group
   beside them, so it stays in this required check and off the critical path; every line carries its group and
   a failed binary or clippy prints `FAILED:`. Doc tests run after, through cargo.
@@ -2157,9 +2198,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   warnings as errors and tests against Postgres 18, and, in its own job (`members`), checks each member's library
   alone (`cargo check -p <member> --lib`: features unify across the workspace build, so a crate that builds only
   beside others fails).
-- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify` and every
-  shortened form from `--no-v` (git accepts them; `--no-verbose` passes; a quoted whole option counts; an
-  alias's value is judged as the command it stands for), force, mirror and deleting pushes (`--delete`, `-d`, a
+- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all` (`./` and a quoted `.`, `./` or `*` too),
+  `--no-verify` and every shortened form from `--no-v` (git accepts them; `--no-verbose` passes; a quoted whole
+  option counts; an alias's value is judged as the command it stands for), force, mirror and deleting pushes (`--delete`, `-d`, a
   `:ref` refspec), another config file for git (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, a moved `HOME`, an
   `include.path`), `git
   stash` without `-m` (`pop`, `drop`, `clear` and `-u` included; `list`, `show` and `apply` pass: the stack is shared
@@ -2192,16 +2233,33 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   or after cargo's global options such as `-q`, `--locked` or `-j 2`, `cargo nextest`, `pnpm test`, `npm test`,
   `node --test`) piped, at any later stage of its pipeline (also across a line break after the pipe, and from
   inside a subshell or brace group piped on, at any depth, `{ cargo test; } | head`), into `head`, `grep -q`,
-  `grep -m`, `rg -q`, `rg -m` (or `--quiet`, `--silent`, `--max-count`) is refused, since the run stops at the
-  first lines and the pipeline exits 0 (`cut_run_reason`, on the command with quoted text blanked and on a command
-  substitution's text; a plain `grep`, `grep -c` or `tail` passes); and a target directory (`CARGO_TARGET_DIR=` or
+  `grep -m`, `rg -q`, `rg -m` (or `--quiet`, `--silent`, `--max-count`), a `sed` whose script holds a `q` or `Q`
+  command (read command by command past addresses, so a `q` inside an address, a substitution, a `y` or the text of
+  `a`, `i` or `c` is none) or an `awk` whose program calls `exit` outside its `END` blocks (strings, regex literals
+  and comments aside, a `/` read as a regex where an operand may start or after `print`, `printf`, `return` or
+  `in`), each also after assignments and wrappers (`LC_ALL=C`, `env` with `-u NAME`, `stdbuf` with `-o L`, `nice`,
+  `timeout`, `time`, `exec`, `command`, `nohup`, `unbuffer`), is refused, since the run stops
+  at the first lines and the pipeline exits 0 (`cut_run_reason` and `program_stops`, on the command with quoted text
+  blanked, a `sed` or `awk` program read back from its quotes, and on a command substitution's text, there too with
+  the program read back from its quotes; a plain `grep`, `grep -c`, `tail`, a `sed` or `awk` that reads to the end
+  or a script from a file (`-f`) passes); and a target directory (`CARGO_TARGET_DIR=` or
   `CARGO_BUILD_TARGET_DIR=`, also exported or under `env`, `--target-dir`, or `--config build.target-dir=`) is
   refused unless it is the worktree's own: relative or `$PWD`- or `$(pwd)`-based without a `..` part (nor another
   `$` or bracket after `$PWD` or `$(pwd)`, nor a command substitution in a relative one), or, made absolute and
   normalised, with the worktree's folder (`git rev-parse --show-toplevel` of the hook's `cwd`, also inside `bash
-  -c`, `eval` and a shell's heredoc) as one whole path part (`target_dir_reason`; one directory for several
-  worktrees mixed their branches' crates and built falsely green). A shell reading a heredoc is a whole word
+  -c`, `eval` and a shell's heredoc, or of the directory a `cd` earlier in the same command moved to, read as the
+  cargo lock rule reads it, a subshell's `cd` ending with it; #888) as one whole path part (`target_dir_reason`,
+  `value_worktree`; after a `cd` into no repository or one that cannot be resolved an absolute value is refused; one
+  directory for several worktrees mixed their branches' crates and built falsely green). A shell reading a heredoc is a whole word
   (`bash`, `/bin/sh`), never a file name ending in `.sh`, so a script written with `cat > s.sh <<'EOF'` is data.
+  The shared cargo lock (`cargo_lock_reason`, #884): `flock /tmp/zn-cargo.lock` (any flock options, also `-c`)
+  around a cargo build, test, clippy, check, bench, doc, fix or llvm-cov of more than one package is refused, so a
+  waiting push hook or builder gets the lock between packages: two or more `-p`/`--package`, `--workspace`, `--all`,
+  a package glob, or no `-p` at the workspace root (inside a member's folder that member is the one package). It
+  reads through `timeout`, `env` and other prefixes, `bash -c`, `sh -c`, `eval` and a shell's heredoc; all the runs
+  held by one lock count together. `git push` takes the lock itself. Not covered: the descriptor form (`flock 9`
+  inside `( ... ) 9>/tmp/zn-cargo.lock`), a lock path held in a variable, a loop over packages in one held script
+  and a script file run under the lock (`flock ... ./x.sh`, `bash script.sh`).
 - The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside
   the repo, where `rust-toolchain.toml` applies.
 - Rule 17 (CI): `zn_sql::meter` counts what each request sends and `zn_testkit::Budget` compares it

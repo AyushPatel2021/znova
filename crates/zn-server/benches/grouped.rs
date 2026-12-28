@@ -97,6 +97,7 @@ fn board() -> Result<GroupedRead, Box<dyn std::error::Error>> {
             ],
             cap: 20,
             names: vec![],
+            path: zn_sql::query::KeyPath::Index,
         },
     })
 }

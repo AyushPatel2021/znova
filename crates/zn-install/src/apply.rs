@@ -190,6 +190,9 @@ pub struct Gate {
     pub statement: zn_sql::partition::StatementLimit,
     /// How long the run waits for delete jobs (`ZN_INSTALL_CASCADE_WAIT_MS`, [`crate::CascadeWait`]).
     pub cascade_wait: Duration,
+    /// The key of the run's target (`crate::sync::key`), recorded on a release the run makes: a
+    /// tenant whose finished target holds it is not behind that release (#849).
+    pub sync_key: String,
 }
 
 /// The SHA-256 a human approves: of the expand script, a newline and the contract script.
@@ -340,6 +343,14 @@ pub(crate) async fn schema(
     }
     let (plan, sha, older_expanding, repeats) =
         planned(m, &r, (target, retired, app_role), gate, holds.known()).await?;
+    let pending = r
+        .settled
+        .as_ref()
+        .filter(|s| s.phase == ReleasePhase::Expanded);
+    // A run whose only change is its own work waits for the tenants behind the pending release,
+    // which its contract would refuse for before its walk could move them (#849).
+    let (plan, sha, mut listed) =
+        behind_first(holds.db(), (&r, target, gate), pending, (plan, sha)).await?;
     out.repeats = repeats;
     out.plan = plan.clone();
     out.plan_sha256.clone_from(&sha);
@@ -351,10 +362,6 @@ pub(crate) async fn schema(
     if changed {
         admit(m, &plan, &sha, dev, (newest, &r, &view), gate).await?;
     }
-    let pending = r
-        .settled
-        .as_ref()
-        .filter(|s| s.phase == ReleasePhase::Expanded);
     // Every held tenant holds back a contract, the ones outside a run for some tenants too (#672):
     // read only when this run would contract (the pending release's, or its own when asked).
     let contracts = (pending.is_some() && (changed || gate.contract)) || (changed && gate.contract);
@@ -374,6 +381,11 @@ pub(crate) async fn schema(
         && (changed || gate.contract)
         && !blocked
     {
+        // Never past a tenant that has not finished its data steps, in the run or not (#849).
+        // Only a new target runs the pending contract first; the installed target's own work
+        // (asked to contract) runs it because it was asked for.
+        let new_target = changed && state.target != target;
+        refuse_behind(holds, release.id, new_target, listed.take()).await?;
         let numbered = (r.numbered.before, r.numbered.settled);
         let previous = plan_recorded((&r.before, &state), numbered, app_role)?;
         if plan_sha256(&previous) != release.plan_sha256 {
@@ -412,10 +424,7 @@ pub(crate) async fn schema(
         // Recorded first, so a run that stops part way can only be resumed toward this target.
         // Marked in the same statement, so a run that stops right after resumes it as this
         // framework's own release.
-        None => m
-            .insert_release_marked(ReleasePhase::Expanding, &sha, next.to_json()?, view.own_ms)
-            .await
-            .map_err(InstallError::db("recording the schema release"))?,
+        None => record(m, (&sha, &gate.sync_key), next.to_json()?, view.own_ms).await?,
     };
     out.ran += expand(m, &plan, (id, &view), gate, edges, &mut out.cascade).await?;
     (out.release, out.numbered) = (Some(id), r.expanding.is_none() || r.numbered.expanding);
@@ -1186,7 +1195,9 @@ pub(crate) fn carry(approved: Option<&str>, full: &Plan, reduced: &Plan) -> Opti
 /// records no release and tries no build its rows refuse, and the repeats name the tenants to hold.
 /// With a tenant held for another reason the run plans without the builds whatever the count says,
 /// so the hold never refuses the run (`ZN-M091`) and the walk moves that tenant first; the next run
-/// builds. Otherwise the plan runs as it is when nothing repeats any more or a count failed
+/// builds (a warning names how many and the first of them). Once nothing repeats any more, a tenant
+/// behind the settled release is the schema half's to see ([`behind_first`]). Otherwise the plan
+/// runs as it is when nothing repeats any more or a count failed
 /// (logged; the build then finds out). A new target is never held back here: it records its
 /// release and tries the build once, as any run. The count is [`Migrator::numbered_duplicates`]:
 /// two round trips per page of 500 tenants and one to restore the session, per index counted.
@@ -1199,6 +1210,7 @@ async fn while_repeating(
 ) -> Result<(Plan, Option<Repeats>), InstallError> {
     // Only a settled release still expanded makes a hold refuse the run (`ZN-M091`, its contract
     // runs first); once it is contracted a new release's contract waits for the held tenant anyway.
+    let holding = held;
     let held = !held.is_empty()
         && r.settled
             .as_ref()
@@ -1238,7 +1250,15 @@ async fn while_repeating(
         }
     }
     // Held tenants never wait on a build that is the only change: the walk moves them first.
-    Ok(if held { (reduced, None) } else { (plan, None) })
+    if held {
+        tracing::warn!(
+            tenants = holding.len(),
+            first = ?first_ids(holding),
+            "tenants under a hold: the numbered fields' unique indexes wait, and no release is recorded"
+        );
+        return Ok((reduced, None));
+    }
+    Ok((plan, None))
 }
 
 /// The plan from the installed state toward `target` ([`plan_toward`]), without the numbered
@@ -1417,6 +1437,140 @@ async fn close_own(
             Err(e)
         }
     }
+}
+
+// ── a contract waits for every tenant of its release | #849 ──
+
+/// Refuses the contract of the pending `release` (asked for, or run first by a new target,
+/// `new_target`) while any tenant of the database has not finished its data steps: its finished
+/// target recorded before the release for another target, or none (`ZN-M091`; docs/decisions.md 5
+/// "A contract waits for every tenant of its release"), as [`behind`] lists them, or `listed`
+/// when the schema half listed them already ([`behind_first`]). A contract changes the shared
+/// tables for every tenant, so a run for some tenants (`zn tenant create`, `zn migrate` for a few)
+/// sees the others too. On this path no tenant is under an unreleased hold of a code other than
+/// repeated numbers (`ContractHeld` refused before), so one refusal names one rule's set: the
+/// holds' first, then, once they are released or moved, the tenants behind. Before the contract
+/// lock, so nothing changed.
+///
+/// # Errors
+/// `ZN-M091`; `ZN-M080`, `ZN-M079`.
+async fn refuse_behind(
+    holds: &crate::hold::ContractHolds<'_>,
+    release: i64,
+    new_target: bool,
+    listed: Option<Vec<zn_sql::query::TenantId>>,
+) -> Result<(), InstallError> {
+    let behind = match listed {
+        Some(listed) => listed,
+        None => behind(holds.db(), release).await?,
+    };
+    if behind.is_empty() {
+        return Ok(());
+    }
+    Err(InstallError::ContractBehind {
+        release,
+        tenants: behind.iter().map(|t| t.0).collect(),
+        new_target,
+    })
+}
+
+/// Records the release of plan `sha` expanding toward `state`, with the key of the run's target
+/// (`key`: a tenant whose finished target holds it is not behind this release) and the framework's
+/// mark of G `wait_ms`, in one statement; its id.
+///
+/// # Errors
+/// `ZN-M080`.
+async fn record(
+    m: &Migrator,
+    (sha, key): (&str, &str),
+    state: serde_json::Value,
+    wait_ms: i64,
+) -> Result<i64, InstallError> {
+    m.insert_release_marked((ReleasePhase::Expanding, sha, key), state, wait_ms)
+        .await
+        .map_err(InstallError::db("recording the schema release"))
+}
+
+/// The tenants of the database that have not finished the data steps of `release`, by id
+/// (docs/decisions.md 5 "A contract waits for every tenant of its release"): the reviewed
+/// cross-tenant listing `zn_behind_tenants` (tenant ids only; decisions 7.1 "Tenants behind a
+/// release listed across tenants", one statement per 10,000 tenants of the database), less the
+/// tenants under a hold an operator released whose code is not repeated numbers: "only the new
+/// release fixes its data", so the hold no longer holds back the contract (decisions 5 "Releasing
+/// a hold"), and the tenant moves with the new target. Their holds are read only for the tenants
+/// behind ([`crate::hold::holds_among`]): nothing without one; else the held tenants' listing up
+/// to the highest of them and one statement per tenant both held and behind, so the cost follows
+/// the held tenants behind, never the tenants.
+///
+/// # Errors
+/// `ZN-M080` for a database error, `ZN-M079` for a hold row this crate did not write.
+async fn behind(
+    db: &zn_sql::Db,
+    release: i64,
+) -> Result<Vec<zn_sql::query::TenantId>, InstallError> {
+    let mut listed = db
+        .behind_pages(release, zn_sql::across::MAX_BEHIND_LIMIT)
+        .await
+        .map_err(InstallError::db(
+            "listing the tenants behind the pending release (zn_behind_tenants, from \
+             sql-0020-behind-tenants: run zn migrate)",
+        ))?;
+    let released: std::collections::HashSet<zn_sql::query::TenantId> =
+        crate::hold::holds_among(db, &listed)
+            .await?
+            .into_iter()
+            .filter(|(h, released)| *released && h.code != crate::hold::NUMBERS)
+            .map(|(h, _)| h.tenant)
+            .collect();
+    listed.retain(|t| !released.contains(t));
+    Ok(listed)
+}
+
+/// Before a run of the installed target whose only change is its own work (path indexes, file
+/// handles, the numbered fields' index builds: [`changes_alone`]), not asked to contract, with no
+/// release expanding and the settled one `pending` expanded: the tenants behind that release
+/// ([`behind`]). Such a run would contract the pending release first, and the contract refuses
+/// while a tenant is behind (`ZN-M091`) before any walk could move it, on every run: so while one
+/// is, the run plans nothing (the empty plan and its hash replace `plan` and `sha`; nothing
+/// recorded, no contract, a warning with how many and the first ids) and its walk moves the run's
+/// tenants; the next run contracts and records. The listing is `None` when the run is not such a
+/// run (nothing read); otherwise it is handed to [`refuse_behind`], so it is read once
+/// (docs/decisions.md 5 "A contract waits for every tenant of its release", "No deadlock").
+///
+/// # Errors
+/// As [`behind`].
+async fn behind_first(
+    db: &zn_sql::Db,
+    (r, target, gate): (&Releases, &[Manifest], &Gate),
+    pending: Option<&Release>,
+    (plan, sha): (Plan, String),
+) -> Result<(Plan, String, Option<Vec<zn_sql::query::TenantId>>), InstallError> {
+    let Some(release) = pending else {
+        return Ok((plan, sha, None));
+    };
+    if gate.contract || r.expanding.is_some() || r.state.target != target || !changes_alone(&plan) {
+        return Ok((plan, sha, None));
+    }
+    let listed = behind(db, release.id).await?;
+    if listed.is_empty() {
+        return Ok((plan, sha, Some(listed)));
+    }
+    let ids: Vec<i64> = listed.iter().map(|t| t.0).collect();
+    tracing::warn!(
+        release = release.id,
+        tenants = ids.len(),
+        first = ?first_ids(&ids),
+        "tenants behind the pending release: the run plans nothing until a walk moves them; run zn migrate \
+         for every tenant, and a held tenant moves once its data is fixed or its hold is released (zn tenant release)"
+    );
+    let none = empty_plan();
+    let sha = plan_sha256(&none);
+    Ok((none, sha, Some(listed)))
+}
+
+/// The first ten of `ids`, for a warning (its count says how many there are).
+fn first_ids(ids: &[i64]) -> &[i64] {
+    &ids[..ids.len().min(10)]
 }
 
 #[cfg(test)]

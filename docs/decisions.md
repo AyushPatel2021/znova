@@ -14,7 +14,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 2.1 Module logic engine: QuickJS runtime, tiers, call shape, deadlines, frozen realm, runtime cache, formulas, limits.
   - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify; deletes too big for one request (the delete jobs' tables, the checks for records being deleted), caller checks (a write-time test against the caller's context).
   - 2.3 Jobs and schedules: `zn-jobs`, leases, effect jobs, fairness, external calls in a business flow, writes in runs.
-- 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys.
+- 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys, the answer of a delete that starts a job.
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the discussion's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
@@ -44,7 +44,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.18 Incoming webhooks: a module's inbound definition (one action of its own, a role of its own, a typed mapping, `writes`), endpoints with an unguessable address and a secret, a closed list of verifier shapes checked in constant time inside `zn-secret`, one refusal for every unproven call, the replay cache, accept in one statement with `202`, the run as a role-carrying job per endpoint, the log, the body route and replay, the `inhooks` need.
   - 7.19 AI runtime and MCP: an AI path as a channel of the caller, the generic tool catalog and its cache, proposals with a dry run in one wave and an apply only a signed-in person makes, request keys, the stateless MCP endpoint with keys of the `mcp` channel, the untrusted flag and the taint, providers through egress with sealed keys, the chat loop and its bounds, bulk proposals as paged jobs, copies and erasure, `zn mcp`.
   - 7.20 Money and languages: the currency capability and decimals as module data, money stored with at most its currency's decimals and refused past them, `scale: "currency"` in every formula evaluator with shared vectors, sums grouped or refused by currency, the decimals change job, the tenant locale, a user's and a recipient's language, label catalogs, formatting in the browser and in `zn-locale`.
-  - 7.21 Search and embeddings: text search on GIN indexes of the records' own columns (`tenant_id` in each, a prefix floor, ranking in id windows) through a `matches` filter, the launcher's sections, chunk vectors per path in a `__embed` table per model filled from the change log through the tenant's embedder and egress, rights inside the ranked statement, exact search for every set (a job past the request's bound) and one-tenant approximate indexes for large sets after the owner's rule 8 exception, `find`, erasure, budgets and the build plan.
+  - 7.21 Search and embeddings: text search on GIN indexes of the records' own columns (`tenant_id` in each, a prefix floor, ranking in id windows) through a `matches` filter, the launcher's sections, chunk vectors per path in a `__embed` table per model filled from the change log through the tenant's embedder and egress, rights inside the ranked statement, exact search for every set (a job past the request's bound) and a pre-scan of sign vectors for large sets (SE1's measurements; one-tenant HNSW recorded, not built), `find`, erasure, budgets and the build plan.
   - 7.22 `zn dev`: one process that watches module folders by a bounded scan, rebuilds through the build cache, installs into a dev tenant with dev options (contract once the old registry is gone, no relax wait), swaps the registry snapshot with in-flight requests finishing on the old one, and wakes the client by a long poll; dev decided when a database is made and gated by its flag as a type, loopback only.
   - 7.23 Portal users: a second kind of caller for people outside the tenant, on its own host and credential tables, holding only portal roles whose every right is keyed on the account's contact and cut by a field allowlist, portal restrictions instead of internal ones, actions marked portal, invitations and resets by single-use tokens, its own session limits, rate limits and share of the tenant's requests, no keys, administration or AI, `portal_account` in place of `created_by`, the build plan.
   - 7.24 Templates and PDF reports: one template language for mail bodies, report layouts and partials (allowed HTML elements, `z-` elements, a closed expression grammar checked by an allowlist over its syntax tree in `zn-template`), one evaluator with HTML, text and layout writers that escape by kind, reads as the caller in one statement with pages for large sets, the recipient's language and the brand capability, Typst kept as the engine inside `zn-pdf-worker` only (no network, no files, limits, parts), report runs as jobs, tenant overrides as patches, the compiled template cache.
@@ -970,13 +970,23 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   `confirm` and AI dry runs roll the savepoint back and show the diff. Names are `snake_case`, unique per model (`ZN-E179`); roles must be visible (`ZN-E180`).
 - **Action arguments** (2026-11-22): an action may declare `params: [{ name, label, help, type,
   required?, pii?, default? }]` in display order, written in the SDK as `params: { reason: f.text({ help,
-  pii, required }) }` with the field builders. An argument is a value of a field kind, never stored: it
+  pii, required }) }` with the field builders. An argument is a value of a field kind, never stored in a
+  record (7.19 keeps copies of it, below): it
   is checked like a field (name, texts, `pii`, kind options, literal default) and may not be a `file`,
   `ref_many` or `children`, nor repeat a name (`ZN-E187`); a `money` argument's `currency` names a `ref`
   argument of the same action (`ZN-E128`); a `ref` argument's target must be visible (`ZN-E130`,
   `ZN-E131`) and resolves in the registry (`registry::Param::target`). There is no `secret`,
   `readonly`, `index`, `compute` or `default_function` key (the manifest refuses them; the SDK says
-  why). The host validates the caller's arguments before the call with the same validators as a
+  why). Nor is there a privacy key that acts on a stored value (#879): the manifest refuses `sensitive`,
+  `lookup`, `erase`, `ai`, `subject` and `sequence` on an argument, and the SDK refuses each with
+  `ZN-M047` where it used to drop it. `sensitive`: a sealed value never travels as an argument, since
+  arguments are copied in clear into the proposal's request, the chat steps and the diff (7.19 "What is
+  a copy"), so a value to keep sealed goes in a sensitive field set in its own screen; `lookup` is the
+  equality hash of a sensitive field's value for filters, and nothing filters on an argument; `erase` is
+  what an anonymisation writes over a field's value (an argument's copies are cleared by 7.19's erasure
+  and retention instead); `ai` lifts the mask on a personal field's value an AI path reads, and on an AI
+  path the model wrote the argument itself; `subject` says what erasing a person does to the record that
+  points at them; `sequence` numbers a record. `pii` stays: it keeps the argument out of logs. The host validates the caller's arguments before the call with the same validators as a
   record write and the JSON encoding of section 2.1 (an unknown name, a missing required one or a
   wrong value answers like an invalid write; a `ref` argument the caller cannot read answers not
   found), fills omitted ones with their default or `null`, and passes them as `params.args`; the HTTP
@@ -1140,7 +1150,248 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       test. A contract asked for with a fencing job is refused (`ZN-M091`, nothing changed), and a tenant passed
       over moves inside the run's wait once its job goes; `cascade/tests.rs` counts the probe, and
       `recompute/tests.rs` renders a checked write at its most rows and one more.
-  - *Left for part 3:* the job's `cursor` gets an octet bound when part 3 defines its shape. Part 3c (the request
+  - *The query model of the delete job* (part 3b step 2, 2026-12-28, lead under autopilot, #833; zn-sql only, inert
+    until steps 4 to 6 call it). Three forms, each composed into a statement its caller already sends, so none adds
+    a statement:
+    - *One condition variant,* `Cond::Cascade(Box<CascadeTerm>)`: the job terms live in zn-sql's own enum, so a
+      later term is a variant there and `Cond` changes once. Three exhaustive matches outside zn-sql got one
+      explicit arm each (never `#[non_exhaustive]`, so a later variant is a compile error at each), each the
+      stricter answer, with its test: zn-server's `reads_stored` counts the term as reading a stored compute (the
+      check stays after the write) and `reads_any` as reading every table (a run goes op by op), both feeding
+      read permission and stale computes; zn-engine's test printer shows every column the term reads. Nothing
+      builds the variant yet. Step 4 left both answers as they are, since the term never reaches a filter they
+      read: zn-logic composes it into its own loads and settle reads, never into a write's scope or a request's
+      filter, so a run whose filter it would be does not exist (a statement-count test,
+      `a_write_run_stays_together_while_a_job_deletes`, pins a run of writes staying together with a live job).
+    - *The hiding term* (`CascadeTerm::Without`, the design's `Visibility::Without(job)`): a row is hidden when a
+      work row names it (a member or a root) or one of the columns the caller names points at one (an attached
+      row's cascade reference to a member, a link row's source or target). The catalog knows those columns, so the
+      caller names them and the renderer knows only the job tables; zn-logic's loader composes the term into each
+      read of a load whose `Loader::hidden` is set (step 4, "Outside writes meet the delete job" below). `Jobs::One(job)` hides one job's records whatever its state (its own check pass and pages,
+      no gate). `Jobs::Hiding` hides the records of every job of the tenant in `zn_sql::cascade::HIDING`:
+      `deleting`, and `blocked`, which is deleting, waiting for an outside referrer, so an outside write sees the
+      tree as gone there too. A refinement of the design's "`Without(j)` for each job in `deleting`": a job moves
+      between `deleting` and `blocked` while it waits, so hiding `deleting` alone would show an outside write the
+      tree again while the job waits and hide it once it goes on, two answers for the same records past the point
+      of no return (it follows Round 7's reading of the `ZN-H446` states). The two state lists agree, and a test
+      pins it (`render/cascade/tests.rs`): every `HIDING` state is in `PHASE`, the `ZN-H446` gate's, whose one
+      other state, `checking`, keeps its records visible (the check pass has decided nothing) while its values
+      are relied on. Behind an uncorrelated gate on the tenant's jobs in those states.
+    - *The `ZN-H446` probe* (`CascadeTerm::NotRelied`): no job in `PHASE` (`checking`, `deleting`, `blocked`) but
+      `own_job` holds a check-pass value of the row, so a write may change its computed values; composed into a
+      recompute `UPDATE`'s filter and a constraint load's root filter, the rows left out told by the count falling
+      short. It reads `zn_cascade_value`'s primary key prefix `(tenant_id, model, id)`, the index the design's
+      MUST asked for, already built by `sql-0012-cascade-tenants`: no migration. Behind its own gate. Both gates
+      read the jobs by the partial index of live jobs, `zn_cascade__live__ix` (an `EXPLAIN` with sequential scans
+      off pins it for each).
+    - *The overlay read* (`OverlaySelect`, `render::overlay_select`, `Tx::overlay_select`): the select's root
+      table reads the overlaid stored computed columns as `CASE WHEN vals ? key THEN (vals ->> key)::<type> ELSE
+      <column> END` from a `LEFT JOIN LATERAL` `LIMIT 1` read of the job's value row by its whole key. `<type>` is
+      the column's own, a `numeric` with its precision and scale (`numeric(14,4)`), so a value reads back at the
+      column's scale as the live column does (`"5"` reads `5.0000`); each key is bound once. Refused
+      with `ZN-S398` before anything is sent when out of shape: no column, a column twice, `id` or `tenant_id`,
+      `bytea` or `int4[]` (no field kind maps to them), a column the select does not read, a filter or order on an
+      overlaid column (it would read the live value), a job id below 1, or a hiding term naming nothing.
+    - *Every correlated probe is a scalar subquery,* `(SELECT 1 ... LIMIT 1) IS [NOT] NULL`. Measured
+      (`tests/cascade.rs`): under an `OR`, Postgres ran the `NOT EXISTS` form of the `ZN-H446` probe as a hashed
+      subplan that read every value row of the tenant's model (a finished job's leftovers included), the very
+      hole of the design's index rule; the scalar form is one index probe per row. The overlay's plain `LEFT
+      JOIN` likewise drifted to the job's index prefix with the id as a join filter (every value row of the job
+      per loaded row) when the job had few rows in the statistics; the lateral `LIMIT 1` keeps one probe. The
+      gates are uncorrelated `EXISTS`, run once per statement, and the states are literals in the text so the
+      planner can use the partial live index.
+    - *The encoding* (`zn_sql::cascade::encode`, `vals`), the only way values reach `vals`: `Int` a string of
+      digits, `Float` a number except `NaN`, `Infinity`, `-Infinity` and `-0` as strings (a `jsonb` number is a
+      `numeric`, which has no negative zero), `Decimal`, `Date`, `Timestamp` and `Text` strings, SQL `NULL` a
+      JSON `null` with the key present (an absent key reads the live column). A `jsonb` value is wrapped,
+      `[value]`, and read as `nullif(vals -> key, 'null') -> 0`, so JSON `null` and SQL `NULL` stay apart (`->
+      0` of a bare scalar answers the scalar itself). Both are refinements of the design's encoding, for
+      exactness, each with its test: `the_float_strings_read_back_exactly` reads `-0` back as `-0` (compared as
+      `float8` and as its text) beside `NaN` and both infinities; `overlay_encoding_vectors_round_trip_unchanged`
+      keeps a JSON `null` value apart from SQL `NULL` and a nested `jsonb` value (`{"a": [1, {"b": null}]}`)
+      unchanged; `cascade/encode/tests.rs` holds each kind's vector.
+    - *Round trips and limits* (rules 17, 18): 0 statements more on every path. With no job in the gate's states
+      the probes never run (tested by `EXPLAIN ANALYZE`: "never executed"); with one, one index probe per
+      loaded row and named column. Bounded by the schema (columns named per table), and a term counts a node per
+      probe against `MAX_ARM_NODES`; the statement's parameters stay under `MAX_PARAMS`.
+    - *Tests:* `render/cascade/tests.rs` (the text of each form, each `ZN-S398` case, rebase and folding, the
+      state literals), `cascade/encode/tests.rs`, and `tests/cascade.rs` as `zn_app`: the encoding round-trips
+      every column type a stored compute can have; the float strings read back exactly; the hiding term for one
+      job and for `deleting` and `blocked` only, never another tenant's, one statement each; only the gates run
+      with no job; the `ZN-H446` probe refuses a write to a row another job in the phase relies on and nothing else,
+      by the primary key beside 100,000 rows of a finished job, its buffers bounded (at most one index level more
+      at 100,000 than at 100); the overlay joins by the whole key.
+  - *The delete job's statements (part 3b step 5a, 2026-12-28, lead under autopilot, #833; zn-sql only, inert
+    until step 5b's handler runs them).* Each is one statement on the job's tenant transaction (the job lane or
+    the request's, FORCE RLS), every filter and join led by `tenant_id`; every write changes at most the
+    transaction's lock cap of rows (`ZN_LOCK_CAP`, asked past it: `ZN-S334` before anything is sent), and every
+    read is a keyset page or a "first N" over an index of the job's rows. A shape no caller may send (a start
+    without roots, a walk page of no rows, a next place that is no walk, a cursor past its octets) is `ZN-S399`
+    before anything is sent.
+    - *The typed cursor* (`zn_sql::cascade::Cursor`, `cascade/cursor.rs`): written only by `Cursor::encode` and
+      read only by `Cursor::decode` (strict: an unknown phase or key, a missing or mistyped key, more than 512
+      octets refused), one variant per phase in the order a job moves through them: the walk (`s0`, level, edge,
+      the keyset inside the edge, `joined`, `found`), the re-walk's escapee pages, the fence, the wait for the
+      phase move, the check pass's phases (`clear`, `zero`, `round`, `constraint`, `checked`; step 6 fills them),
+      step 7's recount, and `refused` with what it was refused for (model and constraint, `None` for a refusal of
+      the install's breaker; the jobs route reads the constraint's message from the registry when it answers the
+      refusal, a fixed generic message once a release removed the constraint, step 6b) and where its clean-up
+      stands. Every variant fits in
+      `MAX_CURSOR_OCTETS` (512, as Postgres prints it: `octet_length(cursor::text)`, counted the same in Rust and
+      pinned against Postgres) but a refusal whose texts are too long, which `encode` refuses.
+    - *The start* (`Tx::cascade_start`, `cascade/start.rs`): one statement of data-modifying parts behind one
+      gate, the release's expected foreign keys (`Reach`, below): it draws both ids (`nextval` of the job's and
+      the queue's identity sequences, never `currval`, which a pooled session may hold from an older job), inserts
+      the job `walking` at its first cursor, its distinct roots at round 0 and its queue job (kind
+      `zn_sql::cascade::JOB_KIND`, `zn.cascade.delete`, run as the framework, payload `{"job": <id>}`, keyed
+      `cascade:<id>`, the queue's own column list `zn_sql::queue::ENQUEUE_COLUMNS`), the job's `queue_job` that
+      queue row's id. A failing gate writes nothing and answers no job. The caller sends `Tx::edge_guard` before
+      it: +2 statements, 0 round trips on the request (5b pins it).
+    - *The edge gate* (`Reach`, `Tx::cascade_edges_match`, `cascade/edges.rs`): every foreign key into the tables
+      a job may delete from, whoever owns it and in whatever schema, as `"<name>:<confdeltype>"` sorted by bytes
+      (`COLLATE "C"`), equal to the release's list. The tables are found in the planner's schema by name
+      (`pg_namespace`, `pg_class`), never through the search path, so a same-named table elsewhere is never
+      read; a missing table drops its keys, so the lists differ. The schema is read once at the server's start by
+      the role check (`Db::across_check`, which `Db::across_role` now calls; its one statement reads
+      `current_schema()` beside the role's rights, no statement more).
+    - *A page's statements* (`cascade/job.rs`): the job read every page starts with (`FOR NO KEY UPDATE`, which
+      serialises two workers of one job and the install's breaker on the row; the fence's poll rides in it as
+      `pg_snapshot_xmin(pg_current_snapshot()) >= fence_xid`); the adoption of a job another release started
+      (only while its `edges` are still the ones the worker saw and the gate passes: before the point of no
+      return a new generation, past it the recount cursor); the walk's page per edge (the sources of one level of
+      one model from the round index, each source's children by the foreign key's index, `LIMIT` the rows left in
+      the page, the rows inserted at their round or a joiner's round moved up, never a root's, the cursor patched
+      in place in the same statement); the re-walk's escapee page (the job's rows of an older round of the
+      generation, deleted in pages over the round index, the cursor's count patched); the fence's start
+      (`fence_xid` the page transaction's own id, only from `walking`: every transaction that held an id
+      before it holds a smaller one; not the snapshot's `xmax`, the last completed id plus one, which a running
+      transaction may hold: a writer's open id equal to it passed the fence at once in the test); the phase move
+      (into `checking` unless another job of the tenant is in the phase or an older job waits in `fencing` with
+      its queue job live, which it then waits behind, `ahead`); the clean-up pages of the work rows, then of the
+      value rows (the first N of the job by `(tenant_id, job, model, id)`; also run in `fencing` before the phase
+      move, the amendment of step 6's design); the job row's deletion once its rows are gone (refused or done
+      only); and a plain state move.
+      Per record 0; per page bounded by the edges of the schema; nothing in a per-record loop.
+    - *The route's read* (`Tx::cascade_status`, `cascade/route.rs`): one statement, the job only when the caller
+      started it (anything else reads as no job), with the job it waits behind, whether the caller started that
+      one too, and whether that one still holds it back.
+    - *Run as the framework* (D5): the job is never caller-carrying, because every access decision is taken at
+      its start and the walk runs under the starter's principal as it was then, the same rule as an inline
+      delete, whose foreign key cascade removes children without per-row checks. A starter who loses sign-in
+      past the point of no return does not bury the job; one who could not delete the root at start is refused
+      at start (5b's tests). The starter is data for the route and step 7's events. No AI path starts a job in 3b
+      (`ai: never` on the route until 3c decides).
+    - *Fan-out* (D4): a source with F children in one inner model reads F index entries per page while it is the
+      walk's source (the foreign key's index is `(tenant_id, column)`, not ordered by id), F^2 / cap over its
+      pages; accepted and tested at 3 x cap + 1. An index ordered by id is built only if 3c's bench measures it slow.
+      Many wide sources do not multiply it (#897, measured): the walk's sources keep their order into an incremental
+      sort under the page's limit, so a page of 50 sources of cap children each reads the children of the two
+      sources it needs (2 x cap rows), never a lateral per source (50 x cap).
+    - *Tests:* `cascade/cursor/tests.rs`, `cascade/job/tests.rs` and `tests/cascade_job.rs` as `zn_app` (the gate
+      equal and every difference, in its schema only; the start's rows in one statement and nothing behind a
+      failing gate; walk pages at most the cap resuming from the cursor at 3 x cap + 1; a diamond once and a cycle
+      ending; levels read by the round index at depth 1,000; joiners and escapees in pages, roots kept; the fence
+      passing only after an older transaction ends; the phase move one per tenant, oldest first, waiting only for
+      live older jobs; one adoption for two workers; the route for its starter only in one statement; the
+      clean-up in pages; every statement led by `tenant_id`; the role check's schema). The plan proofs EXPLAIN the
+      statements as the code sends them, never a copy (#897): `zn_sql::meter::capture` (test builds only, with the
+      `meter` feature) returns every rendered statement a future sent with its parameters, and
+      `job_statements_tenant_led` binds them as the client does, with sequential scans off: every statement reads
+      our tables by an index whose condition leads with the tenant as the statement's own value or a join from a
+      row led by it, never by the row policy's setting alone (the start inserts and reads only the catalog).
+      `a_walk_over_wide_sources_reads_about_its_page` reads the walk's rows by EXPLAIN ANALYZE of the statement
+      as sent.
+  - *Removing users* (part 3b step 3, 2026-12-28, lead under autopilot). A delete job's pages remove a page of
+    principal records at a time, so the credentials go the same way: `zn_auth::credential::remove_users(tx,
+    users)` deletes the credentials of every user given in one statement (`zn_sql::query::DeleteKeyed`,
+    `DELETE ... WHERE "user" = ANY($2) RETURNING "user"`; sessions and failure rows cascade) and answers the
+    users whose credential went. It replaces the per-user `remove` (a read, then a delete when there was a
+    credential), so the record write path's inline user delete moved to it as well.
+    - *Limits* (rule 18): no user sends nothing; more distinct users than the pool's lock cap (`ZN_LOCK_CAP`, a
+      repeat counted once) are refused before anything is sent (`ZN-A512` carrying `ZN-S334`), never cut, as a
+      lock past it is; the job's pages stay under the cap. The keys are sorted and repeats dropped in the one array
+      parameter (section 8 "Waves", *Keyed deletes*, for the statement).
+    - *Round trips* (rule 17): one statement for any number of users. An inline user delete sends one credential
+      statement whether the user had a credential or not (two and one before): `roundtrips.rs` `user_cases`
+      keeps the delete of a user without one at 10 statements and 6 round trips, and `audit_users.rs` now proves
+      a delete with a credential costs exactly what one without costs. `principals_changed` stays with the
+      callers, after their commit.
+    - *Tests:* zn-auth `tests/credential.rs` (`remove_users_one_and_many`: one user with its sessions and failure
+      rows, three with one already gone and repeats, none, another tenant untouched, each counted; the cap and one
+      past it, counted in distinct users: repeats at the cap pass in one statement, three distinct given four times
+      are refused with nothing sent; and the plan on the real credential table among 4,000 credentials, as the
+      application role with the tenant set: it names `zn_credential__user__uq` and holds no sequential scan, and the
+      same check fails with index scans off), zn-sql `render/tests/writes.rs` (the statement, its one sorted array,
+      no key refused) and `tests/writes.rs` (the executed plan reads the `(tenant_id, user)`-shaped unique index, no
+      sequential scan; row-level security alone leaves another tenant's rows; repeats counted once at the cap and
+      one past it).
+  - *Outside writes meet the delete job* (part 3b step 4, 2026-12-28, lead under autopilot, #833): records,
+    actions and schedules call `Effects::meets_jobs`; the install never does (its own path is step 1's).
+    - *Hiding by a loader flag* (`Loader::hidden`, `Create::jobs`, zn-logic `hide.rs`): a write's computes and
+      constraints read the records of a job in `HIDING`, and the rows going with them (an attached row by its
+      cascade reference, a link row by its source or target), as gone, in the statements the load sends anyway.
+      A reference hop that reads no own column of its target still reads the target, in the same level's
+      statement, so a hidden target drops out of the hop (`a_hidden_set_null_hop_without_an_own_column_read_keeps_its_row`
+      pins that a kept one stays). A flag, not a `Visible` scope, so the term stays out of the write scopes
+      and the request filters (the 2.2 "must narrow" note above). The batch loads of an action's and a
+      schedule's own records stay unhidden: the caller named those rows, and their writes meet the job at
+      settle, where the rows a job relies on refuse. A direct write (an update or a delete) to a member of the
+      deleting tree itself answers `ZN-H444` (`Writer::being_deleted`, before settle), never a silent not-found
+      and never `ZN-H446` or a wait on the row lock, even when it would also make a relied row due
+      (`a_record_being_deleted_refuses_updates_and_deletes_and_is_writable_once_let_go`,
+      `h444_comes_before_h446_on_one_write`); its computes read the rest of the tree as gone
+      (`outside_write_sees_deleting_tree_as_gone`).
+    - *Lock, then probe* (the lead's decision E): `existing()` locks each settle page's due rows `FOR NO KEY
+      UPDATE` in id order before anything is loaded, whenever the write meets jobs, with or without a job (the
+      lock rides in the statement it sends anyway, so 0 statements more). The probe then runs in a later
+      statement, so it reads every job value committed before the lock was held (a probe in the statement
+      that waits on the lock reads the snapshot from before the wait). A recompute page probes in `current()`,
+      the read of the stored values (`Tx::reliance`), and covers every due row: a relied row whose value does
+      not change is refused too, since its inputs did. The lock also closes a lost update: two writers
+      changing children of one owner each recomputed the owner's total from their own snapshot and the later
+      commit kept only its own child (`two_writers_children_of_one_owner_total_exact`). The recompute
+      `UPDATE` keeps no probe of its own: the row is locked and already probed. The lock costs no statement
+      but writes a row-lock record (the row's heap page and WAL) for every due row, whether or not its value
+      then changes.
+    - *Constraint pages* (decision F, option B): `existing()` locks, then the check's load reads its root
+      rows through `Loader::locked` under the `NotRelied` probe, a statement after the lock. A row it leaves
+      out is relied on (it is locked, so not gone), and one reliance read names the job for the log, on the
+      refusal only. 0 statements more when the constraint reads an own column of its model, 1 more (the root
+      read) when it reads none: both shapes then send the same statements, with no job and with a job relying
+      on another row (`h446_constraint_page_statement_counts`). A statement-order test for each page kind
+      (`a_recompute_page_locks_before_it_probes`, on a relied row with a stored compute and no logic
+      constraint, so only the recompute page's probe can refuse; `a_constraint_page_locks_before_it_probes`).
+    - *The answer* (D2, D3): `409 ZN-H446` with `Retry-After: 5`, a constant beside `ZN-H454`'s, naming
+      nothing (no job id in the body: the job is logged at warn level with the code). A change from the design,
+      which named the job: an id the caller cannot read is a leak, and the retry needs none. Unreadable stays
+      `ZN-H406` first, so a hidden record answers like a missing one. A settle page refused this way never
+      halves (`halves`), and an idempotent replay runs the write again (a refusal is not stored).
+    - *Schedule pages* (D4): a page refused with `ZN-H446` is `Failure::Later`, its attempt given back, after
+      15 to 45 s (jittered), until the job is older than `ZN_JOBS_RELIED_GIVE_UP_H` (default 24, 1 to 720,
+      `ZN-H519` out of range), when it dies naming the setting. The age is the queue row's `created_at`, read
+      in the lease statement (`Leased::age`, `Job::age`), so no statement more. A requeued dead job keeps its
+      `created_at`, so a job requeued after `ZN_JOBS_RELIED_GIVE_UP_H` is buried again at its first refusal:
+      requeue it once the delete is done. A requeue anchor of its own, giving it a fresh window, is #890.
+    - *Rejected:* an `UPDATE` probe on the recompute write with a shortfall read (the brief's first form): the
+      lock and the earlier probe leave it nothing to catch. The numbering draw follows settle, so a refused
+      write draws no number.
+    - *Round trips and limits* (rules 17, 18): 0 statements more on every path without a job and with one,
+      except the constraint refusal (+1) and a constraint that reads no own column (+1, always under
+      `meets_jobs`); `gates_cost_nothing_without_a_job` and the existing route budgets pin it. The lock takes at
+      most a settle page of rows (`ZN_RECOMPUTE_PAGE`), the probe one index probe per row. Bulk import (#207)
+      inherits all of it through the record writer; deep chains of stored computes (#749) lock each level's page
+      in turn, each in id order; two writers locking in another order across levels meet as a deadlock, answered
+      `409 ZN-H454` with its retry (#860). The hiding term of a model costs one work-table probe and one
+      parameter per `cascade` reference plus one for its own id; a model with 32 of them loads within
+      `MAX_PARAMS` and `MAX_ARM_NODES` in the statements a plain load sends
+      (`a_hiding_load_at_the_widest_model_stays_in_its_statements`).
+    - *Tests:* `crates/zn-server/tests/cascade.rs` (each phase state refuses, a job outside the phase and another
+      tenant's refuse nothing, every channel, unreadable like missing, the schedule wait, the race orders above, a
+      create's computes reading a relation a job partly takes) and `tests/load.rs` (the hiding load in the same
+      statements, the widest model); zn-install `tests/cascade_refs.rs` (a held tenant's install recomputing a relied
+      row moves, sending what it sends when the job relies on nothing); the two-session race of a check page against a
+      job entering the phase lands with step 6a.
+  - *Left for part 3:* the job's `cursor` octet bound landed in step 5a (`sql-0023-cascade-walk`). Part 3c (the request
     switch, which sends such a walk to a job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached
     during a walk", #741): such a walk is read without its lock, so a row another transaction attaches below it
     after the walk can go with the cascade unnoted until the delete runs as a job; so does a redo walk grown past
@@ -3399,6 +3650,39 @@ only wake a worker sooner.
       amount; the statement counts), `audit_users.rs` (a user updated then deleted in
       one action, with its records), `write_runs.rs` (the same with a run of deletes, run and op by op
       equal), unit tests of `Checks` and `reads_stored`, and of `Plan::stored_columns` in zn-logic.
+- **Bulk jobs** (#833 part 3b step 5a, 2026-12-28, lead under autopilot, D2 and D7 of the step's design;
+  `zn_jobs::BulkHandler`, `crates/zn-jobs/src/bulk.rs`). A job too big for one transaction (the delete job's walk,
+  its check pass and its pages) keeps one queue row for its whole life and commits page by page inside one lease.
+  `Handlers::with_bulk(kind, handler, Pace)` registers it as tenant work (a tenant admitted for framework work
+  only never leases it) on the writer lane, counted with plain jobs in the tenant's writer slots. Per page: a job
+  lane transaction (its id taken in its first statement, its statement timeout the lease left plus half the
+  margin, as a plain job's), the handler's `page`, then one commit wave whose guard rides the `COMMIT`:
+  - `Step::More`: the lease check (`zn_sql::queue::lease_held`, `ZNV01` unless the job is `running` under the
+    worker's token, changing nothing). A lost lease rolls the page back and stops the run (`Outcome::LeaseLost`):
+    no page after it. Then the run yields when its slice (`Pace::run`, cut at the lease's deadline less its
+    margin) would pass during the pause, or pauses (`Pace::pause`): under `MIN_LATER` (1 s) it sleeps holding no
+    transaction, no connection and no row lock, only its writer slot; `MIN_LATER` or more gives the job back
+    instead (D7), so a long pause frees the slot. A yield and a long pause are the held release
+    (`release_held(Later)`) folded into the same page's commit in place of the lease check, so they cost no round
+    trip more (a refinement of the design's separate `release_later`, which needed one): the job `ready` again
+    after the wait, the attempt its lease took given back.
+  - `Step::Wait(d)`: the held release `Later{d}` with the page's `COMMIT`, the page's work kept, the attempt given
+    back, `ready` again `d` after the page's transaction time on the database's clock (at least `MIN_LATER`; past
+    `MAX_LATER` the page rolls back and the job is buried with `ZN-J713`, as a plain job's `Failure::Later`).
+  - `Step::Done`: the existing completion (`complete_held`) with the last page.
+  - A failure rolls the page back and releases the job as a plain job's failure would; a timeout at the lease's
+    deadline the same (`ZN-J705`). A cut at shutdown drops the page in flight only: every page before it stays.
+  - Round trips (rule 17): a page costs the handler's statements and one guard statement, no round trip more
+    than its `COMMIT` (a page is what a plain job costs, 5 statements in 3 round trips with one write). Limits
+    (rule 18): the slice, the pause, the lease and the tenant's writer share bound a run; a run of any size keeps
+    one queue row. Metrics: `zn_job_bulk_pages_total` and `zn_job_bulk_yields_total` by kind.
+  - Tests: `crates/zn-jobs/tests/bulk.rs` as `zn_app` (pages kept when a later page fails; one lease runs every
+    page to the completion; a spent slice yields once per page with the attempt given back and the job not due
+    before its wait; a pause of a second gives the slot to the next job; a short pause holds no transaction and
+    no row lock, probed inside it; a wait keeps its page, due on the database's clock; a wait past the longest
+    buries with the page rolled back; a stolen lease rolls its page back and runs no other; a held tenant never
+    leases one; a cut at shutdown keeps the committed pages; the statements of a three-page job pinned with
+    `zn_testkit::Budget`) and the unit tests of the runner's next move.
 - **Codes:** `ZN-J7xx` (docs/error-codes.md).
 
 ## 3. Data
@@ -3868,7 +4152,8 @@ only wake a worker sooner.
   - *What is stored.* A pointer, never field values (rule 11): a create's `{model, id, made}` with
     `made` the names of the `children` fields it gave (bounded by the model, never by the data: a create
     of any size is never refused for its key, data is never capped), an update's `{model, id}`, nothing
-    for a delete, an action's answer (ids and messages) up to `ZN_IDEMPOTENCY_ANSWER_BYTES` (65,536, 1,024
+    for a delete that finished inline, `{job}` for one that started a job ("The answer of a delete that starts a
+    job" below), an action's answer (ids and messages) up to `ZN_IDEMPOTENCY_ANSWER_BYTES` (65,536, 1,024
     to 1,048,576; over it `422 ZN-H473`, rolled back, never cut; actions only, since only their answer
     is stored whole). A replay reads the record again as the caller with the code a first answer uses,
     a create's children through those names (a list longer than `ZN_RELATED_PAGE_MAX` continues in
@@ -4559,6 +4844,23 @@ only wake a worker sooner.
     bounded by its ids); the capped count of 10,001 5.5 ms trusted against 8.8 ms closed, the closed one
     filtering from the tenant's first row. Failing closed therefore costs a search page nothing measurable
     and its count up to the rows before the cursor, only while no fresh view is held.
+- **The answer of a delete that starts a job** (contract (part 3c PR A); built in PRs D and E; 2026-12-28, #877). A
+  delete too big for one request (2.2 "Deletes too big for one request") becomes a delete job, so its answer says
+  which of the two happened, in one shape for every channel through `zn-server`:
+  - `DELETE /api/v1/models/{model}/records/{id}` answers `204` with no body when the walk deleted every row inline,
+    or `202 {"job": <id>}` with `Location: /api/v1/jobs/<id>` when it started a job (nothing deleted yet; the job's
+    route says how far it got). The job id is a JSON number, like a record id.
+  - An action (the only write set answered to a caller; a schedule's run names its jobs on its job line, PR E)
+    carries `jobs: [{"kind": "delete", "model", "ids", "job"}]` when its write set started one: `model` the root
+    model, `ids` the roots that job deletes. Those ids are then not in `deleted`, which lists only what the request
+    itself deleted. `jobs` is left out when no job started, like `deferred`.
+  - A replay with the same request key ("Request keys" above) answers the same status, body and `Location`: a
+    retry of a delete that started a job gets the same `202` and the same job, never a second job. A retry
+    without a key while the job runs is refused `409 ZN-H444` (its root is frozen; 2.2); send a key to get the
+    same `202`.
+  - The 7.13 trash answer (`200 {"trash"}`) joins the same set of answers when part DP4 builds it.
+  - The client types are `@znova/sdk/api`'s `JobId`, `JobStarted`, `StartedJob` and `ActionAnswer.jobs`; the jobs
+    route's own answer gets its types when that route is built, read from what it sends.
 
 ### 3.1 Import and export: design (2026-12-21, lead under autopilot; built in its own pull requests)
 
@@ -5651,8 +5953,11 @@ measured unless marked as a guess.
   checked in the compiler's one leaf before any arm that would echo the value (an enum key's); a decimal
   past `numeric`'s text limits (131,072 integer digits, leading zeros not counted; 16,383 fraction digits,
   every zero counted; measured on Postgres 18) is refused by `zn_sql::ddl::Decimal::new`, the one bound a
-  filter, a cursor key and a write share; an instant's offset may be at most 15:59 either way
-  (`zn_engine::compile::is_timestamp`, which the record API's write and cursor checks and the audit
+  filter, a cursor key and a write share; an instant's offset may be at most 15:59 either way and
+  its UTC time must fall within the years 1 to 9999, the range a stored instant reads back in (decode's
+  `ZN-S322` past it; `0001-01-01T00:00:00+15:59` is year 0 in UTC; on the last day a fraction of 7 to 9
+  digits starting `.999999` in the day's last UTC second is refused too, since Postgres rounds it to
+  microseconds and `9999-12-31T23:59:59.9999999Z` is stored as year 10000) (`zn_engine::compile::is_timestamp`, which the record API's write and cursor checks and the audit
   filter call too). Backstop on reads only (`ApiError::read`): a class 22 SQLSTATE that still reaches a
   search, count, group, grouped, read, related or audit read is `400 ZN-F204` with generic text, no
   pointer, logged at warn with its SQLSTATE and never the value. Not in `db_answer`: there it would also
@@ -6072,6 +6377,14 @@ measured unless marked as a guess.
       short string is often personal (a birthday, a name). Every other kind (bool, int, decimal, money,
       enum, ref, ref_many, children) is not personal unless `.pii()` says so (a salary): they hold
       numbers, fixed keys or links, and the record linked to keeps its own answer.
+    - Untrusted text (7.19 part 6; AI0a, #436): `.untrusted()` (the options form's `untrusted: true`,
+      the manifest's `"untrusted": true`, never written false) marks a field that holds text from outside
+      the tenant's people (inbound mail, what a call writes); an AI tool that reads a non-null value
+      taints its run. Only on a kind that holds text (string, text, rich_text, email, phone, url, json,
+      file: `FieldKind::holds_text`, the SDK's `TEXT_KINDS`), refused on any other at build and by `zn
+      check` (ZN-E251), and on a secret, computed, function-defaulted or numbered field, whose value comes
+      from module code or the framework (ZN-E450). It goes with `pii`, `ai`, `sensitive`, `readonly`,
+      `required` and a literal default.
     - Action `when` is a condition on the records; the server checks it with the caller's read scope in
       the one statement that checks the ids (rule 17: no extra round trip; a second statement runs only
       on a refusal, to tell the answers apart): an unreadable id is "not found" (ZN-H406), a readable one
@@ -6598,9 +6911,9 @@ measured unless marked as a guess.
       role may create, and update when `reply` is set, the acknowledgement fits), E308 (a warning: no
       role that may run an action may send a mail it lists in `sends`) and E309 (`company` ends in a
       ref to the company model, the one the principal's `company` points to; not checked when the
-      installation declares no principal). E307 is reserved: inbound text written to a field not
-      declared untrusted, which lands with the AI contract's untrusted flag (E251) before any AI path
-      reads what a mailbox wrote.
+      installation declares no principal) and E307 (inbound text written to a field that holds text
+      and is not declared untrusted; live since the AI contract's untrusted flag, E251, landed with
+      AI0a, #436, before any AI path reads what a mailbox wrote).
     - Not in this step: compiling templates and checking `reads` against them (T2), `z-if`
       conditions, attachments, the `post_message` op, running `data` and the mailbox functions (N1,
       N4), campaign sends over a filter (N3), and typed paths through the generated registry.
@@ -6671,9 +6984,9 @@ measured unless marked as a guess.
       and returns the field values to set. Each is written per record, and one generated batch entry loops
       over the job's units in one sandbox call. They run with no transaction open and read only what `reads`
       names.
-    - Untrusted text: a text field in `writes` holds what a remote service sent, so once the AI
-      contract's `untrusted` field flag lands (`ZN-E251`), a text field a call writes must be declared
-      untrusted, like a mailbox's (`ZN-E307`); its code is reserved now in `ZN-E310`-`E319`.
+    - Untrusted text: a text field in `writes` holds what a remote service sent, so a text field a
+      call writes must be declared untrusted (the AI contract's `untrusted` field flag, `ZN-E251`,
+      landed with AI0a, #436), like a mailbox's (`ZN-E307`); its code is reserved now in `ZN-E310`-`E319`.
     - `zn check` (codes from `ZN-E310`-`E319`, the rest assigned by the builder): the paths of `reads`
       and `to` (one ending in or crossing a compute logic runs on read, `ZN-E311`, assigned now), the
       shape, the headers, the expiry, an unknown or invisible model or role, an action's `calls`,
@@ -7222,6 +7535,11 @@ lists what the backend has and what is missing, each piece to get its own issue.
     group limit, one primary key probe each), its gate set before the policy. `crates/zn-sql/tests/grouped.rs`
     proves it by the plan shape (a nested loop, the gate holding `set_config` above the target) with each join
     method turned off in turn, the values alone proving nothing; the round-trip budgets are unchanged (one statement).
+  - *A grouping no index leads with* (2026-12-28, #841): the per-group laterals above are one index range only
+    for an indexed term; otherwise the page's small groups (count at most `ZN_GROUP_SCAN_ROWS`) are read by one
+    partitioned scan and its large ones by gated laterals, or walked along the order index when an index holds the
+    records' whole order (#881, 5 *The bounded walk*), in the same statement (5 *A view's grouping*, "An unindexed
+    grouping reads its records in one scan").
 - **Board lanes: a board's second term** (lead, 2026-12-25, #609). A board whose grouping has two terms shows the
   first as its columns and the second as lanes: rows across the board in which every column repeats, so the columns
   line up in every lane. A third term and later are not shown. A grouping of one term is the board above, unchanged.
@@ -7270,7 +7588,9 @@ lists what the backend has and what is missing, each piece to get its own issue.
     lane. It does not make the read cheap in every case: the column heads still aggregate the whole filter on every
     read, and with a selective filter the page still walks lanes that hold no matching record until it has found
     `lanes.limit` + 1 keys. A grouping the user picks that no index covers is still
-    answered whole, under part 9's aggregate limits (statement timeout, in-flight share). That includes a board
+    answered whole, under part 9's aggregate limits (statement timeout, in-flight share), its small groups' records
+    read by one partitioned scan for the page and its large groups' by their laterals (5 *A view's grouping*,
+    #841). That includes a board
     whose user removes the second term of a two-term default: the column key page still reads the two-term index,
     but each column's first page no longer has an index range in its order (the lane field sits between) and is
     answered whole under those limits.
@@ -9279,6 +9599,123 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     spec examples' sales list (`state`, `salesperson`) gets `(state, salesperson, ordered_at desc, number, id)`:
     8 path indexes there now (`crates/zn-schema/tests/paths.rs`), three install statements each. A user-picked
     grouping without one is answered whole under the lane limits. Index data only, so `SYNC_VERSION` stays.
+  - *An unindexed grouping reads its records in one scan* (2026-12-28, #841). Each group's lateral is one index
+    range only when an index leads with the group terms; without one it walks the model's order index, keeping the
+    group's rows, until it holds `records.limit + 1` of them: about `limit + 1` times the filter's rows over the
+    group's, cheap for a large group, the whole filter for a small one, so a page of small groups cost groups x rows
+    (measured in the 2026-12-28a review: 6.6 s at 10 groups and 21.1 s at the default 80 on 1M orders, `503
+    ZN-H453` over HTTP). Now the read carries a key path (`zn_sql::query::KeyPath`, a field of `GroupRecords`):
+    `Index` keeps the laterals byte for byte; `Scan { rows }` splits the page by each group's own count (the group
+    page's first measure, `count(*)`), still in one statement. The group page becomes a `MATERIALIZED` CTE
+    `"zn$p"` inside the page's subquery (behind the same tenant gate). The groups of at most `rows` records are
+    read by one partitioned scan: the rows the groups count are kept by a hashed semi join on those groups' keys
+    (`WHERE count <= rows`), numbered by `row_number() OVER (PARTITION BY <keys> ORDER BY <records order>)`, cut
+    at `records.limit + 1` before the records' `ref` and file joins and aggregated per key. Each larger group is
+    read by the lateral above, every branch gated on `count > rows` (checked once per group before it reads). A
+    group takes exactly one side; when no group is small, the semi join's inner side is empty and the hash join
+    ends after the one outer row it fetches first, so the scan side costs nothing. `rows` is `ZN_GROUP_SCAN_ROWS`
+    (default 2,000, 0 to 1,000,000; 0 reads every group by its lateral (or by its walk, #881); out of range
+    `ZN-H733` inside
+    `ZN-H430`), bound once for both sides. The `ref` keys' laterals stay behind the gate (#848), and so do both
+    sides. On the scan side a nullable key compares as `ARRAY[k]` (array equality takes two nulls as equal and
+    still hashes), so the null group needs no branch; the laterals keep their gated branches. The server picks
+    the path with `Model::groups_by_index` (zn-engine `registry/held.rs`), from what the planner builds, never
+    from names: an index whose leading columns after `tenant_id` are exactly the group terms' columns, in any
+    order, among the keys `Model::held` reads (the declared paths' indexes and the primary key), a `ref` field's
+    or an `index` field's `(tenant_id, column)` and a unique constraint's columns. A term behind another column
+    of an index (a lane alone, a second order term) has no range of its own, so it splits.
+    Why the split (the review of the first form, a scan for every group): a grouping of few values (a state, a
+    stage, a kind) puts the whole filter in the page's groups, and the scan sorted all of it to keep `limit + 1`
+    a group: 2.68 to 2.83 s on 1M rows in 5 values (a 1M-row sort spilling 43 MB) against 0.37 to 0.48 s for the
+    laterals, so a 2 to 3M row tenant would have passed the 5 s statement bound on a grouping that worked before.
+    Measured on a scratch database (1M rows of one tenant beside 200k of another, FORCE RLS as the application
+    role, the model's order index, best of three on the VM beside a build; `limit` 20 unless said): 5 groups of
+    200,000: the split 0.44 s, the laterals 0.42 s, the scan alone 2.90 s. Groups of a fixed size, a page of 80
+    (fewer where the size has fewer groups), scan alone against laterals alone: 20 rows 1.50 s against 32.5 s
+    (`limit` 5); 100 rows 1.62 s against 7.9 s (`limit` 5); 500 rows 1.62 s against 5.09 s; 1,000 rows 1.61 s
+    against 3.36 s (1.72 s against 1.81 s at `limit` 5); 2,000 rows (40 groups) 1.53 s against 1.69 s (1.60 s
+    against 1.33 s at `limit` 5); 5,000 rows (20 groups) 1.59 s against 1.19 s; 10,000 rows (10 groups) 1.06 s
+    against 0.53 s. The two cross between 1,000 and 2,000 rows at `limit` 5 and near 2,000 at `limit` 20, hence
+    the default. Mixed pages, the split against the scan alone and the laterals alone: 10 groups of 2,000 with 30
+    of 5,000 and 10,000, 1.66 s, 1.89 s and 1.41 s; 80 groups of 500 to 1,000, 1.65 s, 1.69 s and 2.80 s. About
+    0.44 s of each is the group page's own aggregate, which every form pays.
+    The bound, stated as it is: the group page reads the tenant's whole filtered model once in every form, so a
+    page's cost grows with the rows the filter keeps. On top of it the scan side, when some group is small, reads
+    the filter once more and sorts at most page x `ZN_GROUP_SCAN_ROWS` rows (160,000 at the defaults). Each large
+    group's lateral reads the filter in the records' order up to the group's (`limit + 1`)-th row. When a group's
+    rows are spread evenly along that order, that is about `limit + 1` times the filter's rows over its count, at
+    most (`limit + 1`) x the filter's rows / `ZN_GROUP_SCAN_ROWS` (10,500 rows a group at 1M, `limit` 20), and a
+    few large groups, the case the first form lost, cost `limit + 1` rows a group more than the aggregate. When
+    the group key follows the order (a period, year or batch field on records ordered by a sequence, a date or
+    the id), a group's (`limit + 1`)-th row sits wherever the group starts, up to the end of the filter, so a page
+    of p large groups costs up to p x the filter's rows. Measured at 1M rows, 80 groups of 12,500 in sequence
+    order, a page of 80, `limit` 20: the split 8.23 s against 1.28 s for the scan alone, over the 5 s statement
+    bound, so such a page was refused with `ZN-H453`; #881 bounds that case by the walk below, which takes the
+    laterals' place whenever an index the planner builds holds the records' whole order. The crossing moves with
+    the filter's size and `limit` (a larger filter favours a higher setting), so the setting is the operator's.
+    *The bounded walk* (2026-12-28, #881). When an index the planner builds holds the records' whole order
+    (`Model::held(order) == order.len()`), a large group is walked instead of read by its lateral
+    (`KeyPath::Scan { rows, walk: Walk::Order { seek } }`; `Walk::Laterals` keeps the laterals byte for byte where
+    no index holds the order). The group page gives one more column, `"s"`, the first order term's extreme over
+    the group's filtered rows (`min` ascending, `max` descending, `bool_and` and `bool_or` for a `bool`, none for a
+    type with neither: `Seek`, chosen by the server from the field's kind). A second `MATERIALIZED` CTE, `"zn$l"`,
+    walks each group of more than `rows` records: the innermost read holds the tenant gate, the tenant and the seek
+    only (`<first term> >= "s"`, `<=` descending, an index condition of the order index), in the records' order,
+    `LIMIT` the group's own count; around it the caller's scope and filter, the key match (`=`, or `IS NOT
+    DISTINCT FROM` for a nullable key: it filters at most the count's rows, so no branches), the records' order
+    again and `LIMIT cap + 1`, then the `ref` and file joins. A walk is complete when it kept `least(count, cap +
+    1)` rows: every row of the group whose first term is not null lies at or after the seek in the records'
+    order, so the rows it kept are the group's first ones; a null first term sorts last (a twin order's terms
+    never hold null), so the seek can only make a walk come back short. A short walk sends its group to the scan
+    side, whose semi join reads `<small keys> UNION ALL <keys of "zn$l" WHERE n < least(count, cap + 1)>`, and the
+    answer takes the scan's row (`COALESCE`). The scope and filter sit after the walk's `LIMIT` on purpose: the
+    limit then counts index rows read, whatever the filter drops (a filter clustered along the order took 20.3 s
+    with it inside the limit, 0.26 s outside). Rows the scope drops are read inside the walk's index read and
+    dropped before anything ranks, counts or leaves the statement, like any filtered index scan, and a walk they
+    make short goes to the scan, which numbers the group after its filter, so the answer never depends on an
+    unreadable row (rule 9; a test compares a group whose head is 600 hidden rows with the same group once they
+    are gone). No new setting: the walk's bound is the group's own count, a plan shape (`ZN_GROUP_SCAN_ROWS` 0 now
+    walks every group first). The new bound: the group page reads the filter once; the walks read at most the
+    page's large groups' counts in index rows, together at most the filter once; the scan side, when a group is
+    small or a walk came back short, reads the filter once more and sorts at most those groups' rows. So a page
+    costs a few passes over the filter and one sort of it, never groups x rows. Measured on a scratch database
+    (1M rows of one tenant beside 200k and 1k of others, FORCE RLS as the application role, `jit` off, a page of
+    80, `limit` 20, `rows` 2,000, the VM under build load, best of three): 80 groups of 12,500 in sequence order
+    0.24 s (main 12.57 s, refused); the same with one early row per group 1.21 s (main 12.73 s; the seek alone
+    7.50 s, so a seek without the bound is not enough); spread 0.32 s (main 0.34 s); 5 groups of 199,000 in order
+    with 75 small 0.40 s (main 1.27 s); 5 spread groups of 200,000 0.29 s (0.39 s); 80 x 5,000 spread 0.38 s
+    (0.60 s); 80 x 2,500 spread 0.73 s (0.70 s: groups just above the split walk their count, come back short and
+    go to the scan, a small cost accepted for a bound that holds on every layout). The tenant of 1,000 rows is
+    unchanged within noise (2 to 4 ms). Rejected: one walk of the order index stopping once every group is full
+    (SQL cannot stop a scan on a per-group condition; a window needs the input sorted by key, the scan side's
+    cost); an expression index made on demand (runtime DDL needs an owner connection outside the planner, rule
+    19, and fixes neither ad hoc groupings nor the first reads; a grouping used often belongs in the view's
+    declared `group_by`, which the planner indexes); the seek alone (one early row per group puts it back at the
+    start, 7.5 to 8.8 s); every group by the scan (2.3 to 2.7 s where the laterals take 0.3 to 0.4 s). A records
+    order no index holds whole keeps the laterals (9.3 s for 80 spread large groups, where the scan alone takes
+    2.6 s but loses on few huge groups): its own issue, #891. Proved in `crates/zn-sql/tests/grouped.rs`: over
+    four layouts (the key following the order, an early row per group, spread, few huge with many tiny), a
+    nullable first order term both ways, a twin order, the null key group, a filter dropping each group's head,
+    a clustered filter and the fixture's own reads, at splits 0, 3, 100 and every group, from the seek and
+    without, the walk answers what the laterals answer; by `EXPLAIN (ANALYZE)` rows, never time: on the
+    key-follows-order page each of the 20 walks is a `Limit` over the order index's scan with the seek in its
+    index condition and reads at most `cap + 1` rows while the scan side fetches at most one, and on the
+    early-row page each walk reads at most its count and the scan numbers exactly the short groups' rows; a
+    group of exactly the split is not walked; one statement.
+    Should a page pass the statement bound (a 10M row filter is about ten times these times, the aggregate
+    alone near the bound), the read is refused with `ZN-H453` like any aggregate under the lane limits, never
+    cut silently, and a narrower filter is answered (rule 18). The caller's scope and filter stay in the `WHERE`
+    of the numbered rows, before `row_number`, so an unreadable row never takes a rank (rule 9). The laterals
+    stay for an indexed term (#854: 283 to 460 ms at 10k groups, each group one range stopping at its limit).
+    Rule 17: still one statement (`crates/zn-server/tests/roundtrips.rs` "group orders by an unindexed field with
+    records"). Proved in `crates/zn-sql/tests/grouped.rs`: at splits of 0, 3, 100 and every group, the read
+    answers the same groups, counts, measures, key names, records and `more` as the laterals over a dozen reads
+    (a filter that drops each group's head included); the scan side reads the records' table once (one loop,
+    one window, against 20 loops for the laterals) behind the `set_config` gate with a merge join or a nested
+    loop avoided (with the hash join avoided the planner may probe an index per key instead, each loop one
+    group's rows); with 5 groups of 200,000 the semi join finds no small group, the window numbers no row, each
+    group's lateral reads at most `limit + 1` rows, and a page mixing them with two small groups answers as the
+    laterals and the scan alone do, in one statement.
 - Planner risk: R0 is metadata only, and any step on a table the same plan creates; R1 scans or builds over
   existing rows (validate, index build or drop). The planner never emits R2 or R3: data changes are
   migrations and drops are retirements.
@@ -9924,8 +10361,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
           and T1 stays held until a run for every tenant moves it; a contract reads past a released hold and a
           `ZN-H819` hold to the first that holds it back, and runs once none does) and
           `crates/zn-install/tests/install.rs` (a
-          same-target plan that adds a path index: the run for T2, like the run for both, is refused naming
-          T1 with nothing applied; released, the run for T2 contracts and builds the index). A full run is
+          same-target plan that adds a path index: while T1 is held, the run for T2 plans nothing on every run
+          and is never refused (see "No deadlock" below); released, the run for T2 contracts and builds the
+          index). A full run is
           unchanged (its tenants' holds were always seen).
     - **Releasing a hold** (lead, 2026-12-16; replaces deleting the `zn_tenant_hold` row by hand):
       `zn tenant release <host> --reason <text>` (`zn_install::Executor::release_hold`,
@@ -10360,10 +10798,13 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     last is enough (2026-12-27, cascade part 3b step 1b, review of #842): the planner orders a plan's steps by
     stage (a stable sort, `zn_schema::planner`), every `AddForeignKey` is made in `Stage::ForeignKey` as a
     `NOT VALID` catalog change, and its validation and every index come in later stages, so the span the key
-    is held over holds only short catalog steps (a key between two triggers that changes nothing at most), never
+    is held over holds only short catalog steps (other `NOT VALID` key additions, such as a key into a table the plan
+    creates, and short catalog changes), never
     an index or table build; `zn-schema`'s planner tests fail a plan whose expand `AddForeignKey` steps are not one
     block. Taking the key per run of adjacent triggers was built and dropped: it cost three statements and a wait
-    point per run for no shorter hold. Past `ZN_INSTALL_CASCADE_WAIT_MS` (900,000; 0
+    point per run for no shorter hold. Confirmed for the delete job's start (2026-12-28, part 3b step 5a, D9): a start
+    during that block gets `ZN-H445` from its try guard and retries a second later; no start falls between runs, since
+    there is one run. Past `ZN_INSTALL_CASCADE_WAIT_MS` (900,000; 0
     to 86,400,000, 0 refuses at once; `zn migrate --cascade-wait-ms`; `ZN-M102`; per wait point: the drain, the
     retake of the key before the first trigger step, the contract lock before each contract a run runs (for the
     pending release's contract that a run of a new target runs first, its poll of the jobs found below too),
@@ -10518,13 +10959,162 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     `tests/across.rs`: the pager over 1,001 tables in slices.
   - *Not built here:* the comparison of a job's edges with `pg_constraint` (its start and the worker's adoption)
     needs a new condition of the query model and comes with them in part 3b.
+  - *A contract waits for every tenant of its release* (2026-12-27, review 2026-12-27c, #849; every tenant of the
+    database and the release's key, both lead under autopilot, 2026-12-28). The job checks above see only live jobs: a tenant a run left
+    unmoved (`ZN-M096`: a job checking or deleting its records, or a reference its logic sets meeting a record
+    being deleted) whose job has ended since showed nothing, so the next deploy's new target contracted the
+    pending release past a tenant that never ran its data steps, and so did `--contract` on the installed target.
+    A contract can add a `NOT NULL` or a `CHECK`, or drop a column whose backfill that tenant never got, and soft
+    drops do not make the other contracts safe. So on every path that runs the pending release's contract (asked
+    for, run first by a new target with or without `--contract`), before the replan and the contract lock, the run
+    lists the tenants **of the database**, held or not, that have not finished that release's data steps and
+    refuses with `ZN-M091` (`InstallError::ContractBehind`) naming the release and them, nothing changed, the
+    release still `Expanded` and serving. Every tenant, not only the run's: the contract changes the shared tables
+    for all of them, so a run for some tenants (`zn tenant create`, `zn migrate` for a few) is refused for a tenant
+    left behind outside it too. The list comes from the reviewed cross-tenant listing `zn_behind_tenants` (section
+    7.1 "Tenants behind a release listed across tenants": tenant ids only, a keyset walk of 10,000 tenants a page).
+    - *Behind:* a tenant whose `zn_tenant_sync` row is missing, or was written before the release's
+      `zn_schema_release` row (`synced_at < created_at`) and holds another key than the release's
+      (`zn_schema_release.sync_sha256`, the key of the target the run that recorded it moved tenants to). A run
+      writes a tenant's row only after its data half finished in full, and forgets it before touching the tenant,
+      so a tenant passed over, stopped part way or never reached (one created after the release included) has
+      none, and one moved on a later visit of the same run has a fresh one. A tenant held for repeated numbers
+      (`ZN-H819`) keeps its row with a key no target has (`zn_sql::control::migrator::HELD_NUMBERS_KEY`,
+      `held:numbers`, never 64 hexadecimal characters, so it matches no run's key and no release's): written
+      over its key when its numbers are found repeating (its time kept, but stamped now when the row held the
+      run's own key, that is when the tenant had finished the run's very target), and written with a fresh
+      time by the walk that moves its data while the index is unbuilt (section 7.17 part 4 (2), refined). So
+      it is behind a release exactly when its data has not moved since, as any tenant is.
+    - *Why the times compare:* `synced_at` and `created_at` are both the same database's `now()` (no clock but the
+      server's), and the release row is committed, by its own statement on the owner connection under the
+      migration lock, before its run starts any tenant's transaction; every run that writes a row holds the same
+      lock. So a row written at or after `created_at` was written by that release's run or a later one, after the
+      tenant's data half under it finished. `now()` is a transaction's start, so the write that marks a tenant
+      starts after the release committed: `synced_at >= created_at` holds even within one clock tick.
+    - *Why the key too:* a release recorded with the target unchanged (`changes_alone`: path indexes or file
+      handles after a framework upgrade, the numbered fields' index build) keeps the same key, so its run skips
+      every tenant as already up to date (section 5 "Tenants already up to date") and writes no row: every
+      tenant keeps the `synced_at` of the release before, older than the new release's row. By time alone
+      every tenant would read as behind it for ever, and the next new target would be refused for all of them,
+      with no run that could move them (the installed release skips them again). A row that holds the release's
+      own key means the tenant ran every data step that release's target needs, whenever it did. The key is
+      recorded on the release row in the statement that inserts it (`Migrator::insert_release_marked`, from
+      `apply::Gate::sync_key`), so no statement is added. Migration `install-0009-release-sync` (risk R0): a
+      nullable `text` column with no default on a control table, metadata only, nothing backfilled; a release
+      recorded before it reads null and is judged by time alone. So a pending release a `changes_alone` run
+      recorded before `install-0009` (key null) refuses the first deploy of a new target for every tenant; `zn
+      migrate` on the installed target moves them all, since the key's code part (`zn_install::sync`: the crate's
+      version and the sources of the data half) changed with the binary that brings `install-0009`, so no row holds
+      it, and the new target then contracts. Three `tests/numbered.rs` cases showed the false
+      positive (each refused for all tenants by time alone) and are the regression, with
+      `a_release_with_the_target_unchanged_lets_the_next_plain_run_contract_it`: a release with the target
+      unchanged, then a new target that contracts it in one plain run. The key rides on the release row the
+      schema half writes; the data half now writes the held key for a tenant held for its numbers (above), so
+      `SYNC_VERSION` is raised to 2 with it (`lib.rs` is among the sources too, so the key moves either way). The
+      RO2 gate needs no `VALUE_CHANGES` or `UNSEEDED` entry (a new column on a seeded table, null on rows recorded
+      before it; `zn_tenant_sync.sync_sha256` already moves on every upgrade run, `UPGRADE_RUN`).
+    - *Holds:* a held tenant is listed like any other. The install leaves out the tenants the holds' own rule
+      names (section 5 "A hold holds back the contract": an unreleased hold of a code other than repeated numbers
+      refuses with `ContractHeld` before this, also outside the run, #672), and the tenants under a released hold
+      of another code: the operator released it so the other tenants go on ("Releasing a hold": only the new
+      release fixes its data), and the walk moves the tenant on a later run (review of #861: naming them as
+      behind took that way out away, and the run that would move them is the one refused). A hold for repeated
+      numbers (`ZN-H819`, released or not) holds back no contract by itself, so this rule names such a tenant
+      when its data has not moved since the release (a tenant under such a hold that a run passed over,
+      `ZN-M096`, was named by neither rule before). One refusal names one rule's set: the holds first
+      (`ContractHeld`), the tenants behind only once no hold holds the contract back, so a tenant is never named
+      twice. The listing reads no hold and `zn_tenant_hold` is not granted to it; the install reads the holds of
+      the listed tenants itself (`hold::holds_among`): nothing when the listing is empty, else the held tenants'
+      listing up to the highest listed id and one read per tenant both held and behind.
+    - *No deadlock with a run that changes only its own work:* the check runs in the schema half, before the
+      walk. A run of the installed target whose only changes are path indexes, numbered index builds or file
+      handle moves (`changes_alone`) contracts the pending release first, so it would be refused, run after run,
+      for a tenant only its own walk could move. So when the target is unchanged, no release is expanding,
+      `--contract` is not asked for, the plan is `changes_alone` and a tenant of the database is behind the
+      pending release (still expanded), the run plans nothing (`apply::behind_first`): a warning names the
+      release, how many and the first ten ids, nothing is recorded, no contract runs, and the walk moves the
+      run's tenants; the next run contracts and records. The listing is handed on to the refusal, so it is read
+      once. A run for some tenants while a tenant outside it is behind plans nothing on every run until a run
+      that covers that tenant moves it; `--contract` in that state is refused (`ZN-M091`, naming the tenants). A
+      tenant under an unreleased hold of another code that is behind counts too, so that run plans nothing
+      rather than being refused with `ContractHeld`, and the walk passes the tenant over until its data is
+      fixed or its hold released. This also covers an upgrade from the framework before, which deleted a held
+      tenant's row and wrote none when it moved: the first plain run moves and records it, the next contracts.
+      A new target first is refused for those tenants, and the same plain run is the way out. Before the review
+      of #861 only the numbered build had this, and only while tenants were held for their numbers: a path
+      index or a file handle move behind a tenant created after the release was refused for ever.
+    - *Round trips* (rule 17): one statement per 10,000 tenants of the database, and one more when their number is
+      a multiple of 10,000, on the application pool's point reader; nothing on a run that does not run that
+      contract. Recording the tenants a walk moved while held for their numbers is one statement more per 10,000
+      of them, none without them; writing the held key when numbers are found repeating replaces the delete it
+      did before (the same count). The holds of the listed tenants: nothing when none is behind, else the held
+      tenants' listing (one statement per page, up to the highest listed id) and one read per tenant both held
+      and behind. A `changes_alone` run of the installed target with the pending release still expanded reads
+      the listing before planning and hands it on, so it is never read twice; an idle run (an empty plan) reads
+      nothing. `tests/install.rs` counts it: the wait sends two statements more than the same run once nothing
+      is behind, and a hold on the tenant behind one more.
+    - *The way out* is the installed release run again for those tenants once their jobs end (`zn migrate` on the
+      installed target, without `--contract`, which moves every tenant), then the new target or the contract.
+    - *Not chosen:* a release id per `zn_tenant_sync` row (a migration of a table with a row per tenant, and rows
+      written before it would carry none, so the first contract after it could not tell); checking only the run's
+      own tenants (a run for some tenants would contract past the others); refreshing `synced_at` of the tenants a run skips (it still refused every deploy after a
+      `changes_alone` release until an extra run). The run's own release, contracted with `--contract` in the
+      schema half before its walk, is not checked this way (no tenant has run it yet); the listing of live jobs
+      before the schema half keeps guarding it.
+    - *Tests* (`tests/cascade_hold.rs`, the fixture's tenants registered in `zn_tenant` as a real tenant is): a
+      tenant left behind by a job that has since ended refuses a new target with and without `--contract` and
+      `--contract` on the installed target, naming only it (a tenant under a released hold, its row forgotten, is
+      not named), nothing changed and the lock free, and once the installed release ran again the new target
+      contracts and installs; a tenant moved on a later visit of the run lets the next target contract; a tenant
+      outside the run, created after the release and never moved, refuses a run for both, for one, asked to
+      contract or not, naming it alone, until a run moves it; a held tenant outside the run is refused for its
+      hold (`ContractHeld`), never as behind, and once released and moved holds back nothing; and a tenant behind
+      under each kind of hold: unreleased of another code (named by the holds alone), released of another code
+      (not waited for: `--contract` contracts and the next target installs), repeated numbers unreleased and
+      released (named as behind, once). `tests/install.rs`, a database from before path indexes with a tenant
+      registered after the release: a plain run plans nothing and moves it, the next contracts, records and
+      builds; `--contract` is refused naming it; a run for the other tenants plans nothing on every run until a
+      run for it moves it; a tenant under an unreleased hold, behind, makes the same run plan nothing rather than
+      refuse, and once released the run contracts past it. Every zn-install test database registers T1 and T2
+      in `zn_tenant` (`tests/common::database`), so a contract's wait is tested against registered tenants.
+      `tests/numbered.rs`: a tenant held for its numbers outside every run, its row written by a run of its own, is stamped up to date and lets the build contract; one that never moved (no row)
+      refuses `--contract` and a new target, while a plain run builds nothing and refuses nothing, until a run
+      moves it; and the upgrade case (the rows deleted as the framework before did): a new target is refused
+      for them, the first plain run moves and records them with the held key, the next contracts and builds.
+      Each of the four parts (the held key's mark after the move, the stamp for the run's own key, the plan of
+      nothing while a tenant is behind, and the released holds left out of the listing) was mutated away and a
+      test failed. zn-sql `tests/across.rs` covers the listing (section 7.1). What changed for operators: `zn migrate --contract` run again after a run
+      that moved no tenant (its own contract refused under the lock, before its walk) or left one unmoved used to
+      contract the release before those tenants moved; it is now refused until a run without `--contract` moves
+      them (the two tests of that path say so); and `zn tenant create` or `zn migrate` for a few tenants that
+      would contract is refused while any tenant of the database is behind.
 - **Reserved zn-sql migration ids** (2026-12-27, lead under autopilot, #753): the cascade part 3b plan holds
   `sql-0013-cascade-states` (step 1c, #798), `sql-0014-recompute` and `sql-0015-chain` (#749), so the parked
   listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) is
   held too (MO2's money functions took `sql-0018-money`, since both designs picked 0017), and
-  `sql-0019-role-rights` for the framework right grants (#822). A pull request that needs a zn-sql id before those land takes the next free one
-  after the highest reserved here, and a reservation is removed in the change that builds it. Grep `sql-00` in
-  `crates/` and this file before choosing one.
+  `sql-0019-role-rights` for the framework right grants (#822). `sql-0020-behind-tenants` is taken by #849, and
+  `sql-0021-id-range` and `sql-0022-id-range-validate` are held for #754 (identity column checks).
+  `sql-0023-cascade-walk` is taken by #833 step 5a, `sql-0024` is held for SQ3's period index (#454),
+  `sql-0025-usage` for the usage tables (UM0, #510) and `sql-0014` and `sql-0015` stay held for #749, so the next
+  free one is `sql-0026`. A pull request
+  that needs a zn-sql id before those land takes the next free one after the highest reserved here, and a
+  reservation is removed in the change that builds it. Grep `sql-00` in `crates/` and this file before choosing
+  one. The same goes for zn-install ids (`install-00`): `install-0009-release-sync` is taken by #849 (section 5
+  "A contract waits for every tenant of its release"), so the next free one is `install-0010`.
+- **The delete job's walk (`sql-0023-cascade-walk`, 2026-12-28, #833 part 3b step 5a, lead under autopilot, D3 and
+  D8; `zn_sql::cascade::walk_migrations`, appended to the cascade tenant migrations so the server applies it with
+  them)**, risk R0, expand only, no new table (the upgrade gate's check 6 and its seed unchanged):
+  - `zn_cascade_work__round__ix` `(tenant_id, job, round, model, id)`, built concurrently: a walk page reads the
+    sources of one level of one model (`round`) in id order, a re-walk deletes its escapees (`0 < round < s0`) in
+    pages, both by this index. Without it each level would read every member of the job (O(levels x members)).
+  - `zn_cascade__cursor__ck`, `octet_length(cursor::text) <= 512` (`Check::JsonOctets`, a new DDL check kind
+    beside the others), added `NOT VALID` then validated in a step of its own: the bound the typed cursor
+    (`zn_sql::cascade::Cursor`, `MAX_CURSOR_OCTETS`) holds by construction, kept by the database for any writer.
+    Before this release the column held only test rows or the rows of refused jobs, all far below it.
+  - Tests: `crates/zn-sql/tests/cascade_job.rs` (the index exists and a walk at chain depth 1,000 reads a level
+    by it, its buffers bounded; the check passes 512 octets and refuses 513 by its name; the Rust count of the
+    printed octets equals Postgres's) and the cascade migration tests that apply every tenant migration in
+    order.
 
 ## 6. AI
 
@@ -10671,8 +11261,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   tested. The set: `zn_due_tenants` (tenants with a ready job or a schedule due), `zn_queue_depth`
   (capped counts only), `zn_held_tenants` (held tenants with the number of their hold's code, added
   2026-12-18 below), `zn_change_tenants` (tenants with new change rows) and `zn_cascade_tenants`
-  (tenants with a live delete job, added 2026-12-26 below) and `zn_parked_tenants` (tenants with a
-  parked job, added 2026-12-27 below); adding one is a decision
+  (tenants with a live delete job, added 2026-12-26 below), `zn_parked_tenants` (tenants with a
+  parked job, added 2026-12-27 below) and `zn_behind_tenants` (tenants behind a release, for an install run
+  about to contract it, added 2026-12-28 below); adding one is a decision
   recorded here. Each is created by a framework migration through a typed `DdlOp::Function` with its body
   a constant in zn-sql (rule 7), `SET search_path` fixed, `EXECUTE` revoked from `PUBLIC` and granted to
   the application role only, and is owned by a dedicated `NOLOGIN` role (`zn_across` by default; never
@@ -11240,7 +11831,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   creating a principal record creates no credential (it has no password yet); an update that changes
   the login of a record that has a credential sets the credential's login to the normalised value
   (`ZN-A517` and a rollback when another credential holds it); deleting a principal record deletes its
-  credential (sessions and failure rows cascade); `active = false` keeps the credential and ends every
+  credential (sessions and failure rows cascade; `zn_auth::credential::remove_users`, one statement for any
+  number of users, section 2.2 "Removing users"); `active = false` keeps the credential and ends every
   session at its next request. Setting a password takes the login from the principal record and
   creates the credential, answering `ZN-A517` when the normalised login is taken. Module `base` stores
   logins in the normalised form (below, "Logins in the sign-in form"), so its unique constraint already
@@ -12398,6 +12990,40 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   *Tests* (zn-sql `tests/across.rs`): the catalog, the columns granted, tenant ids only, the application
   role reads no other tenant's job, another role is refused, the limit clamped in the body, the bound
   refused before anything is sent, keyset pages, one descent per tenant at a page of 10,000.
+- **Tenants behind a release listed across tenants (2026-12-28, #849; CLAUDE.md rules 8, 17, 18, 19).** A
+  contract changes the shared tables for every tenant, so an install run about to contract the pending release
+  must find every tenant of the database that has not finished that release's data steps, also those outside a
+  run for some tenants (`zn tenant create`, `zn migrate` for a few), without reading as each tenant (section 5
+  "A contract waits for every tenant of its release"). A sixth reviewed definer, `zn_behind_tenants(release
+  int8, after int8, "limit" int4) RETURNS TABLE (tenant_id int8, walked int4)`: owned by the across role,
+  `EXECUTE` to the application role only, **tenant ids and a count only**. The across role is granted
+  `zn_tenant (id)`, `zn_tenant_sync (tenant_id, synced_at, sync_sha256)` and `zn_schema_release (id,
+  created_at, sync_sha256)`: never a tenant's name or status, a plan, a release's state or any hold (the keys
+  are SHA-256 hashes of a target, or the fixed held key of section 7.17 part 4, not row data). It reads no
+  hold: a held tenant is listed like any other, and the install leaves out the ones the holds' own rule names
+  (review of #861). Its body (`zn_sql::across::BEHIND_TENANTS_BODY`) walks at most `least(greatest($3,
+  1), 10000)` tenants after `after` over `zn_tenant`'s primary key and, for each, probes the primary key of
+  `zn_tenant_sync` (`(tenant_id)`), written as a correlated subquery with `LIMIT 1` so it stays a probe (as `NOT EXISTS` the planner may turn it into a hash anti join that reads every
+  finished target of the database on each page); the release is read once. It answers one row per walked
+  tenant behind the release (`walked` null) and one marker row with the last tenant walked and how many were,
+  so the walk, not the answer, is the page: a page reads at most 10,000 tenants however many are behind, and
+  a short walk is the last. **No index of its own**: every table is read by its primary key (no index outside
+  the two exceptions above). Install only, never per request: `Db::behind_tenants(release, after, limit)` (a
+  bound outside 1 to 10,000 is `ZN-S390`, nothing sent) and `Db::behind_pages(release, page)`, on the
+  application pool's point reader (its statement timeout applies). Migration `sql-0020-behind-tenants` (risk
+  R0: a new function), last in the server's lists: the definer binds the control list's `zn_tenant` and
+  zn-install's release (with `install-0009-release-sync`) and finished target tables when created.
+  *Round trips:* one statement per 10,000 tenants of the database, and one more when their number is a
+  multiple of 10,000 (1 at none and at 9,999, 2 at 10,000 and 10,001). Measured on the dev Postgres 18 at
+  10,001 tenants, 9,000 of them up to date and 100 held for their numbers (the held key, an older time): 29,131
+  shared buffers for a walk of 10,000 (about 3 per tenant: one probe of `zn_tenant_sync`'s key each), about
+  25 ms, no sequential scan of `zn_tenant` or `zn_tenant_sync` (with the hold probe the body had first: 48,924
+  buffers, about 0.1 s). *Tests* (zn-sql
+  `tests/across.rs`): the catalog and the columns granted, tenant ids only (no other column of the answer; the
+  across role reads none of the other columns), another role refused, the keyset walk with its marker, the
+  bound refused before anything is sent, behind or not (a row before the release, none, one created after the
+  release, a held tenant listed like any other, a release missing, the release's own key), and the statement counts;
+  the start check `ZN-H497` covers it like the others (`crates/zn-server/tests/startup.rs`).
 
 ### 7.2 Egress (batch D)
 
@@ -13601,7 +14227,7 @@ that framework migrations and the partition run use; the zn-schema planner does 
     every time within 285 years of 1970 comes back exactly, every cursor a page answers among them) and its
     `seq`, both bound, the time within the years 1 to 9999 (`MIN_MICROS`, `MAX_MICROS`); a made-up one only
     moves the start. Anything else is `400 ZN-A579`, as is an instant whose offset passes `+-15:59` (what
-    Postgres holds), so no value reaches the database as an error.
+    Postgres holds) or whose UTC time leaves the years 1 to 9999 (what a stored instant reads back in), so no value reaches the database as an error.
   - *Partitions pruned after the cursor.* The row comparison alone prunes no partition (a review finding,
     checked with `EXPLAIN` on a scratch database of three monthly partitions: all three scanned), so the
     cursor's time also bounds `at` alone (`a.at <= <cursor time> AND (a.at, a.seq) < (...)`): the plan then
@@ -13786,7 +14412,7 @@ that framework migrations and the partition run use; the zn-schema planner does 
       the principal model), so the records grow with the write's own statements (rule 18) and never refuse
       it, as the 64-statement waves above carry any number. Its detail `{"credential"}` says whether a
       credential, and with it every session and sign-in failure of the user, went with the record
-      (`zn_auth::credential::remove`'s answer). No `session.revoke` follows it, unlike a disable: there is no
+      (`zn_auth::credential::remove_users`'s answer, section 2.2 "Removing users"). No `session.revoke` follows it, unlike a disable: there is no
       credential left whose epoch could move, and the detail already says the sessions went.
     - `user.companies` when an update changed the user's company links (the link writers' answer, as for
       roles), shaped as `user.roles`: `{"set"}` or `{"add", "remove"}` as the write gave them, company record
@@ -13800,7 +14426,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
       login change at 9 statements and 7 round trips (8 and 7 before) and a user delete at 8 and 6 (7 and 6
       before); `audit_users.rs` proves a save of the same login costs only the credential's read it cost
       before, a companies change costs exactly what the same roles change costs, and a delete with a
-      credential one statement more than one without (the credential's delete). The metrics label set
+      credential exactly what one without costs (the credential's one keyed delete, section 2.2 "Removing
+      users"; one statement more before it). The metrics label set
       (`zn_audit_writes_total{kind}`) grows by the three kinds, every kind always present.
     - Tests: `crates/zn-sql/src/audit/tests.rs` (each body's exact bytes, refusals, the largest companies
       delta, the three kinds last in `KINDS`), `crates/zn-server/src/records/user_audit/tests.rs` (an
@@ -17029,11 +17656,10 @@ customises (fields, views, rules, activity types), which the framework must neve
   token being the proof it belongs to that record; it then notifies the followers through the same fan-out, whose
   readability check still applies.
 - **Untrusted text.** Everything that arrives by mail is untrusted: the declaration's `body` must be declared
-  untrusted (`ZN-E352`), a mailbox writing inbound text to a field not declared untrusted is `ZN-E307` (reserved,
-  emitted from the first mail-in PR), and an AI session that reads such a message is tainted, so every later write
-  in it needs confirmation (6 "AI"). The AI contract's `untrusted` field flag (`ZN-E251`, reserved in prose, not
-  built) is therefore a prerequisite: if the AI contract has not landed it, the contract PR of this design adds it
-  first, alone, and announces it.
+  untrusted (`ZN-E352`), a mailbox writing inbound text to a field not declared untrusted is `ZN-E307` (live since
+  AI0a, #436), and an AI session that reads such a message is tainted, so every later write in it needs
+  confirmation (6 "AI"). The AI contract's `untrusted` field flag (`ZN-E251`) is therefore a prerequisite; it
+  landed with AI0a (#436), so this design adds only `rich` to the kinds that hold text.
 
 **9. One access path (rules 9 and 19).**
 
@@ -17194,8 +17820,8 @@ in no table, then erases the person and finds the personal one in no table but t
 
 1. Contracts, first and alone, announced to every builder: `.track()`, `capabilities.followable`, the `anchor`
    and `rich` field kinds in the manifest and the SDK (types only), the `messaging` declaration, the `notify` op
-   (refused at run time with `logic.contract`), the `untrusted` field flag if the AI contract has not landed it,
-   `rich` in place of `rich_text` everywhere the contract names it (section 2), `zn check` `ZN-E350`-`ZN-E355` and
+   (refused at run time with `logic.contract`), `rich` in the kinds that hold text (the `untrusted` field flag
+   landed with AI0a, #436), `rich` in place of `rich_text` everywhere the contract names it (section 2), `zn check` `ZN-E350`-`ZN-E355` and
    `ZN-E307`, SDK `ZN-M180`-`ZN-M184`; and the history table's contract, `source` with its `automation` and `inhook`
    values and the nullable `automation_id` and `endpoint` columns (7.14 names the rule and 7.18 the endpoint in
    history).
@@ -17301,14 +17927,21 @@ server and the CLI, `ZN-E380`-`ZN-E389` for `zn check`, `ZN-J750`-`ZN-J759` for 
   of a written reference, `KeepLinks`' target test, the logic batch reads of computes and constraints, the install
   executor's recompute pages and every job's reads. It lives in the one function every table alias of a compile
   goes through, keyed on the catalog's trash flag (`zn_engine::physical::Catalog`), so no caller adds or forgets
-  it; only the trash routes, the purge and the privacy walks compile with a typed `Visibility::Trash` (and set
-  `zn.trash`), which no request input can reach. The privacy walks are 7.11's erasure plan and apply, its retention
+  it; only the trash routes, the purge, the privacy walks and the delete job's walk, check pass and delete pages
+  compile with a typed `Visibility::Trash` (and set `zn.trash`), which no request input can reach. The privacy walks are 7.11's erasure plan and apply, its retention
   pages, the re-seal walk and the lookup re-hash walk with its clear, the erasure request's person read (a record in the
   trash included, typed by the route, never by input), the 7.11 seal step and its zero-plain check, and section 5's
   data steps and backfills on trash models: a trashed record still holds personal data and sealed values, so each
   must reach it (a zero-plain count that skipped trashed rows would read 0, the hard drop would remove the plain
   column, and a restore would bring the record back with its value gone; a contract's `NOT NULL` scans every heap
-  row and fails on a trashed null). Unreadable means not found: a trashed record answers every record route exactly like a missing one (`404
+  row and fails on a trashed null). The delete job's walk, check pass and delete pages (the cascade job of 2.2
+  "Deletes too big for one request"; added 2026-12-28, system review 28b) see trashed rows for the same kind of
+  reason: run as `zn_app` with the live term the walk and check pass would miss trashed children, so once the trash
+  lands a trashed child would be removed by the foreign key's cascade without being frozen or counted (the #741
+  class of rows the walk never saw); and the policy below hides trashed rows from a `DELETE` run without
+  `zn.trash`, so a page would skip a frozen trashed member and the cascade would remove it without that page's
+  handling.
+  Unreadable means not found: a trashed record answers every record route exactly like a missing one (`404
   ZN-H406`, the same statements, since the term rides in the scope and no existence probe runs apart).
 - **Defence in depth in the policy.** A trash model's row-level policy becomes the tenant policy `AND ("deleted_at" IS
   NULL OR (SELECT current_setting('zn.trash', true) = 'on'))` for `USING` (its `WITH CHECK` stays the tenant's). A
@@ -17444,8 +18077,8 @@ server and the CLI, `ZN-E380`-`ZN-E389` for `zn check`, `ZN-J750`-`ZN-J759` for 
   row: one undo of one request, whatever its size, and one purge time for a parent and its children.
 - **Routes** (each in `observe::ROUTES`, counted in `roundtrips.rs`, MCP and chat tools through the same path):
   - `DELETE /api/v1/models/{model}/records/{id}` on a trash model answers `200 { "trash": { "id", "purge_at" } }`
-    (a model without a trash keeps `204`); a write set or action that trashes carries `trash` in its answer. A
-    replay with the same request key answers the same body.
+    (a model without a trash keeps `204`, or `202 {"job"}`, section 3); a write set or action that trashes
+    carries `trash` in its answer. A replay with the same request key answers the same body.
   - `GET /api/v1/models/{model}/trash` (fields, keyset `after`, newest first through the trash index) and
     `GET .../trash/{id}` read trashed records; `GET /api/v1/trash` lists batches newest first, keyset, each one
     only when an `EXISTS` finds one of its root rows inside the caller's delete scope with trash visibility
@@ -19351,7 +19984,11 @@ time zone.
 - **The scope** lists fields whose values pick the series: `ref` (a company), `enum`, `string` or `int`, stored, of
   the model, visible to the declaring module. Every company-owned model that numbers per company
   names its company field here; nothing about companies is special in the framework (rule 5). A null scope value is
-  its own series.
+  its own series. A scope field has no compute, for either kind, and a `ref` among them restricts (the default) or
+  cascades, never sets null (`ZN-E433`, #558): a recompute, or the delete of the record it points at, would write the
+  column outside the update guard (`ZN-H812`, part 4) and move a numbered record into another series. A cascade
+  deletes the numbered records with it, which moves none. A series key derived from other fields comes from a default
+  function, which runs once, at create, before the number.
 - **The date** is a stored `date` field of the model without a compute, read at the draw. When no `date` is declared,
   the period comes from the tenant's today. When the declared date is null at the assignment, the write that
   assigns fills it: the create's insert writes `COALESCE(<date>, <today>)`, and the update that sets the `when` value
@@ -19440,6 +20077,10 @@ time zone.
   Reasons: a counter is never held across a sandbox call or a client round trip, whatever wave count the write
   takes; and every record a draw depends on already holds its final scope and date, computes and trigger ops
   included.
+  A delete job (2.2 "The delete job's statements (part 3b step 5a)") keeps this order untouched: it runs as the
+  framework, every access decision taken at its start and the walk under the starter's principal as it was then
+  (D5 of part 3b step 5, 2026-12-28), and its walk, fence and clean-up pages lock only its own job and work rows,
+  never a user row, and draw no number.
 - **Implicit locks count too** (re-review of #404). Outside the riding case the draw is the last statement that
   locks a row on purpose, but Postgres takes locks no statement names: a foreign key check takes `FOR KEY SHARE` on
   the parent row, and that waits on a writer holding the parent `FOR UPDATE` (a delete; a key update cannot happen,
@@ -19501,9 +20142,8 @@ time zone.
   in one order, two writes can never reach two counters in opposite order, whether they draw from two sequences,
   from two series of one sequence (an action numbering orders of two companies) or through two numbered models: no
   counter-versus-counter cycle, and no separate lock-first statement is needed; with the accounting of implicit locks
-  above, no `40P01` through a counter but the accepted duplicate-key case. The scope and date values it reads are the
-  stored ones after every recompute, so a scope or date valued in SQL by a formula compute takes the same
-  value the compute wrote: there is one expression, the compute's own.
+  above, no `40P01` through a counter but the accepted duplicate-key case. The scope fields and the date are stored
+  columns no compute writes (`ZN-E433`, `ZN-E434`), so the values a draw reads are those the write set.
 - **Riding in the write: 0 statements more.** The draw's CTEs ride inside the statement that writes the numbered
   records, and no statement is added, when all of these hold: the transaction has exactly one statement that writes
   numbered records (the insert of a create or an import page, or the update that sets a `when` value); that
@@ -19511,17 +20151,17 @@ time zone.
   in the sandbox after the insert rules riding out); nothing after it in that wave locks a row the transaction did
   not insert itself, except the parents of its references, which the leading CTE (0) takes first (above, "Implicit
   locks count too"); and the values its records are numbered by are final when it runs (the scope and date bound in
-  the insert, the date filled there, or stored on the rows a `when` update reads; no formula compute values them and
-  no later statement changes them). In a riding page the counts are grouped per series key in CTE (2) before the
-  counter insert reads them, so each counter row appears once in the `INSERT ... SELECT` and a page of 1,000 records
-  of one series moves its row once (`next = next + 1000`), never meeting Postgres's refusal of an `ON CONFLICT DO
-  UPDATE` that would affect one row a second time. This is nearly every interactive create of a model numbered at
-  `create` without logic constraints. The order create of section 8 "Write budgets" numbers nothing (the sales order
-  is numbered at confirm, part 2), so it stays as it is; a confirm rides when its run's update meets the conditions.
-  Every other case (a record inserted in an earlier wave, by a commit trigger's ops included; two numbered models; a
-  later recompute of a parent that already existed; a scope or date valued in SQL; a sandbox call or an unknown
-  reference after the statement) sends the draw as its own statement, as above (1 statement more, 0 round trips);
-  the records it numbers hold a null number until then, seen by no other transaction.
+  the insert, the date filled there, or stored on the rows a `when` update reads; no later statement changes them).
+  In a riding page the counts are grouped per series key in CTE (2) before the counter insert reads them, so each
+  counter row appears once in the `INSERT ... SELECT` and a page of 1,000 records of one series moves its row once
+  (`next = next + 1000`), never meeting Postgres's refusal of an `ON CONFLICT DO UPDATE` that would affect one row a
+  second time. This is nearly every interactive create of a model numbered at `create` without logic constraints. The
+  order create of section 8 "Write budgets" numbers nothing (the sales order is numbered at confirm, part 2), so it
+  stays as it is; a confirm rides when its run's update meets the conditions. Every other case (a record inserted in
+  an earlier wave, by a commit trigger's ops included; two numbered models; a later recompute of a parent that already
+  existed; a sandbox call or an unknown reference after the statement) sends the draw as its own statement, as above
+  (1 statement more, 0 round trips); the records it numbers hold a null number until then, seen by no other
+  transaction.
 - **What the draw writes, as others see it.** The date fill is a value of the caller's own insert or update (part
   2), so it is part of that write like any field: in its version bump, its `updated_at`, its change row and the
   realtime event read from it. The number, when the draw rides, is a column of that same insert or update, so the
@@ -19573,12 +20213,12 @@ time zone.
   connection wait). The cache holds at most `ZN_SEQUENCE_BLOCKS_CACHED` keys (4,096; 64 to 1,000,000), one tenant at
   most half of them (a fair share, rule 18), evicting the least recently used; an evicted block's numbers are
   dropped (gaps, which `fast` allows), and a restart drops every block, as it drops id blocks. `zn check` refuses a
-  `fast` sequence whose scope field gets its value in SQL (a formula compute, `ZN-E433`), since a warm block is
-  picked before the statement runs. A block number can collide only with a value kept by an import or an explicit
-  create after the block was reserved (part 4): on that `409 ZN-H416` from the numbered field's unique index, the
-  write path drops the key's block, refills it (the refill reads the raised counter) and retries the write once from
-  its start, as a transient conflict (a write whose logic already ran in the sandbox runs it again, since its
-  transaction is gone); a second conflict answers `409 ZN-H416` like any explicit collision.
+  scope field with a compute for every sequence (`ZN-E433`, part 2), so the key of a warm block, picked before the
+  statement runs, is the one the write stores. A block number can collide only with a value kept by an import or an
+  explicit create after the block was reserved (part 4): on that `409 ZN-H416` from the numbered field's unique
+  index, the write path drops the key's block, refills it (the refill reads the raised counter) and retries the write
+  once from its start, as a transient conflict (a write whose logic already ran in the sandbox runs it again, since
+  its transaction is gone); a second conflict answers `409 ZN-H416` like any explicit collision.
 - **One renderer.** The format compiles once, at registry load, into an SQL expression over the counter, the date
   and literal parameters (`zn_sql::sequence`); both kinds render through it, a fast number entering as a parameter,
   so the text is built in one place. `@znova/sdk/testing` gets a twin, `sequenceOf(model, field).render({ n, date
@@ -19715,7 +20355,7 @@ time zone.
   statements); every other
   numbering transaction, 1 statement more and 0 round trips, however many records, models, sequences and series it
   numbers and however many trigger levels it runs (a record inserted in an earlier wave or by a commit trigger, two
-  numbered models, a later recompute of an existing parent, a scope or date valued in SQL); a `when` assignment, by
+  numbered models, a later recompute of an existing parent); a `when` assignment, by
   one update or by a run of 100 records, 0 statements more when it rides, else that 1; an update setting a scope or
   date field of a numbered model, the guard probe (0 or 1 statement, 0 round trips); a fast create from a warm block
   0, from a cold key known before `BEGIN` 1 statement and 1 round trip more whatever the number of keys, from a cold
@@ -19753,24 +20393,24 @@ time zone.
   moves its counter once by 1,000; a commit
   trigger that creates a numbered record gets its number in the wave that carries `COMMIT`, and while the test holds
   that trigger's sandbox call open a second writer of the same series commits (no counter is held across the call);
-  two concurrent confirms of one quotation give it one number and move the counter by one, no gap; a create whose
-  company is set by a formula compute lands in the series of the computed value; a transaction holding a counter past
-  the lane's lock wait makes the next draw answer `ZN-H454` within the bound, never hang; creates dated 31 December
-  and 1 January land in two series; with the tenant's zone (7.20) set, two principals in `Pacific/Kiritimati` (UTC+14)
-  and `Etc/GMT+12` (UTC-12) creating at the same instant land in the period of the tenant's zone, and a record
-  confirmed with a null date gets the tenant's today written into it by the confirming update, in its version and
-  change row; two tenants with the same scope values draw
-  independent series from `start`; an import page that keeps `ORD-2612-0040` and draws two in that series gives 41 and
-  42 and leaves the counter at 43, and a kept number whose date parts name another period than its row's date is a
-  dry-run row error (`ZN-H812`); after a restore, a series first drawn after T (a company or month with no counter row
-  at T) is refused like the others until its sequence is confirmed, a confirm with `next` for it starts it there, and
-  a fast series first made after the restore starts at `start + ZN_RESTORE_SEQUENCE_GAP`; N parallel fast creates
-  across two processes give N distinct numbers, ascending per process; a counter raised while a process holds an older
-  block still gives distinct numbers, and a block number that hits a value an import kept is retried once with a fresh
-  block and succeeds; a fast refill with one writer connection in the pool completes (it runs on the write's own
-  connection before `BEGIN`); a fast key first known inside a transaction is drawn there and its spare numbers serve
-  the next create with no refill; scope keys built for one series by a draw, a refill, a kept-value raise and an
-  administrator's raise are equal (one row, the vectors' keys).
+  two concurrent confirms of one quotation give it one number and move the counter by one, no gap; a scope field
+  with a compute (formula or logic) or a scope ref that sets null is refused at `zn check` (`ZN-E433`); a transaction
+  holding a counter past the lane's lock wait makes the next draw answer `ZN-H454` within the bound, never hang;
+  creates dated 31 December and 1 January land in two series; with the tenant's zone (7.20) set, two principals in
+  `Pacific/Kiritimati` (UTC+14) and `Etc/GMT+12` (UTC-12) creating at the same instant land in the period of the
+  tenant's zone, and a record confirmed with a null date gets the tenant's today written into it by the confirming
+  update, in its version and change row; two tenants with the same scope values draw independent series from `start`;
+  an import page that keeps `ORD-2612-0040` and draws two in that series gives 41 and 42 and leaves the counter at 43,
+  and a kept number whose date parts name another period than its row's date is a dry-run row error (`ZN-H812`); after
+  a restore, a series first drawn after T (a company or month with no counter row at T) is refused like the others
+  until its sequence is confirmed, a confirm with `next` for it starts it there, and a fast series first made after
+  the restore starts at `start + ZN_RESTORE_SEQUENCE_GAP`; N parallel fast creates across two processes give N
+  distinct numbers, ascending per process; a counter raised while a process holds an older block still gives distinct
+  numbers, and a block number that hits a value an import kept is retried once with a fresh block and succeeds; a fast
+  refill with one writer connection in the pool completes (it runs on the write's own connection before `BEGIN`); a
+  fast key first known inside a transaction is drawn there and its spare numbers serve the next create with no refill;
+  scope keys built for one series by a draw, a refill, a kept-value raise and an administrator's raise are equal (one
+  row, the vectors' keys).
 - **Security tests** (rule 19), each route and path: a sequence of another tenant, of an unreadable model or
   unknown answers exactly like a missing one (`404 ZN-H813`, same body, same statements); a caller without
   `sequence.manage` is refused on the routes and on explicit values (`ZN-H814`, `ZN-H810`), and no AI path may
@@ -20014,6 +20654,23 @@ counts, the measured contention, the names of the functions and settings it adde
   - The targets of every tenant found repeating are forgotten first, before any hold is written, so a run that
     stops between two holds (an error on one tenant, a crash) never leaves a held tenant recorded as up to date,
     which would keep it held after its numbers are fixed.
+  - *Refined (2026-12-28, lead under autopilot, #849, review of #861):* "forgotten" no longer deletes the row,
+    and "records no target" no longer writes nothing. A contract waits for every tenant whose data has not moved
+    since its release (section 5 "A contract waits for every tenant of its release"), and a held tenant with no
+    row could not tell a moved tenant from one never moved: a tenant held for its numbers that a run passed over
+    would contract past, and one whose data moved would hold back the very contract the next build needs. So a
+    tenant found repeating keeps its row, with the key no target has written over its key
+    (`zn_sql::control::migrator::HELD_NUMBERS_KEY`, `held:numbers`, `Migrator::hold_synced`): its time is kept,
+    but a row that held the run's own key (the tenant had finished that very target) is stamped now, as up to
+    date as the release the run records with that key. The walk that moves such a tenant while the index is
+    unbuilt records it with the held key and the time (`Migrator::mark_synced`, one statement for all of them,
+    none without them; not while its shipped data waits for a delete job). Skipping is unchanged: no run's key
+    matches the held one, so every run still visits the tenant. Contracts: a held tenant whose data moved since
+    the release is up to date, so the hold still never holds back the contract (no deadlock with the build); one
+    whose data never moved holds it back like any tenant behind (`ZN-M091`), and while it does, a run of the
+    installed target whose only change is the builds plans nothing (section 5 "No deadlock", which covers path
+    indexes and file handles the same way) so its walk can move it. No
+    schema change (the column stays `NOT NULL`); `zn_install::sync::SYNC_VERSION` is raised to 2.
   - The approval (`Options::approved`) of the plan with the builds carries over to the plan without them only when
     the second is the first minus its numbered index builds step for step, in order: both plans are made and
     compared (`apply::carry`), never assumed. Any other difference keeps the approval on the old hash, so a plan
@@ -20075,6 +20732,56 @@ counts, the measured contention, the names of the functions and settings it adde
   moved, changed or riskier step, the build kept, another approval or none do not), `zn-sql/tests/control.rs` (the
   mark: once, again with the same hash writing nothing, refused over another hash or release with nothing
   changed).
+- #557 (draw metrics and benches; builder under autopilot, 2026-12-28). `Numbered.kind` (`zn_sql::sequence::Kind`,
+  `Gapless` or `Fast`, filled by the registry from the declaration) landed here, the first of #557, SQ2 and SQ4a to
+  start. The draw statement answers two columns more after `numbered`: `gapless` and `fast`, the numbers it gave per
+  kind (the rows of its `r{i}` of that kind: records still due, each numbered once the verdicts passed; a record with
+  two numbered fields counts once in `numbered` and twice here), as scalar counts over CTEs it already runs: still
+  one statement, no join, every statement and round trip budget unchanged. `zn_sql::sequence::drawn` decodes the
+  answer into `Drawn`; `Tx::draw` still answers the records numbered. zn-server's `SequenceMeter` (in
+  `records/sequence.rs`, read by the metrics source `Sequences`) counts `zn_sequence_draws_total{kind}` (`gapless`,
+  `fast`) and `zn_sequence_refused_total{reason}`: `explicit` (`ZN-H810`), `immutable` (`ZN-H811`), `series`
+  (`ZN-H812`, the draw's three series rules included), `held` (`ZN-H816`, 0 until SQ4a answers it) and `exhausted`
+  (`ZN-S351`), every label value always present, no tenant, model, field or series label. When: on the request
+  routes `key::commit` keeps the draw's answer from its wave (`committed`, through `keep_at`) and counts it only once
+  the wave carrying `COMMIT` returned, so a rolled-back or unknown commit counts nothing; an answer that does not
+  decode as `Drawn` is logged and counts nothing, an under-count only a bug can cause. It returns `Option<Drawn>`
+  for SQ2's spare. A schedule page counts its draw once `draw_now` sent it,
+  before its job commits in zn-jobs (a job failing after its draw has counted numbers that rolled back: rare, and
+  said in the help text). Refusals are counted by answer code at the sites that answer them (the update route's
+  parse, the update guard, the explicit check, the commit's draw, `draw_now`), so SQ4a's held answer and an SQ2
+  refill mapped through `draw_error` count with no new wiring; zn-install's shipped draws and refusals are not
+  counted (no server process; its run report says them). Benches (rule 20): `zn-sql/sequence_draw` (the render of
+  one confirm's draw), `zn-sql/sequence_draw_page` (a create of 1,000 records with a fast and a gapless field and 10
+  kept numbers, 100 iterations, apart so its band never hides the one-record render) and `zn-sql/sequence_format`
+  (the widest format through `probe`, four scope values, a daily reset). Tests: zn-sql `tests/sequence.rs` (five
+  records over two kinds answer 5, 3 and 2; one record drawing both fields 1, 1 and 1; a `when` draw counts only
+  the records it numbers; a draw that only keeps counts none), zn-server `tests/sequence.rs` (each reason counted
+  once by the route that answers it, a confirm's draws counted, a commit refused after its draw counting nothing, a
+  fast create counted as fast, a schedule page's draw, a schedule page refused at the counter's maximum counted as
+  `exhausted` by `draw_now` with no number), `tests/observe.rs` (every series present, no other label), and
+  `keep_at`'s cases in `records/key.rs`.
+- #558 (scope fields no write moves; builder under autopilot, 2026-12-28). Traced on main, the writes that can
+  change a numbered record's series inputs: the record API update and the update runs of logic ops (guarded,
+  `ZN-H812`); logic setting a numbered field (a contract fault); the series date (`ZN-E434` already refuses a
+  computed one, no reference writes it, and shipped updates keep the tenant's value). Two were not guarded: a scope
+  field that is a stored compute, formula or logic, written by `zn_logic`'s effects on every settle (a recompute of
+  another model's write included: an order's company computed from its customer's moves every numbered order when
+  the customer is edited) and by the install's release recompute; and a scope `ref` with `on_delete: set_null`,
+  nulled by the foreign key when the record it points at is deleted (the record delete and #833's delete jobs), a
+  null scope being its own series. `ZN-E433` now refuses both at `zn check` (it refused only a formula on a `fast`
+  scope): a scope field has no compute, for either kind, and a scope `ref` restricts or cascades. Every write that
+  can change a scope value is then the guarded update, at 0 statements and 0 round trips on every path, the install
+  included (no zn-install change, no `SYNC_VERSION`); no shipped module or example was refused (the sales order's
+  `company` is a plain restricting ref, the upgrade fixture's `kind` a plain enum). The alternative, a guard in the
+  effects' write, an install path keeping or holding a moved record and a probe before a delete, was not taken: its
+  refusal would land on a write to another model, answered for records the editor may not read (rule 9), the
+  install would need its own path and leave a compute stale on numbered rows, and a delete would need a probe of
+  every numbered model pointing at the record. Not built yet, and to go through the update guard when built: the
+  import's update mode (3.1) and revert (7.13). Tests: zn-engine `tests/sequence.rs` (a logic or formula compute as
+  scope for a gapless sequence, a formula for a fast one, a set-null ref, each `ZN-E433` with the field left out of
+  the fix's list; restrict, cascade and the default accepted; a computed or set-null field outside the scope no
+  finding).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
@@ -20230,8 +20937,8 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
     module's own models and those it lists in `depends`; the host refuses any other op of the unit's write set
     (`logic.contract`, part 6). Reasons: the role's grant bounds what the role may do anywhere, and `writes` bounds
     what a stranger's call may do through this one door, visible in `zn check` and `zn explain`; and a text field
-    listed here holds a stranger's text, so once the AI contract's `untrusted` flag lands (`ZN-E251`) it must be
-    declared untrusted, like a mailbox's (`ZN-E307`) and a call's writes;
+    listed here holds a stranger's text, so it must be declared untrusted (the AI contract's flag, `ZN-E251`,
+    landed with AI0a, #436), like a mailbox's (`ZN-E307`) and a call's writes;
   - `sends` and `calls` (optional): the mails and call definitions a unit may queue, each also in the action's own
     `sends` and `calls`, so what a stranger can set off is listed where a reviewer reads it.
 - **Typed mapping, no code.** A pointer is RFC 6901 (at most 256 bytes and 16 tokens), resolved by the host in Rust.
@@ -20258,8 +20965,8 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
   not unique, not readable by the role, secret, or sensitive without its equality hash); `ZN-E445` `verify` or
   `sender_id` (an unknown shape, a parameter out of its grammar, `id` in the signed parts without a `sender_id`
   header); `ZN-E446` `when` or `each`; `ZN-E447` `writes`, `sends` or `calls` (a field the role may not change, a
-  computed, readonly, system or file field, a mail or call the action does not list; reserved until the `untrusted` flag
-  lands: a text field not declared untrusted); `ZN-E448` (a warning) the definition allows `token`, so its bodies are
+  computed, readonly, system or file field, a mail or call the action does not list, a text field not declared
+  untrusted); `ZN-E448` (a warning) the definition allows `token`, so its bodies are
   proven by no signature (least privilege: shown wherever the module is reviewed); `ZN-E449` (a warning) a verify
   shape with no timestamp and no signed `sender_id` (no `sender_id`, or one the signature does not cover), whose
   replays are caught only within `ZN_INHOOK_REPLAY_TTL_S` by the signed bytes' hash (part 5). A module whose `needs`
@@ -21127,8 +21834,8 @@ nothing secret is ever in a prompt.
   reserved by this design in `docs/error-codes.md`) marks a text-holding field whose value comes from outside the
   tenant's people: inbound mail (7.12, `ZN-E307`), what a call writes (2.3, `ZN-E310`-`E319`), an inbound definition's
   text (7.18). SDK `.untrusted()`; `zn check` refuses it on a kind that holds no text (`ZN-E251`) and on a secret
-  field or one the module computes (`compute`, `default_function`), whose value comes from module code and not from
-  outside (`ZN-E450`). `ZN-E451`-`ZN-E469` stay for the AI build pull requests and feature tools.
+  field, one the module computes (`compute`, `default_function`) or a sequence, whose value comes from module code or
+  the framework and not from outside (`ZN-E450`). `ZN-E451`-`ZN-E469` stay for the AI build pull requests and feature tools.
 - **What taints.** A tool result that holds a non-null value of an untrusted field, any result of a feature tool
   declared untrusted (an import's profile, sample and errors, 3.1) and every MCP call. The executor reports it; the
   chat run takes `tainted_at` at once for the rest of the turn and stores it with the turn (part 8), so the thread
@@ -21343,6 +22050,22 @@ error. `ZN-C742`-`ZN-C749` stay for its later tools.
 
 **As built.** Each build pull request records here what it settled where this design left room (exact statement
 counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
+
+- AI0a (#436), the `untrusted` field flag: `manifest::Field::untrusted` and `registry::Field::untrusted` (serde
+  default, written only when true, so every manifest without it reads and writes as before), SDK `.untrusted()` on
+  the chain (typed to the text kinds) and `untrusted: true` in the options form of the text, json and file builders.
+  The kinds that hold text are `FieldKind::holds_text`, mirrored by the SDK's `TEXT_KINDS`: `string`, `text`,
+  `rich_text`, `email`, `phone`, `url`, `json` and `file` (a file's name and media type come from outside and reach a
+  model as metadata, so an attachment field can be flagged); `rich` joins them with its kind (7.12). `ZN-E251` at
+  `<field>/untrusted` refuses any other kind; `ZN-E450` at the same pointer refuses a secret, a compute (stored or
+  not), a `default_function` and a `sequence` (the framework writes the number, so it never comes from outside); one
+  finding per field, `ZN-E251` first. Allowed beside it: `pii`, `ai`, `sensitive`, `readonly`, `required`, a literal
+  default, an extension field. `ZN-E307` is live: a mailbox whose `writes` names a field that holds text and is not
+  untrusted, at `writes/<j>`, after the `ZN-E306` checks of the same entry. The per-field check is a branch on the
+  flag and builds nothing without a finding, so the check pass's cost is unchanged. An action argument has no flag
+  (an argument comes from the caller and is never stored in a record, so no record tool returns it): the manifest's
+  `Param` refuses the key, and the SDK refuses any `untrusted` value on an argument (`ZN-M047`) rather than drop it silently. The rest of the contract (route levels, rights, flags,
+  the request key scope) is AI0b's.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
@@ -22111,7 +22834,7 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   (`ZN-M160`). `zn check`: the interim refusal of a currency cut into money (`ZN-E471`) is gone, and a stored `get`
   compute into money must depend on its currency (`ZN-E473` at `compute/depends`), since a currency switch re-fits
   only non-computed amounts. The stored-values step is `zn_install::money::recut`, run after the recomputes of every
-  data-half run (`SOURCES` gains `money.rs`, `SYNC_VERSION` is raised): per model with money, `RecutPage`s of
+  data-half run (`SOURCES` gains `money.rs`, `SYNC_VERSION` is raised to 3): per model with money, `RecutPage`s of
   `ZN_INSTALL_PAGE_ROWS` rows keyed by id, each its own transaction under the page lock wait, tried again like a
   recompute page; amounts with only zeros past their decimals are re-cut without a version change, the others
   counted per field and logged (`ZN-H870`); a stopped step starts over and re-cuts nothing twice; no statement
@@ -22189,24 +22912,26 @@ server and the CLI's server half, `ZN-J790`-`ZN-J799` for the jobs, `ZN-E480`-`Z
 `ZN-S376`-`ZN-S379` for `zn-sql` (all reserved in `docs/error-codes.md`; `ZN-S370`-`ZN-S375` were already taken by
 database TLS).
 
-In short: **text search** needs no copy at all: each field a model lists under `search` gets a GIN index of its words
-(with `tenant_id` in it) on the model's own table, and a `matches` filter operator searches it through the record
+In short: **text search** needs no separate store: each field a model lists under `search` gets its words stored
+beside it on the record's row and a GIN index of them (with `tenant_id` in it) on the model's own table, and a `matches`
+filter operator searches it through the record
 API's own compiler, so the launcher, the record API and the AI tools share one path. **Meaning search** keeps chunk
 vectors in one table per model beside the model's table, filled from the change log by a consumer that calls the
 tenant's embedding provider through egress. A search ranks only rows the caller may read: the record rules, the trash
 filter and the field rights are part of the ranked statement, never applied to its results. Every set of vectors is
 searched **exactly** (all of a tenant's vectors of that model, through a `tenant_id`-led key) while it is under a
-measured size; a larger set gets an approximate HNSW index that holds **only that tenant's rows**, which is not led by
-`tenant_id` and therefore waits for an exception to rule 8 that only the owner can grant (part 4). Until then a large
-set stays exact: complete, slower, never refused; exact work past what one request may scan runs as a job of the
-caller (part 10).
+measured size; a larger set is searched approximately by a **pre-scan** of each chunk's one-bit sign vector, also
+through the `tenant_id`-led key, whose best candidates are ranked again exactly (part 4; chosen over a one-tenant
+HNSW index after SE1's measurements, so rule 8 holds as written and no exception is asked of the owner). `exact: true`
+always runs the exact path: complete, slower, never refused; exact work past what one request may scan runs as a job
+of the caller (part 10).
 
 **1. Scope and what it changes elsewhere.**
 
 - **In scope.** Text search over the `search` capability (the `matches` operator, its index, ranking), the launcher's
   search route (the search-provider API of `docs/design.md`), the vector store of the `embed` capability, the
   embedding consumer and its backfill, embedders (a provider entry, a model and a size), the `find` route and the AI
-  catalog's `find` tool, and the approximate index for large sets.
+  catalog's `find` tool, and the pre-scan for large sets.
 - **Out of scope, with where it goes.** An external search engine (rule 6 allows one only as a rebuildable projection;
   nothing measured asks for it); the text inside files (needs extraction in the isolated worker of 7.8, its own item);
   typo tolerance and similarity ranking of short names (pg_trgm, measured first, Not now); a model that reranks hits;
@@ -22225,7 +22950,8 @@ caller (part 10).
 - **Text.** The fields a model lists in `capabilities.search` (stored text fields; `zn check` already refuses a secret,
   a missing or a non-text field there). Each is indexed on its own, so a field the caller may not read is left out of
   the match (part 5). The words come from `to_tsvector('simple', <field>)`: the `simple` configuration lower-cases and
-  splits words with no stemming and no stop words. Reason: it is immutable (an expression index needs that), it treats
+  splits words with no stemming and no stop words. Reason: it is immutable (part 7's stored words are one immutable
+  function of the field, SE1), it treats
   every language alike, and a tenant's records mix languages; stemming per language is a later option per field (Not
   now), which would be an index rebuild built concurrently. `rich` fields (7.12) are indexed by the strings of their
   text nodes only, through an immutable expression over the tree (`to_tsvector('simple',
@@ -22262,7 +22988,8 @@ caller (part 10).
   `physical::ObjectKind`, named like link tables, so it starts with its table's name and `<module>_`; a physical
   naming contract change, made first and alone, SE0). Columns: `tenant_id`, `record` (the model's id), `embedder`
   (part 9), `path` (the stable key of the declared path, `int2`), `chunk` (`int4`, from 0), `dims` (`int2`), `vec`
-  (`halfvec` without a size), `digest` (`bytea`, 32 bytes), `via` (`int8`, null on a path without a reference: the
+  (`halfvec` without a size, `STORAGE PLAIN`), `digest` (`bytea`, 32 bytes), `via` (`int8`, null on a path without a
+  reference: the
   record the path's one hop reached, of the model `path` names), `version` (the record version the chunk was made
   from) and `at` (when). Primary key `(tenant_id, record, embedder, path, chunk)`; composite foreign keys `(tenant_id,
   record)` to the model's table `ON DELETE CASCADE` and `(tenant_id, embedder)` to `zn_embedder`; a check
@@ -22273,12 +23000,16 @@ caller (part 10).
   row holds.
 - **Why per model and not one shared table.** A shared table cannot hold a composite foreign key to each model's
   table, so a purge would need its own cleanup and an orphan sweep; per model, the cascade does it inside the purge's
-  own statement. Per model also gives each set its own statistics, its own approximate indexes and a natural split of
+  own statement. Per model also gives each set its own statistics, its own sign vectors (part 4) and a natural split of
   the data, and the table goes with its model under section 5's soft drop rules.
 - **`halfvec`**: 2 bytes a dimension, half of `vector`, and pgvector indexes up to 4,000 dimensions of it (2,000 of
-  `vector`). The loss of recall against `vector` is measured on our fixture in SE1 before the type is fixed; `vector`
-  is the fallback. Storage of the column (inline or TOAST) is chosen by the same measurement, since an exact search
-  reads every vector of a set.
+  `vector`). SE1 measured no loss: the exact top 10 by `halfvec` matched the 32-bit top 10 on every query, on
+  clustered and on random vectors, and the exact path ran 1.5 to 2 times faster than over `vector`, so `vector` is no
+  fallback. The column is stored inline (`STORAGE PLAIN`): pgvector's types default to out-of-line storage, which
+  moves every row over about 2 KB (a `halfvec` from about 1,000 dimensions) to TOAST, and that doubled the exact path
+  in memory (1,536 dimensions, 100,000 chunks: 850 ms against 416 ms) and made it about 20 times slower from disk.
+  Inline fits a row up to the 4,000-dimension bound (8,000 bytes of vector and about 110 of row, under the 8,160-byte
+  row limit); SE3 tests a 4,000-dimension row.
 - **The metric** is cosine distance (`<=>`), the one every common embedding model is trained for; one metric means one
   operator class and one index per set. Another metric waits for a model that needs it.
 - **Embedders**: `zn_embedder (tenant_id, id, provider, model, dims, state, version, created_by, created_at,
@@ -22294,9 +23025,9 @@ caller (part 10).
   holds ids and a code, never text, so an erasure has nothing to remove from it. A row goes when the path embeds on a
   later change, when a retry finds its record gone (a purged record leaves its row until then: ids only), or with its
   embedder.
-- **Sets**: `zn_embed_set (tenant_id, model, embedder, rows, records, cursor, state, index_state, updated_at)`, one row
+- **Sets**: `zn_embed_set (tenant_id, model, embedder, rows, records, cursor, state, updated_at)`, one row
   per model and embedder, kept by the consumer in the same wave as its writes: `rows` (chunks) decides exact or
-  approximate (part 4) and whether a find runs inline (part 10), `cursor` is the backfill's keyset position, `state`
+  pre-scan (part 4) and whether a find runs inline (part 10), `cursor` is the backfill's keyset position, `state`
   `filling`, `ready` or `failing`; its foreign key to `zn_embedder` cascades.
 - **Postgres, not an external engine** (rule 6, and section 12 "Search index"): the vectors sit in the same
   transactions, row-level security, backups and restores as the records, and a search joins them to the records in
@@ -22310,27 +23041,85 @@ it cannot lead with `tenant_id` as rule 8 asks. The options weighed:
 
 | Option | What it does | Verdict |
 |---|---|---|
-| (a) Exact search under a size bound | the set's rows found through the `tenant_id`-led primary key, distances computed for all of them, sorted | **chosen for every set**: rule 8 holds as written, results are exact and complete, nothing spans tenants. Cost grows with the set: a guess of a few tens of ms per 20,000 chunks of 1,536 dimensions, measured in SE1 before the bound is fixed |
+| (a) Exact search under a size bound | the set's rows found through the `tenant_id`-led primary key, distances computed for all of them, sorted | **chosen for every set**: rule 8 holds as written, results are exact and complete, nothing spans tenants. Cost grows with the set, measured in SE1: about 2.5 µs a chunk at 768 dimensions and 4.2 µs at 1,536 while the set is in memory (20,000 chunks of 1,536: about 85 ms), 40 to 85 µs a chunk read from disk |
 | (b) Hash partitions by tenant with HNSW per partition, iterative scans and a post-filter | each partition's index still holds many tenants | rejected: one tenant's vectors decide another's recall and speed (pgvector's own guidance for many tenants), and a small tenant in a large partition makes the filtered scan walk past `hnsw.max_scan_tuples` before it finds a page, so its results are both slow and incomplete. Dominated by (a) for small tenants and by (c) for large ones |
-| (c) An approximate index holding one tenant only | a partial HNSW index `WHERE tenant_id = <t> AND embedder = <e>`, or later a list partition for that tenant | **chosen for sets past the bound, once the owner grants the exception** (below): isolation is physical (the index cannot reach another tenant's row), recall does not depend on other tenants, and the DDL is one index per large set, built by `zn maintain` |
+| (c) An approximate index holding one tenant only | a partial HNSW index `WHERE tenant_id = <t> AND embedder = <e>`, or later a list partition for that tenant | **recorded, not built** (SE1): isolation is physical and recall does not depend on other tenants, but (f) gave the same recall with every index tenant-led, no rule 8 exception, no builds (a 300,000-chunk index took 6 minutes and 792 MB, 1,000,000 an estimated 25 minutes and 2.5 GB) and no shared-memory failure; revisited only if measured sets pass (f)'s budget, with the exception below |
 | (d) A filtered approximate index with a tenant label | an extension that filters by a label inside the graph | rejected now: a new dependency (section 10), and the label types seen in maintained extensions are small integers, not our `int8` tenant ids; re-checked if one fits |
 | (e) An external rebuildable projection | a separate engine fed from the change log | rejected now: a second store with its own access model, so rules 9 and 19 would have to be proven twice, and a network call per search; allowed later by rule 6 if measured numbers ask |
+| (f) A pre-scan of sign vectors | each chunk's one-bit sign vector (`binary_quantize(vec)`, `dims / 8` bytes) read through the `tenant_id`-led key, the best candidates by Hamming distance, then those ranked exactly by cosine | **chosen for sets past the bound** (SE1, below): rule 8 holds as written, every statement is tenant-led, the scan reads about a twelfth of the exact path's bytes |
 | IVFFlat | cluster lists trained on the data | rejected: needs training data per index, recall falls as a set grows away from its training, so it needs rebuilds; HNSW grows row by row |
 
 **The exact path** (every set, built first). One statement per search (part 13): the set's chunks of the active
 embedder, through the primary key range `(tenant_id, record, ...)` joined to the model's table under the caller's scope
 (part 5), the distance of each readable chunk, the least distance per record, ordered by `(distance, id)` with a keyset
 cursor on both (section 3 "No data caps"), `limit + 1` rows to know whether there is more. Its time depends on how many
-chunks the tenant has and how many of them the caller may read, never on where unreadable rows lie (part 5).
+chunks the tenant has and how many of them the caller may read, never on where unreadable rows lie (part 5). SE1
+measured the plan (a primary key range, a merge join with the record key, the least distance per record, a top-N
+sort; planned in under 1 ms) and its cost in table (a): 100,000 chunks of 768 dimensions in 249 ms and 1,000,000 in
+2.5 s while in memory. A set read from disk is 15 to 30 times slower, so the inline bounds hold only for sets that stay
+in memory (risk R1 below).
 
-**The approximate path** (large sets, SE6, after the owner's answer):
+**The approximate path: the pre-scan** (large sets, SE6; SE1, lead 2026-12-28):
 
-- **When.** A set whose `rows` passes `ZN_SEARCH_EXACT_ROWS` (a placeholder of 20,000 until SE1's numbers set it) is
+- **Sign vectors.** The consumer's wave writes each chunk's sign vector in the same statement as `vec`
+  (`binary_quantize(vec)`), for every set, so a set that crosses the bound needs no build and no DDL. They are kept
+  apart from the wide `__embed` rows so that the scan reads only them: SE1 measured a narrow table with the same key
+  (160 bytes a chunk at 768 dimensions against 2 KB); a covering `tenant_id`-led index that includes them is the other
+  shape. SE6 measures both and fixes one, and its physical name is a contract change made first and alone. A sign
+  vector inside the `__embed` row would make the scan read the whole row and lose the gain. A sign vector goes with
+  its `__embed` row: a composite foreign key `ON DELETE CASCADE` to it, or deleted in the same page as it (SE6 picks),
+  so a purge, an erasure (part 11), a revoked consent's cleanup and a retired embedder's cleanup (part 8) reach it.
+- **When.** A set whose `rows`, counted in 768-dimension equivalents as `ZN_FIND_INLINE_ROWS` is (a set's `rows` times
+  its size over 768), passes `ZN_SEARCH_EXACT_ROWS` (50,000, SE1: the exact path at that size takes 105 to 125 ms, for
+  50,000 chunks of 768 or 25,000 of 1,536) is searched by the pre-scan, decided per branch from the embedder cache's
+  `rows`, so no set stays on the exact path above the inline bound only because its vectors are large.
+- **The statement**, one per search as the exact path: the tenant's sign vectors in the primary key range, under the
+  caller's scope, the path list and the grant and consent condition (part 5), so the candidates are readable chunks
+  only; the best `ZN_SEARCH_PRESCAN_CANDIDATES` (400) by Hamming distance (`<~>`) against the query's sign vector,
+  ties by key; those candidates' `vec` read by primary key and ranked exactly by cosine; the least distance per record,
+  ordered by `(distance, id)` with the same keyset cursor; `limit + 1`. The answer says `exact: false`.
+- **Measured** (SE1, 300,000 clustered chunks of 768 dimensions, 50 queries): recall at 10 against exact of 0.775 with
+  100 candidates and 1.000 with 400 or 1,000, in 141 ms (exact: 750 ms in memory, 9 s from disk); the sign scan alone
+  over 1,000,000 chunks in 390 ms (the scan only: SE6 measures the whole statement, the scan, the join to the records
+  under scope and the rerank, and sets the final budget of part 13 from it). A request's pre-scanned chunks over all its
+  branches are bounded by
+  `ZN_FIND_PRESCAN_ROWS` (1,000,000, counted in 768-dimension equivalents as `ZN_FIND_INLINE_ROWS` is); past it the
+  find runs as the caller's job (part 10).
+- **Completeness** (rule 18: data is never capped). A pre-scanned page may miss a near record whose sign vector ranked
+  outside the candidates; it is never presented as exact. Paging never stops at the candidates: when a round's
+  candidates are used up, the next page takes a next round, keyed past the last candidate's (Hamming distance, chunk
+  key): one tenant-led scan that takes the next `ZN_SEARCH_PRESCAN_CANDIDATES` by Hamming distance after that key, then
+  the exact rerank, the cursor holding both keys. Answers past the first round say `exact: false`, and `more: false` is
+  never sent while chunks of the set remain unscanned.
+  The `(distance, id)` cursor orders the pages of one round only, and each new round starts its own order. A record
+  belongs to the round of its first candidate chunk in (Hamming distance, chunk key) order, so a later round leaves out
+  every record that has a candidate chunk at or before that round's start key (the start key is the last candidate
+  returned): a tenant-led `NOT EXISTS` on the same record under the statement's own conditions (the embedder, the
+  scope, the path list, the via reference and the grant and consent terms of parts 4 and 5), so a chunk the caller may
+  not search never hides a record, needing nothing in the cursor beyond the two keys. SE6 tests both cases beside R5:
+  a nearer record found in a later round is still answered, and a record answered in the first round never comes back
+  through another of its chunks.
+- **`exact: true`** on any search runs the exact path whatever the set's size, as an exact count is always reachable
+  beside a capped one; it is paged the same way and runs on the scanners' lane with its fair share, inline while its
+  sets together hold at most `ZN_FIND_INLINE_ROWS` 768-dimension equivalents and as a job of the caller past that (part
+  10), so its size never meets the lane's statement timeout as a refusal.
+
+**HNSW, recorded and not built** (SE1). The bullets below apply only if a one-tenant HNSW index is ever built, after
+the owner grants the exception below. SE1's numbers for that case: `ZN_SEARCH_ANN_EF` 200 (recall at 10 of 0.984 on
+300,000 clustered chunks in about 7 ms, against 0.964 at 100); builds by `zn maintain` run serially
+(`max_parallel_maintenance_workers = 0`) unless the server's shared memory (`/dev/shm`) is at least
+`maintenance_work_mem`, since a parallel build asks for a segment of that size and failed with an error on Docker's
+64 MB default, and each build sets `maintenance_work_mem` from the set's size (about 2.6 KB a chunk at 768 dimensions)
+within an operator cap; a build takes about 1.3 ms a chunk on a loaded 2-core server, so the pass is resumable and
+bounded per run.
+
+- **When.** A set whose `rows` passes `ZN_SEARCH_EXACT_ROWS` (50,000, SE1) is
   marked `grow` by the consumer in the same wave that crossed it. `zn maintain`, on the owner connection (rule 19
   allows DDL there), finds such sets on its per-tenant walk (the walk retention uses, 7.11 part 6) and builds the
   partial index `CREATE INDEX CONCURRENTLY ... USING hnsw ((vec::halfvec(<dims>)) halfvec_cosine_ops) WHERE tenant_id =
   <t> AND embedder = <e>` (the cast gives the index its size; the predicate's numbers are ids rendered by zn-sql as
-  typed literals, never caller text), then marks `index_state` `ready`. A set that shrinks below half the bound loses
+  typed literals, never caller text), then marks the set's `index_state` `ready` (a column added with HNSW). A set that
+  shrinks below half the bound loses
   its index on the next run. An embedder retired drops its indexes.
 - **How a search uses it.** The partial index is used only when the planner can prove its predicate, so a large set's
   statement carries its tenant and embedder as literals (one prepared statement per large set, in the bounded prepared
@@ -22340,17 +23129,15 @@ chunks the tenant has and how many of them the caller may read, never on where u
   The caller's scope, the path list and the cursor are filters of the same index scan, so the iterative scan keeps
   going until it has a page of readable chunks, in distance order. The answer says `exact: false`.
 - **How many.** Every partial index on a table is considered when a statement on it is planned and every insert checks
-  each predicate, so the count per table is bounded by `ZN_SEARCH_ANN_INDEXES` (placeholder 64, set by SE1's planning
-  bench). A set that passes the bound when no place is left stays exact (complete, slower) and is counted in
+  each predicate, so the count per table is bounded by `ZN_SEARCH_ANN_INDEXES` (64; SE1 measured about 2.9 µs of
+  planning per partial index on every statement on the table, 0.22 ms at 64 and 0.77 ms at 256). A set that passes the
+  bound when no place is left stays exact (complete, slower) and is counted in
   `zn_search_sets_waiting`; when that metric fires, the next step is a list partition per large tenant (`PARTITION BY
   LIST (tenant_id)` with a default partition for the rest; a tenant moved by copy, a `CHECK (tenant_id <> <t>)` added
   `NOT VALID` and validated on the default so the attach skips its scan, then the attach and the check dropped),
   designed here and built only then.
 - **Completeness** (rule 18: data is never capped). An approximate page may miss a near record (recall below 1); it is
-  never presented as exact. `exact: true` on any search runs the exact path whatever the set's size, as an exact count
-  is always reachable beside a capped one; it is paged the same way and runs on the scanners' lane with its fair share,
-  inline while its sets together hold at most `ZN_FIND_INLINE_ROWS` chunks and as a job of the caller past that (part
-  10), so its size never meets the lane's statement timeout as a refusal.
+  never presented as exact. `exact: true` works as for the pre-scan (above).
   When an approximate scan stops at `hnsw.max_scan_tuples` with less than a page, the answer is not cut: it continues
   on the exact path from the last `(distance, id)` and says `exact: false` for the page, since earlier pages may have
   skipped a nearer record.
@@ -22358,8 +23145,9 @@ chunks the tenant has and how many of them the caller may read, never on where u
 **The exception to rule 8.** Rule 8 says `tenant_id` leads every key and index and lists one exception (7.1's
 cross-tenant functions and their two indexes). An HNSW index whose predicate names one tenant holds only that tenant's
 rows and is safer than a shared index, but it is not led by `tenant_id`, so it is a second exception that CLAUDE.md
-must list. That is the owner's to grant: SE6 is built only after it, and until then every set stays on the exact path,
-so nothing else waits. If granted, the exception is exactly this: an index of the `hnsw` method on a `__embed` table
+must list. That is the owner's to grant, and it is needed only if HNSW is ever built: SE6 is the pre-scan (SE1),
+which keeps every index tenant-led, so nothing waits for it. If granted, the exception is exactly this: an index of the
+`hnsw` method on a `__embed` table
 whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test fails on any index that is neither
 `tenant_id`-led, nor one of 7.1's two, nor of this shape.
 
@@ -22403,9 +23191,11 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
   count), so a hidden embedded field is not revealed by the error. A record the caller cannot read is simply not a
   hit, exactly like a missing one.
 - **Timing.** The exact path's cost depends on the tenant's chunk count and the caller's readable count, both already
-  visible to the caller through counts, never on unreadable rows near the query. The approximate path walks past
-  filtered-out chunks near the query, at one distance each, bounded by `hnsw.max_scan_tuples`: the residual is that
-  work, inside the noise of one request, and it reveals nothing a statement count or answer would. Tests assert the
+  visible to the caller through counts, never on unreadable rows near the query. The pre-scan's cost depends on the
+  same two counts, since the scope filters the sign vectors before the candidates are taken (part 4). An HNSW scan, if
+  ever built, would walk past filtered-out chunks near the query, at one distance each, bounded by
+  `hnsw.max_scan_tuples`: the residual is that work, inside the noise of one request, and it reveals nothing a
+  statement count or answer would. Tests assert the
   same code, body and statement count with an unreadable record next to the query and with none (no wall-clock bound,
   which flakes on CI).
 - **AI acts as the caller** (rule 10). `find` is a read tool, `ai: auto`; the embedding consumer is no AI path (it
@@ -22418,12 +23208,19 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
   `docs/design.md`. A POST as `find` is, never a query string, so what a person types never lands in proxy logs,
   access logs or browser history. One statement answers a page of sections: for the next `ZN_LAUNCHER_MODELS` models
   (12) of the caller's readable models with `search`, in the registry's stable order, one branch each: `matches` with
-  the query as word prefixes over the caller's readable search fields, under scope, ranked, `ZN_LAUNCHER_PER_MODEL`
+  the query as word prefixes over the caller's readable search fields, under scope, ranked within the first
+  `ZN_LAUNCHER_RANK_ROWS` matches in `id` order (1,000, its own window: SE1 below), `ZN_LAUNCHER_PER_MODEL`
   hits (5) plus one, and a capped count (`ZN_LAUNCHER_COUNT_CAP`, 100, shown "100+"). `next` names the next models.
   Menus and actions come from the cached registry surface for the caller's roles, matched in process with no
   statement. Reason for sections per model over one global ranking: it is what the launcher shows (one section per app
   with "N more"), it keeps each branch a short index read, and a section's "more" opens that model's list with the
   same `matches` filter, where paging has no end: nothing is ever capped, the launcher only shows the first few.
+  SE1 (12 branches as one statement, on a loaded 2-core server): 14 to 48 ms for a tenant of 1,000 rows a model beside
+  one of 1,000,000; for a 1,000,000-row model 66 to 75 ms with a common word at a 2,000-row window and 346 to 360 ms at
+  10,000, and 190 to 380 ms for a word in 5% of the rows, which takes the index's bitmap path whatever the window. So
+  the launcher's budget is set per fixture (part 13) and `ZN_LAUNCHER_MODELS` stays 12: fewer branches would hide
+  models from every user to save time on a rare large one. Planning the 12 branches took 5 to 10 ms, so the statement
+  is prepared.
 - **By meaning.** When the tenant has an active embedder and the flag `zn.search.meaning` is on, the launcher loads a
   second, lazy part (4.1): `find` over the caller's readable embedded models, one embedding call (none on a cached
   query) and one statement. It is off by default because each query costs a model call.
@@ -22438,44 +23235,68 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
   the model itself for all readable `search` fields). The text is parsed by our own small parser in `zn-engine`
   (words, quoted phrases, a leading `-` to exclude, and a prefix match on the last word for type-ahead when it has at
   least `ZN_SEARCH_PREFIX_MIN` characters, a whole-word match below that, never a refusal) into a tsquery
-  built from bound parameters (`to_tsquery('simple', ...)` of each escaped term, joined with `&`, `<->` and `!`), so
-  user text never reaches the tsquery syntax. Over `ZN_SEARCH_QUERY_BYTES` (1,024) or `ZN_SEARCH_QUERY_TERMS` (32) it
+  built from bound parameters (each escaped term, prefixed with the tenant as the stored words are (below), cast as a
+  tsquery literal, joined with `&`, `<->` and `!`; never `to_tsquery('simple', ...)` of the prefixed text, whose parser
+  splits it at the `_`), so user text never reaches the tsquery syntax. Over `ZN_SEARCH_QUERY_BYTES` (1,024) or
+  `ZN_SEARCH_QUERY_TERMS` (32) it
   is refused (`400 ZN-H886`), never cut.
 - **Ranking.** An order term `rank` (only beside a `matches` filter, `ZN-H886` otherwise) orders by `ts_rank_cd` over
   the readable matched fields, each given a weight by its place in `search`: the first three fields `A`, `B` and `C`,
   every later field `D` (the function has four weights, so fields past the third rank alike), ties by `id`. A rank is
   computed for each row it orders, so the rows ranked per page are bounded by **windows over the id keyset**: the
-  matches are taken in `id` order in windows of `ZN_SEARCH_RANK_ROWS` (10,000, the capped count's bound), the rows of
+  matches are taken in `id` order in windows of `ZN_SEARCH_RANK_ROWS` (2,000, SE1 below), the rows of
   one window are ranked and paged by `(rank, id)`, and when a window is used up the next starts after its last id. The
   cursor holds the window's first and last ids, the rank and the id, so default paging walks every match, window after
-  window, and nothing past the first window is ever out of reach (rule 18). A window's step costs the matches' ids past
-  its start (the bitmap of the GIN scan, kept to the window by a top-N on `id`, with no rank computed) plus one rank per
-  row of the window, measured in SE1 at 1,000,000 matches. With one window (at most `ZN_SEARCH_RANK_ROWS` matches) the
+  window, and nothing past the first window is ever out of reach (rule 18). A window's step is not a read of ids
+  alone (SE1 at 1,000,000 matches): the planner either walks the primary key in `id` order and checks each row's
+  words, reading `window / frequency` rows (cheap for a common word), or takes the GIN bitmap, which fetches the row
+  of every match past the start before the top-N on `id` (cheap for a rare one); then one rank per row of the window.
+  The worst case is a word in 2 to 5% of the rows: a 10,000-row window took 384 ms there and a 2,000-row window 44 ms
+  (a word in every row: 19 ms and 5 ms; full rank of 1,000,000 matches: 1.9 s). Hence 2,000. With one window (at most
+  `ZN_SEARCH_RANK_ROWS` matches) the
   order is the exact rank order; with more the answer says `ranked: windows`, and `rank_exact: true` ranks every
   match as one order, as an exact count is reachable beside a capped one: inline while the capped count of matches
   (composed into the same statement) is at most `ZN_SEARCH_RANK_INLINE_ROWS`, and as a job of the caller past it
   (part 10), never refused for its size. Without `rank`, `matches` is a plain filter and the list keeps its own order
   and indexes.
+- **Stored words** (SE1, lead 2026-12-28; a contract change made first and alone, before SE2). Each `search` field
+  gets a plain nullable `tsvector` column `<column>__tv` holding its words with each word prefixed by the tenant id
+  (`<tenant>_<word>`, through one immutable SQL function over `to_tsvector('simple', <column>)`). zn-sql's write
+  statements set it in the same statement as the field, so an overwrite or an erasure rewrites it with no step of its
+  own, and a backfill job fills the rows that exist (section 5: expand, backfill, then the index). It is not a
+  generated column: adding a stored one rewrites the table (rule 18 forbids that on large tables), and Postgres 18's
+  virtual generated columns cannot be indexed. Reasons, measured: ranking over the expression index recomputes
+  `to_tsvector` for every ranked row (a 10,000-row window in 518 ms against 19 ms over stored words; a launcher branch
+  over 1,000 rows in 50 to 92 ms against 3 to 6 ms); writing costs the same or less (two search fields: 150 µs a
+  row inserted against 206 µs, against 102 µs with no text index), for 2.6 times the heap; and the tenant prefix makes
+  every word's postings one tenant's (below).
 - **Index.** The planner builds, for each `search` field, `<table>__<column>__tx`: `GIN (tenant_id,
-  to_tsvector('simple', <column>))`, `CONCURRENTLY` (R1 on a table that may hold rows, R0 on a new one), with
+  <column>__tv)`, `CONCURRENTLY` (R1 on a table that may hold rows, R0 on a new one), with
   `btree_gin` giving GIN the `tenant_id` column. That keeps rule 8's catalog shape (`tenant_id` is the index's first
-  column, and every statement holds the tenant's condition), but it does **not** isolate cost: a GIN index looks up
+  column, and every statement holds the tenant's condition). Without the tenant prefix it would **not** isolate cost: a
+  GIN index looks up
   each key's posting list on its own whatever the column order, so a word's list, and for a prefix term the lists of
   every word it covers, spans every tenant and is read before it meets the tenant's list. A common word or a short
-  prefix in a small tenant can therefore read a large tenant's postings, once per launcher branch. The bounds: the
-  prefix floor `ZN_SEARCH_PREFIX_MIN` (above); SE1 measures a small tenant's statement beside a tenant of 1,000,000
-  rows (a common word, a prefix at the floor, the twelve launcher branches); SE2's test counts the shared buffers the
-  small tenant's statement reads (`EXPLAIN (ANALYZE, BUFFERS)`) beside an empty other tenant and beside the large one,
-  and fails when the second count exceeds the bound SE1 sets from the small tenant's own rows. Where the shared index
-  cannot meet that bound, the fallback is part 4's list partition for the large tenant (SE7): its rows and their text
-  indexes move to a partition of their own, so the other tenants' index no longer holds its postings. This is the
-  "text index with text search" section 5 promised for search fields; an index on the source table means no copy, no
-  consumer lag and nothing for an erasure to reach. `btree_gin` ships with Postgres (PostgreSQL licence), is created
-  by the install executor like pgvector, and gets its `DEPENDENCIES.md` row in SE1, which also measures the index's
-  write cost per insert.
+  prefix in a small tenant can therefore read a large tenant's postings, once per launcher branch. SE1, a tenant of
+  1,000 rows beside one of 1,000,000 (generic plans, as prepared statements get): a whole word is isolated by GIN's
+  fast scan (5 index buffers beside an empty tenant, 9 beside the large one, even for a word in all 1,000,000 rows),
+  but a prefix is not, since a partial match collects every matching word's postings of every tenant (at the floor of
+  3 letters: 5 buffers and 0.4 ms against 181 buffers and 40 ms); with tenant-prefixed words the same prefix read 7
+  buffers in 0.5 ms. So the prefix floor `ZN_SEARCH_PREFIX_MIN` (above) bounds only a tenant's own cost, and SE2's
+  test counts the index buffers the small tenant's statement reads (`EXPLAIN (ANALYZE, BUFFERS)`) beside an empty
+  other tenant and beside the large one, for a whole word and a prefix at the floor, and fails when the second count
+  exceeds the first by more than 8. Part 4's list partition for a large tenant (SE7) is no longer needed for text. This
+  is the
+  "text index with text search" section 5 promised for search fields; words and index on the record's own row and
+  table mean no separate store, no consumer lag and no erasure step of their own. `btree_gin` 1.3 ships with Postgres
+  (PostgreSQL licence) and has
+  its `DEPENDENCIES.md` row (SE1): its `tenant_id` column added no measurable write cost. It is a trusted extension
+  and pgvector is not (creating it needs a superuser), but both are created only by the install executor on the owner
+  connection (rule 19).
 - **pg_textsearch** (the stack table) is not used by the first build: it would give ranked top pages from the index
-  itself; it is adopted only if SE1's numbers show ranking at `ZN_SEARCH_RANK_ROWS` too slow, after the checks of
-  section 10 and a measurement that a small tenant's cost beside a large one stays within SE1's bound.
+  itself; it is adopted only if ranking at `ZN_SEARCH_RANK_ROWS` measures too slow, after the checks of section 10 and
+  a measurement that a small tenant's cost beside a large one stays within the bound above. SE1 found stored words and
+  2,000-row windows within budget, so nothing asks for it now.
 
 **8. Embedding computation: the consumer.**
 
@@ -22522,10 +23343,12 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
   what is there and says `filling: true`.
 - **Changing the embedder.** A new embedder builds beside the active one (both kept current by the consumer, the new
   one's backfill running); queries stay on the active one; when every set of the new one is `ready`, one transaction
-  makes it `active` and the old one `retired`; a job deletes the retired chunks in pages, starting no sooner than
+  makes it `active` and the old one `retired`; a job deletes the retired chunks and their sign vectors in pages,
+  starting no sooner than
   `ZN_EMBED_CACHE_TTL_MS` after the switch (a process still serving the old embedder from its cache within that time
   finds its rows whole), then its sets and failed paths, and the embedder row last; `zn maintain` drops its
-  approximate indexes. Reason: vectors of two models cannot be compared, so a switch in place would make search wrong
+  approximate indexes (if HNSW is ever built). Reason: vectors of two models cannot be compared, so a switch in place
+  would make search wrong
   until the rebuild ends.
 - **Deletes, trash and restores.** A purge cascades to the chunks; a trashed record keeps its chunks, hidden by the
   scope's trash filter (the 7.13 amendment, part 1); an erasure deletes them (part 11).
@@ -22581,9 +23404,12 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
   writes by the consumer's lag). No chunk text, no vector. `job?` reads a page of a find that runs as a job (below).
 - **Inline or a job** (rule 18: a size is never a refusal). The exact work of one request is bounded over all its
   branches together: the `rows` of every set the branches would scan exactly, summed from the embedder cache, must be
-  at most `ZN_FIND_INLINE_ROWS` (a placeholder of 200,000 chunks, set by SE1 so the inline work fits the route's
-  latency budget with room under the scanners' lane statement timeout). 32 models of 20,000 chunks each (640,000
-  distances) are past it. Past it the request does not scan: it answers `202` with a job id. The same holds for
+  at most `ZN_FIND_INLINE_ROWS` (100,000, counted in 768-dimension equivalents: a set's `rows` times its size over
+  768, since the cost is linear in the size; SE1: 100,000 chunks of 768 in 249 ms and 50,000 of 1,536 in about 210 ms
+  while in memory, where 200,000 would have taken about 500 ms, so the inline work fits the route's latency budget
+  with room under the scanners' lane statement timeout). The pre-scanned sets count apart, against
+  `ZN_FIND_PRESCAN_ROWS` in the same units (part 4). 32 models of 20,000 chunks each (640,000 distances) are past it.
+  Past it the request does not scan: it answers `202` with a job id. The same holds for
   `rank_exact: true` (part 7) past `ZN_SEARCH_RANK_INLINE_ROWS` matches, found by the capped count composed into the
   statement. The job is a caller-carrying framework job, `zn.search.exact` (2.3, the caller's rights at run time, and
   the mask when an AI path started it), on the scanners' lane with the tenant's share. It makes its own query call
@@ -22611,7 +23437,8 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
 **11. Erasure, retention, restore and moves.**
 
 - **Erasure** (7.11's `REACH`, `Excluded`): the reached records' rows in each `__embed` table are deleted in the
-  erasure's page, and so are rows whose `via` is a reached record; the consumer rebuilds them from the erased record.
+  erasure's page, and so are rows whose `via` is a reached record, with their sign vectors (part 4); the consumer
+  rebuilds them from the erased record.
   The text indexes are on the record's own columns, so they follow the erasure with no step of their own. The query
   cache holds what a person typed, not record values, and expires by its time bound; `zn_search_result` and
   `zn_embed_failed` hold ids and scores or codes only, never a value.
@@ -22622,12 +23449,17 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
 **12. Limits and settings** (rule 18; each named with a documented default and range, `ZN-H887` or `ZN-J790` outside
 its range at start, a test at the limit; none caps data, each bounds a page, a batch, a call or memory and the work
 continues in the next): `ZN_SEARCH_QUERY_BYTES` 1,024 (64 to 16,384), `ZN_SEARCH_QUERY_TERMS` 32 (1 to 256),
-`ZN_SEARCH_PREFIX_MIN` 3 (1 to 16), `ZN_SEARCH_RANK_ROWS` 10,000 (100 to 1,000,000), `ZN_SEARCH_RANK_INLINE_ROWS`
-100,000 placeholder (1,000 to 10,000,000, at least `ZN_SEARCH_RANK_ROWS`), `ZN_FIND_INLINE_ROWS` 200,000 placeholder
-(1,000 to 100,000,000), `ZN_SEARCH_JOB_HITS` 1,000 (10 to 100,000), `ZN_SEARCH_RESULT_KEEP_S` 3,600 (60 to 86,400),
-`ZN_SEARCH_EXACT_ROWS` 20,000 placeholder (1,000 to 10,000,000), `ZN_SEARCH_ANN_EF` 100 (10 to 1,000),
-`ZN_SEARCH_ANN_MAX_TUPLES` 20,000 (1,000 to 1,000,000), `ZN_SEARCH_ANN_INDEXES` 64 placeholder (1 to 1,000),
-`ZN_LAUNCHER_MODELS` 12 (1 to 64), `ZN_LAUNCHER_PER_MODEL` 5 (1 to 50), `ZN_LAUNCHER_COUNT_CAP` 100 (10 to 10,000),
+`ZN_SEARCH_PREFIX_MIN` 3 (1 to 16), `ZN_SEARCH_RANK_ROWS` 2,000 (100 to 1,000,000), `ZN_SEARCH_RANK_INLINE_ROWS`
+20,000 (1,000 to 10,000,000, at least `ZN_SEARCH_RANK_ROWS`; SE1: a full rank of 5,400 matches took 16 ms and of
+53,000 770 ms), `ZN_FIND_INLINE_ROWS` 100,000 (1,000 to 100,000,000, 768-dimension equivalents),
+`ZN_SEARCH_JOB_HITS` 1,000 (10 to 100,000), `ZN_SEARCH_RESULT_KEEP_S` 3,600 (60 to 86,400),
+`ZN_SEARCH_EXACT_ROWS` 50,000 (1,000 to 10,000,000, 768-dimension equivalents, at most `ZN_FIND_INLINE_ROWS`),
+`ZN_SEARCH_PRESCAN_CANDIDATES` 400
+(10 to 10,000, more than `ZN_FIND_PAGE_MAX`), `ZN_FIND_PRESCAN_ROWS` 1,000,000 (10,000 to 1,000,000,000,
+768-dimension equivalents), only if HNSW is ever built (part 4): `ZN_SEARCH_ANN_EF` 200 (10 to 1,000),
+`ZN_SEARCH_ANN_MAX_TUPLES` 20,000 (1,000 to 1,000,000) and `ZN_SEARCH_ANN_INDEXES` 64 (1 to 256),
+`ZN_LAUNCHER_MODELS` 12 (1 to 64), `ZN_LAUNCHER_RANK_ROWS` 1,000 (100 to 100,000), `ZN_LAUNCHER_PER_MODEL` 5 (1 to 50),
+`ZN_LAUNCHER_COUNT_CAP` 100 (10 to 10,000),
 `ZN_FIND_MODELS` 32 (1 to 256), `ZN_FIND_PAGE_MAX` 100 (1 to 1,000), `ZN_FIND_PER_MINUTE` 60 (1 to 10,000),
 `ZN_FIND_TENANT_PER_MINUTE` 600 (1 to 100,000), `ZN_FIND_SLOTS_PER_TENANT` 4 (1 to 64), `ZN_EMBED_CHUNK_BYTES` 2,000
 (256 to 32,768), `ZN_EMBED_CHUNK_OVERLAP_BYTES` 200 (0 to a quarter of the chunk), `ZN_EMBED_BATCH_RECORDS` 100 (1 to
@@ -22636,8 +23468,9 @@ continues in the next): `ZN_SEARCH_QUERY_BYTES` 1,024 (64 to 16,384), `ZN_SEARCH
 `ZN_EMBED_SLOTS` 8 (1 to 256) and `ZN_EMBED_SLOTS_PER_TENANT` 2 (1 to 64), `ZN_EMBED_BACKFILL_PAGE` 1,000 (10 to
 10,000), `ZN_EMBED_BACKFILL_PAUSE_MS` 50 (0 to 60,000), `ZN_EMBED_QUERY_CACHE_BYTES` 4 MiB (64 KiB to 256 MiB),
 `ZN_EMBED_QUERY_CACHE_S` 300 (1 to 3,600), `ZN_EMBED_CACHE_ENTRIES` 100,000 (1,000 to 10,000,000),
-`ZN_EMBED_CACHE_TTL_MS` 10,000 (0 to 60,000). The four placeholders are replaced by SE1's measured values in the same
-pull request that measures them. Server settings outside their range stop the server (`ZN-H887`), the worker's stop
+`ZN_EMBED_CACHE_TTL_MS` 10,000 (0 to 60,000). SE1 (#457) replaced the four placeholders with measured values and
+added the pre-scan's and the launcher window's settings. Server settings outside their range stop the server
+(`ZN-H887`), the worker's stop
 the worker (`ZN-J790`).
 
 **13. Round trips and calls** (rule 17; each route counted with `zn_testkit::Budget` in `roundtrips.rs`, a test failing
@@ -22645,8 +23478,8 @@ above or below):
 
 - A record `search` with `matches`: the same statement count as the same `search` without it (1).
 - The launcher: 1 statement for a page of sections, 0 model calls; its meaning part: as `find`.
-- `find`, with the embedder cached: 1 statement on the exact path, 1 round trip on the approximate one (the `SET
-  LOCAL`s pipelined with the read, its statement count fixed by SE6), and 1 embedding call (0 cached), for one model
+- `find`, with the embedder cached: 1 statement on the exact path and 1 on the pre-scan (part 4; an HNSW path, if
+  ever built, 1 round trip with its `SET LOCAL`s pipelined), and 1 embedding call (0 cached), for one model
   or 32; with the embedder not cached, 1 statement and 1 round trip more (the embedder read, which also decides
   `ZN-H889`, one per tenant however many finds miss at once); a 401 or 403 from the provider, 1 statement and 1 call
   more (the fresh read and the retry). Past the inline bound: 1 statement (the job's enqueue) and 0 calls at the
@@ -22658,16 +23491,21 @@ above or below):
 - Embedder routes: create 2 statements (the provider entry with its sealed secret rows and the tenant's data key, then
   the wave with the audit append) with the test call between them; activate and retire 1 wave each with the audit
   append; list 1.
-- **Latency budgets** (rule 20), placeholders SE1 replaces with measured numbers and the bench gate holds in
-  instructions: the launcher's page 50 ms, a record search with `matches` and `rank` at one full window 100 ms, and an
-  inline `find` at `ZN_FIND_INLINE_ROWS` chunks 300 ms (p95 on the fixture database), each with room under the
-  scanners' lane statement timeout; work past the inline bounds is a job and never meets that timeout.
+- **Latency budgets** (rule 20), set from SE1's numbers, the bench gate holding them in instructions (p95 on the
+  fixture database, each with room under the scanners' lane statement timeout; work past the inline bounds is a job
+  and never meets that timeout): the launcher's page 50 ms for models up to 100,000 rows and 250 ms for a
+  1,000,000-row model (part 6), re-measured on CI-like load once the stored words are built, since SE1 ran at load 8;
+  a record search with `matches` and `rank` at one full window 100 ms (SE1's worst: 44 ms); an inline `find` at
+  `ZN_FIND_INLINE_ROWS` 300 ms (SE1: 249 ms in memory); a pre-scanned `find` at `ZN_FIND_PRESCAN_ROWS` 500 ms (SE1:
+  the scan alone 390 ms at load 10), a placeholder SE6 replaces from the whole statement measured (the scan, the join
+  to the records under scope and the rerank).
 - AI calls are counted at the stub provider; sandbox calls: none.
 
 **14. Metrics** (rule 20; never a tenant, model or query label): `zn_search_requests_total{route,outcome}`,
 `zn_search_seconds{route}`, `zn_search_rows_scanned` (chunks per exact search, histogram),
-`zn_search_ann_total{outcome}` (page, short, exact continuation), `zn_search_sets{state}` and `zn_search_sets_waiting`
-(large sets without an index), `zn_embed_texts_total{outcome}` (sent, reused, skipped),
+`zn_search_ann_total{outcome}` (pre-scanned pages; with HNSW also page, short, exact continuation),
+`zn_search_sets{state}` and `zn_search_sets_waiting` (with HNSW only: large sets without an index),
+`zn_embed_texts_total{outcome}` (sent, reused, skipped),
 `zn_embed_calls_total{outcome}`, `zn_embed_call_seconds`, `zn_embed_tokens_total`, `zn_embed_lag_seconds` (oldest
 unprocessed change), `zn_embed_backfill_rows_total`, `zn_embed_query_cache_total{result}` and its bytes,
 `zn_embed_cache_total{result}` (hit, miss, dropped), `zn_embed_failed_total`, `zn_embed_cursor_reset_total` (a cursor
@@ -22684,8 +23522,9 @@ same (`ZN-H880`, same body and count); a field the caller cannot read never matc
 canary word only in that field finds nothing); a chunk reached through an unreadable referenced record never ranks; a
 trashed record is not a hit and is again after a restore; a held or suspended tenant is refused on every route and its
 consumer and backfill wait; another tenant's rows are unreachable with a forged tenant in every input, on both paths,
-and a catalog test fails on any index whose first column is not `tenant_id`, that is not 7.1's, and that is not (after
-SE6) a one-tenant HNSW; on both AI channels, a canary word held only in a masked personal `search` field finds
+and a catalog test fails on any index whose first column is not `tenant_id` and that is not 7.1's (nor, only if HNSW
+is ever built, a one-tenant HNSW); on both AI channels, a canary word held only in a masked personal `search` field
+finds
 nothing, ranks nothing and answers exactly as an absent word does (same code, body and statement count), while the
 person's own call finds it; a find job read by another user answers like a missing job, and a record made unreadable
 after the job ran is not in its pages; a provider secret rotated or deleted and an embedder retired are not used by
@@ -22702,12 +23541,15 @@ stub (asserted at the stub, which also asserts that a consented path in the same
 **16. Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval needed,
 owner 2026-12-15): all expand steps. R0: `zn_embedder` (with its `(tenant_id, provider)` index), `zn_embed_set`,
 `zn_embed_failed` and `zn_search_result` (time-partitioned, 7.7): new tenant-led tables, composite keys, FORCE RLS;
-the `vector` and `btree_gin` extensions by the install executor (pgvector is pre-approved, section 10; at least 0.8.0,
-part 4, the exact version fixed by SE1 from the release image). From the planner, per module change: `<table>__embed`
-for a model that gains `embed` (R0, a new table), its indexes, and the `__tx` text indexes (R1 on a table that may
-hold rows, built concurrently, each its own step). A model that drops `embed` soft-drops its table (section 5 "Drops
-are soft"). The approximate indexes are `zn maintain`'s, never a migration's, since they follow a tenant's data, not a
-release. Nothing contracts. The upgrade test (routine RO2) runs on each of these pull requests.
+the `vector` and `btree_gin` extensions by the install executor on the owner connection (pgvector is pre-approved,
+section 10; 0.8.7 from the release image, SE1, the floor 0.8.0 kept for iterative scans if HNSW is ever built;
+`btree_gin` 1.3). From the planner, per module change: `<table>__embed` for a model that gains `embed` (R0, a new
+table) with its sign vectors (part 4), its indexes, each search field's `<column>__tv` (a nullable column added with
+no rewrite, then filled by a backfill job) and the `__tx` text indexes over it (R1 on a table that may hold rows,
+built concurrently after the backfill, each its own step). A model that drops `embed` soft-drops its table (section 5
+"Drops
+are soft"). HNSW indexes, if ever built, would be `zn maintain`'s, never a migration's, since they follow a tenant's
+data, not a release. Nothing contracts. The upgrade test (routine RO2) runs on each of these pull requests.
 
 **17. Codes**, named by the design and assigned by each build pull request when it adds the row: `ZN-H880` `find`
 names a model it cannot search (unknown, unreadable, without `embed`, or none of its `embed` paths readable; one
@@ -22726,11 +23568,35 @@ batch split to its records); `ZN-J792` a record path whose text the provider ref
 the cursor advances); `ZN-J793` (logged) a consumer cursor older than the change log's oldest partition (the tenant's
 sets back to backfill); `ZN-J794`-`ZN-J799` left. `ZN-S376` a vector value refused by `zn-sql` before it is sent (its
 size differs from the set's, a value is not finite, or more than 4,000 dimensions); `ZN-S377` an approximate search's
-settings (`ef_search`, the scan bound) outside their range; `ZN-S378` a one-tenant index statement built for a set
-that has no ready index (a bug: the caller falls back to the exact path); `ZN-S379` left.
+settings (the pre-scan's candidates; with HNSW `ef_search` and the scan bound) outside their range; `ZN-S378` (HNSW
+only) a one-tenant index statement built for a set that has no ready index (a bug: the caller falls back to the exact
+path); `ZN-S379` left.
 
 **As built.** Each build pull request records here what it settled where this design left room (measured numbers, the
 statement counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
+
+- **SE1, the measurements** (#457, on a scratch database dropped after). The figures in the parts above come from
+  `EXPLAIN (ANALYZE, BUFFERS)` or the best of 3 runs on the development Postgres 18 with pgvector 0.8.7, on a 2-core
+  server compiling beside it (load 3 to 10), with the default 128 MB of shared buffers; times are rounded and run
+  about 2 to 4 times slower than an idle server would, while buffer counts do not depend on load. Vectors were
+  synthetic: uniform random ones, on which an approximate index finds almost nothing (HNSW recall at 10 of 0.05 to
+  0.26), and clustered ones (1,000 centres, neighbours at a cosine of about 0.6) standing in for real embeddings.
+  Lead decisions on them, 2026-12-28: every change in the parts above, the pre-scan instead of HNSW (part 4), the
+  stored words as a contract change made first and alone (part 7), the launcher's own window and budgets (parts 6
+  and 13), the inline bound in 768-dimension equivalents (part 10).
+- **Open risks**, each with the measurement that closes it:
+  - R1, memory: the exact path and the pre-scan read every chunk of a set, 15 to 30 times slower from disk than from
+    memory (40 to 85 µs a chunk), so the inline bounds hold only for sets that stay in memory. Closed by a measured
+    review on a server sized as production (shared buffers and memory) that re-runs part 4's exact path at 100,000
+    and 1,000,000 chunks cold and warm, and sets the operator's sizing guidance from it.
+  - R3, real embeddings: the pre-scan's recall (1.000 at 400 candidates) and HNSW's were measured on synthetic
+    clustered vectors only. Closed by measuring recall at 10 against exact on SE3's fixture with a real embedder's
+    vectors at 100,000 and 1,000,000 chunks, at 100 to 1,000 candidates, before `ZN_SEARCH_PRESCAN_CANDIDATES` is
+    fixed in SE6.
+  - R5, a record's least distance: the candidates are chunks, so a record with many chunks can fill several of
+    them and a page can hold fewer than `limit + 1` records. Closed by SE6 measuring, on a fixture with up to 50
+    chunks a record, how often 400 candidates give fewer records than a page, and testing the rule it then needs
+    (more candidates for that statement, or a next round past the last candidate's Hamming distance and key).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
@@ -22746,15 +23612,23 @@ statement counts, the names of the functions and settings it added), as 7.6 and 
   matches, a small tenant's text statement beside a tenant of 1,000,000 rows (a common word, a prefix at
   `ZN_SEARCH_PREFIX_MIN`, the twelve launcher branches, shared buffers read), and the inline bounds
   (`ZN_FIND_INLINE_ROWS`, `ZN_SEARCH_RANK_INLINE_ROWS`) against the latency budgets. The numbers replace this
-  section's guesses and placeholders; `DEPENDENCIES.md` rows for pgvector and `btree_gin`.
-- SE2: text search: the `__tx` indexes from the planner, `matches` and `rank` in `zn-engine` and `zn-sql`, the record
+  section's guesses and placeholders; `DEPENDENCIES.md` rows for pgvector and `btree_gin`. Done in #457 ("As built"
+  above), which also measured the pre-scan that SE6 now builds.
+- SE1b (#906): the stored words contract (part 7), made alone and announced to every builder from SE2 on: the
+  `<column>__tv` physical name, the tenant-prefixing function, zn-sql writing the column in the same statement as its
+  field, its backfill job, and the tenant-prefixed tsquery literals. Tests: the column follows every write and an
+  erasure; a prefix term in a small tenant reads its own postings only.
+- SE2: text search: the `__tx` indexes over the stored words from the planner, `matches` and `rank` in `zn-engine` and
+  `zn-sql`, the record
   API, rank windows and `rank_exact` (its job comes with SE4's job kind), the launcher route with its sections and
   counts, the prefix floor, the budgets and metrics. Tests: the rule 19 tests that apply to text, the AI mask canary
-  among them; the shared buffers a small tenant's statement reads (`EXPLAIN (ANALYZE, BUFFERS)`) stay within SE1's
-  bound beside an empty and beside a 1,000,000-row tenant (part 7); default paging reaches a match past the first
+  among them; the index buffers a small tenant's statement reads (`EXPLAIN (ANALYZE, BUFFERS)`) beside a
+  1,000,000-row tenant stay within 8 of those beside an empty one, for a whole word and a prefix (part 7); default
+  paging reaches a match past the first
   window; `ZN-H886`, `ZN-H887` (the settings' start check, extended by each later step).
 - SE3 (after the change log): the vector store: `zn_embedder`, `zn_embed_set`, `<table>__embed` from the planner, the
-  embedder routes, the `openai_compatible` embedding call through 7.19's entry, the consumer, fan-out, backfill and the
+  embedder routes, the `openai_compatible` embedding call through 7.19's entry, the consumer (writing each chunk's sign
+  vector with it, part 4), fan-out, backfill and the
   embedder switch, the embedder cache and its drops, the split down to the record, `zn_embed_failed`, the cursor
   check against the retention, the retired embedder's cleanup, the `REACH` entries and their erase step. Tests: calls
   counted at the stub; a repeated value embedded once; an unchanged save sends nothing; a stale batch never
@@ -22773,19 +23647,20 @@ statement counts, the names of the functions and settings it added), as 7.6 and 
   `ZN-H884`, `ZN-H885`, `ZN-H888`, `ZN-H889`.
 - SE5: the bench gate entries and the `zn ui` and `zn check` tooling that inspect search (the launcher in `zn ui`, the
   sets and their states in `zn check --json` for a development tenant), so the tools do not lag the feature.
-- SE6 (only after the owner grants the rule 8 exception of part 4): the approximate path: `zn maintain` builds and
-  drops the one-tenant HNSW indexes, the literal statements, the iterative scan settings, the exact continuation, the
-  catalog test, `ZN-S377` and `ZN-S378`. Tests: recall against exact on the fixture above the measured floor; a short
-  scan continues exactly; another tenant's rows are never in the index; `exact: true` on a large set walks every
-  readable record.
-- SE7 (only when `zn_search_sets_waiting` fires, or when SE1 or SE2 shows a large tenant's text postings push a small
-  tenant past its bound): list partitions for large tenants, as part 4 describes, the text indexes per partition.
+- SE6: the approximate path, the pre-scan of part 4 (SE1; no owner exception needed): where the sign vectors live
+  (measured, a contract change made first), the statement, `ZN_SEARCH_PRESCAN_CANDIDATES` and
+  `ZN_FIND_PRESCAN_ROWS`, `exact: false`, and risks R3 and R5. Tests: recall against exact on the fixture above the
+  measured floor; the candidates are readable chunks only (an unreadable record next to the query changes nothing);
+  `exact: true` on a large set walks every readable record. HNSW (part 4) only if measured sets pass the pre-scan's
+  budget, after the owner grants the exception.
+- SE7 (only if HNSW is built and `zn_search_sets_waiting` fires): list partitions for large tenants, as part 4
+  describes. Text no longer needs them (part 7).
 
 **Section 12 concepts.** Apply: search index (Postgres text indexes on the records' own columns and pgvector in the
 tenant database, no external engine); database index (GIN with `btree_gin` putting `tenant_id` in each text index, the
-`__embed` keys, the digest and `(tenant_id, path, via)` indexes, the provider foreign key's index, one-tenant HNSW
-after the owner's answer; the text indexes keep rule 8's shape but not its cost isolation, bounded by the prefix floor
-and measured, with list partitions as the fallback); caching (the query vector cache with a TTL and a tenant share,
+`__embed` keys, the digest and `(tenant_id, path, via)` indexes, the provider foreign key's index, the tenant-led sign
+vectors of the pre-scan; tenant-prefixed stored words give the text indexes cost isolation beside rule 8's shape,
+measured in SE1; one-tenant HNSW recorded, not built); caching (the query vector cache with a TTL and a tenant share,
 single flight; the embedder cache of sealed bytes with single flight per tenant on a miss, dropped at once by the
 process that activates, retires or creates an embedder, updates or deletes a provider entry or sets, rotates or
 deletes its secret, and within its TTL everywhere else, a 401 or 403 forcing a fresh read; never results, which would
@@ -22808,6 +23683,8 @@ own tracked row, a tenant-led side table `(tenant_id, path, hop, via, record)` t
 middle record re-embeds what it reached); typo tolerance (pg_trgm) and stemming per language; hybrid ranking
 by rank fusion (the `matches` filter inside `find` covers text and meaning together); a reranking model; per-user
 search history; embedding inside the process with a local model (a large dependency, section 10); a second metric;
+a one-tenant HNSW index (part 4, recorded with SE1's numbers, revisited only if measured sets pass the pre-scan's
+budget);
 search over the timeline's messages as a framework default (a module declares `embed` on its own models); vectors for
 images.
 
@@ -26195,6 +27072,16 @@ measurement asks for one).
     column held; with no read first it joins a wave as one statement (rule 17). Reason: `Update` sets values
     keyed by ids the caller already knows, and an epoch moved from a value read in the same transaction could
     land equal to one a concurrent write committed in between. Tests: `render/bump.rs`, `tests/wave.rs`.
+  - *Keyed deletes* (2026-12-28, #833 step 3; section 2.2 "Removing users"). `DeleteKeyed` deletes the rows of
+    one table whose key column is one of a list, `DELETE FROM t AS a WHERE a.tenant_id = $1 AND a.<key> =
+    ANY($2::int8[]) RETURNING a.<key>`, and `Tx::delete_keyed` answers the keys of the rows it deleted, so a key
+    without a row is left out. `Delete` stays keyed by ids the caller has read; this one needs no read first
+    (rule 17), as `Bump` does. The keys are sorted, repeats dropped, in one array parameter whatever their
+    number. More distinct keys than the pool's `lock_cap` are `ZN-S334` before sending, never cut; an empty
+    list is `ZN-S302` (its caller sends nothing). The key column needs an index led by `tenant_id` (the
+    credential's `(tenant_id, user)` unique key for `remove_users`). Additive, a query-model change made first
+    and alone. Tests: `render/tests/writes.rs`, `tests/writes.rs` (the index used, not a scan; the cap and one
+    past it, repeats counted once; another tenant's key untouched; only deleted keys answered).
   - *Prepared texts wait for C4b.* Write texts still change with the row count (one `VALUES` row per
     record), so preparing them per writer would only churn the cache; C4b binds arrays and makes the text
     stable, then point-shaped writes are prepared like the readers'. One exception already: the job lease,
@@ -26252,7 +27139,9 @@ measurement asks for one).
     they sent), each pool's answer memory (`zn_fair_*{pool="answers_requests|answers_jobs"}`) and
     scanners dropped mid-answer (`zn_db_cut_drops_total{pool,lane}`; C5b), answers written
     longer than counted (`zn_answer_undercounted_total`, never expected; C5b), the write path's runs
-    (`zn_write_runs_total{outcome}`, `zn_write_run_ops_alone_total`; 2.3 "Writes in runs"), the job
+    (`zn_write_runs_total{outcome}`, `zn_write_run_ops_alone_total`; 2.3 "Writes in runs"), the sequence
+    draws and refusals (`zn_sequence_draws_total{kind}`, `zn_sequence_refused_total{reason}`; 7.17 part
+    7), the job
     worker's job and effect slots, the tenant cache and holds, the log queue, the process, the per-channel
     statement counters, the build. Known gaps (sources written, nothing to
     read yet): `EgressShares` (`Egress::stats`: shares, failed names, breakers) waits for the server's
@@ -26555,7 +27444,10 @@ measurement asks for one).
     retry's backoff included, to the lease; for a running job whose lease ran out, from that lease's end,
     so the time a dead worker held it is not counted as queue wait), `zn_job_sandbox_seconds{kind}` and
     `zn_job_sandbox_wait_seconds{kind}` (jobs that called logic), `zn_jobs_expired_total` (running jobs a
-    visit buried, `ZN-J704`; the lease answers a count, so no kind). Each job runs in its own scope
+    visit buried, `ZN-J704`; the lease answers a count, so no kind), `zn_job_bulk_pages_total{kind}` (pages a bulk
+    job committed, each in its own transaction inside one lease) and `zn_job_bulk_yields_total{kind}` (runs of a
+    bulk job that gave the job back at a page boundary, its slice spent or its pause long enough to free the slot;
+    2.3 "Bulk jobs"). Each job runs in its own scope
     (`Channel::Job`, its tenant set), so its statements now count under `zn_db_statements_total{channel="job"}`
     instead of `other`; visits and ticks stay outside a scope.
   - The queue depth: `zn_job_queue{state}` (ready, running, tenants_ready), `zn_job_queue_capped{state}`,
@@ -26969,7 +27861,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | NoSQL | huge scale, flexible schema | not a store of facts (rule 6); flexible parts are typed `json` fields; projections (search, vectors, caches) may use other engines | design rule |
 | Saga pattern | one transaction across many services | a chain of jobs with the outbox and compensating steps, each idempotent, state in Postgres. Decided (D3, section 2.3 "External calls in a business flow"): reserve then confirm, where a committed state field is the lock, a schedule releases expired reservations and a late answer is compensated by another call | planned (needs the outbox; call definitions first) |
 | Object storage | images, video, large files | S3-compatible storage through `zn-egress` (Operator destination); Postgres keeps metadata and access; content-addressed per tenant, streamed through the server, checked in jobs, served from its own origin (section 7.8) | planned: designed (section 7.8), build next |
-| Search index | full-text search over large data | designed (section 7.21): text search on GIN indexes of the `search` fields on the records' own tables (`btree_gin` puts `tenant_id` in each, the `simple` configuration, a prefix floor, ranking in id windows; a list partition for a large tenant if measured), meaning search on pgvector chunk vectors per path in a `__embed` table per model, exact under a measured size (a job past the request's bound) and a one-tenant HNSW above it after the owner's rule 8 exception; rights inside the ranked statement; pg_textsearch and pg_trgm only if measured; an external engine only as a rebuildable projection | planned |
+| Search index | full-text search over large data | designed (section 7.21): text search on GIN indexes of the `search` fields' tenant-prefixed stored words on the records' own tables (`btree_gin` puts `tenant_id` in each, the `simple` configuration, a prefix floor, ranking in id windows), meaning search on pgvector chunk vectors per path in a `__embed` table per model, exact under a measured size (a job past the request's bound) and a pre-scan of tenant-led sign vectors above it (SE1; one-tenant HNSW recorded, not built); rights inside the ranked statement; pg_textsearch and pg_trgm only if measured; an external engine only as a rebuildable projection | planned |
 | Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, cache negatives); never the only check, except the breached-password list (section 7.9, item 3: a binary fuse filter, no false negatives, a false positive only asks for another password). Egress's failed-name cache (section 7.2) and the unknown session tokens (section 7.1 "Unknown tokens") are bounded exact maps with a TTL for now, the Bloom filter their later form if they must remember more than they can hold | planned |
 | Idempotency key | a retried request must not act twice | job keys (built); a stable effect key per unit of an effect job, the same on every re-run, for the receiver's deduplication (built, section 2.3 "Effect jobs"); `Idempotency-Key` on API writes and actions (built, section 3 "Request keys"); on every webhook (the delivery id, stable across attempts and replays, section 7.15 part 5) and mail send, and on every module call through its receiver key and `dedupe` (planned, D3, section 2.3 "External calls in a business flow"); AI proposals and their apply (request keys in the scopes `chat`, `mcp` and `proposal`, apart from the record API's `api`, planned, section 7.19 part 4) | partly: API writes, actions and effect jobs |
 | Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, private #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported on the operator listener (built, section 8 "Observability as built": HTTP requests, time, statements and round trips per route, errors per code, lanes, fair slots, tenants, logs, process; one request line per request with tenant and user ids, never as labels); the job queue's depth (ready and running jobs, tenants with ready jobs, capped counts) read in one statement by `Db::queue_depth` (built, 7.1) and exported on a timer (built); job outcomes, retries, run time, queue wait and module logic time per job kind, and module logic run time and queue wait per route and on the request line (built, section 8 "Job and sandbox metrics"); alerts on budgets and traces with PR 2 | partly |

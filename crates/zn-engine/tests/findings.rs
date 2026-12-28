@@ -500,6 +500,7 @@ fn every_code_has_a_test() {
         include_str!("view_patches.rs"),
         include_str!("callers.rs"),
         include_str!("money.rs"),
+        include_str!("untrusted.rs"),
     ]
     .concat();
     let docs = include_str!("../../../docs/error-codes.md");

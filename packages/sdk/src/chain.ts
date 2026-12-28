@@ -11,8 +11,8 @@
 // ZN-M050 and a missing money currency or children inverse is ZN-M047.
 
 import { CODES, DefinitionError, requireModelId, requireSnake, requireText, SNAKE } from "./errors.ts";
-import type { ComputeOptions, FieldDef, Traits } from "./fields.ts";
-import { makeField } from "./fields.ts";
+import type { ComputeOptions, FieldDef, TextKind, Traits } from "./fields.ts";
+import { makeField, TEXT_KINDS, UNTRUSTED_KIND_FIX } from "./fields.ts";
 import type { CtxList, CtxValue, DateValue, EqOp, ListOp, Op, OrderOp } from "./filter.ts";
 import type { FieldKindName, FieldTypeJson, Json, OnDelete, SequenceJson, SubjectJson } from "./manifest.ts";
 import { parseFormat, SCOPE_MAX, showsPeriod, WHEN_MAX, widestOf } from "./testing.ts";
@@ -104,6 +104,7 @@ interface Held {
   readonly default?: unknown;
   readonly computed?: { readonly store: boolean };
   readonly sequence?: SequenceJson;
+  readonly untrusted?: true;
 }
 
 const held = new WeakMap<object, Held>();
@@ -260,6 +261,19 @@ export class FieldChain<S extends Spec = Spec> {
     if (type.kind !== "string") throw misuse("sequence", type.kind, "string");
     return next(this, { sequence: sequenceJson(options) });
   }
+
+  /**
+   * Text-holding kinds only (`TEXT_KINDS`): the value comes from outside the tenant's people (inbound
+   * mail, what a call writes), so an AI tool that reads a non-null value taints its run (decisions 7.19
+   * part 6). Never on a secret, computed, function-defaulted or numbered field (zn check ZN-E450).
+   */
+  untrusted(this: FieldChain<S & { readonly kind: TextKind }>): FieldChain<S> {
+    const type = typeOf(this);
+    if (!TEXT_KINDS.has(type.kind)) {
+      throw new DefinitionError(`a ${type.kind} field holds no text, so it cannot be untrusted (zn check ZN-E251)`, UNTRUSTED_KIND_FIX, CODES.authoring);
+    }
+    return next(this, { untrusted: true });
+  }
 }
 
 function state(chain: FieldChain): Held {
@@ -346,6 +360,7 @@ export function chainDef(owner: string, name: string, chain: FieldChain, sources
     ...(sources.compute === undefined ? {} : { compute: sources.compute }),
     ...(sources.defaultFunction === undefined ? {} : { defaultFunction: sources.defaultFunction }),
     ...(s.sequence === undefined ? {} : { sequence: numbered(owner, name, s, sources) }),
+    ...(s.untrusted === true ? { untrusted: true } : {}),
   });
 }
 
@@ -438,7 +453,10 @@ export interface SequenceOptions {
   readonly format: string;
   /** When a series starts again at `start` (default `never`); the format must show the period. */
   readonly reset?: "never" | "year" | "month" | "day";
-  /** Up to 4 fields of the model whose values pick the series (a company, a kind of document). */
+  /**
+   * Up to 4 stored fields of the model without a compute whose values pick the series (a company, a kind of
+   * document); a reference among them keeps the default restrict or cascades, never sets null.
+   */
   readonly scope?: readonly string[];
   /**
    * A stored date field of the model dating the series; without it, the tenant's today. The write that

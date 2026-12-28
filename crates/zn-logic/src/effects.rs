@@ -16,11 +16,13 @@ use zn_engine::manifest::{Constraint, FieldKind, OnDelete};
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Model, ModelRef, Registry, Storage};
 use zn_runtime::{Call, Expect, LogicCode, LogicError, Output};
-use zn_sql::query::{Col, Cond, Reach, ReachEdge, Select, TableRef, Update, Value};
+use zn_sql::query::{
+    CascadeTerm, Col, Cond, NotRelied, Reach, ReachEdge, Reliance, Select, TableRef, Update, Value,
+};
 use zn_sql::{Ident, Tx};
 
 use crate::error::LogicFault;
-use crate::load::{Loader, Tree, Trusted};
+use crate::load::{Loader, Locked, Tree, Trusted};
 use crate::plan::{Group, Hop, Plan, Target, Watch};
 use crate::runtime::Runtime;
 use crate::values;
@@ -85,6 +87,8 @@ pub struct Effects<'a> {
     halving: Halving,
     /// Settle pages this write tried again at half their ids ([`Effects::halvings`]).
     halvings: u64,
+    /// Whether this write meets the delete jobs of its tenant ([`Effects::meets_jobs`]).
+    jobs: bool,
 }
 
 pub(crate) fn ident(s: &str) -> Result<Ident, LogicFault> {
@@ -200,6 +204,7 @@ impl<'a> Effects<'a> {
             page: RECOMPUTE_PAGE,
             halving: Halving::Request,
             halvings: 0,
+            jobs: false,
         }
     }
 
@@ -426,29 +431,43 @@ impl<'a> Effects<'a> {
         Ok(first_ids(&rows))
     }
 
-    /// The ids among `ids` of rows of `model` that exist.
+    /// The ids among `ids` of rows of `model` that exist. When the write meets delete jobs
+    /// ([`Effects::meets_jobs`]), only the rows a hiding job leaves (a row going with one is not
+    /// recomputed or checked: it goes with the job), locked `FOR NO KEY UPDATE` in id order before
+    /// anything is loaded, so the `ZN-H446` probe of a later statement ([`Effects::current`], the
+    /// constraint load's root read) sees every job value committed before this write held the row.
     async fn existing(&self, model: &Model, ids: &[i64]) -> Result<Vec<i64>, LogicFault> {
         let id = ident("id")?;
-        let rows = self
-            .tx
-            .select(&Select {
-                tenant: self.tx.tenant(),
-                from: TableRef {
-                    table: model.table.clone(),
-                    alias: ident(ROOT_ALIAS)?,
-                },
-                columns: vec![col(&id)?],
-                filter: Cond::In {
-                    col: col(&id)?,
-                    values: ids.iter().map(|&i| Value::Int(i)).collect(),
-                    negated: false,
-                },
-                order: vec![],
-                limit: None,
-                offset: None,
-            })
-            .await
-            .map_err(LogicFault::db(format!("reading {}", model.id)))?;
+        let of_ids = Cond::In {
+            col: col(&id)?,
+            values: ids.iter().map(|&i| Value::Int(i)).collect(),
+            negated: false,
+        };
+        let mut select = Select {
+            tenant: self.tx.tenant(),
+            from: TableRef {
+                table: model.table.clone(),
+                alias: ident(ROOT_ALIAS)?,
+            },
+            columns: vec![col(&id)?],
+            filter: of_ids,
+            order: vec![],
+            limit: None,
+            offset: None,
+        };
+        let rows = if self.jobs {
+            let hidden = crate::hide::hidden(self.registry, model, &ident(ROOT_ALIAS)?, None)?;
+            select.filter = Cond::And(vec![select.filter, hidden]);
+            select.order = vec![zn_sql::query::OrderBy {
+                col: col(&id)?,
+                dir: zn_sql::query::Dir::Asc,
+                nulls_first: false,
+            }];
+            self.tx.select_for_update(&select).await
+        } else {
+            self.tx.select(&select).await
+        }
+        .map_err(LogicFault::db(format!("reading {}", model.id)))?;
         Ok(first_ids(&rows).into_iter().collect())
     }
 
@@ -657,13 +676,18 @@ impl<'a> Effects<'a> {
         Ok(changed)
     }
 
-    /// The stored values of `columns` of the rows `ids`.
+    /// The stored values of `columns` of the rows `ids`. When the write meets delete jobs, the
+    /// same one statement also probes every row ([`Effects::relied`]): a row a job in the phase
+    /// relies on is [`LogicFault::Relied`], whether or not its value changes, since its inputs did.
     async fn current(
         &self,
         model: &Model,
         columns: &[Ident],
         ids: &[i64],
     ) -> Result<HashMap<i64, Vec<Option<Value>>>, LogicFault> {
+        if self.jobs {
+            return self.relied(model, columns, ids).await;
+        }
         let mut select = vec![col(&ident("id")?)?];
         for c in columns {
             select.push(col(c)?);
@@ -719,7 +743,11 @@ impl<'a> Effects<'a> {
         }
         let module = model.origin.module.as_str();
         let tree = Tree::of(depends.iter().map(String::as_str));
-        let batch = self.loader().load(model, ids, &tree, false).await?;
+        let batch = if self.jobs {
+            self.unrelied(model, ids, &tree).await?
+        } else {
+            self.loader().load(model, ids, &tree, false).await?
+        };
         let call = Call::new(function, batch, Expect::Violations).params(self.params.clone());
         let Output::Violations(found) = self.runtime.call(self.tx.tenant().0, module, call).await?
         else {
@@ -758,6 +786,7 @@ impl<'a> Effects<'a> {
             registry: self.registry,
             visible: &Trusted,
             input_bytes: self.runtime.input_bytes(),
+            hidden: self.jobs,
         }
     }
 }
@@ -1149,6 +1178,7 @@ fn halves(fault: &PageFault, room: bool) -> bool {
         LogicFault::Db { .. }
         | LogicFault::Value { .. }
         | LogicFault::Deleting { .. }
+        | LogicFault::Relied { .. }
         | LogicFault::Money { .. } => false,
     }
 }
@@ -1346,6 +1376,98 @@ pub fn checked_columns(registry: &Registry, model: &Model, columns: &[Ident]) ->
         .iter()
         .filter(|c| checked_target(registry, model, c).is_some())
         .count()
+}
+
+// ── Outside writes meet the delete job | #833 step 4, docs/decisions.md 2.2 part 3b ──
+
+impl Effects<'_> {
+    /// From now on this write meets the delete jobs of its tenant (docs/decisions.md 2.2, part 3b).
+    /// Its settle locks each page's due rows (`FOR NO KEY UPDATE`, id order) before it loads them,
+    /// and probes every one of them in a later statement: a row a job in `zn_sql::cascade::PHASE`
+    /// relies on refuses the write ([`LogicFault::Relied`], `409 ZN-H446`), whether or not its value
+    /// changes. Its computes and constraints read the records of a job past its point of no return,
+    /// and the rows that go with them, as gone ([`Loader::hidden`]; a create's computes through
+    /// [`crate::Create::jobs`]). Requests, actions and schedules set it; the install never. Every
+    /// lock and probe rides in a statement settle sends anyway, with or without a job; only a
+    /// constraint that reads no own column of its model sends one more, its root read.
+    pub fn meets_jobs(&mut self) {
+        self.jobs = true;
+    }
+
+    /// The stored values of `columns` of the rows `ids`, which [`Effects::existing`] locked, read in
+    /// one statement with the `ZN-H446` probe ([`Tx::reliance`]): a row a job relies on is
+    /// [`LogicFault::Relied`].
+    async fn relied(
+        &self,
+        model: &Model,
+        columns: &[Ident],
+        ids: &[i64],
+    ) -> Result<HashMap<i64, Vec<Option<Value>>>, LogicFault> {
+        let rows = self
+            .tx
+            .reliance(&reliance(self.tx.tenant(), model, columns, ids)?)
+            .await
+            .map_err(LogicFault::db(format!("reading {}", model.id)))?;
+        if let Some(job) = rows.iter().find_map(|r| r.job) {
+            return Err(LogicFault::Relied {
+                model: model.id.clone(),
+                job: Some(job),
+            });
+        }
+        Ok(rows.into_iter().map(|r| (r.id, r.values)).collect())
+    }
+
+    /// The batch of a constraint's `tree` for the rows `ids`, which [`Effects::existing`] locked,
+    /// loaded only when no job in the phase relies on any of them: the root rows are read with the
+    /// `ZN-H446` probe ([`Loader::locked`] under [`NotRelied`]), a statement after the lock. A row it
+    /// leaves out is relied on (it cannot be gone: it is locked), and one more read names the job
+    /// for the log, on that path only.
+    async fn unrelied(
+        &self,
+        model: &Model,
+        ids: &[i64],
+        tree: &Tree,
+    ) -> Result<zn_runtime::Batch, LogicFault> {
+        let probe = Cond::Cascade(Box::new(CascadeTerm::NotRelied(NotRelied {
+            table: model.table.clone(),
+            id: col(&ident("id")?)?,
+            own_job: None,
+        })));
+        match self.loader().locked(model, ids, tree, &probe).await? {
+            Locked::Loaded(batch) => Ok(batch),
+            Locked::Left(left) => {
+                let rows = self
+                    .tx
+                    .reliance(&reliance(self.tx.tenant(), model, &[], &left)?)
+                    .await
+                    .map_err(LogicFault::db(format!("reading {}", model.id)))?;
+                Err(LogicFault::Relied {
+                    model: model.id.clone(),
+                    job: rows.iter().find_map(|r| r.job),
+                })
+            }
+        }
+    }
+}
+
+/// The reliance read of the rows `ids` of `model` with their `columns`, outside any job.
+fn reliance(
+    tenant: zn_sql::query::TenantId,
+    model: &Model,
+    columns: &[Ident],
+    ids: &[i64],
+) -> Result<Reliance, LogicFault> {
+    Ok(Reliance {
+        tenant,
+        from: TableRef {
+            table: model.table.clone(),
+            alias: ident(ROOT_ALIAS)?,
+        },
+        columns: columns.iter().map(col).collect::<Result<_, _>>()?,
+        ids: ids.to_vec(),
+        own_job: None,
+        filter: Cond::True,
+    })
 }
 
 // ── Computed money that does not fit (docs/decisions.md 7.20 part 4, MO2b) ──
@@ -1788,6 +1910,10 @@ mod tests {
                     model: "m".into(),
                     field: "f".into(),
                     message: "x".into(),
+                },
+                LogicFault::Relied {
+                    model: "m".into(),
+                    job: Some(7),
                 },
             ] {
                 let shown = other.to_string();

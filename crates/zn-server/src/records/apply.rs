@@ -124,6 +124,7 @@ pub(crate) fn fault(e: LogicFault) -> ApiError {
             &error,
             field.map(|f| format!("/values/{}", super::body::escape(&f))),
         ),
+        LogicFault::Relied { job, .. } => relied_answer(job),
         LogicFault::Logic {
             module,
             function,
@@ -247,6 +248,7 @@ impl<'a> Writer<'a> {
         effects.reach_page(state.cascade_inline());
         effects.recompute_page(state.recompute_page());
         effects.frozen_refs();
+        effects.meets_jobs();
         Self {
             state,
             tx,
@@ -294,6 +296,7 @@ impl<'a> Writer<'a> {
             plan: self.state.plan(),
             runtime: self.state.runtime(),
             params: &self.params,
+            jobs: true,
         };
         prepare(&create, model, &mut rows).await.map_err(fault)?;
         let (numbered, due, fills) = self.numbering_rows(model, &drafts, &mut rows)?;
@@ -466,7 +469,9 @@ impl<'a> Writer<'a> {
         self.meter.answer(held, affected);
         if affected == 0 {
             if series_guarded && self.still_at(model, scope, id, current).await? {
-                return Err(sequence::series_moved(id));
+                let moved = sequence::series_moved(id);
+                self.state.sequence_meter().refused(&moved);
+                return Err(moved);
             }
             // Changed since the read above: refused by the guard when it no longer meets its rows.
             let refused = self.refusal(model, &scope.rows, id).await?;
@@ -536,9 +541,10 @@ impl<'a> Writer<'a> {
             .map_err(fault)?;
         let principal = self.is_principal(model);
         let credential = if principal {
-            zn_auth::credential::remove(self.tx, id)
+            !zn_auth::credential::remove_users(self.tx, &[id])
                 .await
                 .map_err(|e| auth_error(&e))?
+                .is_empty()
         } else {
             false
         };
@@ -1648,6 +1654,8 @@ pub(crate) fn reads_any(cond: &Cond, tables: &[&Ident]) -> bool {
         | Cond::Like { .. }
         | Cond::Row { .. }
         | Cond::RowIn { .. } => false,
+        // A delete job term counts as reading every table: the stricter answer runs op by op.
+        Cond::Cascade(_) => true,
     }
 }
 
@@ -1751,7 +1759,9 @@ impl Writer<'_> {
                 && !sequence::manages(self.state, self.caller)?
             {
                 let at = drafts.get(r).map_or("/values", |d| d.at.as_str());
-                return Err(sequence::explicit_refused(model, field, at));
+                let refused = sequence::explicit_refused(model, field, at);
+                self.state.sequence_meter().refused(&refused);
+                return Err(refused);
             }
             let when = field.sequence_when();
             let (d, filled) = numbering::create_due(
@@ -1854,9 +1864,21 @@ impl Writer<'_> {
             .appends(tenant, self.state.audit_body())
             .map_err(|e| ApiError::internal(&e.to_string()))?;
         let (items, drawn) = now_items(draw, bump, appends);
-        super::key::sent(self.tx, items)
-            .await
-            .map_err(|e| now_failed(&e, drawn))
+        // The draw's numbers are counted once sent (its job commits after it), a refusal by
+        // its reason (#557).
+        match super::key::sent(self.tx, items, drawn).await {
+            Ok(answer) => {
+                super::key::counted(self.state, answer);
+                Ok(())
+            }
+            Err(e) => {
+                let answer = now_failed(&e, drawn);
+                if e.at.is_some() && e.at == drawn {
+                    self.state.sequence_meter().refused(&answer);
+                }
+                Err(answer)
+            }
+        }
     }
 }
 
@@ -2444,6 +2466,33 @@ fn answered(deleted: u64, cascaded: u64) -> u64 {
     }
 }
 
+// ── Outside writes meet the delete job (#833 step 4; docs/decisions.md 2.2, part 3b) ──
+
+/// How long a write a delete job's reliance refused is told to wait (`Retry-After`): a job runs
+/// for seconds to minutes, so the 1 s of a lock wait (`ZN-H454`) would only send retries that meet
+/// it again. A constant hint, as `ZN-H454`'s is, never a protection limit.
+pub(crate) const RELIED_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `409 ZN-H446`: the write would change a computed value, or check a constraint, of a row a delete
+/// job relies on; nothing was written, and a retry after the job passes. Names no model, record or
+/// job: logic chose the row, not the caller, and the jobs route answers a caller who did not start
+/// the job `404` anyway. The job id goes to the log line only (the tenant is on the request line).
+fn relied_answer(job: Option<i64>) -> ApiError {
+    tracing::warn!(
+        code = code::RELIED,
+        job,
+        "a delete job relies on a value this write changes"
+    );
+    let mut answer = ApiError::new(
+        StatusCode::CONFLICT,
+        code::RELIED,
+        "this change would alter a computed value a delete job relies on",
+    )
+    .fix("retry after the delete finishes");
+    answer.retry_after = Some(RELIED_RETRY_AFTER);
+    answer
+}
+
 // ── Money on writes (docs/decisions.md 7.20 parts 2 and 4, MO2b) ──
 
 /// The money a write of `columns` of `model` fits in its statement ([`zn_engine::money::fits`]),
@@ -2977,5 +3026,30 @@ mod tests {
         assert_eq!(audit.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         let taken = super::auth_error(&AuthError::LoginTaken);
         assert_eq!(taken.code, "ZN-A517");
+    }
+
+    /// A delete job term counts as reading every table, so a run whose filter holds one goes op by
+    /// op: the stricter answer.
+    #[test]
+    fn a_delete_job_term_counts_as_reading_every_table() {
+        use zn_sql::query::{CascadeTerm, Cond, Jobs, Without};
+        let id = |n: &str| zn_sql::Ident::new(n).unwrap_or_else(|e| panic!("{e:?}"));
+        let own = id("demo_item");
+        let term = Cond::Cascade(Box::new(CascadeTerm::Without(Without {
+            jobs: Jobs::Hiding,
+            row: Some((
+                own.clone(),
+                zn_sql::query::Col {
+                    alias: id("t0"),
+                    column: id("id"),
+                },
+            )),
+            refs: vec![],
+        })));
+        assert!(super::reads_any(&term, &[&own]));
+        // A table the term names nowhere too: every table.
+        let other = id("demo_tag");
+        assert!(super::reads_any(&term, &[&other]));
+        assert!(super::reads_any(&Cond::Not(Box::new(term)), &[&own]));
     }
 }

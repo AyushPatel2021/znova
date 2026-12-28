@@ -221,6 +221,7 @@ fn check(check: &Check) -> String {
         }
         Check::AtLeast { column, min } => format!("{column} >= {min}"),
         Check::Between { column, min, max } => format!("{column} BETWEEN {min} AND {max}"),
+        Check::JsonOctets { column, max } => format!("octet_length({column}::text) <= {max}"),
     }
 }
 

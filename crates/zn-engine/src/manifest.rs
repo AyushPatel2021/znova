@@ -233,6 +233,10 @@ pub struct Field {
     /// result or an embedding once the AI path is built (decisions 7.11 part 7).
     #[serde(default, skip_serializing_if = "is_false")]
     pub ai: bool,
+    /// A text-holding field whose value comes from outside the tenant's people (inbound mail, what a
+    /// call writes): a non-null value read by an AI tool taints the run (decisions 7.19 part 6).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub untrusted: bool,
     /// On a `ref`: what erasing the person it points at does to this record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<Subject>,

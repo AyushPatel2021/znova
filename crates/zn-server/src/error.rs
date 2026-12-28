@@ -142,6 +142,9 @@ pub mod code {
     /// `409`: an update names a currency's decimals, which change through their own route
     /// (docs/decisions.md 7.20 part 2).
     pub const DECIMALS_NAMED: &str = "ZN-H873";
+    /// `409` with `Retry-After`: a write's settle met a row whose computed values or constraint a
+    /// delete job relies on (`records/apply.rs`, docs/decisions.md 2.2, part 3b; #833).
+    pub const RELIED: &str = "ZN-H446";
 }
 
 impl ApiError {

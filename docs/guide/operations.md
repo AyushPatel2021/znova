@@ -156,7 +156,10 @@ are wrapped by the deployment's master key (decisions 7.6).
   past `ZN_JOBS_METRIC_KINDS` (32, 1 to 64) count as `other`. The queue depth `zn_job_queue{state}` is read
   every `ZN_JOBS_DEPTH_MS` (15 s, 1,000 to 3,600,000 ms), each count up to `ZN_JOBS_DEPTH_CAP` (10,000, 1 to
   100,000); `zn_job_queue_capped` says a count reached it. A rising `zn_job_queue_wait_seconds` means jobs wait for slots: raise `ZN_JOBS_WRITERS`
-  or look at the kinds whose run time grew.
+  or look at the kinds whose run time grew. A job that works in pages (a bulk job, such as a large delete) counts
+  its committed pages in `zn_job_bulk_pages_total{kind}` and the runs that gave the job back at a page boundary,
+  to share the writers, in `zn_job_bulk_yields_total{kind}`: pages that stop rising while the job stays queued
+  mean it is not getting a slot.
 - Stored secrets there: `zn_secret_key{state}` (1 for `absent`, `wrong` or `ready`), and, once the server
   makes outbound calls, `zn_secret_opens_total` and `zn_secret_refusals_total{reason}`. A rising
   `off_origin` or `off_redirect` count means calls or redirects aim a secret at an origin it is not bound to.

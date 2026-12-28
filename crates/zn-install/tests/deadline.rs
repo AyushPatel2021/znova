@@ -303,6 +303,8 @@ async fn a_try_past_the_deadline_costs_its_reads_and_a_rollback_and_a_fitting_pa
     let fits = fits?;
     assert_eq!(fits.tenants[0].paging.pages, 2);
     assert_eq!(fits.tenants[0].paging.halvings, 0);
+    // T2 moves too, so the next run's contract waits for no tenant behind (#849).
+    executor.run(&rebuilt(1)?, &[T2], &paged(2)?).await?;
 
     // A slow first row and 4 rows per page: the page of 4 runs past the deadline, then two pages
     // of 2 fit, as in the first run. Every total cleared first so each page writes its rows again.

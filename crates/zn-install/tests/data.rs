@@ -582,6 +582,8 @@ async fn a_page_costs_the_same_statements_at_any_size_plus_one_per_extra_write()
     let modules = rebuilt(&path, 1)?;
     let (one, one_row) = zn_testkit::measure(Box::pin(executor.run(&modules, &[T1], &paged))).await;
     assert_eq!(one?.tenants[0].recomputed, 1);
+    // T2 moves too, so the next run's contract waits for no tenant behind (#849).
+    executor.run(&modules, &[T2], &paged).await?;
 
     let more: Vec<Vec<Option<Value>>> = (2..=10).map(|n| item(&format!("{n}.00"))).collect();
     let mut ids = first;
@@ -597,6 +599,7 @@ async fn a_page_costs_the_same_statements_at_any_size_plus_one_per_extra_write()
         full_page, one_row,
         "a full page sends what a one-row page sends"
     );
+    executor.run(&modules, &[T2], &paged).await?;
 
     set_all(t.db(), &ids, "total", None).await?;
     let split = Options {

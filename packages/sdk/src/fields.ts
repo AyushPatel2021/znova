@@ -43,6 +43,8 @@ export interface FieldDef<T extends Traits = Traits> {
   readonly defaultFunction?: string;
   /** The framework numbers the record (decisions 7.17), declared with `.sequence({...})`. */
   readonly sequence?: SequenceJson;
+  /** Holds text from outside the tenant's people (decisions 7.19 part 6). */
+  readonly untrusted?: true;
   readonly [traitsKey]?: T;
 }
 
@@ -143,8 +145,13 @@ interface Pii {
 interface MaybePii {
   readonly pii?: boolean;
 }
+/** On a kind that holds text (`TEXT_KINDS`): the value comes from outside the tenant's people. */
+interface Untrusted {
+  /** An AI tool that reads a non-null value taints its run (decisions 7.19 part 6). */
+  readonly untrusted?: boolean;
+}
 
-type TextOptions = Common<string> & Pii;
+type TextOptions = Common<string> & Pii & Untrusted;
 type NoDefault = Omit<Common<never>, "default"> & MaybePii;
 /** Kinds logic cannot return: no default of any source. */
 type NoValueSource = Omit<Common<never>, "default" | "defaultFunction"> & MaybePii;
@@ -160,7 +167,7 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const ISO_DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
 
 /** A manifest field of `type` from builder options; also behind every field chain (`chain.ts`). */
-export function makeField<T extends Traits>(type: FieldTypeJson, options: Common<unknown> & MaybePii & PrivacyOptions & { readonly sequence?: SequenceJson }): FieldDef<T> {
+export function makeField<T extends Traits>(type: FieldTypeJson, options: Common<unknown> & MaybePii & PrivacyOptions & Untrusted & { readonly sequence?: SequenceJson }): FieldDef<T> {
   requireText("field help", options.help);
   if (options.label !== undefined) {
     requireText("field label", options.label);
@@ -183,6 +190,10 @@ export function makeField<T extends Traits>(type: FieldTypeJson, options: Common
   if (options.defaultFunction !== undefined) field.defaultFunction = checkDefaultFunction(type, options);
   Object.assign(field, privacyOf(type, options));
   if (options.sequence !== undefined) field.sequence = options.sequence;
+  if (options.untrusted === true) {
+    refuseUntrusted(type, options);
+    field.untrusted = true;
+  }
   return field as FieldDef<T>;
 }
 
@@ -336,11 +347,11 @@ const legacy = {
     return makeField({ kind: "children", target: target(options.target), inverse: options.inverse }, options);
   },
   /** Free-form JSON; may hold personal data, so `pii` is mandatory. */
-  json(options: Common<Json> & Pii): FieldDef<PresenceTraits> {
+  json(options: JsonOptions): FieldDef<PresenceTraits> {
     return makeField({ kind: "json" }, options);
   },
   /** An uploaded file; may hold personal data, so `pii` is mandatory. */
-  file(options: NoDefaultPii & { readonly maxBytes?: number; readonly mime?: readonly string[] }): FieldDef<PresenceTraits> {
+  file(options: FileOptions): FieldDef<PresenceTraits> {
     if (options.maxBytes !== undefined) positiveInt("file maxBytes", options.maxBytes);
     for (const mime of options.mime ?? []) requireText("file mime type", mime);
     const type: { kind: "file"; max_bytes?: number; mime?: readonly string[] } = { kind: "file" };
@@ -357,7 +368,8 @@ type DecimalOptions = Common<string> & MaybePii & { readonly precision: number; 
 type MoneyOptions = Common<string> & MaybePii & { readonly currency: string };
 type RefOptions = NoDefault & { readonly target: string; readonly onDelete?: OnDelete };
 type ChildrenOptions = NoValueSource & { readonly target: string; readonly inverse: string };
-type FileOptions = NoDefaultPii & { readonly maxBytes?: number; readonly mime?: readonly string[] };
+type FileOptions = NoDefaultPii & Untrusted & { readonly maxBytes?: number; readonly mime?: readonly string[] };
+type JsonOptions = Common<Json> & Pii & Untrusted;
 
 function string(label: string): FieldChain<Base<"string">>;
 function string(options: TextOptions & { readonly max?: number }): FieldDef<TextTraits>;
@@ -447,8 +459,8 @@ function children<const T extends string>(arg: T | ChildrenOptions, label?: stri
   return typeof arg === "string" ? chains.children(arg, label ?? "") : legacy.children(arg);
 }
 function json(label: string): FieldChain<Base<"json">>;
-function json(options: Common<Json> & Pii): FieldDef<PresenceTraits>;
-function json(arg: string | (Common<Json> & Pii)): FieldChain<Base<"json">> | FieldDef<PresenceTraits> {
+function json(options: JsonOptions): FieldDef<PresenceTraits>;
+function json(arg: string | JsonOptions): FieldChain<Base<"json">> | FieldDef<PresenceTraits> {
   return typeof arg === "string" ? chains.json(arg) : legacy.json(arg);
 }
 function file(label: string): FieldChain<Base<"file">>;
@@ -561,4 +573,38 @@ function refuseSecret(type: FieldTypeJson, options: Common<unknown>): void {
   if (options.index === true || options.default !== undefined || options.defaultFunction !== undefined) {
     throw new DefinitionError("a secret field cannot be indexed or have a default (zn check ZN-E139)", "remove index, default and defaultFunction from the secret field", CODES.authoring);
   }
+}
+
+// ── The AI contract's untrusted flag (decisions 7.19 part 6): `.untrusted()` and `untrusted: true` ──
+
+/** The kinds that hold text, so a field of one may be untrusted. Mirrors `FieldKind::holds_text`. */
+export const TEXT_KINDS: ReadonlySet<string> = new Set(["string", "text", "rich_text", "email", "phone", "url", "json", "file"]);
+
+/** A kind of `TEXT_KINDS`, for the types of `.untrusted()`. */
+export type TextKind = "string" | "text" | "rich_text" | "email" | "phone" | "url" | "json" | "file";
+
+/** The fix of `ZN-E251`, shared with the chain. */
+export const UNTRUSTED_KIND_FIX = "remove untrusted; only a field that holds text from outside the tenant's people can carry instructions";
+
+/**
+ * Refuses `untrusted` where `zn check` would, one reason per field and the kind first: a kind that holds
+ * no text (`ZN-E251`), else a value that module code or the framework gives: a secret, a compute, a
+ * function default or a sequence (`ZN-E450`).
+ */
+function refuseUntrusted(type: FieldTypeJson, options: Common<unknown> & { readonly sequence?: SequenceJson }): void {
+  const refuse = (code: string, reason: string, fix: string): never => {
+    throw new DefinitionError(`${reason} (zn check ${code})`, fix, CODES.authoring);
+  };
+  if (!TEXT_KINDS.has(type.kind)) refuse("ZN-E251", `a ${type.kind} field holds no text, so it cannot be untrusted`, UNTRUSTED_KIND_FIX);
+  const source =
+    options.secret === true
+      ? "a secret field never reaches an AI path"
+      : options.compute !== undefined
+        ? "a computed field's value comes from module code, not from outside"
+        : options.defaultFunction !== undefined
+          ? "a field with a function default gets its value from module code, not from outside"
+          : options.sequence !== undefined
+            ? "a numbered field's value comes from the framework, never from outside"
+            : undefined;
+  if (source !== undefined) refuse("ZN-E450", `${source}, so it cannot be untrusted`, "remove untrusted; flag the field that holds the text as it arrived from outside");
 }

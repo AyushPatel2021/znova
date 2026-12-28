@@ -505,6 +505,7 @@ impl<'a> Load<'a> {
             plan: self.c.plan,
             runtime: self.c.runtime,
             params: &self.params,
+            jobs: false,
         };
         // What the drafts supplied, so the references the records' own logic sets are known.
         let supplied: Vec<BTreeSet<String>> = if self.frozen_refs {

@@ -83,6 +83,9 @@ pub use park::{
     MAX_UNPARK_PAGES, MAX_UNPARK_PASS, UNPARK_PAGES, UNPARK_PASS, UnparkConfig, Unparked, Unparker,
     check_unpark,
 };
+// Appended: bulk jobs, page by page inside one lease (#833 step 5a).
+mod bulk;
+pub use bulk::{BulkHandler, Pace, Paging, Step};
 
 /// The kind of the framework sweep job.
 pub const SWEEP_KIND: &str = "zn.sweep";
