@@ -435,3 +435,31 @@ fn parameters_grow_with_columns_and_models_never_rows() {
     let fits = page(vec![wide; 255]);
     assert_eq!(bulk_insert(&fits).unwrap().params.len(), 255 * 256 + 1);
 }
+
+#[test]
+fn each_value_is_written_as_the_shared_array_literal_writes_it() {
+    let values = vec![
+        Some(Value::Bool(true)),
+        Some(Value::Bool(false)),
+        Some(Value::Int(-42)),
+        Some(Value::Float(1.25)),
+        Some(Value::Float(f64::NAN)),
+        Some(Value::Float(f64::INFINITY)),
+        Some(Value::Float(f64::NEG_INFINITY)),
+        Some(Value::Float(1e300)),
+        Some(Value::Text("a\"b\\c{,} NULL é".into())),
+        Some(Value::Decimal("-0.0100".into())),
+        Some(Value::Date("2026-01-02".into())),
+        Some(Value::Timestamp("2026-01-02T03:04:05Z".into())),
+        Some(Value::Json(
+            serde_json::json!({"k": "v\"\\", "n": null, "a": [1, 2.5]}),
+        )),
+        None,
+    ];
+    let rows: Vec<Vec<Option<Value>>> = values.iter().map(|v| vec![v.clone()]).collect();
+    assert_eq!(
+        super::super::bulk::column_array(&rows, 0),
+        super::super::collisions::array_text(values.iter().map(Option::as_ref))
+    );
+    assert_eq!(super::super::bulk::column_array(&[], 0), "{}");
+}

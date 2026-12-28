@@ -4,7 +4,8 @@
 //! runs computed from what it returned and, on request, written into a runs table, all in one
 //! statement. The shape is in `crate::bulk`'s module doc.
 
-use super::collisions::array_text;
+use std::fmt::Write as _;
+
 use super::writer::{TENANT, Writer};
 use super::{INSERT_ORDER, ROWS, check_columns, formulas, insert_columns, money, source_values};
 use crate::bulk::{Bulk, BulkModel, Kind, MAX_ARRAY_BYTES, RunsInto};
@@ -362,7 +363,7 @@ fn arrays(
         Ok(())
     };
     for (i, (c, kind)) in ins.columns.iter().zip(&m.kinds).enumerate() {
-        let text = array_text(ins.rows.iter().map(|r| r[i].as_ref()));
+        let text = column_array(&ins.rows, i);
         bind(w, c, text, kind.cast())?;
     }
     for ((c, f), g) in ins.columns.iter().zip(fills).zip(guards) {
@@ -441,4 +442,59 @@ fn runs_into(w: &mut Writer, k: usize, sink: &RunsInto) -> Result<(), RenderErro
     cte(w, "r", k);
     w.push(")");
     Ok(())
+}
+
+/// The array literal of column `i` of `rows`, as `render::collisions::array_text` writes it
+/// (`NULL` unquoted, every other element quoted, its quotes and backslashes escaped) but straight into one
+/// buffer: no string per value, so a page's render allocates per column, not per cell.
+pub(super) fn column_array(rows: &[Vec<Option<Value>>], i: usize) -> String {
+    let mut out = String::with_capacity(2 + rows.len() * 8);
+    out.push('{');
+    for (n, row) in rows.iter().enumerate() {
+        if n > 0 {
+            out.push(',');
+        }
+        match row.get(i).and_then(Option::as_ref) {
+            None => out.push_str("NULL"),
+            Some(v) => {
+                out.push('"');
+                element(&mut out, v);
+                out.push('"');
+            }
+        }
+    }
+    out.push('}');
+    out
+}
+
+/// The text form of `v` (`crate::param::text`), escaped for a quoted array element.
+fn element(out: &mut String, v: &Value) {
+    let mut e = Escaped(out);
+    // Writing to a String cannot fail.
+    let _ = match v {
+        Value::Bool(b) => e.write_str(if *b { "true" } else { "false" }),
+        Value::Int(i) => write!(e, "{i}"),
+        Value::Float(x) if x.is_nan() => e.write_str("NaN"),
+        Value::Float(x) if x.is_infinite() => {
+            e.write_str(if *x > 0.0 { "Infinity" } else { "-Infinity" })
+        }
+        Value::Float(x) => write!(e, "{x}"),
+        Value::Text(s) | Value::Decimal(s) | Value::Date(s) | Value::Timestamp(s) => e.write_str(s),
+        Value::Json(j) => write!(e, "{j}"),
+    };
+}
+
+/// A writer that escapes quotes and backslashes as an array element needs.
+struct Escaped<'a>(&'a mut String);
+
+impl std::fmt::Write for Escaped<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        for ch in s.chars() {
+            if ch == '"' || ch == '\\' {
+                self.0.push('\\');
+            }
+            self.0.push(ch);
+        }
+        Ok(())
+    }
 }

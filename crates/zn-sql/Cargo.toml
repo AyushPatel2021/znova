@@ -50,3 +50,12 @@ harness = false
 [[bench]]
 name = "currency_cut"
 harness = false
+
+[[bench]]
+name = "bulk_insert"
+harness = false
+
+# The iterations of a bench measured before its baseline exists (tools/bench.py): one render of a
+# 5,000-row page is heavy.
+[package.metadata.zn-bench.iterations]
+bulk_insert = 20
