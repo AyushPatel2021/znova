@@ -647,6 +647,11 @@ fn cond_names<'q>(c: &'q Cond, alias: &Ident, out: &mut BTreeSet<&'q Ident>) {
                 name(c, alias, out);
             }
         }
+        Cond::Cascade(t) => {
+            for c in t.cols() {
+                name(c, alias, out);
+            }
+        }
     }
 }
 
@@ -914,6 +919,8 @@ fn within(c: &Cond, left: &mut usize) -> bool {
         Cond::And(cs) | Cond::Or(cs) => cs.iter().all(|c| within(c, left)),
         Cond::Not(c) => within(c, left),
         Cond::Exists(e) => within(&e.filter, left),
+        // A probe a column, each one node more.
+        Cond::Cascade(t) => probes_within(t, left),
         Cond::True
         | Cond::False
         | Cond::Cmp { .. }
@@ -923,5 +930,19 @@ fn within(c: &Cond, left: &mut usize) -> bool {
         | Cond::Like { .. }
         | Cond::Row { .. }
         | Cond::RowIn { .. } => true,
+    }
+}
+
+/// Takes one of `left` for each probe of the delete job term `t` (one per column it reads); false
+/// when they run out. Apart from [`within`], so the recursive walk's frame stays as small as it
+/// was: a filter nested [`MAX_ARM_NODES`] deep is walked on a test thread's stack.
+#[inline(never)]
+fn probes_within(t: &crate::query::CascadeTerm, left: &mut usize) -> bool {
+    if let Some(rest) = left.checked_sub(t.cols().len()) {
+        *left = rest;
+        true
+    } else {
+        *left = 0;
+        false
     }
 }
