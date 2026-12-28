@@ -12,6 +12,7 @@ use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
 
 const SALES: usize = 1;
+const SALES_INVOICING: usize = 3;
 /// `sales:order` is the second model of the fixture; its first action is `confirm`.
 const ORDER: usize = 1;
 const AT: &str = "/mails/0";
@@ -36,11 +37,11 @@ fn campaign() -> Json {
            "list": "offers", "ai": "never", "html": "<p>Our offer</p>", "css": ""})
 }
 
-/// A mailbox turning messages into draft orders.
+/// A mailbox turning messages into draft orders. It writes no text, so no field needs `untrusted`.
 fn orders_in() -> Json {
     json!({"id": "sales:orders_in", "label": "Orders in", "help": "Turns mail into draft orders",
            "model": "sales:order", "role": "sales:user", "create": "confirmOrders",
-           "writes": ["number", "state"]})
+           "writes": ["customer", "state"]})
 }
 
 fn with(mails: &[Json], mailboxes: &[Json]) -> Vec<Json> {
@@ -68,6 +69,17 @@ fn changed(key: &str, value: Json) -> Vec<Json> {
 /// `orders_in()` with one key changed, beside a clean quote mail.
 fn mailbox(key: &str, value: Json) -> Vec<Json> {
     with(&[quote()], &[set(orders_in(), key, value)])
+}
+
+/// `orders_in()` writing only `field`, added to orders, with no mail.
+fn inbound_to(field: Json) -> Vec<Json> {
+    let name = field["name"].clone();
+    let mut m = with(&[], &[set(orders_in(), "writes", json!([name]))]);
+    let fields = m[SALES]["models"][ORDER]["fields"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("no order fields"));
+    fields.push(field);
+    m
 }
 
 /// The quote mail, with the fixture's `confirm` action of orders changed.
@@ -359,7 +371,7 @@ fn cases() -> Vec<(&'static str, String, Vec<Json>)> {
                 &[set(
                     set(orders_in(), "model", json!("sales:currency")),
                     "writes",
-                    json!(["code"]),
+                    json!(["decimals"]),
                 )],
             ),
         ),
@@ -394,6 +406,63 @@ fn cases() -> Vec<(&'static str, String, Vec<Json>)> {
             );
             let mut m = mailbox("acknowledge", json!("sales:line_noted"));
             m[SALES]["mails"] = json!([line]);
+            m
+        }),
+        // Inbound text goes only to a field declared untrusted (ZN-E307); the ref and the enum beside
+        // it hold no text and need nothing.
+        (
+            code::MAILBOX_UNTRUSTED,
+            b("writes/1"),
+            mailbox("writes", json!(["customer", "number", "state"])),
+        ),
+        (
+            code::MAILBOX_UNTRUSTED,
+            b("writes/0"),
+            with(
+                &[],
+                &[set(
+                    set(orders_in(), "model", json!("sales:order_line")),
+                    "writes",
+                    json!(["product"]),
+                )],
+            ),
+        ),
+        // A text field that inbound mail cannot write at all is ZN-E306 alone, never also ZN-E307: a
+        // secret, a computed, a file and an unseen module's field.
+        (
+            code::MAILBOX,
+            b("writes/0"),
+            inbound_to(
+                json!({"name": "pin", "stable_id": 8, "label": "Pin", "help": "Pin",
+                              "type": {"kind": "string"}, "pii": false, "secret": true}),
+            ),
+        ),
+        (
+            code::MAILBOX,
+            b("writes/0"),
+            inbound_to(
+                json!({"name": "summary", "stable_id": 8, "label": "Summary", "help": "Summary",
+                              "type": {"kind": "text"}, "pii": false, "readonly": true,
+                              "compute": {"function": "computeTotal", "depends": ["number"], "store": true}}),
+            ),
+        ),
+        (
+            code::MAILBOX,
+            b("writes/0"),
+            inbound_to(
+                json!({"name": "scan", "stable_id": 8, "label": "Scan", "help": "Scan",
+                              "type": {"kind": "file"}, "pii": false}),
+            ),
+        ),
+        (code::MAILBOX, b("writes/0"), {
+            let mut m = with(&[], &[set(orders_in(), "writes", json!(["billing_note"]))]);
+            let fields = m[SALES_INVOICING]["extensions"][0]["fields"]
+                .as_array_mut()
+                .unwrap_or_else(|| panic!("no extension fields"));
+            fields.push(
+                json!({"name": "billing_note", "stable_id": 2, "label": "Billing note",
+                               "help": "Billing note", "type": {"kind": "text"}, "pii": false}),
+            );
             m
         }),
         // A reply on a thread changes the record, so the role needs update (ZN-E306).
@@ -433,9 +502,8 @@ fn each_mistake_gives_exactly_its_finding() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Everything the cases change, at its clean value, passes without a finding. The untrusted-field
-/// check of inbound text (`MAILBOX_UNTRUSTED`) is reserved for the AI contract, so a mailbox writing a
-/// plain text field is still clean today.
+/// Everything the cases change, at its clean value, passes without a finding; the mailbox writes a
+/// text field declared `untrusted`, so `MAILBOX_UNTRUSTED` stays quiet.
 #[test]
 fn clean_definitions_resolve() {
     let full = json!({"id": "sales:quote_sent", "label": "Quote sent", "help": "Sends the quote",
@@ -451,12 +519,17 @@ fn clean_definitions_resolve() {
     let mut m = with(
         &[full, campaign()],
         &[set(
-            set(orders_in(), "acknowledge", json!("sales:quote_sent")),
-            "reply",
-            json!("confirmOrders"),
+            set(
+                set(orders_in(), "acknowledge", json!("sales:quote_sent")),
+                "reply",
+                json!("confirmOrders"),
+            ),
+            "writes",
+            json!(["customer", "number", "state"]),
         )],
     );
     m[SALES]["models"][ORDER]["actions"][0]["sends"] = json!(["sales:quote_sent"]);
+    m[SALES]["models"][ORDER]["fields"][0]["untrusted"] = json!(true);
     m[SALES]["models"][ORDER]["capabilities"]["timeline"] =
         json!({"post": "sales:user", "internal": "sales:manager"});
     let found = findings(m.clone());
@@ -507,11 +580,12 @@ fn clean_definitions_resolve() {
     assert_eq!(Some(inbox.role), reg.role("sales:user"));
     assert_eq!(inbox.accept, Accept::Anyone);
     assert_eq!(inbox.acknowledge.as_deref(), Some("sales:quote_sent"));
-    assert_eq!(inbox.writes, ["number", "state"]);
+    assert_eq!(inbox.writes, ["customer", "number", "state"]);
 
     let model = reg
         .model("sales:order")
         .unwrap_or_else(|| panic!("no orders"));
+    assert!(model.field("number").is_some_and(|f| f.untrusted));
     let confirm = model
         .actions
         .iter()

@@ -1341,7 +1341,8 @@ a finished item moves to `docs/status-history.md`.
 ## Next 43: AI runtime and MCP
 
 43. **AI runtime and MCP** (backend milestone, issue #242; designed 2026-12-23 by the lead under autopilot, decisions
-    7.19; codes `ZN-H840`-`ZN-H869`, `ZN-E450`-`ZN-E469`, `ZN-C740`-`ZN-C749`, and `ZN-E251` reserved).
+    7.19; codes `ZN-H840`-`ZN-H869`, `ZN-E450`-`ZN-E469`, `ZN-C740`-`ZN-C749`, and `ZN-E251`; `ZN-E251`, `ZN-E450`
+    and `ZN-E307` live since AI0a).
     - An AI path is a channel of the caller, never a role: every tool calls the record path's own functions with the
       principal (the session, or an API key's narrowed role set) and `Channel::Ai`, re-checking admission and key
       liveness from the caches at each tool call; a new crate `zn-ai` (catalog, loop, prompts, provider adapters, MCP
@@ -1385,6 +1386,10 @@ a finished item moves to `docs/status-history.md`.
       streaming; AI2 catalog, read tools and the MCP endpoint; AI3 proposals (with 7.14's AU7); AI4 chat; AI5 bulk
       proposals; AI6 `zn mcp` (any time after AI0); AI7 feature tools. Retrieval is designed in decisions 7.21 (merged
       (#427)): `find` lands with its SE4. Issues: AI0 #436, AI1 #437, AI2 #438, AI3 #439, AI4 #440, AI5 #441, AI6 #442, AI7 #443.
+    - AI0 runs as two pull requests: AI0a, the `untrusted` field flag (manifest, registry, SDK `.untrusted()`,
+      `ZN-E251`, `ZN-E450`, `ZN-E307` live; decisions 7.19 "As built"), and AI0b, the framework internals (route `ai`
+      levels, `Caller::right`, `zn.ai` and `zn.mcp` declared, the request key scope's expand). The contract half of
+      the scope is AI0c (#821); framework right grants are #822.
 
 ## Next 44: Money and languages
 
