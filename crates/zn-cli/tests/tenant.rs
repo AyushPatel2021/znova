@@ -642,7 +642,10 @@ async fn finds_a_login_stored_before_the_sign_in_form(
     }
     // Without a credential only the stored login finds it, as typed.
     let tx = state.db().begin(tenant).await?;
-    assert!(zn_auth::credential::remove(&tx, user).await?);
+    assert_eq!(
+        zn_auth::credential::remove_users(&tx, &[user]).await?,
+        [user]
+    );
     tx.commit().await?;
     let (status, _, err) = zn(&token("admin@example.test"), env).await;
     assert_eq!(status, 1);

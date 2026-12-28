@@ -129,12 +129,14 @@ hold is proven to span only the foreign key stage (decisions 5 "The install wait
 poll and the contract lock's waits counted. Step 2 (zn-sql, inert, nothing calls it yet; decisions 2.2 "The query
 model of the delete job"): `Cond::Cascade` with the hiding term `Without` and the `ZN-H446` probe `NotRelied`, the
 overlay read `OverlaySelect` (`ZN-S398` out of shape) and `zn_sql::cascade::encode`, each probe one index probe per row
-(`crates/zn-sql/tests/cascade.rs`, beside 100,000 value rows). Step 5a (zn-jobs and zn-sql, inert; decisions 2.3 "Bulk
+(`crates/zn-sql/tests/cascade.rs`, beside 100,000 value rows). Step 3: users' credentials go in one keyed delete for
+any number of users (`zn_auth::credential::remove_users`; decisions 2.2 "Removing users"), the record write path's
+user delete included. Step 5a (zn-jobs and zn-sql, inert; decisions 2.3 "Bulk
 jobs", 2.2 "The delete job's statements (part 3b step 5a)"): the bulk runner (`zn_jobs::BulkHandler`, pages committed
 one by one inside one lease, `crates/zn-jobs/tests/bulk.rs`), the delete job's statements in `zn_sql::cascade` (the
 typed cursor, the start, the walk, the fence, the phase move, the clean-up, the route's read;
 `crates/zn-sql/tests/cascade_job.rs`) and `sql-0023-cascade-walk`;
-steps 3 to 7 follow the part 3b plan.
+steps 4, 5b, 6 and 7 follow the part 3b plan.
 Money and languages, the contract (MO0, #428; decisions 7.20): `capabilities.currency`, `scale: "currency"`
 (`FormulaScale`, `ResultScale::Currency`), `principal.language` and a module's source `language` in the manifest,
 the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E479` (`check/money.rs`,

@@ -585,10 +585,11 @@ fn each_user_deleted_writes_one_record_through_its_path() -> Result {
             &json!({ "credential": false }),
         ));
         user_records(&s, &want).await?;
-        // The credential's delete is the one statement between them; each has its record.
+        // The credential's keyed delete costs one statement with or without a credential (a read,
+        // and a delete when there was one, before #833); each has its record.
         assert_eq!(
             (with.statements, with.round_trips),
-            (without.statements + 1, without.round_trips + 1),
+            (without.statements, without.round_trips),
             "{with:?} against {without:?}"
         );
         // An action deleting two users: one record per user, `via` `action`.
