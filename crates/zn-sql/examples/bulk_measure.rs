@@ -295,7 +295,7 @@ async fn page_b(tx: &Tx, page: &Page, render: &mut Duration) -> Result {
         *render += start.elapsed();
         for row in tx.insert(&q).await? {
             match row.as_slice() {
-                [_, Some(Value::Int(id))] => ids.push(*id),
+                [Some(Value::Int(id))] => ids.push(*id),
                 _ => return Err("B: a head without its id".into()),
             }
         }
@@ -482,7 +482,12 @@ async fn main() -> Result {
     )
     .await?;
     money_functions(&t).await?;
-    let db = Db::connect(&DbConfig::new(t.app_url())).await?;
+    // The largest page (250,000 rows) runs past the lane's default statement bound; the page bound
+    // is the caller's (DD5), so the measurement lifts it.
+    let mut config = DbConfig::new(t.app_url());
+    config.write.statement = Duration::from_secs(120);
+    config.write.transaction = config.write.transaction.map(|_| Duration::from_secs(300));
+    let db = Db::connect(&config).await?;
     let app = connect(t.app_url()).await?;
     let owner = connect(t.owner_url()).await?;
     eprintln!("{WARM} warm-ups, median of {RUNS}; rows are heads plus lines");

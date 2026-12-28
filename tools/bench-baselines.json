@@ -59,6 +59,11 @@
     "ir": 17242.9,
     "iterations": 2000
   },
+  "zn-sql/bulk_insert": {
+    "blocks": 107.0,
+    "ir": 15770867.2,
+    "iterations": 20
+  },
   "zn-sql/currency_cut": {
     "blocks": 173.0,
     "ir": 98233.1,
