@@ -392,6 +392,7 @@ async fn race(
             rows: vec![(id, vec![Some(Value::Text(state.to_owned()))])],
             filter: Cond::True,
             old: Vec::new(),
+            money: Vec::new(),
         })
         .await?;
     assert_eq!(locked, 1, "the owner holds order {id}");

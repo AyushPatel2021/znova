@@ -110,6 +110,7 @@ fn item_insert(tenant: i64, emails: &[&str], returning: bool) -> Item {
         } else {
             vec![]
         },
+        money: Vec::new(),
     })
 }
 
@@ -134,6 +135,7 @@ fn rename(tenant: i64, rows: &[i64], name: &str) -> Item {
         rows: rows.iter().map(|i| (*i, vec![text(name)])).collect(),
         filter: Cond::True,
         old: Vec::new(),
+        money: Vec::new(),
     })
 }
 
@@ -538,6 +540,7 @@ async fn the_version_race_gives_znv02() -> Result {
         rows: vec![(900, vec![Some(Value::Int(2))])],
         filter: Cond::True,
         old: Vec::new(),
+        money: Vec::new(),
     })
     .await?;
     // This write read version 1: it locks, checks the version and updates.
@@ -967,6 +970,7 @@ async fn a_guard_in_a_transaction_rides_the_round_trip_of_the_statement_beside_i
         rows: vec![(1, vec![text(name)])],
         filter: Cond::True,
         old: vec![],
+        money: Vec::new(),
     };
     // Passing: both statements in one round trip, and the update commits.
     let (pass, kept) = (absent(vec![1, 2, 900]), rename("kept"));

@@ -78,3 +78,5 @@ pub mod sequence;
 pub mod task;
 // Appended: deletes too big for one request, their tables and checks (docs/decisions.md 2.2).
 pub mod cascade;
+// Appended: money checked and cut to its currency's decimals in SQL (docs/decisions.md 7.20).
+pub mod money;

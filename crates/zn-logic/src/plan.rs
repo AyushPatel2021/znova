@@ -470,7 +470,21 @@ fn root_columns(e: &Expr, root: &Ident, out: &mut Vec<Ident>) {
             }
             root_columns(&r.value, root, out);
         }
-        Expr::Sum(s) => root_columns(&s.of, root, out),
+        Expr::Sum(s) => {
+            // A sum's currency check reads the target's currency on the row.
+            if let Some(owner) = s.mix.as_ref().and_then(|m| m.owner.as_ref())
+                && owner.alias == *root
+            {
+                out.push(owner.column.clone());
+            }
+            root_columns(&s.of, root, out);
+        }
+        Expr::Money(m) => {
+            if m.currency.alias == *root {
+                out.push(m.currency.column.clone());
+            }
+            root_columns(&m.value, root, out);
+        }
     }
 }
 

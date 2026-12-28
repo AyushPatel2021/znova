@@ -11,7 +11,7 @@ use zn_engine::manifest::{Formula, Manifest};
 use zn_engine::physical::Catalog;
 use zn_engine::registry::{Model, Registry};
 use zn_sql::Ident;
-use zn_sql::query::{Col, Expr, Rounding, Rows, Stored, Sum, TableRef};
+use zn_sql::query::{Col, Expr, Rounding, Rows, Scale, Stored, Sum, TableRef};
 
 fn spec() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec")
@@ -74,7 +74,7 @@ fn the_spec_examples_amount_and_total_compile() {
                     stored: stored(&reg, line, "price"),
                 }),
             )),
-            scale: 2,
+            scale: Scale::Digits(2),
             mode: Rounding::HalfUp,
         }
     );
@@ -97,8 +97,9 @@ fn the_spec_examples_amount_and_total_compile() {
                         scale: 2
                     },
                 },
+                mix: None,
             }))),
-            scale: 2,
+            scale: Scale::Digits(2),
             mode: Rounding::HalfUp,
         }
     );

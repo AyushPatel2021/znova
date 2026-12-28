@@ -17,7 +17,7 @@
 use std::sync::LazyLock;
 
 use zn_sql::Ident;
-use zn_sql::query::{Col, Expr, Related, Rows, Stored, Sum, TableRef};
+use zn_sql::query::{Col, Expr, Related, Rows, Scale, Stored, Sum, TableRef};
 use zn_sql::render::MAX_EXPR_NODES;
 
 use super::{CompileError, Compiler, Ctx, Date, INLINE_COMPANIES};
@@ -183,7 +183,7 @@ impl<'a> Compiler<'a> {
             None => None,
             Some(FormulaScale::Digits(s)) => {
                 if let Ok(s) = u8::try_from(s) {
-                    Some(s)
+                    Some(Scale::Digits(s))
                 } else {
                     self.internal(&format!("{at}/scale"), "the scale is above 255".to_owned());
                     return None;
@@ -288,6 +288,7 @@ impl<'a> Compiler<'a> {
                         inverse,
                     },
                     of,
+                    mix: None,
                 })))
             }
             ([], Leaf::Sum(of), FieldKind::RefMany { .. }, Storage::Link(link), Some(target)) => {
@@ -309,6 +310,7 @@ impl<'a> Compiler<'a> {
                         },
                     },
                     of,
+                    mix: None,
                 })))
             }
             ([_, ..], _, FieldKind::Ref { .. }, Storage::Column(c), Some(target)) => {

@@ -55,6 +55,7 @@ async fn price(db: &Db, tenant: TenantId, id: i64, to: &str) -> Result {
         rows: vec![(id, vec![Some(dec(to))])],
         filter: Cond::True,
         old: Vec::new(),
+        money: Vec::new(),
     })
     .await?;
     tx.commit().await?;
@@ -362,6 +363,7 @@ async fn clear_totals(db: &Db, ids: &[i64]) -> Result {
         rows: ids.iter().map(|&id| (id, vec![None])).collect(),
         filter: Cond::True,
         old: Vec::new(),
+        money: Vec::new(),
     })
     .await?;
     tx.commit().await?;

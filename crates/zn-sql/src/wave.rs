@@ -64,6 +64,7 @@ pub fn function(app_role: &AppRole) -> Result<DdlOp, FunctionError> {
         security: Security::Invoker,
         execute: vec![app_role.clone()],
         public: false,
+        parallel_safe: false,
     })
     .map(DdlOp::Function)
 }

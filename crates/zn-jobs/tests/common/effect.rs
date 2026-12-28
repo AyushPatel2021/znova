@@ -329,6 +329,7 @@ impl Units {
                     .collect(),
                 filter: Cond::True,
                 old: Vec::new(),
+                money: Vec::new(),
             })
             .await?;
         }
@@ -463,6 +464,7 @@ impl EffectHandler for Units {
                         value: Value::Text(claim.token.clone()),
                     },
                     old: Vec::new(),
+                    money: Vec::new(),
                 })
                 .await?
             };

@@ -190,6 +190,7 @@ async fn hold(db: &zn_sql::Db, tenant: TenantId) -> Result {
             Some(Value::Text("refused".into())),
         ]],
         returning: vec![],
+        money: Vec::new(),
     })
     .await?;
     tx.commit().await?;

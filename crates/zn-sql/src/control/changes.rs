@@ -226,6 +226,7 @@ pub fn changed_function() -> Result<Function, FunctionError> {
         security: Security::Invoker,
         execute: vec![],
         public: false,
+        parallel_safe: false,
     })
 }
 

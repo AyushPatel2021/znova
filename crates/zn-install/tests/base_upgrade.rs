@@ -170,6 +170,7 @@ async fn set(
         rows: vec![(id, vec![Some(value)])],
         filter: Cond::True,
         old: Vec::new(),
+        money: Vec::new(),
     })
     .await?;
     tx.commit().await?;

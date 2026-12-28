@@ -1,6 +1,7 @@
 //! Formula computes against Postgres 18 as `zn_app` (row-level security on): every case of the
 //! shared formula vectors (`spec/vectors/formula.json`, contracts-next 1.6) to the last digit, its
-//! `ops` on an operand row and its `formulas` over the records they read, rendered and run; same-row
+//! `ops` on an operand row and its `formulas` over the records they read, rendered and run, its
+//! `currency` cases cut to the record's currency and its `fit` cases through `zn_money_fit`; same-row
 //! formulas inside the insert and update that write their inputs, `Recompute` of sums, and tenant
 //! isolation of related values and sums.
 
@@ -11,11 +12,12 @@ mod fixture;
 
 use std::error::Error;
 
-use fixture::{adjust_setup, col, id, setup, table, vector_setup};
+use fixture::{adjust_setup, col, currencies, id, money_functions, setup, table, vector_setup};
 use serde_json::Value as Json;
+use zn_sql::money::MoneyState;
 use zn_sql::query::{
-    Adjust, Cond, Expr, Insert, Recompute, Related, Rounding, Rows, Select, Stored, Sum, TenantId,
-    Update, Value,
+    Adjust, Cond, Expr, Insert, Mix, Money, Recompute, Related, Rounding, Rows, Scale, Select,
+    Stored, Sum, TenantId, Update, Value,
 };
 use zn_sql::render::MAX_ADJUST_OWNERS;
 use zn_sql::{Db, DbConfig, Tx};
@@ -70,6 +72,7 @@ async fn computed(
                 .map(|(x, y)| vec![value(x), value(y)])
                 .collect(),
             returning: vec![id("r"), id("r_text")],
+            money: Vec::new(),
         })
         .await?;
     Ok(rows
@@ -112,11 +115,20 @@ fn scale_of(v: &Json) -> u8 {
     u8::try_from(v.as_u64().unwrap()).unwrap()
 }
 
+/// A cut's scale: a number of digits, or `"currency"`.
+fn cut_scale(v: &Json) -> Scale {
+    if v == "currency" {
+        Scale::Currency
+    } else {
+        Scale::Digits(scale_of(v))
+    }
+}
+
 /// One op case on the operand row: `a`, `b` read as written (`numeric` without a type modifier).
 fn op_expr(case: &Json) -> Expr {
     let op = case["op"].as_str().unwrap();
     let mode = rounding(case.get("mode"));
-    match (op, case.get("scale").map(scale_of)) {
+    match (op, case.get("scale").map(cut_scale)) {
         ("add", None) => Expr::Add(boxed(a()), boxed(b())),
         ("sub", None) => Expr::Sub(boxed(a()), boxed(b())),
         ("mul", None) => Expr::Mul(boxed(a()), boxed(b())),
@@ -203,6 +215,7 @@ async fn every_op_vector_gives_the_same_digits() -> Result {
                     inverse: id("sum"),
                 },
                 of: Expr::col(col("f1", "v")),
+                mix: None,
             })),
         )],
         rows: Cond::In {
@@ -248,6 +261,8 @@ enum Kind {
     Children(&'static str, &'static str),
     /// `ref_many` through the link table to the model.
     Links(&'static str, &'static str),
+    /// The `ref` to the currency (`mcur`), written as its id; its decimals are the currency row's.
+    Currency,
 }
 
 fn fixed(precision: u8, scale: u8) -> Kind {
@@ -287,9 +302,12 @@ fn filler(model: &str) -> &'static str {
 /// targets); `int` and `money` columns store a value as written.
 fn kind(model: &str, field: &str) -> Kind {
     match (model, field) {
-        ("record", "quantity" | "fee") | ("line", "count" | "charge") | ("part", "units") => {
-            Kind::Num(Stored::Exact)
-        }
+        ("record", "quantity" | "fee" | "amount")
+        | ("line", "count" | "charge")
+        | ("part", "units") => Kind::Num(Stored::Exact),
+        ("record" | "line", "currency") => Kind::Currency,
+        ("record", "measure") => fixed(40, 20),
+        ("record", "per") => fixed(6, 2),
         ("record", "price") | ("line", "amount") | ("product", "cost") => fixed(12, 2),
         ("record", "rate") => fixed(7, 4),
         ("record", "discount") => fixed(5, 3),
@@ -311,9 +329,11 @@ fn kind(model: &str, field: &str) -> Kind {
 
 /// The formula IR of a vector case to an `Expr` on its model at `alias`, as `zn_engine`'s
 /// `Compiler::formula` builds it: columns with their declared types, a `Related` hop per `ref`
-/// (aliases `f1`, `f2`, ...), a `Sum` over `children` or links.
+/// (aliases `f1`, `f2`, ...), a `Sum` over `children` or links; with `into` (a `currency` case:
+/// whether the target is money), a sum whose term reads the lines' money checks their currency.
 struct Translate {
     next: usize,
+    into: Option<bool>,
 }
 
 impl Translate {
@@ -344,7 +364,7 @@ impl Translate {
         let mut it = args.into_iter();
         let first = boxed(it.next().unwrap());
         let mode = rounding(f.get("mode"));
-        match (op, f.get("scale").map(scale_of)) {
+        match (op, f.get("scale").map(cut_scale)) {
             ("add", None) => Expr::Add(first, boxed(it.next().unwrap())),
             ("sub", None) => Expr::Sub(first, boxed(it.next().unwrap())),
             ("mul", None) => Expr::Mul(first, boxed(it.next().unwrap())),
@@ -385,12 +405,17 @@ impl Translate {
             }
             (Kind::Children(target, inverse), [], Some(of)) => {
                 let a = self.alias();
+                let mix = self.into.filter(|_| reads_money(of)).map(|into_money| Mix {
+                    term: id("currency"),
+                    owner: into_money.then(|| col(alias, "currency")),
+                });
                 Expr::Sum(Box::new(Sum {
                     rows: Rows::Children {
                         from: table(table_of(target), &a),
                         inverse: id(inverse),
                     },
                     of: self.expr(of, target, &a),
+                    mix,
                 }))
             }
             (Kind::Links(link, target), [], Some(of)) => {
@@ -404,6 +429,7 @@ impl Translate {
                         from: table(table_of(target), &a),
                     },
                     of: self.expr(of, target, &a),
+                    mix: None,
                 }))
             }
             other => panic!("path {segments:?} on {model}: {other:?}"),
@@ -429,13 +455,17 @@ async fn insert_record(
     if let Some(map) = rec.get("row").and_then(Json::as_object) {
         for (field, v) in map {
             columns.push(field.clone());
-            row.push(decimal(v));
+            row.push(match kind(model, field) {
+                Kind::Currency => text_of(v).map(|id| Value::Int(id.parse().unwrap())),
+                _ => decimal(v),
+            });
         }
     }
     // Ref paths, grouped by their first hop.
     let mut hops: Vec<(String, serde_json::Map<String, Json>)> = Vec::new();
     if let Some(map) = rec.get("related").and_then(Json::as_object) {
-        for (path, v) in map {
+        // A currency's decimals are its `mcur` row's, written by the case first.
+        for (path, v) in map.iter().filter(|(p, _)| !p.starts_with("currency.")) {
             let (head, tail) = path.split_once('.').unwrap();
             match hops.iter_mut().find(|(h, _)| h == head) {
                 Some((_, m)) => {
@@ -497,6 +527,7 @@ async fn insert_record(
                             computed: Vec::new(),
                             rows: vec![vec![Some(Value::Int(own_id)), Some(Value::Int(target_id))]],
                             returning: vec![],
+                            money: Vec::new(),
                         })
                         .await?;
                     }
@@ -534,7 +565,11 @@ async fn every_formula_vector_gives_the_same_digits() -> Result {
         // Each case in its own transaction, as `zn_app` under row-level security, rolled back.
         let tx = db.db().begin(TenantId(1)).await?;
         let record = insert_record(&tx, "record", case, None).await?;
-        let expr = Translate { next: 0 }.expr(&case["formula"], "record", "t0");
+        let expr = Translate {
+            next: 0,
+            into: None,
+        }
+        .expr(&case["formula"], "record", "t0");
         let mut set = vec![(id("r"), expr.clone())];
         let field = &case["field"];
         if field["kind"] == "decimal" {
@@ -610,7 +645,7 @@ fn line_formulas() -> Vec<(zn_sql::Ident, Expr)> {
             id("amount"),
             Expr::Round {
                 arg: boxed(Expr::Mul(boxed(line("qty")), boxed(line("price")))),
-                scale: 2,
+                scale: Scale::Digits(2),
                 mode: Rounding::HalfEven,
             },
         ),
@@ -618,7 +653,7 @@ fn line_formulas() -> Vec<(zn_sql::Ident, Expr)> {
             id("weight"),
             Expr::Round {
                 arg: boxed(Expr::Mul(boxed(weight), boxed(line("qty")))),
-                scale: 3,
+                scale: Scale::Digits(3),
                 mode: Rounding::HalfUp,
             },
         ),
@@ -651,6 +686,7 @@ async fn insert_ids(
             computed: Vec::new(),
             rows,
             returning: vec![id("id")],
+            money: Vec::new(),
         })
         .await?;
     Ok(rows.iter().map(|r| int(r.first())).collect())
@@ -691,6 +727,7 @@ fn order_recompute(tenant: TenantId, orders: &[i64]) -> Recompute {
             inverse: id("order"),
         },
         of: Expr::col(col("f1", "amount")),
+        mix: None,
     }));
     let tags = Expr::Sum(Box::new(Sum {
         rows: Rows::Links {
@@ -700,6 +737,7 @@ fn order_recompute(tenant: TenantId, orders: &[i64]) -> Recompute {
             from: table("formula_tag", "f3"),
         },
         of: Expr::col(col("f3", "weight")),
+        mix: None,
     }));
     Recompute {
         tenant,
@@ -749,6 +787,7 @@ async fn same_row_formulas_are_computed_in_the_writing_statement() -> Result {
                 vec![o.clone(), None, d("1.5"), d("0.05")],
             ],
             returning: vec![id("id"), id("amount"), id("weight")],
+            money: Vec::new(),
         })
         .await?;
     let lines: Vec<i64> = rows.iter().map(|r| int(r.first())).collect();
@@ -771,6 +810,7 @@ async fn same_row_formulas_are_computed_in_the_writing_statement() -> Result {
             computed: line_formulas(),
             rows: vec![vec![None, p(0), None, d("9.99")]],
             returning: vec![id("amount"), id("weight")],
+            money: Vec::new(),
         })
         .await?;
     assert_eq!(single, [vec![None, None]]);
@@ -784,6 +824,7 @@ async fn same_row_formulas_are_computed_in_the_writing_statement() -> Result {
             rows: vec![(lines[0], vec![d("4")])],
             filter: Cond::True,
             old: Vec::new(),
+            money: Vec::new(),
         })
         .await?;
     assert_eq!(changed, 1);
@@ -823,6 +864,7 @@ async fn recompute_sums(tx: &Tx, order: i64) -> Result {
             .map(|t| vec![o.clone(), Some(Value::Int(*t))])
             .collect(),
         returning: vec![],
+        money: Vec::new(),
     })
     .await?;
     let empty = insert_ids(tx, "formula_order", &["discount"], vec![vec![None]]).await?[0];
@@ -881,6 +923,7 @@ async fn formulas_never_read_another_tenants_rows() -> Result {
         computed: Vec::new(),
         rows: vec![vec![Some(Value::Int(order)), Some(Value::Int(tag))]],
         returning: vec![],
+        money: Vec::new(),
     })
     .await?;
     two.commit().await?;
@@ -918,6 +961,7 @@ async fn isolated(db: &Db, order: i64, foreign: i64) -> Result {
             computed: line_formulas(),
             rows: vec![vec![None, Some(Value::Int(foreign)), d("1"), d("1")]],
             returning: vec![id("weight")],
+            money: Vec::new(),
         })
         .await?;
     assert_eq!(rows, [vec![None]]);
@@ -946,12 +990,13 @@ async fn a_formula_too_large_for_its_column_is_refused_not_rounded() -> Result {
             id("small"),
             Expr::Round {
                 arg: boxed(Expr::Mul(boxed(line("qty")), boxed(line("price")))),
-                scale: 2,
+                scale: Scale::Digits(2),
                 mode: Rounding::HalfUp,
             },
         )],
         rows: vec![vec![d(qty), d("123.45")]],
         returning: vec![],
+        money: Vec::new(),
     };
     // `numeric(4,2)` holds at most 99.99: the database refuses, numeric field overflow.
     let e = tx.insert(&small("1")).await.unwrap_err();
@@ -983,6 +1028,7 @@ async fn a_same_row_formula_gives_the_digits_a_recompute_gives() -> Result {
         computed,
         rows: vec![vec![d("3")]],
         returning: vec![id("id"), id("twice")],
+        money: Vec::new(),
     };
     let inserted = tx.insert(&insert(twice(line("qty")))).await?;
     assert_eq!(inserted[0][1], d("6.000"));
@@ -1038,7 +1084,7 @@ async fn division_and_rounding_ties_by_hand() -> Result {
         let e = Expr::Div {
             num: boxed(a()),
             den: boxed(b()),
-            scale: 0,
+            scale: Scale::Digits(0),
             mode,
         };
         let want: Vec<_> = divisions
@@ -1048,7 +1094,7 @@ async fn division_and_rounding_ties_by_hand() -> Result {
         assert_eq!(computed(&tx, e, &pairs).await?, want, "div {mode:?}");
         let e = Expr::Round {
             arg: boxed(a()),
-            scale: 0,
+            scale: Scale::Digits(0),
             mode,
         };
         let want: Vec<_> = rounds
@@ -1075,6 +1121,7 @@ fn adjust_of(tenant: TenantId, owners: std::ops::RangeInclusive<i64>, delta: &st
         },
         deltas: vec![delta.to_owned(); owners.len()],
         owners,
+        currencies: None,
     }
 }
 
@@ -1139,5 +1186,189 @@ async fn an_adjust_past_the_columns_precision_is_refused_not_rounded() -> Result
         [1, 2]
     );
     tx.rollback().await?;
+    Ok(())
+}
+
+// ---- money: the currency cases cut to the record's currency, the fit cases ----
+
+/// Whether a sum's term reads the lines' money (`lines.charge`), so the sum checks its currencies.
+fn reads_money(of: &Json) -> bool {
+    match of {
+        Json::Object(m) => {
+            m.get("field").and_then(Json::as_str) == Some("charge") || m.values().any(reads_money)
+        }
+        Json::Array(a) => a.iter().any(reads_money),
+        _ => false,
+    }
+}
+
+/// Whether a formula cuts to the currency anywhere.
+fn cuts_to_currency(f: &Json) -> bool {
+    match f {
+        Json::Object(m) => {
+            m.get("scale").and_then(Json::as_str) == Some("currency")
+                || m.values().any(cuts_to_currency)
+        }
+        Json::Array(a) => a.iter().any(cuts_to_currency),
+        _ => false,
+    }
+}
+
+/// The `mcur` rows a currency case reads, written by the owner (their ids are the vectors'): the
+/// record's currency with the case's decimals, and the lines' other currency with theirs when a
+/// line lists them (else 2, read by no cut).
+async fn put_currencies(owner: &tokio_postgres::Client, case: &Json) -> Result {
+    let mut rows: Vec<(i64, Option<i64>)> = Vec::new();
+    let mut put = |id: i64, decimals: Option<&Json>| -> Result {
+        if !rows.iter().any(|(i, _)| *i == id) {
+            let value = match decimals.and_then(text_of) {
+                Some(d) => Some(d.parse()?),
+                None => None,
+            };
+            rows.push((id, value));
+        }
+        Ok(())
+    };
+    let own: i64 = text_of(&case["row"]["currency"]).unwrap().parse()?;
+    put(own, Some(&case["related"]["currency.decimals"]))?;
+    for line in case["children"]["lines"].as_array().into_iter().flatten() {
+        if let Some(c) = text_of(&line["row"]["currency"]) {
+            let two = Json::String("2".into());
+            put(
+                c.parse()?,
+                Some(line["related"].get("currency.decimals").unwrap_or(&two)),
+            )?;
+        }
+    }
+    for (id, decimals) in rows {
+        owner
+            .execute(
+                "INSERT INTO mcur (tenant_id, id, decimals) VALUES (1, $1, $2) \
+                 ON CONFLICT (tenant_id, id) DO UPDATE SET decimals = EXCLUDED.decimals",
+                &[&id, &decimals],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_currency_vector_gives_the_same_digits() -> Result {
+    let all = vectors();
+    let cases = all["currency"].as_array().unwrap();
+    assert!(cases.len() >= 450, "{}", cases.len());
+    let db = TestDb::new("sql", &vector_setup(&targets(cases))).await?;
+    money_functions(&db).await?;
+    let (owner, conn) = tokio_postgres::connect(db.owner_url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut wrong = Vec::new();
+    let mut refused = [0_usize; 3];
+    for (i, case) in cases.iter().enumerate() {
+        put_currencies(&owner, case).await?;
+        let tx = db.db().begin(TenantId(1)).await?;
+        let record = insert_record(&tx, "record", case, None).await?;
+        let field = &case["field"];
+        let mut expr = Translate {
+            next: 0,
+            into: Some(field["kind"] == "money"),
+        }
+        .expr(&case["formula"], "record", "t0");
+        if cuts_to_currency(&case["formula"]) {
+            expr = Expr::Money(Box::new(Money {
+                currency: col("t0", "currency"),
+                table: currencies(),
+                value: expr,
+            }));
+        }
+        let mut set = vec![(id("r"), expr.clone())];
+        if field["kind"] == "decimal" {
+            let (p, s) = (scale_of(&field["precision"]), scale_of(&field["scale"]));
+            set.push((id(&format!("d_{p}_{s}")), expr));
+        }
+        let q = Recompute {
+            tenant: TenantId(1),
+            from: table("formula_record", "t0"),
+            set,
+            rows: Cond::In {
+                col: col("t0", "id"),
+                values: vec![Value::Int(record)],
+                negated: false,
+            },
+        };
+        let got = match tx.recompute(&q).await {
+            Err(zn_sql::DbError::Money { state, .. }) => {
+                let (n, word) = match state {
+                    MoneyState::Mixed => (0, "mixed"),
+                    MoneyState::Decimals => (1, "decimals"),
+                    MoneyState::NoCurrency => (2, "no_currency"),
+                    MoneyState::Fit => return Err(format!("currency[{i}]: a fit raised").into()),
+                };
+                refused[n] += 1;
+                Some(word.to_owned())
+            }
+            Err(e) => return Err(format!("currency[{i}]: {e}").into()),
+            Ok(_) => {
+                let row = values(&tx, "formula_record", &["r_text"], &[record]).await?;
+                match row.first().and_then(|r| r.first()) {
+                    Some(Some(Value::Text(s))) => Some(s.clone()),
+                    _ => None,
+                }
+            }
+        };
+        if got != text_of(&case["expect"]) {
+            wrong.push(format!("currency[{i}] {case}: got {got:?}"));
+        }
+        tx.rollback().await?;
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    // Each refusal of the vectors was met, so none passed by an accident of the fixture.
+    assert!(refused.iter().all(|n| *n > 0), "{refused:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_fit_vector_is_stored_or_refused_as_written() -> Result {
+    let all = vectors();
+    let cases = all["fit"].as_array().unwrap();
+    assert!(cases.len() >= 80, "{}", cases.len());
+    let t = TestDb::new("sql", &vector_setup(&[])).await?;
+    money_functions(&t).await?;
+    let (c, conn) = tokio_postgres::connect(t.app_url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut wrong = Vec::new();
+    for (i, case) in cases.iter().enumerate() {
+        let value = case["value"].as_str().unwrap();
+        let decimals = case["decimals"].as_i64().unwrap();
+        let got = match c
+            .query_one(
+                "SELECT zn_money_fit($1::text::numeric, $2::int8, 0)::text",
+                &[&value, &decimals],
+            )
+            .await
+        {
+            Ok(row) => row.get::<_, Option<String>>(0),
+            Err(e) => match zn_sql::DbError::from(e) {
+                zn_sql::DbError::Money {
+                    state: MoneyState::Fit,
+                    at: Some(0),
+                    ..
+                } => Some("refused".to_owned()),
+                other => return Err(format!("fit[{i}]: {other}").into()),
+            },
+        };
+        if got.as_deref() != case["expect"].as_str() {
+            wrong.push(format!("fit[{i}] {case}: got {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
