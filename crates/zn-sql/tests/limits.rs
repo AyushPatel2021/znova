@@ -984,6 +984,7 @@ async fn a_commit_refused_by_a_lock_wait_is_counted() -> Result {
         computed: Vec::new(),
         rows: vec![vec![text("locked@commit"), None]],
         returning: vec![],
+        money: Vec::new(),
     })
     .await?;
     assert_eq!(db.lanes().write.lock_timeouts, 0);
