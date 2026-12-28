@@ -177,7 +177,10 @@ fn database_errors_map_to_the_values_that_caused_them() {
         assert_eq!(pair(&query("23502", None), false).1, code::REQUIRED);
         assert_eq!(pair(&query("23514", None), false).1, code::BAD_VALUE);
         assert_eq!(pair(&query("22003", None), false).1, code::BAD_VALUE);
-        assert_eq!(pair(&query("40001", None), false).1, code::INTERNAL);
+        // A transaction lost to another falls through to every channel's answer (#762).
+        assert_eq!(pair(&query("40001", None), false).1, code::LOCKED);
+        assert_eq!(pair(&query("40P01", None), false).1, code::LOCKED);
+        assert_eq!(pair(&query("42P01", None), false).1, code::INTERNAL);
         assert_eq!(
             pair(&DbError::Connect("x".into()), false).1,
             code::UNAVAILABLE

@@ -200,7 +200,8 @@ detail" (read the matching bullet before changing a gate or when one fails).
   types and `.vue` attributes and bindings: no binding of an `on*` key anywhere, no argument-less or dynamic
   `v-bind`, `^` attribute or `v-pre` in module views; decisions 4.2 part 11.1), no embedded repositories, no leftover temporary debug mark in a comment, and rule 11 (secret-shaped
   strings in every indexed file and commit message, reported as file and line only, never the text), and no
-  co-author trailer line in a commit message (`--msg`, `--history`; #564). A check whose
+  co-author trailer line in a commit message (`--msg`, `--history`; #564), and no pull request number `(#N)` at the
+  end of a commit's subject (`--msg` only: the squash merge adds it; #348). A check whose
   grep cannot run fails the guard, never reads as clean. Banned list: `config/banned-terms.b64`, never decoded
   into a tracked file.
   `tools/guard.sh --text FILE` checks a body before it is posted on GitHub (issue, PR, comment): run it on every one.
@@ -222,7 +223,7 @@ detail" (read the matching bullet before changing a gate or when one fails).
   passed, and every `spec/*.schema.json` has a byte-identical copy in `packages/sdk/schema/`, which holds nothing else
   (the schemas the SDK ships, #340). Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`,
   `UNRAISED_ALLOWED`, `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`, `CLOCK_BOUND_ALLOWED`, `PASSWORD_ALLOWED`,
-  `DECIMAL_CONTEXT_ALLOWED`, `VUE_IMPORT_ALLOWED`)
+  `DECIMAL_CONTEXT_ALLOWED`, `VUE_IMPORT_ALLOWED`, `TEST_OUTPUT_ALLOWED`)
   entry needs its reason, and a stale entry fails. Also: build scripts only from an allowlist (a workspace crate with
   one in `BUILD_SCRIPT_ALLOWED` and in `deny.toml`'s `[bans.build] allow-build-scripts`, whose every name is in
   `Cargo.lock`), rule 5 (no non-test framework code under `crates/` or `packages/sdk/src` reads or imports a path into
@@ -236,6 +237,10 @@ detail" (read the matching bullet before changing a gate or when one fails).
   An added line of a tracked document never dates a note ("(owner, D)", "(lead, D)", a date first in its
   parentheses) after the day it is committed (`--staged`, `--base`), and an added line of `docs/status.md` or
   `docs/status-detail.md` never says "in review": it reads as it will after the merge ("in #N", "merged in #N").
+  RO6 (#348): a module's or upgrade fixture version's changed dist raises its `module.version` against the merge
+  base with main (`--staged`, `--base`); no framework migration number is taken by two ids in non-test code; and no
+  test prints (`eprint!`/`eprintln!` in Rust test code, a console or stream write in a `*.test.ts`) outside
+  `TEST_OUTPUT_ALLOWED`.
 - CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny` for markdown and
   `docs/` only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the five
   required checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory
@@ -253,7 +258,9 @@ detail" (read the matching bullet before changing a gate or when one fails).
   stash` without `-m`, `git checkout -- <file>`, `checkout -f`, `git restore` without `--staged`, `npx`/`pnpm dlx`,
   cooldown bypass and destructive git commands, also through git options, `bash -c`, `eval` and `core.hooksPath`
   set to anything but `.githooks`; a `gh` issue, PR or comment with an inline body, or a body file that
-  `tools/guard.sh --text` refuses. It guards the agents; CI is the backstop.
+  `tools/guard.sh --text` refuses; and (RO6, #348) `gh pr edit`, `gh issue view` without `--json` and `gh api -R`,
+  a test run piped into `head`, `grep -q` or `grep -m`, and a Cargo target directory shared across worktrees. It
+  guards the agents; CI is the backstop.
 - The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside the repo,
   where `rust-toolchain.toml` applies.
 - Rule 17 (CI): `zn_sql::meter` and `zn_testkit::Budget`; `crates/zn-server/tests/roundtrips.rs` holds a budget per

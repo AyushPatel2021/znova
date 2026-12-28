@@ -30,6 +30,10 @@
 #      /home/, /Users/, ~/) and no email address. Hits are reported as line numbers only, never the text.
 #   7. No co-author trailer line in a commit message (CLAUDE.md "Working style"; the tool is the facilitator, not an
 #      author): --msg and --history refuse it, at the start of a line in any case.
+#   8. No pull request number at the end of a branch commit's subject (`(#N)`, RO6 #348): only the squash merge adds
+#      it, and check_repo.py's status rows read such a commit as merged. --msg only (the commit-msg hook): every
+#      squash commit on main ends this way, so --history never checks it. The subject is the first line that is
+#      neither empty nor a `#` comment.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -443,6 +447,23 @@ self_test() {
   from="$(git -C "$hist" rev-parse HEAD)"; hc $'fix: y\n\n  co-authored-by: someone'
   (cd "$hist" && "$guard" --history "$from" >/dev/null 2>&1) \
     && { echo "self-test FAILED: --history passed a co-author trailer" >&2; exit 1; }
+  # Rule 8: a subject ending in a pull request number fails --msg; the number elsewhere, or a revert's quote, passes,
+  # and --history never checks it (every squash commit on main ends this way).
+  local msg
+  for msg in 'fix: x (#12)' $'fix: x (#12)  \n\nbody' $'\n# a comment\nfeat: y (#7)' $'  \nfeat: y (#7)'; do
+    printf '%s\n' "$msg" > "$body"
+    "$guard" --msg "$body" >/dev/null 2>&1 \
+      && { echo "self-test FAILED: --msg passed a subject ending in a pull request number: $msg" >&2; exit 1; }
+  done
+  for msg in 'fix: x (#12) and more' $'fix: x\n\nas in (#12)' 'Revert "fix: x (#12)"' 'fix: x (12)' 'fix: x #12' \
+             $'# fix: x (#12)\nfix: y'; do
+    printf '%s\n' "$msg" > "$body"
+    "$guard" --msg "$body" >/dev/null 2>&1 \
+      || { echo "self-test FAILED: --msg refused a subject without a trailing pull request number: $msg" >&2; exit 1; }
+  done
+  from="$(git -C "$hist" rev-parse HEAD)"; hc 'fix: z (#99)'
+  (cd "$hist" && "$guard" --history "$from" >/dev/null 2>&1) \
+    || { echo "self-test FAILED: --history refused a squash commit's subject" >&2; exit 1; }
   echo "guard self-test passed"
 }
 
@@ -466,8 +487,21 @@ check_trailer() { # $1 = label, stdin = commit message text
   esac
 }
 
+# ── A merge's number at the end of a branch commit's subject (rule 8) | #348 ──
+check_subject() { # stdin = commit message text
+  local subject rc=0
+  subject="$(grep -v -m1 -E '^([[:space:]]*$|#)')" || rc=$?
+  case "$rc" in
+    0|1) ;;
+    *) report "the subject check of the commit message could not run (grep exit $rc)"; return ;;
+  esac
+  if [[ "$subject" =~ \(\#[0-9]+\)[[:space:]]*$ ]]; then
+    report "the commit message's subject ends in a pull request number, which only the squash merge adds (rule 8: the status rows would read the commit as merged): drop it"
+  fi
+}
+
 case "${1:-}" in
-  --msg)       check_text "commit message" < "$2"; check_trailer "commit message" < "$2" ;;
+  --msg)       check_text "commit message" < "$2"; check_trailer "commit message" < "$2"; check_subject < "$2" ;;
   --history)   check_history "${2:-}" ;;
   --text)      [ $# -eq 2 ] || { echo "usage: $0 --text FILE" >&2; exit 2; }; check_text_file "$2" ;;
   --self-test) self_test; exit 0 ;;
