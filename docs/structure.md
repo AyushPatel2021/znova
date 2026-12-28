@@ -2202,6 +2202,13 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   -c`, `eval` and a shell's heredoc) as one whole path part (`target_dir_reason`; one directory for several
   worktrees mixed their branches' crates and built falsely green). A shell reading a heredoc is a whole word
   (`bash`, `/bin/sh`), never a file name ending in `.sh`, so a script written with `cat > s.sh <<'EOF'` is data.
+  The shared cargo lock (`cargo_lock_reason`, #884): `flock /tmp/zn-cargo.lock` (any flock options, also `-c`)
+  around a cargo build, test, clippy, check or bench of more than one package is refused, so a waiting push hook or
+  builder gets the lock between packages: two or more `-p`/`--package`, `--workspace`, `--all`, a package glob, or
+  no `-p` at the workspace root (inside a member's folder that member is the one package). It reads through
+  `timeout`, `env` and other prefixes, `bash -c`, `sh -c`, `eval` and a shell's heredoc; all the runs held by one
+  lock count together. `git push` takes the lock itself. Not covered: the descriptor form (`flock 9` inside
+  `( ... ) 9>/tmp/zn-cargo.lock`), a lock path held in a variable and a loop over packages in one held script.
 - The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside
   the repo, where `rust-toolchain.toml` applies.
 - Rule 17 (CI): `zn_sql::meter` counts what each request sends and `zn_testkit::Budget` compares it

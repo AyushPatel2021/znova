@@ -9,7 +9,7 @@ with `tools/guard.sh --text` first (`gh_text_verdict`): an inline body is refuse
 
 Lessons as gates (RO6, #348; at the end of this file): a `gh` call that cannot work here (`gh_broken_reason`), a test
 run piped into something that stops reading it (`cut_run_reason`) and a Cargo target directory shared across worktrees
-(`target_dir_reason`).
+(`target_dir_reason`). The shared cargo lock held around more than one package is refused too (`cargo_lock_reason`).
 """
 
 import json
@@ -100,7 +100,7 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
     for doc in HEREDOC.finditer(command):
         line = command[: doc.start()].rsplit("\n", 1)[-1]
         if SHELL_HEREDOC.search(line) or SHELL_PIPE.search(doc[3]):
-            reason = verdict(doc[4], cwd)
+            reason = verdict(doc[4], cwd) or heredoc_lock_reason(line, doc[4], cwd)
             if reason:
                 return reason
     # Command substitutions, judged before any quoted text is blanked. A quoted delimiter's heredoc body is data.
@@ -131,7 +131,7 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
         reason = verdict(inner[1] if inner[1] is not None else inner[2], cwd)
         if reason:
             return reason
-    reason = target_dir_reason(command, cwd)
+    reason = target_dir_reason(command, cwd) or cargo_lock_reason(command, cwd)
     if reason:
         return reason
     command = QUOTED_REFSPEC.sub(lambda q: q[2], command)
@@ -261,6 +261,7 @@ def self_test() -> None:
     broken_gh_self_test()
     cut_run_self_test()
     target_dir_self_test()
+    cargo_lock_self_test()
     print("pre_bash self-test passed")
 
 
@@ -570,7 +571,7 @@ def tail_reason(tail: str, cwd: str | None) -> str | None:
         return "never skip the hooks; fix what the guard or checks report"
     # Quotes and brackets become spaces, so a flag at a substitution's end or in quotes is still a flag.
     text = re.sub(r"""[$()`"'{}]""", " ", tail)
-    return cut_run_reason(text) or segment_reason(text)
+    return cut_run_reason(text) or segment_reason(text) or cargo_lock_reason(text, cwd)
 
 
 def quote_spans(text: str) -> list[tuple[int, int, str]]:
@@ -895,6 +896,246 @@ def target_dir_self_test() -> None:
         plain.mkdir()
         assert verdict(f"CARGO_TARGET_DIR={plain}/t cargo build", str(plain)) is None
         assert verdict("CARGO_TARGET_DIR=/tmp/t cargo build", str(plain))
+
+# ── The cargo lock around more than one package | #884 ──
+# One builder's five-package test run held /tmp/zn-cargo.lock for 40 minutes while pre-push hooks timed out behind it,
+# so each package takes the lock in its own command. A command under `flock /tmp/zn-cargo.lock` (any flock options,
+# also as `-c 'script'`) is read through `timeout`, `env` and other prefixes, `bash -c`, `sh -c`, `eval` and a shell's
+# heredoc: all the cargo build, test, clippy, check and bench runs held by that one lock may name one package together.
+# `--workspace`, `--all`, a package glob, or no `-p` at the workspace root counts as every package. `git push` takes the
+# lock itself (`.githooks/pre-push` refuses it around flock). Not covered: the descriptor form (`flock 9` inside
+# `( ... ) 9>/tmp/zn-cargo.lock`), a lock path held in a variable, and a loop over packages inside one held script.
+CARGO_LOCK = "/tmp/zn-cargo.lock"
+CARGO_LOCK_FIX = ("the cargo lock held around more than one package makes every other builder and the pre-push hook "
+                  f"wait: take {CARGO_LOCK} per package, one command each (flock {CARGO_LOCK} cargo test -p <crate>), "
+                  "and test only what the change touches")
+EVERY_PACKAGE = "every package"
+LOCKED_SUBCOMMANDS = {"build", "b", "test", "t", "clippy", "check", "c", "bench", "nextest"}
+
+
+def shell_calls(script: str, cwd: str) -> list[tuple[list[str], str | None]]:
+    """Each simple command of `script` with the directory it runs in (None after a `cd` that cannot be resolved).
+    Raises ValueError when the quotes do not close."""
+    for start, end, kind in reversed(quote_spans(script)):
+        if kind == "#":
+            script = script[:start] + script[end:]
+    lexer = shlex.shlex(script.replace("\\\n", " ").replace("\n", " ; "), posix=True, punctuation_chars=";&|()<>")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    calls: list[tuple[list[str], str | None]] = []
+    words: list[str] = []
+    here: str | None = cwd
+    outer: list[str | None] = []
+    substitutions, skip = 0, False
+
+    def end_call() -> None:
+        nonlocal here, words
+        if words[:1] == ["cd"]:
+            target = os.path.expanduser(words[-1])
+            here = None if len(words) != 2 or "$" in target or here is None else os.path.join(here, target)
+        elif words:
+            calls.append((words, here))
+        words = []
+
+    for token in lexer:
+        if substitutions:
+            substitutions += token.count("(") - token.count(")")
+        elif set(token) <= set(";&|()<>") and ("<" in token or ">" in token):
+            skip = True  # a redirection: its target is no argument
+        elif token.startswith("(") and words and words[-1].endswith("$"):
+            substitutions = token.count("(") - token.count(")")  # `-j $(nproc)` does not end the command
+        elif set(token) <= set(";&|()"):
+            end_call()
+            for char in token:
+                if char == "(":
+                    outer.append(here)
+                elif char == ")" and outer:
+                    here = outer.pop()
+        elif skip:
+            skip = False
+        else:
+            words.append(token)
+    end_call()
+    return calls
+
+
+def lock_command(words: list[str]) -> list[str] | None:
+    """The words `flock` runs while holding the cargo lock (`-c script` kept as such), or None."""
+    at = next((i for i, word in enumerate(words) if os.path.basename(word) == "flock"), None)
+    if at is None:
+        return None
+    script: list[str] = []
+    i = at + 1
+    while i < len(words) and words[i].startswith("-"):
+        if words[i] in ("-c", "--command"):
+            script = words[i:i + 2]
+            i += 2
+        elif re.fullmatch(r"-[a-zA-Z]*[wE]|--(?:wait|timeout|conflict-exit-code)", words[i]):
+            i += 2
+        else:
+            i += 1
+    if i >= len(words) or os.path.normpath(words[i]) != CARGO_LOCK:
+        return None
+    return script + words[i + 1:]
+
+
+def member_of(folder: str | None) -> str:
+    """The package cargo picks in `folder` with no `-p`: EVERY_PACKAGE at the workspace root or when unknown."""
+    if folder is None:
+        return EVERY_PACKAGE
+    start = Path(os.path.normpath(folder))
+    for place in (start, *start.parents):
+        try:
+            text = (place / "Cargo.toml").read_text()
+        except OSError:
+            continue
+        name = re.search(r'^name\s*=\s*"([^"]+)"', text, re.M)
+        return EVERY_PACKAGE if re.search(r"^\[workspace\]", text, re.M) or not name else name[1]
+    return EVERY_PACKAGE
+
+
+def cargo_packages(args: list[str], here: str | None) -> set[str]:
+    """The packages the cargo call with `args` builds; empty when it is no build, test, clippy, check or bench."""
+    i = 0
+    while i < len(args) and args[i].startswith(("-", "+")):
+        if args[i] == "-C" and i + 1 < len(args) and here is not None:
+            here = os.path.join(here, args[i + 1])
+        i += 2 if args[i] in ("-C", "-Z", "-j", "--color", "--config", "--jobs") else 1
+    if i >= len(args) or args[i] not in LOCKED_SUBCOMMANDS:
+        return set()
+    packages: set[str] = set()
+    rest = iter(args[i + 1:])
+    for arg in rest:
+        if arg == "--":
+            break
+        short = re.fullmatch(r"-[qvr]*p=?(.*)", arg)
+        if arg in ("--workspace", "--all"):
+            return {EVERY_PACKAGE}
+        if arg == "--package" or (short and not short[1]):
+            packages.add(next(rest, EVERY_PACKAGE))
+        elif short or arg.startswith("--package="):
+            packages.add(short[1] if short else arg.partition("=")[2])
+        elif arg == "--manifest-path" or arg.startswith("--manifest-path="):
+            path = arg.partition("=")[2] or next(rest, "")
+            here = None if here is None or "$" in path else os.path.dirname(os.path.join(here, path))
+    if any(set("*?[") & set(name) for name in packages):
+        return {EVERY_PACKAGE}
+    return packages or {member_of(here)}
+
+
+def held_packages(words: list[str], here: str | None) -> set[str]:
+    """The packages built by `words`, one command that runs under the lock."""
+    for i, word in enumerate(words):
+        name = os.path.basename(word)
+        script = None
+        if word in ("-c", "--command") and i == 0:
+            script = " ".join(words[1:2])
+        elif name in ("bash", "sh", "zsh", "dash"):
+            flag = next((j for j in range(i + 1, len(words)) if re.fullmatch(r"-[a-zA-Z]*c", words[j])), None)
+            script = None if flag is None else " ".join(words[flag + 1:flag + 2])
+        elif word == "eval":
+            script = " ".join(words[i + 1:])
+        elif name == "cargo":
+            return cargo_packages(words[i + 1:], here)
+        if script is not None:
+            return script_packages(script, here)
+    return set()
+
+
+def script_packages(script: str, here: str | None) -> set[str]:
+    """The packages built by a script that runs under the lock as a whole."""
+    found: set[str] = set()
+    for words, folder in shell_calls(script, here or "/"):
+        found |= held_packages(words, None if here is None else folder)
+    return found
+
+
+def too_many(packages: set[str]) -> bool:
+    return EVERY_PACKAGE in packages or len(packages) > 1
+
+
+def cargo_lock_reason(command: str, cwd: str | None) -> str | None:
+    if "flock" not in command or os.path.basename(CARGO_LOCK) not in command:
+        return None
+    try:
+        for words, here in shell_calls(command, cwd or os.getcwd()):
+            held = lock_command(words)
+            if held is not None and too_many(held_packages(held, here)):
+                return CARGO_LOCK_FIX
+    except ValueError:
+        return f"a command around {CARGO_LOCK} whose quotes cannot be read cannot be checked: simplify its quoting"
+    return None
+
+
+def heredoc_lock_reason(line: str, body: str, cwd: str | None) -> str | None:
+    """`flock <lock> bash <<EOF`: the whole body of a shell's heredoc runs under the lock."""
+    try:
+        for words, here in shell_calls(line, cwd or os.getcwd()):
+            if lock_command(words) is not None and too_many(script_packages(body, here)):
+                return CARGO_LOCK_FIX
+    except ValueError:
+        return None
+    return None
+
+
+def cargo_lock_self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp, "ws")
+        for name, text in ((".", "[workspace]\n"), ("a", '[package]\nname = "zn-a"\n'),
+                           ("b", '[package]\nname = "zn-b"\n'), ("docs", None)):
+            (root / name).mkdir(parents=True, exist_ok=True)
+            if text:
+                (root / name / "Cargo.toml").write_text(text)
+        here = str(root)
+        lock = f"flock {CARGO_LOCK}"
+        two = "cargo test -p zn-a -p zn-b"
+        refused = [
+            f"{lock} {two}", f"{lock} cargo build -p zn-a --package zn-b", f"{lock} cargo clippy -pzn-a -pzn-b",
+            f"{lock} cargo check --package=zn-a --package=zn-b", f"{lock} cargo bench -p=zn-a -qp zn-b",
+            f"{lock} cargo test --workspace", f"{lock} cargo clippy --all --all-targets", f"{lock} cargo test",
+            f"{lock} cargo test -p 'zn-*'", f"{lock} cargo nextest run", f"{lock} cargo t --no-fail-fast",
+            f"{lock} cargo +nightly -q test", f"{lock} cargo -j 2 clippy --all-targets -- -D warnings",
+            f"{lock} timeout 900 {two}", f"{lock} env A=b {two}", f"{lock} nice -n 5 {two}",
+            f"flock -w 600 -E 75 {CARGO_LOCK} {two}", f"flock -n --timeout=5 {CARGO_LOCK} {two}",
+            f"/usr/bin/flock -x {CARGO_LOCK} {two}", f"timeout 900 {lock} {two}", f"A=b {lock} {two}",
+            f"{lock} -c '{two}'", f"flock -c '{two}' {CARGO_LOCK}", f"{lock} bash -c '{two}'",
+            f"{lock} sh -lc 'cargo test --workspace'", f"{lock} eval '{two}'", f"bash -c '{lock} {two}'",
+            f"bash -c \"{lock} cargo test\"", f"eval '{lock} {two}'", f"eval \"{lock} {two}\"",
+            f"{lock} \\\n {two}", f"{lock} cargo test \\\n -p zn-a \\\n -p zn-b", f"echo ok\n{lock} {two}",
+            f"# it's slow\n{lock} {two}", f"x=$({lock} {two})", f'x="$({lock} {two})"',
+            f"{lock} {two} 2>&1 | tail", f"{lock} cargo test -j $(nproc) -p zn-a -p zn-b",
+            f"{lock} cargo test 2>&1 -p zn-a -p zn-b",
+            # One lock around several runs of different packages.
+            f"{lock} bash -c 'cargo test -p zn-a && cargo test -p zn-b'",
+            f"{lock} sh -c 'cargo test -p zn-a\ncargo test -p zn-b'",
+            f"{lock} bash -c 'cd a && cargo test && cd ../b && cargo test'",
+            f"{lock} bash <<EOF\ncargo test -p zn-a\ncargo test -p zn-b\nEOF",
+            f"bash <<EOF\n{lock} {two}\nEOF",
+            # The workspace root, reached in other ways.
+            f"cd docs && {lock} cargo test", f"cd a && {lock} cargo test --manifest-path ../Cargo.toml",
+            f"(cd a && ls); {lock} cargo test", f'cd "$X" && {lock} cargo test',
+        ]
+        allowed = [
+            f"{lock} cargo test -p zn-a", f"{lock} cargo clippy -p zn-a --all-targets --all-features -- -D warnings",
+            f"{lock} timeout 900 env A=b cargo +nightly test --package=zn-a", f"flock -w 600 {CARGO_LOCK} cargo b -pzn-a",
+            f"{lock} cargo test -p zn-a -- -p x --workspace", f"{lock} cargo test -p zn-a 2>&1 | tail",
+            f"{lock} cargo test -p zn-a && {lock} cargo test -p zn-b", f"{lock} cargo test -p zn-a; cargo test -p zn-b",
+            f"{lock} bash -c 'cargo clippy -p zn-a && cargo test -p zn-a'", f"bash -c '{lock} cargo test -p zn-a'",
+            f"eval '{lock} cargo test -p zn-a'", f"{lock} \\\n cargo test -p zn-a",
+            f"cd a && {lock} cargo test", f"cd a && {lock} bash -c 'cargo clippy -p zn-a && cargo test'",
+            f"{lock} cargo test --manifest-path a/Cargo.toml", f"{lock} cargo -C a test",
+            f"{lock} cargo fmt --all --check", f"{lock} cargo metadata", f"{lock} python3 tools/bench.py check",
+            f"flock /tmp/other.lock {two}", two, "cargo test --workspace", "git push -u origin fix/x",
+            f"git commit -m '{lock} {two}'", f"cargo test # {lock} {two}",
+            f"cat <<'EOF'\n{lock} {two}\nEOF",
+        ]
+        for cmd in refused:
+            assert verdict(cmd, here), f"should block: {cmd}"
+        for cmd in allowed:
+            assert verdict(cmd, here) is None, f"should allow: {cmd} ({verdict(cmd, here)})"
+        assert verdict(f"{lock} cargo test", str(root / "a")) is None
+        assert verdict(f"{lock} {two}", here) == CARGO_LOCK_FIX
+
 
 if __name__ == "__main__":
     sys.exit(main())
