@@ -210,19 +210,25 @@ fn not_relied(w: &mut Writer, p: &NotRelied) -> Result<(), RenderError> {
     Ok(())
 }
 
-/// The cast an overlaid column's text reads back with; `None` for a type the overlay cannot hold
-/// (`jsonb` reads its wrapped value instead, see [`overlay_select`]).
-fn cast(ty: ColumnType) -> Option<&'static str> {
-    match ty {
-        ColumnType::Text => Some("text"),
-        ColumnType::Boolean => Some("boolean"),
-        ColumnType::Bigint => Some("int8"),
-        ColumnType::Numeric(_) => Some("numeric"),
-        ColumnType::Date => Some("date"),
-        ColumnType::Timestamptz => Some("timestamptz"),
-        ColumnType::Jsonb => Some("jsonb"),
-        ColumnType::Bytea | ColumnType::Int4Array => None,
-    }
+/// The cast an overlaid column's text reads back with, the column's own type (a `numeric` with its
+/// precision and scale, so a value reads back at the column's scale as the live column does);
+/// `None` for a type the overlay cannot hold (`jsonb` reads its wrapped value instead, see
+/// [`overlay_select`]).
+fn cast(ty: ColumnType) -> Option<String> {
+    let plain = match ty {
+        ColumnType::Numeric(Some((precision, scale))) => {
+            return Some(format!("numeric({precision},{scale})"));
+        }
+        ColumnType::Text => "text",
+        ColumnType::Boolean => "boolean",
+        ColumnType::Bigint => "int8",
+        ColumnType::Numeric(None) => "numeric",
+        ColumnType::Date => "date",
+        ColumnType::Timestamptz => "timestamptz",
+        ColumnType::Jsonb => "jsonb",
+        ColumnType::Bytea | ColumnType::Int4Array => return None,
+    };
+    Some(plain.to_owned())
 }
 
 /// Whether `c` reads one of `overlaid` on `alias`, at any depth.
@@ -292,11 +298,12 @@ fn shape(q: &OverlaySelect) -> Result<(), RenderError> {
 /// would answer the scalar itself), and a JSON `null` value is `[null]`, whose element 0 is JSON
 /// `null`, so the two stay apart ([`crate::cascade::encode`]).
 fn overlaid(w: &mut Writer, col: &Col, ty: ColumnType) -> Result<(), RenderError> {
-    let key = Value::Text(col.column.as_str().to_owned());
+    // The column's key, bound once and written at both of its uses.
+    let key = w.param(Value::Text(col.column.as_str().to_owned()));
     w.push("CASE WHEN ");
     w.push(OVERLAY);
     w.push(".\"vals\" ? ");
-    w.value(&key);
+    w.placeholder(key, "text");
     w.push(" THEN ");
     if ty == ColumnType::Jsonb {
         w.push("nullif(");
@@ -306,13 +313,14 @@ fn overlaid(w: &mut Writer, col: &Col, ty: ColumnType) -> Result<(), RenderError
     w.push(OVERLAY);
     if ty == ColumnType::Jsonb {
         w.push(".\"vals\" -> ");
-        w.value(&key);
+        w.placeholder(key, "text");
         w.push(", 'null'::jsonb) -> 0");
     } else {
         w.push(".\"vals\" ->> ");
-        w.value(&key);
+        w.placeholder(key, "text");
         w.push(")::");
-        w.push(cast(ty).ok_or(RenderError::Overlay("a type the overlay cannot hold"))?);
+        let cast = cast(ty).ok_or(RenderError::Overlay("a type the overlay cannot hold"))?;
+        w.push(&cast);
     }
     w.push(" ELSE ");
     w.col(col)?;

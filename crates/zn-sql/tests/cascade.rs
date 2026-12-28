@@ -11,7 +11,9 @@
 //! 4. the `ZN-H446` probe refuses a write to a row another job in the phase relies on and nothing
 //!    else, reading the value table's primary key beside 100,000 rows of a finished job, with its
 //!    buffers bounded the same at 100 rows and at 100,000 (one index level at most); the overlay
-//!    read joins its value row by all four key columns.
+//!    read joins its value row by all four key columns;
+//! 5. an overlaid `numeric(p,s)` reads back at its column's scale;
+//! 6. both gates read the jobs by the partial index of live jobs, `zn_cascade__live__ix`.
 mod common;
 
 use std::error::Error;
@@ -612,4 +614,85 @@ async fn written(db: &zn_sql::Db, ids: &[i64], own: Option<i64>) -> Result<u64> 
     }
     .check("a write with the probe", sent)?;
     Ok(n?)
+}
+
+/// A `numeric(p,s)` column overlaid reads back at its own scale, as the live column does: the
+/// encoding of `5` is `"5"`, and the overlay casts it to `numeric(14,4)`, so it reads `5.0000`.
+#[tokio::test]
+async fn an_overlaid_numeric_reads_back_at_its_columns_scale() -> Result {
+    let (t, owner) = migrated().await?;
+    let five = encode(Some(&Value::Decimal("5".to_owned())));
+    assert_eq!(five, serde_json::json!("5"));
+    owner
+        .script(&format!(
+            "INSERT INTO zt_order (tenant_id, total) VALUES (1, 1); {}{}",
+            job(1, "zt_order", "checking"),
+            value(
+                1,
+                "zt_order",
+                1,
+                1,
+                &serde_json::json!({ "total": five }).to_string()
+            ),
+        ))
+        .await?;
+    let read = OverlaySelect {
+        select: Select {
+            tenant: TenantId(1),
+            from: table("zt_order", "t0"),
+            columns: vec![col("t0", "id"), col("t0", "total")],
+            filter: Cond::True,
+            order: by_id("t0"),
+            limit: None,
+            offset: None,
+        },
+        overlay: Overlay {
+            job: 1,
+            columns: vec![(id("total"), ColumnType::Numeric(Some((14, 4))))],
+        },
+    };
+    let tx = t.db().begin(TenantId(1)).await?;
+    let got = tx.overlay_select(&read).await;
+    tx.rollback().await?;
+    let live = t.db().select(&read.select).await?;
+    assert_eq!(live[0][1], Some(Value::Decimal("1.0000".to_owned())));
+    assert_eq!(got?[0][1], Some(Value::Decimal("5.0000".to_owned())));
+    Ok(())
+}
+
+/// `EXPLAIN (ANALYZE, BUFFERS)` of `sql` with sequential scans off, inside a transaction rolled
+/// back after: the plan Postgres takes once a table is past a few pages.
+async fn explain_indexed(c: &Client, sql: &str) -> Result<Vec<String>> {
+    c.batch_execute("BEGIN; SET LOCAL enable_seqscan = off")
+        .await?;
+    let rows = c
+        .query(&format!("EXPLAIN (ANALYZE, BUFFERS) {sql}"), &[])
+        .await;
+    c.batch_execute("ROLLBACK").await?;
+    Ok(rows?.iter().map(|r| r.get::<_, String>(0)).collect())
+}
+
+/// Both gates, the hiding term's (`HIDING`) and the `ZN-H446` probe's (`PHASE`), read the jobs
+/// table by its partial index of live jobs, `zn_cascade__live__ix`, never by a scan of the jobs.
+#[tokio::test]
+async fn both_gates_read_the_partial_index_of_live_jobs() -> Result {
+    let (t, owner) = migrated().await?;
+    owner
+        .script(&format!(
+            "INSERT INTO zt_order (tenant_id) VALUES (1); \
+             INSERT INTO zt_line (tenant_id, \"order\") VALUES (1, 1); {}{} ANALYZE zn_cascade;",
+            job(1, "zt_order", "done"),
+            job(1, "zt_order", "walking"),
+        ))
+        .await?;
+    let c = raw(t.app_url(), 1).await?;
+    let mut orders = lines(1, relied(None));
+    orders.from = table("zt_order", "t0");
+    for (name, read) in [("hiding", lines(1, hide(Jobs::Hiding))), ("phase", orders)] {
+        let plan = explain_indexed(&c, &inline(&zn_sql::render::select(&read)?)?).await?;
+        let text = plan.join("\n");
+        let (gate, _) = node(&plan, "zn_cascade", "zn$g").ok_or(text.clone())?;
+        assert!(gate.contains("zn_cascade__live__ix"), "{name}: {text}");
+    }
+    Ok(())
 }

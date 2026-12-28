@@ -1149,7 +1149,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       stricter answer, with its test: zn-server's `reads_stored` counts the term as reading a stored compute (the
       check stays after the write) and `reads_any` as reading every table (a run goes op by op), both feeding
       read permission and stale computes; zn-engine's test printer shows every column the term reads. Nothing
-      builds the variant yet; the step that builds it (4 to 6) may narrow the two answers, with a test.
+      builds the variant yet. The step that builds it (4 to 6) must narrow both answers, each with a
+      statement-count test: left at `true`, `reads_any` would send every run whose filter holds a term op by op
+      (rule 17).
     - *The hiding term* (`CascadeTerm::Without`, the design's `Visibility::Without(job)`): a row is hidden when a
       work row names it (a member or a root) or one of the columns the caller names points at one (an attached
       row's cascade reference to a member, a link row's source or target). The catalog knows those columns, so the
@@ -1168,10 +1170,14 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       `own_job` holds a check-pass value of the row, so a write may change its computed values; composed into a
       recompute `UPDATE`'s filter and a constraint load's root filter, the rows left out told by the count falling
       short. It reads `zn_cascade_value`'s primary key prefix `(tenant_id, model, id)`, the index the design's
-      MUST asked for, already built by `sql-0012-cascade-tenants`: no migration. Behind its own gate.
+      MUST asked for, already built by `sql-0012-cascade-tenants`: no migration. Behind its own gate. Both gates
+      read the jobs by the partial index of live jobs, `zn_cascade__live__ix` (an `EXPLAIN` with sequential scans
+      off pins it for each).
     - *The overlay read* (`OverlaySelect`, `render::overlay_select`, `Tx::overlay_select`): the select's root
       table reads the overlaid stored computed columns as `CASE WHEN vals ? key THEN (vals ->> key)::<type> ELSE
-      <column> END` from a `LEFT JOIN LATERAL` `LIMIT 1` read of the job's value row by its whole key. Refused
+      <column> END` from a `LEFT JOIN LATERAL` `LIMIT 1` read of the job's value row by its whole key. `<type>` is
+      the column's own, a `numeric` with its precision and scale (`numeric(14,4)`), so a value reads back at the
+      column's scale as the live column does (`"5"` reads `5.0000`); each key is bound once. Refused
       with `ZN-S398` before anything is sent when out of shape: no column, a column twice, `id` or `tenant_id`,
       `bytea` or `int4[]` (no field kind maps to them), a column the select does not read, a filter or order on an
       overlaid column (it would read the live value), a job id below 1, or a hiding term naming nothing.

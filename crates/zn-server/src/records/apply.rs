@@ -2919,13 +2919,22 @@ mod tests {
     fn a_delete_job_term_counts_as_reading_every_table() {
         use zn_sql::query::{CascadeTerm, Cond, Jobs, Without};
         let id = |n: &str| zn_sql::Ident::new(n).unwrap_or_else(|e| panic!("{e:?}"));
+        let own = id("demo_item");
         let term = Cond::Cascade(Box::new(CascadeTerm::Without(Without {
             jobs: Jobs::Hiding,
-            row: None,
+            row: Some((
+                own.clone(),
+                zn_sql::query::Col {
+                    alias: id("t0"),
+                    column: id("id"),
+                },
+            )),
             refs: vec![],
         })));
-        let own = id("demo_item");
         assert!(super::reads_any(&term, &[&own]));
+        // A table the term names nowhere too: every table.
+        let other = id("demo_tag");
+        assert!(super::reads_any(&term, &[&other]));
         assert!(super::reads_any(&Cond::Not(Box::new(term)), &[&own]));
     }
 }

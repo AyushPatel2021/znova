@@ -247,21 +247,19 @@ fn the_overlay_reads_each_overlaid_column_from_the_jobs_value_else_the_live_colu
     assert_eq!(
         st.sql,
         "SELECT \"t0\".\"id\", \"t0\".\"name\", \
-         CASE WHEN \"zn$o\".\"vals\" ? $2::text THEN (\"zn$o\".\"vals\" ->> $3::text)::numeric ELSE \"t0\".\"total\" END, \
-         CASE WHEN \"zn$o\".\"vals\" ? $4::text THEN nullif(\"zn$o\".\"vals\" -> $5::text, 'null'::jsonb) -> 0 ELSE \"t0\".\"data\" END \
+         CASE WHEN \"zn$o\".\"vals\" ? $2::text THEN (\"zn$o\".\"vals\" ->> $2::text)::numeric(14,4) ELSE \"t0\".\"total\" END, \
+         CASE WHEN \"zn$o\".\"vals\" ? $3::text THEN nullif(\"zn$o\".\"vals\" -> $3::text, 'null'::jsonb) -> 0 ELSE \"t0\".\"data\" END \
          FROM \"shop_order\" AS \"t0\" LEFT JOIN LATERAL (SELECT \"zn$x\".\"vals\" FROM \"zn_cascade_value\" AS \"zn$x\" \
-         WHERE \"zn$x\".\"tenant_id\" = $1::int8 AND \"zn$x\".\"model\" = $6::text AND \"zn$x\".\"id\" = \"t0\".\"id\" \
-         AND \"zn$x\".\"job\" = $7::int8 LIMIT 1) AS \"zn$o\" ON TRUE \
-         WHERE \"t0\".\"tenant_id\" = $1::int8 AND \"t0\".\"id\" = ANY($8::int8[]) ORDER BY \"t0\".\"id\" ASC NULLS LAST \
-         LIMIT $9::int8"
+         WHERE \"zn$x\".\"tenant_id\" = $1::int8 AND \"zn$x\".\"model\" = $4::text AND \"zn$x\".\"id\" = \"t0\".\"id\" \
+         AND \"zn$x\".\"job\" = $5::int8 LIMIT 1) AS \"zn$o\" ON TRUE \
+         WHERE \"t0\".\"tenant_id\" = $1::int8 AND \"t0\".\"id\" = ANY($6::int8[]) ORDER BY \"t0\".\"id\" ASC NULLS LAST \
+         LIMIT $7::int8"
     );
     assert_eq!(
         st.params,
         [
             Some(Value::Int(7)),
             Some(text("total")),
-            Some(text("total")),
-            Some(text("data")),
             Some(text("data")),
             Some(text("shop_order")),
             Some(Value::Int(41)),
@@ -278,6 +276,7 @@ fn every_type_the_overlay_holds_has_its_cast() {
         (ColumnType::Boolean, "boolean"),
         (ColumnType::Bigint, "int8"),
         (ColumnType::Numeric(None), "numeric"),
+        (ColumnType::Numeric(Some((14, 4))), "numeric(14,4)"),
         (ColumnType::Date, "date"),
         (ColumnType::Timestamptz, "timestamptz"),
     ];
@@ -285,7 +284,7 @@ fn every_type_the_overlay_holds_has_its_cast() {
         let st = overlay_select(&read(&["id", "v"], Cond::True, &[("v", ty)])).unwrap();
         assert!(
             st.sql
-                .contains(&format!("->> $3::text)::{want} ELSE \"t0\".\"v\" END")),
+                .contains(&format!("->> $2::text)::{want} ELSE \"t0\".\"v\" END")),
             "{}",
             st.sql
         );
