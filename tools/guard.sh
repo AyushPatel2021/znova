@@ -464,6 +464,12 @@ self_test() {
   from="$(git -C "$hist" rev-parse HEAD)"; hc 'fix: z (#99)'
   (cd "$hist" && "$guard" --history "$from" >/dev/null 2>&1) \
     || { echo "self-test FAILED: --history refused a squash commit's subject" >&2; exit 1; }
+  # The subject check fails closed too: a grep that cannot run is named, never read as a clean subject.
+  printf 'fix: x\n' > "$body"
+  out="$(PATH="$base/broken:$PATH" "$guard" --msg "$body" 2>&1 >/dev/null)" && {
+    echo "self-test FAILED: a grep that could not run passed the subject check" >&2; exit 1; }
+  grep -qF "the subject check of the commit message could not run (grep exit 2)" <<<"$out" \
+    || { echo "self-test FAILED: the subject check passed with a grep that could not run" >&2; exit 1; }
   echo "guard self-test passed"
 }
 

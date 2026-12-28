@@ -666,16 +666,27 @@ def broken_gh_self_test() -> None:
 
 # A test run piped into something that stops reading: `cargo test | head -N` ends the run at line N and the pipeline
 # exits 0 (its last command's status), so a failure after that line reads as a pass. `grep -q` and `grep -m` (and
-# `rg -q`, `rg -m`) stop early the same way; a plain `grep`, `tail` or a file read the whole run. Judged per pipeline (`|` and `|&` join;
-# `;`, `&&`, `||` and newlines split) on the command with quoted text blanked.
-TEST_RUN = re.compile(r"(?:^|[\s;&|(])(?:(?:\S*/)?cargo\s+(?:\+\S+\s+)?(?:test|nextest|t)"
+# `rg -q`, `rg -m`) stop early the same way; a plain `grep`, `tail` or a file read the whole run. Judged per pipeline
+# (`|` and `|&` join, also across a line break after the pipe; `;`, `&&`, `||` and other line breaks split) on the
+# command with quoted text blanked. A subshell or brace group piped on is one stage: `{ cargo test; } | head`. Cargo's
+# global options may stand before the subcommand (`cargo -q test`, `cargo --locked test`, `cargo -C dir -j 2 test`).
+CARGO_OPTIONS = r"(?:(?:(?:-[CZj]|--(?:color|config|jobs))\s+[^\s|;&()]+|-[^\s|;&()]+)\s+)*"
+TEST_RUN = re.compile(r"(?:^|[\s;&|(])(?:(?:\S*/)?cargo\s+(?:\+\S+\s+)?" + CARGO_OPTIONS + r"(?:test|nextest|t)"
                       r"|pnpm\s+(?:-\S+\s+(?:\S+\s+)?)*(?:run\s+)?test"
                       r"|npm\s+(?:run\s+)?test|node\s+(?:\S+\s+)*--test)(?:\s|$|\))")
 STOPS_READING = re.compile(r"^\s*(?:\S*/)?(?:head(?:\s|$)|(?:[ef]?grep|rg)\b.*\s(?:-[a-zA-Z]*[qm]"
                            r"|--(?:quiet|silent|max-count)\b))")
 
 
+# A subshell or brace group followed by a pipe, its inner separators read as spaces (innermost first).
+PIPED_GROUP = re.compile(r"(?<![$\w])(?:\(([^()]*)\)|\{\s([^{}]*)\})(?=\s*\|)")
+
+
 def cut_run_reason(text: str) -> str | None:
+    text = re.sub(r"(\|&?)[ \t]*\n\s*", r"\1 ", text)
+    while (grouped := PIPED_GROUP.sub(lambda g: " " + re.sub(r"&&|\|\||;|\n", " ", g[1] or g[2] or "") + " ", text)) \
+            != text:
+        text = grouped
     for pipeline in re.split(r"&&|\|\||;|\n", text):
         stages = re.split(r"\|&?", pipeline)
         for i, stage in enumerate(stages[:-1]):
@@ -695,13 +706,25 @@ def cut_run_self_test() -> None:
                "flock /tmp/l cargo test -p x | grep --quiet ok", "cargo t -p x | head", "cargo t | head -3",
                "~/.cargo/bin/cargo test | head", "/usr/bin/cargo +stable test | head", "(cargo test) | head",
                "(cargo test -p x 2>&1) | grep -q ok", 'out="$(cargo test | head)"', "x=$(cargo test -p y | head -1)",
-               "cargo test | rg -q ok", "cargo test | rg -m1 FAILED", "cargo test | rg --quiet ok"]
+               "cargo test | rg -q ok", "cargo test | rg -m1 FAILED", "cargo test | rg --quiet ok",
+               # Cargo's global options before the subcommand, a pipe that ends a line, a group piped on.
+               "cargo -q test | head", "cargo --locked test -p x | head", "cargo -j 2 test | head",
+               "cargo -C crates/x --color always test | head", "cargo -Zunstable-options test | grep -q ok",
+               "cargo --config net.offline=true t | head", "cargo test |\n  head -5", "cargo test 2>&1 |\nhead",
+               "{ cargo test; } | head", "{ cargo test -p x; git log; } | grep -q ok", "( cargo test; ls ) | head",
+               "{ ( cargo test ); } | head", "cargo nextest run | head", "cargo -q nextest run | head",
+               "cargo test | fgrep -q ok", "cargo test | fgrep -m 1 ok", "pnpm test |\n  grep --quiet ok"]
     allowed = ["cargo test -p zn-cli 2>&1 | grep -E 'test result|FAILED'", "cargo test | tail -30",
                "cargo test > /tmp/t.log 2>&1; head -5 /tmp/t.log", "cargo build | head", "pnpm typecheck | head",
                "cargo test; ls | head", "git log | head -3", "cargo test -p x | grep -c ok",
                "echo 'cargo test | head'", "cargo test -p x && git log | grep -q fix", "cargo tree | head",
                "cargo test | rg 'test result'", "cargo test | rg -c ok", 'x="$(cargo build | head)"',
-               "(cargo test) > /tmp/t.log", "my-cargo test | head"]
+               "(cargo test) > /tmp/t.log", "my-cargo test | head", "cargo -q build | head",
+               "cargo --locked tree | head", "cargo test || git log | head", "cargo test -p x || echo failed | head -1",
+               "cargo test |\n  tail -5", "cargo test\ngit log | head", "{ cargo test; } > /tmp/t.log; head /tmp/t.log",
+               "{ cargo build; } | head", "echo ${HOME} | head", "x=$(cargo test; ls) ; echo | head",
+               "cargo nextest run | tail", "cargo test | fgrep ok", "( cargo test ) && git log | head",
+               "( cargo test && git log | grep -q fix )", "{ cargo test; git log | head; }"]
     for cmd in refused:
         assert verdict(cmd), f"should block: {cmd}"
     for cmd in allowed:
@@ -715,11 +738,12 @@ def cut_run_self_test() -> None:
 # made absolute and normalised, with the worktree's folder (`git rev-parse --show-toplevel` of `cwd`) as one of its
 # path parts (`<worktree>/target`, `/tmp/g348b/target`). A relative or `$PWD`-based value with a `..` part can leave
 # the worktree, so it is refused; any other path is the same from every worktree and is refused, and so is one written
-# with another variable unless the worktree's folder is one of its parts (it cannot be resolved here).
+# with another variable unless the worktree's folder is one of its parts (it cannot be resolved here). An unquoted value
+# reads through `$(pwd)`, the one command substitution it may hold.
 TARGET_DIR = re.compile(r"(?:(?<![\w-])CARGO(?:_BUILD)?_TARGET_DIR=|(?<![\w-])--target-dir(?:=|\s+))"
-                        r"(?:\"((?:\\.|[^\"\\])*)\"|'([^']*)'|([^\s;&|()]*))")
+                        r"(?:\"((?:\\.|[^\"\\])*)\"|'([^']*)'|((?:\$\(pwd\)|[^\s;&|()])*))")
 # cargo's `--config KEY=VALUE`, whose value is TOML: `--config build.target-dir=/t`, `--config 'build.target-dir="/t"'`.
-CONFIG_ARG = re.compile(r"(?<![\w-])--config(?:=|\s+)(?:\"((?:\\.|[^\"\\])*)\"|'([^']*)'|([^\s;&|()]*))")
+CONFIG_ARG = re.compile(r"(?<![\w-])--config(?:=|\s+)(?:\"((?:\\.|[^\"\\])*)\"|'([^']*)'|((?:\$\(pwd\)|[^\s;&|()])*))")
 CONFIG_TARGET_DIR = re.compile(r"\s*build\s*\.\s*target-dir\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|(\S*))\s*")
 
 
@@ -783,7 +807,8 @@ def target_dir_self_test() -> None:
                    "CARGO_TARGET_DIR=$TMPDIR/wt-g348b-target cargo build",
                    # `..` leaves the worktree, relative, `$PWD`-based or absolute.
                    "CARGO_TARGET_DIR=../../shared cargo build", "CARGO_TARGET_DIR=$PWD/../../shared cargo build",
-                   "cargo build --target-dir t/../../x", f"CARGO_TARGET_DIR={here}/../shared cargo build",
+                   "cargo build --target-dir t/../../x", "CARGO_TARGET_DIR=$(pwd)/../x cargo build",
+                   "CARGO_TARGET_DIR=$(dirname $PWD)/t cargo build", f"CARGO_TARGET_DIR={here}/../shared cargo build",
                    # The other spellings: cargo's build.target-dir setting.
                    "CARGO_BUILD_TARGET_DIR=/tmp/t cargo build", "export CARGO_BUILD_TARGET_DIR=/tmp/t",
                    "cargo --config build.target-dir=/tmp/t build", "cargo --config=build.target-dir=/tmp/t build",
@@ -799,7 +824,9 @@ def target_dir_self_test() -> None:
                    "cargo build --target-dir ./t", f"cargo test --target-dir={here}", f"CARGO_TARGET_DIR={here}/. cargo t",
                    f"CARGO_BUILD_TARGET_DIR={here}/t cargo build", f"cargo --config build.target-dir={here}/t build",
                    """cargo --config 'build.target-dir="t"' test""", "cargo --config net.offline=true build",
-                   "echo '--config build.target-dir=/tmp/t'",
+                   "echo '--config build.target-dir=/tmp/t'", "CARGO_TARGET_DIR=$(pwd)/target cargo build",
+                   "cargo build --target-dir $(pwd)/t", 'CARGO_TARGET_DIR="$(pwd)/t" cargo test',
+                   "cargo --config build.target-dir=$(pwd)/t build",
                    f'bash -c "CARGO_TARGET_DIR={here}/target cargo build"',
                    f"bash <<EOF\nCARGO_TARGET_DIR={here}/target cargo build\nEOF"]
         for cmd in refused:
