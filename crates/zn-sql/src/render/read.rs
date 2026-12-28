@@ -938,15 +938,11 @@ fn within(c: &Cond, left: &mut usize) -> bool {
 /// was: a filter nested [`MAX_ARM_NODES`] deep is walked on a test thread's stack.
 #[inline(never)]
 fn probes_within(t: &crate::query::CascadeTerm, left: &mut usize) -> bool {
-    let probes = t.cols().len();
-    match left.checked_sub(probes) {
-        Some(rest) => {
-            *left = rest;
-            true
-        }
-        None => {
-            *left = 0;
-            false
-        }
+    if let Some(rest) = left.checked_sub(t.cols().len()) {
+        *left = rest;
+        true
+    } else {
+        *left = 0;
+        false
     }
 }
