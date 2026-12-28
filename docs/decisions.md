@@ -1305,12 +1305,12 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       parameter per `cascade` reference plus one for its own id; a model with 32 of them loads within
       `MAX_PARAMS` and `MAX_ARM_NODES` in the statements a plain load sends
       (`a_hiding_load_at_the_widest_model_stays_in_its_statements`).
-    - *Tests:* `crates/zn-server/tests/cascade.rs` (each phase state refuses, a job outside the phase and
-      another tenant's refuse nothing, every channel, unreadable like missing, the schedule wait, the race
-      orders above, a create's computes reading a relation a job partly takes) and `tests/load.rs` (the hiding
-      load in the same statements, the widest model); zn-install `tests/cascade_refs.rs` (a held tenant's
-      install recomputing a relied row moves, sending what it sends when the job relies on nothing); the two-session race of a check page
-      against a job entering the phase lands with step 6a.
+    - *Tests:* `crates/zn-server/tests/cascade.rs` (each phase state refuses, a job outside the phase and another
+      tenant's refuse nothing, every channel, unreadable like missing, the schedule wait, the race orders above, a
+      create's computes reading a relation a job partly takes) and `tests/load.rs` (the hiding load in the same
+      statements, the widest model); zn-install `tests/cascade_refs.rs` (a held tenant's install recomputing a relied
+      row moves, sending what it sends when the job relies on nothing); the two-session race of a check page against a
+      job entering the phase lands with step 6a.
   - *Left for part 3:* the job's `cursor` gets an octet bound when part 3 defines its shape. Part 3c (the request
     switch, which sends such a walk to a job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached
     during a walk", #741): such a walk is read without its lock, so a row another transaction attaches below it
