@@ -774,10 +774,12 @@ async fn untouched(s: &Server) -> bool {
     .await
 }
 
+/// The recompute page's refusal (`current()`): order 1 carries no logic constraint here, so no
+/// constraint page can refuse in its place.
 #[test]
 fn h446_refuses_a_write_changing_a_value_a_job_relies_on_in_each_state_of_the_phase() -> Result {
     zn_sql::block_on(async {
-        let s = shop_patched(zn_sql::db::LOCK_CAP, &|_| Ok(())).await?;
+        let s = unchecked_orders().await?;
         lines(&s).await?;
         for state in ["checking", "deleting", "blocked"] {
             // The job relies on order 1's total; a line edit would change it.
@@ -862,7 +864,12 @@ fn h446_relied_row_unchanged_live_value_refused() -> Result {
 /// The shop with the logic constraint `lines_fit` on the orders, which reads the lines'
 /// descriptions and no column of the order (`lineFits`, never broken).
 async fn lines_checked() -> Result<Server> {
-    shop_patched(zn_sql::db::LOCK_CAP, &|sales: &mut Json| {
+    lines_checked_reading(false).await
+}
+
+/// [`lines_checked`], the constraint also reading the order's own `terms` when `own`.
+async fn lines_checked_reading(own: bool) -> Result<Server> {
+    shop_patched(zn_sql::db::LOCK_CAP, &move |sales: &mut Json| {
         let exports = sales["logic"]["exports"]
             .as_array_mut()
             .ok_or("no exports")?;
@@ -879,7 +886,9 @@ async fn lines_checked() -> Result<Server> {
             .ok_or("no constraints")?
             .push(
                 json!({"kind": "logic", "name": "lines_fit", "function": "lineFits",
-                         "depends": ["lines.description"], "message": "The lines fit"}),
+                         "depends": if own { json!(["lines.description", "terms"]) }
+                                    else { json!(["lines.description"]) },
+                         "message": "The lines fit"}),
             );
         Ok(())
     })
@@ -1300,10 +1309,13 @@ async fn behind(
     Ok((status, body))
 }
 
+/// Order 1 carries a stored compute (`total`) and no logic constraint ([`unchecked_orders`]), so
+/// the refusal can only come from the recompute page's probe in `current()`, after `existing()`'s
+/// lock waited for the job's move into the phase.
 #[test]
 fn a_recompute_page_locks_before_it_probes() -> Result {
     zn_sql::block_on(async {
-        let s = shop_patched(zn_sql::db::LOCK_CAP, &|_| Ok(())).await?;
+        let s = unchecked_orders().await?;
         lines(&s).await?;
         let warm = edit_line(&s, 2, json!({"description": "Warm"})).await?;
         assert_eq!(warm.0, StatusCode::OK, "{}", warm.2);
@@ -1398,6 +1410,149 @@ fn two_writers_children_of_one_owner_total_exact() -> Result {
         let answer = behind(&s, w1, edit_line(&s, 1, json!({"quantity": "2"}))).await?;
         assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
         assert!(holds(&s, "(SELECT total = 110 FROM sales_order WHERE id = 1)").await);
+        Ok(())
+    })?
+}
+
+// ── review fixes for #886: counts, order of refusals, creates | #833 step 4 ──
+
+/// The shop without the orders' logic constraint (`within_credit_limit`), so a relied order is only
+/// ever refused by its recompute page (`total`), never by a constraint page.
+async fn unchecked_orders() -> Result<Server> {
+    shop_patched(zn_sql::db::LOCK_CAP, &|sales: &mut Json| {
+        let order = sales["models"]
+            .as_array_mut()
+            .ok_or("no models")?
+            .iter_mut()
+            .find(|m| m["id"] == "sales:order")
+            .ok_or("no order")?;
+        let constraints = order["constraints"]
+            .as_array_mut()
+            .ok_or("no constraints")?;
+        let before = constraints.len();
+        constraints.retain(|c| c["kind"] != "logic");
+        if constraints.len() + 1 != before {
+            return Err("the orders carry one logic constraint".into());
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// `PATCH` of line `id` with `values` as Mia, only the patch measured: its status and what it sent.
+async fn patch_line_measured(
+    s: &Server,
+    id: i64,
+    values: Json,
+) -> Result<(StatusCode, zn_testkit::Counts)> {
+    let version = version(s, MIA, "sales:order_line", id).await?;
+    let body = json!({"values": values, "version": version});
+    let (answer, sent) = measure(s.patch(ACME, MIA, "sales:order_line", id, &body)).await;
+    Ok((answer?.0, sent))
+}
+
+#[test]
+fn h446_constraint_page_statement_counts() -> Result {
+    zn_sql::block_on(async {
+        let mut sent = Vec::new();
+        for own in [false, true] {
+            let s = lines_checked_reading(own).await?;
+            lines(&s).await?;
+            let (warm, _) = patch_line_measured(&s, 1, json!({"description": "Warm"})).await?;
+            assert_eq!(warm, StatusCode::OK, "own {own}");
+            // A description makes order 1's constraint due and changes no computed value.
+            let (status, none) = patch_line_measured(&s, 1, json!({"description": "N"})).await?;
+            assert_eq!(status, StatusCode::OK, "own {own}");
+            // A job relying on another order costs nothing.
+            rely(&s, s.acme, "checking", "sales_order", &[2]).await?;
+            let (status, other) = patch_line_measured(&s, 1, json!({"description": "O"})).await?;
+            assert_eq!(status, StatusCode::OK, "own {own}");
+            assert_eq!(
+                (other.statements, other.round_trips),
+                (none.statements, none.round_trips),
+                "own {own}: a job relying on another row adds nothing"
+            );
+            sent.push((none.statements, none.round_trips));
+        }
+        // The constraint page reads its root rows under the probe (`Loader::locked`). Reading an own
+        // column, that read was sent before step 4 too (+0); reading none, it is the one statement
+        // step 4 adds (+1). Both shapes therefore send the same, pinned here.
+        assert_eq!(sent[0], sent[1], "no own column against an own column");
+        assert_eq!(sent[1], (13, 12), "{sent:?}");
+        Ok(())
+    })?
+}
+
+#[test]
+fn h444_comes_before_h446_on_one_write() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &|_| Ok(())).await?;
+        lines(&s).await?;
+        // One job deletes line 1 (a member); another relies on order 1, whose total an edit or a
+        // delete of line 1 makes due. The write meets the member first: `ZN-H444`.
+        hide_in(&s, s.acme, "deleting", "sales_order_line", &[1]).await?;
+        rely(&s, s.acme, "checking", "sales_order", &[1]).await?;
+        let (status, _, body) = edit_line(&s, 1, json!({"quantity": "2"})).await?;
+        assert!(deleting(&(status, body.clone())), "{status} {body}");
+        let delete = s.delete(ACME, MIA, "sales:order_line", 1).await?;
+        assert!(deleting(&delete), "{delete:?}");
+        assert!(untouched(&s).await, "nothing written");
+        // The member let go, the reliance alone answers `ZN-H446`.
+        s.owner(&format!(
+            "SELECT set_config('zn.tenant_id', '{a}', false);
+             DELETE FROM zn_cascade WHERE tenant_id = {a} AND state = 'deleting';",
+            a = s.acme.0
+        ))
+        .await?;
+        let (status, _, body) = edit_line(&s, 1, json!({"quantity": "2"})).await?;
+        assert!(relied(&(status, body.clone())), "{status} {body}");
+        assert!(untouched(&s).await, "nothing written");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_creates_computes_skip_the_rows_a_delete_job_takes() -> Result {
+    use common::settle::{PAGE, Shape, shop_settled, two_threads};
+    zn_sql::block_on(async {
+        let s = shop_settled(Shape::Seen, two_threads(), PAGE).await?;
+        product_lines(&s).await?;
+        // A job deleting the product takes line 1 with it (its `product` cascades). A new line of
+        // order 1 counts the lines of its order echoing the terms (`seen`): line 2 and itself, not
+        // line 1, which its create's compute reads as gone (`Create::jobs`).
+        hide_in(&s, s.acme, "deleting", "sales_product", &[1]).await?;
+        let line =
+            json!({"values": {"order": 1, "description": "C", "quantity": "1", "price": "1"}});
+        let made = s
+            .post(ACME, MIA, "sales:order_line", "records", &line)
+            .await?;
+        assert_eq!(made.0, StatusCode::CREATED, "{made:?}");
+        let id = made.1["record"]["id"].as_i64().ok_or("no id")?;
+        assert!(
+            holds(
+                &s,
+                &format!(
+                    "(SELECT echo = 'old' AND seen = 2 FROM sales_order_line WHERE id = {id})"
+                )
+            )
+            .await,
+            "the new line's seen skips line 1"
+        );
+        // With no job, line 1 counts.
+        release(&s, s.acme).await?;
+        let made = s
+            .post(ACME, MIA, "sales:order_line", "records", &line)
+            .await?;
+        assert_eq!(made.0, StatusCode::CREATED, "{made:?}");
+        let id = made.1["record"]["id"].as_i64().ok_or("no id")?;
+        assert!(
+            holds(
+                &s,
+                &format!("(SELECT seen = 4 FROM sales_order_line WHERE id = {id})")
+            )
+            .await,
+            "every line counts"
+        );
         Ok(())
     })?
 }

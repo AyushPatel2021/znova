@@ -1255,8 +1255,12 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       pins that a kept one stays). A flag, not a `Visible` scope, so the term stays out of the write scopes
       and the request filters (the 2.2 "must narrow" note above). The batch loads of an action's and a
       schedule's own records stay unhidden: the caller named those rows, and their writes meet the job at
-      settle, where the rows a job relies on refuse. A write to a record in the deleting tree itself meets the
-      `ZN-H446` gate or the tree's own row lock, never a silent not-found (`outside_write_sees_deleting_tree_as_gone`).
+      settle, where the rows a job relies on refuse. A direct write (an update or a delete) to a member of the
+      deleting tree itself answers `ZN-H444` (`Writer::being_deleted`, before settle), never a silent not-found
+      and never `ZN-H446` or a wait on the row lock, even when it would also make a relied row due
+      (`a_record_being_deleted_refuses_updates_and_deletes_and_is_writable_once_let_go`,
+      `h444_comes_before_h446_on_one_write`); its computes read the rest of the tree as gone
+      (`outside_write_sees_deleting_tree_as_gone`).
     - *Lock, then probe* (the lead's decision E): `existing()` locks each settle page's due rows `FOR NO KEY
       UPDATE` in id order before anything is loaded, whenever the write meets jobs, with or without a job (the
       lock rides in the statement it sends anyway, so 0 statements more). The probe then runs in a later
@@ -1266,13 +1270,17 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       not change is refused too, since its inputs did. The lock also closes a lost update: two writers
       changing children of one owner each recomputed the owner's total from their own snapshot and the later
       commit kept only its own child (`two_writers_children_of_one_owner_total_exact`). The recompute
-      `UPDATE` keeps no probe of its own: the row is locked and already probed.
+      `UPDATE` keeps no probe of its own: the row is locked and already probed. The lock costs no statement
+      but writes a row-lock record (the row's heap page and WAL) for every due row, whether or not its value
+      then changes.
     - *Constraint pages* (decision F, option B): `existing()` locks, then the check's load reads its root
       rows through `Loader::locked` under the `NotRelied` probe, a statement after the lock. A row it leaves
       out is relied on (it is locked, so not gone), and one reliance read names the job for the log, on the
       refusal only. 0 statements more when the constraint reads an own column of its model, 1 more (the root
-      read) when it reads none. A statement-order test for each page kind (`a_recompute_page_locks_before_it_probes`,
-      `a_constraint_page_locks_before_it_probes`).
+      read) when it reads none: both shapes then send the same statements, with no job and with a job relying
+      on another row (`h446_constraint_page_statement_counts`). A statement-order test for each page kind
+      (`a_recompute_page_locks_before_it_probes`, on a relied row with a stored compute and no logic
+      constraint, so only the recompute page's probe can refuse; `a_constraint_page_locks_before_it_probes`).
     - *The answer* (D2, D3): `409 ZN-H446` with `Retry-After: 5`, a constant beside `ZN-H454`'s, naming
       nothing (no job id in the body: the job is logged at warn level with the code). A change from the design,
       which named the job: an id the caller cannot read is a leak, and the retry needs none. Unreadable stays
@@ -1282,7 +1290,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       15 to 45 s (jittered), until the job is older than `ZN_JOBS_RELIED_GIVE_UP_H` (default 24, 1 to 720,
       `ZN-H519` out of range), when it dies naming the setting. The age is the queue row's `created_at`, read
       in the lease statement (`Leased::age`, `Job::age`), so no statement more. A requeued dead job keeps its
-      `created_at` and so dies at its first refusal past the horizon: requeue it once the delete is done.
+      `created_at`, so a job requeued after `ZN_JOBS_RELIED_GIVE_UP_H` is buried again at its first refusal:
+      requeue it once the delete is done. A requeue anchor of its own, giving it a fresh window, is #890.
     - *Rejected:* an `UPDATE` probe on the recompute write with a shortfall read (the brief's first form): the
       lock and the earlier probe leave it nothing to catch. The numbering draw follows settle, so a refused
       write draws no number.
@@ -1292,11 +1301,16 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       most a settle page of rows (`ZN_RECOMPUTE_PAGE`), the probe one index probe per row. Bulk import (#207)
       inherits all of it through the record writer; deep chains of stored computes (#749) lock each level's page
       in turn, each in id order; two writers locking in another order across levels meet as a deadlock, answered
-      `409 ZN-H454` with its retry (#860).
+      `409 ZN-H454` with its retry (#860). The hiding term of a model costs one work-table probe and one
+      parameter per `cascade` reference plus one for its own id; a model with 32 of them loads within
+      `MAX_PARAMS` and `MAX_ARM_NODES` in the statements a plain load sends
+      (`a_hiding_load_at_the_widest_model_stays_in_its_statements`).
     - *Tests:* `crates/zn-server/tests/cascade.rs` (each phase state refuses, a job outside the phase and
       another tenant's refuse nothing, every channel, unreadable like missing, the schedule wait, the race
-      orders above) and `tests/load.rs` (the hiding load in the same statements); the two-session race of a
-      check page against a job entering the phase lands with step 6a.
+      orders above, a create's computes reading a relation a job partly takes) and `tests/load.rs` (the hiding
+      load in the same statements, the widest model); zn-install `tests/cascade_refs.rs` (an install meeting
+      a relied row never probes and sends what it sends with no job); the two-session race of a check page
+      against a job entering the phase lands with step 6a.
   - *Left for part 3:* the job's `cursor` gets an octet bound when part 3 defines its shape. Part 3c (the request
     switch, which sends such a walk to a job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached
     during a walk", #741): such a walk is read without its lock, so a row another transaction attaches below it

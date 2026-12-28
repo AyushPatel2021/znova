@@ -1881,6 +1881,10 @@ mod tests {
                     field: "f".into(),
                     message: "x".into(),
                 },
+                LogicFault::Relied {
+                    model: "m".into(),
+                    job: Some(7),
+                },
             ] {
                 let shown = other.to_string();
                 assert!(!halves(&PageFault::Unwritten(other), room), "{shown}");
