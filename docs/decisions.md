@@ -9295,7 +9295,15 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     records a group, the model's order index, FORCE RLS as the application role, best of three on the VM beside
     a build): the laterals 2.55 s at 10 groups and 10.0 s at 80; the scan 0.86 s at 10, 1.05 s at 80 and
     1.17 s at 1,000, about 0.5 to 0.8 s of it the group page's own aggregate, which both forms share; the last
-    page with the null group 1.57 s against 0.63 s. The laterals stay for an indexed term (#854: 283 to 460 ms
+    page with the null group 1.57 s against 0.63 s. The bound, stated as it is: a page still reads the tenant's
+    whole filtered model once (the group page's aggregate does too, in either form), so its cost grows with the
+    rows the filter keeps, not with the groups (about 1 s a page at 1M rows here). At 10M rows it is still one
+    scan a page, about ten times the time; should that pass the statement bound, the read is refused with
+    `ZN-H453` like any aggregate under the lane limits, never cut silently, and a narrower filter is answered
+    (rule 18). The group page's own aggregate already pays the same scan in either form, so the laterals would
+    not have kept such a page under the bound either. The caller's scope and filter stay in the `WHERE` of the numbered rows,
+    before `row_number`, so an unreadable row never takes a rank (rule 9). A nullable key meets the page's keys
+    as `ARRAY[k]` in the semi join too, so the null group keeps its records. The laterals stay for an indexed term (#854: 283 to 460 ms
     at 10k groups, each group one range stopping at its limit). Rule 17: still one statement
     (`crates/zn-server/tests/roundtrips.rs` "group orders by an unindexed field with records"). Proved in
     `crates/zn-sql/tests/grouped.rs`: both forms answer the same groups, counts, measures, key names, records and

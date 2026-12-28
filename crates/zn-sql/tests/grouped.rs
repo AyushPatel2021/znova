@@ -849,6 +849,21 @@ async fn the_scan_answers_exactly_what_the_laterals_answer() -> Result {
             shown(&found).iter().all(|s| s.3),
             "every group holds more than two"
         );
+        // The null group keeps its records: the page's keys meet the rows null-safely.
+        let null = shown(&found).pop().ok_or("no null group")?;
+        assert_eq!(null.0, vec![None]);
+        assert_eq!(null.2.len(), 2, "{null:?}");
+        // Two nullable keys: the null pairs keep theirs too.
+        let pairs = t
+            .db()
+            .grouped(&along(
+                &cards(&[("state", true), ("owner", true)], 20, 2),
+                KeyPath::Scan,
+            ))
+            .await?;
+        let both_null = shown(&pairs).pop().ok_or("no group")?;
+        assert_eq!(both_null.0, vec![None, None]);
+        assert_eq!(both_null.2.len(), 2, "{both_null:?}");
     }
     Ok(())
 }

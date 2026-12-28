@@ -573,6 +573,12 @@ fn the_scoped_scan_guards_both_tables_binds_each_value_once_and_keeps_the_key_re
         "{}",
         st.sql
     );
+    // The scope and filter sit in the WHERE of the numbered rows, so an unreadable row never takes
+    // a rank (rule 9).
+    let window = st.sql.find("row_number() OVER").unwrap();
+    let filtered = st.sql.find(r#""g1"."amount" > $4::int8"#).unwrap();
+    let cut = st.sql.find(r#") AS "g1" WHERE "g1"."zn$n" <= "#).unwrap();
+    assert!(window < filtered && filtered < cut, "{}", st.sql);
     // The key's lateral reads per group after the page, behind the gate (#848).
     assert!(
         st.sql.contains(concat!(
