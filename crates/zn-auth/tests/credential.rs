@@ -407,7 +407,7 @@ async fn remove_users_reads_the_user_key_not_the_table() -> Result {
         ))
         .await;
     // The check's own refusal, never a role or `SET` error passing by accident.
-    let refused = forced.err().map(|e| format!("{e}")).unwrap_or_default();
+    let refused = forced.err().map_or_default(|e| e.to_string());
     assert!(
         refused.contains("does not read the user key"),
         "the check fails on a sequential scan: {refused:?}"
