@@ -351,7 +351,7 @@ ANALYZE zn_credential;
 /// rule 7), so the owner's script reads the plan inside the database and answers by failing.
 fn plan_check(sql: &str, methods: &str) -> String {
     format!(
-        r#"DO $check$
+        r"DO $check$
 DECLARE
   plan text := '';
   line text;
@@ -366,7 +366,7 @@ BEGIN
     RAISE EXCEPTION 'the keyed delete does not read the user key: %', plan;
   END IF;
 END
-$check$;"#
+$check$;"
     )
 }
 
