@@ -325,15 +325,17 @@ fn role_seen(reg: &Registry, module: &str, role: &str, at: &str, findings: &mut 
 }
 
 /// A mailbox writes only stored, non-computed, non-file fields of its model, its role may create
-/// records of it, and its acknowledgement is a transactional mail on the same model (ZN-E306).
+/// records of it, and its acknowledgement is a transactional mail on the same model (ZN-E306); a field
+/// it writes that holds text is declared `untrusted` (ZN-E307).
 fn inbound(reg: &Registry, model: &Model, b: &Mailbox, findings: &mut Vec<Finding>) {
     let module = b.origin.module.as_str();
     let at = &b.origin.pointer;
-    let mut error = |key: String, why: String, fix: String| {
-        findings.push(Finding::error(code::MAILBOX, module, format!("{at}/{key}"), why).fix(fix));
+    let mut error = |code: &'static str, key: String, why: String, fix: String| {
+        findings.push(Finding::error(code, module, format!("{at}/{key}"), why).fix(fix));
     };
     if b.writes.is_empty() {
         error(
+            code::MAILBOX,
             "writes".to_owned(),
             format!("mailbox {:?} writes no field", b.id),
             format!("list the fields of {} its functions set", model.id),
@@ -357,9 +359,27 @@ fn inbound(reg: &Registry, model: &Model, b: &Mailbox, findings: &mut Vec<Findin
                     "{name:?} is a file or children field; inbound files are attached to the message"
                 )
             }
+            Some(f) if f.kind.holds_text() && !f.untrusted => {
+                // Inbound text is a stranger's: an AI tool that reads it must know (decisions 2.3,
+                // 7.19 part 6).
+                error(
+                    code::MAILBOX_UNTRUSTED,
+                    format!("writes/{j}"),
+                    format!(
+                        "mailbox {:?} writes inbound text to {name:?}, which is not declared untrusted",
+                        b.id
+                    ),
+                    format!(
+                        "declare {}.{name} untrusted, so an AI tool that reads it knows the text came from outside",
+                        model.id
+                    ),
+                );
+                continue;
+            }
             Some(_) => continue,
         };
         error(
+            code::MAILBOX,
             format!("writes/{j}"),
             why,
             format!(
@@ -373,6 +393,7 @@ fn inbound(reg: &Registry, model: &Model, b: &Mailbox, findings: &mut Vec<Findin
     if !model.allows(&roles, Operation::Create) {
         let role = reg.role_at(b.role).map_or("", |r| r.id.as_str());
         error(
+            code::MAILBOX,
             "role".to_owned(),
             format!(
                 "role {role:?} cannot create {:?}, so the mailbox would create nothing",
@@ -387,6 +408,7 @@ fn inbound(reg: &Registry, model: &Model, b: &Mailbox, findings: &mut Vec<Findin
     if b.reply.is_some() && !model.allows(&roles, Operation::Update) {
         let role = reg.role_at(b.role).map_or("", |r| r.id.as_str());
         error(
+            code::MAILBOX,
             "reply".to_owned(),
             format!(
                 "role {role:?} cannot update {:?}, so a reply on a thread would change nothing",
@@ -417,6 +439,7 @@ fn inbound(reg: &Registry, model: &Model, b: &Mailbox, findings: &mut Vec<Findin
             Some(_) => return,
         };
         error(
+            code::MAILBOX,
             "acknowledge".to_owned(),
             why,
             format!(

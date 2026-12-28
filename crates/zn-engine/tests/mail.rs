@@ -36,11 +36,11 @@ fn campaign() -> Json {
            "list": "offers", "ai": "never", "html": "<p>Our offer</p>", "css": ""})
 }
 
-/// A mailbox turning messages into draft orders.
+/// A mailbox turning messages into draft orders. It writes no text, so no field needs `untrusted`.
 fn orders_in() -> Json {
     json!({"id": "sales:orders_in", "label": "Orders in", "help": "Turns mail into draft orders",
            "model": "sales:order", "role": "sales:user", "create": "confirmOrders",
-           "writes": ["number", "state"]})
+           "writes": ["customer", "state"]})
 }
 
 fn with(mails: &[Json], mailboxes: &[Json]) -> Vec<Json> {
@@ -359,7 +359,7 @@ fn cases() -> Vec<(&'static str, String, Vec<Json>)> {
                 &[set(
                     set(orders_in(), "model", json!("sales:currency")),
                     "writes",
-                    json!(["code"]),
+                    json!(["decimals"]),
                 )],
             ),
         ),
@@ -396,6 +396,25 @@ fn cases() -> Vec<(&'static str, String, Vec<Json>)> {
             m[SALES]["mails"] = json!([line]);
             m
         }),
+        // Inbound text goes only to a field declared untrusted (ZN-E307); the ref and the enum beside
+        // it hold no text and need nothing.
+        (
+            code::MAILBOX_UNTRUSTED,
+            b("writes/1"),
+            mailbox("writes", json!(["customer", "number", "state"])),
+        ),
+        (
+            code::MAILBOX_UNTRUSTED,
+            b("writes/0"),
+            with(
+                &[],
+                &[set(
+                    set(orders_in(), "model", json!("sales:order_line")),
+                    "writes",
+                    json!(["product"]),
+                )],
+            ),
+        ),
         // A reply on a thread changes the record, so the role needs update (ZN-E306).
         (code::MAILBOX, b("reply"), {
             let mut m = mailbox("reply", json!("confirmOrders"));
@@ -433,9 +452,8 @@ fn each_mistake_gives_exactly_its_finding() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Everything the cases change, at its clean value, passes without a finding. The untrusted-field
-/// check of inbound text (`MAILBOX_UNTRUSTED`) is reserved for the AI contract, so a mailbox writing a
-/// plain text field is still clean today.
+/// Everything the cases change, at its clean value, passes without a finding; the mailbox writes a
+/// text field declared `untrusted`, so `MAILBOX_UNTRUSTED` stays quiet.
 #[test]
 fn clean_definitions_resolve() {
     let full = json!({"id": "sales:quote_sent", "label": "Quote sent", "help": "Sends the quote",
@@ -451,12 +469,17 @@ fn clean_definitions_resolve() {
     let mut m = with(
         &[full, campaign()],
         &[set(
-            set(orders_in(), "acknowledge", json!("sales:quote_sent")),
-            "reply",
-            json!("confirmOrders"),
+            set(
+                set(orders_in(), "acknowledge", json!("sales:quote_sent")),
+                "reply",
+                json!("confirmOrders"),
+            ),
+            "writes",
+            json!(["customer", "number", "state"]),
         )],
     );
     m[SALES]["models"][ORDER]["actions"][0]["sends"] = json!(["sales:quote_sent"]);
+    m[SALES]["models"][ORDER]["fields"][0]["untrusted"] = json!(true);
     m[SALES]["models"][ORDER]["capabilities"]["timeline"] =
         json!({"post": "sales:user", "internal": "sales:manager"});
     let found = findings(m.clone());

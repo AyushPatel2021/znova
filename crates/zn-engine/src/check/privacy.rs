@@ -22,7 +22,7 @@ use crate::registry::{Edge, Field, Model, Registry, Storage};
 impl Local<'_> {
     /// The privacy flags of one field on their own: `sensitive` (`ZN-E260`), `lookup` (`ZN-E261`),
     /// an index on a sealed value (`ZN-E262`), `subject` (`ZN-E264`), `erase` (`ZN-E266`) and `ai`
-    /// (`ZN-E268`).
+    /// (`ZN-E268`), and the AI contract's `untrusted` (`ZN-E251`, `ZN-E450`).
     pub(super) fn privacy(&mut self, f: &ManifestField, at: &str) {
         // A field that must answer `pii` and does not is `ZN-E125` already: it counts as personal here,
         // so the missing answer gives one finding, not one per flag.
@@ -36,6 +36,9 @@ impl Local<'_> {
         }
         if f.ai {
             self.ai_flag(f, personal, at);
+        }
+        if f.untrusted {
+            self.untrusted_flag(f, at);
         }
     }
 
@@ -207,6 +210,40 @@ impl Local<'_> {
                 format!("{:?} {message}", f.name)
             };
             self.error(code::ERASE_VALUE, at, message, fix);
+        }
+    }
+
+    /// `untrusted` (decisions 7.19 part 6): only on a kind that holds text (`ZN-E251`), and never on a
+    /// field whose value module code or the framework gives (`ZN-E450`); one finding per field, the
+    /// kind first.
+    fn untrusted_flag(&mut self, f: &ManifestField, at: &str) {
+        if !f.kind.holds_text() {
+            self.error(
+                code::UNTRUSTED_KIND,
+                format!("{at}/untrusted"),
+                format!("{:?} holds no text, so it cannot carry instructions", f.name),
+                "remove untrusted; only a field that holds text from outside the tenant's people can carry instructions",
+            );
+            return;
+        }
+        let source = if f.secret {
+            Some("is secret, so no AI path ever reads it")
+        } else if f.compute.is_some() {
+            Some("is computed: its value comes from module code, not from outside")
+        } else if f.default_function.is_some() {
+            Some("has a function default: its value comes from module code, not from outside")
+        } else if f.sequence.is_some() {
+            Some("is numbered by the framework: its value never comes from outside")
+        } else {
+            None
+        };
+        if let Some(why) = source {
+            self.error(
+                code::UNTRUSTED_SOURCE,
+                format!("{at}/untrusted"),
+                format!("{:?} {why}", f.name),
+                "remove untrusted; flag the field that holds the text as it arrived from outside",
+            );
         }
     }
 }
