@@ -287,16 +287,29 @@ test("action arguments are field values the caller gives", () => {
   const cases: readonly [() => unknown, RegExp][] = [
     [() => action({ ...ok, params: { Reason: f.text({ help: "Why", pii: false }) } }), /"Reason" is not snake_case/],
     [() => action({ ...ok, params: { token: f.string({ help: "Token", pii: false, secret: true }) } }), /argument token of action cancel is secret/],
-    [() => action({ ...ok, params: { n: f.int({ help: "N", readonly: true }) } }), /argument n of action cancel sets readonly/],
     [() => action({ ...ok, params: { n: f.int({ help: "N", index: true, defaultFunction: "count" }) } }), /sets index, defaultFunction/],
     [() => action({ ...ok, params: { n: f.int({ help: "N", compute: { function: "count", depends: [] } }) } }), /sets compute/],
+    // Refs #879: the keys that act on a stored value, as a definition built by hand carries them, are refused with a code.
+    [() => action({ ...ok, params: { n: f.int({ help: "N", readonly: true }) } }), /^DefinitionError: ZN-M047: argument n of action cancel sets readonly/],
+    [() => action({ ...ok, params: { code: { ...f.string({ help: "Code", pii: true }), sensitive: true } } }), /argument code of action cancel sets sensitive\n/],
+    [() => action({ ...ok, params: { code: { ...f.string({ help: "Code", pii: true }), sensitive: true, lookup: true } } }), /sets sensitive, lookup\n/],
+    [() => action({ ...ok, params: { note: { ...f.text({ help: "Note", pii: true }), erase: "" } } }), /argument note of action cancel sets erase\n/],
+    [() => action({ ...ok, params: { note: { ...f.text({ help: "Note", pii: true }), ai: true } } }), /argument note of action cancel sets ai\n/],
+    [() => action({ ...ok, params: { who: { ...f.ref({ help: "Who", target: "a:b" }), subject: "anonymise" } } }), /argument who of action cancel sets subject\n/],
+    [
+      () => action({ ...ok, params: { code: { ...f.string({ help: "Code", pii: false }), sequence: { kind: "gapless", format: "N-{n}", reset: "never", scope: [], date: null, assign: "create", start: 1 } } } }),
+      /argument code of action cancel sets sequence\n/,
+    ],
     [() => action({ ...ok, params: { scan: f.file({ help: "Scan", pii: false }) } }), /argument scan of action cancel is a file, which an action cannot take/],
     [() => action({ ...ok, params: { tags: f.refMany({ help: "Tags", target: "a:b" }) } }), /is a ref_many/],
     [() => action({ ...ok, params: { lines: f.children({ help: "Lines", target: "a:b", inverse: "c" }) } }), /is a children/],
     [() => action({ ...ok, params: { fee: f.money({ help: "Fee", currency: "currency" }) } }), /takes its currency from currency, which is not a ref argument/],
     [() => action({ ...ok, params: { fee: f.money({ help: "Fee", currency: "constructor" }) } }), /takes its currency from constructor, which is not a ref argument/],
     [() => action({ ...ok, params: { who: f.ref({ help: "Who", target: "a:b", onDelete: "cascade" }) } }), /argument who of action cancel sets onDelete/],
-    [() => action({ ...ok, params: { note: f.text({ help: "Note", pii: false, untrusted: true }) } }), /ZN-M047: argument note of action cancel is untrusted/],
+    [() => action({ ...ok, params: { note: f.text({ help: "Note", pii: false, untrusted: true }) } }), /ZN-M047: argument note of action cancel sets untrusted/],
+    // `untrusted: false` in the options is no flag (the builder drops it, as for a field); a definition built by
+    // hand, as plain JavaScript could hand it in, still carries it, and any value of the key is refused.
+    [() => action({ ...ok, params: { note: { ...f.text({ help: "Note", pii: false }), ...({ untrusted: false } as object) } } }), /ZN-M047: argument note of action cancel sets untrusted/],
     // The names a field may not take, as zn check refuses them for arguments too.
     [() => action({ ...ok, params: { id: f.int({ help: "N" }) } }), /argument id of action cancel uses a system column name/],
     [() => action({ ...ok, params: { ctid: f.int({ help: "N" }) } }), /argument ctid of action cancel uses a hidden column name Postgres/],
