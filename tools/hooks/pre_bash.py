@@ -25,7 +25,7 @@ from pathlib import Path
 
 # (pattern, reason). Patterns run on each shell segment, so `cd x && git add -A` is caught too.
 RULES = [
-    (r"\bgit\s+add\b.*\s(-A|--all|\.|:/|\*)(\s|$)",
+    (r"\bgit\s+add\b.*\s(-A|--all|\./?|:/|\*)(\s|$)",
      "stage explicit paths (git add <path>...) and review `git status --short` first; -A/./--all once "
      "committed nested agent worktrees"),
     # git accepts a shortened long option: `git am --no-v` and `git commit --no-veri` skip the hooks (#676).
@@ -71,6 +71,8 @@ SEGMENTS = re.compile(r"&&|\|\||;|\||\n")
 # A quoted refspec is still a refspec: `git push origin ':x'` deletes x, `'+x'` forces it (#689).
 QUOTED_REFSPEC = re.compile(r"(?<![^\s;&|(])\$?([\"'])([:+][^\s\"']*)\1(?![^\s;&|)])")
 QUOTED_OPTION = re.compile(r"(?<![^\s;&|(])\$?([\"'])(-{1,2}[\w-]+)(=(?:(?!\1).)*)?\1(?![^\s;&|)])")
+# A quoted `.`, `./` or `*` is still that pathspec: `git add "."` stages everything, as `git add .` does (rv899).
+QUOTED_PATHSPEC = re.compile(r"(?<![^\s;&|(])\$?([\"'])(\./?|\*)\1(?![^\s;&|)])")
 # An alias runs its command under another name, so its value is judged as that command: `git config alias.x '...'` or
 # `git -c alias.x=...`.
 ALIAS = re.compile(r"\bgit\b[^\n|;&\"']*?(?:\sconfig\b[^\n|;&\"']*?\s|\s-c\s*)"
@@ -137,6 +139,7 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
         return reason
     command = QUOTED_REFSPEC.sub(lambda q: q[2], command)
     command = QUOTED_OPTION.sub(lambda q: q[2] + ("=''" if q[3] else ""), command)
+    command = QUOTED_PATHSPEC.sub(lambda q: q[2], command)
     blanked = blank_quoted(command)
     kept: list[str] = []
     return cut_run_reason(blank_quoted(command, kept), kept) or segment_reason(blanked)
@@ -167,6 +170,9 @@ def alias_reason(alias: re.Match[str], cwd: str | None) -> str | None:
 
 def self_test() -> None:
     blocked = ["git add -A", "cd x && git add .", "git add --all", "git commit --no-verify -m x",
+               # A quoted pathspec is still the pathspec (rv899).
+               'git add "."', "git add '.'", "cd x && git add \"*\"", "git add -- '.'",
+               "git add ./", 'git add "./"', "git add './' && ls",
                "git commit -n -m x", "git push --force",
                "git am --no-v x.patch", 'git commit "--no-verify" -m x', 'git commit "--no-verif"',
                "git commit '-n' -m x", 'git push "--force" origin x', "git config alias.cc 'commit --no-verify'",
@@ -224,6 +230,8 @@ def self_test() -> None:
                "bash -c 'git stash pop'", "git stash -u", "git stash --include-untracked", "git stash -k",
                "git stash drop", "git stash drop stash@{1}", "git checkout -f main", "git checkout --force x"]
     allowed = ["git add docs/status.md", "git add ./tools/guard.sh", "git commit -m 'no -n here'",
+               "git commit -m '.'", 'echo "*"', "git add './tools/guard.sh'", "git add 'a b.md'",
+               "git add ./tools", "git add ./.github/workflows/ci.yml", "git add '.github'",
                "git commit --no-verbose -m x", "git commit -m 'about --no-veri'",
                "git config alias.st 'status --no-verbose'", 'git commit "--message=a -n b"',
                "git commit -m 'git config alias.cc --no-verify'",
@@ -574,7 +582,11 @@ def tail_reason(tail: str, cwd: str | None) -> str | None:
         return "never skip the hooks; fix what the guard or checks report"
     # Quotes and brackets become spaces, so a flag at a substitution's end or in quotes is still a flag.
     text = re.sub(r"""[$()`"'{}]""", " ", tail)
-    return cut_run_reason(text) or segment_reason(text) or cargo_lock_reason(text, cwd)
+    # A `sed` or `awk` program keeps its quotes as a marker, so `"$(cargo test | awk 'NR>1{exit}')"` is read whole.
+    kept: list[str] = []
+    marked = re.sub(r"""[$()`"{}]""", " ", blank_quoted(tail, kept))
+    return (cut_run_reason(text) or cut_run_reason(marked, kept) or segment_reason(text)
+            or cargo_lock_reason(text, cwd))
 
 
 def quote_spans(text: str) -> list[tuple[int, int, str]]:
@@ -691,7 +703,12 @@ CARGO_OPTIONS = (r"(?:(?:(?:-[CZj]|--(?:color|config|jobs))\s+[^\s|;&()]+"
 TEST_RUN = re.compile(r"(?:^|[\s;&|(])(?:(?:\S*/)?cargo\s+(?:\+\S+\s+)?" + CARGO_OPTIONS + r"(?:test|nextest|t)"
                       r"|pnpm\s+(?:-\S+\s+(?:\S+\s+)?)*(?:run\s+)?test"
                       r"|npm\s+(?:run\s+)?test|node\s+(?:\S+\s+)*--test)(?:\s|$|\))")
-STOPS_READING = re.compile(r"^\s*(?:\S*/)?(?:head(?:\s|$)|(?:[ef]?grep|rg)\b.*\s(?:-[a-zA-Z]*[qm]"
+# What may stand before the command that stops reading and still runs it: assignments and wrappers (rv899:
+# `| LC_ALL=C sed 5q`, `| stdbuf -oL head`).
+WRAPPERS = (r"^\s*(?:(?:\w+=\S*|(?:\S*/)?env(?:\s+(?:-u\s+\S+|-\S+))*|(?:\S*/)?stdbuf(?:\s+(?:-[ioe]\s+\S+|-\S+))*"
+            r"|(?:\S*/)?(?:command|nohup|unbuffer|time|exec)(?:\s+-\S+)*"
+            r"|(?:\S*/)?nice(?:\s+-n\s*\S+|\s+-\S+)*|(?:\S*/)?timeout(?:\s+(?:-[sk]\s+\S+|-\S+))*\s+\d\S*)\s+)*")
+STOPS_READING = re.compile(WRAPPERS + r"(?:\S*/)?(?:head(?:\s|$)|(?:[ef]?grep|rg)\b.*\s(?:-[a-zA-Z]*[qm]"
                            r"|--(?:quiet|silent|max-count)\b))")
 
 
@@ -775,7 +792,19 @@ def cut_run_self_test() -> None:
                "cargo test | sed -e 's/a/b/' -e 4q", "cargo test | sed '/a/,/b/ q'", "x=$(cargo test | sed 5q)",
                "cargo test | awk 'NR>5{exit}'", "cargo test | awk '/FAILED/ {print; exit 1}'",
                "cargo test | /usr/bin/awk -F: '{print} NR==3 {exit}'", "cargo test | gawk -v n=3 'NR>n{exit}'",
-               "cargo test | awk '{print} END {n=1} /x/ {exit}'", "node --test a.test.ts | mawk -- 'NR==2{exit}'"]
+               "cargo test | awk '{print} END {n=1} /x/ {exit}'", "node --test a.test.ts | mawk -- 'NR==2{exit}'",
+               # rv899: a `#` in a regex literal, a division beside an exit, a quoted substitution, a wrapper first.
+               "cargo test | awk '/#/ {exit}'", "cargo test | awk '{ x = a / 2 } NR>1 {exit}'",
+               "cargo test | awk '$0 ~ /a#b/ {exit}'", "x=\"$(cargo test | awk 'NR>1{exit}')\"",
+               "x=\"$(cargo test | sed '5q')\"", "cargo test | LC_ALL=C sed 5q", "cargo test | stdbuf -oL head",
+               "cargo test | env LC_ALL=C grep -q ok", "cargo test | nice -n 5 head -3", "cargo test | timeout 5 head",
+               "cargo test | /usr/bin/env -i LANG=C awk 'NR>1{exit}'", "cargo test | timeout -s KILL 9 sed 2q",
+               # Review of #901: a regex after print, printf, return or in; env -u, stdbuf -o VALUE, time and exec.
+               "cargo test | awk '{print /#/} NR>1{exit}'", "cargo test | awk '{printf /#/} NR>1{exit}'",
+               "cargo test | awk 'function f(){return /#/} NR>1{exit}'", "cargo test | awk '{b = 1 in /#/} NR>1{exit}'",
+               "cargo test | awk '{ y = prints / 2 } NR>1 {exit}'", "cargo test | env -u FOO head",
+               "cargo test | stdbuf -o L head", "cargo test | stdbuf -i 0 -o L grep -q ok", "cargo test | time head -3",
+               "cargo test | exec head", "cargo test | time -p sed 5q", "cargo test | env -u A -u B awk 'NR>1{exit}'"]
     allowed = ["cargo test -p zn-cli 2>&1 | grep -E 'test result|FAILED'", "cargo test | tail -30",
                "cargo test > /tmp/t.log 2>&1; head -5 /tmp/t.log", "cargo build | head", "pnpm typecheck | head",
                "cargo test; ls | head", "git log | head -3", "cargo test -p x | grep -c ok",
@@ -800,7 +829,12 @@ def cut_run_self_test() -> None:
                "git log | sed 5q", "cargo build | sed 5q", "cargo test | awk '/FAILED/'",
                "cargo test | awk '{n++} END {print n; exit n == 0}'", "cargo test | awk '/x/ {print \"exit\"}'",
                "cargo test | awk -f /tmp/p.awk", "cargo test | awk '{exits++}'", "git log | awk 'NR>5{exit}'",
-               "cargo test | sed 's/a;q/b/'", "cargo test | sed '/a;q/d'", "cargo test | sed '\\;q;d'"]
+               "cargo test | sed 's/a;q/b/'", "cargo test | sed '/a;q/d'", "cargo test | sed '\\;q;d'",
+               "cargo test | awk '/#/ {print}'", "cargo test | awk '{ x = a / 2 } { print } # exit'",
+               "x=\"$(cargo test | awk 'END{exit}')\"", "cargo test | LC_ALL=C sed -n '/x/p'",
+               "cargo test | stdbuf -oL tail", "cargo test | env grep ok", "git log | stdbuf -oL head",
+               "cargo test | awk '{print /#/}'", "cargo test | env -u FOO tail", "cargo test | stdbuf -o L tail",
+               "cargo test | time tail", "cargo test | awk '{ y = prints / 2 } { print } # exit'"]
     for cmd in refused:
         assert verdict(cmd), f"should block: {cmd}"
     for cmd in allowed:
@@ -1186,6 +1220,7 @@ QUOTE_MARK = re.compile("'\x01(\\d+)\x01'")
 def program_stops(stage: str, kept: list[str]) -> bool:
     """Whether the pipeline stage `stage` is a `sed` whose script quits (`q`, `Q`) or an `awk` whose program calls
     `exit` outside `END`: either stops reading its input. A script from a file (`-f`) cannot be read: it passes."""
+    stage = re.sub(WRAPPERS, "", stage, count=1)
     words = [QUOTE_MARK.sub(lambda m: kept[int(m[1])] if int(m[1]) < len(kept) else "", w) for w in stage.split()]
     if not words:
         return False
@@ -1298,8 +1333,9 @@ def sed_quits(script: str) -> bool:
 
 
 def awk_exits(program: str) -> bool:
-    """Whether an awk program calls `exit` outside its `END` blocks (strings and comments read as nothing)."""
-    text = re.sub(r'"(?:[^"\\\n]|\\.)*"|#[^\n]*', " ", program)
+    """Whether an awk program calls `exit` outside its `END` blocks (strings, regex literals and comments read as
+    nothing)."""
+    text = awk_code(program)
     for end in reversed(list(re.finditer(r"\bEND\s*\{", text))):
         depth, j = 1, end.end()
         while j < len(text) and depth:
@@ -1307,6 +1343,41 @@ def awk_exits(program: str) -> bool:
             j += 1
         text = text[:end.start()] + " " + text[j:]
     return re.search(r"\bexit\b", text) is not None
+
+
+# ── awk's strings, regex literals and comments (rv899: a `#` inside `/.../` is no comment) ──
+
+# The awk words after which a `/` starts a regex literal, not a division (review of #901).
+AWK_OPERAND_WORDS = frozenset(("print", "printf", "return", "in"))
+
+def awk_code(program: str) -> str:
+    """`program` with its strings, regex literals and comments blanked. A `/` opens a regex where an operand may
+    start (at the start, after a newline, after one of `(,~!{};&|=?:` or after the word `print`, `printf`, `return`
+    or `in`), and is a division elsewhere."""
+    out: list[str] = []
+    n, i, prev, word = len(program), 0, "", ""
+    while i < n:
+        char = program[i]
+        operand = prev == "" or prev in "(,~!{};&|=?:\n" or word in AWK_OPERAND_WORDS
+        if char == '"' or (char == "/" and operand):
+            j = i + 1
+            while j < n and program[j] not in (char, "\n"):
+                j += 2 if program[j] == "\\" else 1
+            out.append(" ")
+            i, prev, word = j + 1, char, ""
+        elif char == "#":
+            j = program.find("\n", i)
+            i = n if j < 0 else j
+        else:
+            if char.isalnum() or char == "_":
+                word = word + char if out and (out[-1].isalnum() or out[-1] == "_") else char
+            elif not char.isspace() or char == "\n":
+                word = ""
+            out.append(char)
+            if not char.isspace() or char == "\n":
+                prev = char
+            i += 1
+    return "".join(out)
 
 
 if __name__ == "__main__":

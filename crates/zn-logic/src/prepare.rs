@@ -24,6 +24,12 @@ pub struct Create<'a> {
     pub runtime: &'a Arc<Runtime>,
     /// The caller's params, for function defaults.
     pub params: &'a Json,
+    /// Whether the create meets the delete jobs of its tenant: its computes read the records of a
+    /// job past its point of no return as gone, as the settle after it does
+    /// ([`crate::Effects::meets_jobs`], [`crate::Loader::hidden`]); a new row's constraint would
+    /// otherwise pass on a compute that still counted the tree. Requests, actions and schedules set
+    /// it; the install never.
+    pub jobs: bool,
 }
 
 async fn columns(
@@ -73,6 +79,7 @@ pub async fn prepare(c: &Create<'_>, model: &Model, rows: &mut [NewRow]) -> Resu
             registry: c.registry,
             visible: &Trusted,
             input_bytes: c.runtime.input_bytes(),
+            hidden: c.jobs,
         };
         let batch = loader.new_rows(model, rows, &tree).await?;
         let result = columns(c, group, model, batch, json!({})).await?;

@@ -488,7 +488,10 @@ znova/
                                   child write's change to a stored sum), tested on every group of
                                   `spec/vectors/formula.json`; the bench `benches/currency_cut.rs`
                                   (one record's cut to the currency); `tests/delta.rs` proves the delta
-                                  equals a full recompute over 1,000 random child writes
+                                  equals a full recompute over 1,000 random child writes; `hide`
+                                  (the hiding terms an outside write's loads ride while a delete job
+                                  deletes, `Loader::hidden`, `Effects::meets_jobs`; decisions 2.2
+                                  part 3b)
     zn-jobs/                    ● background jobs and schedules: `enqueue` (idempotency keys), the
                                   `Worker` (lease with SKIP LOCKED, one transaction per job with its
                                   completion, retry with backoff, dead letter, timeout, panic left to
@@ -1480,6 +1483,12 @@ kinds labelled by name, the rest other),
 ZN_JOBS_DEPTH_MS 15000 (1000..3600000; the
 queue depth read, one statement, jittered),
 ZN_JOBS_DEPTH_CAP 10000 (1..100000);
+a job page a delete job relies on, decisions
+2.2 part 3b: ZN_JOBS_RELIED_GIVE_UP_H 24
+(1..720; hours after its enqueue a page
+refused by ZN-H446 keeps waiting, 15 to
+45 s at a time, before it is buried;
+ZN-H519);
 reads, decisions 3 "No data caps":
 ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
 ZN_RELATED_PAGE_MAX 1000,
@@ -2181,9 +2190,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   warnings as errors and tests against Postgres 18, and, in its own job (`members`), checks each member's library
   alone (`cargo check -p <member> --lib`: features unify across the workspace build, so a crate that builds only
   beside others fails).
-- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify` and every
-  shortened form from `--no-v` (git accepts them; `--no-verbose` passes; a quoted whole option counts; an
-  alias's value is judged as the command it stands for), force, mirror and deleting pushes (`--delete`, `-d`, a
+- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all` (`./` and a quoted `.`, `./` or `*` too),
+  `--no-verify` and every shortened form from `--no-v` (git accepts them; `--no-verbose` passes; a quoted whole
+  option counts; an alias's value is judged as the command it stands for), force, mirror and deleting pushes (`--delete`, `-d`, a
   `:ref` refspec), another config file for git (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, a moved `HOME`, an
   `include.path`), `git
   stash` without `-m` (`pop`, `drop`, `clear` and `-u` included; `list`, `show` and `apply` pass: the stack is shared
@@ -2218,11 +2227,14 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   inside a subshell or brace group piped on, at any depth, `{ cargo test; } | head`), into `head`, `grep -q`,
   `grep -m`, `rg -q`, `rg -m` (or `--quiet`, `--silent`, `--max-count`), a `sed` whose script holds a `q` or `Q`
   command (read command by command past addresses, so a `q` inside an address, a substitution, a `y` or the text of
-  `a`, `i` or `c` is none) or an `awk` whose program calls `exit` outside its `END` blocks (strings and comments
-  aside) is refused, since the run stops at the first lines and the pipeline exits 0 (`cut_run_reason` and
-  `program_stops`, on the command with quoted text blanked, a `sed` or `awk` program read back from its quotes, and
-  on a command substitution's text; a plain `grep`, `grep -c`, `tail`, a `sed` or `awk` that reads to the end or a
-  script from a file (`-f`) passes); and a target directory (`CARGO_TARGET_DIR=` or
+  `a`, `i` or `c` is none) or an `awk` whose program calls `exit` outside its `END` blocks (strings, regex literals
+  and comments aside, a `/` read as a regex where an operand may start or after `print`, `printf`, `return` or
+  `in`), each also after assignments and wrappers (`LC_ALL=C`, `env` with `-u NAME`, `stdbuf` with `-o L`, `nice`,
+  `timeout`, `time`, `exec`, `command`, `nohup`, `unbuffer`), is refused, since the run stops
+  at the first lines and the pipeline exits 0 (`cut_run_reason` and `program_stops`, on the command with quoted text
+  blanked, a `sed` or `awk` program read back from its quotes, and on a command substitution's text, there too with
+  the program read back from its quotes; a plain `grep`, `grep -c`, `tail`, a `sed` or `awk` that reads to the end
+  or a script from a file (`-f`) passes); and a target directory (`CARGO_TARGET_DIR=` or
   `CARGO_BUILD_TARGET_DIR=`, also exported or under `env`, `--target-dir`, or `--config build.target-dir=`) is
   refused unless it is the worktree's own: relative or `$PWD`- or `$(pwd)`-based without a `..` part (nor another
   `$` or bracket after `$PWD` or `$(pwd)`, nor a command substitution in a relative one), or, made absolute and

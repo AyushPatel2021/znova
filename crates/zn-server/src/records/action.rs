@@ -293,6 +293,8 @@ async fn execute(
         registry: state.registry(),
         visible: &sees,
         input_bytes: state.runtime().input_bytes(),
+        // An action's batch reads what its caller reads; its writes still meet the jobs.
+        hidden: false,
     };
     let batch = match when {
         // The records are read with `when` and locked until commit: one changed meanwhile by another

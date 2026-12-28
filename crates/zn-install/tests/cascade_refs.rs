@@ -18,6 +18,9 @@
 //!    live job in any state, a fencing one included, since such a tenant may be passed over;
 //! 7. a tenant passed over is visited again inside the run's wait once the records it met are no
 //!    longer being deleted, and moves.
+//! 8. the install never meets a delete job's reliance (`Effects::meets_jobs`, #833 step 4): a held
+//!    tenant's recompute changing a value a job in the check phase relies on moves, and the run
+//!    sends what it sends when the job relies on nothing.
 mod common;
 
 use common::{Result, T1, T2, database, empty_lock, people, rows};
@@ -479,5 +482,55 @@ async fn a_tenant_passed_over_moves_inside_the_wait_once_the_records_it_met_go()
     for tenant in BOTH {
         assert_eq!(f.cards(tenant).await?, cards(&[("First", Some("Three"))]));
     }
+    Ok(())
+}
+
+/// What the upgrade to the compute by the source's next sends, One naming Three in both tenants,
+/// with a delete job of T1 checking that relies on T1's card First, whose owner that recompute
+/// changes (`relied`), or on nothing. T1 is held, so its live job does not pass it over (test 2)
+/// and its recompute runs past the row the job relies on.
+async fn sent_recomputing(relied: bool) -> Result<zn_testkit::Counts> {
+    let f = fixture(Owner::Of).await?;
+    for tenant in BOTH {
+        f.next(tenant, "One", "Three").await?;
+    }
+    f.hold(T1).await?;
+    let t = T1.0;
+    let first = if relied { "'First'" } else { "NULL" };
+    f.owner_sql(
+        T1,
+        &format!(
+            "WITH job AS (INSERT INTO zn_cascade (tenant_id, model, state, edges) \
+               VALUES ({t}, 'desk_card', 'checking', decode(repeat('ab', 32), 'hex')) \
+               RETURNING id) \
+             INSERT INTO zn_cascade_value (tenant_id, job, model, id, vals) \
+             SELECT {t}, (SELECT id FROM job), 'desk_card', c.id, '{{}}'::jsonb \
+             FROM desk_card c WHERE c.tenant_id = {t} AND c.name = {first}"
+        ),
+    )
+    .await?;
+    let modules = modules(&f.path, "1.1.0", Owner::Via, &[("c1", "First", "o1")])?;
+    let (outcome, sent) =
+        zn_testkit::measure(Box::pin(f.executor.run(&modules, &BOTH, &no_wait()?))).await;
+    assert_eq!(outcome?.held, vec![]);
+    for tenant in BOTH {
+        assert_eq!(
+            f.cards(tenant).await?,
+            cards(&[("First", Some("Three"))]),
+            "{tenant:?}"
+        );
+    }
+    Ok(sent)
+}
+
+#[tokio::test]
+async fn an_install_meeting_a_relied_row_never_probes() -> Result {
+    let relied = sent_recomputing(true).await?;
+    let free = sent_recomputing(false).await?;
+    assert_eq!(
+        (relied.statements, relied.round_trips),
+        (free.statements, free.round_trips),
+        "{relied} against {free}"
+    );
     Ok(())
 }

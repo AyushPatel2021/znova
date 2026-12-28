@@ -1375,6 +1375,43 @@ pub struct OverlaySelect {
     pub overlay: Overlay,
 }
 
+// ── outside writes meet the delete job: which rows a job relies on (#833 step 4) ──
+
+/// Which of a page's live rows a delete job relies on: for each row of [`Reliance::from`] among
+/// [`Reliance::ids`] that also passes [`Reliance::filter`], its id, the job in
+/// `zn_sql::cascade::PHASE` (other than [`Reliance::own_job`]) holding a check-pass value of it or
+/// none, and [`Reliance::columns`] ([`RelianceRow`]). An outside write's settle reads it instead of
+/// a plain read in the same one statement: a constraint page's live ids, a recompute page's stored
+/// values (so every due row is probed, changed or not), and, after a recompute write fell short,
+/// whether a job took a row meanwhile (`ZN-H446`) or it was deleted. Rendered by
+/// `zn_sql::render::reliance` with the text of the [`NotRelied`] probe (docs/decisions.md 2.2,
+/// part 3b).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reliance {
+    pub tenant: TenantId,
+    /// The rows' table, as the value rows name it, and the alias the filter reads it by.
+    pub from: TableRef,
+    /// More columns of the root table to read after the id and the job, in order (may be empty).
+    pub columns: Vec<Col>,
+    /// The rows asked about, at most [`crate::render::MAX_ROW_IN_ROWS`] (the caller's page); an
+    /// empty list sends nothing.
+    pub ids: Vec<i64>,
+    /// The job whose own pages ask: its values never count. `None` outside a job.
+    pub own_job: Option<i64>,
+    /// More the rows must pass (a hiding term, or [`Cond::True`]).
+    pub filter: Cond,
+}
+
+/// A row a [`Reliance`] read answers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelianceRow {
+    pub id: i64,
+    /// The job in the phase holding a value of the row, or none.
+    pub job: Option<i64>,
+    /// [`Reliance::columns`], in order.
+    pub values: Vec<Option<Value>>,
+}
+
 // ── How a large group of an unindexed grouping is read (docs/decisions.md section 5, #881) ──
 
 /// How [`KeyPath::Scan`] reads a group of more than its `rows` records. Chosen by the caller from
