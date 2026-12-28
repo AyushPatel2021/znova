@@ -207,6 +207,8 @@ export const jobIds: readonly JobId[] = (ran.jobs ?? []).map((j) => j.job);
 export const jobRoots: readonly RecordId[] = (ran.jobs ?? []).flatMap((j) => j.ids);
 // @ts-expect-error: `jobs` is left out when no job started, so it may be missing
 export const jobsAlways: readonly StartedJob[] = ran.jobs;
+// @ts-expect-error: the roots of a started job are read only
+ran.jobs?.[0]?.ids.push(5);
 // @ts-expect-error: a job of an action is a delete job
 export const otherKind: StartedJob = { kind: "import", model: "contacts:contact", ids: [3], job: 41 };
 // @ts-expect-error: present only when one started, never written as undefined
