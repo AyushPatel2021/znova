@@ -992,3 +992,142 @@ async fn the_job_and_install_lanes_take_the_id_first_and_an_on_write_opening_at_
     tx.rollback().await?;
     Ok(())
 }
+
+// ── Keyed deletes | docs/decisions.md 8 "Waves", #833 step 3 ──
+
+/// A table keyed per tenant by a second column, as the credential is by its user: 2,000 rows a
+/// tenant, users 1 to 2,000 in each, so the planner has a choice between the key and a scan.
+const KEYED: &str = r#"
+CREATE TABLE demo_keyed (
+  tenant_id bigint NOT NULL,
+  id bigint GENERATED ALWAYS AS IDENTITY,
+  "user" bigint NOT NULL,
+  note text,
+  PRIMARY KEY (tenant_id, id),
+  CONSTRAINT demo_keyed__user__uq UNIQUE (tenant_id, "user")
+);
+ALTER TABLE demo_keyed ENABLE ROW LEVEL SECURITY;
+ALTER TABLE demo_keyed FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON demo_keyed USING ({policy}) WITH CHECK ({policy});
+INSERT INTO demo_keyed (tenant_id, "user", note)
+  SELECT t, u, repeat('x', 40) FROM generate_series(1, 2) t, generate_series(1, 2000) u;
+ANALYZE demo_keyed;
+"#;
+
+fn keyed(tenant: i64, keys: &[i64]) -> zn_sql::query::DeleteKeyed {
+    zn_sql::query::DeleteKeyed {
+        tenant: TenantId(tenant),
+        from: table("demo_keyed", "k"),
+        key: id("user"),
+        keys: keys.to_vec(),
+    }
+}
+
+async fn keyed_db() -> Result<TestDb> {
+    Ok(TestDb::new(
+        "sql",
+        &format!(
+            "{}{}",
+            setup(),
+            KEYED.replace("{policy}", zn_sql::TENANT_POLICY_EXPR)
+        ),
+    )
+    .await?)
+}
+
+/// The users left in `tenant`, read as `zn_app`.
+async fn users_left(db: &Db, tenant: i64) -> Result<i64> {
+    let tx = db.begin(TenantId(tenant)).await?;
+    let rows = tx
+        .select(&zn_sql::query::Select {
+            tenant: TenantId(tenant),
+            from: table("demo_keyed", "k"),
+            columns: vec![col("k", "user")],
+            filter: Cond::True,
+            order: vec![],
+            limit: Some(10_000),
+            offset: None,
+        })
+        .await?;
+    tx.rollback().await?;
+    Ok(i64::try_from(rows.len())?)
+}
+
+/// The delete reads the `(tenant_id, user)` key, never the table: with the tenant set as a writer
+/// sets it, the executed plan names the unique index and holds no sequential scan.
+#[tokio::test]
+async fn a_keyed_delete_reads_the_key_index_not_the_table() -> Result {
+    let t = keyed_db().await?;
+    let st = zn_sql::render::delete_keyed(&keyed(1, &[5, 900, 1_999]))?;
+    let plan = common::executed_plan(t.app_url(), Some(TenantId(1)), &st).await?;
+    assert!(
+        plan.iter().any(|l| l.contains("demo_keyed__user__uq")),
+        "{plan:#?}"
+    );
+    assert!(!plan.iter().any(|l| l.contains("Seq Scan")), "{plan:#?}");
+    assert!(
+        plan.iter().any(|l| l.contains("rows=3")),
+        "three rows deleted: {plan:#?}"
+    );
+    // Row-level security alone: the statement binds tenant 2 while the session is tenant 1's, so
+    // the `tenant_id` filter would take tenant 2's rows and the policy leaves none.
+    let st = zn_sql::render::delete_keyed(&keyed(2, &[5, 900, 1_999]))?;
+    let plan = common::executed_plan(t.app_url(), Some(TenantId(1)), &st).await?;
+    let delete = plan
+        .iter()
+        .find(|l| l.starts_with("Delete on demo_keyed"))
+        .ok_or_else(|| format!("{plan:#?}"))?;
+    assert!(delete.contains("actual rows=0"), "{plan:#?}");
+    Ok(())
+}
+
+/// Only the tenant's own rows go, and the answer is the keys deleted: a key without a row, or one
+/// whose row is another tenant's, is left out and that row stays (the `tenant_id` filter and row-level
+/// security both hold it). Repeats count once against the lock cap: at the cap it runs, one distinct
+/// key past it is refused before anything is sent.
+#[tokio::test]
+async fn a_keyed_delete_answers_only_its_own_deleted_keys_within_the_lock_cap() -> Result {
+    let t = keyed_db().await?;
+    let tx = t.db().begin(TenantId(1)).await?;
+    let mut gone = tx.delete_keyed(&keyed(1, &[7, 3, 7, 5_000])).await?;
+    gone.sort_unstable();
+    assert_eq!(gone, [3, 7], "the missing key 5,000 is left out");
+    assert_eq!(tx.delete_keyed(&keyed(1, &[3])).await?, Vec::<i64>::new());
+    tx.commit().await?;
+    assert_eq!(users_left(t.db(), 1).await?, 1_998);
+    assert_eq!(
+        users_left(t.db(), 2).await?,
+        2_000,
+        "tenant 2's users 3 and 7 stay"
+    );
+    // A statement naming another tenant than its transaction's is refused unsent (and row-level
+    // security alone holds the rows, `a_keyed_delete_reads_the_key_index_not_the_table`).
+    let tx = t.db().begin(TenantId(1)).await?;
+    let (refused, sent) = zn_sql::meter::measure(tx.delete_keyed(&keyed(2, &[10]))).await;
+    assert_eq!(
+        refused,
+        Err(DbError::TenantMismatch {
+            transaction: 1,
+            statement: 2
+        })
+    );
+    assert_eq!(sent.statements, 0, "{sent}");
+    tx.rollback().await?;
+    assert_eq!(users_left(t.db(), 2).await?, 2_000);
+    // The cap: 3 distinct keys given as 5 pass at a cap of 3; 4 distinct are refused unsent.
+    let mut config = DbConfig::requests(t.app_url());
+    config.lock_cap = 3;
+    let db = Db::connect(&config).await?;
+    let tx = db.begin(TenantId(1)).await?;
+    let (gone, sent) =
+        zn_sql::meter::measure(tx.delete_keyed(&keyed(1, &[10, 11, 10, 12, 11]))).await;
+    assert_eq!(gone?.len(), 3);
+    assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
+    let (refused, sent) =
+        zn_sql::meter::measure(tx.delete_keyed(&keyed(1, &[20, 21, 20, 22, 23]))).await;
+    assert_eq!(refused, Err(DbError::LockCapSetting { asked: 4, max: 3 }));
+    assert_eq!(sent.statements, 0, "{sent}");
+    tx.rollback().await?;
+    assert_eq!(users_left(t.db(), 1).await?, 1_998, "rolled back");
+    Ok(())
+}

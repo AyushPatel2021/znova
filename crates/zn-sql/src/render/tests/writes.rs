@@ -337,3 +337,34 @@ fn an_update_returns_the_old_values_it_names_in_the_same_statement() {
     back.old = vec![id("name")];
     assert_eq!(update_rows_max(&back), update_rows_max(&upd()));
 }
+
+// ── Rows removed by a key column (#833 step 3) ──
+
+#[test]
+fn deletes_by_a_key_column_answering_the_keys_that_went() {
+    let q = crate::query::DeleteKeyed {
+        tenant: TenantId(7),
+        from: table("zn_credential", "c"),
+        key: id("user"),
+        keys: vec![9, 3, 9, 1],
+    };
+    let s = crate::render::delete_keyed(&q).unwrap();
+    assert_eq!(
+        s.sql,
+        concat!(
+            r#"DELETE FROM "zn_credential" AS "c" WHERE "c"."tenant_id" = $1::int8"#,
+            r#" AND "c"."user" = ANY($2::int8[]) RETURNING "c"."user""#
+        )
+    );
+    // Sorted and without repeats, one array parameter whatever the number of keys.
+    assert_eq!(
+        s.params,
+        vec![Some(Value::Int(7)), Some(Value::Text("{1,3,9}".into()))]
+    );
+    let mut q = q;
+    q.keys.clear();
+    assert_eq!(
+        crate::render::delete_keyed(&q),
+        Err(RenderError::Empty("keyed delete keys"))
+    );
+}

@@ -1210,6 +1210,30 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       with no job; the `ZN-H446` probe refuses a write to a row another job in the phase relies on and nothing else,
       by the primary key beside 100,000 rows of a finished job, its buffers bounded (at most one index level more
       at 100,000 than at 100); the overlay joins by the whole key.
+  - *Removing users* (part 3b step 3, 2026-12-28, lead under autopilot). A delete job's pages remove a page of
+    principal records at a time, so the credentials go the same way: `zn_auth::credential::remove_users(tx,
+    users)` deletes the credentials of every user given in one statement (`zn_sql::query::DeleteKeyed`,
+    `DELETE ... WHERE "user" = ANY($2) RETURNING "user"`; sessions and failure rows cascade) and answers the
+    users whose credential went. It replaces the per-user `remove` (a read, then a delete when there was a
+    credential), so the record write path's inline user delete moved to it as well.
+    - *Limits* (rule 18): no user sends nothing; more distinct users than the pool's lock cap (`ZN_LOCK_CAP`, a
+      repeat counted once) are refused before anything is sent (`ZN-A512` carrying `ZN-S334`), never cut, as a
+      lock past it is; the job's pages stay under the cap. The keys are sorted and repeats dropped in the one array
+      parameter (section 8 "Waves", *Keyed deletes*, for the statement).
+    - *Round trips* (rule 17): one statement for any number of users. An inline user delete sends one credential
+      statement whether the user had a credential or not (two and one before): `roundtrips.rs` `user_cases`
+      keeps the delete of a user without one at 10 statements and 6 round trips, and `audit_users.rs` now proves
+      a delete with a credential costs exactly what one without costs. `principals_changed` stays with the
+      callers, after their commit.
+    - *Tests:* zn-auth `tests/credential.rs` (`remove_users_one_and_many`: one user with its sessions and failure
+      rows, three with one already gone and repeats, none, another tenant untouched, each counted; the cap and one
+      past it, counted in distinct users: repeats at the cap pass in one statement, three distinct given four times
+      are refused with nothing sent; and the plan on the real credential table among 4,000 credentials, as the
+      application role with the tenant set: it names `zn_credential__user__uq` and holds no sequential scan, and the
+      same check fails with index scans off), zn-sql `render/tests/writes.rs` (the statement, its one sorted array,
+      no key refused) and `tests/writes.rs` (the executed plan reads the `(tenant_id, user)`-shaped unique index, no
+      sequential scan; row-level security alone leaves another tenant's rows; repeats counted once at the cap and
+      one past it).
   - *Left for part 3:* the job's `cursor` gets an octet bound when part 3 defines its shape. Part 3c (the request
     switch, which sends such a walk to a job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached
     during a walk", #741): such a walk is read without its lock, so a row another transaction attaches below it
@@ -11520,7 +11544,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   creating a principal record creates no credential (it has no password yet); an update that changes
   the login of a record that has a credential sets the credential's login to the normalised value
   (`ZN-A517` and a rollback when another credential holds it); deleting a principal record deletes its
-  credential (sessions and failure rows cascade); `active = false` keeps the credential and ends every
+  credential (sessions and failure rows cascade; `zn_auth::credential::remove_users`, one statement for any
+  number of users, section 2.2 "Removing users"); `active = false` keeps the credential and ends every
   session at its next request. Setting a password takes the login from the principal record and
   creates the credential, answering `ZN-A517` when the normalised login is taken. Module `base` stores
   logins in the normalised form (below, "Logins in the sign-in form"), so its unique constraint already
@@ -14100,7 +14125,7 @@ that framework migrations and the partition run use; the zn-schema planner does 
       the principal model), so the records grow with the write's own statements (rule 18) and never refuse
       it, as the 64-statement waves above carry any number. Its detail `{"credential"}` says whether a
       credential, and with it every session and sign-in failure of the user, went with the record
-      (`zn_auth::credential::remove`'s answer). No `session.revoke` follows it, unlike a disable: there is no
+      (`zn_auth::credential::remove_users`'s answer, section 2.2 "Removing users"). No `session.revoke` follows it, unlike a disable: there is no
       credential left whose epoch could move, and the detail already says the sessions went.
     - `user.companies` when an update changed the user's company links (the link writers' answer, as for
       roles), shaped as `user.roles`: `{"set"}` or `{"add", "remove"}` as the write gave them, company record
@@ -14114,7 +14139,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
       login change at 9 statements and 7 round trips (8 and 7 before) and a user delete at 8 and 6 (7 and 6
       before); `audit_users.rs` proves a save of the same login costs only the credential's read it cost
       before, a companies change costs exactly what the same roles change costs, and a delete with a
-      credential one statement more than one without (the credential's delete). The metrics label set
+      credential exactly what one without costs (the credential's one keyed delete, section 2.2 "Removing
+      users"; one statement more before it). The metrics label set
       (`zn_audit_writes_total{kind}`) grows by the three kinds, every kind always present.
     - Tests: `crates/zn-sql/src/audit/tests.rs` (each body's exact bytes, refusals, the largest companies
       delta, the three kinds last in `KINDS`), `crates/zn-server/src/records/user_audit/tests.rs` (an
@@ -26508,6 +26534,16 @@ measurement asks for one).
     column held; with no read first it joins a wave as one statement (rule 17). Reason: `Update` sets values
     keyed by ids the caller already knows, and an epoch moved from a value read in the same transaction could
     land equal to one a concurrent write committed in between. Tests: `render/bump.rs`, `tests/wave.rs`.
+  - *Keyed deletes* (2026-12-28, #833 step 3; section 2.2 "Removing users"). `DeleteKeyed` deletes the rows of
+    one table whose key column is one of a list, `DELETE FROM t AS a WHERE a.tenant_id = $1 AND a.<key> =
+    ANY($2::int8[]) RETURNING a.<key>`, and `Tx::delete_keyed` answers the keys of the rows it deleted, so a key
+    without a row is left out. `Delete` stays keyed by ids the caller has read; this one needs no read first
+    (rule 17), as `Bump` does. The keys are sorted, repeats dropped, in one array parameter whatever their
+    number. More distinct keys than the pool's `lock_cap` are `ZN-S334` before sending, never cut; an empty
+    list is `ZN-S302` (its caller sends nothing). The key column needs an index led by `tenant_id` (the
+    credential's `(tenant_id, user)` unique key for `remove_users`). Additive, a query-model change made first
+    and alone. Tests: `render/tests/writes.rs`, `tests/writes.rs` (the index used, not a scan; the cap and one
+    past it, repeats counted once; another tenant's key untouched; only deleted keys answered).
   - *Prepared texts wait for C4b.* Write texts still change with the row count (one `VALUES` row per
     record), so preparing them per writer would only churn the cache; C4b binds arrays and makes the text
     stable, then point-shaped writes are prepared like the readers'. One exception already: the job lease,
