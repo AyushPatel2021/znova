@@ -753,11 +753,20 @@ impl Tx {
     /// answers the key of each row deleted, in the order Postgres returns them. One statement.
     ///
     /// # Errors
-    /// `ZN-S334` ([`DbError::LockCapSetting`]) more keys than [`Tx::lock_cap`], refused before
+    /// `ZN-S334` ([`DbError::LockCapSetting`]) more distinct keys than [`Tx::lock_cap`] (a repeat
+    /// counts once), refused before
     /// anything is sent (the caller hands more to a job, never cuts them); `ZN-S302` no key
     /// (nothing sent); as [`Tx::select`]; `ZN-S322` an answer of another shape.
     pub async fn delete_keyed(&self, q: &crate::query::DeleteKeyed) -> Result<Vec<i64>, DbError> {
-        let asked = u32::try_from(q.keys.len()).unwrap_or(u32::MAX);
+        // Counted without repeats: a repeated key deletes no second row. Within the cap as given,
+        // it is within the cap without repeats, so only a longer list is sorted here.
+        let mut asked = u32::try_from(q.keys.len()).unwrap_or(u32::MAX);
+        if asked > self.lane.lock_cap {
+            let mut keys = q.keys.clone();
+            keys.sort_unstable();
+            keys.dedup();
+            asked = u32::try_from(keys.len()).unwrap_or(u32::MAX);
+        }
         if asked > self.lane.lock_cap {
             return Err(DbError::LockCapSetting {
                 asked,

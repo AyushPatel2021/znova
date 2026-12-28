@@ -1146,9 +1146,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     `DELETE ... WHERE "user" = ANY($2) RETURNING "user"`; sessions and failure rows cascade) and answers the
     users whose credential went. It replaces the per-user `remove` (a read, then a delete when there was a
     credential), so the record write path's inline user delete moved to it as well.
-    - *Limits* (rule 18): no user sends nothing; more users than the pool's lock cap (`ZN_LOCK_CAP`) are refused
-      before anything is sent (`ZN-A512` carrying `ZN-S334`), never cut, as a lock past it is; the job's pages stay
-      under the cap. The keys are sorted and repeats dropped in the one array parameter.
+    - *Limits* (rule 18): no user sends nothing; more distinct users than the pool's lock cap (`ZN_LOCK_CAP`, a
+      repeat counted once) are refused before anything is sent (`ZN-A512` carrying `ZN-S334`), never cut, as a
+      lock past it is; the job's pages stay under the cap. The keys are sorted and repeats dropped in the one array
+      parameter (section 8 "Waves", *Keyed deletes*, for the statement).
     - *Round trips* (rule 17): one statement for any number of users. An inline user delete sends one credential
       statement whether the user had a credential or not (two and one before): `roundtrips.rs` `user_cases`
       keeps the delete of a user without one at 10 statements and 6 round trips, and `audit_users.rs` now proves
@@ -1156,7 +1157,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       callers, after their commit.
     - *Tests:* zn-auth `tests/credential.rs` (`remove_users_one_and_many`: one user with its sessions and failure
       rows, three with one already gone and repeats, none, another tenant untouched, each counted; the cap and
-      one past it), zn-sql `render/tests/writes.rs` (the statement, its one sorted array, no key refused).
+      one past it), zn-sql `render/tests/writes.rs` (the statement, its one sorted array, no key refused) and
+      `tests/writes.rs` (the executed plan reads the `(tenant_id, user)`-shaped unique index, no sequential scan;
+      row-level security alone leaves another tenant's rows; repeats counted once at the cap and one past it).
   - *Left for part 3:* the job's `cursor` gets an octet bound when part 3 defines its shape. Part 3c (the request
     switch, which sends such a walk to a job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached
     during a walk", #741): such a walk is read without its lock, so a row another transaction attaches below it
@@ -26172,6 +26175,16 @@ measurement asks for one).
     column held; with no read first it joins a wave as one statement (rule 17). Reason: `Update` sets values
     keyed by ids the caller already knows, and an epoch moved from a value read in the same transaction could
     land equal to one a concurrent write committed in between. Tests: `render/bump.rs`, `tests/wave.rs`.
+  - *Keyed deletes* (2026-12-28, #833 step 3; section 2.2 "Removing users"). `DeleteKeyed` deletes the rows of
+    one table whose key column is one of a list, `DELETE FROM t AS a WHERE a.tenant_id = $1 AND a.<key> =
+    ANY($2::int8[]) RETURNING a.<key>`, and `Tx::delete_keyed` answers the keys of the rows it deleted, so a key
+    without a row is left out. `Delete` stays keyed by ids the caller has read; this one needs no read first
+    (rule 17), as `Bump` does. The keys are sorted, repeats dropped, in one array parameter whatever their
+    number. More distinct keys than the pool's `lock_cap` are `ZN-S334` before sending, never cut; an empty
+    list is `ZN-S302` (its caller sends nothing). The key column needs an index led by `tenant_id` (the
+    credential's `(tenant_id, user)` unique key for `remove_users`). Additive, a query-model change made first
+    and alone. Tests: `render/tests/writes.rs`, `tests/writes.rs` (the index used, not a scan; the cap and one
+    past it, repeats counted once; another tenant's key untouched; only deleted keys answered).
   - *Prepared texts wait for C4b.* Write texts still change with the row count (one `VALUES` row per
     record), so preparing them per writer would only churn the cache; C4b binds arrays and makes the text
     stable, then point-shaped writes are prepared like the readers'. One exception already: the job lease,
