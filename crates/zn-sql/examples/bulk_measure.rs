@@ -9,8 +9,9 @@
 //!   returned.
 //! - **A'** the same rows by `INSERT ... SELECT` over the same `unnest`, no ids (root only; a
 //!   reference: what returning the ids costs).
-//! - **B** today's numbered `MERGE ... VALUES` ([`zn_sql::render::insert`] with `returning id`),
-//!   split under 65,535 parameters, the lines sent after their heads' ids came back.
+//! - **B** today's write path ([`zn_sql::render::insert`]): the heads by numbered `MERGE ... VALUES`
+//!   with `returning id`, the lines by `INSERT ... VALUES` after their heads' ids came back, each
+//!   split under 65,535 parameters.
 //!
 //! The `COPY` form (C) is measured with `psql` only and never built (B5). Per page size (1 to
 //! 50,000 heads, alone or with 4 lines each): 2 warm-ups, then the median and the spread of 7 runs
@@ -35,7 +36,11 @@ use zn_testkit::TestDb;
 type Result<T = ()> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 /// Heads of 10 columns (a unique code, two more indexes, money fitted to its currency) and lines of
-/// 6 under a composite foreign key, both FORCE row-level security.
+/// 6 under a composite foreign key, both FORCE row-level security. Auto-vacuum is off on both: the
+/// tables are emptied before every run, and an auto-analyze landing while a run's heads are still
+/// uncommitted records `bulk_head` as empty, which flips the foreign key check of B's later line
+/// statements to a scan (seen: one 9,362-row statement past 120 s at 50,000 heads, every time).
+/// Tables that are not emptied before each write do not hit this; the measurement keeps it out.
 const SETUP: &str = r"
 CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
 CREATE TABLE mcur (
@@ -56,7 +61,7 @@ CREATE TABLE bulk_head (
   code text,
   PRIMARY KEY (tenant_id, id),
   UNIQUE (tenant_id, code)
-);
+) WITH (autovacuum_enabled = off);
 CREATE INDEX bulk_head_due ON bulk_head (tenant_id, due);
 CREATE INDEX bulk_head_name ON bulk_head (tenant_id, name);
 CREATE TABLE bulk_line (
@@ -70,7 +75,7 @@ CREATE TABLE bulk_line (
   note text,
   PRIMARY KEY (tenant_id, id),
   FOREIGN KEY (tenant_id, head) REFERENCES bulk_head (tenant_id, id)
-);
+) WITH (autovacuum_enabled = off);
 CREATE INDEX bulk_line_head ON bulk_line (tenant_id, head);
 ALTER TABLE mcur ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mcur FORCE ROW LEVEL SECURITY;
@@ -249,7 +254,7 @@ impl Variant {
         match self {
             Self::A => "A  bulk MERGE over unnest, runs",
             Self::APrime => "A' INSERT ... SELECT unnest, no ids",
-            Self::B => "B  numbered MERGE ... VALUES, split",
+            Self::B => "B  today's ... VALUES, split",
         }
     }
 }
@@ -283,7 +288,7 @@ fn a_prime(sql: &str) -> Result<String> {
 }
 
 /// B: the heads in numbered `MERGE ... VALUES` statements under the parameter limit, then the lines
-/// with their heads' ids, as today's write path sends them.
+/// with their heads' ids in `INSERT ... VALUES` statements, as today's write path sends them.
 async fn page_b(tx: &Tx, page: &Page, render: &mut Duration) -> Result {
     let per = |columns: usize| (MAX_PARAMS - 1) / columns;
     let mut ids: Vec<i64> = Vec::with_capacity(page.heads.len());
@@ -491,7 +496,24 @@ async fn main() -> Result {
     let app = connect(t.app_url()).await?;
     let owner = connect(t.owner_url()).await?;
     eprintln!("{WARM} warm-ups, median of {RUNS}; rows are heads plus lines");
-    for with_lines in [false, true] {
+    // `bulk_measure [heads|tree] [n ...]`: one shape and some sizes only.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let shapes: Vec<bool> = match args.first().map(String::as_str) {
+        Some("heads") => vec![false],
+        Some("tree") => vec![true],
+        _ => vec![false, true],
+    };
+    let sizes: Vec<usize> = args
+        .iter()
+        .skip(1)
+        .map(|a| a.parse())
+        .collect::<std::result::Result<_, _>>()?;
+    let sizes = if sizes.is_empty() {
+        SIZES.to_vec()
+    } else {
+        sizes
+    };
+    for with_lines in shapes {
         eprintln!(
             "-- {}",
             if with_lines {
@@ -500,13 +522,15 @@ async fn main() -> Result {
                 "heads only"
             }
         );
-        for n in SIZES {
+        for &n in &sizes {
             let page = Page::new(n, with_lines);
             for variant in [Variant::A, Variant::APrime, Variant::B] {
                 if variant == Variant::APrime && with_lines {
                     continue;
                 }
-                measure(&db, &app, &owner, variant, &page).await?;
+                measure(&db, &app, &owner, variant, &page)
+                    .await
+                    .map_err(|e| format!("{} at {} rows: {e}", variant.label(), page.rows()))?;
             }
         }
     }
