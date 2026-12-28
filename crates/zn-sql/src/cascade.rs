@@ -608,7 +608,8 @@ fn nullable(name: &str) -> Result<DdlOp, IdentError> {
 /// `zn_cascade.queue_job` (its queue job), `zn_cascade_value`, and the listing
 /// `zn_cascade_tenants` ([`crate::across::cascade_function`]), owned by `across_role`. It binds
 /// `zn_cascade` when created, so it applies after `sql-0011-cascade`. Risk R0: two nullable
-/// columns without a default and a new, empty table.
+/// columns without a default and a new, empty table. Then `sql-0023-cascade-walk`
+/// ([`walk_migrations`]), which needs both tables.
 ///
 /// # Errors
 /// Never in practice: every name and the body are constants the tests prove valid.
@@ -623,10 +624,12 @@ pub fn tenant_migrations(
     ];
     ops.extend(values(app_role).map_err(name)?);
     ops.push(crate::across::cascade_function(app_role, across_role)?);
-    Ok(vec![FrameworkMigration {
+    let mut out = vec![FrameworkMigration {
         id: TENANTS_MIGRATION,
         ops,
-    }])
+    }];
+    out.extend(walk_migrations().map_err(name)?);
+    Ok(out)
 }
 
 // ── a move into checking holds back a contract (review of #768) ──
@@ -676,3 +679,65 @@ pub const HIDING: [&str; 2] = ["deleting", "blocked"];
 
 mod encode;
 pub use encode::{encode, vals};
+
+// ── part 3b: the delete job's statements (docs/decisions.md 2.2 "Removing users" is step 3; this
+// is step 5a, "The delete job's statements") ──
+
+/// The queue states of a job that still runs or will: a delete job whose queue job is in one of
+/// them is waited for by younger jobs' moves into `checking`; a `dead` or `done` one is not.
+pub const LIVE_QUEUE: [&str; 3] = ["ready", "running", "parked"];
+/// The queue kind of a delete job, run as the framework.
+pub const JOB_KIND: &str = "zn.cascade.delete";
+/// The migration of the walk's round index and the cursor's bound.
+pub const WALK_MIGRATION: &str = "sql-0023-cascade-walk";
+
+mod cursor;
+mod edges;
+mod job;
+mod route;
+mod start;
+pub use cursor::{
+    After, Clean, Cursor, CursorError, MAX_CURSOR_OCTETS, Refusal, Walk, printed_octets,
+};
+pub use edges::Reach;
+pub use job::{JobRow, JobState, PhaseMove, WalkEdge, Walked};
+pub use route::{Ahead, JobStatus};
+pub use start::Start;
+
+/// `sql-0023-cascade-walk`: the walk's frontier index `zn_cascade_work__round__ix (tenant_id, job,
+/// round, model, id)` (built concurrently), so each level reads only its own rows, and the bound of
+/// a job's cursor, `zn_cascade__cursor__ck` (`octet_length(cursor::text) <= 512`,
+/// [`MAX_CURSOR_OCTETS`]), added `NOT VALID` and then validated (the table holds only refused or
+/// test rows). Risk R0: a new index and a check every row written by this release passes.
+///
+/// # Errors
+/// Never in practice: every name is a constant the tests prove valid.
+pub fn walk_migrations() -> Result<Vec<FrameworkMigration>, IdentError> {
+    let check = object(JOB_TABLE, "cursor", "ck")?;
+    let max = u32::try_from(MAX_CURSOR_OCTETS).map_err(|_| IdentError::Empty)?;
+    Ok(vec![FrameworkMigration {
+        id: WALK_MIGRATION,
+        ops: vec![
+            DdlOp::CreateIndex(index(
+                WORK_TABLE,
+                "round",
+                &[TENANT_COLUMN, "job", "round", "model", "id"],
+            )?),
+            DdlOp::AddCheck {
+                table: id(JOB_TABLE)?,
+                check: NamedCheck {
+                    name: check.clone(),
+                    check: Check::JsonOctets {
+                        column: id("cursor")?,
+                        max,
+                    },
+                },
+                replace: false,
+            },
+            DdlOp::ValidateConstraint {
+                table: id(JOB_TABLE)?,
+                name: check,
+            },
+        ],
+    }])
+}
