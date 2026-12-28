@@ -67,6 +67,22 @@ pub enum RenderError {
     /// twice, a key column, a type the overlay cannot hold, a column the select does not read, a
     /// filter or order on an overlaid column, a job id below 1, a term naming nothing).
     Overlay(&'static str),
+    /// `ZN-S318`: a bulk insert's model out of shape ([`crate::bulk::Bulk`]; `why` says how: a
+    /// parent that is not an earlier model, a position outside the parent's rows, positions not one
+    /// per row, the parent column also written, a model of another tenant, `returning` given, a
+    /// runs sink naming a column twice).
+    BulkParent {
+        model: usize,
+        row: usize,
+        why: &'static str,
+    },
+    /// `ZN-S319`: one column's array of a bulk insert above Postgres' largest field value
+    /// ([`crate::bulk::MAX_ARRAY_BYTES`]), refused before anything is sent.
+    ArrayTooLarge {
+        model: usize,
+        column: String,
+        bytes: usize,
+    },
 }
 
 impl RenderError {
@@ -92,6 +108,8 @@ impl RenderError {
             Self::Sequence(_) => "ZN-S350",
             Self::NoDecimals => "ZN-S360",
             Self::Overlay(_) => "ZN-S398",
+            Self::BulkParent { .. } => "ZN-S318",
+            Self::ArrayTooLarge { .. } => "ZN-S319",
         }
     }
 }
@@ -136,6 +154,18 @@ impl fmt::Display for RenderError {
                 "a formula cuts to the currency's decimals outside the money node that reads them",
             ),
             Self::Overlay(why) => write!(f, "a delete job's overlay or term is malformed: {why}"),
+            Self::BulkParent { model, row, why } => {
+                write!(f, "bulk insert model {model}, row {row}: {why}")
+            }
+            Self::ArrayTooLarge {
+                model,
+                column,
+                bytes,
+            } => write!(
+                f,
+                "bulk insert model {model}, column {column:?}: an array of {bytes} bytes is above \
+                 the largest field value"
+            ),
         }
     }
 }
