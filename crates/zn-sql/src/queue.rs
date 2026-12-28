@@ -291,7 +291,7 @@ pub const LEASE: &str = concat!(
     "\"lease_token\" = gen_random_uuid()::text ",
     "FROM c WHERE j.\"tenant_id\" = $1::int8 AND j.\"id\" = c.\"id\" ",
     "RETURNING j.\"id\", j.\"kind\", j.\"payload\", j.\"run_as_user\", j.\"run_as_role\", ",
-    "j.\"attempts\", j.\"max_attempts\", j.\"lease_token\"), ",
+    "j.\"attempts\", j.\"max_attempts\", j.\"lease_token\", j.\"created_at\"), ",
     "n AS (SELECT (SELECT count(*) FROM b) AS \"buried\", ",
     "(SELECT count(*) FROM ob) AS \"unhandled\", ",
     "(SELECT coalesce(jsonb_agg(k.\"kind\" ORDER BY k.\"kind\"), '[]'::jsonb) FROM (SELECT DISTINCT ",
@@ -306,7 +306,8 @@ pub const LEASE: &str = concat!(
     "SELECT n.\"buried\", u.\"id\", u.\"kind\", u.\"payload\", u.\"run_as_user\", u.\"run_as_role\", ",
     "u.\"attempts\", u.\"max_attempts\", u.\"lease_token\", c.\"effect\", ",
     "greatest(0, extract(epoch FROM now() - c.\"due\") * 1000000)::int8, n.\"unhandled\", n.\"kinds\", ",
-    "n.\"bury_in\", n.\"parked\" ",
+    "n.\"bury_in\", n.\"parked\", ",
+    "greatest(0, extract(epoch FROM now() - u.\"created_at\") * 1000000)::int8 ",
     "FROM n LEFT JOIN (u JOIN c ON c.\"id\" = u.\"id\") ON true ",
     "ORDER BY c.\"effect\", c.\"run_at\", c.\"id\""
 );
@@ -441,6 +442,10 @@ pub struct Leased {
     /// or for a job whose lease ran out from that lease's end, to the leasing transaction's start,
     /// by the database clock).
     pub waited: std::time::Duration,
+    /// How long ago it was enqueued (its `created_at`, to the leasing transaction's start, by the
+    /// database clock): what a handler that keeps waiting measures its own give-up against
+    /// (#833, a schedule page refused by a delete job's reliance).
+    pub age: std::time::Duration,
 }
 
 /// Never prints the payload (it may carry user data or secrets), rules 11 and 19.
@@ -468,6 +473,7 @@ impl std::fmt::Debug for Leased {
             .field("attempts", &self.attempts)
             .field("max_attempts", &self.max_attempts)
             .field("waited", &self.waited)
+            .field("age", &self.age)
             .finish_non_exhaustive()
     }
 }
@@ -975,6 +981,9 @@ fn leases(rows: &[Row]) -> Result<Leases, DbError> {
             waited: std::time::Duration::from_micros(
                 u64::try_from(decode("lease wait", cell_int(r, 10))?).unwrap_or(0),
             ),
+            age: std::time::Duration::from_micros(
+                u64::try_from(decode("job age", cell_int(r, 15))?).unwrap_or(0),
+            ),
         };
         match r.get(9) {
             Some(Some(Value::Bool(false))) => out.jobs.push(job),
@@ -1145,11 +1154,12 @@ mod tests {
             Some(Value::Json(serde_json::json!([]))),
             None,
             Some(Value::Int(0)),
+            Some(Value::Int(3_600_000_000 * id)),
         ]
     }
 
     fn nothing(buried: i64) -> Row {
-        let mut row = vec![None; 15];
+        let mut row = vec![None; 16];
         row[0] = Some(Value::Int(buried));
         row[11] = Some(Value::Int(0));
         row[12] = Some(Value::Json(serde_json::json!([])));
@@ -1176,6 +1186,7 @@ mod tests {
         assert_eq!((first.attempts, first.max_attempts), (1, 5));
         assert_eq!(first.payload, serde_json::json!({ "n": 7 }));
         assert_eq!(first.waited, std::time::Duration::from_micros(10_500));
+        assert_eq!(first.age, std::time::Duration::from_hours(7));
     }
 
     #[test]
@@ -1329,6 +1340,7 @@ mod tests {
             max_attempts: 5,
             token: canary.into(),
             waited: std::time::Duration::ZERO,
+            age: std::time::Duration::ZERO,
         };
         let enqueue = Enqueue {
             kind: "work".into(),

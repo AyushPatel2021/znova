@@ -118,6 +118,7 @@ pub(crate) fn fault(e: LogicFault) -> ApiError {
         }
         // Names neither the target model nor a record: logic chose the reference, not the caller.
         LogicFault::Deleting { .. } => being_deleted_computed(),
+        LogicFault::Relied { job, .. } => relied_answer(job),
         LogicFault::Logic {
             module,
             function,
@@ -241,6 +242,7 @@ impl<'a> Writer<'a> {
         effects.reach_page(state.cascade_inline());
         effects.recompute_page(state.recompute_page());
         effects.frozen_refs();
+        effects.meets_jobs();
         Self {
             state,
             tx,
@@ -288,6 +290,7 @@ impl<'a> Writer<'a> {
             plan: self.state.plan(),
             runtime: self.state.runtime(),
             params: &self.params,
+            jobs: true,
         };
         prepare(&create, model, &mut rows).await.map_err(fault)?;
         let (numbered, due, fills) = self.numbering_rows(model, &drafts, &mut rows)?;
@@ -2428,6 +2431,33 @@ fn answered(deleted: u64, cascaded: u64) -> u64 {
     } else {
         deleted.saturating_add(cascaded)
     }
+}
+
+// ── Outside writes meet the delete job (#833 step 4; docs/decisions.md 2.2, part 3b) ──
+
+/// How long a write a delete job's reliance refused is told to wait (`Retry-After`): a job runs
+/// for seconds to minutes, so the 1 s of a lock wait (`ZN-H454`) would only send retries that meet
+/// it again. A constant hint, as `ZN-H454`'s is, never a protection limit.
+pub(crate) const RELIED_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `409 ZN-H446`: the write would change a computed value, or check a constraint, of a row a delete
+/// job relies on; nothing was written, and a retry after the job passes. Names no model, record or
+/// job: logic chose the row, not the caller, and the jobs route answers a caller who did not start
+/// the job `404` anyway. The job id goes to the log line only (the tenant is on the request line).
+fn relied_answer(job: Option<i64>) -> ApiError {
+    tracing::warn!(
+        code = code::RELIED,
+        job,
+        "a delete job relies on a value this write changes"
+    );
+    let mut answer = ApiError::new(
+        StatusCode::CONFLICT,
+        code::RELIED,
+        "this change would alter a computed value a delete job relies on",
+    )
+    .fix("retry after the delete finishes");
+    answer.retry_after = Some(RELIED_RETRY_AFTER);
+    answer
 }
 
 #[cfg(test)]

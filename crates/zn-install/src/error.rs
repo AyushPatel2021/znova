@@ -365,6 +365,15 @@ impl From<zn_logic::LogicFault> for InstallError {
                 target,
                 checked,
             },
+            // Never on the install, which does not meet delete jobs (`Effects::meets_jobs`, #833):
+            // a framework bug if it ever comes, named as such.
+            zn_logic::LogicFault::Relied { model, .. } => Self::Value {
+                model,
+                field: String::new(),
+                message: "a delete job's reliance refused an install write, which never meets \
+                          delete jobs (a framework bug)"
+                    .to_owned(),
+            },
         }
     }
 }

@@ -1149,14 +1149,15 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       stricter answer, with its test: zn-server's `reads_stored` counts the term as reading a stored compute (the
       check stays after the write) and `reads_any` as reading every table (a run goes op by op), both feeding
       read permission and stale computes; zn-engine's test printer shows every column the term reads. Nothing
-      builds the variant yet. The step that builds it (4 to 6) must narrow both answers, each with a
-      statement-count test: left at `true`, `reads_any` would send every run whose filter holds a term op by op
-      (rule 17).
+      builds the variant yet. Step 4 left both answers as they are, since the term never reaches a filter they
+      read: zn-logic composes it into its own loads and settle reads, never into a write's scope or a request's
+      filter, so a run whose filter it would be does not exist (a statement-count test,
+      `a_write_run_stays_together_while_a_job_deletes`, pins a run of writes staying together with a live job).
     - *The hiding term* (`CascadeTerm::Without`, the design's `Visibility::Without(job)`): a row is hidden when a
       work row names it (a member or a root) or one of the columns the caller names points at one (an attached
       row's cascade reference to a member, a link row's source or target). The catalog knows those columns, so the
-      caller names them and the renderer knows only the job tables; zn-logic's `Visible` returns the term as a
-      root condition. `Jobs::One(job)` hides one job's records whatever its state (its own check pass and pages,
+      caller names them and the renderer knows only the job tables; zn-logic's loader composes the term into each
+      read of a load whose `Loader::hidden` is set (step 4, "Outside writes meet the delete job" below). `Jobs::One(job)` hides one job's records whatever its state (its own check pass and pages,
       no gate). `Jobs::Hiding` hides the records of every job of the tenant in `zn_sql::cascade::HIDING`:
       `deleting`, and `blocked`, which is deleting, waiting for an outside referrer, so an outside write sees the
       tree as gone there too. A refinement of the design's "`Without(j)` for each job in `deleting`": a job moves
@@ -1210,6 +1211,58 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       with no job; the `ZN-H446` probe refuses a write to a row another job in the phase relies on and nothing else,
       by the primary key beside 100,000 rows of a finished job, its buffers bounded (at most one index level more
       at 100,000 than at 100); the overlay joins by the whole key.
+  - *Outside writes meet the delete job* (part 3b step 4, 2026-12-28, lead under autopilot, #833): records,
+    actions and schedules call `Effects::meets_jobs`; the install never does (its own path is step 1's).
+    - *Hiding by a loader flag* (`Loader::hidden`, `Create::jobs`, zn-logic `hide.rs`): a write's computes and
+      constraints read the records of a job in `HIDING`, and the rows going with them (an attached row by its
+      cascade reference, a link row by its source or target), as gone, in the statements the load sends anyway.
+      A reference hop that reads no own column of its target still reads the target, in the same level's
+      statement, so a hidden target drops out of the hop (`a_hidden_set_null_hop_without_an_own_column_read_keeps_its_row`
+      pins that a kept one stays). A flag, not a `Visible` scope, so the term stays out of the write scopes
+      and the request filters (the 2.2 "must narrow" note above). The batch loads of an action's and a
+      schedule's own records stay unhidden: the caller named those rows, and their writes meet the job at
+      settle, where the rows a job relies on refuse. A write to a record in the deleting tree itself meets the
+      `ZN-H446` gate or the tree's own row lock, never a silent not-found (`outside_write_sees_deleting_tree_as_gone`).
+    - *Lock, then probe* (the lead's decision E): `existing()` locks each settle page's due rows `FOR NO KEY
+      UPDATE` in id order before anything is loaded, whenever the write meets jobs, with or without a job (the
+      lock rides in the statement it sends anyway, so 0 statements more). The probe then runs in a later
+      statement, so it reads every job value committed before the lock was held (a probe in the statement
+      that waits on the lock reads the snapshot from before the wait). A recompute page probes in `current()`,
+      the read of the stored values (`Tx::reliance`), and covers every due row: a relied row whose value does
+      not change is refused too, since its inputs did. The lock also closes a lost update: two writers
+      changing children of one owner each recomputed the owner's total from their own snapshot and the later
+      commit kept only its own child (`two_writers_children_of_one_owner_total_exact`). The recompute
+      `UPDATE` keeps no probe of its own: the row is locked and already probed.
+    - *Constraint pages* (decision F, option B): `existing()` locks, then the check's load reads its root
+      rows through `Loader::locked` under the `NotRelied` probe, a statement after the lock. A row it leaves
+      out is relied on (it is locked, so not gone), and one reliance read names the job for the log, on the
+      refusal only. 0 statements more when the constraint reads an own column of its model, 1 more (the root
+      read) when it reads none. A statement-order test for each page kind (`a_recompute_page_locks_before_it_probes`,
+      `a_constraint_page_locks_before_it_probes`).
+    - *The answer* (D2, D3): `409 ZN-H446` with `Retry-After: 5`, a constant beside `ZN-H454`'s, naming
+      nothing (no job id in the body: the job is logged at warn level with the code). A change from the design,
+      which named the job: an id the caller cannot read is a leak, and the retry needs none. Unreadable stays
+      `ZN-H406` first, so a hidden record answers like a missing one. A settle page refused this way never
+      halves (`halves`), and an idempotent replay runs the write again (a refusal is not stored).
+    - *Schedule pages* (D4): a page refused with `ZN-H446` is `Failure::Later`, its attempt given back, after
+      15 to 45 s (jittered), until the job is older than `ZN_JOBS_RELIED_GIVE_UP_H` (default 24, 1 to 720,
+      `ZN-H519` out of range), when it dies naming the setting. The age is the queue row's `created_at`, read
+      in the lease statement (`Leased::age`, `Job::age`), so no statement more. A requeued dead job keeps its
+      `created_at` and so dies at its first refusal past the horizon: requeue it once the delete is done.
+    - *Rejected:* an `UPDATE` probe on the recompute write with a shortfall read (the brief's first form): the
+      lock and the earlier probe leave it nothing to catch. The numbering draw follows settle, so a refused
+      write draws no number.
+    - *Round trips and limits* (rules 17, 18): 0 statements more on every path without a job and with one,
+      except the constraint refusal (+1) and a constraint that reads no own column (+1, always under
+      `meets_jobs`); `gates_cost_nothing_without_a_job` and the existing route budgets pin it. The lock takes at
+      most a settle page of rows (`ZN_RECOMPUTE_PAGE`), the probe one index probe per row. Bulk import (#207)
+      inherits all of it through the record writer; deep chains of stored computes (#749) lock each level's page
+      in turn, each in id order; two writers locking in another order across levels meet as a deadlock, answered
+      `409 ZN-H454` with its retry (#860).
+    - *Tests:* `crates/zn-server/tests/cascade.rs` (each phase state refuses, a job outside the phase and
+      another tenant's refuse nothing, every channel, unreadable like missing, the schedule wait, the race
+      orders above) and `tests/load.rs` (the hiding load in the same statements); the two-session race of a
+      check page against a job entering the phase lands with step 6a.
   - *Left for part 3:* the job's `cursor` gets an octet bound when part 3 defines its shape. Part 3c (the request
     switch, which sends such a walk to a job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached
     during a walk", #741): such a walk is read without its lock, so a row another transaction attaches below it

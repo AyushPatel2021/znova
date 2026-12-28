@@ -129,8 +129,11 @@ hold is proven to span only the foreign key stage (decisions 5 "The install wait
 poll and the contract lock's waits counted. Step 2 (zn-sql, inert, nothing calls it yet; decisions 2.2 "The query
 model of the delete job"): `Cond::Cascade` with the hiding term `Without` and the `ZN-H446` probe `NotRelied`, the
 overlay read `OverlaySelect` (`ZN-S398` out of shape) and `zn_sql::cascade::encode`, each probe one index probe per row
-(`crates/zn-sql/tests/cascade.rs`, beside 100,000 value rows);
-steps 3 to 7 follow the part 3b plan.
+(`crates/zn-sql/tests/cascade.rs`, beside 100,000 value rows). Step 4 (decisions 2.2 "Outside writes meet the
+delete job"): records, actions and schedules read a hiding job's tree as gone in their computes and constraints, lock
+each settle page's due rows before probing them, and a write changing a value a job relies on answers `409 ZN-H446`
+with `Retry-After: 5`; a schedule page waits and gives up after `ZN_JOBS_RELIED_GIVE_UP_H`
+(`crates/zn-server/tests/cascade.rs`); steps 3 and 5 to 7 follow the part 3b plan.
 Money and languages, the contract (MO0, #428; decisions 7.20): `capabilities.currency`, `scale: "currency"`
 (`FormulaScale`, `ResultScale::Currency`), `principal.language` and a module's source `language` in the manifest,
 the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E479` (`check/money.rs`,

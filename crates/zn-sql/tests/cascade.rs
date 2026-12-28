@@ -718,7 +718,7 @@ async fn relied_on(db: &zn_sql::Db, r: &Reliance) -> Result<Vec<(i64, Option<i64
     let tx = db.begin(r.tenant).await?;
     let (rows, sent) = measure(tx.reliance(r)).await;
     tx.rollback().await?;
-    let statements = u64::from(!r.ids.is_empty());
+    let statements = u32::from(!r.ids.is_empty());
     Budget {
         statements,
         round_trips: statements,

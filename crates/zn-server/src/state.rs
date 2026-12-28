@@ -91,6 +91,9 @@ struct Inner {
     /// Notified after each read of the suspended tenants that succeeded
     /// ([`AppState::suspended_read`], #753).
     suspended_read: tokio::sync::Notify,
+    /// How long a job page a delete job's reliance refused keeps waiting
+    /// ([`AppState::set_relied_give_up`], #833); the default until set.
+    relied_give_up: OnceLock<std::time::Duration>,
 }
 
 impl AppState {
@@ -160,6 +163,7 @@ impl AppState {
                 cascade_inline: OnceLock::new(),
                 recompute_page: OnceLock::new(),
                 suspended_read: tokio::sync::Notify::new(),
+                relied_give_up: OnceLock::new(),
             }),
         }
     }
@@ -614,6 +618,27 @@ impl AppState {
     #[must_use]
     pub fn suspended_read(&self) -> &tokio::sync::Notify {
         &self.inner.suspended_read
+    }
+
+    // ── a job page a delete job's reliance refused (#833) ──
+
+    /// Sets `ZN_JOBS_RELIED_GIVE_UP_H`: how long after its enqueue a job page refused by a delete
+    /// job's reliance (`ZN-H446`) keeps waiting before it is buried; as [`AppState::set_reads`],
+    /// only the first call counts and it must come before the worker starts.
+    pub fn set_relied_give_up(&self, give_up: std::time::Duration) {
+        if self.inner.relied_give_up.set(give_up).is_err() {
+            tracing::warn!("the relied give-up was already fixed; the later one is ignored");
+        }
+    }
+
+    /// How long a job page refused by a delete job's reliance keeps waiting
+    /// ([`crate::jobs::RELIED_GIVE_UP`] unless set first).
+    #[must_use]
+    pub fn relied_give_up(&self) -> std::time::Duration {
+        *self
+            .inner
+            .relied_give_up
+            .get_or_init(|| crate::jobs::RELIED_GIVE_UP)
     }
 }
 

@@ -682,3 +682,700 @@ fn a_schedule_writing_a_reference_to_a_record_being_deleted_writes_nothing() -> 
         Ok(())
     })?
 }
+
+// ── outside writes meet the delete job | #833 step 4 (docs/decisions.md 2.2, part 3b) ──
+
+/// A job of `tenant` in `state` whose check pass holds a value of each record `ids` of `table`, as
+/// the check pass will write them: the rows the job relies on.
+async fn rely(s: &Server, tenant: TenantId, state: &str, table: &str, ids: &[i64]) -> Result {
+    let t = tenant.0;
+    let values: Vec<String> = ids
+        .iter()
+        .map(|id| format!("({t}, (SELECT id FROM job), '{table}', {id}, '{{}}'::jsonb)"))
+        .collect();
+    s.owner(&format!(
+        "SELECT set_config('zn.tenant_id', '{t}', false);
+         WITH job AS (INSERT INTO zn_cascade (tenant_id, model, state, edges)
+                      VALUES ({t}, '{table}', '{state}', '\\x{EDGES}'::bytea)
+                      RETURNING id)
+         INSERT INTO zn_cascade_value (tenant_id, job, model, id, vals) VALUES {};",
+        values.join(", ")
+    ))
+    .await
+}
+
+/// [`freeze`] by a job in `state`: its records `ids` of `table` (members, roots).
+async fn hide_in(s: &Server, tenant: TenantId, state: &str, table: &str, ids: &[i64]) -> Result {
+    let t = tenant.0;
+    let values: Vec<String> = ids
+        .iter()
+        .map(|id| format!("({t}, '{table}', {id}, (SELECT id FROM job))"))
+        .collect();
+    s.owner(&format!(
+        "SELECT set_config('zn.tenant_id', '{t}', false);
+         WITH job AS (INSERT INTO zn_cascade (tenant_id, model, state, edges)
+                      VALUES ({t}, '{table}', '{state}', '\\x{EDGES}'::bytea)
+                      RETURNING id)
+         INSERT INTO zn_cascade_work (tenant_id, model, id, job) VALUES {};",
+        values.join(", ")
+    ))
+    .await
+}
+
+/// Orders `R1` to `R4` and two lines of order 1: line 1 (`A`, 1 x 5) and line 2 (`B`, 1 x 10),
+/// the order's total 15.
+async fn lines(s: &Server) -> Result {
+    orders(s).await?;
+    let a = s.acme.0;
+    s.owner(&format!(
+        "INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount)
+           VALUES ({a}, 1, 'A', 1, 5, 5), ({a}, 1, 'B', 1, 10, 10);
+         UPDATE sales_order SET total = 15 WHERE tenant_id = {a} AND id = 1"
+    ))
+    .await
+}
+
+fn relied(answer: &(StatusCode, Json)) -> bool {
+    err(answer).0 == StatusCode::CONFLICT && err(answer).1 == "ZN-H446"
+}
+
+/// `PATCH` of line `id` with `values` as Mia (the version she reads): the status, the headers and
+/// the body.
+async fn edit_line(
+    s: &Server,
+    id: i64,
+    values: Json,
+) -> Result<(StatusCode, axum::http::HeaderMap, Json)> {
+    let version = version(s, MIA, "sales:order_line", id).await?;
+    let body = json!({"values": values, "version": version});
+    let req = axum::http::Request::builder()
+        .method(axum::http::Method::PATCH)
+        .uri(format!("/api/v1/models/sales:order_line/records/{id}"))
+        .header(axum::http::header::HOST, ACME)
+        .header("x-test-user", MIA)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body.to_string()))?;
+    s.send(req).await
+}
+
+/// Whether the SQL condition `cond` holds, read as the owner.
+async fn holds(s: &Server, cond: &str) -> bool {
+    common::settle::holds(s, cond).await
+}
+
+/// Lines 1 and 2 and order 1 hold what [`lines`] wrote: nothing was written.
+async fn untouched(s: &Server) -> bool {
+    holds(
+        s,
+        "(SELECT count(*) = 2 FROM sales_order_line WHERE \"order\" = 1 AND ((id = 1 AND \
+         quantity = 1 AND amount = 5 AND description = 'A') OR (id = 2 AND quantity = 1 AND \
+         amount = 10))) AND (SELECT total = 15 FROM sales_order WHERE id = 1)",
+    )
+    .await
+}
+
+#[test]
+fn h446_refuses_a_write_changing_a_value_a_job_relies_on_in_each_state_of_the_phase() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &|_| Ok(())).await?;
+        lines(&s).await?;
+        for state in ["checking", "deleting", "blocked"] {
+            // The job relies on order 1's total; a line edit would change it.
+            rely(&s, s.acme, state, "sales_order", &[1]).await?;
+            let (status, headers, body) = edit_line(&s, 1, json!({"quantity": "2"})).await?;
+            assert!(relied(&(status, body.clone())), "{state}: {status} {body}");
+            assert_eq!(
+                headers.get(axum::http::header::RETRY_AFTER),
+                Some(&axum::http::HeaderValue::from_static("5")),
+                "{state}"
+            );
+            // It names nothing: no pointer, no model, record or job.
+            assert_eq!(
+                body,
+                json!({
+                    "code": "ZN-H446",
+                    "message": "this change would alter a computed value a delete job relies on",
+                    "fix": "retry after the delete finishes",
+                }),
+                "{state}"
+            );
+            assert!(untouched(&s).await, "{state}: nothing written");
+            // The job gone, the same edit goes through, and is undone for the next state.
+            release(&s, s.acme).await?;
+            let (status, _, body) = edit_line(&s, 1, json!({"quantity": "2"})).await?;
+            assert_eq!(status, StatusCode::OK, "{state}: {body}");
+            assert!(holds(&s, "(SELECT total = 20 FROM sales_order WHERE id = 1)").await);
+            let (status, _, body) = edit_line(&s, 1, json!({"quantity": "1"})).await?;
+            assert_eq!(status, StatusCode::OK, "{state}: {body}");
+            assert!(untouched(&s).await, "{state}: back as it was");
+        }
+        Ok(())
+    })?
+}
+
+#[test]
+fn h446_a_job_outside_the_phase_refuses_nothing() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &|_| Ok(())).await?;
+        lines(&s).await?;
+        for (n, state) in ["walking", "fencing", "refused", "done"].iter().enumerate() {
+            rely(&s, s.acme, state, "sales_order", &[1]).await?;
+            let quantity = format!("{}", n + 2);
+            let (status, _, body) = edit_line(&s, 1, json!({"quantity": quantity})).await?;
+            assert_eq!(status, StatusCode::OK, "{state}: {body}");
+            release(&s, s.acme).await?;
+        }
+        // Another tenant's job relying on the same ids refuses nothing here either.
+        rely(&s, s.beta, "checking", "sales_order", &[1]).await?;
+        rely(&s, s.beta, "checking", "sales_order_line", &[1, 2]).await?;
+        let (status, _, body) = edit_line(&s, 1, json!({"quantity": "9"})).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(holds(&s, "(SELECT total = 55 FROM sales_order WHERE id = 1)").await);
+        Ok(())
+    })?
+}
+
+#[test]
+fn h446_relied_row_unchanged_live_value_refused() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &|_| Ok(())).await?;
+        lines(&s).await?;
+        // The job relies on line 1's amount. Twice the quantity at half the price leaves the live
+        // amount at 5, so nothing it computes changes; its inputs did, so the job's value may no
+        // longer hold after the delete: refused all the same.
+        rely(&s, s.acme, "checking", "sales_order_line", &[1]).await?;
+        let (status, _, body) = edit_line(&s, 1, json!({"quantity": "2", "price": "2.5"})).await?;
+        assert!(relied(&(status, body.clone())), "{status} {body}");
+        assert!(untouched(&s).await, "nothing written");
+        // A relied row the write does not make due is not refused: line 2's edit leaves line 1 be.
+        let (status, _, body) = edit_line(&s, 2, json!({"description": "Bee"})).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        Ok(())
+    })?
+}
+
+/// The shop with the logic constraint `lines_fit` on the orders, which reads the lines'
+/// descriptions and no column of the order (`lineFits`, never broken).
+async fn lines_checked() -> Result<Server> {
+    shop_patched(zn_sql::db::LOCK_CAP, &|sales: &mut Json| {
+        let exports = sales["logic"]["exports"]
+            .as_array_mut()
+            .ok_or("no exports")?;
+        exports.push(json!("lineFits"));
+        exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        let order = sales["models"]
+            .as_array_mut()
+            .ok_or("no models")?
+            .iter_mut()
+            .find(|m| m["id"] == "sales:order")
+            .ok_or("no order")?;
+        order["constraints"]
+            .as_array_mut()
+            .ok_or("no constraints")?
+            .push(
+                json!({"kind": "logic", "name": "lines_fit", "function": "lineFits",
+                         "depends": ["lines.description"], "message": "The lines fit"}),
+            );
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+fn h446_constraint_only_row() -> Result {
+    zn_sql::block_on(async {
+        let s = lines_checked().await?;
+        lines(&s).await?;
+        let warm = edit_line(&s, 1, json!({"description": "Warm"})).await?;
+        assert_eq!(warm.0, StatusCode::OK, "{}", warm.2);
+        let (status, _, body) = edit_line(&s, 1, json!({"description": "A"})).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // A description changes no computed value, but makes order 1's constraint due, and the job
+        // relies on order 1: refused before the constraint runs.
+        rely(&s, s.acme, "checking", "sales_order", &[1]).await?;
+        let refused = edit_line(&s, 1, json!({"description": "Edited"})).await?;
+        assert!(relied(&(refused.0, refused.2.clone())), "{refused:?}");
+        assert!(untouched(&s).await, "nothing written");
+        // Relying on another order refuses nothing.
+        release(&s, s.acme).await?;
+        rely(&s, s.acme, "checking", "sales_order", &[2]).await?;
+        let (status, _, body) = edit_line(&s, 1, json!({"description": "Edited"})).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        Ok(())
+    })?
+}
+
+#[test]
+fn h446_every_channel_meets_the_job() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &|_| Ok(())).await?;
+        lines(&s).await?;
+        rely(&s, s.acme, "deleting", "sales_order", &[1]).await?;
+        // A create of a line of order 1 makes its total due.
+        let line = json!({"order": 1, "description": "C", "quantity": "1", "price": "1"});
+        let create = s
+            .post(ACME, MIA, "sales:order_line", "records", &line)
+            .await?;
+        assert!(relied(&create), "create: {create:?}");
+        // So does a delete of one of its lines.
+        let delete = s.delete(ACME, MIA, "sales:order_line", 2).await?;
+        assert!(relied(&delete), "delete: {delete:?}");
+        // And an action's write set, through the same writer.
+        let op = json!([{"op": "update", "model": "sales:order_line", "id": "1",
+                         "values": {"quantity": "3"}}]);
+        let action = run(&s, &op).await?;
+        assert!(relied(&action), "action: {action:?}");
+        assert!(untouched(&s).await, "nothing written");
+        // The job gone, each goes through.
+        release(&s, s.acme).await?;
+        let create = s
+            .post(ACME, MIA, "sales:order_line", "records", &line)
+            .await?;
+        assert_eq!(create.0, StatusCode::CREATED, "{create:?}");
+        let delete = s.delete(ACME, MIA, "sales:order_line", 2).await?;
+        assert_eq!(delete.0, StatusCode::NO_CONTENT, "{delete:?}");
+        let action = run(&s, &op).await?;
+        assert_eq!(action.0, StatusCode::OK, "{action:?}");
+        assert!(holds(&s, "(SELECT total = 16 FROM sales_order WHERE id = 1)").await);
+        Ok(())
+    })?
+}
+
+#[test]
+fn h446_unreadable_answers_like_missing() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &|_| Ok(())).await?;
+        lines(&s).await?;
+        // Order 1 is Alice's; Bob reads neither it nor its lines.
+        rely(&s, s.acme, "checking", "sales_order", &[1]).await?;
+        let body = json!({"values": {"quantity": "2"}, "version": 1});
+        let srv = &s;
+        let patch = |id: i64| {
+            let body = body.clone();
+            async move {
+                srv.patch(ACME, common::shop::BOB, "sales:order_line", id, &body)
+                    .await
+            }
+        };
+        let (unreadable, sent_unreadable) = measure(patch(1)).await;
+        let (missing, sent_missing) = measure(patch(999)).await;
+        let (unreadable, missing) = (unreadable?, missing?);
+        assert_eq!(unreadable, missing, "the same answer");
+        assert_eq!(err(&unreadable).1, "ZN-H406", "{unreadable:?}");
+        assert_eq!(sent_unreadable, sent_missing, "the same statements");
+        assert!(untouched(&s).await, "nothing written");
+        Ok(())
+    })?
+}
+
+#[test]
+fn h446_key_replay_runs_again() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &|_| Ok(())).await?;
+        lines(&s).await?;
+        rely(&s, s.acme, "checking", "sales_order", &[1]).await?;
+        let line = json!({"order": 1, "description": "C", "quantity": "1", "price": "1"});
+        let create = || -> Result<axum::http::Request<axum::body::Body>> {
+            Ok(axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/api/v1/models/sales:order_line/records")
+                .header(axum::http::header::HOST, ACME)
+                .header("x-test-user", MIA)
+                .header("idempotency-key", "h446-replay")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(line.to_string()))?)
+        };
+        let (status, _, body) = s.send(create()?).await?;
+        assert!(relied(&(status, body.clone())), "{status} {body}");
+        // The refusal rolled back, the key's claim with it: the same key runs again, and is kept
+        // once it succeeds.
+        release(&s, s.acme).await?;
+        let (status, _, body) = s.send(create()?).await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (again, _, replay) = s.send(create()?).await?;
+        assert_eq!((again, &replay), (StatusCode::CREATED, &body), "kept");
+        assert!(holds(&s, "(SELECT count(*) = 3 FROM sales_order_line)").await);
+        Ok(())
+    })?
+}
+
+#[test]
+fn h446_schedule_page_waits() -> Result {
+    use common::settle::{PAGE, Shape, order_with_lines, shop_settled, two_threads};
+    zn_sql::block_on(async {
+        let s = shop_settled(Shape::Echo, two_threads(), PAGE).await?;
+        order_with_lines(&s, 1, common::shop::RICH, "old", 2, "line").await?;
+        let worker = common::jobs::worker_of(&s, common::jobs::quick()).await?;
+        // `job_terms` sets order 1's terms, which its lines echo: the job relies on line 1.
+        let line =
+            s.db.db()
+                .select(&zn_sql::query::Select {
+                    tenant: s.acme,
+                    from: zn_sql::query::TableRef {
+                        table: zn_sql::Ident::new("sales_order_line")?,
+                        alias: zn_sql::Ident::new("l")?,
+                    },
+                    columns: vec![zn_sql::query::Col {
+                        alias: zn_sql::Ident::new("l")?,
+                        column: zn_sql::Ident::new("id")?,
+                    }],
+                    filter: zn_sql::query::Cond::True,
+                    order: vec![],
+                    limit: Some(1),
+                    offset: None,
+                })
+                .await?;
+        let Some(Some(zn_sql::query::Value::Int(line))) = line.first().and_then(|r| r.first())
+        else {
+            return Err("no line".into());
+        };
+        rely(&s, s.acme, "checking", "sales_order_line", &[*line]).await?;
+        let job = zn_jobs::NewJob::new(
+            "sales:job_terms",
+            json!({}),
+            zn_jobs::RunAs::Role("sales:manager".into()),
+        );
+        let id = common::jobs::add(&s, &job).await?;
+        let outcomes = worker.pass(s.acme).await?.outcomes;
+        assert_eq!(outcomes, [(id, zn_jobs::Outcome::Later)], "{outcomes:?}");
+        // Ready again later, its attempt given back, never buried; nothing written.
+        assert!(
+            holds(
+                &s,
+                &format!(
+                    "(SELECT state = 'ready' AND attempts = 0 AND run_at > now() + interval '10 s' \
+                     FROM zn_job WHERE id = {id})"
+                )
+            )
+            .await
+        );
+        assert!(common::settle::echoing(&s, 1, "old", 2).await);
+        Ok(())
+    })?
+}
+
+/// A product (id 1), and order 1 of customer 1 with line 1 (`A`, of the product, 5) and line 2
+/// (`B`, 10), its total 15, in the shop of [`common::settle::Shape::Echo`].
+async fn product_lines(s: &Server) -> Result {
+    let a = s.acme.0;
+    s.owner(&format!(
+        "INSERT INTO sales_product (tenant_id, id, name) VALUES ({a}, 1, 'P1');
+         INSERT INTO sales_order (tenant_id, id, number, customer, currency, salesperson, state,
+           total, terms) VALUES ({a}, 1, 'S1', 1, 1, 1, 'draft', 15, 'old');
+         INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount,
+           echo, product)
+           VALUES ({a}, 1, 'A', 1, 5, 5, 'old', 1), ({a}, 1, 'B', 1, 10, 10, 'old', NULL);"
+    ))
+    .await
+}
+
+#[test]
+fn outside_write_sees_deleting_tree_as_gone() -> Result {
+    use common::settle::{PAGE, Shape, shop_settled, two_threads};
+    zn_sql::block_on(async {
+        let s = shop_settled(Shape::Echo, two_threads(), PAGE).await?;
+        product_lines(&s).await?;
+        // A job deleting the product: line 1 goes with it (its `product` cascades), so order 1's
+        // total, recomputed by an edit of line 2, counts line 2 alone.
+        hide_in(&s, s.acme, "deleting", "sales_product", &[1]).await?;
+        let (status, _, body) = edit_line(&s, 2, json!({"quantity": "2"})).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(holds(&s, "(SELECT total = 20 FROM sales_order WHERE id = 1)").await);
+        // `blocked` is deleting, waiting: the same.
+        release(&s, s.acme).await?;
+        hide_in(&s, s.acme, "blocked", "sales_product", &[1]).await?;
+        let (status, _, body) = edit_line(&s, 2, json!({"quantity": "3"})).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(holds(&s, "(SELECT total = 30 FROM sales_order WHERE id = 1)").await);
+        // A job still checking has decided nothing: line 1 counts.
+        release(&s, s.acme).await?;
+        hide_in(&s, s.acme, "checking", "sales_product", &[1]).await?;
+        let (status, _, body) = edit_line(&s, 2, json!({"quantity": "4"})).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(holds(&s, "(SELECT total = 45 FROM sales_order WHERE id = 1)").await);
+        // A member itself is gone too: the job deletes line 1 as a root.
+        release(&s, s.acme).await?;
+        hide_in(&s, s.acme, "deleting", "sales_order_line", &[1]).await?;
+        let (status, _, body) = edit_line(&s, 2, json!({"quantity": "5"})).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(holds(&s, "(SELECT total = 50 FROM sales_order WHERE id = 1)").await);
+        // The contact's balance, a level up, sums what the order now holds.
+        assert!(
+            holds(
+                &s,
+                "(SELECT balance = 50 FROM contacts_contact WHERE id = 1)"
+            )
+            .await
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn gates_cost_nothing_without_a_job() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &|_| Ok(())).await?;
+        lines(&s).await?;
+        let warm = edit_line(&s, 1, json!({"quantity": "2"})).await?;
+        assert_eq!(warm.0, StatusCode::OK, "{}", warm.2);
+        let srv = &s;
+        let writes = |n: u32| async move {
+            let quantity = format!("{}", n + 2);
+            let (patch, patched) = measure(edit_line(srv, 1, json!({"quantity": quantity}))).await;
+            assert_eq!(patch?.0, StatusCode::OK);
+            let line = json!({"order": 1, "description": "C", "quantity": "1", "price": "1"});
+            let (create, created) =
+                measure(srv.post(ACME, MIA, "sales:order_line", "records", &line)).await;
+            let create = create?;
+            assert_eq!(create.0, StatusCode::CREATED, "{create:?}");
+            let id = create.1["record"]["id"].as_i64().ok_or("no id")?;
+            let (delete, deleted) = measure(srv.delete(ACME, MIA, "sales:order_line", id)).await;
+            assert_eq!(delete?.0, StatusCode::NO_CONTENT);
+            let terms = json!([op_update(2, &json!({"terms": format!("T{n}")}))]);
+            let (action, acted) = measure(run(srv, &terms)).await;
+            assert_eq!(action?.0, StatusCode::OK);
+            Result::Ok([patched, created, deleted, acted])
+        };
+        let before = writes(0).await?;
+        // Jobs in every state of the phase, on records these writes never reach.
+        rely(&s, s.acme, "checking", "sales_order", &[3]).await?;
+        hide_in(&s, s.acme, "deleting", "sales_order", &[4]).await?;
+        hide_in(&s, s.acme, "blocked", "contacts_contact", &[2]).await?;
+        let after = writes(1).await?;
+        assert_eq!(
+            after, before,
+            "a live job adds no statement: update, create, delete, action"
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_write_run_stays_together_while_a_job_deletes() -> Result {
+    zn_sql::block_on(async {
+        let together = shop_patched(zn_sql::db::LOCK_CAP, &|_| Ok(())).await?;
+        let alone = shop_patched(1, &|_| Ok(())).await?;
+        for s in [&together, &alone] {
+            lines(s).await?;
+            let warm = run(s, &json!([op_update(1, &json!({ "terms": "Warm" }))])).await?;
+            assert_eq!(warm.0, StatusCode::OK, "{warm:?}");
+        }
+        let updates = |a: &str, b: &str| {
+            json!([
+                op_update(2, &json!({"terms": a})),
+                op_update(3, &json!({"terms": b}))
+            ])
+        };
+        let (answer, no_job) = measure(run(&together, &updates("A", "B"))).await;
+        assert_eq!(answer?.0, StatusCode::OK);
+        for s in [&together, &alone] {
+            hide_in(s, s.acme, "deleting", "contacts_contact", &[2]).await?;
+            rely(s, s.acme, "checking", "sales_order", &[1]).await?;
+        }
+        let (answer, with_job) = measure(run(&together, &updates("C", "D"))).await;
+        assert_eq!(answer?.0, StatusCode::OK);
+        let (answer, apart) = measure(run(&alone, &updates("C", "D"))).await;
+        assert_eq!(answer?.0, StatusCode::OK);
+        assert_eq!(
+            with_job, no_job,
+            "a run of updates sends what it sent with no job"
+        );
+        assert!(
+            with_job.statements < apart.statements,
+            "together: {with_job:?} against op by op {apart:?}"
+        );
+        let deletes = json!([op_delete(3), op_delete(4)]);
+        let (answer, gone) = measure(run(&together, &deletes)).await;
+        assert_eq!(answer?.0, StatusCode::OK);
+        let (answer, deleted_apart) = measure(run(&alone, &deletes)).await;
+        assert_eq!(answer?.0, StatusCode::OK);
+        assert!(
+            gone.statements < deleted_apart.statements,
+            "a run of deletes stays together: {gone:?} against {deleted_apart:?}"
+        );
+        Ok(())
+    })?
+}
+
+/// Opens a transaction of `s`'s tenant as `zn_app` that holds order 1 (an uncommitted change to
+/// its terms) and moves `s`'s one job from `walking` into `checking`, uncommitted: a check pass
+/// page that locked order 1 and has not committed yet.
+async fn hold_order_1(s: &Server) -> Result<zn_sql::Tx> {
+    use zn_sql::query::{Col, Cond, Select, TableRef, Update, Value};
+    let id = |s: &str| zn_sql::Ident::new(s);
+    let tx = s.db.db().begin(s.acme).await?;
+    let jobs = tx
+        .select(&Select {
+            tenant: s.acme,
+            from: TableRef {
+                table: id("zn_cascade")?,
+                alias: id("j")?,
+            },
+            columns: vec![Col {
+                alias: id("j")?,
+                column: id("id")?,
+            }],
+            filter: Cond::True,
+            order: vec![],
+            limit: None,
+            offset: None,
+        })
+        .await?;
+    let [row] = jobs.as_slice() else {
+        return Err(format!("one job, not {jobs:?}").into());
+    };
+    let Some(Some(Value::Int(job))) = row.first() else {
+        return Err("no job id".into());
+    };
+    let update = |table: &str, column: &str, row: i64, value: &str| -> Result<Update> {
+        Ok(Update {
+            tenant: s.acme,
+            from: TableRef {
+                table: id(table)?,
+                alias: id("u")?,
+            },
+            columns: vec![id(column)?],
+            computed: vec![],
+            rows: vec![(row, vec![Some(Value::Text(value.to_owned()))])],
+            filter: Cond::True,
+            old: vec![],
+            money: vec![],
+        })
+    };
+    assert_eq!(
+        tx.update(&update("sales_order", "terms", 1, "Held")?)
+            .await?,
+        1
+    );
+    assert_eq!(
+        tx.update(&update("zn_cascade", "state", *job, "checking")?)
+            .await?,
+        1
+    );
+    Ok(tx)
+}
+
+/// Runs `write` while `held` holds order 1, commits `held` once the write waits for a row lock
+/// (or the write ended first), and answers the write.
+async fn behind(
+    s: &Server,
+    held: zn_sql::Tx,
+    write: impl std::future::Future<Output = Result<(StatusCode, axum::http::HeaderMap, Json)>>,
+) -> Result<(StatusCode, Json)> {
+    let commit = async {
+        // A count, not a clock: at most 2,000 looks 20 ms apart.
+        for _ in 0..2_000 {
+            if common::someone_waits_for_a_row(s).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        held.commit().await
+    };
+    let (answer, committed) = tokio::join!(write, commit);
+    committed?;
+    let (status, _, body) = answer?;
+    Ok((status, body))
+}
+
+#[test]
+fn a_recompute_page_locks_before_it_probes() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &|_| Ok(())).await?;
+        lines(&s).await?;
+        let warm = edit_line(&s, 2, json!({"description": "Warm"})).await?;
+        assert_eq!(warm.0, StatusCode::OK, "{}", warm.2);
+        // The job's value of order 1 is committed while its move into the phase is not; the
+        // write's lock waits for it, and its probe, a later statement, sees the job checking.
+        rely(&s, s.acme, "walking", "sales_order", &[1]).await?;
+        let held = hold_order_1(&s).await?;
+        let answer = behind(&s, held, edit_line(&s, 1, json!({"quantity": "2"}))).await?;
+        assert!(relied(&answer), "{answer:?}");
+        assert!(
+            holds(
+                &s,
+                "(SELECT quantity = 1 FROM sales_order_line WHERE id = 1)"
+            )
+            .await
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_constraint_page_locks_before_it_probes() -> Result {
+    zn_sql::block_on(async {
+        let s = lines_checked().await?;
+        lines(&s).await?;
+        let warm = edit_line(&s, 2, json!({"description": "Warm"})).await?;
+        assert_eq!(warm.0, StatusCode::OK, "{}", warm.2);
+        rely(&s, s.acme, "walking", "sales_order", &[1]).await?;
+        let held = hold_order_1(&s).await?;
+        let answer = behind(&s, held, edit_line(&s, 1, json!({"description": "E"}))).await?;
+        assert!(relied(&answer), "{answer:?}");
+        assert!(
+            holds(
+                &s,
+                "(SELECT description = 'A' FROM sales_order_line WHERE id = 1)"
+            )
+            .await
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn two_writers_children_of_one_owner_total_exact() -> Result {
+    use zn_sql::query::{Cond, TableRef, Update, Value};
+    zn_sql::block_on(async {
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &|_| Ok(())).await?;
+        lines(&s).await?;
+        let warm = edit_line(&s, 2, json!({"description": "Warm"})).await?;
+        assert_eq!(warm.0, StatusCode::OK, "{}", warm.2);
+        // Writer 1 changed line 2 to 100 and wrote order 1's total for it, not committed yet.
+        let id = |s: &str| zn_sql::Ident::new(s);
+        let w1 = s.db.db().begin(s.acme).await?;
+        let set = |table: &str, row: i64, columns: &[&str], values: &[&str]| -> Result<Update> {
+            Ok(Update {
+                tenant: s.acme,
+                from: TableRef {
+                    table: id(table)?,
+                    alias: id("u")?,
+                },
+                columns: columns
+                    .iter()
+                    .map(|c| id(c))
+                    .collect::<std::result::Result<_, _>>()?,
+                computed: vec![],
+                rows: vec![(
+                    row,
+                    values
+                        .iter()
+                        .map(|v| Some(Value::Decimal((*v).to_owned())))
+                        .collect(),
+                )],
+                filter: Cond::True,
+                old: vec![],
+                money: vec![],
+            })
+        };
+        let line = set(
+            "sales_order_line",
+            2,
+            &["quantity", "amount"],
+            &["10", "100"],
+        )?;
+        assert_eq!(w1.update(&line).await?, 1);
+        assert_eq!(
+            w1.update(&set("sales_order", 1, &["total"], &["105"])?)
+                .await?,
+            1
+        );
+        // Writer 2 changes line 1: its settle waits for order 1 before it loads the lines, so it
+        // sums writer 1's line, and its total counts both.
+        let answer = behind(&s, w1, edit_line(&s, 1, json!({"quantity": "2"}))).await?;
+        assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+        assert!(holds(&s, "(SELECT total = 110 FROM sales_order WHERE id = 1)").await);
+        Ok(())
+    })?
+}

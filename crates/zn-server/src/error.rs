@@ -131,6 +131,9 @@ pub mod code {
     /// `503` with `Retry-After`: an aggregate read (a group, an exact count) found no slot of the
     /// aggregate share within its wait (`ZN-S337`, docs/decisions.md 8 "Aggregate share").
     pub const AGGREGATE_BUSY: &str = "ZN-H731";
+    /// `409` with `Retry-After`: a write's settle met a row whose computed values or constraint a
+    /// delete job relies on (`records/apply.rs`, docs/decisions.md 2.2, part 3b; #833).
+    pub const RELIED: &str = "ZN-H446";
 }
 
 impl ApiError {

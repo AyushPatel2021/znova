@@ -18,7 +18,7 @@
 //!   a refused (suspended or held) tenant gets framework work only: no module schedule ticks and no
 //!   module kind is leased for it until it is admitted again.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde_json::json;
 use tokio::sync::watch;
@@ -232,6 +232,11 @@ fn failure(e: &ApiError) -> Failure {
         ),
         _ => format!("{}: {}", e.code, e.message),
     };
+    // A delete job relies on a value the page changes: wait for the job, never spending an attempt
+    // (the give-up is the caller's, [`judged`]).
+    if e.code == c::RELIED {
+        return Failure::Later(relied_wait());
+    }
     let retry = match e.code {
         c::VERSION | c::NO_RECORD | c::UNAVAILABLE | c::TIMEOUT | c::INTERNAL => true,
         // `503` is the engine out of time, memory or threads; `422` threw, `500` broke the contract.
@@ -302,7 +307,7 @@ impl ModuleSchedule {
                     "schedule page failed after halving settle pages"
                 );
             }
-            failure(&e)
+            judged(&e, job.age(), self.state.relied_give_up())
         })?;
         drop(bill);
         if let Some(last) = ran.next_after {
@@ -557,6 +562,8 @@ mod tests {
         for (status, code) in never {
             assert_eq!(judge(status, code), "never", "{code} {status}");
         }
+        // A delete job's reliance: the page waits for the job, jittered, never a spent attempt.
+        assert_eq!(judge(StatusCode::CONFLICT, c::RELIED), "later");
     }
 
     #[test]
@@ -592,6 +599,38 @@ mod tests {
             "ZN-H950: Only your companies (check sales:deal/own)"
         );
         assert_eq!(refused(None), "ZN-H950: Only your companies");
+    }
+
+    // ── a job page a delete job's reliance refused (#833) ──
+
+    #[test]
+    fn a_relied_page_waits_jittered_until_its_give_up() {
+        use crate::error::code as c;
+        let relied = ApiError::new(StatusCode::CONFLICT, c::RELIED, "relied");
+        let day = Duration::from_hours(24);
+        for _ in 0..200 {
+            let Failure::Later(wait) = judged(&relied, Duration::from_secs(1), day) else {
+                panic!("a relied page waits");
+            };
+            assert!(
+                (RELIED_WAIT_MIN..=RELIED_WAIT_MIN + RELIED_WAIT_SPREAD).contains(&wait),
+                "{wait:?}"
+            );
+        }
+        // Just before the give-up it still waits; at it the page is buried, saying why.
+        let before = day.checked_sub(Duration::from_secs(1)).unwrap_or_default();
+        assert!(matches!(judged(&relied, before, day), Failure::Later(_)));
+        match judged(&relied, day, day) {
+            Failure::Never(m) => assert_eq!(
+                m,
+                "ZN-H446: relied (still refused 24 h after the job was enqueued, \
+                 ZN_JOBS_RELIED_GIVE_UP_H)"
+            ),
+            other => panic!("buried at the give-up, not {other:?}"),
+        }
+        // Any other failure is judged as before, whatever the job's age.
+        let version = ApiError::new(StatusCode::CONFLICT, c::VERSION, "x");
+        assert!(matches!(judged(&version, day, day), Failure::Retry(_)));
     }
 }
 
@@ -694,4 +733,39 @@ pub fn unparker(
         .map(|w| zn_jobs::Unparker::new(w.clone(), config))
         .transpose()
         .map_err(|e| StartError::Jobs(e.to_string()))
+}
+
+// ── a job page a delete job's reliance refused | #833 step 4, docs/decisions.md 2.2 part 3b ──
+
+/// `ZN_JOBS_RELIED_GIVE_UP_H`'s default: a day. A job in `blocked` waits for an outside referrer and
+/// can last that long; a page still refused past it is buried, so no page waits without bound.
+pub const RELIED_GIVE_UP: Duration = Duration::from_hours(24);
+
+/// The longest `ZN_JOBS_RELIED_GIVE_UP_H`: 30 days, the dead letter list's default keep.
+pub const MAX_RELIED_GIVE_UP: Duration = Duration::from_hours(720);
+
+/// The shortest wait of a page a delete job's reliance refused: a job runs for seconds to minutes.
+const RELIED_WAIT_MIN: Duration = Duration::from_secs(15);
+
+/// The spread added to [`RELIED_WAIT_MIN`] (full jitter), so pages refused by one job do not all
+/// come back together.
+const RELIED_WAIT_SPREAD: Duration = Duration::from_secs(30);
+
+/// The wait of a page a delete job's reliance refused: 15 to 45 s.
+fn relied_wait() -> Duration {
+    RELIED_WAIT_MIN + zn_sql::db::jitter(RELIED_WAIT_SPREAD)
+}
+
+/// [`failure`] of a job `age` old: a page a delete job's reliance refused waits ([`Failure::Later`],
+/// its attempt given back) until `give_up` after its enqueue, then is buried with the reason.
+fn judged(e: &ApiError, age: Duration, give_up: Duration) -> Failure {
+    match failure(e) {
+        Failure::Later(_) if age >= give_up => Failure::Never(format!(
+            "{}: {} (still refused {} h after the job was enqueued, ZN_JOBS_RELIED_GIVE_UP_H)",
+            e.code,
+            e.message,
+            give_up.as_secs() / 3600
+        )),
+        judged => judged,
+    }
 }
