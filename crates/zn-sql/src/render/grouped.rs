@@ -669,7 +669,9 @@ fn array_agg(w: &mut Writer, r: &GroupRecords) {
 /// - `"zn$l"`, the larger groups: the laterals of [`records_lateral`] on `"zn$p"`'s keys, every
 ///   branch gated on `"zn$p"."c<k>" > $s`, so a small group's lateral reads nothing. A large group
 ///   holds more than `rows` of the filter's rows, so its lateral stops at the cap after about
-///   `cap + 1` times its share of them.
+///   `cap + 1` times its share of them when its rows are spread along the records' order, and after
+///   up to the whole filter when the key follows that order (a page of such groups can pass the
+///   statement timeout and is refused with `ZN-H453` until #881; see the module doc).
 ///
 /// A nullable key is compared on the scan side as `ARRAY[<key>]`: array equality takes two nulls
 /// as equal and still hashes, so the null group is one more key of the same semi join and the same
