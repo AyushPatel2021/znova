@@ -378,7 +378,7 @@ pub(crate) async fn schema(
         && !blocked
     {
         // Never past a tenant that has not finished its data steps, in the run or not (#849).
-        refuse_behind(holds, release.id, changed).await?;
+        refuse_behind(holds, release.id, changed, &held).await?;
         let numbered = (r.numbered.before, r.numbered.settled);
         let previous = plan_recorded((&r.before, &state), numbered, app_role)?;
         if plan_sha256(&previous) != release.plan_sha256 {
@@ -1424,9 +1424,13 @@ async fn close_own(
 // ── a contract waits for every tenant of its release | #849 ──
 
 /// Refuses the contract of the pending `release` (asked for, or run first by a new target,
-/// `new_target`) while any tenant of the database under no hold has not finished its data steps:
-/// its finished target recorded before the release, or none (`ZN-M091`; docs/decisions.md 5 "A
-/// contract waits for every tenant of its release"). A contract changes the shared tables for every
+/// `new_target`) while any tenant of the database has not finished its data steps: its finished
+/// target recorded before the release for another target, or none (`ZN-M091`; docs/decisions.md 5
+/// "A contract waits for every tenant of its release"). Held tenants are listed too, but for the
+/// ones the holds' rule names itself (`named`: unreleased, of a code other than repeated numbers,
+/// which refuse with `ContractHeld` before this; on this path there are none), so every tenant
+/// behind is named once, by one rule: a released hold or one for repeated numbers holds back no
+/// contract, so this rule names it. A contract changes the shared tables for every
 /// tenant, so a run for some tenants (`zn tenant create`, `zn migrate` for a few) sees the others
 /// too. Read through the reviewed cross-tenant listing `zn_behind_tenants` (tenant ids only;
 /// decisions 7.1 "Tenants behind a release listed across tenants"): one statement per 10,000
@@ -1438,8 +1442,9 @@ async fn refuse_behind(
     holds: &crate::hold::ContractHolds<'_>,
     release: i64,
     new_target: bool,
+    named: &[i64],
 ) -> Result<(), InstallError> {
-    let behind = holds
+    let mut behind = holds
         .db()
         .behind_pages(release, zn_sql::across::MAX_BEHIND_LIMIT)
         .await
@@ -1447,6 +1452,10 @@ async fn refuse_behind(
             "listing the tenants behind the pending release (zn_behind_tenants, from \
              sql-0020-behind-tenants: run zn migrate)",
         ))?;
+    if !named.is_empty() {
+        let named: std::collections::HashSet<i64> = named.iter().copied().collect();
+        behind.retain(|t| !named.contains(&t.0));
+    }
     if behind.is_empty() {
         return Ok(());
     }

@@ -229,9 +229,11 @@ pub enum InstallError {
         checked: Vec<zn_logic::effects::Checked>,
     },
     /// `ZN-M091`: the contract of the pending `release` (asked for with `zn migrate --contract`, or
-    /// run first by a new target, `new_target`) while `tenants` of the run, by id, under no hold,
+    /// run first by a new target, `new_target`) while `tenants` of the database, by id, in the run
+    /// or not, held or not (but for the holds that refuse with [`InstallError::ContractHeld`]),
     /// have not finished its data steps: their last finished target was recorded before the
-    /// release, or never (a run left them unmoved, `ZN-M096`, or stopped part way). Refused before
+    /// release for another target, or never (a run left them unmoved, `ZN-M096`, stopped part way
+    /// or never reached them). Refused before
     /// the contract lock, nothing changed; the release stays expanded and serves
     /// (docs/decisions.md 5 "A contract waits for every tenant of its release").
     ContractBehind {
@@ -1036,15 +1038,16 @@ impl InstallError {
                 f,
                 "a new target first runs the contract of release {release}, which cannot run \
                  while {behind}; nothing was changed and release {release} stays expanded and \
-                 serves. Run zn migrate with the installed release again once their delete jobs \
-                 end (GET /api/v1/jobs/{{id}}), so those tenants move, then deploy the new one"
+                 serves. Run zn migrate with the installed release again once any delete jobs \
+                 they have end (GET /api/v1/jobs/{{id}}), so those tenants move, then deploy the \
+                 new one"
             )
         } else {
             write!(
                 f,
                 "the contract of release {release} cannot run while {behind}; nothing was \
-                 changed. Run zn migrate without --contract once their delete jobs end (GET \
-                 /api/v1/jobs/{{id}}), so those tenants move, then contract"
+                 changed. Run zn migrate without --contract once any delete jobs they have end \
+                 (GET /api/v1/jobs/{{id}}), so those tenants move, then contract"
             )
         }
     }
@@ -1550,7 +1553,7 @@ mod tests {
         );
         assert!(
             asked.ends_with(
-                "Run zn migrate without --contract once their delete jobs end (GET \
+                "Run zn migrate without --contract once any delete jobs they have end (GET \
                  /api/v1/jobs/{id}), so those tenants move, then contract"
             ),
             "{asked}"

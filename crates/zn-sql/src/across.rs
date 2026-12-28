@@ -27,11 +27,10 @@
 //!   `zn_job__parked__ix`, so a worker finds the tenants to make due again without a read per tenant
 //!   (decisions 7.1 "Parked jobs listed across tenants"). [`parked_migrations`] creates it
 //!   (`sql-0016-parked-tenants`, after zn-jobs' list, which creates the index).
-//! - [`Db::behind_tenants`] (`zn_behind_tenants`): the ids of the tenants under no hold that have
+//! - [`Db::behind_tenants`] (`zn_behind_tenants`): the ids of the tenants, held or not, that have
 //!   not finished the data steps of a release (no finished data half recorded since it was, nor one
-//!   of its own target), for an
-//!   install run about to contract it (#849), nothing else, a keyset walk of at most 10,000 tenants
-//!   a call over `zn_tenant`'s primary key (decisions 7.1 "Tenants behind a release listed across
+//!   of its own target), for an install run about to contract it (#849), nothing else, a keyset
+//!   walk of at most 10,000 tenants a call over `zn_tenant`'s primary key (decisions 7.1 "Tenants behind a release listed across
 //!   tenants"). [`behind_migrations`] creates it (`sql-0020-behind-tenants`, after the server's
 //!   control list and the install executor's, which create the tables it reads).
 //! - [`framework_migrations`]: `sql-0001-across`, the indexes and the functions, owned by the across
@@ -1212,11 +1211,11 @@ pub const RELEASE_COLUMNS: [&str; 3] = ["id", "created_at", "sync_sha256"];
 /// The body of `zn_behind_tenants(release int8, after int8, "limit" int4)`: a walk of the tenants
 /// after `after` (from the first when it is null) in id order, at most `limit` of them (clamped to
 /// `1..=MAX_BEHIND_LIMIT` again), over `zn_tenant`'s primary key; for each, a probe of
-/// `zn_tenant_hold`'s and of `zn_tenant_sync`'s primary keys (both `(tenant_id)`), written as
-/// correlated subqueries with `LIMIT 1` so the planner keeps them probes: as `NOT EXISTS` it may
-/// make them a hash anti join over the whole table, a page then reading every finished target of
-/// the database. The release is read once (`rel`). One row per walked tenant behind release
-/// `release` (`walked` null): under no hold (a held tenant is the holds' to decide), and whose
+/// `zn_tenant_sync`'s primary key `(tenant_id)`, written as a correlated subquery with `LIMIT 1` so
+/// the planner keeps it a probe: as `NOT EXISTS` it may make it a hash anti join over the whole
+/// table, a page then reading every finished target of the database. The release is read once
+/// (`rel`). One row per walked tenant behind release `release` (`walked` null), held or not (the
+/// install leaves out only the tenants the holds' rule names itself, so each is named once): whose
 /// finished target is missing, or was recorded before the release (`synced_at < created_at`) and
 /// is not the release's own target (its `sync_sha256` another key than the release's, or the
 /// release's unknown, recorded before the column). A release that is not there leaves every one
@@ -1234,8 +1233,7 @@ pub const BEHIND_TENANTS_BODY: &str = "WITH page AS MATERIALIZED (
 )
 SELECT b.tenant_id, b.walked FROM (
   SELECT p.id AS tenant_id, NULL::int4 AS walked FROM page AS p
-  WHERE (SELECT 1 FROM zn_tenant_hold AS h WHERE h.tenant_id = p.id LIMIT 1) IS NULL
-    AND (SELECT s.synced_at >= (SELECT rel.created_at FROM rel)
+  WHERE (SELECT s.synced_at >= (SELECT rel.created_at FROM rel)
                 OR s.sync_sha256 = (SELECT rel.sync_sha256 FROM rel)
          FROM zn_tenant_sync AS s WHERE s.tenant_id = p.id LIMIT 1) IS NOT TRUE
   UNION ALL
@@ -1257,7 +1255,7 @@ pub struct BehindPage {
 
 impl Db {
     /// The tenants behind release `release` among the next `limit` tenants after `after` (`None`:
-    /// from the first) in id order: under no hold, with no finished data half recorded at or after
+    /// from the first) in id order, held or not: with no finished data half recorded at or after
     /// the release was, nor one of the release's own target (docs/decisions.md 5 "A contract waits
     /// for every tenant of its release").
     /// One statement on a point reader, which reads at most `limit` tenants; needs no tenant
@@ -1334,9 +1332,8 @@ fn behind_rows(rows: &[Row]) -> Result<BehindPage, DbError> {
 }
 
 /// `zn_behind_tenants`, executable by `app_role` only and owned by `across_role`, reading the id of
-/// `zn_tenant`, the tenant of `zn_tenant_hold` ([`HOLD_COLUMNS`]), the tenant, time and key of
-/// `zn_tenant_sync` ([`SYNC_COLUMNS`]) and the id, time and key of `zn_schema_release`
-/// ([`RELEASE_COLUMNS`]).
+/// `zn_tenant`, the tenant, time and key of `zn_tenant_sync` ([`SYNC_COLUMNS`]) and the id, time
+/// and key of `zn_schema_release` ([`RELEASE_COLUMNS`]).
 ///
 /// # Errors
 /// Never in practice: every name and the body are constants the tests prove valid.
@@ -1356,7 +1353,6 @@ pub fn behind_function(app_role: &AppRole, across_role: &AppRole) -> Result<DdlO
                 crate::control::TENANT_TABLE,
                 &TENANT_COLUMNS,
             )?,
-            read(BEHIND_TENANTS, HOLD_TABLE, &HOLD_COLUMNS)?,
             read(BEHIND_TENANTS, crate::control::SYNC_TABLE, &SYNC_COLUMNS)?,
             read(
                 BEHIND_TENANTS,
@@ -1369,7 +1365,7 @@ pub fn behind_function(app_role: &AppRole, across_role: &AppRole) -> Result<DdlO
 }
 
 /// `sql-0020-behind-tenants`: the listing of tenants behind a release ([`behind_function`]). It
-/// binds `zn_tenant` (the server's control list), `zn_tenant_hold`, `zn_tenant_sync` and
+/// binds `zn_tenant` (the server's control list), `zn_tenant_sync` and
 /// `zn_schema_release` with its `sync_sha256` (the install executor's list, through
 /// `install-0009-release-sync`) when created, so it applies after both. It
 /// needs no index of its own: every table is read by its primary key. Risk R0: a new function.

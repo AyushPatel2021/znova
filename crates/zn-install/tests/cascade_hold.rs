@@ -27,7 +27,9 @@
 //! 7. a tenant the walk left unmoved refuses the pending release's contract on every path once its
 //!    job ended, until a run of the installed release moves it; a tenant moved on a later visit does
 //!    not; a run for some tenants refuses it for a tenant outside the run that is behind (one
-//!    created after the release and never moved), and leaves a held one to the holds (#849).
+//!    created after the release and never moved); a held tenant behind is named exactly once: by
+//!    the holds while its hold holds back the contract (unreleased, not `ZN-H819`), else as behind
+//!    (#849).
 mod common;
 
 use std::time::Duration;
@@ -687,8 +689,9 @@ async fn released(f: &Fixture, tenant: TenantId) -> Result {
 /// contract once its job ended, when nothing live is left to find: a new target, with or without
 /// `--contract`, and `--contract` on the installed target are refused with `ZN-M091` naming it
 /// and the release, nothing changed, the release still expanded and newest, the contract lock
-/// free; a tenant under a released hold is not named (the holds decide for it). The installed
-/// release run again moves it, and the new target then contracts the release and installs.
+/// free; a tenant under a released hold that is behind too is named with it (a released hold
+/// holds back nothing, so only the behind rule names it). The installed release run again moves
+/// both, and the new target then contracts the release and installs.
 #[tokio::test]
 async fn a_tenant_left_behind_refuses_the_pending_contract_on_every_path_until_it_moves() -> Result
 {
@@ -699,8 +702,8 @@ async fn a_tenant_left_behind_refuses_the_pending_contract_on_every_path_until_i
     let pending = newest(&f.probe).await?;
     assert!(expanded_newest(&f.probe, pending).await?);
     f.set_state(T1, job, "done").await?;
-    // Tenant 2 moved, then its hold released and its finished target forgotten: the holds decide
-    // for it, so it is never named.
+    // Tenant 2 moved, then its hold released and its finished target forgotten: behind, named by
+    // the behind rule alone.
     f.hold(T2).await?;
     released(&f, T2).await?;
     f.probe.forget_synced(&[T2]).await?;
@@ -713,7 +716,7 @@ async fn a_tenant_left_behind_refuses_the_pending_contract_on_every_path_until_i
     };
     let behind = |result: &std::result::Result<Outcome, InstallError>, first: bool| {
         matches!(result, Err(InstallError::ContractBehind { release, tenants, new_target })
-            if *release == pending && tenants == &[1] && *new_target == first)
+            if *release == pending && tenants == &[1, 2] && *new_target == first)
     };
     for options in [waiting(0)?, contract(0)?] {
         let result = f.executor.run(&modules, &BOTH, &options).await;
@@ -722,7 +725,7 @@ async fn a_tenant_left_behind_refuses_the_pending_contract_on_every_path_until_i
         assert!(
             text.starts_with(&format!(
                 "ZN-M091: a new target first runs the contract of release {pending}, which \
-                 cannot run while tenant(s) 1 have not finished its data steps"
+                 cannot run while tenant(s) 1, 2 have not finished its data steps"
             )),
             "{text}"
         );
@@ -831,31 +834,113 @@ async fn a_run_for_some_tenants_is_refused_for_a_tenant_outside_it_that_is_behin
     Ok(())
 }
 
-/// A held tenant outside the run, with no finished target either, is the holds' to decide and is
-/// named once: under an unreleased hold the new target is refused for the hold (`ContractHeld`),
-/// never as behind; once the hold is released it holds back nothing, and the new target
-/// contracts the release.
-#[tokio::test]
-async fn a_held_tenant_outside_the_run_is_left_to_the_holds_and_named_once() -> Result {
+/// The notes release's modules (the installed target after [`Fixture::upgrade`]).
+fn modules_notes(path: &common::ModulePath) -> Result<Vec<Module>> {
+    modules(path, true)
+}
+
+// ── a held tenant behind is named once | #849 ──
+
+/// The outcome of a held tenant behind: the contract was refused by the holds, or as behind.
+#[derive(Debug, PartialEq, Eq)]
+enum Named {
+    Held,
+    Behind,
+}
+
+/// Tenant 3, registered after the notes release and never moved (so behind it), under a hold with
+/// `code`, released when `release`: a new target for the fixture's tenants is refused naming tenant
+/// 3 exactly once, by the rule `named` says, nothing changed; the notes release asked to contract
+/// is refused as behind the same way, or, while the hold holds the contract back, runs without
+/// contracting (the holds keep it, naming no tenant). Then, unless the hold still holds the
+/// tenant back, a run of the installed release for tenant 3 moves it and the new target contracts
+/// the release.
+async fn held_behind(code: &str, release: bool, named: &Named) -> Result {
     let f = fixture().await?;
     let notes = f.upgrade(&waiting(0)?).await?;
     let pending = notes.release.ok_or("no release")?;
     common::register(&f.owner, &[T3]).await?;
-    f.hold(T3).await?;
+    f.owner
+        .script(&format!(
+            "SELECT set_config('zn.tenant_id', '3', false); \
+             INSERT INTO zn_tenant_hold (tenant_id, code, message) VALUES (3, '{code}', 'held')"
+        ))
+        .await?;
+    if release {
+        released(&f, T3).await?;
+    }
     let modules = later(&f.path, "1.2.0")?;
-    let result = f.executor.run(&modules, &BOTH, &waiting(0)?).await;
-    assert!(
-        matches!(&result, Err(InstallError::ContractHeld { release, tenants })
-            if *release == pending && tenants == &[3]),
-        "{result:?}"
-    );
-    released(&f, T3).await?;
-    let outcome = f.executor.run(&modules, &BOTH, &waiting(0)?).await?;
-    assert_eq!(outcome.contracted, Some(pending), "{outcome:?}");
+    let contract = Options {
+        contract: true,
+        ..waiting(0)?
+    };
+    for (run, new_target) in [(modules.clone(), true), (modules_notes(&f.path)?, false)] {
+        let options = if new_target {
+            waiting(0)?
+        } else {
+            contract.clone()
+        };
+        let result = f.executor.run(&run, &BOTH, &options).await;
+        if !new_target && *named == Named::Held {
+            let kept = result?;
+            assert_eq!(kept.contracted, None, "held back: {kept:?}");
+            continue;
+        }
+        let found = match &result {
+            Err(InstallError::ContractHeld { release, tenants })
+                if *release == pending && tenants == &[3] =>
+            {
+                Named::Held
+            }
+            Err(InstallError::ContractBehind {
+                release,
+                tenants,
+                new_target: n,
+            }) if *release == pending && tenants == &[3] && *n == new_target => Named::Behind,
+            other => return Err(format!("{code} released {release}: {other:?}").into()),
+        };
+        assert_eq!(&found, named, "{code} released {release}: {result:?}");
+        let text = result.err().map_or_default(|e| e.to_string());
+        assert_eq!(
+            text.matches("tenant(s) 3 ").count(),
+            1,
+            "named once: {text}"
+        );
+    }
+    let (state, _) = f.executor.installed().await?;
+    assert!(state.target.iter().any(|m| m.module.version == "1.1.0"));
+    assert!(expanded_newest(&f.probe, pending).await?);
+    if *named == Named::Behind {
+        f.executor
+            .run(&modules_notes(&f.path)?, &[T3], &waiting(0)?)
+            .await?;
+        let outcome = f.executor.run(&modules, &BOTH, &waiting(0)?).await?;
+        assert_eq!(outcome.contracted, Some(pending), "{outcome:?}");
+    }
     Ok(())
 }
 
-/// The notes release's modules (the installed target after [`Fixture::upgrade`]).
-fn modules_notes(path: &common::ModulePath) -> Result<Vec<Module>> {
-    modules(path, true)
+/// An unreleased hold holds back the contract: the holds name the tenant (`ContractHeld`), never
+/// the behind rule as well.
+#[tokio::test]
+async fn a_held_tenant_behind_under_an_unreleased_hold_is_named_by_the_holds_alone() -> Result {
+    held_behind("ZN-M090", false, &Named::Held).await
+}
+
+/// A released hold holds back nothing: the tenant is named as behind, once.
+#[tokio::test]
+async fn a_held_tenant_behind_under_a_released_hold_is_named_as_behind_once() -> Result {
+    held_behind("ZN-M090", true, &Named::Behind).await
+}
+
+/// A hold for repeated numbers (`ZN-H819`) never holds back the contract, released or not: the
+/// tenant is named as behind, once.
+#[tokio::test]
+async fn a_held_tenant_behind_under_an_unreleased_numbers_hold_is_named_as_behind_once() -> Result {
+    held_behind("ZN-H819", false, &Named::Behind).await
+}
+
+#[tokio::test]
+async fn a_held_tenant_behind_under_a_released_numbers_hold_is_named_as_behind_once() -> Result {
+    held_behind("ZN-H819", true, &Named::Behind).await
 }
