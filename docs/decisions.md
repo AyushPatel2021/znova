@@ -22031,13 +22031,20 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   per record and a cut inside reads `"zn$m<k>"."d"` (the innermost money wins); charged one node and two fences
   (zn-engine's `ZN-E271` counts the same); a `Scale::Currency` cut outside one is `ZN-S360`. `Sum.mix: Option<Mix
   {term, owner}>` renders `CASE WHEN zn_money_mixed(<mixed>, <owner id>, <field>) = 0 THEN coalesce(sum(..), 0) END`
-  with `bool_and(term = owner) IS FALSE` into money and `count(DISTINCT term) > 1` into a decimal. `Insert.money`
+  with `bool_and(term = owner) IS FALSE` into money and `count(DISTINCT term) > 1` into a decimal, charged one node
+  more than the sum, plus the owner's currency read on the outer row at its inlined size, as zn-engine's `ZN-E271`
+  counts it (a unit test holds both at the node limit). `Insert.money`
   and `Update.money` are `Vec<Fit {column, currency, table, at}>` (a field, so every write path must decide):
   every written money value goes through `zn_money_fit` with the decimals of the currency the row holds after the
   write, and an update that writes a currency column re-fits each money column naming it that it leaves out, in the
   same `SET` list (no statement more; the computed ones are written by their formula and fitted, never re-fitted).
   `Adjust.currencies: Option<AdjustMix {owner, of}>` adds a third array, `$4::int8[]`, one currency per owner, and
-  writes `WHERE ("zn$d"."delta" <> 0 OR <mixed>)` so a zero delta in another currency still raises (O8). The decimals
+  writes `WHERE ("zn$d"."delta" <> 0 OR <mixed>)` so a zero delta in another currency still raises (O8); a caller
+  that finds two currencies among one owner's children refuses it itself (`ZN-H871`), so `of` holds one currency
+  per owner. `Recompute` and `Adjust` write money without `zn_money_fit`: their values fit by construction, since
+  `zn check` admits a money formula only with a result scale its currency keeps (`ZN-E471`, whose interim refusal
+  of a currency cut into money goes in MO2c) and the mix check refuses, in the same statement, a sum or a delta of
+  another currency, whose digits could differ. The decimals
   come from one writer, `money::decimals` (`tenant_id = $1` and the row's tenant, the currency's key), which MO4
   extends. The stored-values step's statement is `RecutPage` (`render::recut_page`, `Tx::recut`): one statement per
   page that reads the rows after a key in id order and locks them (`FOR NO KEY UPDATE`), re-cuts in the same

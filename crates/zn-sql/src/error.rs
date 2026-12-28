@@ -249,9 +249,12 @@ pub enum DbError {
     /// too big: retry shortly.
     AggregateBusy { tenant_share: bool, waited_ms: u64 },
     /// `ZN-S361`, `ZN-S362`, `ZN-S363` or `ZN-S365`: a money function refused a value in SQL
-    /// (docs/decisions.md 7.20 parts 4 and 5; [`crate::money::MoneyState`] says which): `at` is the
-    /// index the statement gave it (the [`crate::query::Fit`]'s or the computed column's), `row`
-    /// the owner a sum mixed for; each `None` when the function had none to give. Never a value.
+    /// (docs/decisions.md 7.20 parts 4 and 5; [`crate::money::MoneyState`] says which). `at` is the
+    /// index the statement gave the function, per state: `ZNM01`, and `ZNM03` or `ZNM04` raised by
+    /// `zn_money_fit`, carry the [`crate::query::Fit`]'s `at`; `ZNM02` carries the computed or set
+    /// column's index (an [`crate::query::Adjust`] sends 0); `ZNM03` or `ZNM04` raised by a cut
+    /// (`zn_money_d`, `zn_pow10`, `zn_unit10`) carry `None`, as they have no index to give. `row` is
+    /// the owner a sum mixed for (`ZNM02` only), else `None`. Never a value.
     Money {
         state: crate::money::MoneyState,
         at: Option<u16>,

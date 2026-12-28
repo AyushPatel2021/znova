@@ -1197,7 +1197,8 @@ pub struct RecutPage {
 
 /// What a [`RecutPage`] did: the last id it read (`None`: no row after `after`, the model is
 /// done), the rows it read, the rows it re-cut, and per fit (in the page's order) the values that do
-/// not fit and were kept.
+/// not fit and were kept. Fewer `rows` than the page's [`RecutPage::rows`] also means done: no row
+/// was left after `last`, so the caller needs no further, empty page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recut {
     pub last: Option<i64>,

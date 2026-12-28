@@ -275,9 +275,13 @@ fn measure(
         }
         Expr::Sum(x) => {
             budget.charge(ONE)?;
-            if x.mix.is_some() {
-                // The currency check beside the sum.
+            if let Some(mix) = &x.mix {
+                // The currency check beside the sum, and the target's currency it compares with,
+                // read in the outer row: substituted like the money's currency.
                 budget.charge(ONE)?;
+                if let Some(owner) = &mix.owner {
+                    budget.charge(inlined(owner, Stored::Exact)?.unwrap_or(ONE))?;
+                }
             }
             measure(&x.of, budget, inlined)?;
         }
