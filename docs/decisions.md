@@ -22879,7 +22879,7 @@ of the caller (part 10).
 - **In scope.** Text search over the `search` capability (the `matches` operator, its index, ranking), the launcher's
   search route (the search-provider API of `docs/design.md`), the vector store of the `embed` capability, the
   embedding consumer and its backfill, embedders (a provider entry, a model and a size), the `find` route and the AI
-  catalog's `find` tool, and the approximate index for large sets.
+  catalog's `find` tool, and the pre-scan for large sets.
 - **Out of scope, with where it goes.** An external search engine (rule 6 allows one only as a rebuildable projection;
   nothing measured asks for it); the text inside files (needs extraction in the isolated worker of 7.8, its own item);
   typo tolerance and similarity ranking of short names (pg_trgm, measured first, Not now); a model that reranks hits;
@@ -23014,10 +23014,13 @@ in memory (risk R1 below).
   apart from the wide `__embed` rows so that the scan reads only them: SE1 measured a narrow table with the same key
   (160 bytes a chunk at 768 dimensions against 2 KB); a covering `tenant_id`-led index that includes them is the other
   shape. SE6 measures both and fixes one, and its physical name is a contract change made first and alone. A sign
-  vector inside the `__embed` row would make the scan read the whole row and lose the gain.
-- **When.** A set whose `rows` passes `ZN_SEARCH_EXACT_ROWS` (50,000, SE1: the exact path at that size takes about
-  125 ms at 768 dimensions and 210 ms at 1,536) is searched by the pre-scan, decided per branch from the embedder
-  cache's `rows`.
+  vector inside the `__embed` row would make the scan read the whole row and lose the gain. A sign vector goes with
+  its `__embed` row: a composite foreign key `ON DELETE CASCADE` to it, or deleted in the same page as it (SE6 picks),
+  so a purge, an erasure (part 11), a revoked consent's cleanup and a retired embedder's cleanup (part 8) reach it.
+- **When.** A set whose `rows`, counted in 768-dimension equivalents as `ZN_FIND_INLINE_ROWS` is (a set's `rows` times
+  its size over 768), passes `ZN_SEARCH_EXACT_ROWS` (50,000, SE1: the exact path at that size takes 105 to 125 ms, for
+  50,000 chunks of 768 or 25,000 of 1,536) is searched by the pre-scan, decided per branch from the embedder cache's
+  `rows`, so no set stays on the exact path above the inline bound only because its vectors are large.
 - **The statement**, one per search as the exact path: the tenant's sign vectors in the primary key range, under the
   caller's scope, the path list and the grant and consent condition (part 5), so the candidates are readable chunks
   only; the best `ZN_SEARCH_PRESCAN_CANDIDATES` (400) by Hamming distance (`<~>`) against the query's sign vector,
@@ -23025,11 +23028,21 @@ in memory (risk R1 below).
   ordered by `(distance, id)` with the same keyset cursor; `limit + 1`. The answer says `exact: false`.
 - **Measured** (SE1, 300,000 clustered chunks of 768 dimensions, 50 queries): recall at 10 against exact of 0.775 with
   100 candidates and 1.000 with 400 or 1,000, in 141 ms (exact: 750 ms in memory, 9 s from disk); the sign scan alone
-  over 1,000,000 chunks in 390 ms. A request's pre-scanned chunks over all its branches are bounded by
+  over 1,000,000 chunks in 390 ms (the scan only: SE6 measures the whole statement, the scan, the join to the records
+  under scope and the rerank, and sets the final budget of part 13 from it). A request's pre-scanned chunks over all its
+  branches are bounded by
   `ZN_FIND_PRESCAN_ROWS` (1,000,000, counted in 768-dimension equivalents as `ZN_FIND_INLINE_ROWS` is); past it the
   find runs as the caller's job (part 10).
-- **Completeness** (rule 18). A pre-scanned page may miss a near record whose sign vector ranked outside the
-  candidates; it is never presented as exact, and `exact: true` runs the exact path whatever the set's size (below).
+- **Completeness** (rule 18: data is never capped). A pre-scanned page may miss a near record whose sign vector ranked
+  outside the candidates; it is never presented as exact. Paging never stops at the candidates: when a round's
+  candidates are used up, the next page takes a next round, keyed past the last candidate's (Hamming distance, chunk
+  key): one tenant-led scan that takes the next `ZN_SEARCH_PRESCAN_CANDIDATES` by Hamming distance after that key, then
+  the exact rerank, the cursor holding both keys. Answers past the first round say `exact: false`, and `more: false` is
+  never sent while chunks of the set remain unscanned.
+- **`exact: true`** on any search runs the exact path whatever the set's size, as an exact count is always reachable
+  beside a capped one; it is paged the same way and runs on the scanners' lane with its fair share, inline while its
+  sets together hold at most `ZN_FIND_INLINE_ROWS` 768-dimension equivalents and as a job of the caller past that (part
+  10), so its size never meets the lane's statement timeout as a refusal.
 
 **HNSW, recorded and not built** (SE1). The bullets below apply only if a one-tenant HNSW index is ever built, after
 the owner grants the exception below. SE1's numbers for that case: `ZN_SEARCH_ANN_EF` 200 (recall at 10 of 0.984 on
@@ -23064,10 +23077,7 @@ bounded per run.
   `NOT VALID` and validated on the default so the attach skips its scan, then the attach and the check dropped),
   designed here and built only then.
 - **Completeness** (rule 18: data is never capped). An approximate page may miss a near record (recall below 1); it is
-  never presented as exact. `exact: true` on any search runs the exact path whatever the set's size, as an exact count
-  is always reachable beside a capped one; it is paged the same way and runs on the scanners' lane with its fair share,
-  inline while its sets together hold at most `ZN_FIND_INLINE_ROWS` chunks and as a job of the caller past that (part
-  10), so its size never meets the lane's statement timeout as a refusal.
+  never presented as exact. `exact: true` works as for the pre-scan (above).
   When an approximate scan stops at `hnsw.max_scan_tuples` with less than a page, the answer is not cut: it continues
   on the exact path from the last `(distance, id)` and says `exact: false` for the page, since earlier pages may have
   skipped a nearer record.
@@ -23182,7 +23192,7 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
   words, reading `window / frequency` rows (cheap for a common word), or takes the GIN bitmap, which fetches the row
   of every match past the start before the top-N on `id` (cheap for a rare one); then one rank per row of the window.
   The worst case is a word in 2 to 5% of the rows: a 10,000-row window took 384 ms there and a 2,000-row window 44 ms
-  (a word in every row: 17 ms and 5 ms; full rank of 1,000,000 matches: 1.9 s). Hence 2,000. With one window (at most
+  (a word in every row: 19 ms and 5 ms; full rank of 1,000,000 matches: 1.9 s). Hence 2,000. With one window (at most
   `ZN_SEARCH_RANK_ROWS` matches) the
   order is the exact rank order; with more the answer says `ranked: windows`, and `rank_exact: true` ranks every
   match as one order, as an exact count is reachable beside a capped one: inline while the capped count of matches
@@ -23273,10 +23283,12 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
   what is there and says `filling: true`.
 - **Changing the embedder.** A new embedder builds beside the active one (both kept current by the consumer, the new
   one's backfill running); queries stay on the active one; when every set of the new one is `ready`, one transaction
-  makes it `active` and the old one `retired`; a job deletes the retired chunks in pages, starting no sooner than
+  makes it `active` and the old one `retired`; a job deletes the retired chunks and their sign vectors in pages,
+  starting no sooner than
   `ZN_EMBED_CACHE_TTL_MS` after the switch (a process still serving the old embedder from its cache within that time
   finds its rows whole), then its sets and failed paths, and the embedder row last; `zn maintain` drops its
-  approximate indexes. Reason: vectors of two models cannot be compared, so a switch in place would make search wrong
+  approximate indexes (if HNSW is ever built). Reason: vectors of two models cannot be compared, so a switch in place
+  would make search wrong
   until the rebuild ends.
 - **Deletes, trash and restores.** A purge cascades to the chunks; a trashed record keeps its chunks, hidden by the
   scope's trash filter (the 7.13 amendment, part 1); an erasure deletes them (part 11).
@@ -23365,7 +23377,8 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
 **11. Erasure, retention, restore and moves.**
 
 - **Erasure** (7.11's `REACH`, `Excluded`): the reached records' rows in each `__embed` table are deleted in the
-  erasure's page, and so are rows whose `via` is a reached record; the consumer rebuilds them from the erased record.
+  erasure's page, and so are rows whose `via` is a reached record, with their sign vectors (part 4); the consumer
+  rebuilds them from the erased record.
   The text indexes are on the record's own columns, so they follow the erasure with no step of their own. The query
   cache holds what a person typed, not record values, and expires by its time bound; `zn_search_result` and
   `zn_embed_failed` hold ids and scores or codes only, never a value.
@@ -23380,7 +23393,8 @@ continues in the next): `ZN_SEARCH_QUERY_BYTES` 1,024 (64 to 16,384), `ZN_SEARCH
 20,000 (1,000 to 10,000,000, at least `ZN_SEARCH_RANK_ROWS`; SE1: a full rank of 5,400 matches took 16 ms and of
 53,000 770 ms), `ZN_FIND_INLINE_ROWS` 100,000 (1,000 to 100,000,000, 768-dimension equivalents),
 `ZN_SEARCH_JOB_HITS` 1,000 (10 to 100,000), `ZN_SEARCH_RESULT_KEEP_S` 3,600 (60 to 86,400),
-`ZN_SEARCH_EXACT_ROWS` 50,000 (1,000 to 10,000,000, at most `ZN_FIND_INLINE_ROWS`), `ZN_SEARCH_PRESCAN_CANDIDATES` 400
+`ZN_SEARCH_EXACT_ROWS` 50,000 (1,000 to 10,000,000, 768-dimension equivalents, at most `ZN_FIND_INLINE_ROWS`),
+`ZN_SEARCH_PRESCAN_CANDIDATES` 400
 (10 to 10,000, more than `ZN_FIND_PAGE_MAX`), `ZN_FIND_PRESCAN_ROWS` 1,000,000 (10,000 to 1,000,000,000,
 768-dimension equivalents), only if HNSW is ever built (part 4): `ZN_SEARCH_ANN_EF` 200 (10 to 1,000),
 `ZN_SEARCH_ANN_MAX_TUPLES` 20,000 (1,000 to 1,000,000) and `ZN_SEARCH_ANN_INDEXES` 64 (1 to 256),
@@ -23423,7 +23437,8 @@ above or below):
   1,000,000-row model (part 6), re-measured on CI-like load once the stored words are built, since SE1 ran at load 8;
   a record search with `matches` and `rank` at one full window 100 ms (SE1's worst: 44 ms); an inline `find` at
   `ZN_FIND_INLINE_ROWS` 300 ms (SE1: 249 ms in memory); a pre-scanned `find` at `ZN_FIND_PRESCAN_ROWS` 500 ms (SE1:
-  the scan alone 390 ms at load 10).
+  the scan alone 390 ms at load 10), a placeholder SE6 replaces from the whole statement measured (the scan, the join
+  to the records under scope and the rerank).
 - AI calls are counted at the stub provider; sandbox calls: none.
 
 **14. Metrics** (rule 20; never a tenant, model or query label): `zn_search_requests_total{route,outcome}`,
