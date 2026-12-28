@@ -1152,4 +1152,4 @@ fn refit(w: &mut Writer, q: &Update, kinds: &[Option<Kind>]) -> Result<(), Rende
 
 // Appended: delete jobs inside a read, the hiding term, the `ZN-H446` probe and the overlay (#833).
 mod cascade;
-pub use cascade::overlay_select;
+pub use cascade::{overlay_select, reliance};

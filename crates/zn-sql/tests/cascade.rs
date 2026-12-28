@@ -13,7 +13,8 @@
 //!    buffers bounded the same at 100 rows and at 100,000 (one index level at most); the overlay
 //!    read joins its value row by all four key columns;
 //! 5. an overlaid `numeric(p,s)` reads back at its column's scale;
-//! 6. both gates read the jobs by the partial index of live jobs, `zn_cascade__live__ix`.
+//! 6. both gates read the jobs by the partial index of live jobs, `zn_cascade__live__ix`;
+//! 7. the reliance read (#833 step 4) flags only the rows a job in the phase holds, with that job.
 mod common;
 
 use std::error::Error;
@@ -25,8 +26,8 @@ use zn_sql::cascade::{encode, vals};
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{AppRole, ColumnType};
 use zn_sql::query::{
-    CascadeTerm, Cond, Dir, Jobs, NotRelied, OrderBy, Overlay, OverlaySelect, Select, Statement,
-    TenantId, Update, Value, Without,
+    CascadeTerm, Cond, Dir, Jobs, NotRelied, OrderBy, Overlay, OverlaySelect, Reliance, Select,
+    Statement, TenantId, Update, Value, Without,
 };
 use zn_testkit::{Budget, TestDb, measure};
 
@@ -694,5 +695,131 @@ async fn both_gates_read_the_partial_index_of_live_jobs() -> Result {
         let (gate, _) = node(&plan, "zn_cascade", "zn$g").ok_or(text.clone())?;
         assert!(gate.contains("zn_cascade__live__ix"), "{name}: {text}");
     }
+    Ok(())
+}
+
+// ── which rows a job relies on (#833 step 4) ──
+
+/// The reliance read of the orders `ids` of `tenant`, as the job `own_job` or outside one.
+fn reliance(tenant: i64, ids: &[i64], own_job: Option<i64>, filter: Cond) -> Reliance {
+    Reliance {
+        tenant: TenantId(tenant),
+        from: table("zt_order", "t0"),
+        columns: vec![col("t0", "total")],
+        ids: ids.to_vec(),
+        own_job,
+        filter,
+    }
+}
+
+/// `tx.reliance` of `r` in a transaction of its tenant, in one statement (none for no ids): each
+/// row's id and job, after checking it read the total.
+async fn relied_on(db: &zn_sql::Db, r: &Reliance) -> Result<Vec<(i64, Option<i64>)>> {
+    let tx = db.begin(r.tenant).await?;
+    let (rows, sent) = measure(tx.reliance(r)).await;
+    tx.rollback().await?;
+    let statements = u64::from(!r.ids.is_empty());
+    Budget {
+        statements,
+        round_trips: statements,
+    }
+    .check("a reliance read", sent)?;
+    rows?
+        .into_iter()
+        .map(|row| {
+            if row.values == [Some(Value::Decimal("1.0000".to_owned()))] {
+                Ok((row.id, row.job))
+            } else {
+                Err(format!("{row:?}").into())
+            }
+        })
+        .collect()
+}
+
+/// The reliance read flags the rows a job in the phase holds a value of, with that job, and no
+/// other: not a walking or done job's, not the asking job's own, never another tenant's; the
+/// filter and the ids bound the rows answered; one statement, none for no ids; and its probe reads
+/// the value table's primary key by its prefix, as the `ZN-H446` probe does.
+#[tokio::test]
+async fn the_reliance_read_flags_only_the_rows_a_job_in_the_phase_holds() -> Result {
+    let (t, owner) = migrated().await?;
+    owner
+        .script(
+            "INSERT INTO zt_order (tenant_id, total) SELECT 1, 1 FROM generate_series(1, 5); \
+             INSERT INTO zt_order (tenant_id, total) VALUES (2, 1);",
+        )
+        .await?;
+    // Job 1 checking (values on orders 2 and 3), job 2 walking (order 4), job 3 done (order 5),
+    // job 4 tenant 2's, checking (order 6).
+    owner
+        .script(
+            &[
+                job(1, "zt_order", "checking"),
+                job(1, "zt_order", "walking"),
+                job(1, "zt_order", "done"),
+                job(2, "zt_order", "checking"),
+                value(1, "zt_order", 2, 1, "{}"),
+                value(1, "zt_order", 3, 1, "{}"),
+                value(1, "zt_order", 4, 2, "{}"),
+                value(1, "zt_order", 5, 3, "{}"),
+                value(2, "zt_order", 6, 4, "{}"),
+            ]
+            .concat(),
+        )
+        .await?;
+    let db = t.db();
+    let all = [1, 2, 3, 4, 5, 6];
+    let flagged = [(1, None), (2, Some(1)), (3, Some(1)), (4, None), (5, None)];
+    assert_eq!(
+        relied_on(db, &reliance(1, &all, None, Cond::True)).await?,
+        flagged,
+        "tenant 2's order 6 is not tenant 1's"
+    );
+    assert_eq!(
+        relied_on(db, &reliance(1, &all, Some(1), Cond::True)).await?,
+        [(1, None), (2, None), (3, None), (4, None), (5, None)],
+        "the asking job's own values never count"
+    );
+    let not_three = Cond::In {
+        col: col("t0", "id"),
+        values: vec![Value::Int(3)],
+        negated: true,
+    };
+    assert_eq!(
+        relied_on(db, &reliance(1, &[2, 3], None, not_three)).await?,
+        [(2, Some(1))]
+    );
+    for state in ["deleting", "blocked"] {
+        owner.script(&set_state(1, state)).await?;
+        assert_eq!(
+            relied_on(db, &reliance(1, &all, None, Cond::True)).await?,
+            flagged,
+            "{state}"
+        );
+    }
+    owner.script(&set_state(1, "done")).await?;
+    assert_eq!(
+        relied_on(db, &reliance(1, &[2, 3], None, Cond::True)).await?,
+        [(2, None), (3, None)]
+    );
+    assert_eq!(
+        relied_on(db, &reliance(1, &[], None, Cond::True)).await?,
+        []
+    );
+    assert_eq!(
+        relied_on(db, &reliance(2, &all, None, Cond::True)).await?,
+        [(6, Some(4))]
+    );
+    // The probe reads the value table's primary key by its prefix (the gate open: job 4 is
+    // tenant 2's, so open tenant 1's again).
+    owner.script(&set_state(1, "checking")).await?;
+    let c = raw(t.app_url(), 1).await?;
+    let sql = inline(&zn_sql::render::reliance(&reliance(
+        1,
+        &[2],
+        None,
+        Cond::True,
+    ))?)?;
+    assert!(probe_buffers(&c, &sql).await? <= 8);
     Ok(())
 }
