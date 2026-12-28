@@ -388,6 +388,33 @@ impl Migrator {
     }
 }
 
+// ── the key of the target each release was recorded for | #849 ──
+
+/// The column of `zn_schema_release` holding the key of the target its run moved tenants to
+/// (`zn_install::sync::key`, the key `zn_tenant_sync` rows hold): a tenant whose row holds it has
+/// finished every data step of that release's target, whenever it did (docs/decisions.md 5 "A
+/// contract waits for every tenant of its release"). Null for a release recorded before it.
+pub const RELEASE_SYNC_COLUMN: &str = "sync_sha256";
+
+/// The op adding [`RELEASE_SYNC_COLUMN`] to `zn_schema_release`: nullable `text` with no default,
+/// so the add is metadata only (no rewrite, no backfill) and every release recorded before it reads
+/// as one whose key is unknown. The install executor's framework migration list holds it
+/// (`install-0009-release-sync`).
+///
+/// # Errors
+/// Never in practice: the names are fixed and valid.
+pub fn release_sync_column() -> Result<Vec<DdlOp>, IdentError> {
+    Ok(vec![DdlOp::AddColumn {
+        table: Ident::new(RELEASE_TABLE)?,
+        column: ddl::Column {
+            name: Ident::new(RELEASE_SYNC_COLUMN)?,
+            ty: ColumnType::Text,
+            not_null: false,
+            default: None,
+        },
+    }])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

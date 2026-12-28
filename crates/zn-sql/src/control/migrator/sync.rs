@@ -8,7 +8,10 @@
 //! only after a tenant's data half finished (for all of a run's finished tenants at once), so a
 //! tenant a run stopped part way, held or never reached has no row and runs again. Anything else
 //! that writes a tenant's install state (a restore or move of the tenant, a repair by hand, the
-//! tenant's deletion) deletes its row with [`Migrator::forget_synced`]. A control table like
+//! tenant's deletion) deletes its row with [`Migrator::forget_synced`]. A tenant held for repeated
+//! numbers is the one row whose key is no target's ([`HELD_NUMBERS_KEY`]): written over its key when
+//! its numbers are found repeating, and with a fresh time once a walk moved its data, so every run
+//! visits it and a contract knows whether it moved since the release. A control table like
 //! `zn_schema_release`: no row-level security, `REVOKE ALL FROM PUBLIC`, written by the owner only
 //! (the control role reads it for a start's schema check), never reached by the application role (the server's start refuses an application role that
 //! reaches it, `ZN-H434`); it holds tenant ids and keys, never row data.
@@ -24,9 +27,17 @@ use crate::query::{TenantId, Value};
 
 /// `zn_tenant_sync (tenant_id, sync_sha256, synced_at)`: the target each tenant last finished.
 pub const SYNC_TABLE: &str = "zn_tenant_sync";
-/// The most tenants one statement of [`Migrator::synced_among`], [`Migrator::forget_synced`] or
-/// [`Migrator::mark_synced`] names; more are sent a page at a time, never refused.
+/// The most tenants one statement of [`Migrator::synced_among`], [`Migrator::forget_synced`],
+/// [`Migrator::mark_synced`] or [`Migrator::hold_synced`] names; more are sent a page at a time, never
+/// refused.
 pub const SYNC_PAGE: usize = 10_000;
+/// The key of a tenant held for repeated numbers (`ZN-H819`, docs/decisions.md 7.17 part 4 (2) and
+/// section 5 "A contract waits for every tenant of its release"): never a SHA-256 hex digest (not 64
+/// hexadecimal characters), so it matches no run's key and no release's. A run that finds a tenant's
+/// numbers repeating writes it over the tenant's key ([`Migrator::hold_synced`]), and the walk that moves such a tenant while the numbered indexes are
+/// unbuilt records it with this key ([`Migrator::mark_synced`]): every later run visits the tenant,
+/// and a contract still knows whether its data moved since the release.
+pub const HELD_NUMBERS_KEY: &str = "held:numbers";
 
 /// The tenants among `$2` (a JSON array of ids) whose row holds key `$1`.
 const SYNCED_AMONG: &str = "SELECT \"tenant_id\" FROM \"zn_tenant_sync\" \
@@ -34,6 +45,11 @@ const SYNCED_AMONG: &str = "SELECT \"tenant_id\" FROM \"zn_tenant_sync\" \
      AND \"tenant_id\" IN (SELECT jsonb_array_elements_text($2::jsonb)::int8)";
 /// Deletes the rows of the tenants among `$1` (a JSON array of ids).
 const FORGET: &str = "DELETE FROM \"zn_tenant_sync\" \
+     WHERE \"tenant_id\" IN (SELECT jsonb_array_elements_text($1::jsonb)::int8)";
+/// Writes key `$2` over the rows of the tenants among `$1` (a JSON array of ids): the time kept, but
+/// for a row that held key `$3` (the run's), stamped now.
+const HOLD: &str = "UPDATE \"zn_tenant_sync\" SET \"sync_sha256\" = $2::text, \
+     \"synced_at\" = CASE WHEN \"sync_sha256\" = $3::text THEN now() ELSE \"synced_at\" END \
      WHERE \"tenant_id\" IN (SELECT jsonb_array_elements_text($1::jsonb)::int8)";
 /// Records that the tenants among `$1` (a JSON array of ids) finished the target of key `$2`.
 const MARK: &str = "INSERT INTO \"zn_tenant_sync\" (\"tenant_id\", \"sync_sha256\") \
@@ -133,6 +149,27 @@ impl Migrator {
         }
         Ok(())
     }
+
+    /// Writes [`HELD_NUMBERS_KEY`] over the rows of `tenants` (a tenant with no row keeps none):
+    /// one statement per [`SYNC_PAGE`] tenants, none for no tenant. So no later run skips them. Each
+    /// keeps when its data last finished, so a contract still reads it as behind a release it has
+    /// not moved under until a walk moves it, but for a row that held `current`, the key of the
+    /// calling run: that tenant finished the run's very target, so it is stamped now, as up to date
+    /// as the release the run records with that key (docs/decisions.md 7.17 part 4 (2)).
+    ///
+    /// # Errors
+    /// `ZN-S321`.
+    pub async fn hold_synced(&self, tenants: &[TenantId], current: &str) -> Result<(), DbError> {
+        for page in tenants.chunks(SYNC_PAGE) {
+            let params = vec![
+                ids(page),
+                Value::Text(HELD_NUMBERS_KEY.to_owned()),
+                Value::Text(current.to_owned()),
+            ];
+            execute(&self.client, &stmt(HOLD, params)).await?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -163,6 +200,18 @@ mod tests {
             "COMMENT ON TABLE \"zn_tenant_sync\" IS 'znova control table'"
         );
         assert!(statements.iter().all(|s| !s.contains("GRANT")));
+    }
+
+    #[test]
+    fn the_held_key_can_never_be_a_sha256_hex_digest() {
+        let digest = |k: &str| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit());
+        assert!(!digest(HELD_NUMBERS_KEY), "{HELD_NUMBERS_KEY}");
+        assert!(digest(&"ab".repeat(32)), "the predicate itself");
+        assert!(HOLD.starts_with("UPDATE \"zn_tenant_sync\" SET \"sync_sha256\""));
+        assert!(
+            HOLD.contains("CASE WHEN \"sync_sha256\" = $3::text THEN now() ELSE \"synced_at\" END"),
+            "the time is kept but for the run's own key: {HOLD}"
+        );
     }
 
     #[test]
