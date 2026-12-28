@@ -62,6 +62,11 @@ pub enum RenderError {
     /// [`crate::query::Expr::Money`], which gives them (docs/decisions.md 7.20 part 5). Never
     /// reached after a clean `zn check`.
     NoDecimals,
+    /// `ZN-S398`: a delete job's overlay read ([`crate::query::OverlaySelect`]) or term
+    /// ([`crate::query::CascadeTerm`]) asked out of shape (`why` says how: no column, a column
+    /// twice, a key column, a type the overlay cannot hold, a column the select does not read, a
+    /// filter or order on an overlaid column, a job id below 1, a term naming nothing).
+    Overlay(&'static str),
 }
 
 impl RenderError {
@@ -86,6 +91,7 @@ impl RenderError {
             Self::WrongMethod(_) => "ZN-S315",
             Self::Sequence(_) => "ZN-S350",
             Self::NoDecimals => "ZN-S360",
+            Self::Overlay(_) => "ZN-S398",
         }
     }
 }
@@ -129,6 +135,7 @@ impl fmt::Display for RenderError {
             Self::NoDecimals => f.write_str(
                 "a formula cuts to the currency's decimals outside the money node that reads them",
             ),
+            Self::Overlay(why) => write!(f, "a delete job's overlay or term is malformed: {why}"),
         }
     }
 }

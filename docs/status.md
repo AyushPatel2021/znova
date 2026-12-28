@@ -126,7 +126,11 @@ Cascade part 3b step 1 (#833; decisions 2.2 "The install's own references"): the
 loads check the references their logic sets against records a delete job is deleting and pass the tenant over on a
 hit, a held tenant excepted (`crates/zn-install/tests/cascade_refs.rs`). Step 1b: the schema half's one edge key
 hold is proven to span only the foreign key stage (decisions 5 "The install waits for delete jobs"), with the walk's
-poll and the contract lock's waits counted; steps 2 to 7 follow the part 3b plan.
+poll and the contract lock's waits counted. Step 2 (zn-sql, inert, nothing calls it yet; decisions 2.2 "The query
+model of the delete job"): `Cond::Cascade` with the hiding term `Without` and the `ZN-H446` probe `NotRelied`, the
+overlay read `OverlaySelect` (`ZN-S398` out of shape) and `zn_sql::cascade::encode`, each probe one index probe per row
+(`crates/zn-sql/tests/cascade.rs`, beside 100,000 value rows);
+steps 3 to 7 follow the part 3b plan.
 Money and languages, the contract (MO0, #428; decisions 7.20): `capabilities.currency`, `scale: "currency"`
 (`FormulaScale`, `ResultScale::Currency`), `principal.language` and a module's source `language` in the manifest,
 the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E479` (`check/money.rs`,
