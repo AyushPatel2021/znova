@@ -14,7 +14,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 2.1 Module logic engine: QuickJS runtime, tiers, call shape, deadlines, frozen realm, runtime cache, formulas, limits.
   - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify; deletes too big for one request (the delete jobs' tables, the checks for records being deleted), caller checks (a write-time test against the caller's context).
   - 2.3 Jobs and schedules: `zn-jobs`, leases, effect jobs, fairness, external calls in a business flow, writes in runs.
-- 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys.
+- 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys, the answer of a delete that starts a job.
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the discussion's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
@@ -4663,6 +4663,21 @@ only wake a worker sooner.
     bounded by its ids); the capped count of 10,001 5.5 ms trusted against 8.8 ms closed, the closed one
     filtering from the tenant's first row. Failing closed therefore costs a search page nothing measurable
     and its count up to the rows before the cursor, only while no fresh view is held.
+- **The answer of a delete that starts a job** (contract (part 3c PR A); built in PRs D and E; 2026-12-28, #877). A
+  delete too big for one request (2.2 "Deletes too big for one request") becomes a delete job, so its answer says
+  which of the two happened, in one shape for every channel through `zn-server`:
+  - `DELETE /api/v1/models/{model}/records/{id}` answers `204` with no body when the walk deleted every row inline,
+    or `202 {"job": <id>}` with `Location: /api/v1/jobs/<id>` when it started a job (nothing deleted yet; the job's
+    route says how far it got). The job id is a JSON number, like a record id.
+  - An action, and every other write set with an answer, carries `jobs: [{"kind": "delete", "model", "ids", "job"}]`
+    when its write set started one: `model` the root model, `ids` the roots that job deletes. Those ids are then
+    not in `deleted`, which lists only what the request itself deleted. `jobs` is left out when no job started,
+    like `deferred`.
+  - A replay with the same request key ("Request keys" above) answers the same status, body and `Location`: a
+    retry of a delete that started a job gets the same `202` and the same job, never a second job.
+  - The 7.13 trash answer (`200 {"trash"}`) joins the same set of answers when part DP4 builds it.
+  - The client types are `@znova/sdk/api`'s `JobId`, `JobStarted`, `StartedJob` and `ActionAnswer.jobs`; the jobs
+    route's own answer gets its types when that route is built, read from what it sends.
 
 ### 3.1 Import and export: design (2026-12-21, lead under autopilot; built in its own pull requests)
 

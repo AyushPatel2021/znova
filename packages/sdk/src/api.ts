@@ -11,6 +11,10 @@
 //
 // No read is refused or cut for its size: a page that came back full, or that the answer budget ended
 // early, carries `next`; every related list cut is named in `more` with the cursor that continues it.
+//
+// No delete is refused for its size either: one too big for one request starts a delete job, answered as
+// `202 {"job"}` with `Location: /api/v1/jobs/<id>` (decisions section 3 "The answer of a delete that starts a
+// job"); an action whose write set started one names it in `jobs`.
 
 import type { FilterJson } from "./filter.ts";
 import type { Json } from "./manifest.ts";
@@ -224,9 +228,11 @@ export interface ActionAnswer {
   readonly updated: readonly WrittenRecord[];
   readonly deleted: readonly WrittenRecord[];
   readonly messages: readonly string[];
+  /** The delete jobs the write set started; their ids are not in `deleted`. Present only when one started. */
+  readonly jobs?: readonly StartedJob[];
 }
 
-/** Every record route under `/api/v1`, with what it takes and answers (`null`: no body; delete and password answer `204`). */
+/** Every record route under `/api/v1`, with what it takes and answers (`null`: no body; password answers `204`, delete `204` or `202` with a job). */
 export interface RecordRoutes {
   "POST /models/{model}/search": { readonly request: SearchRequest; readonly answer: Page };
   "POST /models/{model}/read": { readonly request: ReadRequest; readonly answer: Page };
@@ -235,8 +241,29 @@ export interface RecordRoutes {
   "POST /models/{model}/records": { readonly request: CreateRequest; readonly answer: WriteAnswer };
   "GET /models/{model}/records/{id}": { readonly request: null; readonly answer: RecordAnswer };
   "PATCH /models/{model}/records/{id}": { readonly request: UpdateRequest; readonly answer: WriteAnswer };
-  "DELETE /models/{model}/records/{id}": { readonly request: null; readonly answer: null };
+  "DELETE /models/{model}/records/{id}": { readonly request: null; readonly answer: null | JobStarted };
   "POST /models/{model}/records/{id}/related/{field}": { readonly request: RelatedRequest; readonly answer: RelatedAnswer };
   "POST /models/{model}/records/{id}/password": { readonly request: PasswordRequest; readonly answer: null };
   "POST /models/{model}/actions/{name}": { readonly request: ActionRequest; readonly answer: ActionAnswer };
+}
+
+// ── Delete jobs: the answer of a delete too big for one request (decisions section 3, #877) ──
+
+/** A delete job's id: a JSON number on the wire, like `RecordId`. */
+export type JobId = number;
+
+/**
+ * The `202` answer of a delete that started a job: nothing is deleted yet, and the answer's `Location` header is
+ * `/api/v1/jobs/<job>`. A replay with the same request key answers the same job.
+ */
+export interface JobStarted {
+  readonly job: JobId;
+}
+
+/** A delete job an action's write set started: `model` its root model, `ids` the roots it deletes. */
+export interface StartedJob {
+  readonly kind: "delete";
+  readonly model: string;
+  readonly ids: readonly RecordId[];
+  readonly job: JobId;
 }
