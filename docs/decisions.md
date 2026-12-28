@@ -20332,6 +20332,32 @@ counts, the measured contention, the names of the functions and settings it adde
   moved, changed or riskier step, the build kept, another approval or none do not), `zn-sql/tests/control.rs` (the
   mark: once, again with the same hash writing nothing, refused over another hash or release with nothing
   changed).
+- #557 (draw metrics and benches; builder under autopilot, 2026-12-28). `Numbered.kind` (`zn_sql::sequence::Kind`,
+  `Gapless` or `Fast`, filled by the registry from the declaration) landed here, the first of #557, SQ2 and SQ4a to
+  start. The draw statement answers two columns more after `numbered`: `gapless` and `fast`, the numbers it gave per
+  kind (the rows of its `r{i}` of that kind: records still due, each numbered once the verdicts passed; a record with
+  two numbered fields counts once in `numbered` and twice here), as scalar counts over CTEs it already runs: still
+  one statement, no join, every statement and round trip budget unchanged. `zn_sql::sequence::drawn` decodes the
+  answer into `Drawn`; `Tx::draw` still answers the records numbered. zn-server's `SequenceMeter` (in
+  `records/sequence.rs`, read by the metrics source `Sequences`) counts `zn_sequence_draws_total{kind}` (`gapless`,
+  `fast`) and `zn_sequence_refused_total{reason}`: `explicit` (`ZN-H810`), `immutable` (`ZN-H811`), `series`
+  (`ZN-H812`, the draw's three series rules included), `held` (`ZN-H816`, 0 until SQ4a answers it) and `exhausted`
+  (`ZN-S351`), every label value always present, no tenant, model, field or series label. When: on the request
+  routes `key::commit` reads the draw's answer back from the wave that carries `COMMIT` (`committed` keeps the
+  answer of the draw's item) and counts only once that wave returned, so a rolled-back or unknown commit counts
+  nothing; it returns `Option<Drawn>` for SQ2's spare. A schedule page counts its draw once `draw_now` sent it,
+  before its job commits in zn-jobs (a job failing after its draw has counted numbers that rolled back: rare, and
+  said in the help text). Refusals are counted by answer code at the sites that answer them (the update route's
+  parse, the update guard, the explicit check, the commit's draw, `draw_now`), so SQ4a's held answer and an SQ2
+  refill mapped through `draw_error` count with no new wiring; zn-install's shipped draws and refusals are not
+  counted (no server process; its run report says them). Benches (rule 20): `zn-sql/sequence_draw` (the render of
+  one confirm's draw), `zn-sql/sequence_draw_page` (a create of 1,000 records with a fast and a gapless field and 10
+  kept numbers, 100 iterations, apart so its band never hides the one-record render) and `zn-sql/sequence_format`
+  (the widest format through `probe`, four scope values, a daily reset). Tests: zn-sql `tests/sequence.rs` (five
+  records over two kinds answer 5, 3 and 2; one record drawing both fields 1, 1 and 1; a `when` draw counts only
+  the records it numbers; a draw that only keeps counts none), zn-server `tests/sequence.rs` (each reason counted
+  once by the route that answers it, a confirm's draws counted, a commit refused after its draw counting nothing, a
+  fast create counted as fast, a schedule page's draw), `tests/observe.rs` (every series present, no other label).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
@@ -26492,7 +26518,9 @@ measurement asks for one).
     they sent), each pool's answer memory (`zn_fair_*{pool="answers_requests|answers_jobs"}`) and
     scanners dropped mid-answer (`zn_db_cut_drops_total{pool,lane}`; C5b), answers written
     longer than counted (`zn_answer_undercounted_total`, never expected; C5b), the write path's runs
-    (`zn_write_runs_total{outcome}`, `zn_write_run_ops_alone_total`; 2.3 "Writes in runs"), the job
+    (`zn_write_runs_total{outcome}`, `zn_write_run_ops_alone_total`; 2.3 "Writes in runs"), the sequence
+    draws and refusals (`zn_sequence_draws_total{kind}`, `zn_sequence_refused_total{reason}`; 7.17 part
+    7), the job
     worker's job and effect slots, the tenant cache and holds, the log queue, the process, the per-channel
     statement counters, the build. Known gaps (sources written, nothing to
     read yet): `EgressShares` (`Egress::stats`: shares, failed names, breakers) waits for the server's
