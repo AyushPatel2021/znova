@@ -132,7 +132,7 @@ fn grouped_in(
             records_lateral(&mut w, &q.records, &outer, "zn$r", scoped)?;
             w.sql.split_off(mark)
         }
-        KeyPath::Scan { rows } => {
+        KeyPath::Scan { rows, .. } => {
             records_split(&mut w, &q.records, scoped, rows)?;
             w.sql.split_off(mark)
         }

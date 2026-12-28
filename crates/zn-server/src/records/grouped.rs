@@ -32,7 +32,7 @@ use zn_engine::registry::{Model, ModelRef};
 use zn_sql::DbError;
 use zn_sql::db::Sent;
 use zn_sql::keyset;
-use zn_sql::query::{Agg, Aggregate, Col, Cond, Dir, GroupedRead, KeyPath, OrderBy, Select};
+use zn_sql::query::{Agg, Aggregate, Col, Cond, Dir, GroupedRead, KeyPath, OrderBy, Select, Walk};
 
 use super::cursor::Keys;
 use super::fields::{Defaults, Selection, select};
@@ -332,7 +332,10 @@ fn key_path(model: &Model, group_by: &[Col], scan_rows: u32) -> KeyPath {
     if model.groups_by_index(&columns) {
         KeyPath::Index
     } else {
-        KeyPath::Scan { rows: scan_rows }
+        KeyPath::Scan {
+            rows: scan_rows,
+            walk: Walk::Laterals,
+        }
     }
 }
 

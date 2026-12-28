@@ -20,7 +20,7 @@ use tokio_postgres::types::{ToSql, Type};
 use zn_sql::db::{GroupedRows, MIN_ANSWER_BYTES, Sent, Trust};
 use zn_sql::query::{
     Agg, Aggregate, CmpOp, Cond, Dir, GroupRecords, GroupedRead, KeyPath, OrderBy, RefJoin,
-    Statement, TenantId, Value,
+    Statement, TenantId, Value, Walk,
 };
 use zn_sql::render::scoped_grouped_read;
 use zn_sql::{Db, DbConfig};
@@ -803,15 +803,27 @@ fn variants() -> Vec<(&'static str, GroupedRead)> {
 }
 
 /// Every group read by the scan (no count passes it).
-const ALL_SCANNED: KeyPath = KeyPath::Scan { rows: u32::MAX };
+const ALL_SCANNED: KeyPath = KeyPath::Scan {
+    rows: u32::MAX,
+    walk: Walk::Laterals,
+};
 
 /// The splits the answers are compared at: every group by its lateral, the pages mixed (the 3
 /// `won` cards, or every group of the fixture, by the scan, the larger groups of the 15,000 by
 /// their laterals), and every group by the scan.
 const SPLITS: [KeyPath; 4] = [
-    KeyPath::Scan { rows: 0 },
-    KeyPath::Scan { rows: 3 },
-    KeyPath::Scan { rows: 100 },
+    KeyPath::Scan {
+        rows: 0,
+        walk: Walk::Laterals,
+    },
+    KeyPath::Scan {
+        rows: 3,
+        walk: Walk::Laterals,
+    },
+    KeyPath::Scan {
+        rows: 100,
+        walk: Walk::Laterals,
+    },
     ALL_SCANNED,
 ];
 
@@ -967,7 +979,10 @@ async fn the_scan_reads_the_records_once_not_once_per_group() -> Result {
     q.groups.measures = vec![(Agg::Count, None)];
     let laterals = analyzed(&t, &scoped_grouped_read(&along(&q, KeyPath::Index))?, "").await?;
     // The split at its default sends these groups of about 33 cards to the scan.
-    let scan = KeyPath::Scan { rows: 2000 };
+    let scan = KeyPath::Scan {
+        rows: 2000,
+        walk: Walk::Laterals,
+    };
     let shown = laterals.join("\n");
     assert!(
         record_scans(&laterals)
@@ -1021,7 +1036,13 @@ async fn the_scan_reads_the_records_once_not_once_per_group() -> Result {
     // and the window, still in the plan, numbers nothing.
     let none = analyzed(
         &t,
-        &scoped_grouped_read(&along(&q, KeyPath::Scan { rows: 0 }))?,
+        &scoped_grouped_read(&along(
+            &q,
+            KeyPath::Scan {
+                rows: 0,
+                walk: Walk::Laterals,
+            },
+        ))?,
         "RESET ALL",
     )
     .await?;
@@ -1059,7 +1080,10 @@ ANALYZE card;
 #[tokio::test]
 async fn a_few_large_groups_go_by_their_laterals_and_the_scan_reads_nothing() -> Result {
     let t = TestDb::new("sql", &format!("{}{BIG}", schema())).await?;
-    let split = KeyPath::Scan { rows: 2000 };
+    let split = KeyPath::Scan {
+        rows: 2000,
+        walk: Walk::Laterals,
+    };
     // The page after `deal` of five: the five kinds, `task` on the next page.
     let mut big = cards(&[("kind", false)], 5, 5);
     big.groups.measures = vec![(Agg::Count, None)];
@@ -1180,7 +1204,13 @@ async fn a_group_of_exactly_the_split_runs_no_lateral() -> Result {
     q.groups.filter = zn_sql::keyset(&[asc("t0", "state")], &[text("open")], &[true]);
     let at = analyzed(
         &t,
-        &scoped_grouped_read(&along(&q, KeyPath::Scan { rows: 3 }))?,
+        &scoped_grouped_read(&along(
+            &q,
+            KeyPath::Scan {
+                rows: 3,
+                walk: Walk::Laterals,
+            },
+        ))?,
         "RESET ALL",
     )
     .await?;
@@ -1189,7 +1219,13 @@ async fn a_group_of_exactly_the_split_runs_no_lateral() -> Result {
     assert!(window_ran(&at), "the scan reads won at 3\n{shown_at}");
     let below = analyzed(
         &t,
-        &scoped_grouped_read(&along(&q, KeyPath::Scan { rows: 2 }))?,
+        &scoped_grouped_read(&along(
+            &q,
+            KeyPath::Scan {
+                rows: 2,
+                walk: Walk::Laterals,
+            },
+        ))?,
         "RESET ALL",
     )
     .await?;
@@ -1198,7 +1234,16 @@ async fn a_group_of_exactly_the_split_runs_no_lateral() -> Result {
     assert!(!window_ran(&below), "no scan at 2\n{shown_below}");
     // Both answer `won` with its three cards.
     for rows in [2, 3] {
-        let found = t.db().grouped(&along(&q, KeyPath::Scan { rows })).await?;
+        let found = t
+            .db()
+            .grouped(&along(
+                &q,
+                KeyPath::Scan {
+                    rows,
+                    walk: Walk::Laterals,
+                },
+            ))
+            .await?;
         assert_eq!(
             shown(&found),
             vec![(

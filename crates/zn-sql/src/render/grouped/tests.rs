@@ -433,7 +433,10 @@ const SCAN_ROWS: u32 = 100;
 /// [`grouped`] read along [`KeyPath::Scan`].
 fn scanned(keys: &[(&str, bool)]) -> GroupedRead {
     let mut q = grouped(keys);
-    q.records.path = KeyPath::Scan { rows: SCAN_ROWS };
+    q.records.path = KeyPath::Scan {
+        rows: SCAN_ROWS,
+        walk: crate::query::Walk::Laterals,
+    };
     q
 }
 
@@ -485,7 +488,10 @@ fn an_unindexed_key_reads_small_groups_by_one_scan_and_large_ones_by_gated_later
     // 0: no group is small, so every group goes by its lateral (the scan side's inner set is
     // empty); the text is the same.
     let mut q = scanned(&[("state", false)]);
-    q.records.path = KeyPath::Scan { rows: 0 };
+    q.records.path = KeyPath::Scan {
+        rows: 0,
+        walk: crate::query::Walk::Laterals,
+    };
     let zero = grouped_read(&q).unwrap();
     assert_eq!(zero.sql, st.sql);
     assert_eq!(zero.params.last(), Some(&Some(Value::Int(0))));
