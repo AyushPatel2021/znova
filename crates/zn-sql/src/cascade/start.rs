@@ -60,7 +60,7 @@ impl Tx {
     /// failed gate answers [`Started::Gate`] whatever the count.
     ///
     /// # Errors
-    /// `ZN-S399` (nothing sent) without roots or with a `live` of 0; `ZN-S334` (nothing sent) with
+    /// `ZN-S399` (nothing sent) without roots or with a `live` outside 1 to [`MAX_LIVE_JOBS`]; `ZN-S334` (nothing sent) with
     /// more distinct roots than the lock cap; `ZN-S321`; `ZN-S322` for an answer of another shape.
     pub async fn cascade_start(&self, start: &Start<'_>) -> Result<Started, DbError> {
         let roots: BTreeSet<i64> = start.roots.iter().copied().collect();
@@ -114,9 +114,9 @@ fn start_statement(
     if roots.is_empty() {
         return Err(RenderError::Cascade("a delete job without roots"));
     }
-    if start.live == 0 {
+    if !(1..=MAX_LIVE_JOBS).contains(&start.live) {
         return Err(RenderError::Cascade(
-            "a delete job with no live job allowed",
+            "a delete job's live job cap outside 1 to MAX_LIVE_JOBS",
         ));
     }
     let mut params = vec![
@@ -156,3 +156,14 @@ fn start_statement(
     );
     Ok(Statement { sql, params })
 }
+
+// ── the live delete jobs a tenant may hold | #833 step 5b ──
+
+/// `ZN_CASCADE_LIVE_JOBS`'s default ([`Start::live`]): a tenant's live delete jobs at once. Each
+/// walks on its own and they enter the phase one at a time, so more in flight only wait longer
+/// while they keep their records frozen.
+pub const LIVE_JOBS: u32 = 16;
+
+/// The largest `ZN_CASCADE_LIVE_JOBS`: the most entries the start's count and the phase move's read
+/// of older `fencing` jobs ever pass over for one tenant (rule 18).
+pub const MAX_LIVE_JOBS: u32 = 1_000;

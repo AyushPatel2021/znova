@@ -24,13 +24,13 @@ use common::id;
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
 use zn_sql::cascade::{
-    After, Ahead, Clean, Cursor, JobState, MAX_CURSOR_OCTETS, PhaseMove, Phased, Reach, Refusal,
-    Start, Started, Walk, WalkEdge, printed_octets,
+    After, Ahead, Clean, Cursor, JobState, MAX_CURSOR_OCTETS, MAX_LIVE_JOBS, PhaseMove, Phased,
+    Reach, Refusal, Start, Started, Walk, WalkEdge, printed_octets,
 };
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
 use zn_sql::query::TenantId;
-use zn_sql::{Db, DbConfig, DbError, Ident};
+use zn_sql::{Db, DbConfig, DbError, End, Ident, Wave};
 use zn_testkit::{Budget, TestDb, measure};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -1635,24 +1635,8 @@ async fn phase_move_refuses_dead_jobs_before_no_return() -> Result {
 
 /// A start of tenant 1 on project 1 allowing `live` live jobs, committed; what it did.
 async fn start_capped(db: &Db, live: u32) -> Result<Started> {
-    let tables = strings(&["zt_project", "zt_task"]);
-    let expected = strings(&EXPECTED);
-    let model = ident("zt_project");
     let tx = db.begin(TenantId(1)).await?;
-    let (got, sent) = measure(tx.cascade_start(&Start {
-        model: &model,
-        roots: &[1],
-        starter: Some(5),
-        edges: &[7; 32],
-        reach: Reach {
-            schema: "public",
-            tables: &tables,
-            expected: &expected,
-        },
-        max_attempts: 3,
-        live,
-    }))
-    .await;
+    let (got, sent) = measure(start_live(&tx, live, &strings(&EXPECTED))).await;
     one("the start", sent)?;
     tx.commit().await?;
     Ok(got?)
@@ -1660,8 +1644,8 @@ async fn start_capped(db: &Db, live: u32) -> Result<Started> {
 
 /// `ZN_CASCADE_LIVE_JOBS`: a tenant holding that many live delete jobs starts none more, in the
 /// start's own statement, and writes nothing; jobs no longer live (refused, done) and another
-/// tenant's do not count. A failed gate answers as such whatever the count; a cap of 0 is refused
-/// before anything is sent.
+/// tenant's do not count. A failed gate answers as such whatever the count; a cap of 0 or past
+/// `MAX_LIVE_JOBS` is refused before anything is sent.
 #[tokio::test]
 async fn start_refused_at_the_live_job_cap() -> Result {
     let (_t, owner, db) = migrated(100).await?;
@@ -1685,29 +1669,20 @@ async fn start_refused_at_the_live_job_cap() -> Result {
     assert!(matches!(start_capped(&db, 2).await?, Started::Job(_)));
     assert_eq!(start_capped(&db, 2).await?, Started::Full);
     // A failed gate answers as such, full or not.
-    let (tx, got) = try_start(&db, &[1], &strings(&EXPECTED[..1])).await?;
-    assert_eq!(got?, Started::Gate);
-    tx.rollback().await?;
-    // No live job allowed at all: refused before anything is sent.
-    let tx = db.begin(TenantId(1)).await?;
-    let model = ident("zt_project");
-    let (tables, expected) = (strings(&["zt_project", "zt_task"]), strings(&EXPECTED));
-    let (got, sent) = measure(tx.cascade_start(&Start {
-        model: &model,
-        roots: &[1],
-        starter: Some(5),
-        edges: &[7; 32],
-        reach: Reach {
-            schema: "public",
-            tables: &tables,
-            expected: &expected,
-        },
-        max_attempts: 3,
-        live: 0,
-    }))
-    .await;
-    assert_eq!(sent.statements, 0);
-    assert!(got.is_err());
+    for live in [2, 3] {
+        let tx = db.begin(TenantId(1)).await?;
+        let got = start_live(&tx, live, &strings(&EXPECTED[..1])).await?;
+        assert_eq!(got, Started::Gate, "{live}");
+        tx.rollback().await?;
+    }
+    // A cap of none, or past the largest: refused before anything is sent.
+    for live in [0, MAX_LIVE_JOBS + 1] {
+        let tx = db.begin(TenantId(1)).await?;
+        let (got, sent) = measure(start_live(&tx, live, &strings(&EXPECTED))).await;
+        assert_eq!(sent.statements, 0, "{live}");
+        assert_eq!(got.err().map(|e| e.code()), Some("ZN-S399"), "{live}");
+        tx.rollback().await?;
+    }
     Ok(())
 }
 
@@ -1718,4 +1693,70 @@ async fn written(owner: &Client) -> Result<(i64, i64, i64)> {
         int(owner, "SELECT count(*) FROM zn_cascade_work").await?,
         int(owner, "SELECT count(*) FROM zn_job").await?,
     ))
+}
+
+/// `Db::cascade_refusals` (`zn_cascade_refused_total{reason="dead"}`): the jobs a phase move
+/// refused for a dead queue job count once their transaction commits, by `Tx::commit` or by a wave
+/// ending in `COMMIT`, and never when it rolls back.
+#[tokio::test]
+async fn dead_refusals_count_once_committed() -> Result {
+    let (_t, owner, db) = migrated(100).await?;
+    let dead = job_in(&owner, 1, "checking", 0, Some("dead")).await?;
+    let mine = job_in(&owner, 1, "fencing", 1, Some("running")).await?;
+    let state =
+        |id: i64| format!("SELECT count(*) FROM zn_cascade WHERE id = {id} AND state = 'refused'");
+    // Rolled back: the refusal is gone, and not counted.
+    let tx = db.begin(TenantId(1)).await?;
+    let got = tx.cascade_phase(mine, &Cursor::Clear).await?;
+    assert_eq!(got.refused, 1);
+    tx.rollback().await?;
+    assert_eq!(db.cascade_refusals().dead, 0, "a rolled-back refusal");
+    assert_eq!(int(&owner, &state(dead)).await?, 0);
+    // Ended by a wave ending in ROLLBACK: not counted either.
+    let tx = db.begin(TenantId(1)).await?;
+    assert_eq!(tx.cascade_phase(mine, &Cursor::Clear).await?.refused, 1);
+    tx.finish(Wave::new(), End::Rollback).await?;
+    assert_eq!(
+        db.cascade_refusals().dead,
+        0,
+        "ended by a rolling-back wave"
+    );
+    // Committed by a wave ending in COMMIT: counted once.
+    let tx = db.begin(TenantId(1)).await?;
+    assert_eq!(tx.cascade_phase(mine, &Cursor::Clear).await?.refused, 1);
+    tx.finish(Wave::new(), End::Commit).await?;
+    assert_eq!(db.cascade_refusals().dead, 1, "committed by a wave");
+    assert_eq!(int(&owner, &state(dead)).await?, 1);
+    // Committed by Tx::commit, after another refusal: counted on top.
+    let second = job_in(&owner, 1, "walking", 2, Some("dead")).await?;
+    let other = job_in(&owner, 1, "fencing", 3, Some("running")).await?;
+    assert_eq!(phased(&db, 1, other).await?.refused, 1);
+    assert_eq!(db.cascade_refusals().dead, 2, "committed by Tx::commit");
+    assert_eq!(int(&owner, &state(second)).await?, 1);
+    Ok(())
+}
+
+/// A start of tenant 1 on project 1 in `tx` allowing `live` live jobs, its gate expecting
+/// `expected`.
+async fn start_live(
+    tx: &zn_sql::Tx,
+    live: u32,
+    expected: &[String],
+) -> std::result::Result<Started, DbError> {
+    let tables = strings(&["zt_project", "zt_task"]);
+    let model = ident("zt_project");
+    tx.cascade_start(&Start {
+        model: &model,
+        roots: &[1],
+        starter: Some(5),
+        edges: &[7; 32],
+        reach: Reach {
+            schema: "public",
+            tables: &tables,
+            expected,
+        },
+        max_attempts: 3,
+        live,
+    })
+    .await
 }

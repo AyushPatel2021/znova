@@ -1266,15 +1266,18 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       (`fence_xid` the page transaction's own id, only from `walking`: every transaction that held an id
       before it holds a smaller one; not the snapshot's `xmax`, the last completed id plus one, which a running
       transaction may hold: a writer's open id equal to it passed the fence at once in the test); the phase move
-      (into `checking` unless another job of the tenant is in the phase or an older job waits in `fencing` with
-      its queue job live, which it then waits behind, `ahead`); the clean-up pages of the work rows, then of the
+      (into `checking` unless another job of the tenant is in the phase, with its queue job live or past its
+      point of no return, or an older job waits in `fencing` with its queue job live, which it then waits
+      behind, `ahead`; step 5b below); the clean-up pages of the work rows, then of the
       value rows (the first N of the job by `(tenant_id, job, model, id)`; also run in `fencing` before the phase
       move, the amendment of step 6's design); the job row's deletion once its rows are gone (refused or done
       only); and a plain state move.
       Per record 0; per page bounded by the edges of the schema; nothing in a per-record loop.
     - *The route's read* (`Tx::cascade_status`, `cascade/route.rs`): one statement, the job only when the caller
       started it (anything else reads as no job), with the job it waits behind, whether the caller started that
-      one too, and whether that one still holds it back.
+      one too, and whether that one still holds it back. The job ahead is named (its id, state and code) only
+      when the caller started it too; otherwise the answer says the job waits and nothing more, and the
+      statement itself leaves those columns out (step 5b), so they never reach the server.
     - *Run as the framework* (D5): the job is never caller-carrying, because every access decision is taken at
       its start and the walk runs under the starter's principal as it was then, the same rule as an inline
       delete, whose foreign key cascade removes children without per-row checks. A starter who loses sign-in
@@ -1291,6 +1294,40 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       passing only after an older transaction ends; the phase move one per tenant, oldest first, waiting only for
       live older jobs; one adoption for two workers; the route for its starter only in one statement; the
       clean-up in pages; every statement led by `tenant_id`; the role check's schema).
+  - *The delete job, part 1 continued (part 3b step 5b, 2026-12-28, lead under autopilot, #833; zn-sql and the
+    server's settings and metrics, still inert until the server's handler and start send them).* From the
+    system review of 2026-12-28:
+    - *Dead queue jobs at the phase move.* A queue job buried or given up left its delete job live: one in
+      `checking` held the phase for good, its records stayed frozen and the drain refused contracts. Now a job
+      in the phase counts only while its queue job is live or once it is past its point of no return
+      (`deleting`, `blocked`: an operator's requeue resumes such a job, so it keeps the phase). The phase move's
+      one statement also refuses the tenant's jobs still before that point (`BEFORE_NO_RETURN`) whose queue job
+      is dead, at most the lock cap of them and none another transaction holds (`FOR UPDATE SKIP LOCKED`): each
+      becomes `refused` at its clean-up's first step, with no code, and its queue job `ready` again with its
+      attempts restarted, so the handler's refused branch clears the rows and lets the records go. Reusing the
+      handler's clean-up, not a second writer of it, keeps one path. The refusals count in
+      `zn_cascade_refused_total{reason="dead"}` (`Db::cascade_refusals`), kept by the transaction and counted
+      once its `COMMIT` succeeds (by `Tx::commit` or a wave ending in `COMMIT`), as the audit records are, so no
+      caller of the phase move can forget it and a rolled-back one never counts.
+    - *Live delete jobs per tenant* (`ZN_CASCADE_LIVE_JOBS`, 16, 1 to 1,000, else `ZN-H529`; `Start::live`).
+      The start's one statement counts the tenant's live jobs over `zn_cascade__live__ix` (at most the cap of
+      entries) beside its edge gate; at the cap it writes nothing (`Started::Full`, the server's `503 ZN-H528`
+      with `Retry-After: 1`; a failed gate answers as such whatever the count). Chosen over a partial index of
+      the `fencing` jobs: the setting also bounds each tenant's work in flight (rule 18 fair share), and with it
+      the phase move's read of older `fencing` jobs and the start's count pass over at most 1,000 entries.
+      Starts racing each other may pass it by the number in flight: a fair-share bound, not an exact one, so no
+      lock is taken for it.
+    - *Deep chains.* A page ends at each level, so a chain of depth d takes at least d pages per generation
+      and at least 2d for a job (the first generation and the one after the fence): depth 1,000 is 2,000 pages
+      or more. Left as is: each page stays bounded; #877's B0 bench measures it before anything changes.
+    - *Budgets* (rule 17): the start stays one statement (the count rides in its gate), the phase move one (the
+      refusal and the requeue are parts of it). No server route sends either yet, so no route's count moves.
+    - *Tests:* `tests/cascade_job.rs` (a dead job in each state before the point of no return refused and its
+      queue job ready again, another tenant's untouched, one past it keeping the phase, one another
+      transaction holds skipped and refused by the next move; the refusals counted on commit by either path and
+      never on a rollback; the cap reached, freed by refused and done jobs, never taken by another tenant's, a
+      failed gate first, a cap of 0 or past 1,000 refused unsent; another user's job ahead named by nothing); the setting at 1,
+      1,000 and one past each edge in `config.rs`; the series in `tests/observe.rs`.
   - *Removing users* (part 3b step 3, 2026-12-28, lead under autopilot). A delete job's pages remove a page of
     principal records at a time, so the credentials go the same way: `zn_auth::credential::remove_users(tx,
     users)` deletes the credentials of every user given in one statement (`zn_sql::query::DeleteKeyed`,

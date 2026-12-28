@@ -426,11 +426,13 @@ impl Tx {
             Some(Some(Value::Int(n))) => u64::try_from(*n).map_err(|_| shape("a phase move")),
             _ => Err(shape("a phase move")),
         };
-        Ok(Phased {
+        let phased = Phased {
             moved,
             refused: count(2)?,
             requeued: count(3)?,
-        })
+        };
+        self.keep_dead_refusals(phased.refused);
+        Ok(phased)
     }
 
     /// One clean-up page of the job's work rows ([`CLEAN`]): the first lock cap of them go, and

@@ -79,6 +79,10 @@
 //! - [`Sequences`]: the sequence draws (`AppState::sequence_meter`, a
 //!   `crate::records::SequenceMeter`): the numbers the draw statement gave per kind and the
 //!   numbered writes refused per reason (docs/decisions.md 7.17 part 7, #557).
+//! - [`CascadeRefusals`]: `Db::cascade_refusals` of every pool summed, the delete jobs a phase
+//!   move refused because their queue job was dead before their point of no return
+//!   (`zn_cascade_refused_total{reason="dead"}`; docs/decisions.md 2.2, #833 step 5b). Counted in
+//!   zn-sql once the refusal's `COMMIT` succeeded, so no caller of the phase move can forget it.
 //!
 //! `tools/check_repo.py` fails when a `pub fn <name>(&self) -> <...>Stats` outside tests is not
 //! read here (its type named, its `Stats` type and `.<name>(` in code, not in comments), or a file
@@ -108,7 +112,7 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RE
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use zn_obs::{Collect, Family, Source};
-use zn_sql::db::{AggregateStats, AnswerStats};
+use zn_sql::db::{AggregateStats, AnswerStats, CascadeStats};
 use zn_sql::{AuditWriteStats, Db, LaneStat, LaneStats, WaveStats};
 
 use crate::config::ConfigError;
@@ -1202,11 +1206,12 @@ pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dy
     out.push(Box::new(WriteAllowance(state.clone())));
     let mut dbs = vec![state.db().clone()];
     dbs.extend(worker.map(|w| w.db().clone()));
-    out.push(Box::new(AuditWrites { dbs }));
+    out.push(Box::new(AuditWrites { dbs: dbs.clone() }));
     out.push(Box::new(AggregateSlots {
         db: state.db().clone(),
     }));
     out.push(Box::new(Sequences(state.clone())));
+    out.push(Box::new(CascadeRefusals { dbs }));
     out
 }
 
@@ -1739,6 +1744,37 @@ impl Source for Sequences {
         ] {
             out.counter(SEQUENCE_REFUSED, &[("reason", reason)], n as f64);
         }
+    }
+}
+
+// ── delete jobs refused for a dead queue job | #833 step 5b ──
+
+const CASCADE_REFUSED: Family = Family {
+    name: "zn_cascade_refused_total",
+    help: "Delete jobs refused and committed, per reason: dead (their queue job was buried or gave \
+           up before their point of no return; a later phase move refused them and made their \
+           queue job ready again for the clean-up).",
+};
+
+/// The delete jobs the pools' transactions refused (`Db::cascade_refusals`), summed.
+pub struct CascadeRefusals {
+    /// Every pool that writes: `requests`, and `jobs` when the worker runs here.
+    pub dbs: Vec<Db>,
+}
+
+impl Source for CascadeRefusals {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        let dead: u64 = self
+            .dbs
+            .iter()
+            .map(|db| {
+                let s: CascadeStats = db.cascade_refusals();
+                s.dead
+            })
+            .sum();
+        out.counter(CASCADE_REFUSED, &[("reason", "dead")], dead as f64);
     }
 }
 

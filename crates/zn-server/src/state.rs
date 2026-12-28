@@ -96,6 +96,9 @@ struct Inner {
     relied_give_up: OnceLock<std::time::Duration>,
     /// What the sequence draws gave and refused (rule 20; decisions 7.17 part 7, #557).
     sequence_meter: SequenceMeter,
+    /// The live delete jobs one tenant may hold ([`AppState::set_cascade_live_jobs`], #833 step
+    /// 5b); the default until set.
+    cascade_live_jobs: OnceLock<u32>,
 }
 
 impl AppState {
@@ -167,6 +170,7 @@ impl AppState {
                 suspended_read: tokio::sync::Notify::new(),
                 relied_give_up: OnceLock::new(),
                 sequence_meter: SequenceMeter::default(),
+                cascade_live_jobs: OnceLock::new(),
             }),
         }
     }
@@ -650,6 +654,26 @@ impl AppState {
     #[must_use]
     pub fn sequence_meter(&self) -> &SequenceMeter {
         &self.inner.sequence_meter
+    }
+
+    // ── the live delete jobs a tenant may hold | #833 step 5b ──
+
+    /// Sets `ZN_CASCADE_LIVE_JOBS`: the live delete jobs one tenant may hold, passed to every
+    /// start ([`zn_sql::cascade::Start::live`]); as [`AppState::set_reads`], only the first call
+    /// counts and it must come before the first request.
+    pub fn set_cascade_live_jobs(&self, jobs: u32) {
+        if self.inner.cascade_live_jobs.set(jobs).is_err() {
+            tracing::warn!("the live delete job cap was already fixed; the later one is ignored");
+        }
+    }
+
+    /// The live delete jobs one tenant may hold ([`zn_sql::cascade::LIVE_JOBS`] unless set first).
+    #[must_use]
+    pub fn cascade_live_jobs(&self) -> u32 {
+        *self
+            .inner
+            .cascade_live_jobs
+            .get_or_init(|| zn_sql::cascade::LIVE_JOBS)
     }
 }
 

@@ -702,7 +702,7 @@ pub use cursor::{
 pub use edges::Reach;
 pub use job::{JobRow, JobState, PhaseMove, Phased, WalkEdge, Walked};
 pub use route::{Ahead, JobStatus};
-pub use start::{Start, Started};
+pub use start::{LIVE_JOBS, MAX_LIVE_JOBS, Start, Started};
 
 /// `sql-0023-cascade-walk`: the walk's frontier index `zn_cascade_work__round__ix (tenant_id, job,
 /// round, model, id)` (built concurrently), so each level reads only its own rows, and the bound of
