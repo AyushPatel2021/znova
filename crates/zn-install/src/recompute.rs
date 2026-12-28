@@ -580,6 +580,7 @@ async fn one_page(
         registry: job.registry,
         visible: &load::Trusted,
         input_bytes: job.runtime.input_bytes(),
+        hidden: false,
     };
     let batch = match loader.load(model, &page.ids, p.tree, false).await {
         Ok(batch) => batch,

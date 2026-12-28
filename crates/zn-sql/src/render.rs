@@ -1188,7 +1188,7 @@ pub fn delete_keyed(q: &crate::query::DeleteKeyed) -> Result<Statement, RenderEr
 
 // Appended: delete jobs inside a read, the hiding term, the `ZN-H446` probe and the overlay (#833).
 mod cascade;
-pub use cascade::overlay_select;
+pub use cascade::{overlay_select, reliance};
 
 // Appended: bulk inserts (docs/decisions.md 7.26 part 6).
 mod bulk;

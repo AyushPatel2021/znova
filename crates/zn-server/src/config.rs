@@ -382,6 +382,10 @@ pub struct Config {
     /// ZN-H731`, refused unless it and `ZN_DB_RANGE_STATEMENT_TIMEOUT_MS` stay below
     /// `ZN_REQUEST_TIMEOUT_MS` (`zn_sql::DbConfig::aggregates`).
     pub aggregates: zn_sql::db::AggregateShare,
+    /// `ZN_JOBS_RELIED_GIVE_UP_H` (24, 1 to 720 hours, else `ZN-H519`): how long after its enqueue a
+    /// job page refused by a delete job's reliance (`ZN-H446`, a schedule page) keeps waiting for
+    /// the job before it is buried (docs/decisions.md 2.2, part 3b; #833).
+    pub jobs_relied_give_up: Duration,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -529,6 +533,7 @@ impl fmt::Debug for Config {
             .field("jobs_relist_max", &self.jobs_relist_max)
             .field("jobs_unpark", &self.jobs_unpark)
             .field("aggregates", &self.aggregates)
+            .field("jobs_relied_give_up", &self.jobs_relied_give_up)
             .finish()
     }
 }
@@ -675,6 +680,7 @@ impl Config {
             jobs_relist_max: jobs_relist_max(&get)?,
             jobs_unpark: jobs_unpark(&get)?,
             aggregates: aggregate_share(&get, if scanners == 0 { readers } else { scanners })?,
+            jobs_relied_give_up: jobs_relied_give_up(&get)?,
         };
         config.relax_fits()?;
         config.blocking_fits()?;
@@ -2703,6 +2709,23 @@ fn aggregate_fits(config: &Config) -> Result<(), ConfigError> {
             config.request_timeout.as_millis()
         ),
     ))
+}
+
+// ── a job page a delete job's reliance refused | #833 step 4 ──
+
+/// `ZN_JOBS_RELIED_GIVE_UP_H`: 1 to 720 hours ([`crate::jobs::MAX_RELIED_GIVE_UP`]),
+/// [`crate::jobs::RELIED_GIVE_UP`] when unset, else `ZN-H519`.
+fn jobs_relied_give_up(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    let hours = |d: Duration| d.as_secs() / 3600;
+    number(
+        get,
+        "ZN_JOBS_RELIED_GIVE_UP_H",
+        hours(crate::jobs::RELIED_GIVE_UP),
+        1,
+        hours(crate::jobs::MAX_RELIED_GIVE_UP),
+    )
+    .map(|h| Duration::from_secs(h * 3600))
+    .map_err(|e| err(e.var, format!("ZN-H519: {}", e.reason)))
 }
 
 #[cfg(test)]
@@ -5822,5 +5845,31 @@ mod tests {
         );
         assert_eq!(sum("0", "9999", "10000"), Ok((2, 1, 0)));
         assert!(sum("1", "9999", "10000").is_err());
+    }
+
+    // ── a job page a delete job's reliance refused | #833 step 4 ──
+
+    #[test]
+    fn the_relied_give_up_is_a_setting_checked_at_its_limits() {
+        let give_up = |v: &str| {
+            with(&[("ZN_JOBS_RELIED_GIVE_UP_H", v)])
+                .map(|c| c.jobs_relied_give_up)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            with(&[]).map(|c| c.jobs_relied_give_up),
+            Ok(Duration::from_hours(24))
+        );
+        assert_eq!(give_up("1"), Ok(Duration::from_hours(1)));
+        assert_eq!(give_up("720"), Ok(Duration::from_hours(720)));
+        for value in ["0", "721", "1.5", "x", "-1"] {
+            let refused = give_up(value);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_RELIED_GIVE_UP_H: ZN-H519")),
+                "{value}: {refused:?}"
+            );
+        }
     }
 }

@@ -1159,14 +1159,15 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       stricter answer, with its test: zn-server's `reads_stored` counts the term as reading a stored compute (the
       check stays after the write) and `reads_any` as reading every table (a run goes op by op), both feeding
       read permission and stale computes; zn-engine's test printer shows every column the term reads. Nothing
-      builds the variant yet. The step that builds it (4 to 6) must narrow both answers, each with a
-      statement-count test: left at `true`, `reads_any` would send every run whose filter holds a term op by op
-      (rule 17).
+      builds the variant yet. Step 4 left both answers as they are, since the term never reaches a filter they
+      read: zn-logic composes it into its own loads and settle reads, never into a write's scope or a request's
+      filter, so a run whose filter it would be does not exist (a statement-count test,
+      `a_write_run_stays_together_while_a_job_deletes`, pins a run of writes staying together with a live job).
     - *The hiding term* (`CascadeTerm::Without`, the design's `Visibility::Without(job)`): a row is hidden when a
       work row names it (a member or a root) or one of the columns the caller names points at one (an attached
       row's cascade reference to a member, a link row's source or target). The catalog knows those columns, so the
-      caller names them and the renderer knows only the job tables; zn-logic's `Visible` returns the term as a
-      root condition. `Jobs::One(job)` hides one job's records whatever its state (its own check pass and pages,
+      caller names them and the renderer knows only the job tables; zn-logic's loader composes the term into each
+      read of a load whose `Loader::hidden` is set (step 4, "Outside writes meet the delete job" below). `Jobs::One(job)` hides one job's records whatever its state (its own check pass and pages,
       no gate). `Jobs::Hiding` hides the records of every job of the tenant in `zn_sql::cascade::HIDING`:
       `deleting`, and `blocked`, which is deleting, waiting for an outside referrer, so an outside write sees the
       tree as gone there too. A refinement of the design's "`Without(j)` for each job in `deleting`": a job moves
@@ -1314,6 +1315,72 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       no key refused) and `tests/writes.rs` (the executed plan reads the `(tenant_id, user)`-shaped unique index, no
       sequential scan; row-level security alone leaves another tenant's rows; repeats counted once at the cap and
       one past it).
+  - *Outside writes meet the delete job* (part 3b step 4, 2026-12-28, lead under autopilot, #833): records,
+    actions and schedules call `Effects::meets_jobs`; the install never does (its own path is step 1's).
+    - *Hiding by a loader flag* (`Loader::hidden`, `Create::jobs`, zn-logic `hide.rs`): a write's computes and
+      constraints read the records of a job in `HIDING`, and the rows going with them (an attached row by its
+      cascade reference, a link row by its source or target), as gone, in the statements the load sends anyway.
+      A reference hop that reads no own column of its target still reads the target, in the same level's
+      statement, so a hidden target drops out of the hop (`a_hidden_set_null_hop_without_an_own_column_read_keeps_its_row`
+      pins that a kept one stays). A flag, not a `Visible` scope, so the term stays out of the write scopes
+      and the request filters (the 2.2 "must narrow" note above). The batch loads of an action's and a
+      schedule's own records stay unhidden: the caller named those rows, and their writes meet the job at
+      settle, where the rows a job relies on refuse. A direct write (an update or a delete) to a member of the
+      deleting tree itself answers `ZN-H444` (`Writer::being_deleted`, before settle), never a silent not-found
+      and never `ZN-H446` or a wait on the row lock, even when it would also make a relied row due
+      (`a_record_being_deleted_refuses_updates_and_deletes_and_is_writable_once_let_go`,
+      `h444_comes_before_h446_on_one_write`); its computes read the rest of the tree as gone
+      (`outside_write_sees_deleting_tree_as_gone`).
+    - *Lock, then probe* (the lead's decision E): `existing()` locks each settle page's due rows `FOR NO KEY
+      UPDATE` in id order before anything is loaded, whenever the write meets jobs, with or without a job (the
+      lock rides in the statement it sends anyway, so 0 statements more). The probe then runs in a later
+      statement, so it reads every job value committed before the lock was held (a probe in the statement
+      that waits on the lock reads the snapshot from before the wait). A recompute page probes in `current()`,
+      the read of the stored values (`Tx::reliance`), and covers every due row: a relied row whose value does
+      not change is refused too, since its inputs did. The lock also closes a lost update: two writers
+      changing children of one owner each recomputed the owner's total from their own snapshot and the later
+      commit kept only its own child (`two_writers_children_of_one_owner_total_exact`). The recompute
+      `UPDATE` keeps no probe of its own: the row is locked and already probed. The lock costs no statement
+      but writes a row-lock record (the row's heap page and WAL) for every due row, whether or not its value
+      then changes.
+    - *Constraint pages* (decision F, option B): `existing()` locks, then the check's load reads its root
+      rows through `Loader::locked` under the `NotRelied` probe, a statement after the lock. A row it leaves
+      out is relied on (it is locked, so not gone), and one reliance read names the job for the log, on the
+      refusal only. 0 statements more when the constraint reads an own column of its model, 1 more (the root
+      read) when it reads none: both shapes then send the same statements, with no job and with a job relying
+      on another row (`h446_constraint_page_statement_counts`). A statement-order test for each page kind
+      (`a_recompute_page_locks_before_it_probes`, on a relied row with a stored compute and no logic
+      constraint, so only the recompute page's probe can refuse; `a_constraint_page_locks_before_it_probes`).
+    - *The answer* (D2, D3): `409 ZN-H446` with `Retry-After: 5`, a constant beside `ZN-H454`'s, naming
+      nothing (no job id in the body: the job is logged at warn level with the code). A change from the design,
+      which named the job: an id the caller cannot read is a leak, and the retry needs none. Unreadable stays
+      `ZN-H406` first, so a hidden record answers like a missing one. A settle page refused this way never
+      halves (`halves`), and an idempotent replay runs the write again (a refusal is not stored).
+    - *Schedule pages* (D4): a page refused with `ZN-H446` is `Failure::Later`, its attempt given back, after
+      15 to 45 s (jittered), until the job is older than `ZN_JOBS_RELIED_GIVE_UP_H` (default 24, 1 to 720,
+      `ZN-H519` out of range), when it dies naming the setting. The age is the queue row's `created_at`, read
+      in the lease statement (`Leased::age`, `Job::age`), so no statement more. A requeued dead job keeps its
+      `created_at`, so a job requeued after `ZN_JOBS_RELIED_GIVE_UP_H` is buried again at its first refusal:
+      requeue it once the delete is done. A requeue anchor of its own, giving it a fresh window, is #890.
+    - *Rejected:* an `UPDATE` probe on the recompute write with a shortfall read (the brief's first form): the
+      lock and the earlier probe leave it nothing to catch. The numbering draw follows settle, so a refused
+      write draws no number.
+    - *Round trips and limits* (rules 17, 18): 0 statements more on every path without a job and with one,
+      except the constraint refusal (+1) and a constraint that reads no own column (+1, always under
+      `meets_jobs`); `gates_cost_nothing_without_a_job` and the existing route budgets pin it. The lock takes at
+      most a settle page of rows (`ZN_RECOMPUTE_PAGE`), the probe one index probe per row. Bulk import (#207)
+      inherits all of it through the record writer; deep chains of stored computes (#749) lock each level's page
+      in turn, each in id order; two writers locking in another order across levels meet as a deadlock, answered
+      `409 ZN-H454` with its retry (#860). The hiding term of a model costs one work-table probe and one
+      parameter per `cascade` reference plus one for its own id; a model with 32 of them loads within
+      `MAX_PARAMS` and `MAX_ARM_NODES` in the statements a plain load sends
+      (`a_hiding_load_at_the_widest_model_stays_in_its_statements`).
+    - *Tests:* `crates/zn-server/tests/cascade.rs` (each phase state refuses, a job outside the phase and another
+      tenant's refuse nothing, every channel, unreadable like missing, the schedule wait, the race orders above, a
+      create's computes reading a relation a job partly takes) and `tests/load.rs` (the hiding load in the same
+      statements, the widest model); zn-install `tests/cascade_refs.rs` (a held tenant's install recomputing a relied
+      row moves, sending what it sends when the job relies on nothing); the two-session race of a check page against a
+      job entering the phase lands with step 6a.
   - *Left for part 3:* the job's `cursor` octet bound landed in step 5a (`sql-0023-cascade-walk`). Part 3c (the request
     switch, which sends such a walk to a job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached
     during a walk", #741): such a walk is read without its lock, so a row another transaction attaches below it
@@ -7451,8 +7518,9 @@ lists what the backend has and what is missing, each piece to get its own issue.
     method turned off in turn, the values alone proving nothing; the round-trip budgets are unchanged (one statement).
   - *A grouping no index leads with* (2026-12-28, #841): the per-group laterals above are one index range only
     for an indexed term; otherwise the page's small groups (count at most `ZN_GROUP_SCAN_ROWS`) are read by one
-    partitioned scan and its large ones by gated laterals, in the same statement (5 *A view's grouping*, "An
-    unindexed grouping reads its records in one scan").
+    partitioned scan and its large ones by gated laterals, or walked along the order index when an index holds the
+    records' whole order (#881, 5 *The bounded walk*), in the same statement (5 *A view's grouping*, "An unindexed
+    grouping reads its records in one scan").
 - **Board lanes: a board's second term** (lead, 2026-12-25, #609). A board whose grouping has two terms shows the
   first as its columns and the second as lanes: rows across the board in which every column repeats, so the columns
   line up in every lane. A third term and later are not shown. A grouping of one term is the board above, unchanged.
@@ -9527,7 +9595,8 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     read by the lateral above, every branch gated on `count > rows` (checked once per group before it reads). A
     group takes exactly one side; when no group is small, the semi join's inner side is empty and the hash join
     ends after the one outer row it fetches first, so the scan side costs nothing. `rows` is `ZN_GROUP_SCAN_ROWS`
-    (default 2,000, 0 to 1,000,000; 0 reads every group by its lateral; out of range `ZN-H733` inside
+    (default 2,000, 0 to 1,000,000; 0 reads every group by its lateral (or by its walk, #881); out of range
+    `ZN-H733` inside
     `ZN-H430`), bound once for both sides. The `ref` keys' laterals stay behind the gate (#848), and so do both
     sides. On the scan side a nullable key compares as `ARRAY[k]` (array equality takes two nulls as equal and
     still hashes), so the null group needs no branch; the laterals keep their gated branches. The server picks
@@ -9562,9 +9631,58 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     the id), a group's (`limit + 1`)-th row sits wherever the group starts, up to the end of the filter, so a page
     of p large groups costs up to p x the filter's rows. Measured at 1M rows, 80 groups of 12,500 in sequence
     order, a page of 80, `limit` 20: the split 8.23 s against 1.28 s for the scan alone, over the 5 s statement
-    bound, so such a page is refused with `ZN-H453`. Main ran the same laterals before, so it is no regression;
-    the page stays refused until #881 bounds that case. The crossing moves with the filter's size and `limit` (a
-    larger filter favours a higher setting), so the setting is the operator's.
+    bound, so such a page was refused with `ZN-H453`; #881 bounds that case by the walk below, which takes the
+    laterals' place whenever an index the planner builds holds the records' whole order. The crossing moves with
+    the filter's size and `limit` (a larger filter favours a higher setting), so the setting is the operator's.
+    *The bounded walk* (2026-12-28, #881). When an index the planner builds holds the records' whole order
+    (`Model::held(order) == order.len()`), a large group is walked instead of read by its lateral
+    (`KeyPath::Scan { rows, walk: Walk::Order { seek } }`; `Walk::Laterals` keeps the laterals byte for byte where
+    no index holds the order). The group page gives one more column, `"s"`, the first order term's extreme over
+    the group's filtered rows (`min` ascending, `max` descending, `bool_and` and `bool_or` for a `bool`, none for a
+    type with neither: `Seek`, chosen by the server from the field's kind). A second `MATERIALIZED` CTE, `"zn$l"`,
+    walks each group of more than `rows` records: the innermost read holds the tenant gate, the tenant and the seek
+    only (`<first term> >= "s"`, `<=` descending, an index condition of the order index), in the records' order,
+    `LIMIT` the group's own count; around it the caller's scope and filter, the key match (`=`, or `IS NOT
+    DISTINCT FROM` for a nullable key: it filters at most the count's rows, so no branches), the records' order
+    again and `LIMIT cap + 1`, then the `ref` and file joins. A walk is complete when it kept `least(count, cap +
+    1)` rows: every row of the group whose first term is not null lies at or after the seek in the records'
+    order, so the rows it kept are the group's first ones; a null first term sorts last (a twin order's terms
+    never hold null), so the seek can only make a walk come back short. A short walk sends its group to the scan
+    side, whose semi join reads `<small keys> UNION ALL <keys of "zn$l" WHERE n < least(count, cap + 1)>`, and the
+    answer takes the scan's row (`COALESCE`). The scope and filter sit after the walk's `LIMIT` on purpose: the
+    limit then counts index rows read, whatever the filter drops (a filter clustered along the order took 20.3 s
+    with it inside the limit, 0.26 s outside). Rows the scope drops are read inside the walk's index read and
+    dropped before anything ranks, counts or leaves the statement, like any filtered index scan, and a walk they
+    make short goes to the scan, which numbers the group after its filter, so the answer never depends on an
+    unreadable row (rule 9; a test compares a group whose head is 600 hidden rows with the same group once they
+    are gone). No new setting: the walk's bound is the group's own count, a plan shape (`ZN_GROUP_SCAN_ROWS` 0 now
+    walks every group first). The new bound: the group page reads the filter once; the walks read at most the
+    page's large groups' counts in index rows, together at most the filter once; the scan side, when a group is
+    small or a walk came back short, reads the filter once more and sorts at most those groups' rows. So a page
+    costs a few passes over the filter and one sort of it, never groups x rows. Measured on a scratch database
+    (1M rows of one tenant beside 200k and 1k of others, FORCE RLS as the application role, `jit` off, a page of
+    80, `limit` 20, `rows` 2,000, the VM under build load, best of three): 80 groups of 12,500 in sequence order
+    0.24 s (main 12.57 s, refused); the same with one early row per group 1.21 s (main 12.73 s; the seek alone
+    7.50 s, so a seek without the bound is not enough); spread 0.32 s (main 0.34 s); 5 groups of 199,000 in order
+    with 75 small 0.40 s (main 1.27 s); 5 spread groups of 200,000 0.29 s (0.39 s); 80 x 5,000 spread 0.38 s
+    (0.60 s); 80 x 2,500 spread 0.73 s (0.70 s: groups just above the split walk their count, come back short and
+    go to the scan, a small cost accepted for a bound that holds on every layout). The tenant of 1,000 rows is
+    unchanged within noise (2 to 4 ms). Rejected: one walk of the order index stopping once every group is full
+    (SQL cannot stop a scan on a per-group condition; a window needs the input sorted by key, the scan side's
+    cost); an expression index made on demand (runtime DDL needs an owner connection outside the planner, rule
+    19, and fixes neither ad hoc groupings nor the first reads; a grouping used often belongs in the view's
+    declared `group_by`, which the planner indexes); the seek alone (one early row per group puts it back at the
+    start, 7.5 to 8.8 s); every group by the scan (2.3 to 2.7 s where the laterals take 0.3 to 0.4 s). A records
+    order no index holds whole keeps the laterals (9.3 s for 80 spread large groups, where the scan alone takes
+    2.6 s but loses on few huge groups): its own issue, #891. Proved in `crates/zn-sql/tests/grouped.rs`: over
+    four layouts (the key following the order, an early row per group, spread, few huge with many tiny), a
+    nullable first order term both ways, a twin order, the null key group, a filter dropping each group's head,
+    a clustered filter and the fixture's own reads, at splits 0, 3, 100 and every group, from the seek and
+    without, the walk answers what the laterals answer; by `EXPLAIN (ANALYZE)` rows, never time: on the
+    key-follows-order page each of the 20 walks is a `Limit` over the order index's scan with the seek in its
+    index condition and reads at most `cap + 1` rows while the scan side fetches at most one, and on the
+    early-row page each walk reads at most its count and the scan numbers exactly the short groups' rows; a
+    group of exactly the split is not walked; one statement.
     Should a page pass the statement bound (a 10M row filter is about ten times these times, the aggregate
     alone near the bound), the read is refused with `ZN-H453` like any aggregate under the lane limits, never
     cut silently, and a narrower filter is answered (rule 18). The caller's scope and filter stay in the `WHERE`
@@ -10957,8 +11075,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
   held too (MO2's money functions took `sql-0018-money`, since both designs picked 0017), and
   `sql-0019-role-rights` for the framework right grants (#822). `sql-0020-behind-tenants` is taken by #849, and
   `sql-0021-id-range` and `sql-0022-id-range-validate` are held for #754 (identity column checks).
-  `sql-0023-cascade-walk` is taken by #833 step 5a, `sql-0024` is held for SQ3's period index (#454) and `sql-0014`
-  and `sql-0015` stay held for #749, so the next free one is `sql-0025`. A pull request
+  `sql-0023-cascade-walk` is taken by #833 step 5a, `sql-0024` is held for SQ3's period index (#454),
+  `sql-0025-usage` for the usage tables (UM0, #510) and `sql-0014` and `sql-0015` stay held for #749, so the next
+  free one is `sql-0026`. A pull request
   that needs a zn-sql id before those land takes the next free one after the highest reserved here, and a
   reservation is removed in the change that builds it. Grep `sql-00` in `crates/` and this file before choosing
   one. The same goes for zn-install ids (`install-00`): `install-0009-release-sync` is taken by #849 (section 5
@@ -17789,14 +17908,21 @@ server and the CLI, `ZN-E380`-`ZN-E389` for `zn check`, `ZN-J750`-`ZN-J759` for 
   of a written reference, `KeepLinks`' target test, the logic batch reads of computes and constraints, the install
   executor's recompute pages and every job's reads. It lives in the one function every table alias of a compile
   goes through, keyed on the catalog's trash flag (`zn_engine::physical::Catalog`), so no caller adds or forgets
-  it; only the trash routes, the purge and the privacy walks compile with a typed `Visibility::Trash` (and set
-  `zn.trash`), which no request input can reach. The privacy walks are 7.11's erasure plan and apply, its retention
+  it; only the trash routes, the purge, the privacy walks and the delete job's walk, check pass and delete pages
+  compile with a typed `Visibility::Trash` (and set `zn.trash`), which no request input can reach. The privacy walks are 7.11's erasure plan and apply, its retention
   pages, the re-seal walk and the lookup re-hash walk with its clear, the erasure request's person read (a record in the
   trash included, typed by the route, never by input), the 7.11 seal step and its zero-plain check, and section 5's
   data steps and backfills on trash models: a trashed record still holds personal data and sealed values, so each
   must reach it (a zero-plain count that skipped trashed rows would read 0, the hard drop would remove the plain
   column, and a restore would bring the record back with its value gone; a contract's `NOT NULL` scans every heap
-  row and fails on a trashed null). Unreadable means not found: a trashed record answers every record route exactly like a missing one (`404
+  row and fails on a trashed null). The delete job's walk, check pass and delete pages (the cascade job of 2.2
+  "Deletes too big for one request"; added 2026-12-28, system review 28b) see trashed rows for the same kind of
+  reason: run as `zn_app` with the live term the walk and check pass would miss trashed children, so once the trash
+  lands a trashed child would be removed by the foreign key's cascade without being frozen or counted (the #741
+  class of rows the walk never saw); and the policy below hides trashed rows from a `DELETE` run without
+  `zn.trash`, so a page would skip a frozen trashed member and the cascade would remove it without that page's
+  handling.
+  Unreadable means not found: a trashed record answers every record route exactly like a missing one (`404
   ZN-H406`, the same statements, since the term rides in the scope and no existence probe runs apart).
 - **Defence in depth in the policy.** A trash model's row-level policy becomes the tenant policy `AND ("deleted_at" IS
   NULL OR (SELECT current_setting('zn.trash', true) = 'on'))` for `USING` (its `WITH CHECK` stays the tenant's). A
@@ -27170,7 +27296,10 @@ measurement asks for one).
     retry's backoff included, to the lease; for a running job whose lease ran out, from that lease's end,
     so the time a dead worker held it is not counted as queue wait), `zn_job_sandbox_seconds{kind}` and
     `zn_job_sandbox_wait_seconds{kind}` (jobs that called logic), `zn_jobs_expired_total` (running jobs a
-    visit buried, `ZN-J704`; the lease answers a count, so no kind). Each job runs in its own scope
+    visit buried, `ZN-J704`; the lease answers a count, so no kind), `zn_job_bulk_pages_total{kind}` (pages a bulk
+    job committed, each in its own transaction inside one lease) and `zn_job_bulk_yields_total{kind}` (runs of a
+    bulk job that gave the job back at a page boundary, its slice spent or its pause long enough to free the slot;
+    2.3 "Bulk jobs"). Each job runs in its own scope
     (`Channel::Job`, its tenant set), so its statements now count under `zn_db_statements_total{channel="job"}`
     instead of `other`; visits and ticks stay outside a scope.
   - The queue depth: `zn_job_queue{state}` (ready, running, tenants_ready), `zn_job_queue_capped{state}`,

@@ -21,7 +21,8 @@ use crate::ddl::ColumnType;
 use crate::error::RenderError;
 use crate::ident::Ident;
 use crate::query::{
-    CascadeTerm, Col, Cond, Jobs, NotRelied, Overlay, OverlaySelect, Statement, Value, Without,
+    CascadeTerm, Col, Cond, Jobs, NotRelied, Overlay, OverlaySelect, Reliance, RelianceRow,
+    Statement, Value, Without,
 };
 
 /// The work table inside a hiding probe.
@@ -173,16 +174,39 @@ fn work_probe(w: &mut Writer, table: &Ident, col: &Col, jobs: Jobs) -> Result<()
     Ok(())
 }
 
-/// `(NOT <gate> OR (SELECT 1 FROM <a value row of the record held by another job in the phase>
-/// LIMIT 1) IS NULL)`:
-/// the value table's primary key prefix `(tenant_id, model, id)`, then the job's state by its key.
+/// `(NOT <gate> OR <the value probe> IS NULL)`: no job in the phase but `own_job` holds a value of
+/// the row ([`value_probe`]).
 fn not_relied(w: &mut Writer, p: &NotRelied) -> Result<(), RenderError> {
-    if let Some(job) = p.own_job {
-        job_id(job)?;
-    }
     w.push("(NOT ");
     gate(w, &PHASE);
-    w.push(" OR (SELECT 1 FROM \"");
+    w.push(" OR ");
+    value_probe(w, (&p.table, &p.id), p.own_job, "1")?;
+    w.push(" IS NULL)");
+    Ok(())
+}
+
+/// `(SELECT <pick> FROM <a value row of the record held by another job in the phase> LIMIT 1)`:
+/// the value table's primary key prefix `(tenant_id, model, id)`, then the job's state by its key.
+/// The one text of the `ZN-H446` probe, for [`not_relied`] (`pick` 1) and [`reliance`] (the job).
+fn value_probe(
+    w: &mut Writer,
+    (table, id): (&Ident, &Col),
+    own_job: Option<i64>,
+    pick: &str,
+) -> Result<(), RenderError> {
+    if let Some(job) = own_job {
+        job_id(job)?;
+    }
+    w.push("(SELECT ");
+    if pick == "1" {
+        w.push("1");
+    } else {
+        w.push(VALUE);
+        w.push(".\"");
+        w.push(pick);
+        w.push("\"");
+    }
+    w.push(" FROM \"");
     w.push(VALUE_TABLE);
     w.push("\" AS ");
     w.push(VALUE);
@@ -193,12 +217,12 @@ fn not_relied(w: &mut Writer, p: &NotRelied) -> Result<(), RenderError> {
     w.push(" AND ");
     w.push(VALUE);
     w.push(".\"model\" = ");
-    w.value(&Value::Text(p.table.as_str().to_owned()));
+    w.value(&Value::Text(table.as_str().to_owned()));
     w.push(" AND ");
     w.push(VALUE);
     w.push(".\"id\" = ");
-    w.col(&p.id)?;
-    if let Some(job) = p.own_job {
+    w.col(id)?;
+    if let Some(job) = own_job {
         w.push(" AND ");
         w.push(VALUE);
         w.push(".\"job\" <> ");
@@ -206,7 +230,7 @@ fn not_relied(w: &mut Writer, p: &NotRelied) -> Result<(), RenderError> {
     }
     w.push(" AND ");
     job_in(w, VALUE, &PHASE);
-    w.push(" LIMIT 1) IS NULL)");
+    w.push(" LIMIT 1)");
     Ok(())
 }
 
@@ -410,6 +434,93 @@ impl crate::db::Tx {
         q: &OverlaySelect,
     ) -> Result<Vec<crate::Row>, crate::DbError> {
         self.rows(q.select.tenant, overlay_select(q)).await
+    }
+}
+
+// ── which rows a job relies on (#833 step 4) ──
+
+/// `SELECT t."id", CASE WHEN <gate> THEN <the value probe's job> END[, <columns>] FROM <table> AS t
+/// WHERE t."tenant_id" = $1 AND t."id" = ANY($ids) AND <filter> ORDER BY t."id"` ([`Reliance`]): the
+/// [`not_relied`] probe's own text, answering the job instead of testing for none. With no job
+/// in the phase the gate (one init plan) answers false and no row is probed.
+///
+/// # Errors
+/// `ZN-S302` for no ids, `ZN-S314` for more than [`super::MAX_ROW_IN_ROWS`], `ZN-S398` for a
+/// job id below 1; otherwise as the filter renders.
+pub fn reliance(q: &Reliance) -> Result<Statement, RenderError> {
+    if q.ids.is_empty() {
+        return Err(RenderError::Empty("reliance ids"));
+    }
+    if q.ids.len() > super::MAX_ROW_IN_ROWS {
+        return Err(RenderError::TooManyRows {
+            got: q.ids.len(),
+            max: super::MAX_ROW_IN_ROWS,
+        });
+    }
+    let alias = &q.from.alias;
+    let id = Col {
+        alias: alias.clone(),
+        column: Ident::id(),
+    };
+    let mut w = Writer::new(q.tenant.0);
+    w.enter(alias)?;
+    w.push("SELECT ");
+    w.col(&id)?;
+    w.push(", CASE WHEN ");
+    gate(&mut w, &PHASE);
+    w.push(" THEN ");
+    value_probe(&mut w, (&q.from.table, &id), q.own_job, "job")?;
+    w.push(" END");
+    for c in &q.columns {
+        w.push(", ");
+        w.col(c)?;
+    }
+    w.push(" FROM ");
+    w.ident(&q.from.table);
+    w.push(" AS ");
+    w.ident(alias);
+    w.push(" WHERE ");
+    w.tenant_filter(alias);
+    let ids = Cond::In {
+        col: id.clone(),
+        values: q.ids.iter().map(|i| Value::Int(*i)).collect(),
+        negated: false,
+    };
+    and_filter(&mut w, &ids)?;
+    and_filter(&mut w, &q.filter)?;
+    w.push(" ORDER BY ");
+    w.col(&id)?;
+    w.finish()
+}
+
+impl crate::db::Tx {
+    /// Which of `q.ids` a delete job relies on ([`reliance`]), each with the job or none and its
+    /// columns, in id order; the ids the filter leaves out (or gone) are not answered. One
+    /// statement; none for no ids.
+    ///
+    /// # Errors
+    /// As [`reliance`] renders; otherwise as [`crate::db::Tx::select`]; `ZN-S322` for a row of
+    /// another shape.
+    pub async fn reliance(&self, q: &Reliance) -> Result<Vec<RelianceRow>, crate::DbError> {
+        if q.ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = self.rows(q.tenant, reliance(q)).await?;
+        rows.into_iter()
+            .map(|mut row| {
+                let values = row.split_off(2.min(row.len()));
+                let (id, job) = match row.as_slice() {
+                    [Some(Value::Int(id)), None] => (*id, None),
+                    [Some(Value::Int(id)), Some(Value::Int(job))] => (*id, Some(*job)),
+                    _ => {
+                        return Err(crate::DbError::Decode(
+                            "a reliance row does not start with an id and a job".to_owned(),
+                        ));
+                    }
+                };
+                Ok(RelianceRow { id, job, values })
+            })
+            .collect()
     }
 }
 
