@@ -604,11 +604,7 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
         );
         // Every answer written within what zn-sql counted for it.
         assert!(text.contains("zn_answer_undercounted_total 0"), "{text}");
-        write_runs_scraped(&text);
-        settle_scraped(&text);
-        walks_scraped(&text);
-        deadlocks_scraped(&text);
-        audit_writes_scraped(&text);
+        families_scraped(&text);
         // Module logic: its series exactly when a module has logic.
         assert_eq!(
             text.contains("zn_logic_calls_total{outcome=\"ran\"}"),
@@ -1327,5 +1323,46 @@ fn deadlocks_scraped(text: &str) {
     for lane in ["point", "range", "write"] {
         let series = format!("zn_db_deadlocks_total{{pool=\"requests\",lane=\"{lane}\"}} 0");
         assert!(text.contains(&series), "{series}: {text}");
+    }
+}
+
+// ── the sequence draws | #557 ──
+
+/// The families of the write path, the settle, the walks, the deadlocks, the audit writes and the
+/// sequence draws, each with every series it always shows.
+fn families_scraped(text: &str) {
+    write_runs_scraped(text);
+    settle_scraped(text);
+    walks_scraped(text);
+    deadlocks_scraped(text);
+    audit_writes_scraped(text);
+    sequences_scraped(text);
+}
+
+/// Every series of the sequence families is present (0 before any draw), and none carries another
+/// label than its `kind` or `reason`: never a tenant, model, field or series.
+fn sequences_scraped(text: &str) {
+    let want = [
+        "zn_sequence_draws_total{kind=\"gapless\"}",
+        "zn_sequence_draws_total{kind=\"fast\"}",
+        "zn_sequence_refused_total{reason=\"explicit\"}",
+        "zn_sequence_refused_total{reason=\"immutable\"}",
+        "zn_sequence_refused_total{reason=\"series\"}",
+        "zn_sequence_refused_total{reason=\"held\"}",
+        "zn_sequence_refused_total{reason=\"exhausted\"}",
+    ];
+    for series in want {
+        assert!(text.contains(&format!("\n{series} ")), "{series}: {text}");
+    }
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("zn_sequence_"))
+        .collect();
+    assert_eq!(lines.len(), want.len(), "{lines:?}");
+    for line in lines {
+        assert!(
+            want.iter().any(|w| line.starts_with(&format!("{w} "))),
+            "{line}"
+        );
     }
 }

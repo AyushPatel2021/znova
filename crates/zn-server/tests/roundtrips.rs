@@ -203,9 +203,11 @@ fn user_cases() -> Vec<Case> {
             json!({ "login": "bob.b@example.org" }),
         ),
         Case {
-            what: "delete a user: the credential's read, and its record rides the commit wave (its \
-                   walk a cursor declared with its first page behind the lock of what it reaches, \
-                   two statements more than the capped read before, in the same round trip; #741)",
+            what: "delete a user without a credential: the credential's keyed delete (the read it \
+                   replaced cost the same; a user with one saves the second statement, #833), and its \
+                   record rides the commit wave (its walk a cursor declared with its first page \
+                   behind the lock of what it reaches, two statements more than the capped read \
+                   before, in the same round trip; #741)",
             route: DELETE,
             budget: budget(10, 6),
             method: Method::DELETE,
@@ -353,6 +355,16 @@ fn read_cases(id: i64) -> Vec<Case> {
             "group",
             json!({ "group_by": ["state"], "limit": 1,
                     "records": { "fields": ["number", "customer"], "limit": 1 } }),
+        ),
+        // A grouping no index leads with: every group's records by one partitioned scan, in the
+        // same one statement (#841).
+        post(
+            "group orders by an unindexed field with records",
+            GROUP,
+            budget(1, 1),
+            "group",
+            json!({ "group_by": ["terms"],
+                    "records": { "fields": ["number", "customer"], "limit": 5 } }),
         ),
         // 10,000 orders of up to 1,000 lines: the page is cut to the budget before it is sent.
         post(

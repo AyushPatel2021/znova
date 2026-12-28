@@ -970,13 +970,23 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   `confirm` and AI dry runs roll the savepoint back and show the diff. Names are `snake_case`, unique per model (`ZN-E179`); roles must be visible (`ZN-E180`).
 - **Action arguments** (2026-11-22): an action may declare `params: [{ name, label, help, type,
   required?, pii?, default? }]` in display order, written in the SDK as `params: { reason: f.text({ help,
-  pii, required }) }` with the field builders. An argument is a value of a field kind, never stored: it
+  pii, required }) }` with the field builders. An argument is a value of a field kind, never stored in a
+  record (7.19 keeps copies of it, below): it
   is checked like a field (name, texts, `pii`, kind options, literal default) and may not be a `file`,
   `ref_many` or `children`, nor repeat a name (`ZN-E187`); a `money` argument's `currency` names a `ref`
   argument of the same action (`ZN-E128`); a `ref` argument's target must be visible (`ZN-E130`,
   `ZN-E131`) and resolves in the registry (`registry::Param::target`). There is no `secret`,
   `readonly`, `index`, `compute` or `default_function` key (the manifest refuses them; the SDK says
-  why). The host validates the caller's arguments before the call with the same validators as a
+  why). Nor is there a privacy key that acts on a stored value (#879): the manifest refuses `sensitive`,
+  `lookup`, `erase`, `ai`, `subject` and `sequence` on an argument, and the SDK refuses each with
+  `ZN-M047` where it used to drop it. `sensitive`: a sealed value never travels as an argument, since
+  arguments are copied in clear into the proposal's request, the chat steps and the diff (7.19 "What is
+  a copy"), so a value to keep sealed goes in a sensitive field set in its own screen; `lookup` is the
+  equality hash of a sensitive field's value for filters, and nothing filters on an argument; `erase` is
+  what an anonymisation writes over a field's value (an argument's copies are cleared by 7.19's erasure
+  and retention instead); `ai` lifts the mask on a personal field's value an AI path reads, and on an AI
+  path the model wrote the argument itself; `subject` says what erasing a person does to the record that
+  points at them; `sequence` numbers a record. `pii` stays: it keeps the argument out of logs. The host validates the caller's arguments before the call with the same validators as a
   record write and the JSON encoding of section 2.1 (an unknown name, a missing required one or a
   wrong value answers like an invalid write; a `ref` argument the caller cannot read answers not
   found), fills omitted ones with their default or `null`, and passes them as `params.args`; the HTTP
@@ -1211,6 +1221,30 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       with no job; the `ZN-H446` probe refuses a write to a row another job in the phase relies on and nothing else,
       by the primary key beside 100,000 rows of a finished job, its buffers bounded (at most one index level more
       at 100,000 than at 100); the overlay joins by the whole key.
+  - *Removing users* (part 3b step 3, 2026-12-28, lead under autopilot). A delete job's pages remove a page of
+    principal records at a time, so the credentials go the same way: `zn_auth::credential::remove_users(tx,
+    users)` deletes the credentials of every user given in one statement (`zn_sql::query::DeleteKeyed`,
+    `DELETE ... WHERE "user" = ANY($2) RETURNING "user"`; sessions and failure rows cascade) and answers the
+    users whose credential went. It replaces the per-user `remove` (a read, then a delete when there was a
+    credential), so the record write path's inline user delete moved to it as well.
+    - *Limits* (rule 18): no user sends nothing; more distinct users than the pool's lock cap (`ZN_LOCK_CAP`, a
+      repeat counted once) are refused before anything is sent (`ZN-A512` carrying `ZN-S334`), never cut, as a
+      lock past it is; the job's pages stay under the cap. The keys are sorted and repeats dropped in the one array
+      parameter (section 8 "Waves", *Keyed deletes*, for the statement).
+    - *Round trips* (rule 17): one statement for any number of users. An inline user delete sends one credential
+      statement whether the user had a credential or not (two and one before): `roundtrips.rs` `user_cases`
+      keeps the delete of a user without one at 10 statements and 6 round trips, and `audit_users.rs` now proves
+      a delete with a credential costs exactly what one without costs. `principals_changed` stays with the
+      callers, after their commit.
+    - *Tests:* zn-auth `tests/credential.rs` (`remove_users_one_and_many`: one user with its sessions and failure
+      rows, three with one already gone and repeats, none, another tenant untouched, each counted; the cap and one
+      past it, counted in distinct users: repeats at the cap pass in one statement, three distinct given four times
+      are refused with nothing sent; and the plan on the real credential table among 4,000 credentials, as the
+      application role with the tenant set: it names `zn_credential__user__uq` and holds no sequential scan, and the
+      same check fails with index scans off), zn-sql `render/tests/writes.rs` (the statement, its one sorted array,
+      no key refused) and `tests/writes.rs` (the executed plan reads the `(tenant_id, user)`-shaped unique index, no
+      sequential scan; row-level security alone leaves another tenant's rows; repeats counted once at the cap and
+      one past it).
   - *Outside writes meet the delete job* (part 3b step 4, 2026-12-28, lead under autopilot, #833): records,
     actions and schedules call `Effects::meets_jobs`; the install never does (its own path is step 1's).
     - *Hiding by a loader flag* (`Loader::hidden`, `Create::jobs`, zn-logic `hide.rs`): a write's computes and
@@ -6198,6 +6232,14 @@ measured unless marked as a guess.
       short string is often personal (a birthday, a name). Every other kind (bool, int, decimal, money,
       enum, ref, ref_many, children) is not personal unless `.pii()` says so (a salary): they hold
       numbers, fixed keys or links, and the record linked to keeps its own answer.
+    - Untrusted text (7.19 part 6; AI0a, #436): `.untrusted()` (the options form's `untrusted: true`,
+      the manifest's `"untrusted": true`, never written false) marks a field that holds text from outside
+      the tenant's people (inbound mail, what a call writes); an AI tool that reads a non-null value
+      taints its run. Only on a kind that holds text (string, text, rich_text, email, phone, url, json,
+      file: `FieldKind::holds_text`, the SDK's `TEXT_KINDS`), refused on any other at build and by `zn
+      check` (ZN-E251), and on a secret, computed, function-defaulted or numbered field, whose value comes
+      from module code or the framework (ZN-E450). It goes with `pii`, `ai`, `sensitive`, `readonly`,
+      `required` and a literal default.
     - Action `when` is a condition on the records; the server checks it with the caller's read scope in
       the one statement that checks the ids (rule 17: no extra round trip; a second statement runs only
       on a refusal, to tell the answers apart): an unreadable id is "not found" (ZN-H406), a readable one
@@ -6715,9 +6757,9 @@ measured unless marked as a guess.
       role may create, and update when `reply` is set, the acknowledgement fits), E308 (a warning: no
       role that may run an action may send a mail it lists in `sends`) and E309 (`company` ends in a
       ref to the company model, the one the principal's `company` points to; not checked when the
-      installation declares no principal). E307 is reserved: inbound text written to a field not
-      declared untrusted, which lands with the AI contract's untrusted flag (E251) before any AI path
-      reads what a mailbox wrote.
+      installation declares no principal) and E307 (inbound text written to a field that holds text
+      and is not declared untrusted; live since the AI contract's untrusted flag, E251, landed with
+      AI0a, #436, before any AI path reads what a mailbox wrote).
     - Not in this step: compiling templates and checking `reads` against them (T2), `z-if`
       conditions, attachments, the `post_message` op, running `data` and the mailbox functions (N1,
       N4), campaign sends over a filter (N3), and typed paths through the generated registry.
@@ -6788,9 +6830,9 @@ measured unless marked as a guess.
       and returns the field values to set. Each is written per record, and one generated batch entry loops
       over the job's units in one sandbox call. They run with no transaction open and read only what `reads`
       names.
-    - Untrusted text: a text field in `writes` holds what a remote service sent, so once the AI
-      contract's `untrusted` field flag lands (`ZN-E251`), a text field a call writes must be declared
-      untrusted, like a mailbox's (`ZN-E307`); its code is reserved now in `ZN-E310`-`E319`.
+    - Untrusted text: a text field in `writes` holds what a remote service sent, so a text field a
+      call writes must be declared untrusted (the AI contract's `untrusted` field flag, `ZN-E251`,
+      landed with AI0a, #436), like a mailbox's (`ZN-E307`); its code is reserved now in `ZN-E310`-`E319`.
     - `zn check` (codes from `ZN-E310`-`E319`, the rest assigned by the builder): the paths of `reads`
       and `to` (one ending in or crossing a compute logic runs on read, `ZN-E311`, assigned now), the
       shape, the headers, the expiry, an unknown or invisible model or role, an action's `calls`,
@@ -7339,6 +7381,10 @@ lists what the backend has and what is missing, each piece to get its own issue.
     group limit, one primary key probe each), its gate set before the policy. `crates/zn-sql/tests/grouped.rs`
     proves it by the plan shape (a nested loop, the gate holding `set_config` above the target) with each join
     method turned off in turn, the values alone proving nothing; the round-trip budgets are unchanged (one statement).
+  - *A grouping no index leads with* (2026-12-28, #841): the per-group laterals above are one index range only
+    for an indexed term; otherwise the page's small groups (count at most `ZN_GROUP_SCAN_ROWS`) are read by one
+    partitioned scan and its large ones by gated laterals, in the same statement (5 *A view's grouping*, "An
+    unindexed grouping reads its records in one scan").
 - **Board lanes: a board's second term** (lead, 2026-12-25, #609). A board whose grouping has two terms shows the
   first as its columns and the second as lanes: rows across the board in which every column repeats, so the columns
   line up in every lane. A third term and later are not shown. A grouping of one term is the board above, unchanged.
@@ -7387,7 +7433,9 @@ lists what the backend has and what is missing, each piece to get its own issue.
     lane. It does not make the read cheap in every case: the column heads still aggregate the whole filter on every
     read, and with a selective filter the page still walks lanes that hold no matching record until it has found
     `lanes.limit` + 1 keys. A grouping the user picks that no index covers is still
-    answered whole, under part 9's aggregate limits (statement timeout, in-flight share). That includes a board
+    answered whole, under part 9's aggregate limits (statement timeout, in-flight share), its small groups' records
+    read by one partitioned scan for the page and its large groups' by their laterals (5 *A view's grouping*,
+    #841). That includes a board
     whose user removes the second term of a two-term default: the column key page still reads the two-term index,
     but each column's first page no longer has an index range in its order (the lane field sits between) and is
     answered whole under those limits.
@@ -9396,6 +9444,73 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     spec examples' sales list (`state`, `salesperson`) gets `(state, salesperson, ordered_at desc, number, id)`:
     8 path indexes there now (`crates/zn-schema/tests/paths.rs`), three install statements each. A user-picked
     grouping without one is answered whole under the lane limits. Index data only, so `SYNC_VERSION` stays.
+  - *An unindexed grouping reads its records in one scan* (2026-12-28, #841). Each group's lateral is one index
+    range only when an index leads with the group terms; without one it walks the model's order index, keeping the
+    group's rows, until it holds `records.limit + 1` of them: about `limit + 1` times the filter's rows over the
+    group's, cheap for a large group, the whole filter for a small one, so a page of small groups cost groups x rows
+    (measured in the 2026-12-28a review: 6.6 s at 10 groups and 21.1 s at the default 80 on 1M orders, `503
+    ZN-H453` over HTTP). Now the read carries a key path (`zn_sql::query::KeyPath`, a field of `GroupRecords`):
+    `Index` keeps the laterals byte for byte; `Scan { rows }` splits the page by each group's own count (the group
+    page's first measure, `count(*)`), still in one statement. The group page becomes a `MATERIALIZED` CTE
+    `"zn$p"` inside the page's subquery (behind the same tenant gate). The groups of at most `rows` records are
+    read by one partitioned scan: the rows the groups count are kept by a hashed semi join on those groups' keys
+    (`WHERE count <= rows`), numbered by `row_number() OVER (PARTITION BY <keys> ORDER BY <records order>)`, cut
+    at `records.limit + 1` before the records' `ref` and file joins and aggregated per key. Each larger group is
+    read by the lateral above, every branch gated on `count > rows` (checked once per group before it reads). A
+    group takes exactly one side; when no group is small, the semi join's inner side is empty and the hash join
+    ends after the one outer row it fetches first, so the scan side costs nothing. `rows` is `ZN_GROUP_SCAN_ROWS`
+    (default 2,000, 0 to 1,000,000; 0 reads every group by its lateral; out of range `ZN-H733` inside
+    `ZN-H430`), bound once for both sides. The `ref` keys' laterals stay behind the gate (#848), and so do both
+    sides. On the scan side a nullable key compares as `ARRAY[k]` (array equality takes two nulls as equal and
+    still hashes), so the null group needs no branch; the laterals keep their gated branches. The server picks
+    the path with `Model::groups_by_index` (zn-engine `registry/held.rs`), from what the planner builds, never
+    from names: an index whose leading columns after `tenant_id` are exactly the group terms' columns, in any
+    order, among the keys `Model::held` reads (the declared paths' indexes and the primary key), a `ref` field's
+    or an `index` field's `(tenant_id, column)` and a unique constraint's columns. A term behind another column
+    of an index (a lane alone, a second order term) has no range of its own, so it splits.
+    Why the split (the review of the first form, a scan for every group): a grouping of few values (a state, a
+    stage, a kind) puts the whole filter in the page's groups, and the scan sorted all of it to keep `limit + 1`
+    a group: 2.68 to 2.83 s on 1M rows in 5 values (a 1M-row sort spilling 43 MB) against 0.37 to 0.48 s for the
+    laterals, so a 2 to 3M row tenant would have passed the 5 s statement bound on a grouping that worked before.
+    Measured on a scratch database (1M rows of one tenant beside 200k of another, FORCE RLS as the application
+    role, the model's order index, best of three on the VM beside a build; `limit` 20 unless said): 5 groups of
+    200,000: the split 0.44 s, the laterals 0.42 s, the scan alone 2.90 s. Groups of a fixed size, a page of 80
+    (fewer where the size has fewer groups), scan alone against laterals alone: 20 rows 1.50 s against 32.5 s
+    (`limit` 5); 100 rows 1.62 s against 7.9 s (`limit` 5); 500 rows 1.62 s against 5.09 s; 1,000 rows 1.61 s
+    against 3.36 s (1.72 s against 1.81 s at `limit` 5); 2,000 rows (40 groups) 1.53 s against 1.69 s (1.60 s
+    against 1.33 s at `limit` 5); 5,000 rows (20 groups) 1.59 s against 1.19 s; 10,000 rows (10 groups) 1.06 s
+    against 0.53 s. The two cross between 1,000 and 2,000 rows at `limit` 5 and near 2,000 at `limit` 20, hence
+    the default. Mixed pages, the split against the scan alone and the laterals alone: 10 groups of 2,000 with 30
+    of 5,000 and 10,000, 1.66 s, 1.89 s and 1.41 s; 80 groups of 500 to 1,000, 1.65 s, 1.69 s and 2.80 s. About
+    0.44 s of each is the group page's own aggregate, which every form pays.
+    The bound, stated as it is: the group page reads the tenant's whole filtered model once in every form, so a
+    page's cost grows with the rows the filter keeps. On top of it the scan side, when some group is small, reads
+    the filter once more and sorts at most page x `ZN_GROUP_SCAN_ROWS` rows (160,000 at the defaults). Each large
+    group's lateral reads the filter in the records' order up to the group's (`limit + 1`)-th row. When a group's
+    rows are spread evenly along that order, that is about `limit + 1` times the filter's rows over its count, at
+    most (`limit + 1`) x the filter's rows / `ZN_GROUP_SCAN_ROWS` (10,500 rows a group at 1M, `limit` 20), and a
+    few large groups, the case the first form lost, cost `limit + 1` rows a group more than the aggregate. When
+    the group key follows the order (a period, year or batch field on records ordered by a sequence, a date or
+    the id), a group's (`limit + 1`)-th row sits wherever the group starts, up to the end of the filter, so a page
+    of p large groups costs up to p x the filter's rows. Measured at 1M rows, 80 groups of 12,500 in sequence
+    order, a page of 80, `limit` 20: the split 8.23 s against 1.28 s for the scan alone, over the 5 s statement
+    bound, so such a page is refused with `ZN-H453`. Main ran the same laterals before, so it is no regression;
+    the page stays refused until #881 bounds that case. The crossing moves with the filter's size and `limit` (a
+    larger filter favours a higher setting), so the setting is the operator's.
+    Should a page pass the statement bound (a 10M row filter is about ten times these times, the aggregate
+    alone near the bound), the read is refused with `ZN-H453` like any aggregate under the lane limits, never
+    cut silently, and a narrower filter is answered (rule 18). The caller's scope and filter stay in the `WHERE`
+    of the numbered rows, before `row_number`, so an unreadable row never takes a rank (rule 9). The laterals
+    stay for an indexed term (#854: 283 to 460 ms at 10k groups, each group one range stopping at its limit).
+    Rule 17: still one statement (`crates/zn-server/tests/roundtrips.rs` "group orders by an unindexed field with
+    records"). Proved in `crates/zn-sql/tests/grouped.rs`: at splits of 0, 3, 100 and every group, the read
+    answers the same groups, counts, measures, key names, records and `more` as the laterals over a dozen reads
+    (a filter that drops each group's head included); the scan side reads the records' table once (one loop,
+    one window, against 20 loops for the laterals) behind the `set_config` gate with a merge join or a nested
+    loop avoided (with the hash join avoided the planner may probe an index per key instead, each loop one
+    group's rows); with 5 groups of 200,000 the semi join finds no small group, the window numbers no row, each
+    group's lateral reads at most `limit + 1` rows, and a page mixing them with two small groups answers as the
+    laterals and the scan alone do, in one statement.
 - Planner risk: R0 is metadata only, and any step on a table the same plan creates; R1 scans or builds over
   existing rows (validate, index build or drop). The planner never emits R2 or R3: data changes are
   migrations and drops are retirements.
@@ -11492,7 +11607,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   creating a principal record creates no credential (it has no password yet); an update that changes
   the login of a record that has a credential sets the credential's login to the normalised value
   (`ZN-A517` and a rollback when another credential holds it); deleting a principal record deletes its
-  credential (sessions and failure rows cascade); `active = false` keeps the credential and ends every
+  credential (sessions and failure rows cascade; `zn_auth::credential::remove_users`, one statement for any
+  number of users, section 2.2 "Removing users"); `active = false` keeps the credential and ends every
   session at its next request. Setting a password takes the login from the principal record and
   creates the credential, answering `ZN-A517` when the normalised login is taken. Module `base` stores
   logins in the normalised form (below, "Logins in the sign-in form"), so its unique constraint already
@@ -14072,7 +14188,7 @@ that framework migrations and the partition run use; the zn-schema planner does 
       the principal model), so the records grow with the write's own statements (rule 18) and never refuse
       it, as the 64-statement waves above carry any number. Its detail `{"credential"}` says whether a
       credential, and with it every session and sign-in failure of the user, went with the record
-      (`zn_auth::credential::remove`'s answer). No `session.revoke` follows it, unlike a disable: there is no
+      (`zn_auth::credential::remove_users`'s answer, section 2.2 "Removing users"). No `session.revoke` follows it, unlike a disable: there is no
       credential left whose epoch could move, and the detail already says the sessions went.
     - `user.companies` when an update changed the user's company links (the link writers' answer, as for
       roles), shaped as `user.roles`: `{"set"}` or `{"add", "remove"}` as the write gave them, company record
@@ -14086,7 +14202,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
       login change at 9 statements and 7 round trips (8 and 7 before) and a user delete at 8 and 6 (7 and 6
       before); `audit_users.rs` proves a save of the same login costs only the credential's read it cost
       before, a companies change costs exactly what the same roles change costs, and a delete with a
-      credential one statement more than one without (the credential's delete). The metrics label set
+      credential exactly what one without costs (the credential's one keyed delete, section 2.2 "Removing
+      users"; one statement more before it). The metrics label set
       (`zn_audit_writes_total{kind}`) grows by the three kinds, every kind always present.
     - Tests: `crates/zn-sql/src/audit/tests.rs` (each body's exact bytes, refusals, the largest companies
       delta, the three kinds last in `KINDS`), `crates/zn-server/src/records/user_audit/tests.rs` (an
@@ -17315,11 +17432,10 @@ customises (fields, views, rules, activity types), which the framework must neve
   token being the proof it belongs to that record; it then notifies the followers through the same fan-out, whose
   readability check still applies.
 - **Untrusted text.** Everything that arrives by mail is untrusted: the declaration's `body` must be declared
-  untrusted (`ZN-E352`), a mailbox writing inbound text to a field not declared untrusted is `ZN-E307` (reserved,
-  emitted from the first mail-in PR), and an AI session that reads such a message is tainted, so every later write
-  in it needs confirmation (6 "AI"). The AI contract's `untrusted` field flag (`ZN-E251`, reserved in prose, not
-  built) is therefore a prerequisite: if the AI contract has not landed it, the contract PR of this design adds it
-  first, alone, and announces it.
+  untrusted (`ZN-E352`), a mailbox writing inbound text to a field not declared untrusted is `ZN-E307` (live since
+  AI0a, #436), and an AI session that reads such a message is tainted, so every later write in it needs
+  confirmation (6 "AI"). The AI contract's `untrusted` field flag (`ZN-E251`) is therefore a prerequisite; it
+  landed with AI0a (#436), so this design adds only `rich` to the kinds that hold text.
 
 **9. One access path (rules 9 and 19).**
 
@@ -17480,8 +17596,8 @@ in no table, then erases the person and finds the personal one in no table but t
 
 1. Contracts, first and alone, announced to every builder: `.track()`, `capabilities.followable`, the `anchor`
    and `rich` field kinds in the manifest and the SDK (types only), the `messaging` declaration, the `notify` op
-   (refused at run time with `logic.contract`), the `untrusted` field flag if the AI contract has not landed it,
-   `rich` in place of `rich_text` everywhere the contract names it (section 2), `zn check` `ZN-E350`-`ZN-E355` and
+   (refused at run time with `logic.contract`), `rich` in the kinds that hold text (the `untrusted` field flag
+   landed with AI0a, #436), `rich` in place of `rich_text` everywhere the contract names it (section 2), `zn check` `ZN-E350`-`ZN-E355` and
    `ZN-E307`, SDK `ZN-M180`-`ZN-M184`; and the history table's contract, `source` with its `automation` and `inhook`
    values and the nullable `automation_id` and `endpoint` columns (7.14 names the rule and 7.18 the endpoint in
    history).
@@ -20378,6 +20494,35 @@ counts, the measured contention, the names of the functions and settings it adde
   moved, changed or riskier step, the build kept, another approval or none do not), `zn-sql/tests/control.rs` (the
   mark: once, again with the same hash writing nothing, refused over another hash or release with nothing
   changed).
+- #557 (draw metrics and benches; builder under autopilot, 2026-12-28). `Numbered.kind` (`zn_sql::sequence::Kind`,
+  `Gapless` or `Fast`, filled by the registry from the declaration) landed here, the first of #557, SQ2 and SQ4a to
+  start. The draw statement answers two columns more after `numbered`: `gapless` and `fast`, the numbers it gave per
+  kind (the rows of its `r{i}` of that kind: records still due, each numbered once the verdicts passed; a record with
+  two numbered fields counts once in `numbered` and twice here), as scalar counts over CTEs it already runs: still
+  one statement, no join, every statement and round trip budget unchanged. `zn_sql::sequence::drawn` decodes the
+  answer into `Drawn`; `Tx::draw` still answers the records numbered. zn-server's `SequenceMeter` (in
+  `records/sequence.rs`, read by the metrics source `Sequences`) counts `zn_sequence_draws_total{kind}` (`gapless`,
+  `fast`) and `zn_sequence_refused_total{reason}`: `explicit` (`ZN-H810`), `immutable` (`ZN-H811`), `series`
+  (`ZN-H812`, the draw's three series rules included), `held` (`ZN-H816`, 0 until SQ4a answers it) and `exhausted`
+  (`ZN-S351`), every label value always present, no tenant, model, field or series label. When: on the request
+  routes `key::commit` keeps the draw's answer from its wave (`committed`, through `keep_at`) and counts it only once
+  the wave carrying `COMMIT` returned, so a rolled-back or unknown commit counts nothing; an answer that does not
+  decode as `Drawn` is logged and counts nothing, an under-count only a bug can cause. It returns `Option<Drawn>`
+  for SQ2's spare. A schedule page counts its draw once `draw_now` sent it,
+  before its job commits in zn-jobs (a job failing after its draw has counted numbers that rolled back: rare, and
+  said in the help text). Refusals are counted by answer code at the sites that answer them (the update route's
+  parse, the update guard, the explicit check, the commit's draw, `draw_now`), so SQ4a's held answer and an SQ2
+  refill mapped through `draw_error` count with no new wiring; zn-install's shipped draws and refusals are not
+  counted (no server process; its run report says them). Benches (rule 20): `zn-sql/sequence_draw` (the render of
+  one confirm's draw), `zn-sql/sequence_draw_page` (a create of 1,000 records with a fast and a gapless field and 10
+  kept numbers, 100 iterations, apart so its band never hides the one-record render) and `zn-sql/sequence_format`
+  (the widest format through `probe`, four scope values, a daily reset). Tests: zn-sql `tests/sequence.rs` (five
+  records over two kinds answer 5, 3 and 2; one record drawing both fields 1, 1 and 1; a `when` draw counts only
+  the records it numbers; a draw that only keeps counts none), zn-server `tests/sequence.rs` (each reason counted
+  once by the route that answers it, a confirm's draws counted, a commit refused after its draw counting nothing, a
+  fast create counted as fast, a schedule page's draw, a schedule page refused at the counter's maximum counted as
+  `exhausted` by `draw_now` with no number), `tests/observe.rs` (every series present, no other label), and
+  `keep_at`'s cases in `records/key.rs`.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
@@ -20533,8 +20678,8 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
     module's own models and those it lists in `depends`; the host refuses any other op of the unit's write set
     (`logic.contract`, part 6). Reasons: the role's grant bounds what the role may do anywhere, and `writes` bounds
     what a stranger's call may do through this one door, visible in `zn check` and `zn explain`; and a text field
-    listed here holds a stranger's text, so once the AI contract's `untrusted` flag lands (`ZN-E251`) it must be
-    declared untrusted, like a mailbox's (`ZN-E307`) and a call's writes;
+    listed here holds a stranger's text, so it must be declared untrusted (the AI contract's flag, `ZN-E251`,
+    landed with AI0a, #436), like a mailbox's (`ZN-E307`) and a call's writes;
   - `sends` and `calls` (optional): the mails and call definitions a unit may queue, each also in the action's own
     `sends` and `calls`, so what a stranger can set off is listed where a reviewer reads it.
 - **Typed mapping, no code.** A pointer is RFC 6901 (at most 256 bytes and 16 tokens), resolved by the host in Rust.
@@ -20561,8 +20706,8 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
   not unique, not readable by the role, secret, or sensitive without its equality hash); `ZN-E445` `verify` or
   `sender_id` (an unknown shape, a parameter out of its grammar, `id` in the signed parts without a `sender_id`
   header); `ZN-E446` `when` or `each`; `ZN-E447` `writes`, `sends` or `calls` (a field the role may not change, a
-  computed, readonly, system or file field, a mail or call the action does not list; reserved until the `untrusted` flag
-  lands: a text field not declared untrusted); `ZN-E448` (a warning) the definition allows `token`, so its bodies are
+  computed, readonly, system or file field, a mail or call the action does not list, a text field not declared
+  untrusted); `ZN-E448` (a warning) the definition allows `token`, so its bodies are
   proven by no signature (least privilege: shown wherever the module is reviewed); `ZN-E449` (a warning) a verify
   shape with no timestamp and no signed `sender_id` (no `sender_id`, or one the signature does not cover), whose
   replays are caught only within `ZN_INHOOK_REPLAY_TTL_S` by the signed bytes' hash (part 5). A module whose `needs`
@@ -21430,8 +21575,8 @@ nothing secret is ever in a prompt.
   reserved by this design in `docs/error-codes.md`) marks a text-holding field whose value comes from outside the
   tenant's people: inbound mail (7.12, `ZN-E307`), what a call writes (2.3, `ZN-E310`-`E319`), an inbound definition's
   text (7.18). SDK `.untrusted()`; `zn check` refuses it on a kind that holds no text (`ZN-E251`) and on a secret
-  field or one the module computes (`compute`, `default_function`), whose value comes from module code and not from
-  outside (`ZN-E450`). `ZN-E451`-`ZN-E469` stay for the AI build pull requests and feature tools.
+  field, one the module computes (`compute`, `default_function`) or a sequence, whose value comes from module code or
+  the framework and not from outside (`ZN-E450`). `ZN-E451`-`ZN-E469` stay for the AI build pull requests and feature tools.
 - **What taints.** A tool result that holds a non-null value of an untrusted field, any result of a feature tool
   declared untrusted (an import's profile, sample and errors, 3.1) and every MCP call. The executor reports it; the
   chat run takes `tainted_at` at once for the rest of the turn and stores it with the turn (part 8), so the thread
@@ -21646,6 +21791,22 @@ error. `ZN-C742`-`ZN-C749` stay for its later tools.
 
 **As built.** Each build pull request records here what it settled where this design left room (exact statement
 counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
+
+- AI0a (#436), the `untrusted` field flag: `manifest::Field::untrusted` and `registry::Field::untrusted` (serde
+  default, written only when true, so every manifest without it reads and writes as before), SDK `.untrusted()` on
+  the chain (typed to the text kinds) and `untrusted: true` in the options form of the text, json and file builders.
+  The kinds that hold text are `FieldKind::holds_text`, mirrored by the SDK's `TEXT_KINDS`: `string`, `text`,
+  `rich_text`, `email`, `phone`, `url`, `json` and `file` (a file's name and media type come from outside and reach a
+  model as metadata, so an attachment field can be flagged); `rich` joins them with its kind (7.12). `ZN-E251` at
+  `<field>/untrusted` refuses any other kind; `ZN-E450` at the same pointer refuses a secret, a compute (stored or
+  not), a `default_function` and a `sequence` (the framework writes the number, so it never comes from outside); one
+  finding per field, `ZN-E251` first. Allowed beside it: `pii`, `ai`, `sensitive`, `readonly`, `required`, a literal
+  default, an extension field. `ZN-E307` is live: a mailbox whose `writes` names a field that holds text and is not
+  untrusted, at `writes/<j>`, after the `ZN-E306` checks of the same entry. The per-field check is a branch on the
+  flag and builds nothing without a finding, so the check pass's cost is unchanged. An action argument has no flag
+  (an argument comes from the caller and is never stored in a record, so no record tool returns it): the manifest's
+  `Param` refuses the key, and the SDK refuses any `untrusted` value on an argument (`ZN-M047`) rather than drop it silently. The rest of the contract (route levels, rights, flags,
+  the request key scope) is AI0b's.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
@@ -26465,6 +26626,16 @@ measurement asks for one).
     column held; with no read first it joins a wave as one statement (rule 17). Reason: `Update` sets values
     keyed by ids the caller already knows, and an epoch moved from a value read in the same transaction could
     land equal to one a concurrent write committed in between. Tests: `render/bump.rs`, `tests/wave.rs`.
+  - *Keyed deletes* (2026-12-28, #833 step 3; section 2.2 "Removing users"). `DeleteKeyed` deletes the rows of
+    one table whose key column is one of a list, `DELETE FROM t AS a WHERE a.tenant_id = $1 AND a.<key> =
+    ANY($2::int8[]) RETURNING a.<key>`, and `Tx::delete_keyed` answers the keys of the rows it deleted, so a key
+    without a row is left out. `Delete` stays keyed by ids the caller has read; this one needs no read first
+    (rule 17), as `Bump` does. The keys are sorted, repeats dropped, in one array parameter whatever their
+    number. More distinct keys than the pool's `lock_cap` are `ZN-S334` before sending, never cut; an empty
+    list is `ZN-S302` (its caller sends nothing). The key column needs an index led by `tenant_id` (the
+    credential's `(tenant_id, user)` unique key for `remove_users`). Additive, a query-model change made first
+    and alone. Tests: `render/tests/writes.rs`, `tests/writes.rs` (the index used, not a scan; the cap and one
+    past it, repeats counted once; another tenant's key untouched; only deleted keys answered).
   - *Prepared texts wait for C4b.* Write texts still change with the row count (one `VALUES` row per
     record), so preparing them per writer would only churn the cache; C4b binds arrays and makes the text
     stable, then point-shaped writes are prepared like the readers'. One exception already: the job lease,
@@ -26522,7 +26693,9 @@ measurement asks for one).
     they sent), each pool's answer memory (`zn_fair_*{pool="answers_requests|answers_jobs"}`) and
     scanners dropped mid-answer (`zn_db_cut_drops_total{pool,lane}`; C5b), answers written
     longer than counted (`zn_answer_undercounted_total`, never expected; C5b), the write path's runs
-    (`zn_write_runs_total{outcome}`, `zn_write_run_ops_alone_total`; 2.3 "Writes in runs"), the job
+    (`zn_write_runs_total{outcome}`, `zn_write_run_ops_alone_total`; 2.3 "Writes in runs"), the sequence
+    draws and refusals (`zn_sequence_draws_total{kind}`, `zn_sequence_refused_total{reason}`; 7.17 part
+    7), the job
     worker's job and effect slots, the tenant cache and holds, the log queue, the process, the per-channel
     statement counters, the build. Known gaps (sources written, nothing to
     read yet): `EgressShares` (`Egress::stats`: shares, failed names, breakers) waits for the server's

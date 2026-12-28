@@ -35,6 +35,7 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
     for mailbox in reg.mailboxes() {
         if let Some(model) = reg.get(mailbox.model) {
             inbound(reg, model, mailbox, findings);
+            inbound_text(reg, model, mailbox, findings);
         }
     }
 }
@@ -424,5 +425,35 @@ fn inbound(reg: &Registry, model: &Model, b: &Mailbox, findings: &mut Vec<Findin
                 model.id
             ),
         );
+    }
+}
+
+/// A field a mailbox writes that holds text, and that `inbound` takes (it exists, its module is seen,
+/// not computed, secret or a file), is declared `untrusted` (ZN-E307): inbound text is a stranger's, so
+/// an AI tool that reads it must know (decisions 2.3, 7.19 part 6).
+fn inbound_text(reg: &Registry, model: &Model, b: &Mailbox, findings: &mut Vec<Finding>) {
+    for (j, name) in b.writes.iter().enumerate() {
+        let Some(f) = model.field(name) else { continue };
+        let taken = reg.sees(&b.origin.module, &f.origin.module)
+            && f.compute.is_none()
+            && !f.secret
+            && !matches!(f.kind, FieldKind::File { .. });
+        if taken && f.kind.holds_text() && !f.untrusted {
+            findings.push(
+                Finding::error(
+                    code::MAILBOX_UNTRUSTED,
+                    &b.origin.module,
+                    format!("{}/writes/{j}", b.origin.pointer),
+                    format!(
+                        "mailbox {:?} writes inbound text to {name:?}, which is not declared untrusted",
+                        b.id
+                    ),
+                )
+                .fix(format!(
+                    "declare {}.{name} untrusted, so an AI tool that reads it knows the text came from outside",
+                    model.id
+                )),
+            );
+        }
     }
 }

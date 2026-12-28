@@ -7,7 +7,7 @@
 use std::time::SystemTime;
 
 use zn_sql::Tx;
-use zn_sql::query::{Col, Delete, Select, TableRef, Update, Value};
+use zn_sql::query::{Col, Select, TableRef, Update, Value};
 
 use crate::error::AuthError;
 use crate::schema::Names;
@@ -93,30 +93,6 @@ pub async fn rename(tx: &Tx, user: i64, raw: &str) -> Result<bool, AuthError> {
     Ok(changed == 1)
 }
 
-/// Deletes `user`'s credential inside `tx`, with its sessions and failure rows; `false` when there
-/// was none.
-///
-/// # Errors
-/// `ZN-A512`, `ZN-A514`.
-pub async fn remove(tx: &Tx, user: i64) -> Result<bool, AuthError> {
-    let n = names()?;
-    let Some((id, _)) = of_user(tx, &n, user).await? else {
-        return Ok(false);
-    };
-    let deleted = tx
-        .delete(&Delete {
-            tenant: tx.tenant(),
-            from: TableRef {
-                table: n.credential.clone(),
-                alias: n.c.clone(),
-            },
-            ids: vec![id],
-            filter: eq(&n.c, &n.user, Value::Int(user)),
-        })
-        .await?;
-    Ok(deleted == 1)
-}
-
 // ── Ending sessions in the caller's commit | docs/decisions.md 7.7 "Ending sessions" ──
 
 /// The statement that ends every session of each of `users` in `tenant`, for the caller's own
@@ -152,4 +128,33 @@ pub fn revoke_item(
     })
     .map_err(|e| AuthError::Database(zn_sql::DbError::Render(e)))?;
     Ok(Some(bump))
+}
+
+// ── Removing users | docs/decisions.md 2.2 "Removing users", #833 step 3 ──
+
+/// Deletes the credentials of `users` inside `tx`, with their sessions and failure rows (they
+/// cascade), and answers the users whose credential went: a user without one is left out. One
+/// statement whatever the number of users (`zn_sql::query::DeleteKeyed`), none for no user. The
+/// caller writes `principals_changed` after its commit, as for any principal write.
+///
+/// # Errors
+/// `ZN-A512` carrying `ZN-S334` for more users than the pool's lock cap (`ZN_LOCK_CAP`), refused
+/// before anything is sent and never cut (a caller with more users hands them to a job); `ZN-A518`
+/// the framework's table names cannot be built; `ZN-A512` for the database's errors.
+pub async fn remove_users(tx: &Tx, users: &[i64]) -> Result<Vec<i64>, AuthError> {
+    if users.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n = names()?;
+    Ok(tx
+        .delete_keyed(&zn_sql::query::DeleteKeyed {
+            tenant: tx.tenant(),
+            from: TableRef {
+                table: n.credential.clone(),
+                alias: n.c.clone(),
+            },
+            key: n.user.clone(),
+            keys: users.to_vec(),
+        })
+        .await?)
 }

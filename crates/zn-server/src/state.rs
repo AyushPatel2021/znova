@@ -18,7 +18,7 @@ use crate::admission::Holds;
 use crate::holds::{HoldStats, Watch};
 use crate::inflight::InFlight;
 use crate::proxy::{ProxyCounts, ProxyStats, TrustedProxies};
-use crate::records::{Idempotency, KeyMeter, Reads, RunMeter};
+use crate::records::{Idempotency, KeyMeter, Reads, RunMeter, SequenceMeter};
 use crate::tenant::TenantCache;
 use crate::zones::Zones;
 
@@ -94,6 +94,8 @@ struct Inner {
     /// How long a job page a delete job's reliance refused keeps waiting
     /// ([`AppState::set_relied_give_up`], #833); the default until set.
     relied_give_up: OnceLock<std::time::Duration>,
+    /// What the sequence draws gave and refused (rule 20; decisions 7.17 part 7, #557).
+    sequence_meter: SequenceMeter,
 }
 
 impl AppState {
@@ -164,6 +166,7 @@ impl AppState {
                 recompute_page: OnceLock::new(),
                 suspended_read: tokio::sync::Notify::new(),
                 relied_give_up: OnceLock::new(),
+                sequence_meter: SequenceMeter::default(),
             }),
         }
     }
@@ -639,6 +642,14 @@ impl AppState {
             .inner
             .relied_give_up
             .get_or_init(|| crate::jobs::RELIED_GIVE_UP)
+    }
+
+    // ── draw metrics | #557 ──
+
+    /// What the sequence draws gave and refused since start ([`SequenceMeter`], rule 20).
+    #[must_use]
+    pub fn sequence_meter(&self) -> &SequenceMeter {
+        &self.inner.sequence_meter
     }
 }
 

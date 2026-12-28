@@ -127,7 +127,8 @@ znova/
                                   decisions 7.8 "As built, step 3b"); gapless numbering on the
                                   write paths (`records/sequence.rs`, the draw and the
                                   `sequence.explicit` record in `records/key.rs`' commit, decisions
-                                  7.17), `tests/sequence.rs`; caller checks on the write path
+                                  7.17, the draws' meter `SequenceMeter` read by `metrics.rs`
+                                  `Sequences`), `tests/sequence.rs`; caller checks on the write path
                                   (`records/callers.rs`: which checks a written row runs, judged in
                                   the write's transaction, `422 ZN-H950`; decisions 2.2), unit tests
                                   in `records/callers/tests.rs`, live in `tests/callers.rs`;
@@ -347,7 +348,9 @@ znova/
                                   renderer, the draw, the date fills, `Numbering` with a
                                   create's numbering and its `sequence.explicit` record;
                                   decisions 7.17), unit tests in `sequence/tests.rs`, live in
-                                  `tests/sequence.rs`; `cascade` (the delete jobs' tables
+                                  `tests/sequence.rs`, the render benches `benches/sequence_draw.rs`,
+                                  `benches/sequence_draw_page.rs` and `benches/sequence_format.rs`
+                                  (#557); `cascade` (the delete jobs' tables
                                   `zn_cascade` and `zn_cascade_work`, migration
                                   `sql-0011-cascade`, the checks `frozen_row`, `free_row`,
                                   `frozen_targets` and `free_targets` every write composes in;
@@ -1497,6 +1500,13 @@ index range: the arms of an or times each
 arm's keyset split; 1 sends the nested form
 and no arms; decisions 3 "Keyset pages split
 by runs", 5 *One branch per rule*);
+ZN_GROUP_SCAN_ROWS 2000 (0..1000000; a
+group of a grouping no index leads with is
+read by the page's one partitioned scan while
+its count is at most this, by its own lateral
+above it; 0 reads every group by its lateral;
+out of range ZN-H733 inside ZN-H430;
+decisions 5 *A view's grouping*);
 writes, decisions 8 "Waves":
 ZN_LOCK_CAP 10000 (1 to 1000000; also cuts
 a write set's runs, decisions 2.3
@@ -2211,6 +2221,14 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   -c`, `eval` and a shell's heredoc) as one whole path part (`target_dir_reason`; one directory for several
   worktrees mixed their branches' crates and built falsely green). A shell reading a heredoc is a whole word
   (`bash`, `/bin/sh`), never a file name ending in `.sh`, so a script written with `cat > s.sh <<'EOF'` is data.
+  The shared cargo lock (`cargo_lock_reason`, #884): `flock /tmp/zn-cargo.lock` (any flock options, also `-c`)
+  around a cargo build, test, clippy, check, bench, doc, fix or llvm-cov of more than one package is refused, so a
+  waiting push hook or builder gets the lock between packages: two or more `-p`/`--package`, `--workspace`, `--all`,
+  a package glob, or no `-p` at the workspace root (inside a member's folder that member is the one package). It
+  reads through `timeout`, `env` and other prefixes, `bash -c`, `sh -c`, `eval` and a shell's heredoc; all the runs
+  held by one lock count together. `git push` takes the lock itself. Not covered: the descriptor form (`flock 9`
+  inside `( ... ) 9>/tmp/zn-cargo.lock`), a lock path held in a variable, a loop over packages in one held script
+  and a script file run under the lock (`flock ... ./x.sh`, `bash script.sh`).
 - The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside
   the repo, where `rust-toolchain.toml` applies.
 - Rule 17 (CI): `zn_sql::meter` counts what each request sends and `zn_testkit::Budget` compares it

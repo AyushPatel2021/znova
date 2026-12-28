@@ -41,8 +41,8 @@ use zn_sql::query::Verdict;
 use zn_sql::request_key::{
     self, CLAIM_BYTES, FINGERPRINT_BYTES, KEY_BYTES_MAX, KeyRef, NewClaim, SALT_BYTES, Stored,
 };
-use zn_sql::sequence::{self, Numbering};
-use zn_sql::{DbError, End, Item, Opening, Outcome, Tx, Wave, WaveError};
+use zn_sql::sequence::{self, Drawn, Numbering};
+use zn_sql::{Answer, DbError, End, Item, Opening, Outcome, Tx, Wave, WaveError};
 
 use super::apply::auth_error;
 use super::user_audit::UserAudits;
@@ -392,6 +392,9 @@ pub(crate) async fn replay<F: Future>(tx: Tx, read: F) -> F::Output {
 /// other routes store a pointer of fixed size); the draw's refusals (`409 ZN-H812`, `409 ZN-S351`);
 /// a refused audit record (`500`, its `ZN-A56x` in the log; nothing written); the commit errors of
 /// [`ApiError::db`] (`503 ZN-H455` when the outcome is unknown).
+///
+/// The draw's answer once committed (`None` with nothing to draw), its numbers counted in the
+/// sequence metrics (#557); a refused draw is counted by its reason.
 pub(crate) async fn commit(
     state: &AppState,
     tx: Tx,
@@ -399,7 +402,7 @@ pub(crate) async fn commit(
     (status, answer): (StatusCode, &Json),
     numbering: &Numbering,
     audits: &UserAudits,
-) -> Result<(), ApiError> {
+) -> Result<Option<Drawn>, ApiError> {
     let draw = if numbering.is_empty() {
         None
     } else {
@@ -430,14 +433,12 @@ pub(crate) async fn commit(
     let audited_at = |at: Option<usize>| audit_item(at, audited, &users);
     let Some(claim) = claim else {
         if items.is_empty() {
-            return tx.commit().await.map_err(ApiError::from);
+            return tx.commit().await.map(|()| None).map_err(ApiError::from);
         }
-        return match committed(tx, items).await {
-            Ok(()) => Ok(()),
+        return match committed(tx, items, drawn).await {
+            Ok(answer) => Ok(counted(state, answer)),
             Err(e) if audited_at(e.at) => Err(audit_failed(&e.error)),
-            Err(e) if drawn.is_some() && e.at == drawn => {
-                Err(super::sequence::draw_error(&e.error))
-            }
+            Err(e) if drawn.is_some() && e.at == drawn => Err(refused_draw(state, &e.error)),
             Err(e) => Err(ApiError::db(&e.error)),
         };
     };
@@ -454,9 +455,9 @@ pub(crate) async fn commit(
         status.as_u16(),
         answer,
     ));
-    match committed(tx, items).await {
-        Ok(()) => Ok(()),
-        Err(e) if drawn.is_some() && e.at == drawn => Err(super::sequence::draw_error(&e.error)),
+    match committed(tx, items, drawn).await {
+        Ok(answer) => Ok(counted(state, answer)),
+        Err(e) if drawn.is_some() && e.at == drawn => Err(refused_draw(state, &e.error)),
         Err(e) if audited_at(e.at) => Err(audit_failed(&e.error)),
         Err(e) => Err(finish_failed(&e, at, claim.keyed)),
     }
@@ -743,14 +744,19 @@ fn shifted(mut e: WaveError, from: usize) -> WaveError {
 
 /// Sends `items` ([`waves`]) and commits with the last wave; a failure's place counts from the
 /// first item, and a wave failing before the last rolls the transaction back. No items commit
-/// plainly: an empty wave is never sent (the callers commit plainly before they get here).
+/// plainly: an empty wave is never sent (the callers commit plainly before they get here). The
+/// answer of the item at `keep` (counted from the first item), once committed.
 ///
 /// # Errors
 /// The first failing statement's, or the commit's, [`WaveError`].
-async fn committed(tx: Tx, items: Vec<zn_sql::Fixed>) -> Result<(), WaveError> {
+async fn committed(
+    tx: Tx,
+    items: Vec<zn_sql::Fixed>,
+    keep: Option<usize>,
+) -> Result<Option<Answer>, WaveError> {
     let mut waves = waves(items);
     let Some((from, last)) = waves.pop() else {
-        return tx.commit().await.map_err(|error| WaveError {
+        return tx.commit().await.map(|()| None).map_err(|error| WaveError {
             at: None,
             outcome: if matches!(error, DbError::CommitUnknown(_)) {
                 Outcome::Unknown
@@ -760,28 +766,40 @@ async fn committed(tx: Tx, items: Vec<zn_sql::Fixed>) -> Result<(), WaveError> {
             error,
         });
     };
+    let mut kept = None;
     for (start, wave) in waves {
-        if let Err(e) = tx.send(wave).await {
-            let _ = tx.rollback().await;
-            return Err(shifted(e, start));
+        match tx.send(wave).await {
+            Ok(answers) => kept = kept.or_else(|| keep_at(answers.into_vec(), start, keep)),
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(shifted(e, start));
+            }
         }
     }
-    tx.finish(last, End::Commit)
+    let answers = tx
+        .finish(last, End::Commit)
         .await
-        .map(drop)
-        .map_err(|e| shifted(e, from))
+        .map_err(|e| shifted(e, from))?;
+    Ok(kept.or_else(|| keep_at(answers.into_vec(), from, keep)))
 }
 
 /// Sends `items` ([`waves`]) on `tx` without ending it (a schedule page, which its job commits); a
-/// failure's place counts from the first item.
+/// failure's place counts from the first item. The answer of the item at `keep` (counted from the
+/// first item).
 ///
 /// # Errors
 /// The first failing statement's [`WaveError`].
-pub(crate) async fn sent(tx: &Tx, items: Vec<zn_sql::Fixed>) -> Result<(), WaveError> {
+pub(crate) async fn sent(
+    tx: &Tx,
+    items: Vec<zn_sql::Fixed>,
+    keep: Option<usize>,
+) -> Result<Option<Answer>, WaveError> {
+    let mut kept = None;
     for (start, wave) in waves(items) {
-        tx.send(wave).await.map_err(|e| shifted(e, start))?;
+        let answers = tx.send(wave).await.map_err(|e| shifted(e, start))?;
+        kept = kept.or_else(|| keep_at(answers.into_vec(), start, keep));
     }
-    Ok(())
+    Ok(kept)
 }
 
 /// Whether the item at `at` (counted from the first of all the commit's items, [`shifted`]) is an
@@ -814,6 +832,42 @@ pub(crate) fn unflag_principals(answer: &mut Json) {
     if let Some(map) = answer.as_object_mut() {
         map.remove(PRINCIPALS);
     }
+}
+
+// ── The draw's answer, counted | #557 ──
+
+/// The answer at `keep` (counted from the first item) of a wave whose first item is `start`:
+/// none when `keep` is none, in an earlier wave or past this wave's end.
+fn keep_at<T>(answers: Vec<T>, start: usize, keep: Option<usize>) -> Option<T> {
+    let at = keep?.checked_sub(start)?;
+    answers.into_iter().nth(at)
+}
+
+/// The committed draw's answer decoded and its numbers counted (`state.sequence_meter()`). A
+/// draw that committed but answered another shape is a bug: logged, counted nothing, and the
+/// write still answered as committed.
+pub(crate) fn counted(state: &AppState, answer: Option<Answer>) -> Option<Drawn> {
+    let Answer::Rows(rows) = answer? else {
+        tracing::error!("the sequence draw answered no rows");
+        return None;
+    };
+    match sequence::drawn(&rows) {
+        Ok(drawn) => {
+            state.sequence_meter().drawn(&drawn);
+            Some(drawn)
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "the sequence draw's answer");
+            None
+        }
+    }
+}
+
+/// The draw's refusal ([`super::sequence::draw_error`]), counted by its reason.
+pub(crate) fn refused_draw(state: &AppState, e: &DbError) -> ApiError {
+    let answer = super::sequence::draw_error(e);
+    state.sequence_meter().refused(&answer);
+    answer
 }
 
 #[cfg(test)]
@@ -1157,5 +1211,16 @@ mod tests {
         assert_eq!((c.drawn, c.audited, c.users), (None, None, 1..2));
         let c = closing(None, None, None, Vec::new());
         assert_eq!((c.items.len(), c.users), (0, 0..0));
+    }
+
+    #[test]
+    fn the_kept_answer_is_read_only_from_the_wave_holding_it() {
+        // Items 3, 4 and 5 make up this wave.
+        let wave = || vec!["a", "b", "c"];
+        assert_eq!(keep_at(wave(), 3, Some(1)), None, "kept in an earlier wave");
+        assert_eq!(keep_at(wave(), 3, Some(3)), Some("a"));
+        assert_eq!(keep_at(wave(), 3, Some(5)), Some("c"));
+        assert_eq!(keep_at(wave(), 3, None), None, "nothing kept");
+        assert_eq!(keep_at(wave(), 3, Some(6)), None, "kept in a later wave");
     }
 }

@@ -17,8 +17,9 @@ use zn_sql::{DbConfig, Ident, Waits};
 
 use crate::proxy::TrustedProxies;
 use crate::records::{
-    CURSOR_MAX_BYTES, GROUP_TERMS, Idempotency, KEYSET_SPLIT_BRANCHES, MAX_KEYSET_SPLIT_BRANCHES,
-    MAX_TERMS_SETTING, ORDER_TERMS, PAGE_MAX, RELATED_PAGE_MAX, Reads, key,
+    CURSOR_MAX_BYTES, GROUP_SCAN_ROWS, GROUP_TERMS, Idempotency, KEYSET_SPLIT_BRANCHES,
+    MAX_GROUP_SCAN_ROWS, MAX_KEYSET_SPLIT_BRANCHES, MAX_TERMS_SETTING, ORDER_TERMS, PAGE_MAX,
+    RELATED_PAGE_MAX, Reads, key,
 };
 use crate::tenant::{
     DEFAULT_PER_MINUTE, HostBounds, HostRate, MAX_KNOWN, MAX_NETWORKS, MAX_PER_MINUTE, MAX_UNKNOWN,
@@ -789,7 +790,8 @@ fn jobs_switch(get: &impl Fn(&str) -> Option<String>) -> Result<bool, ConfigErro
 }
 
 /// `ZN_PAGE_MAX`, `ZN_RELATED_PAGE_MAX`, `ZN_COMPANIES_INLINE`, `ZN_CURSOR_MAX_BYTES`,
-/// `ZN_ORDER_TERMS`, `ZN_GROUP_TERMS`, the `ZN_FILTER_*` limits and `ZN_KEYSET_SPLIT_BRANCHES`.
+/// `ZN_ORDER_TERMS`, `ZN_GROUP_TERMS`, the `ZN_FILTER_*` limits, `ZN_KEYSET_SPLIT_BRANCHES` and
+/// `ZN_GROUP_SCAN_ROWS` (out of its range `ZN-H733` inside `ZN-H430`, as the aggregate reads').
 fn read_settings(get: &impl Fn(&str) -> Option<String>) -> Result<Reads, ConfigError> {
     Ok(Reads {
         page_max: page(number(
@@ -839,6 +841,17 @@ fn read_settings(get: &impl Fn(&str) -> Option<String>) -> Result<Reads, ConfigE
             )?,
             "ZN_KEYSET_SPLIT_BRANCHES",
         )?,
+        group_scan_rows: u32::try_from(
+            number(
+                get,
+                "ZN_GROUP_SCAN_ROWS",
+                u64::from(GROUP_SCAN_ROWS),
+                0,
+                u64::from(MAX_GROUP_SCAN_ROWS),
+            )
+            .map_err(|e| err(e.var, format!("ZN-H733: {}", e.reason)))?,
+        )
+        .unwrap_or(MAX_GROUP_SCAN_ROWS),
     })
 }
 
@@ -2980,6 +2993,7 @@ mod tests {
             ("ZN_CURSOR_MAX_BYTES", "1024"),
             ("ZN_ORDER_TERMS", "1"),
             ("ZN_GROUP_TERMS", "1"),
+            ("ZN_GROUP_SCAN_ROWS", "0"),
         ])
         .map(|c| (c.reads, c.request_pool().answer_cells));
         assert_eq!(
@@ -2994,6 +3008,7 @@ mod tests {
                     group_terms: 1,
                     filter: zn_engine::compile::FilterLimits::DEFAULT,
                     keyset_split_branches: crate::records::KEYSET_SPLIT_BRANCHES,
+                    group_scan_rows: 0,
                 },
                 1000
             ))
@@ -3006,8 +3021,28 @@ mod tests {
             ("ZN_CURSOR_MAX_BYTES", "1048576"),
             ("ZN_ORDER_TERMS", "256"),
             ("ZN_GROUP_TERMS", "256"),
+            ("ZN_GROUP_SCAN_ROWS", "1000000"),
         ]);
         assert!(top.is_ok(), "{top:?}");
+        assert_eq!(
+            top.map(|c| c.reads.group_scan_rows).ok(),
+            Some(MAX_GROUP_SCAN_ROWS)
+        );
+        assert_eq!(Reads::default().group_scan_rows, GROUP_SCAN_ROWS);
+        // Past the top, or below 0: refused with the aggregate reads' code, never clamped.
+        for value in ["1000001", "-1"] {
+            assert_eq!(
+                with(&[("ZN_GROUP_SCAN_ROWS", value)])
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                Err(
+                    "ZN-H430: ZN_GROUP_SCAN_ROWS: ZN-H733: expected a whole number from 0 to \
+                     1000000"
+                        .to_owned()
+                ),
+                "{value}"
+            );
+        }
         for (var, value) in [
             ("ZN_ANSWER_CELLS", "999"),
             ("ZN_ANSWER_CELLS", "2500001"),

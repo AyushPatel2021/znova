@@ -76,6 +76,9 @@
 //!   `crates/zn-sql/src/db/aggregate.rs` -> pool `aggregates_requests`, one slot per group or exact
 //!   count; docs/decisions.md 8 "Aggregate share"). The refusals per route are
 //!   `zn_aggregate_reads_total` of [`crate::observe`].
+//! - [`Sequences`]: the sequence draws (`AppState::sequence_meter`, a
+//!   `crate::records::SequenceMeter`): the numbers the draw statement gave per kind and the
+//!   numbered writes refused per reason (docs/decisions.md 7.17 part 7, #557).
 //!
 //! `tools/check_repo.py` fails when a `pub fn <name>(&self) -> <...>Stats` outside tests is not
 //! read here (its type named, its `Stats` type and `.<name>(` in code, not in comments), or a file
@@ -1203,6 +1206,7 @@ pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dy
     out.push(Box::new(AggregateSlots {
         db: state.db().clone(),
     }));
+    out.push(Box::new(Sequences(state.clone())));
     out
 }
 
@@ -1701,6 +1705,42 @@ const DEADLOCKS: Family = Family {
     name: "zn_db_deadlocks_total",
     help: "Transactions Postgres rolled back to end a deadlock (40P01, answered ZN-H454 or ZN-H452).",
 };
+
+// ── the sequence draws | #557 ──
+
+const SEQUENCE_DRAWS: Family = Family {
+    name: "zn_sequence_draws_total",
+    help: "Numbers given to records by the sequence draw statement, per kind (decisions 7.17 part \
+           7); a schedule page counts its draw before its job commits.",
+};
+const SEQUENCE_REFUSED: Family = Family {
+    name: "zn_sequence_refused_total",
+    help: "Numbered writes refused, per reason: explicit (ZN-H810), immutable (ZN-H811), series \
+           (ZN-H812), held (ZN-H816), exhausted (ZN-S351).",
+};
+
+/// The sequence draws ([`crate::records::SequenceMeter`]): every label value always present.
+pub struct Sequences(pub AppState);
+
+impl Source for Sequences {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        let s: crate::records::SequenceStat = self.0.sequence_meter().snapshot();
+        for (kind, n) in [("gapless", s.gapless), ("fast", s.fast)] {
+            out.counter(SEQUENCE_DRAWS, &[("kind", kind)], n as f64);
+        }
+        for (reason, n) in [
+            ("explicit", s.explicit),
+            ("immutable", s.immutable),
+            ("series", s.series),
+            ("held", s.held),
+            ("exhausted", s.exhausted),
+        ] {
+            out.counter(SEQUENCE_REFUSED, &[("reason", reason)], n as f64);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

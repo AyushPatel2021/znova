@@ -460,7 +460,9 @@ impl<'a> Writer<'a> {
         self.meter.answer(held, affected);
         if affected == 0 {
             if series_guarded && self.still_at(model, scope, id, current).await? {
-                return Err(sequence::series_moved(id));
+                let moved = sequence::series_moved(id);
+                self.state.sequence_meter().refused(&moved);
+                return Err(moved);
             }
             // Changed since the read above: refused by the guard when it no longer meets its rows.
             let refused = self.refusal(model, &scope.rows, id).await?;
@@ -530,9 +532,10 @@ impl<'a> Writer<'a> {
             .map_err(fault)?;
         let principal = self.is_principal(model);
         let credential = if principal {
-            zn_auth::credential::remove(self.tx, id)
+            !zn_auth::credential::remove_users(self.tx, &[id])
                 .await
                 .map_err(|e| auth_error(&e))?
+                .is_empty()
         } else {
             false
         };
@@ -1740,7 +1743,9 @@ impl Writer<'_> {
                 && !sequence::manages(self.state, self.caller)?
             {
                 let at = drafts.get(r).map_or("/values", |d| d.at.as_str());
-                return Err(sequence::explicit_refused(model, field, at));
+                let refused = sequence::explicit_refused(model, field, at);
+                self.state.sequence_meter().refused(&refused);
+                return Err(refused);
             }
             let when = field.sequence_when();
             let (d, filled) = numbering::create_due(
@@ -1843,9 +1848,21 @@ impl Writer<'_> {
             .appends(tenant, self.state.audit_body())
             .map_err(|e| ApiError::internal(&e.to_string()))?;
         let (items, drawn) = now_items(draw, bump, appends);
-        super::key::sent(self.tx, items)
-            .await
-            .map_err(|e| now_failed(&e, drawn))
+        // The draw's numbers are counted once sent (its job commits after it), a refusal by
+        // its reason (#557).
+        match super::key::sent(self.tx, items, drawn).await {
+            Ok(answer) => {
+                super::key::counted(self.state, answer);
+                Ok(())
+            }
+            Err(e) => {
+                let answer = now_failed(&e, drawn);
+                if e.at.is_some() && e.at == drawn {
+                    self.state.sequence_meter().refused(&answer);
+                }
+                Err(answer)
+            }
+        }
     }
 }
 
