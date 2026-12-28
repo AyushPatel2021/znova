@@ -1948,4 +1948,12 @@ impl Worker {
             Outcome::LeaseLost
         })
     }
+
+    /// Tells the worker it is stopping, as the start of a shutdown does ([`Worker::serve`]): no new
+    /// lease, and a bulk run gives its job back at its next page boundary. Test builds only (the
+    /// `test-pass` feature), so a test can stop a run at a point it chooses without a timer.
+    #[cfg(any(test, feature = "test-pass"))]
+    pub fn stop_leasing(&self) {
+        self.inner.stopping.store(true, Ordering::Release);
+    }
 }

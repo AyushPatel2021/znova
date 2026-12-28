@@ -21,6 +21,7 @@ use zn_jobs::{
     enqueue,
 };
 use zn_sql::admin::Admin;
+use zn_sql::query::TenantId;
 use zn_sql::{Db, DbError, Tx};
 use zn_testkit::{Budget, measure};
 
@@ -596,34 +597,93 @@ async fn bulk_stopping_worker_gives_the_job_back_with_the_page_commit() -> commo
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn bulk_stopping_worker_in_a_pause_writes_no_page_more() -> common::Result {
+/// Where a test keeps its worker for [`stopper`] (taken out at the end: the worker's handlers hold
+/// the check that holds it).
+type Slot = Arc<std::sync::Mutex<Option<Worker>>>;
+
+/// An admission check that admits every tenant and, on its `nth` call, first tells the worker in
+/// `slot` to stop ([`Worker::stop_leasing`]): a stop that lands exactly where the test says, never
+/// raced against a timer. A run asks it before each page (after the stopping flag, so a stop it
+/// makes is seen from the next ask on) and again when a page goes on.
+fn stopper(nth: usize, slot: Slot) -> impl Fn(TenantId) -> Admit + Send + Sync + 'static {
+    let calls = AtomicUsize::new(0);
+    move |_| {
+        if calls.fetch_add(1, Ordering::SeqCst) + 1 == nth {
+            let w = slot.lock().ok().and_then(|held| held.clone());
+            if let Some(w) = w {
+                w.stop_leasing();
+            }
+        }
+        Admit::All
+    }
+}
+
+/// A worker for `pager` whose admission check stops it on its `nth` call ([`stopper`]).
+fn stopped_worker(
+    db: &Db,
+    pager: &Pager,
+    pace: Pace,
+    nth: usize,
+) -> common::Result<(Worker, Slot)> {
+    let slot: Slot = Arc::default();
+    let handlers = Handlers::new()
+        .with_bulk(KIND, pager.clone(), pace)
+        .with_admission(stopper(nth, slot.clone()));
+    let w = Worker::new(db.clone(), handlers, vec![], quick())?;
+    if let Ok(mut held) = slot.lock() {
+        *held = Some(w.clone());
+    }
+    Ok((w, slot))
+}
+
+#[tokio::test]
+async fn bulk_stop_during_a_page_gives_the_job_back_in_its_own_commit() -> common::Result {
     let t = database().await?;
     let owner = Admin::connect(t.owner_url()).await?;
     let pager = Pager::new(&[Page::More, Page::More, Page::Done], t.owner_url());
-    let mut config = quick();
-    config.lease = Duration::from_secs(30);
-    config.grace = Duration::from_secs(30);
-    // A pause just short of the shortest wait: the run sleeps holding its slot.
-    let pause = MIN_LATER.saturating_sub(Duration::from_millis(100));
-    let w = worker(t.db(), &pager, Pace::new(MAX_BULK_RUN, pause), config)?;
+    // Warm the statement caches with the same run once, then drop its job.
+    let (warm, slot) = stopped_worker(t.db(), &pager, steady(), 1)?;
+    let first = add(t.db()).await?;
+    assert_eq!(warm.pass(T1).await?.outcomes, [(first, Outcome::Later)]);
+    drop(slot.lock().map(|mut held| held.take()));
+    owner
+        .script(&format!("DELETE FROM zn_job WHERE id = {first}"))
+        .await?;
+    // The stop lands when page 1 is asked for, after the flag was read: page 1 runs, and its own
+    // commit gives the job back, with no statement more than a page that goes on.
+    let pager = Pager::new(&[Page::More, Page::More, Page::Done], t.owner_url());
+    let (w, slot) = stopped_worker(t.db(), &pager, steady(), 1)?;
     let id = add(t.db()).await?;
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let watch = async {
-        // Page 1 committed: the run is in its pause.
-        for _ in 0..2000 {
-            if runs(t.db(), T1).await.is_ok_and(|r| r == [id]) {
-                break;
-            }
-            w.wake();
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let _ = stop.send(());
-    };
-    let serving = w.serve(&One, async {
-        drop(stopped.await);
-    });
-    tokio::join!(watch, serving);
+    let (pass, sent) = measure(w.pass(T1)).await;
+    drop(slot.lock().map(|mut held| held.take()));
+    assert_eq!(pass?.outcomes, [(id, Outcome::Later)]);
+    assert_eq!(pager.pages(), 1, "no page after the stop");
+    Budget {
+        statements: IDLE.statements + PER_PAGE.statements,
+        round_trips: IDLE.round_trips + PER_PAGE.round_trips,
+    }
+    .check(
+        "a visit whose one bulk page gives the job back at the stop",
+        sent,
+    )?;
+    assert_eq!(row(t.db(), T1, id).await?, ("ready".to_owned(), 0, None));
+    due_already(&owner, id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bulk_stop_during_a_pause_writes_no_page_more() -> common::Result {
+    let t = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let pager = Pager::new(&[Page::More, Page::More, Page::Done], t.owner_url());
+    // The stop lands when page 1 goes on, after the flag was read: page 1 commits with the lease
+    // check and pauses, and the run gives the job back before page 2.
+    let pace = Pace::new(MAX_BULK_RUN, Duration::from_millis(50));
+    let (w, slot) = stopped_worker(t.db(), &pager, pace, 2)?;
+    let id = add(t.db()).await?;
+    let pass = w.pass(T1).await;
+    drop(slot.lock().map(|mut held| held.take()));
+    assert_eq!(pass?.outcomes, [(id, Outcome::Later)]);
     assert_eq!(pager.pages(), 1, "the pause ended in the stop");
     assert_eq!(runs(t.db(), T1).await?, [id]);
     assert_eq!(row(t.db(), T1, id).await?, ("ready".to_owned(), 0, None));

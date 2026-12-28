@@ -3628,7 +3628,9 @@ only wake a worker sooner.
     leases one; a cut at shutdown keeps the committed pages; the statements of a three-page job pinned with
     `zn_testkit::Budget`; and for #898: a failure after a committed page retried with the attempt given back
     even on the last attempt, a failure before any page buried on it; a stopping worker giving the job back
-    with the page's commit and from its pause, no page after; a slice spent keeping a 5 s pause; no third page
+    with the page's commit (under `serve`, and with the visit's statements pinned: no statement more than a
+    page that goes on) and from its pause, no page after, each stop landing where the test puts it (the
+    test-only `Worker::stop_leasing`, called from the admission check), never raced against a timer; a slice spent keeping a 5 s pause; no third page
     started in a 3 s lease after two of a second; admission refused during a page and before the first, then
     the job going on once admitted) and the unit tests of the runner's next move, of the pace at its edges
     (and the longest slice below the default lease's deadline), of the registration checks, and of the two
