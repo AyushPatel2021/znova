@@ -10539,7 +10539,11 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
       recorded on the release row in the statement that inserts it (`Migrator::insert_release_marked`, from
       `apply::Gate::sync_key`), so no statement is added. Migration `install-0009-release-sync` (risk R0): a
       nullable `text` column with no default on a control table, metadata only, nothing backfilled; a release
-      recorded before it reads null and is judged by time alone. Three `tests/numbered.rs` cases showed the false
+      recorded before it reads null and is judged by time alone. So a pending release a `changes_alone` run
+      recorded before `install-0009` (key null) refuses the first deploy of a new target for every tenant; `zn
+      migrate` on the installed target moves them all, since the key's code part (`zn_install::sync`: the crate's
+      version and the sources of the data half) changed with the binary that brings `install-0009`, so no row holds
+      it, and the new target then contracts. Three `tests/numbered.rs` cases showed the false
       positive (each refused for all tenants by time alone) and are the regression, with
       `a_release_with_the_target_unchanged_lets_the_next_plain_run_contract_it`: a release with the target
       unchanged, then a new target that contracts it in one plain run. The data half's writes do not change (the
@@ -10555,9 +10559,8 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     - *The way out* is the installed release run again for those tenants once their jobs end (`zn migrate` on the
       installed target, without `--contract`, which moves every tenant), then the new target or the contract.
     - *Not chosen:* a release id per `zn_tenant_sync` row (a migration of a table with a row per tenant, and rows
-      written before it would carry none, so the first contract after it could not tell); checking the run's own
-      tenants only (`Migrator::behind_among`, the first version of this PR: a run for some tenants contracted past
-      the others); refreshing `synced_at` of the tenants a run skips (it still refused every deploy after a
+      written before it would carry none, so the first contract after it could not tell); checking only the run's
+      own tenants (a run for some tenants would contract past the others); refreshing `synced_at` of the tenants a run skips (it still refused every deploy after a
       `changes_alone` release until an extra run). The run's own release, contracted with `--contract` in the
       schema half before its walk, is not checked this way (no tenant has run it yet); the listing of live jobs
       before the schema half keeps guarding it.
