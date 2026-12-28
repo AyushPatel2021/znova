@@ -403,6 +403,7 @@ impl Builder<'_> {
             lookup: field.lookup,
             erase: field.erase.clone(),
             ai: field.ai,
+            untrusted: field.untrusted,
             subject: field.subject.clone(),
             default: field.default.clone(),
             compute: field.compute.clone(),

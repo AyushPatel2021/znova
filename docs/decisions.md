@@ -6145,6 +6145,14 @@ measured unless marked as a guess.
       short string is often personal (a birthday, a name). Every other kind (bool, int, decimal, money,
       enum, ref, ref_many, children) is not personal unless `.pii()` says so (a salary): they hold
       numbers, fixed keys or links, and the record linked to keeps its own answer.
+    - Untrusted text (7.19 part 6; AI0a, #436): `.untrusted()` (the options form's `untrusted: true`,
+      the manifest's `"untrusted": true`, never written false) marks a field that holds text from outside
+      the tenant's people (inbound mail, what a call writes); an AI tool that reads a non-null value
+      taints its run. Only on a kind that holds text (string, text, rich_text, email, phone, url, json,
+      file: `FieldKind::holds_text`, the SDK's `TEXT_KINDS`), refused on any other at build and by `zn
+      check` (ZN-E251), and on a secret, computed, function-defaulted or numbered field, whose value comes
+      from module code or the framework (ZN-E450). It goes with `pii`, `ai`, `sensitive`, `readonly`,
+      `required` and a literal default.
     - Action `when` is a condition on the records; the server checks it with the caller's read scope in
       the one statement that checks the ids (rule 17: no extra round trip; a second statement runs only
       on a refusal, to tell the answers apart): an unreadable id is "not found" (ZN-H406), a readable one
@@ -6662,9 +6670,9 @@ measured unless marked as a guess.
       role may create, and update when `reply` is set, the acknowledgement fits), E308 (a warning: no
       role that may run an action may send a mail it lists in `sends`) and E309 (`company` ends in a
       ref to the company model, the one the principal's `company` points to; not checked when the
-      installation declares no principal). E307 is reserved: inbound text written to a field not
-      declared untrusted, which lands with the AI contract's untrusted flag (E251) before any AI path
-      reads what a mailbox wrote.
+      installation declares no principal) and E307 (inbound text written to a field that holds text
+      and is not declared untrusted; live since the AI contract's untrusted flag, E251, landed with
+      AI0a, #436, before any AI path reads what a mailbox wrote).
     - Not in this step: compiling templates and checking `reads` against them (T2), `z-if`
       conditions, attachments, the `post_message` op, running `data` and the mailbox functions (N1,
       N4), campaign sends over a filter (N3), and typed paths through the generated registry.
@@ -6735,9 +6743,9 @@ measured unless marked as a guess.
       and returns the field values to set. Each is written per record, and one generated batch entry loops
       over the job's units in one sandbox call. They run with no transaction open and read only what `reads`
       names.
-    - Untrusted text: a text field in `writes` holds what a remote service sent, so once the AI
-      contract's `untrusted` field flag lands (`ZN-E251`), a text field a call writes must be declared
-      untrusted, like a mailbox's (`ZN-E307`); its code is reserved now in `ZN-E310`-`E319`.
+    - Untrusted text: a text field in `writes` holds what a remote service sent, so a text field a
+      call writes must be declared untrusted (the AI contract's `untrusted` field flag, `ZN-E251`,
+      landed with AI0a, #436), like a mailbox's (`ZN-E307`); its code is reserved now in `ZN-E310`-`E319`.
     - `zn check` (codes from `ZN-E310`-`E319`, the rest assigned by the builder): the paths of `reads`
       and `to` (one ending in or crossing a compute logic runs on read, `ZN-E311`, assigned now), the
       shape, the headers, the expiry, an unknown or invisible model or role, an action's `calls`,
@@ -10054,8 +10062,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
           and T1 stays held until a run for every tenant moves it; a contract reads past a released hold and a
           `ZN-H819` hold to the first that holds it back, and runs once none does) and
           `crates/zn-install/tests/install.rs` (a
-          same-target plan that adds a path index: the run for T2, like the run for both, is refused naming
-          T1 with nothing applied; released, the run for T2 contracts and builds the index). A full run is
+          same-target plan that adds a path index: while T1 is held, the run for T2 plans nothing on every run
+          and is never refused (see "No deadlock" below); released, the run for T2 contracts and builds the
+          index). A full run is
           unchanged (its tenants' holds were always seen).
     - **Releasing a hold** (lead, 2026-12-16; replaces deleting the `zn_tenant_hold` row by hand):
       `zn tenant release <host> --reason <text>` (`zn_install::Executor::release_hold`,
@@ -10490,7 +10499,8 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     last is enough (2026-12-27, cascade part 3b step 1b, review of #842): the planner orders a plan's steps by
     stage (a stable sort, `zn_schema::planner`), every `AddForeignKey` is made in `Stage::ForeignKey` as a
     `NOT VALID` catalog change, and its validation and every index come in later stages, so the span the key
-    is held over holds only short catalog steps (a key between two triggers that changes nothing at most), never
+    is held over holds only short catalog steps (other `NOT VALID` key additions, such as a key into a table the plan
+    creates, and short catalog changes), never
     an index or table build; `zn-schema`'s planner tests fail a plan whose expand `AddForeignKey` steps are not one
     block. Taking the key per run of adjacent triggers was built and dropped: it cost three statements and a wait
     point per run for no shorter hold. Past `ZN_INSTALL_CASCADE_WAIT_MS` (900,000; 0
@@ -10648,13 +10658,145 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     `tests/across.rs`: the pager over 1,001 tables in slices.
   - *Not built here:* the comparison of a job's edges with `pg_constraint` (its start and the worker's adoption)
     needs a new condition of the query model and comes with them in part 3b.
+  - *A contract waits for every tenant of its release* (2026-12-27, review 2026-12-27c, #849; every tenant of the
+    database and the release's key, both lead under autopilot, 2026-12-28). The job checks above see only live jobs: a tenant a run left
+    unmoved (`ZN-M096`: a job checking or deleting its records, or a reference its logic sets meeting a record
+    being deleted) whose job has ended since showed nothing, so the next deploy's new target contracted the
+    pending release past a tenant that never ran its data steps, and so did `--contract` on the installed target.
+    A contract can add a `NOT NULL` or a `CHECK`, or drop a column whose backfill that tenant never got, and soft
+    drops do not make the other contracts safe. So on every path that runs the pending release's contract (asked
+    for, run first by a new target with or without `--contract`), before the replan and the contract lock, the run
+    lists the tenants **of the database**, held or not, that have not finished that release's data steps and
+    refuses with `ZN-M091` (`InstallError::ContractBehind`) naming the release and them, nothing changed, the
+    release still `Expanded` and serving. Every tenant, not only the run's: the contract changes the shared tables
+    for all of them, so a run for some tenants (`zn tenant create`, `zn migrate` for a few) is refused for a tenant
+    left behind outside it too. The list comes from the reviewed cross-tenant listing `zn_behind_tenants` (section
+    7.1 "Tenants behind a release listed across tenants": tenant ids only, a keyset walk of 10,000 tenants a page).
+    - *Behind:* a tenant whose `zn_tenant_sync` row is missing, or was written before the release's
+      `zn_schema_release` row (`synced_at < created_at`) and holds another key than the release's
+      (`zn_schema_release.sync_sha256`, the key of the target the run that recorded it moved tenants to). A run
+      writes a tenant's row only after its data half finished in full, and forgets it before touching the tenant,
+      so a tenant passed over, stopped part way or never reached (one created after the release included) has
+      none, and one moved on a later visit of the same run has a fresh one. A tenant held for repeated numbers
+      (`ZN-H819`) keeps its row with a key no target has (`zn_sql::control::migrator::HELD_NUMBERS_KEY`,
+      `held:numbers`, never 64 hexadecimal characters, so it matches no run's key and no release's): written
+      over its key when its numbers are found repeating (its time kept, but stamped now when the row held the
+      run's own key, that is when the tenant had finished the run's very target), and written with a fresh
+      time by the walk that moves its data while the index is unbuilt (section 7.17 part 4 (2), refined). So
+      it is behind a release exactly when its data has not moved since, as any tenant is.
+    - *Why the times compare:* `synced_at` and `created_at` are both the same database's `now()` (no clock but the
+      server's), and the release row is committed, by its own statement on the owner connection under the
+      migration lock, before its run starts any tenant's transaction; every run that writes a row holds the same
+      lock. So a row written at or after `created_at` was written by that release's run or a later one, after the
+      tenant's data half under it finished. `now()` is a transaction's start, so the write that marks a tenant
+      starts after the release committed: `synced_at >= created_at` holds even within one clock tick.
+    - *Why the key too:* a release recorded with the target unchanged (`changes_alone`: path indexes or file
+      handles after a framework upgrade, the numbered fields' index build) keeps the same key, so its run skips
+      every tenant as already up to date (section 5 "Tenants already up to date") and writes no row: every
+      tenant keeps the `synced_at` of the release before, older than the new release's row. By time alone
+      every tenant would read as behind it for ever, and the next new target would be refused for all of them,
+      with no run that could move them (the installed release skips them again). A row that holds the release's
+      own key means the tenant ran every data step that release's target needs, whenever it did. The key is
+      recorded on the release row in the statement that inserts it (`Migrator::insert_release_marked`, from
+      `apply::Gate::sync_key`), so no statement is added. Migration `install-0009-release-sync` (risk R0): a
+      nullable `text` column with no default on a control table, metadata only, nothing backfilled; a release
+      recorded before it reads null and is judged by time alone. So a pending release a `changes_alone` run
+      recorded before `install-0009` (key null) refuses the first deploy of a new target for every tenant; `zn
+      migrate` on the installed target moves them all, since the key's code part (`zn_install::sync`: the crate's
+      version and the sources of the data half) changed with the binary that brings `install-0009`, so no row holds
+      it, and the new target then contracts. Three `tests/numbered.rs` cases showed the false
+      positive (each refused for all tenants by time alone) and are the regression, with
+      `a_release_with_the_target_unchanged_lets_the_next_plain_run_contract_it`: a release with the target
+      unchanged, then a new target that contracts it in one plain run. The key rides on the release row the
+      schema half writes; the data half now writes the held key for a tenant held for its numbers (above), so
+      `SYNC_VERSION` is raised to 2 with it (`lib.rs` is among the sources too, so the key moves either way). The
+      RO2 gate needs no `VALUE_CHANGES` or `UNSEEDED` entry (a new column on a seeded table, null on rows recorded
+      before it; `zn_tenant_sync.sync_sha256` already moves on every upgrade run, `UPGRADE_RUN`).
+    - *Holds:* a held tenant is listed like any other. The install leaves out the tenants the holds' own rule
+      names (section 5 "A hold holds back the contract": an unreleased hold of a code other than repeated numbers
+      refuses with `ContractHeld` before this, also outside the run, #672), and the tenants under a released hold
+      of another code: the operator released it so the other tenants go on ("Releasing a hold": only the new
+      release fixes its data), and the walk moves the tenant on a later run (review of #861: naming them as
+      behind took that way out away, and the run that would move them is the one refused). A hold for repeated
+      numbers (`ZN-H819`, released or not) holds back no contract by itself, so this rule names such a tenant
+      when its data has not moved since the release (a tenant under such a hold that a run passed over,
+      `ZN-M096`, was named by neither rule before). One refusal names one rule's set: the holds first
+      (`ContractHeld`), the tenants behind only once no hold holds the contract back, so a tenant is never named
+      twice. The listing reads no hold and `zn_tenant_hold` is not granted to it; the install reads the holds of
+      the listed tenants itself (`hold::holds_among`): nothing when the listing is empty, else the held tenants'
+      listing up to the highest listed id and one read per tenant both held and behind.
+    - *No deadlock with a run that changes only its own work:* the check runs in the schema half, before the
+      walk. A run of the installed target whose only changes are path indexes, numbered index builds or file
+      handle moves (`changes_alone`) contracts the pending release first, so it would be refused, run after run,
+      for a tenant only its own walk could move. So when the target is unchanged, no release is expanding,
+      `--contract` is not asked for, the plan is `changes_alone` and a tenant of the database is behind the
+      pending release (still expanded), the run plans nothing (`apply::behind_first`): a warning names the
+      release, how many and the first ten ids, nothing is recorded, no contract runs, and the walk moves the
+      run's tenants; the next run contracts and records. The listing is handed on to the refusal, so it is read
+      once. A run for some tenants while a tenant outside it is behind plans nothing on every run until a run
+      that covers that tenant moves it; `--contract` in that state is refused (`ZN-M091`, naming the tenants). A
+      tenant under an unreleased hold of another code that is behind counts too, so that run plans nothing
+      rather than being refused with `ContractHeld`, and the walk passes the tenant over until its data is
+      fixed or its hold released. This also covers an upgrade from the framework before, which deleted a held
+      tenant's row and wrote none when it moved: the first plain run moves and records it, the next contracts.
+      A new target first is refused for those tenants, and the same plain run is the way out. Before the review
+      of #861 only the numbered build had this, and only while tenants were held for their numbers: a path
+      index or a file handle move behind a tenant created after the release was refused for ever.
+    - *Round trips* (rule 17): one statement per 10,000 tenants of the database, and one more when their number is
+      a multiple of 10,000, on the application pool's point reader; nothing on a run that does not run that
+      contract. Recording the tenants a walk moved while held for their numbers is one statement more per 10,000
+      of them, none without them; writing the held key when numbers are found repeating replaces the delete it
+      did before (the same count). The holds of the listed tenants: nothing when none is behind, else the held
+      tenants' listing (one statement per page, up to the highest listed id) and one read per tenant both held
+      and behind. A `changes_alone` run of the installed target with the pending release still expanded reads
+      the listing before planning and hands it on, so it is never read twice; an idle run (an empty plan) reads
+      nothing. `tests/install.rs` counts it: the wait sends two statements more than the same run once nothing
+      is behind, and a hold on the tenant behind one more.
+    - *The way out* is the installed release run again for those tenants once their jobs end (`zn migrate` on the
+      installed target, without `--contract`, which moves every tenant), then the new target or the contract.
+    - *Not chosen:* a release id per `zn_tenant_sync` row (a migration of a table with a row per tenant, and rows
+      written before it would carry none, so the first contract after it could not tell); checking only the run's
+      own tenants (a run for some tenants would contract past the others); refreshing `synced_at` of the tenants a run skips (it still refused every deploy after a
+      `changes_alone` release until an extra run). The run's own release, contracted with `--contract` in the
+      schema half before its walk, is not checked this way (no tenant has run it yet); the listing of live jobs
+      before the schema half keeps guarding it.
+    - *Tests* (`tests/cascade_hold.rs`, the fixture's tenants registered in `zn_tenant` as a real tenant is): a
+      tenant left behind by a job that has since ended refuses a new target with and without `--contract` and
+      `--contract` on the installed target, naming only it (a tenant under a released hold, its row forgotten, is
+      not named), nothing changed and the lock free, and once the installed release ran again the new target
+      contracts and installs; a tenant moved on a later visit of the run lets the next target contract; a tenant
+      outside the run, created after the release and never moved, refuses a run for both, for one, asked to
+      contract or not, naming it alone, until a run moves it; a held tenant outside the run is refused for its
+      hold (`ContractHeld`), never as behind, and once released and moved holds back nothing; and a tenant behind
+      under each kind of hold: unreleased of another code (named by the holds alone), released of another code
+      (not waited for: `--contract` contracts and the next target installs), repeated numbers unreleased and
+      released (named as behind, once). `tests/install.rs`, a database from before path indexes with a tenant
+      registered after the release: a plain run plans nothing and moves it, the next contracts, records and
+      builds; `--contract` is refused naming it; a run for the other tenants plans nothing on every run until a
+      run for it moves it; a tenant under an unreleased hold, behind, makes the same run plan nothing rather than
+      refuse, and once released the run contracts past it. Every zn-install test database registers T1 and T2
+      in `zn_tenant` (`tests/common::database`), so a contract's wait is tested against registered tenants.
+      `tests/numbered.rs`: a tenant held for its numbers outside every run, its row written by a run of its own, is stamped up to date and lets the build contract; one that never moved (no row)
+      refuses `--contract` and a new target, while a plain run builds nothing and refuses nothing, until a run
+      moves it; and the upgrade case (the rows deleted as the framework before did): a new target is refused
+      for them, the first plain run moves and records them with the held key, the next contracts and builds.
+      Each of the four parts (the held key's mark after the move, the stamp for the run's own key, the plan of
+      nothing while a tenant is behind, and the released holds left out of the listing) was mutated away and a
+      test failed. zn-sql `tests/across.rs` covers the listing (section 7.1). What changed for operators: `zn migrate --contract` run again after a run
+      that moved no tenant (its own contract refused under the lock, before its walk) or left one unmoved used to
+      contract the release before those tenants moved; it is now refused until a run without `--contract` moves
+      them (the two tests of that path say so); and `zn tenant create` or `zn migrate` for a few tenants that
+      would contract is refused while any tenant of the database is behind.
 - **Reserved zn-sql migration ids** (2026-12-27, lead under autopilot, #753): the cascade part 3b plan holds
   `sql-0013-cascade-states` (step 1c, #798), `sql-0014-recompute` and `sql-0015-chain` (#749), so the parked
   listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) is
   held too (MO2's money functions took `sql-0018-money`, since both designs picked 0017), and
-  `sql-0019-role-rights` for the framework right grants (#822). A pull request that needs a zn-sql id before those land takes the next free one
-  after the highest reserved here, and a reservation is removed in the change that builds it. Grep `sql-00` in
-  `crates/` and this file before choosing one.
+  `sql-0019-role-rights` for the framework right grants (#822). `sql-0020-behind-tenants` is taken by #849, and
+  `sql-0021-id-range` and `sql-0022-id-range-validate` are held for #754 (identity column checks). A pull request
+  that needs a zn-sql id before those land takes the next free one after the highest reserved here, and a
+  reservation is removed in the change that builds it. Grep `sql-00` in `crates/` and this file before choosing
+  one. The same goes for zn-install ids (`install-00`): `install-0009-release-sync` is taken by #849 (section 5
+  "A contract waits for every tenant of its release"), so the next free one is `install-0010`.
 
 ## 6. AI
 
@@ -10801,8 +10943,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   tested. The set: `zn_due_tenants` (tenants with a ready job or a schedule due), `zn_queue_depth`
   (capped counts only), `zn_held_tenants` (held tenants with the number of their hold's code, added
   2026-12-18 below), `zn_change_tenants` (tenants with new change rows) and `zn_cascade_tenants`
-  (tenants with a live delete job, added 2026-12-26 below) and `zn_parked_tenants` (tenants with a
-  parked job, added 2026-12-27 below); adding one is a decision
+  (tenants with a live delete job, added 2026-12-26 below), `zn_parked_tenants` (tenants with a
+  parked job, added 2026-12-27 below) and `zn_behind_tenants` (tenants behind a release, for an install run
+  about to contract it, added 2026-12-28 below); adding one is a decision
   recorded here. Each is created by a framework migration through a typed `DdlOp::Function` with its body
   a constant in zn-sql (rule 7), `SET search_path` fixed, `EXECUTE` revoked from `PUBLIC` and granted to
   the application role only, and is owned by a dedicated `NOLOGIN` role (`zn_across` by default; never
@@ -12528,6 +12671,40 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   *Tests* (zn-sql `tests/across.rs`): the catalog, the columns granted, tenant ids only, the application
   role reads no other tenant's job, another role is refused, the limit clamped in the body, the bound
   refused before anything is sent, keyset pages, one descent per tenant at a page of 10,000.
+- **Tenants behind a release listed across tenants (2026-12-28, #849; CLAUDE.md rules 8, 17, 18, 19).** A
+  contract changes the shared tables for every tenant, so an install run about to contract the pending release
+  must find every tenant of the database that has not finished that release's data steps, also those outside a
+  run for some tenants (`zn tenant create`, `zn migrate` for a few), without reading as each tenant (section 5
+  "A contract waits for every tenant of its release"). A sixth reviewed definer, `zn_behind_tenants(release
+  int8, after int8, "limit" int4) RETURNS TABLE (tenant_id int8, walked int4)`: owned by the across role,
+  `EXECUTE` to the application role only, **tenant ids and a count only**. The across role is granted
+  `zn_tenant (id)`, `zn_tenant_sync (tenant_id, synced_at, sync_sha256)` and `zn_schema_release (id,
+  created_at, sync_sha256)`: never a tenant's name or status, a plan, a release's state or any hold (the keys
+  are SHA-256 hashes of a target, or the fixed held key of section 7.17 part 4, not row data). It reads no
+  hold: a held tenant is listed like any other, and the install leaves out the ones the holds' own rule names
+  (review of #861). Its body (`zn_sql::across::BEHIND_TENANTS_BODY`) walks at most `least(greatest($3,
+  1), 10000)` tenants after `after` over `zn_tenant`'s primary key and, for each, probes the primary key of
+  `zn_tenant_sync` (`(tenant_id)`), written as a correlated subquery with `LIMIT 1` so it stays a probe (as `NOT EXISTS` the planner may turn it into a hash anti join that reads every
+  finished target of the database on each page); the release is read once. It answers one row per walked
+  tenant behind the release (`walked` null) and one marker row with the last tenant walked and how many were,
+  so the walk, not the answer, is the page: a page reads at most 10,000 tenants however many are behind, and
+  a short walk is the last. **No index of its own**: every table is read by its primary key (no index outside
+  the two exceptions above). Install only, never per request: `Db::behind_tenants(release, after, limit)` (a
+  bound outside 1 to 10,000 is `ZN-S390`, nothing sent) and `Db::behind_pages(release, page)`, on the
+  application pool's point reader (its statement timeout applies). Migration `sql-0020-behind-tenants` (risk
+  R0: a new function), last in the server's lists: the definer binds the control list's `zn_tenant` and
+  zn-install's release (with `install-0009-release-sync`) and finished target tables when created.
+  *Round trips:* one statement per 10,000 tenants of the database, and one more when their number is a
+  multiple of 10,000 (1 at none and at 9,999, 2 at 10,000 and 10,001). Measured on the dev Postgres 18 at
+  10,001 tenants, 9,000 of them up to date and 100 held for their numbers (the held key, an older time): 29,131
+  shared buffers for a walk of 10,000 (about 3 per tenant: one probe of `zn_tenant_sync`'s key each), about
+  25 ms, no sequential scan of `zn_tenant` or `zn_tenant_sync` (with the hold probe the body had first: 48,924
+  buffers, about 0.1 s). *Tests* (zn-sql
+  `tests/across.rs`): the catalog and the columns granted, tenant ids only (no other column of the answer; the
+  across role reads none of the other columns), another role refused, the keyset walk with its marker, the
+  bound refused before anything is sent, behind or not (a row before the release, none, one created after the
+  release, a held tenant listed like any other, a release missing, the release's own key), and the statement counts;
+  the start check `ZN-H497` covers it like the others (`crates/zn-server/tests/startup.rs`).
 
 ### 7.2 Egress (batch D)
 
@@ -17159,11 +17336,10 @@ customises (fields, views, rules, activity types), which the framework must neve
   token being the proof it belongs to that record; it then notifies the followers through the same fan-out, whose
   readability check still applies.
 - **Untrusted text.** Everything that arrives by mail is untrusted: the declaration's `body` must be declared
-  untrusted (`ZN-E352`), a mailbox writing inbound text to a field not declared untrusted is `ZN-E307` (reserved,
-  emitted from the first mail-in PR), and an AI session that reads such a message is tainted, so every later write
-  in it needs confirmation (6 "AI"). The AI contract's `untrusted` field flag (`ZN-E251`, reserved in prose, not
-  built) is therefore a prerequisite: if the AI contract has not landed it, the contract PR of this design adds it
-  first, alone, and announces it.
+  untrusted (`ZN-E352`), a mailbox writing inbound text to a field not declared untrusted is `ZN-E307` (live since
+  AI0a, #436), and an AI session that reads such a message is tainted, so every later write in it needs
+  confirmation (6 "AI"). The AI contract's `untrusted` field flag (`ZN-E251`) is therefore a prerequisite; it
+  landed with AI0a (#436), so this design adds only `rich` to the kinds that hold text.
 
 **9. One access path (rules 9 and 19).**
 
@@ -17324,8 +17500,8 @@ in no table, then erases the person and finds the personal one in no table but t
 
 1. Contracts, first and alone, announced to every builder: `.track()`, `capabilities.followable`, the `anchor`
    and `rich` field kinds in the manifest and the SDK (types only), the `messaging` declaration, the `notify` op
-   (refused at run time with `logic.contract`), the `untrusted` field flag if the AI contract has not landed it,
-   `rich` in place of `rich_text` everywhere the contract names it (section 2), `zn check` `ZN-E350`-`ZN-E355` and
+   (refused at run time with `logic.contract`), `rich` in the kinds that hold text (the `untrusted` field flag
+   landed with AI0a, #436), `rich` in place of `rich_text` everywhere the contract names it (section 2), `zn check` `ZN-E350`-`ZN-E355` and
    `ZN-E307`, SDK `ZN-M180`-`ZN-M184`; and the history table's contract, `source` with its `automation` and `inhook`
    values and the nullable `automation_id` and `endpoint` columns (7.14 names the rule and 7.18 the endpoint in
    history).
@@ -20144,6 +20320,23 @@ counts, the measured contention, the names of the functions and settings it adde
   - The targets of every tenant found repeating are forgotten first, before any hold is written, so a run that
     stops between two holds (an error on one tenant, a crash) never leaves a held tenant recorded as up to date,
     which would keep it held after its numbers are fixed.
+  - *Refined (2026-12-28, lead under autopilot, #849, review of #861):* "forgotten" no longer deletes the row,
+    and "records no target" no longer writes nothing. A contract waits for every tenant whose data has not moved
+    since its release (section 5 "A contract waits for every tenant of its release"), and a held tenant with no
+    row could not tell a moved tenant from one never moved: a tenant held for its numbers that a run passed over
+    would contract past, and one whose data moved would hold back the very contract the next build needs. So a
+    tenant found repeating keeps its row, with the key no target has written over its key
+    (`zn_sql::control::migrator::HELD_NUMBERS_KEY`, `held:numbers`, `Migrator::hold_synced`): its time is kept,
+    but a row that held the run's own key (the tenant had finished that very target) is stamped now, as up to
+    date as the release the run records with that key. The walk that moves such a tenant while the index is
+    unbuilt records it with the held key and the time (`Migrator::mark_synced`, one statement for all of them,
+    none without them; not while its shipped data waits for a delete job). Skipping is unchanged: no run's key
+    matches the held one, so every run still visits the tenant. Contracts: a held tenant whose data moved since
+    the release is up to date, so the hold still never holds back the contract (no deadlock with the build); one
+    whose data never moved holds it back like any tenant behind (`ZN-M091`), and while it does, a run of the
+    installed target whose only change is the builds plans nothing (section 5 "No deadlock", which covers path
+    indexes and file handles the same way) so its walk can move it. No
+    schema change (the column stays `NOT NULL`); `zn_install::sync::SYNC_VERSION` is raised to 2.
   - The approval (`Options::approved`) of the plan with the builds carries over to the plan without them only when
     the second is the first minus its numbered index builds step for step, in order: both plans are made and
     compared (`apply::carry`), never assumed. Any other difference keeps the approval on the old hash, so a plan
@@ -20360,8 +20553,8 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
     module's own models and those it lists in `depends`; the host refuses any other op of the unit's write set
     (`logic.contract`, part 6). Reasons: the role's grant bounds what the role may do anywhere, and `writes` bounds
     what a stranger's call may do through this one door, visible in `zn check` and `zn explain`; and a text field
-    listed here holds a stranger's text, so once the AI contract's `untrusted` flag lands (`ZN-E251`) it must be
-    declared untrusted, like a mailbox's (`ZN-E307`) and a call's writes;
+    listed here holds a stranger's text, so it must be declared untrusted (the AI contract's flag, `ZN-E251`,
+    landed with AI0a, #436), like a mailbox's (`ZN-E307`) and a call's writes;
   - `sends` and `calls` (optional): the mails and call definitions a unit may queue, each also in the action's own
     `sends` and `calls`, so what a stranger can set off is listed where a reviewer reads it.
 - **Typed mapping, no code.** A pointer is RFC 6901 (at most 256 bytes and 16 tokens), resolved by the host in Rust.
@@ -20388,8 +20581,8 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
   not unique, not readable by the role, secret, or sensitive without its equality hash); `ZN-E445` `verify` or
   `sender_id` (an unknown shape, a parameter out of its grammar, `id` in the signed parts without a `sender_id`
   header); `ZN-E446` `when` or `each`; `ZN-E447` `writes`, `sends` or `calls` (a field the role may not change, a
-  computed, readonly, system or file field, a mail or call the action does not list; reserved until the `untrusted` flag
-  lands: a text field not declared untrusted); `ZN-E448` (a warning) the definition allows `token`, so its bodies are
+  computed, readonly, system or file field, a mail or call the action does not list, a text field not declared
+  untrusted); `ZN-E448` (a warning) the definition allows `token`, so its bodies are
   proven by no signature (least privilege: shown wherever the module is reviewed); `ZN-E449` (a warning) a verify
   shape with no timestamp and no signed `sender_id` (no `sender_id`, or one the signature does not cover), whose
   replays are caught only within `ZN_INHOOK_REPLAY_TTL_S` by the signed bytes' hash (part 5). A module whose `needs`
@@ -21257,8 +21450,8 @@ nothing secret is ever in a prompt.
   reserved by this design in `docs/error-codes.md`) marks a text-holding field whose value comes from outside the
   tenant's people: inbound mail (7.12, `ZN-E307`), what a call writes (2.3, `ZN-E310`-`E319`), an inbound definition's
   text (7.18). SDK `.untrusted()`; `zn check` refuses it on a kind that holds no text (`ZN-E251`) and on a secret
-  field or one the module computes (`compute`, `default_function`), whose value comes from module code and not from
-  outside (`ZN-E450`). `ZN-E451`-`ZN-E469` stay for the AI build pull requests and feature tools.
+  field, one the module computes (`compute`, `default_function`) or a sequence, whose value comes from module code or
+  the framework and not from outside (`ZN-E450`). `ZN-E451`-`ZN-E469` stay for the AI build pull requests and feature tools.
 - **What taints.** A tool result that holds a non-null value of an untrusted field, any result of a feature tool
   declared untrusted (an import's profile, sample and errors, 3.1) and every MCP call. The executor reports it; the
   chat run takes `tainted_at` at once for the rest of the turn and stores it with the turn (part 8), so the thread
@@ -21473,6 +21666,22 @@ error. `ZN-C742`-`ZN-C749` stay for its later tools.
 
 **As built.** Each build pull request records here what it settled where this design left room (exact statement
 counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
+
+- AI0a (#436), the `untrusted` field flag: `manifest::Field::untrusted` and `registry::Field::untrusted` (serde
+  default, written only when true, so every manifest without it reads and writes as before), SDK `.untrusted()` on
+  the chain (typed to the text kinds) and `untrusted: true` in the options form of the text, json and file builders.
+  The kinds that hold text are `FieldKind::holds_text`, mirrored by the SDK's `TEXT_KINDS`: `string`, `text`,
+  `rich_text`, `email`, `phone`, `url`, `json` and `file` (a file's name and media type come from outside and reach a
+  model as metadata, so an attachment field can be flagged); `rich` joins them with its kind (7.12). `ZN-E251` at
+  `<field>/untrusted` refuses any other kind; `ZN-E450` at the same pointer refuses a secret, a compute (stored or
+  not), a `default_function` and a `sequence` (the framework writes the number, so it never comes from outside); one
+  finding per field, `ZN-E251` first. Allowed beside it: `pii`, `ai`, `sensitive`, `readonly`, `required`, a literal
+  default, an extension field. `ZN-E307` is live: a mailbox whose `writes` names a field that holds text and is not
+  untrusted, at `writes/<j>`, after the `ZN-E306` checks of the same entry. The per-field check is a branch on the
+  flag and builds nothing without a finding, so the check pass's cost is unchanged. An action argument has no flag
+  (an argument comes from the caller and is never stored, so no tool reads it back): the manifest's `Param` refuses
+  the key, and the SDK refuses `untrusted: true` on an argument (`ZN-M047`) rather than drop it silently. The rest of the contract (route levels, rights, flags,
+  the request key scope) is AI0b's.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
