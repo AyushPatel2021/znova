@@ -5651,8 +5651,11 @@ measured unless marked as a guess.
   checked in the compiler's one leaf before any arm that would echo the value (an enum key's); a decimal
   past `numeric`'s text limits (131,072 integer digits, leading zeros not counted; 16,383 fraction digits,
   every zero counted; measured on Postgres 18) is refused by `zn_sql::ddl::Decimal::new`, the one bound a
-  filter, a cursor key and a write share; an instant's offset may be at most 15:59 either way
-  (`zn_engine::compile::is_timestamp`, which the record API's write and cursor checks and the audit
+  filter, a cursor key and a write share; an instant's offset may be at most 15:59 either way and
+  its UTC time must fall within the years 1 to 9999, the range a stored instant reads back in (decode's
+  `ZN-S322` past it; `0001-01-01T00:00:00+15:59` is year 0 in UTC; on the last day a fraction of 7 to 9
+  digits starting `.999999` in the day's last UTC second is refused too, since Postgres rounds it to
+  microseconds and `9999-12-31T23:59:59.9999999Z` is stored as year 10000) (`zn_engine::compile::is_timestamp`, which the record API's write and cursor checks and the audit
   filter call too). Backstop on reads only (`ApiError::read`): a class 22 SQLSTATE that still reaches a
   search, count, group, grouped, read, related or audit read is `400 ZN-F204` with generic text, no
   pointer, logged at warn with its SQLSTATE and never the value. Not in `db_answer`: there it would also
@@ -13592,7 +13595,7 @@ that framework migrations and the partition run use; the zn-schema planner does 
     every time within 285 years of 1970 comes back exactly, every cursor a page answers among them) and its
     `seq`, both bound, the time within the years 1 to 9999 (`MIN_MICROS`, `MAX_MICROS`); a made-up one only
     moves the start. Anything else is `400 ZN-A579`, as is an instant whose offset passes `+-15:59` (what
-    Postgres holds), so no value reaches the database as an error.
+    Postgres holds) or whose UTC time leaves the years 1 to 9999 (what a stored instant reads back in), so no value reaches the database as an error.
   - *Partitions pruned after the cursor.* The row comparison alone prunes no partition (a review finding,
     checked with `EXPLAIN` on a scratch database of three monthly partitions: all three scanned), so the
     cursor's time also bounds `at` alone (`a.at <= <cursor time> AND (a.at, a.seq) < (...)`): the plan then

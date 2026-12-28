@@ -107,19 +107,22 @@ fn an_offset_postgres_holds_is_taken_to_its_edge() {
         "2026-01-01T00:00:00+15:59",
         "2026-01-01T00:00:00-15:59",
         "2026-01-01T00:00:00.123456+00:00",
-        "0001-01-01T00:00:00+15:59",
-        "9999-12-31T23:59:59.999999-15:59",
+        "0001-01-01T15:59:00+15:59",
+        "9999-12-31T08:00:59.999999-15:59",
     ] {
         assert!(
             filter(map(&json!({ "from": at, "to": at }))).is_ok(),
             "{at}"
         );
     }
-    // Past it, refused here with the key's pointer (the instant check holds the bound, #844).
+    // Past it, or outside the UTC years 1 to 9999, refused here with the key's pointer (the
+    // instant check holds the bound, #844).
     for past in [
         "2026-01-01T00:00:00+16:00",
         "2026-01-01T00:00:00-16:00",
         "2026-01-01T00:00:00+ab:00",
+        "0001-01-01T00:00:00+15:59",
+        "9999-12-31T23:59:59.999999-15:59",
     ] {
         assert!(filter(map(&json!({ "from": past }))).is_err(), "{past}");
     }
