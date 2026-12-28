@@ -716,7 +716,8 @@ pub(crate) struct ContractCheck<'a> {
 /// ends within it no longer refuses the deploy. It waits only while a job found is not `blocked`:
 /// when every one is (waiting for an outside referrer to go) it refuses at once. A contract asked
 /// for looks for jobs in every live state ([`ContractCheck::asked`], [`passed_over`]).
-/// A contract asked for refuses at once (running without `--contract` is its way out). One wait point: the time spent, from the first try, goes
+/// A contract asked for refuses at once (running without `--contract` is its way out), unless a
+/// new target runs it first (then a job checking or deleting is waited for as above). One wait point: the time spent, from the first try, goes
 /// on `waits` (the run's schema half's) on every path, and a refusal reports them all (#793).
 /// `Ok`: held, the contract may run. A refusal leaves the lock free.
 ///

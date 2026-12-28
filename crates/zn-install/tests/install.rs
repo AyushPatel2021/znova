@@ -681,9 +681,10 @@ async fn a_version_too_long_to_record_is_refused_before_any_ddl() -> Result {
 // ── held tenants outside a run | docs/decisions.md 5 "A hold holds back the contract" (#672) ──
 
 /// The same target on a database from before path indexes, with release 1 still to contract: the
-/// plan changes an index, so the run would contract release 1 first. With T1 held, a run for T2
-/// alone is refused with `ZN-M091` naming T1 as a run for both is, nothing applied; once the hold
-/// is released the run for T2 contracts release 1 and builds the index, and T1 stays held.
+/// plan changes an index, so the run would contract release 1 first. With T1 held and so behind
+/// (a held tenant has no finished target), a run for T2 alone plans nothing, run after run,
+/// nothing applied; once the hold is released the run for T2 contracts release 1 and builds
+/// the index (a released hold is not waited for), and T1 stays held.
 #[tokio::test]
 async fn a_run_for_some_tenants_never_contracts_past_a_tenant_held_outside_it() -> Result {
     let (t, executor) = database().await?;
@@ -706,18 +707,18 @@ async fn a_run_for_some_tenants_never_contracts_past_a_tenant_held_outside_it() 
     // A held tenant never has a finished target.
     m.forget_synced(&[T1]).await?;
     let owner = Admin::connect(t.owner_url()).await?;
-    let held_back =
-        |refused: std::result::Result<zn_install::Outcome, zn_install::InstallError>| match refused
-        {
-            Err(zn_install::InstallError::ContractHeld { release, tenants }) => {
-                Some((release, tenants))
-            }
-            _ => None,
-        };
     let options = zn_install::Options::default();
-    for tenants in [&[T2][..], &[T1, T2][..]] {
-        let refused = executor.run(&modules, tenants, &options).await;
-        assert_eq!(held_back(refused), Some((1, vec![T1.0])), "{tenants:?}");
+    // T1 is behind release 1 too (no finished target), so a run of the installed target whose only
+    // change is the index plans nothing on every run, instead of being refused before its walk
+    // (docs/decisions.md 5 "No deadlock"). A run for both would walk T1 again (and here clear its
+    // hold, its data being fine).
+    for _ in 0..2 {
+        let waits = executor.run(&modules, &[T2], &options).await?;
+        assert_eq!(
+            (waits.release, waits.contracted, waits.plan.steps.len()),
+            (None, None, 0),
+            "{waits:?}"
+        );
         assert!(
             !exists(&owner, "shop_item__price__px").await?,
             "nothing applied"
@@ -741,6 +742,144 @@ async fn a_run_for_some_tenants_never_contracts_past_a_tenant_held_outside_it() 
         held.iter().map(|h| h.tenant).collect::<Vec<_>>(),
         [T1],
         "still refused until a run moves it"
+    );
+    Ok(())
+}
+
+// ── a run that changes only its own work waits for the tenants behind | #849 ──
+
+/// A tenant created after release 1, never moved.
+const T3: zn_sql::query::TenantId = zn_sql::query::TenantId(3);
+
+/// The same target on a database from before path indexes, release 1 still to contract (as in
+/// `an_unchanged_target_on_a_database_from_before_gets_them_once`), and T3 registered after it,
+/// so behind it.
+async fn behind_path_index() -> Result<(
+    zn_testkit::TestDb,
+    zn_install::Executor,
+    common::ModulePath,
+    Vec<Module>,
+)> {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let modules = shop_sorted(&path, Shop::V1, true)?;
+    run(&executor, &modules).await?;
+    recorded_before_path_indexes(&t, &modules).await?;
+    common::register(&Admin::connect(t.owner_url()).await?, &[T3]).await?;
+    Ok((t, executor, path, modules))
+}
+
+/// Only the path index is new, so the run would contract release 1 first, which waits for T3: a
+/// plain run for every tenant plans nothing (no release, no contract) and its walk moves T3; the
+/// next run contracts release 1, records the index's release and builds it.
+#[tokio::test]
+async fn a_run_building_only_a_path_index_waits_for_a_tenant_behind_and_moves_it() -> Result {
+    let (t, executor, _path, modules) = behind_path_index().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let all = [T1, T2, T3];
+    let options = zn_install::Options::default();
+    let waits = executor.run(&modules, &all, &options).await?;
+    assert_eq!(
+        (waits.release, waits.contracted, waits.plan.steps.len()),
+        (None, None, 0),
+        "{waits:?}"
+    );
+    let moved: Vec<_> = waits.tenants.iter().map(|r| r.tenant).collect();
+    assert_eq!(moved, [T3], "T1 and T2 are up to date");
+    assert!(!exists(&owner, "shop_item__price__px").await?);
+    let next = executor.run(&modules, &all, &options).await?;
+    assert_eq!(next.contracted, Some(1), "{next:?}");
+    assert!(next.release.is_some());
+    assert!(valid_px(&owner).await?);
+    assert_eq!(next.state.path_indexes, Some(price_index()));
+    Ok(())
+}
+
+/// In the same state, asked to contract: refused naming T3 (the installed target's own contract
+/// asked for, not a new target's), nothing applied. A run for T1 and T2 plans nothing on every run,
+/// since T3 is outside it; a run for T3 alone moves it, and the run for T1 and T2 then contracts
+/// and builds.
+#[tokio::test]
+async fn while_a_tenant_is_behind_a_contract_is_refused_and_a_run_for_others_plans_nothing()
+-> Result {
+    let (t, executor, _path, modules) = behind_path_index().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let contract = zn_install::Options {
+        contract: true,
+        ..zn_install::Options::default()
+    };
+    let refused = executor.run(&modules, &[T1, T2, T3], &contract).await;
+    assert!(
+        matches!(&refused, Err(zn_install::InstallError::ContractBehind { release: 1, tenants, new_target: false }) if tenants == &[3]),
+        "{refused:?}"
+    );
+    assert!(!exists(&owner, "shop_item__price__px").await?);
+    for _ in 0..2 {
+        let some = run(&executor, &modules).await?;
+        assert_eq!(
+            (some.release, some.contracted, some.plan.steps.len()),
+            (None, None, 0),
+            "{some:?}"
+        );
+    }
+    assert!(!exists(&owner, "shop_item__price__px").await?);
+    executor
+        .run(&modules, &[T3], &zn_install::Options::default())
+        .await?;
+    let next = run(&executor, &modules).await?;
+    assert_eq!(next.contracted, Some(1), "{next:?}");
+    assert!(valid_px(&owner).await?);
+    Ok(())
+}
+
+/// Rule 17: the wait costs the behind listing and the held tenants' listing (T3 is behind, under
+/// no hold: no read per tenant), against the same run once nothing is behind and the target holds
+/// nothing new; a hold on T3 adds the one read of its hold.
+#[tokio::test]
+async fn the_wait_for_a_tenant_behind_costs_two_listings_and_a_read_per_held_one() -> Result {
+    let (t, executor, _path, modules) = behind_path_index().await?;
+    let options = zn_install::Options::default();
+    let measured = |tenants: &'static [zn_sql::query::TenantId]| {
+        let executor = &executor;
+        let modules = &modules;
+        let options = &options;
+        async move {
+            let (done, sent) =
+                zn_testkit::measure(Box::pin(executor.run(modules, tenants, options))).await;
+            let done = done?;
+            Result::<_>::Ok((done, sent))
+        }
+    };
+    let (waits, waiting) = measured(&[T1, T2]).await?;
+    assert_eq!((waits.release, waits.contracted), (None, None), "{waits:?}");
+    insert(
+        t.db(),
+        T3,
+        "zn_tenant_hold",
+        &["code", "message"],
+        vec![vec![
+            Some(txt("ZN-M130")),
+            Some(txt("ZN-M130: held by the test")),
+        ]],
+    )
+    .await?;
+    let (_, held) = measured(&[T1, T2]).await?;
+    assert_eq!(
+        (held.statements, held.round_trips),
+        (waiting.statements + 1, waiting.round_trips + 1),
+        "one read of T3's hold: {held:?} {waiting:?}"
+    );
+    // T3 moved (its run clears the hold, its data being fine), the index built: the same run
+    // sends neither listing.
+    executor.run(&modules, &[T3], &options).await?;
+    let built = executor.run(&modules, &[T1, T2], &options).await?;
+    assert!(built.release.is_some(), "{built:?}");
+    let (idle, quiet) = measured(&[T1, T2]).await?;
+    assert_eq!((idle.release, idle.contracted), (None, None), "{idle:?}");
+    assert_eq!(
+        (waiting.statements, waiting.round_trips),
+        (quiet.statements + 2, quiet.round_trips + 2),
+        "the behind and held listings: {waiting:?} {quiet:?}"
     );
     Ok(())
 }

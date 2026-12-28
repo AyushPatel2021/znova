@@ -202,6 +202,13 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
             id: zn_sql::cascade::MIGRATION,
             ops: zn_sql::cascade::tables(app_role)?,
         },
+        // The key of the target each release was recorded for, so a tenant already up to date
+        // with it is never behind it (docs/decisions.md 5 "A contract waits for every tenant of
+        // its release", #849).
+        FrameworkMigration {
+            id: RELEASE_SYNC_MIGRATION,
+            ops: zn_sql::control::migrator::release_sync_column()?,
+        },
     ])
 }
 
@@ -467,6 +474,13 @@ pub const RELAXED_MIGRATION: &str = "install-0007-relaxed";
 /// one an older framework recorded).
 pub const NUMBERED_MIGRATION: &str = "install-0008-numbered";
 
+// ── the key of the target each release was recorded for (docs/decisions.md 5, #849) ──
+
+/// The framework migration that adds `zn_schema_release.sync_sha256` (risk R0: a nullable column
+/// with no default on a control table, metadata only, nothing backfilled; every release before it
+/// reads null, whose tenants are judged by time alone).
+pub const RELEASE_SYNC_MIGRATION: &str = "install-0009-release-sync";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,7 +508,8 @@ mod tests {
                 "install-0007-relaxed",
                 "files-0001-tables",
                 "install-0008-numbered",
-                "sql-0011-cascade"
+                "sql-0011-cascade",
+                "install-0009-release-sync"
             ]
         );
         let relaxed: Vec<String> = lists[6].ops.iter().flat_map(DdlOp::statements).collect();
@@ -597,5 +612,26 @@ mod tests {
         // Its indexes are built concurrently, op by op like the queue's, each skipped when present,
         // so a stopped run resumes.
         assert!(!files.ops.iter().all(DdlOp::in_transaction));
+    }
+
+    /// The release's key (#849): last in the list, a nullable column with no default, so nothing is
+    /// rewritten or backfilled.
+    #[test]
+    fn the_release_key_is_a_nullable_column_added_last() {
+        let role = Ident::new("zn_app").ok().and_then(|i| AppRole::new(i).ok());
+        let Some(lists) = role.and_then(|r| framework_migrations(&r).ok()) else {
+            panic!("the lists build");
+        };
+        let Some(last) = lists.last() else {
+            panic!("no list");
+        };
+        assert_eq!(last.id, RELEASE_SYNC_MIGRATION);
+        assert_eq!(
+            last.ops
+                .iter()
+                .flat_map(DdlOp::statements)
+                .collect::<Vec<_>>(),
+            ["ALTER TABLE \"zn_schema_release\" ADD COLUMN \"sync_sha256\" text"]
+        );
     }
 }
