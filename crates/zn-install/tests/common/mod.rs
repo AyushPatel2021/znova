@@ -313,6 +313,13 @@ pub async fn database() -> Result<(TestDb, Executor)> {
         m.apply(&migration).await?;
     }
     m.unlock().await?;
+    // T1 and T2 are registered, as a deployment's tenants are: an unregistered tenant is never
+    // listed behind a release, so a test of the contract's wait would pass without its rule.
+    register(
+        &zn_sql::admin::Admin::connect(t.owner_url()).await?,
+        &[T1, T2],
+    )
+    .await?;
     let executor = Executor::new(t.owner_url(), app_role()?, t.db().clone());
     Ok((t, executor))
 }
@@ -454,7 +461,8 @@ pub fn audit_role() -> Result<AppRole> {
 
 /// Registers `tenants` in the server's tenant table, which a fresh database leaves empty: only a
 /// registered tenant is listed behind a release across the database (#849). Ids are given, so a
-/// test's fixed tenant ids are the ones listed.
+/// test's fixed tenant ids are the ones listed. A tenant registered already is kept, and the id
+/// sequence moves past the highest id, so a tenant created by name afterwards takes the next one.
 pub async fn register(owner: &zn_sql::admin::Admin, tenants: &[TenantId]) -> Result {
     let values: Vec<String> = tenants
         .iter()
@@ -462,7 +470,9 @@ pub async fn register(owner: &zn_sql::admin::Admin, tenants: &[TenantId]) -> Res
         .collect();
     owner
         .script(&format!(
-            "INSERT INTO zn_tenant (id, name) VALUES {}",
+            "INSERT INTO zn_tenant (id, name) VALUES {} ON CONFLICT (id) DO NOTHING; \
+             SELECT setval(pg_get_serial_sequence('zn_tenant', 'id'), \
+             (SELECT max(id) FROM zn_tenant))",
             values.join(", ")
         ))
         .await?;

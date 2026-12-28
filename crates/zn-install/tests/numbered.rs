@@ -58,7 +58,10 @@ async fn tenants(t: &zn_testkit::TestDb, n: u32) -> Result {
     Admin::connect(t.owner_url())
         .await?
         .script(&format!(
-            "INSERT INTO zn_tenant (name) SELECT 't' || i FROM generate_series(1, {n}) AS i; \
+            "INSERT INTO zn_tenant (id, name) SELECT i, 't' || i FROM generate_series(1, {n}) AS i \
+             ON CONFLICT (id) DO NOTHING; \
+             SELECT setval(pg_get_serial_sequence('zn_tenant', 'id'), \
+             (SELECT max(id) FROM zn_tenant)); \
              INSERT INTO zn_tenant_sync (tenant_id, sync_sha256, synced_at) \
              SELECT i, 'moved', 'infinity' FROM generate_series(3, {n}) AS i"
         ))
@@ -1169,7 +1172,7 @@ async fn fix_all_numbers(t: &zn_testkit::TestDb) -> Result {
 /// A tenant held for its numbers whose data never moved under the release finished without the
 /// index (outside every run, created after release 1) holds back that release's contract like any
 /// tenant behind it, asked for or run first by a new target, and a plain run of the installed
-/// target never refuses for it: it plans without the build, so nothing is recorded and no contract
+/// target never refuses for it: it plans nothing, so nothing is recorded and no contract
 /// runs, until a run moves it. Then the build runs, contracting release 2 first (#849).
 #[tokio::test]
 async fn a_tenant_held_for_its_numbers_that_never_moved_holds_back_the_contract() -> Result {

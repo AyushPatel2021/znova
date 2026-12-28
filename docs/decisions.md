@@ -10564,28 +10564,46 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
       `SYNC_VERSION` is raised to 2 with it (`lib.rs` is among the sources too, so the key moves either way). The
       RO2 gate needs no `VALUE_CHANGES` or `UNSEEDED` entry (a new column on a seeded table, null on rows recorded
       before it; `zn_tenant_sync.sync_sha256` already moves on every upgrade run, `UPGRADE_RUN`).
-    - *Holds:* a held tenant is listed like any other, and the install leaves out only the tenants the holds' own
-      rule names (section 5 "A hold holds back the contract": an unreleased hold of a code other than repeated
-      numbers refuses with `ContractHeld` before this, also outside the run, #672). A released hold, or one for
-      repeated numbers, holds back no contract by itself, so this rule names such a tenant when its data has not
-      moved since the release (review of #861: a tenant under such a hold that a run passed over, `ZN-M096`, was
-      named by neither rule before). So every tenant behind is named once, by one rule. The listing reads no
-      hold; `zn_tenant_hold` is not granted to it.
-    - *No deadlock with the numbered build:* the check runs in the schema half, before the walk. A run of the
-      installed target whose only change is the numbered fields' index build would contract the settled release
-      first and so be refused, run after run, for a tenant only its own walk could move. While tenants are held
-      for repeated numbers whose numbers no longer repeat and any tenant is behind the settled release still
-      expanded, such a run plans without the build, as it already does for a tenant under another hold (section
-      7.17 part 4): it records nothing and runs no contract, its walk moves the tenants, and the next run builds
-      after the contract. One listing more, only on that path. This also covers an upgrade from the framework
-      before, which deleted a held tenant's row and wrote none when it moved: the first plain run moves and
-      records it, the next contracts. A new target first is refused for those tenants, and the same plain run is
-      the way out.
+    - *Holds:* a held tenant is listed like any other. The install leaves out the tenants the holds' own rule
+      names (section 5 "A hold holds back the contract": an unreleased hold of a code other than repeated numbers
+      refuses with `ContractHeld` before this, also outside the run, #672), and the tenants under a released hold
+      of another code: the operator released it so the other tenants go on ("Releasing a hold": only the new
+      release fixes its data), and the walk moves the tenant on a later run (review of #861: naming them as
+      behind took that way out away, and the run that would move them is the one refused). A hold for repeated
+      numbers (`ZN-H819`, released or not) holds back no contract by itself, so this rule names such a tenant
+      when its data has not moved since the release (a tenant under such a hold that a run passed over,
+      `ZN-M096`, was named by neither rule before). One refusal names one rule's set: the holds first
+      (`ContractHeld`), the tenants behind only once no hold holds the contract back, so a tenant is never named
+      twice. The listing reads no hold and `zn_tenant_hold` is not granted to it; the install reads the holds of
+      the listed tenants itself (`hold::holds_among`): nothing when the listing is empty, else the held tenants'
+      listing up to the highest listed id and one read per tenant both held and behind.
+    - *No deadlock with a run that changes only its own work:* the check runs in the schema half, before the
+      walk. A run of the installed target whose only changes are path indexes, numbered index builds or file
+      handle moves (`changes_alone`) contracts the pending release first, so it would be refused, run after run,
+      for a tenant only its own walk could move. So when the target is unchanged, no release is expanding,
+      `--contract` is not asked for, the plan is `changes_alone` and a tenant of the database is behind the
+      pending release (still expanded), the run plans nothing (`apply::behind_first`): a warning names the
+      release, how many and the first ten ids, nothing is recorded, no contract runs, and the walk moves the
+      run's tenants; the next run contracts and records. The listing is handed on to the refusal, so it is read
+      once. A run for some tenants while a tenant outside it is behind plans nothing on every run until a run
+      that covers that tenant moves it; `--contract` in that state is refused (`ZN-M091`, naming the tenants). A
+      tenant under an unreleased hold of another code that is behind counts too, so that run plans nothing
+      rather than being refused with `ContractHeld`, and the walk passes the tenant over until its data is
+      fixed or its hold released. This also covers an upgrade from the framework before, which deleted a held
+      tenant's row and wrote none when it moved: the first plain run moves and records it, the next contracts.
+      A new target first is refused for those tenants, and the same plain run is the way out. Before the review
+      of #861 only the numbered build had this, and only while tenants were held for their numbers: a path
+      index or a file handle move behind a tenant created after the release was refused for ever.
     - *Round trips* (rule 17): one statement per 10,000 tenants of the database, and one more when their number is
       a multiple of 10,000, on the application pool's point reader; nothing on a run that does not run that
       contract. Recording the tenants a walk moved while held for their numbers is one statement more per 10,000
       of them, none without them; writing the held key when numbers are found repeating replaces the delete it
-      did before (the same count).
+      did before (the same count). The holds of the listed tenants: nothing when none is behind, else the held
+      tenants' listing (one statement per page, up to the highest listed id) and one read per tenant both held
+      and behind. A `changes_alone` run of the installed target with the pending release still expanded reads
+      the listing before planning and hands it on, so it is never read twice; an idle run (an empty plan) reads
+      nothing. `tests/install.rs` counts it: the wait sends two statements more than the same run once nothing
+      is behind, and a hold on the tenant behind one more.
     - *The way out* is the installed release run again for those tenants once their jobs end (`zn migrate` on the
       installed target, without `--contract`, which moves every tenant), then the new target or the contract.
     - *Not chosen:* a release id per `zn_tenant_sync` row (a migration of a table with a row per tenant, and rows
@@ -10602,15 +10620,21 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
       outside the run, created after the release and never moved, refuses a run for both, for one, asked to
       contract or not, naming it alone, until a run moves it; a held tenant outside the run is refused for its
       hold (`ContractHeld`), never as behind, and once released and moved holds back nothing; and a tenant behind
-      under each kind of hold (unreleased of another code, released, repeated numbers unreleased and released)
-      is named exactly once, by one rule. `tests/numbered.rs`: a tenant held for its numbers outside every run, its row written
-      by a run of its own, is stamped up to date and lets the build contract; one that never moved (no row)
+      under each kind of hold: unreleased of another code (named by the holds alone), released of another code
+      (not waited for: `--contract` contracts and the next target installs), repeated numbers unreleased and
+      released (named as behind, once). `tests/install.rs`, a database from before path indexes with a tenant
+      registered after the release: a plain run plans nothing and moves it, the next contracts, records and
+      builds; `--contract` is refused naming it; a run for the other tenants plans nothing on every run until a
+      run for it moves it; a tenant under an unreleased hold, behind, makes the same run plan nothing rather than
+      refuse, and once released the run contracts past it. Every zn-install test database registers T1 and T2
+      in `zn_tenant` (`tests/common::database`), so a contract's wait is tested against registered tenants.
+      `tests/numbered.rs`: a tenant held for its numbers outside every run, its row written by a run of its own, is stamped up to date and lets the build contract; one that never moved (no row)
       refuses `--contract` and a new target, while a plain run builds nothing and refuses nothing, until a run
       moves it; and the upgrade case (the rows deleted as the framework before did): a new target is refused
       for them, the first plain run moves and records them with the held key, the next contracts and builds.
-      Each of the three parts (the held key's mark after the move, the stamp for the run's own key, the plan
-      without the build while a tenant is behind) was mutated away and a test failed. zn-sql `tests/across.rs`
-      covers the listing (section 7.1). What changed for operators: `zn migrate --contract` run again after a run
+      Each of the four parts (the held key's mark after the move, the stamp for the run's own key, the plan of
+      nothing while a tenant is behind, and the released holds left out of the listing) was mutated away and a
+      test failed. zn-sql `tests/across.rs` covers the listing (section 7.1). What changed for operators: `zn migrate --contract` run again after a run
       that moved no tenant (its own contract refused under the lock, before its walk) or left one unmoved used to
       contract the release before those tenants moved; it is now refused until a run without `--contract` moves
       them (the two tests of that path say so); and `zn tenant create` or `zn migrate` for a few tenants that
@@ -20163,7 +20187,8 @@ counts, the measured contention, the names of the functions and settings it adde
     matches the held one, so every run still visits the tenant. Contracts: a held tenant whose data moved since
     the release is up to date, so the hold still never holds back the contract (no deadlock with the build); one
     whose data never moved holds it back like any tenant behind (`ZN-M091`), and while it does, a run of the
-    installed target whose only change is the builds plans without them (above) so its walk can move it. No
+    installed target whose only change is the builds plans nothing (section 5 "No deadlock", which covers path
+    indexes and file handles the same way) so its walk can move it. No
     schema change (the column stays `NOT NULL`); `zn_install::sync::SYNC_VERSION` is raised to 2.
   - The approval (`Options::approved`) of the plan with the builds carries over to the plan without them only when
     the second is the first minus its numbered index builds step for step, in order: both plans are made and
