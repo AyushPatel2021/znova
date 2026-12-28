@@ -63,11 +63,13 @@ pub trait Handler: Send + Sync + 'static {
     fn run<'a>(&'a self, job: &'a Job, tx: &'a Tx) -> Running<'a>;
 }
 
-/// How a kind runs: in one transaction with its completion, or as an effect in three phases.
+/// How a kind runs: in one transaction with its completion, as an effect in three phases, or page
+/// by page inside one lease ([`crate::BulkHandler`]).
 #[derive(Clone)]
 pub(crate) enum Runs {
     Plain(Arc<dyn Handler>),
     Effect(Arc<dyn Effect>),
+    Bulk(Arc<dyn crate::BulkHandler>, crate::Pace),
 }
 
 /// A registered kind: how it runs, whether it carries its caller (a `zn.*` kind run as the user
@@ -391,6 +393,31 @@ impl Handlers {
     pub fn fits(&self, kind: &str, run_as: &RunAs) -> Result<(), String> {
         let caller = self.entry(kind).is_some_and(|e| e.caller);
         refused(kind, run_as, caller).map_or(Ok(()), Err)
+    }
+}
+
+// ── bulk jobs: page by page inside one lease (docs/decisions.md 2.3 "Bulk jobs", #833 step 5a) ──
+
+impl Handlers {
+    /// Registers the bulk handler `handler` for `kind` as tenant work, replacing any earlier one:
+    /// its pages commit one by one inside one lease, paced by `pace` ([`crate::BulkHandler`]). A
+    /// tenant admitted for framework work only never runs it.
+    #[must_use]
+    pub fn with_bulk(
+        mut self,
+        kind: impl Into<String>,
+        handler: impl crate::BulkHandler,
+        pace: crate::Pace,
+    ) -> Self {
+        self.kinds.insert(
+            kind.into(),
+            Entry {
+                runs: Runs::Bulk(Arc::new(handler), pace),
+                caller: false,
+                tenant_work: true,
+            },
+        );
+        self
     }
 }
 

@@ -10,7 +10,7 @@
 //! of them (`ZN_JOBS_METRIC_KINDS`, [`DEFAULT_METRIC_KINDS`], 1 to [`MAX_METRIC_KINDS`]), then
 //! [`OTHER_KIND`] for every kind past them. The worker leases only the kinds it handles, so the set
 //! grows with the installed schedules and effect kinds, never with tenants, jobs or data; at the
-//! maximum the families hold 65 x 66 series (under `zn_obs::MAX_SERIES`). No tenant id is a label:
+//! maximum the families hold 65 x 68 series (under `zn_obs::MAX_SERIES`). No tenant id is a label:
 //! the per-tenant view is the job's database counts, which its scope (`zn_obs::Channel::Job`) adds
 //! to the process's per-channel counters.
 //!
@@ -183,6 +183,15 @@ const PARKED_TENANTS: Family = Family {
     help: "Tenants holding parked jobs, as of the last full pass (ZN_JOBS_UNPARK_PASS_S), suspended \
            ones and those still to unpark alike.",
 };
+const BULK_PAGES: Family = Family {
+    name: "zn_job_bulk_pages_total",
+    help: "Pages a bulk job committed (each in its own transaction inside one lease), by kind.",
+};
+const BULK_YIELDS: Family = Family {
+    name: "zn_job_bulk_yields_total",
+    help: "Runs of a bulk job that gave the job back at a page boundary, its slice spent \
+           (ZN_BULK_RUN_S) or its pause long enough to free the slot (ZN_BULK_PAUSE_MS), by kind.",
+};
 
 /// The label sets of one list of kinds, made once per process and kept (label values are
 /// `&'static str`): as many as there are different kind lists, once in a serving process.
@@ -297,6 +306,8 @@ pub(crate) struct Metrics {
     parked: Option<Counter>,
     unparked: Option<Counter>,
     parked_tenants: Option<Gauge>,
+    bulk_pages: Option<Counter>,
+    bulk_yields: Option<Counter>,
 }
 
 /// A failure the worker logs and goes on past (#665), the label of `zn_jobs_failures_total`.
@@ -354,6 +365,8 @@ impl Metrics {
             parked: kept(registry.counter(PARKED, &[])),
             unparked: kept(registry.counter(UNPARKED, &[])),
             parked_tenants: kept(registry.gauge(PARKED_TENANTS, &[])),
+            bulk_pages: kept(registry.counter(BULK_PAGES, &l.kind)),
+            bulk_yields: kept(registry.counter(BULK_YIELDS, &l.kind)),
             registry,
             index,
             other,
@@ -519,6 +532,22 @@ impl Metrics {
     pub(crate) fn parked_tenants(&self, n: usize) {
         if let Some(g) = &self.parked_tenants {
             g.set(&[], i64::try_from(n).unwrap_or(i64::MAX));
+        }
+    }
+
+    // ── bulk jobs (#833 step 5a) ──
+
+    /// A bulk job of label `kind` committed a page.
+    pub(crate) fn bulk_page(&self, kind: usize) {
+        if let Some(c) = &self.bulk_pages {
+            c.add(&[kind], 1);
+        }
+    }
+
+    /// A bulk job of label `kind` gave the job back at a page boundary.
+    pub(crate) fn bulk_yield(&self, kind: usize) {
+        if let Some(c) = &self.bulk_yields {
+            c.add(&[kind], 1);
         }
     }
 }

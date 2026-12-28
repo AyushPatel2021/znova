@@ -67,6 +67,10 @@ pub enum RenderError {
     /// twice, a key column, a type the overlay cannot hold, a column the select does not read, a
     /// filter or order on an overlaid column, a job id below 1, a term naming nothing).
     Overlay(&'static str),
+    /// `ZN-S399`: a delete job's statement asked out of shape (`why` says how: a cursor above
+    /// its octets, a walk page of no rows, a next place or adoption cursor that is no walk, an
+    /// escapee page without its cursor, a start without roots).
+    Cascade(&'static str),
     /// `ZN-S318`: a bulk insert's model out of shape ([`crate::bulk::Bulk`]; `why` says how: a
     /// parent that is not an earlier model, a position outside the parent's rows, positions not one
     /// per row, the parent column also written, a model of another tenant, `returning` given, a
@@ -108,6 +112,7 @@ impl RenderError {
             Self::Sequence(_) => "ZN-S350",
             Self::NoDecimals => "ZN-S360",
             Self::Overlay(_) => "ZN-S398",
+            Self::Cascade(_) => "ZN-S399",
             Self::BulkParent { .. } => "ZN-S318",
             Self::ArrayTooLarge { .. } => "ZN-S319",
         }
@@ -154,6 +159,7 @@ impl fmt::Display for RenderError {
                 "a formula cuts to the currency's decimals outside the money node that reads them",
             ),
             Self::Overlay(why) => write!(f, "a delete job's overlay or term is malformed: {why}"),
+            Self::Cascade(why) => write!(f, "a delete job's statement is malformed: {why}"),
             Self::BulkParent { model, row, why } => {
                 write!(f, "bulk insert model {model}, row {row}: {why}")
             }
