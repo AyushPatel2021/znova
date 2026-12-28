@@ -339,7 +339,8 @@ async fn bulk_kind_is_never_leased_for_a_held_tenant() -> common::Result {
         w.pass_admitted(T1, Admit::FrameworkOnly)
             .await?
             .outcomes
-            .is_empty()
+            .is_empty(),
+        "framework work only: the bulk kind is tenant work"
     );
     assert_eq!(pager.pages(), 0);
     assert_eq!(row(t.db(), T1, id).await?.0, "ready");

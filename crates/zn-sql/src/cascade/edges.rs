@@ -9,7 +9,7 @@
 
 use serde_json::Value as Json;
 
-use super::job::{int, shape, statement};
+use super::job::{shape, statement};
 use crate::db::Tx;
 use crate::error::DbError;
 use crate::query::Value;
@@ -66,6 +66,7 @@ impl Tx {
 
 #[cfg(test)]
 mod tests {
+    use super::super::job::int;
     use super::*;
 
     #[test]

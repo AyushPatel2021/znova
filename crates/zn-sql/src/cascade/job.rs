@@ -639,6 +639,7 @@ pub(super) fn statement(sql: &str, params: Vec<Option<Value>>) -> Statement {
     }
 }
 
+#[expect(clippy::unnecessary_wraps, reason = "a bound parameter, null or not")]
 pub(super) fn int(n: i64) -> Option<Value> {
     Some(Value::Int(n))
 }

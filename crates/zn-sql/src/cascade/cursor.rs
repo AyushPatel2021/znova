@@ -112,6 +112,8 @@ impl std::fmt::Display for CursorError {
     }
 }
 
+impl std::error::Error for CursorError {}
+
 impl Cursor {
     /// Where a new job starts: generation 1 (round 1) from the roots.
     #[must_use]

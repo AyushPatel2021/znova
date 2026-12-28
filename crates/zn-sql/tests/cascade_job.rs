@@ -29,7 +29,7 @@ use zn_sql::cascade::{
 };
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
-use zn_sql::query::{TenantId, Value};
+use zn_sql::query::TenantId;
 use zn_sql::{Db, DbConfig, DbError, Ident};
 use zn_testkit::{Budget, TestDb, measure};
 
@@ -543,11 +543,12 @@ async fn start_gate_refused_writes_nothing() -> Result {
 #[tokio::test]
 async fn walk_page_at_most_cap_resumes_from_cursor() -> Result {
     let (_t, owner, db) = migrated(4).await?;
-    let mut script = "INSERT INTO zt_project VALUES (1, 1);".to_owned();
-    for task in 1..=13 {
-        script.push_str(&format!("INSERT INTO zt_task VALUES (1, {task}, 1, NULL);"));
-    }
-    owner.batch_execute(&script).await?;
+    owner
+        .batch_execute(
+            "INSERT INTO zt_project VALUES (1, 1); \
+             INSERT INTO zt_task SELECT 1, g, 1, NULL FROM generate_series(1, 13) AS g;",
+        )
+        .await?;
     let job = start(&db, 1, "zt_project", &[1]).await?;
     // The first page: 4 children, the cursor at the fourth.
     let edges = Edges::new();
@@ -842,7 +843,7 @@ async fn job_in(
             )
             .await?;
             owner
-                .script(&format!(
+                .batch_execute(&format!(
                     "UPDATE zn_job SET state = '{q}'{lease} WHERE id = {id};"
                 ))
                 .await?;

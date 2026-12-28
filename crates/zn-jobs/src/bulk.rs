@@ -131,7 +131,7 @@ pub(crate) async fn run(
             config.lease.as_secs_f64()
         ))
     };
-    let stop = Instant::now()
+    let slice_end = Instant::now()
         .checked_add(pace.run)
         .map_or(deadline, |end| end.min(deadline));
     let until = tokio::time::Instant::from_std(deadline);
@@ -169,14 +169,14 @@ pub(crate) async fn run(
                 metrics.bulk_page(kind);
                 return worker.finish(tx, row).await;
             }
-            Step::Wait(wait) => match crate::effect::later_delay(wait) {
-                Ok(delay) => (later(tenant, row, delay), Then::Waits(delay)),
-                Err(_) => {
+            Step::Wait(wait) => {
+                let Ok(delay) = crate::effect::later_delay(wait) else {
                     drop(tx.rollback().await);
                     return worker.release(tenant, row, &Failure::Later(wait)).await;
-                }
-            },
-            Step::More => match after(Instant::now(), stop, pace.pause) {
+                };
+                (later(tenant, row, delay), Then::Waits(delay))
+            }
+            Step::More => match after(Instant::now(), slice_end, pace.pause) {
                 After::Release(wait) => {
                     let wait = wait.min(MAX_LATER);
                     (later(tenant, row, wait), Then::Yields(wait))
@@ -257,8 +257,8 @@ mod tests {
         assert_eq!(after(now, stop, Duration::ZERO), After::Next);
         assert_eq!(after(now, stop, ms(50)), After::Sleep(ms(50)));
         assert_eq!(
-            after(now, stop, MIN_LATER - ms(1)),
-            After::Sleep(MIN_LATER - ms(1))
+            after(now, stop, MIN_LATER.saturating_sub(ms(1))),
+            After::Sleep(MIN_LATER.saturating_sub(ms(1)))
         );
         assert_eq!(after(now, stop, MIN_LATER), After::Release(MIN_LATER));
         assert_eq!(after(now, stop, ms(5_000)), After::Release(ms(5_000)));
