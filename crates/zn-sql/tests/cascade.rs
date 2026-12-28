@@ -576,7 +576,8 @@ async fn the_h446_probe_reads_the_value_key_beside_100k_finished_rows() -> Resul
 }
 
 /// The buffers of the probe's read of the value table in `EXPLAIN (ANALYZE, BUFFERS) <sql>`,
-/// after checking it reads the primary key with the tenant, model and id, never a sequential scan.
+/// after checking it reads the primary key `zn_cascade_value__key__pk` (`tenant_id, model, id,
+/// job`) by its prefix, the tenant, model and id each an equality, never a sequential scan.
 async fn probe_buffers(c: &Client, sql: &str) -> Result<u64> {
     let plan = explain(c, sql).await?;
     let text = plan.join("\n");
@@ -591,10 +592,11 @@ async fn probe_buffers(c: &Client, sql: &str) -> Result<u64> {
         .skip_while(|l| !l.contains("\"zn$v\""))
         .find(|l| l.contains("Index Cond"))
         .ok_or(text.clone())?;
-    assert!(
-        cond.contains("tenant_id") && cond.contains("model") && cond.contains("id ="),
-        "{text}"
-    );
+    // The key's prefix, (tenant_id, model, id), each an equality: one row's entries, whatever the
+    // job (the key's last column).
+    for column in ["(tenant_id = ", "(model = ", "(id = "] {
+        assert!(cond.contains(column), "{column}: {text}");
+    }
     Ok(buffers)
 }
 
