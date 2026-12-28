@@ -79,7 +79,8 @@ pub struct Action {
 
 /// One argument of an action: a value of a field kind, never stored. Secrets, files and many-valued
 /// relations are not arguments (`zn check` refuses `file`, `ref_many` and `children`; there is no
-/// `secret` key).
+/// `secret` key), and no key acts on a stored value: no `sensitive`, `lookup`, `erase`, `ai`, `subject`
+/// or `sequence` (decisions 2.2 "Action arguments").
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Param {
@@ -233,6 +234,13 @@ mod tests {
             "default_function",
             "readonly",
             "index",
+            // Refs #879: the keys that act on a stored value (decisions 2.2 "Action arguments").
+            "sensitive",
+            "lookup",
+            "erase",
+            "ai",
+            "subject",
+            "sequence",
         ] {
             let mut bad = src.clone();
             bad["params"][0][key] = json!(true);

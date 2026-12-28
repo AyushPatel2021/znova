@@ -976,7 +976,16 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   argument of the same action (`ZN-E128`); a `ref` argument's target must be visible (`ZN-E130`,
   `ZN-E131`) and resolves in the registry (`registry::Param::target`). There is no `secret`,
   `readonly`, `index`, `compute` or `default_function` key (the manifest refuses them; the SDK says
-  why). The host validates the caller's arguments before the call with the same validators as a
+  why). Nor is there a privacy key that acts on a stored value (#879): the manifest refuses `sensitive`,
+  `lookup`, `erase`, `ai`, `subject` and `sequence` on an argument, and the SDK refuses each with
+  `ZN-M047` where it used to drop it. `sensitive` seals a stored value and an argument is never stored
+  (it reaches logic in clear and `ai: confirm` shows it in the proposal; a value to keep sealed goes in
+  a sensitive field of the record); `lookup` is the equality hash of a sensitive value for filters,
+  which an argument never is; `erase` is what an anonymisation writes over a stored value; `ai` lifts
+  the mask on a stored personal value an AI path reads, and no AI path reads an argument back (on an
+  AI path the model itself wrote it in the proposal); `subject` says what erasing a person does to the
+  stored record that points at them; `sequence` numbers a stored record. `pii` stays: it keeps the
+  argument out of logs. The host validates the caller's arguments before the call with the same validators as a
   record write and the JSON encoding of section 2.1 (an unknown name, a missing required one or a
   wrong value answers like an invalid write; a `ref` argument the caller cannot read answers not
   found), fills omitted ones with their default or `null`, and passes them as `params.args`; the HTTP

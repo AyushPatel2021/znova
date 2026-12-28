@@ -290,6 +290,17 @@ test("action arguments are field values the caller gives", () => {
     [() => action({ ...ok, params: { n: f.int({ help: "N", readonly: true }) } }), /argument n of action cancel sets readonly/],
     [() => action({ ...ok, params: { n: f.int({ help: "N", index: true, defaultFunction: "count" }) } }), /sets index, defaultFunction/],
     [() => action({ ...ok, params: { n: f.int({ help: "N", compute: { function: "count", depends: [] } }) } }), /sets compute/],
+    // Refs #879: the keys that act on a stored value, as a definition built by hand carries them, are refused with a code.
+    [() => action({ ...ok, params: { n: f.int({ help: "N", readonly: true }) } }), /^DefinitionError: ZN-M047: argument n of action cancel sets readonly/],
+    [() => action({ ...ok, params: { code: { ...f.string({ help: "Code", pii: true }), sensitive: true } } }), /argument code of action cancel sets sensitive\n/],
+    [() => action({ ...ok, params: { code: { ...f.string({ help: "Code", pii: true }), sensitive: true, lookup: true } } }), /sets sensitive, lookup\n/],
+    [() => action({ ...ok, params: { note: { ...f.text({ help: "Note", pii: true }), erase: "" } } }), /argument note of action cancel sets erase\n/],
+    [() => action({ ...ok, params: { note: { ...f.text({ help: "Note", pii: true }), ai: true } } }), /argument note of action cancel sets ai\n/],
+    [() => action({ ...ok, params: { who: { ...f.ref({ help: "Who", target: "a:b" }), subject: "anonymise" } } }), /argument who of action cancel sets subject\n/],
+    [
+      () => action({ ...ok, params: { code: { ...f.string({ help: "Code", pii: false }), sequence: { kind: "gapless", format: "N-{n}", reset: "never", scope: [], date: null, assign: "create", start: 1 } } } }),
+      /argument code of action cancel sets sequence\n/,
+    ],
     [() => action({ ...ok, params: { scan: f.file({ help: "Scan", pii: false }) } }), /argument scan of action cancel is a file, which an action cannot take/],
     [() => action({ ...ok, params: { tags: f.refMany({ help: "Tags", target: "a:b" }) } }), /is a ref_many/],
     [() => action({ ...ok, params: { lines: f.children({ help: "Lines", target: "a:b", inverse: "c" }) } }), /is a children/],
