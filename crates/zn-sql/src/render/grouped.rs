@@ -39,8 +39,11 @@
 //!
 //! That is [`KeyPath::Index`]: each group's records one index range. With no index leading with the
 //! keys ([`KeyPath::Scan`], #841) a lateral per group reads the filter's range in the records'
-//! order until it holds `cap + 1` of the group's rows: cheap for a large group, the whole range for
-//! a small one. So the page's subquery splits the page by each group's count: `(WITH "zn$p" AS
+//! order until it holds `cap + 1` of the group's rows: the whole range for a small group, and for
+//! a large one cheap only when its rows are spread along the order (when the key follows the order,
+//! a period or batch field on records ordered by a sequence or date, it reads up to the whole
+//! range too, so a page of such groups can pass the statement timeout, `ZN-H453`, until #881). So
+//! the page's subquery splits the page by each group's count: `(WITH "zn$p" AS
 //! MATERIALIZED (<the group page>) SELECT "zn$p".*, COALESCE("zn$r"."a", "zn$l"."a") AS "a" FROM
 //! "zn$p" LEFT JOIN (<one partitioned scan of the small groups>) AS "zn$r" ON <keys match> LEFT
 //! JOIN LATERAL (<the laterals, gated on a large count>) AS "zn$l" ON true) AS "zn$g"`, the select

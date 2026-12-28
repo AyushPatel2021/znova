@@ -8,7 +8,7 @@
 //! only before its instant; an unindexed grouping split by group count (the small groups by one
 //! partitioned scan, the large ones by gated laterals) answers what the laterals answer at every
 //! split, reads the small groups' records once behind the tenant gate, skips the scan when no
-//! group is small, in one statement (#841).
+//! group is small, sends a group of exactly the split by the scan alone, in one statement (#841).
 mod common;
 
 use std::error::Error;
@@ -1007,8 +1007,8 @@ async fn the_scan_reads_the_records_once_not_once_per_group() -> Result {
             "{methods}: read once, or one group's rows a loop\n{shown}"
         );
         assert!(
-            lines.iter().filter(|l| l.contains("WindowAgg")).count() == 1,
-            "{methods}: one window numbers every group\n{shown}"
+            window_ran(&lines),
+            "{methods}: one window numbers every group, and it ran\n{shown}"
         );
         let gate = lines[..at]
             .iter()
@@ -1017,6 +1017,19 @@ async fn the_scan_reads_the_records_once_not_once_per_group() -> Result {
             .ok_or_else(|| format!("{methods}: no gate above the records\n{shown}"))?;
         assert!(gate.contains("set_config"), "{methods}: {gate}\n{shown}");
     }
+    // The window check fails on a regression to the laterals: at 0 every group goes by its lateral
+    // and the window, still in the plan, numbers nothing.
+    let none = analyzed(
+        &t,
+        &scoped_grouped_read(&along(&q, KeyPath::Scan { rows: 0 }))?,
+        "RESET ALL",
+    )
+    .await?;
+    assert!(
+        !window_ran(&none) && none.iter().any(|l| l.contains("WindowAgg")),
+        "at 0 the window numbers nothing\n{}",
+        none.join("\n")
+    );
     // And one statement, one round trip (rule 17), after a first read warms the connection.
     let scan = along(&q, scan);
     t.db().grouped(&scan).await?;
@@ -1117,5 +1130,85 @@ async fn a_few_large_groups_go_by_their_laterals_and_the_scan_reads_nothing() ->
     let (again, sent) = zn_sql::meter::measure(t.db().grouped(&along(&mixed, split))).await;
     assert_eq!(again?.groups, laterals.groups);
     assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
+    Ok(())
+}
+
+// ── The split's edges in the plan | #841 ──
+
+/// The `actual rows` of a plan line, when it ran.
+fn actual_rows(line: &str) -> Option<f64> {
+    line.split("actual rows=")
+        .nth(1)
+        .and_then(|r| r.split(' ').next())
+        .and_then(|n| n.parse().ok())
+}
+
+/// Whether the plan holds exactly one window and it numbered at least one row: the scan side read
+/// the small groups' records (a lateral that skip-scans the records' table per key would match the
+/// loops alone).
+fn window_ran(lines: &[String]) -> bool {
+    let windows: Vec<&String> = lines.iter().filter(|l| l.contains("WindowAgg")).collect();
+    windows.len() == 1
+        && windows
+            .iter()
+            .all(|l| !l.contains("never executed") && actual_rows(l).is_some_and(|rows| rows > 0.0))
+}
+
+/// The reads of the records' table that ran inside a lateral branch: those whose nearest gate above
+/// holds the large-group condition on the page's count (`"zn$p".c1 > $s`).
+fn lateral_reads(lines: &[String]) -> usize {
+    record_scans(lines)
+        .into_iter()
+        .filter(|&(at, _)| {
+            lines[..at]
+                .iter()
+                .rev()
+                .find(|l| l.contains("One-Time Filter:"))
+                .is_some_and(|gate| gate.contains("\"zn$p\".c1 > "))
+        })
+        .count()
+}
+
+/// A group of exactly `rows` records is small: the scan side reads it and no lateral branch runs
+/// (a gate of `>=` would send it down both sides, and the answer, preferring the scan's, would not
+/// show it). The page after `open` holds only `won`, 3 cards: at 3 the scan side numbers them and
+/// every lateral branch is never executed; at 2 the group is large and its lateral reads it.
+#[tokio::test]
+async fn a_group_of_exactly_the_split_runs_no_lateral() -> Result {
+    let t = TestDb::new("sql", &schema()).await?;
+    let mut q = cards(&[("state", true)], 1, 5);
+    q.groups.filter = zn_sql::keyset(&[asc("t0", "state")], &[text("open")], &[true]);
+    let at = analyzed(
+        &t,
+        &scoped_grouped_read(&along(&q, KeyPath::Scan { rows: 3 }))?,
+        "RESET ALL",
+    )
+    .await?;
+    let shown_at = at.join("\n");
+    assert_eq!(lateral_reads(&at), 0, "no lateral at 3\n{shown_at}");
+    assert!(window_ran(&at), "the scan reads won at 3\n{shown_at}");
+    let below = analyzed(
+        &t,
+        &scoped_grouped_read(&along(&q, KeyPath::Scan { rows: 2 }))?,
+        "RESET ALL",
+    )
+    .await?;
+    let shown_below = below.join("\n");
+    assert_eq!(lateral_reads(&below), 1, "a lateral at 2\n{shown_below}");
+    assert!(!window_ran(&below), "no scan at 2\n{shown_below}");
+    // Both answer `won` with its three cards.
+    for rows in [2, 3] {
+        let found = t.db().grouped(&along(&q, KeyPath::Scan { rows })).await?;
+        assert_eq!(
+            shown(&found),
+            vec![(
+                vec![text("won")],
+                Some(Value::Int(3)),
+                names("w", 0..3),
+                false
+            )],
+            "{rows}"
+        );
+    }
     Ok(())
 }

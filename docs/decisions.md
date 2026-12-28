@@ -9398,11 +9398,18 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     0.44 s of each is the group page's own aggregate, which every form pays.
     The bound, stated as it is: the group page reads the tenant's whole filtered model once in every form, so a
     page's cost grows with the rows the filter keeps. On top of it the scan side, when some group is small, reads
-    the filter once more and sorts at most page x `ZN_GROUP_SCAN_ROWS` rows (160,000 at the defaults); each large
-    group's lateral reads about `limit + 1` times the filter's rows over its count, at most (`limit + 1`) x the
-    filter's rows / `ZN_GROUP_SCAN_ROWS` (10,500 rows a group at 1M, `limit` 20); a few large groups, the case
-    the first form lost, cost `limit + 1` rows a group more than the aggregate. The crossing moves with the
-    filter's size and `limit` (a larger filter favours a higher setting), so the setting is the operator's.
+    the filter once more and sorts at most page x `ZN_GROUP_SCAN_ROWS` rows (160,000 at the defaults). Each large
+    group's lateral reads the filter in the records' order up to the group's (`limit + 1`)-th row. When a group's
+    rows are spread evenly along that order, that is about `limit + 1` times the filter's rows over its count, at
+    most (`limit + 1`) x the filter's rows / `ZN_GROUP_SCAN_ROWS` (10,500 rows a group at 1M, `limit` 20), and a
+    few large groups, the case the first form lost, cost `limit + 1` rows a group more than the aggregate. When
+    the group key follows the order (a period, year or batch field on records ordered by a sequence, a date or
+    the id), a group's (`limit + 1`)-th row sits wherever the group starts, up to the end of the filter, so a page
+    of p large groups costs up to p x the filter's rows. Measured at 1M rows, 80 groups of 12,500 in sequence
+    order, a page of 80, `limit` 20: the split 8.23 s against 1.28 s for the scan alone, over the 5 s statement
+    bound, so such a page is refused with `ZN-H453`. Main ran the same laterals before, so it is no regression;
+    the page stays refused until #881 bounds that case. The crossing moves with the filter's size and `limit` (a
+    larger filter favours a higher setting), so the setting is the operator's.
     Should a page pass the statement bound (a 10M row filter is about ten times these times, the aggregate
     alone near the bound), the read is refused with `ZN-H453` like any aggregate under the lane limits, never
     cut silently, and a narrower filter is answered (rule 18). The caller's scope and filter stay in the `WHERE`

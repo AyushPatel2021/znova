@@ -1229,9 +1229,13 @@ pub enum KeyPath {
     /// one scan of the rows the groups count, restricted to those groups' keys, which numbers each
     /// group's rows in the records' order (`row_number() OVER (PARTITION BY <keys> ...)`) and keeps
     /// the first `cap + 1` of each; each larger group by a lateral of its own, as [`Self::Index`],
-    /// which stops at the cap after about `cap + 1` times its share of the rows. A lateral per
-    /// small group would read the whole range of the filter once per group (groups x rows); a scan
-    /// of a large group would sort all of its rows to keep `cap + 1`. Both sides sit in the one
+    /// which reads the filter in the records' order up to the group's `cap + 1`-th row: about
+    /// `cap + 1` times its share of the rows when its rows are spread evenly along the order, but
+    /// up to the whole filter when the key follows the order (a period or batch field on records
+    /// ordered by a sequence or date), so a page of such large groups can pass the statement
+    /// timeout and is refused (`ZN-H453`) until #881. A lateral per small group would read the
+    /// whole range of the filter once per group (groups x rows); a scan of a large group would
+    /// sort all of its rows to keep `cap + 1`. Both sides sit in the one
     /// statement; a side no group of the page takes reads nothing. `rows` is the server's
     /// `ZN_GROUP_SCAN_ROWS`; 0 reads every group by its lateral.
     Scan { rows: u32 },

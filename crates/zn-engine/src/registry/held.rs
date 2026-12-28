@@ -173,8 +173,8 @@ impl Model {
     /// Whether an index the planner builds on this model's table leads, after `tenant_id`, with
     /// exactly `columns` (in any order): then a group's rows, every key fixed, are one range of
     /// it, and a grouped read reads each group's records with a lateral of its own
-    /// (`zn_sql::query::KeyPath::Index`); otherwise one partitioned scan reads them for the whole
-    /// page (`KeyPath::Scan`). The indexes are the planner's own, never guessed from names: the
+    /// (`zn_sql::query::KeyPath::Index`); otherwise the page's groups are split by group count
+    /// (`KeyPath::Scan`). The indexes are the planner's own, never guessed from names: the
     /// keys of [`Model::held`] (the declared paths' indexes and the primary key), the
     /// `(tenant_id, column)` index of a `ref` field or one marked `index` (`zn_schema` plans both),
     /// and a unique constraint's `(tenant_id, fields...)`. Only non-partial indexes count: each of
