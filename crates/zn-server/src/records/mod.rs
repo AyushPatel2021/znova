@@ -110,6 +110,8 @@ pub use ops::{RunMeter, RunStat};
 pub use page::fit_grouped;
 // Appended: the split of an unindexed grouping's records by group count (#841).
 pub use page::{GROUP_SCAN_ROWS, MAX_GROUP_SCAN_ROWS};
+// Appended: the sequence draws' meter, read by the metrics (#557).
+pub use sequence::{SequenceMeter, SequenceStat};
 
 /// The record routes, to nest under `/api/v1`.
 pub fn routes() -> Router<AppState> {

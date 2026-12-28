@@ -29,6 +29,7 @@ fn order() -> Numbered {
             values: vec!["confirmed".into(), "done".into()],
         },
         start: 1,
+        kind: zn_sql::sequence::Kind::Gapless,
     }
 }
 
@@ -198,4 +199,57 @@ fn a_failed_draw_answers_by_its_cause() {
         StatusCode::CONFLICT
     );
     assert_eq!(series_moved(4).code, code::SEQUENCE_SERIES);
+}
+
+// ── draw metrics | #557 ──
+
+#[test]
+fn the_meter_counts_draws_per_kind_and_refusals_by_their_code_only() {
+    let meter = SequenceMeter::default();
+    assert_eq!(meter.snapshot(), SequenceStat::default());
+    meter.drawn(&zn_sql::sequence::Drawn {
+        numbered: 4,
+        gapless: 3,
+        fast: 2,
+    });
+    meter.drawn(&zn_sql::sequence::Drawn {
+        numbered: 1,
+        gapless: 0,
+        fast: 1,
+    });
+    let answer = |c: &'static str| ApiError::new(StatusCode::CONFLICT, c, "x");
+    for (_, c) in REFUSALS {
+        meter.refused(&answer(c));
+    }
+    meter.refused(&answer(code::SEQUENCE_SERIES));
+    meter.refused(&draw_error(&DbError::CounterMax));
+    // Other answers, near ones included, count nothing.
+    for c in ["ZN-H416", "ZN-H818", "ZN-H819", "ZN-S353", "ZN-S350"] {
+        meter.refused(&answer(c));
+    }
+    assert_eq!(
+        meter.snapshot(),
+        SequenceStat {
+            gapless: 3,
+            fast: 3,
+            explicit: 1,
+            immutable: 1,
+            series: 2,
+            held: 1,
+            exhausted: 2,
+        }
+    );
+}
+
+#[test]
+fn every_refusal_answer_is_counted_under_its_reason() {
+    let meter = SequenceMeter::default();
+    meter.refused(&immutable("number", "/values/number".into()));
+    meter.refused(&series_moved(4));
+    meter.refused(&draw_error(&DbError::Series {
+        rule: zn_sql::sequence::SERIES_MISSED,
+        ids: vec![1],
+    }));
+    let s = meter.snapshot();
+    assert_eq!((s.immutable, s.series, s.explicit), (1, 2, 0));
 }
