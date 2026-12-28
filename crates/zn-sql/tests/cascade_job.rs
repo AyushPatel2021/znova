@@ -1333,7 +1333,8 @@ async fn job_statements_tenant_led() -> Result {
     status?;
     statements.push(("the route", sent));
     tx.rollback().await?;
-    all_tenant_led(&raw(t.app_url(), 77).await?, statements).await
+    all_tenant_led(&raw(t.app_url(), 77).await?, statements).await?;
+    stamps_its_own(&db, &owner, job).await
 }
 
 #[tokio::test]
@@ -1518,13 +1519,20 @@ async fn explained(c: &Client, head: &str, st: &Statement) -> Result<Vec<String>
 /// sequential scan, and every index condition on them leads with `tenant_id` equal to `tenant` (as
 /// the statement's own value) or to another row's `tenant_id` (a join from a row already led by
 /// it). The row policy's setting alone (`current_setting(...)`) is no lead: a statement relying on
-/// it filters nothing itself.
+/// it filters nothing itself. A scan of ours with no index condition at all (a whole index read in
+/// its order) fails too; only a bitmap heap scan takes its condition from the index scan under it.
 fn tenant_led(plan: &[String], tenant: i64, reads: bool) -> std::result::Result<(), String> {
     let own = format!("tenant_id = '{tenant}'::bigint)");
     let mut ours = false;
     let mut read = 0;
+    // The scan of ours whose `Index Cond` line has not come yet.
+    let mut bare: Option<String> = None;
     for line in plan {
         let node = line.trim_start().trim_start_matches("->").trim_start();
+        let next_node = line.contains("->") || node.split_once(" on ").is_some();
+        if next_node && let Some(name) = bare.take() {
+            return Err(format!("a scan of {name} with no index condition"));
+        }
         if let Some((kind, rest)) = node.split_once(" on ") {
             let name = rest
                 .split_whitespace()
@@ -1537,11 +1545,15 @@ fn tenant_led(plan: &[String], tenant: i64, reads: bool) -> std::result::Result<
                 if kind.contains("Seq Scan") {
                     return Err(format!("a sequential scan of {name}"));
                 }
+                if !kind.contains("Bitmap Heap Scan") {
+                    bare = Some(name.to_owned());
+                }
             }
         } else if line.contains("->") {
             ours = false;
         }
         if ours && let Some(cond) = node.strip_prefix("Index Cond: ") {
+            bare = None;
             let first = cond.trim_start_matches('(');
             let led = first.starts_with(own.trim_end_matches(')'))
                 || first.strip_prefix("tenant_id = ").is_some_and(|r| {
@@ -1553,6 +1565,9 @@ fn tenant_led(plan: &[String], tenant: i64, reads: bool) -> std::result::Result<
                 return Err(format!("not led by tenant {tenant}: {cond}"));
             }
         }
+    }
+    if let Some(name) = bare {
+        return Err(format!("a scan of {name} with no index condition"));
     }
     if reads && read == 0 {
         return Err("no table of ours read".to_owned());
@@ -1652,6 +1667,76 @@ async fn a_walk_over_wide_sources_reads_about_its_page() -> Result {
     assert!(
         read <= f64::from(2 * CAP),
         "read {read} subtasks for a page of {CAP}\n{shown}"
+    );
+    Ok(())
+}
+
+/// [`tenant_led`] on written plans: each way a plan fails, and the shapes that pass.
+#[test]
+fn tenant_led_reads_plans() {
+    let plan = |lines: &[&str]| lines.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+    let led = plan(&[
+        "Index Scan using zn_cascade_pkey on zn_cascade j",
+        "  Index Cond: ((tenant_id = '77'::bigint) AND (id = '5'::bigint))",
+        "  ->  Index Scan using zn_job_pkey on zn_job q",
+        "        Index Cond: ((tenant_id = j.tenant_id) AND (id = j.queue_job))",
+    ]);
+    assert_eq!(tenant_led(&led, 77, true), Ok(()));
+    let bitmap = plan(&[
+        "Bitmap Heap Scan on zn_cascade_work w",
+        "  Recheck Cond: (tenant_id = '77'::bigint)",
+        "  ->  Bitmap Index Scan on zn_cascade_work_pkey",
+        "        Index Cond: (tenant_id = '77'::bigint)",
+    ]);
+    assert_eq!(tenant_led(&bitmap, 77, true), Ok(()));
+    let whole = plan(&[
+        "Limit",
+        "  ->  Index Scan using zn_cascade_pkey on zn_cascade j",
+        "        Filter: (id = '5'::bigint)",
+        "  ->  Index Scan using zn_job_pkey on zn_job q",
+        "        Index Cond: ((tenant_id = '77'::bigint) AND (id = 1))",
+    ]);
+    assert_eq!(
+        tenant_led(&whole, 77, true),
+        Err("a scan of zn_cascade with no index condition".to_owned())
+    );
+    let last = plan(&["Index Only Scan using zt_task_pkey on zt_task c"]);
+    assert_eq!(
+        tenant_led(&last, 77, true),
+        Err("a scan of zt_task with no index condition".to_owned())
+    );
+    let other = plan(&[
+        "Index Scan using zn_cascade_pkey on zn_cascade j",
+        "  Index Cond: ((tenant_id = '78'::bigint) AND (id = 5))",
+    ]);
+    assert!(tenant_led(&other, 77, true).is_err_and(|e| e.starts_with("not led by tenant 77")));
+    let seq = plan(&["Seq Scan on zn_cascade j"]);
+    assert_eq!(
+        tenant_led(&seq, 77, true),
+        Err("a sequential scan of zn_cascade".to_owned())
+    );
+    let writes = plan(&["Insert on zn_cascade", "  ->  Result"]);
+    assert_eq!(tenant_led(&writes, 77, false), Ok(()));
+    assert_eq!(
+        tenant_led(&writes, 77, true),
+        Err("no table of ours read".to_owned())
+    );
+}
+
+/// The behaviour beside [`job_statements_tenant_led`]'s plans: the job's generation (after the
+/// captures, rolled back, so their cursor stood undisturbed) stamps tenant 77's project and its two
+/// tasks, and nothing of tenant 78, which holds the same ids.
+async fn stamps_its_own(db: &Db, owner: &Client, job: i64) -> Result {
+    generation(db, 77, job, 100).await?;
+    assert_eq!(work(owner, 77, job).await?.len(), 3);
+    assert_eq!(
+        int(
+            owner,
+            "SELECT count(*) FROM zn_cascade_work WHERE tenant_id = 78"
+        )
+        .await?,
+        0,
+        "nothing of tenant 78 stamped"
     );
     Ok(())
 }
