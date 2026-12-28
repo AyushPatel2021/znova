@@ -1224,11 +1224,17 @@ pub enum KeyPath {
     /// order): each group's records are read by a lateral of their own, one index range each,
     /// stopping at the cap.
     Index,
-    /// No index leads with the key columns: one scan of the rows the groups count, restricted to
-    /// the page's keys, numbers each group's rows in the records' order (`row_number() OVER
-    /// (PARTITION BY <keys> ...)`) and keeps the first `cap + 1` of each. A lateral per group would
-    /// read the whole range of the filter once per group (groups x rows); this reads it once.
-    Scan,
+    /// No index leads with the key columns, so each group of the page goes by its own count (the
+    /// group page's first measure, `count(*)`): the groups of at most `rows` records are read by
+    /// one scan of the rows the groups count, restricted to those groups' keys, which numbers each
+    /// group's rows in the records' order (`row_number() OVER (PARTITION BY <keys> ...)`) and keeps
+    /// the first `cap + 1` of each; each larger group by a lateral of its own, as [`Self::Index`],
+    /// which stops at the cap after about `cap + 1` times its share of the rows. A lateral per
+    /// small group would read the whole range of the filter once per group (groups x rows); a scan
+    /// of a large group would sort all of its rows to keep `cap + 1`. Both sides sit in the one
+    /// statement; a side no group of the page takes reads nothing. `rows` is the server's
+    /// `ZN_GROUP_SCAN_ROWS`; 0 reads every group by its lateral.
+    Scan { rows: u32 },
 }
 
 // ── delete jobs: the hiding term, the `ZN-H446` probe and the overlay read (#833 step 2) ──

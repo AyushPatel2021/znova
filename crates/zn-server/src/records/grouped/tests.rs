@@ -162,15 +162,21 @@ fn the_records_take_a_lateral_per_group_only_where_an_index_leads_with_the_keys(
             })
             .collect()
     };
-    // `state` (only a negated rule names it: no index), and with it a ref: one scan.
-    assert_eq!(key_path(item, &cols(&["state"])), KeyPath::Scan);
-    assert_eq!(key_path(item, &cols(&["state", "group"])), KeyPath::Scan);
-    assert_eq!(key_path(item, &cols(&["weight"])), KeyPath::Scan);
+    // `state` (only a negated rule names it: no index), and with it a ref: split by count, at the
+    // operator's setting.
+    let scan = KeyPath::Scan { rows: 37 };
+    assert_eq!(key_path(item, &cols(&["state"]), 37), scan);
+    assert_eq!(key_path(item, &cols(&["state", "group"]), 37), scan);
+    assert_eq!(key_path(item, &cols(&["weight"]), 37), scan);
+    assert_eq!(
+        key_path(item, &cols(&["state"]), 0),
+        KeyPath::Scan { rows: 0 }
+    );
     // A ref's index, the order's index (`title`), a unique constraint (`email`), the creator's
     // rule path (`created_by`): a range per group. No grouping: one group, read like a list.
     for indexed in [&["group"][..], &["title"], &["email"], &["created_by"], &[]] {
         assert_eq!(
-            key_path(item, &cols(indexed)),
+            key_path(item, &cols(indexed), 37),
             KeyPath::Index,
             "{indexed:?}"
         );

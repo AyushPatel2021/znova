@@ -38,11 +38,13 @@
 //! The plain form (inside a transaction that set the tenant) is the same without `zn$t`.
 //!
 //! That is [`KeyPath::Index`]: each group's records one index range. With no index leading with the
-//! keys ([`KeyPath::Scan`], #841) a lateral per group would read the filter's whole range once per
-//! group, so the page's subquery reads them for every group at once: `(WITH "zn$p" AS MATERIALIZED
-//! (<the group page>) SELECT "zn$p".*, "zn$r"."a" FROM "zn$p" LEFT JOIN (<one partitioned scan>)
-//! AS "zn$r" ON <keys match>) AS "zn$g"`, the select list naming `"zn$g"`'s columns and the `ref`
-//! keys' laterals as above (`records_scan`).
+//! keys ([`KeyPath::Scan`], #841) a lateral per group reads the filter's range in the records'
+//! order until it holds `cap + 1` of the group's rows: cheap for a large group, the whole range for
+//! a small one. So the page's subquery splits the page by each group's count: `(WITH "zn$p" AS
+//! MATERIALIZED (<the group page>) SELECT "zn$p".*, COALESCE("zn$r"."a", "zn$l"."a") AS "a" FROM
+//! "zn$p" LEFT JOIN (<one partitioned scan of the small groups>) AS "zn$r" ON <keys match> LEFT
+//! JOIN LATERAL (<the laterals, gated on a large count>) AS "zn$l" ON true) AS "zn$g"`, the select
+//! list naming `"zn$g"`'s columns and the `ref` keys' laterals as above (`records_split`).
 
 use super::cond::and_filter;
 use super::read::{direction, file_columns, file_join, out, ref_columns, ref_join};
@@ -106,7 +108,12 @@ fn grouped_in(
     }
     let mut w = Writer::new(g.tenant.0);
     let mark = w.sql.len();
-    let scan = q.records.path == KeyPath::Scan;
+    let scan = matches!(q.records.path, KeyPath::Scan { .. });
+    if scan && !matches!(g.measures.first(), Some((Agg::Count, None))) {
+        return Err(RenderError::Empty(
+            "a split grouped read's first measure, count(*),",
+        ));
+    }
     group_page(&mut w, q, scoped, !scan)?;
     let page = w.sql.split_off(mark);
     let mut refs = Vec::with_capacity(q.key_refs.len());
@@ -114,19 +121,20 @@ fn grouped_in(
         refs.push(key_join(&mut w, q, r, scoped)?);
     }
     let joins = w.sql.split_off(mark);
-    // Without an index on the keys, one partitioned scan inside the page's subquery (#841).
-    let (records, on) = match q.records.path {
+    // Without an index on the keys, the small groups by one partitioned scan and the large ones by
+    // their laterals, inside the page's subquery (#841).
+    let records = match q.records.path {
         KeyPath::Index => {
             let outer: Vec<String> = (0..g.group_by.len()).map(group_col).collect();
             records_lateral(&mut w, &q.records, &outer, "zn$r", scoped)?;
-            (w.sql.split_off(mark), None)
+            w.sql.split_off(mark)
         }
-        KeyPath::Scan => {
-            let on = records_scan(&mut w, &q.records, scoped)?;
-            (w.sql.split_off(mark), Some(on))
+        KeyPath::Scan { rows } => {
+            records_split(&mut w, &q.records, scoped, rows)?;
+            w.sql.split_off(mark)
         }
     };
-    if on.is_some() {
+    if scan {
         for i in 0..g.group_by.len() + g.measures.len() {
             w.push(if i == 0 { "SELECT " } else { ", " });
             w.push(&group_col(i));
@@ -147,7 +155,7 @@ fn grouped_in(
             key_out(&mut w, &mut n);
         }
     }
-    w.push(if on.is_some() {
+    w.push(if scan {
         ", \"zn$g\".\"a\" FROM "
     } else {
         ", \"zn$r\".\"a\" FROM "
@@ -167,13 +175,13 @@ fn grouped_in(
         }
         w.push(") AS \"zn$t\" CROSS JOIN LATERAL ");
     }
-    if let Some(on) = &on {
+    if scan {
         w.push("(WITH \"zn$p\" AS MATERIALIZED (");
         w.push(&page);
-        w.push(") SELECT \"zn$p\".*, \"zn$r\".\"a\" FROM \"zn$p\" LEFT JOIN (");
+        w.push(
+            ") SELECT \"zn$p\".*, COALESCE(\"zn$r\".\"a\", \"zn$l\".\"a\") AS \"a\" FROM \"zn$p\"",
+        );
         w.push(&records);
-        w.push(") AS \"zn$r\" ON ");
-        w.push(on);
         w.push(") AS \"zn$g\"");
         w.push(&joins);
     } else {
@@ -400,22 +408,36 @@ pub(super) fn records_lateral(
         });
     }
     let by = key_order(r);
-    array_head(w, r);
     w.enter(&r.from.alias)?;
     let text = branch_text(w, r, &by, scoped)?;
-    for (b, matches) in branches(&r.keys).iter().enumerate() {
-        if b > 0 {
-            w.push(" UNION ALL ");
-        }
-        branch(w, r, &text, matches, outer);
-    }
-    w.push(") AS \"zn$x\") AS \"");
-    w.push(name);
-    w.push("\" ON true");
+    lateral(w, r, &text, outer, None, name);
     for _ in 0..=r.refs.len() + 2 * r.files.len() {
         w.leave();
     }
     Ok(())
+}
+
+/// The lateral of [`records_lateral`] from its shared text, each branch first testing `gate` (a
+/// condition on the enclosing row only, which the planner checks once per group before it reads
+/// anything) when there is one.
+fn lateral(
+    w: &mut Writer,
+    r: &GroupRecords,
+    text: &BranchText,
+    outer: &[String],
+    gate: Option<&str>,
+    name: &str,
+) {
+    array_head(w, r);
+    for (b, matches) in branches(&r.keys).iter().enumerate() {
+        if b > 0 {
+            w.push(" UNION ALL ");
+        }
+        branch(w, r, text, matches, outer, gate);
+    }
+    w.push(") AS \"zn$x\") AS \"");
+    w.push(name);
+    w.push("\" ON true");
 }
 
 /// ` LEFT JOIN LATERAL (SELECT array_agg(ROW("zn$x"."c0", ...) ORDER BY "zn$x"."o0" ...) AS "a"
@@ -525,14 +547,15 @@ fn branch_text(
     })
 }
 
-/// One branch: `(SELECT <select> FROM (SELECT <alias>.* FROM <table> AS <alias> WHERE <filter> AND
-/// <key matches> ORDER BY <keys>, <order> LIMIT $r) AS <alias> <joins>)`.
+/// One branch: `(SELECT <select> FROM (SELECT <alias>.* FROM <table> AS <alias> WHERE <filter> [AND
+/// <gate>] AND <key matches> ORDER BY <keys>, <order> LIMIT $r) AS <alias> <joins>)`.
 fn branch(
     w: &mut Writer,
     r: &GroupRecords,
     text: &BranchText,
     matches: &[Match],
     outer: &[String],
+    gate: Option<&str>,
 ) {
     w.push("(SELECT ");
     w.push(&text.select);
@@ -544,6 +567,10 @@ fn branch(
     w.ident(&r.from.alias);
     w.push(" WHERE ");
     w.push(&text.filter);
+    if let Some(gate) = gate {
+        w.push(" AND ");
+        w.push(gate);
+    }
     for ((m, column), key) in matches.iter().zip(&text.inner).zip(outer) {
         w.push(" AND ");
         match m {
@@ -614,35 +641,85 @@ fn array_agg(w: &mut Writer, r: &GroupRecords) {
 
 // ── One partitioned scan for an unindexed grouping (docs/decisions.md section 5, *A view's grouping*, #841) ──
 
-/// `SELECT "zn$x"."k0", ..., array_agg(...) AS "a" FROM (SELECT <columns>, <refs>, <files>, <order
-/// keys>, <keys> AS "k<i>" FROM (SELECT <alias>.*, row_number() OVER (PARTITION BY <keys> ORDER BY
-/// <order>) AS "zn$n" FROM <table> AS <alias> WHERE <tenant, scope, filter> AND (<keys>) IN (SELECT
-/// <page keys> FROM "zn$p")) AS <alias> <joins> WHERE <alias>."zn$n" <= $r) AS "zn$x" GROUP BY
-/// "zn$x"."k0", ...`: the first `r.cap` records (plus one) of every group of the page `"zn$p"`
-/// (its keys `"c<i>"`) read by one scan of the rows the groups count, for keys no index leads
-/// with ([`KeyPath::Scan`]). Returns the condition that joins a group of `"zn$p"` to its row
-/// `"zn$r"`.
+/// ` LEFT JOIN (<scan>) AS "zn$r" ON <keys match> LEFT JOIN LATERAL (<branches>) AS "zn$l" ON
+/// true`, after `FROM "zn$p"` (the group page, its keys `"c<i>"` and its count `"c<k>"`, `k` the
+/// number of keys): the first `r.cap` records (plus one) of every group of the page, for keys no
+/// index leads with ([`KeyPath::Scan`]), each group by one of two sides chosen by its count against
+/// `rows` (bound once as `$s`):
 ///
-/// The scan keeps only the rows of the page's groups (a hashed semi join against `"zn$p"`), numbers
-/// them per group in the records' order (which ends in a unique column, so the cut is stable),
-/// and drops the rows past `cap + 1` before the `ref` and file joins, so those run for the kept
-/// rows only. A nullable key is compared as `ARRAY[<key>]`: array equality takes two nulls as
-/// equal and still hashes, so the null group is one more key of the same semi join and the same
-/// join back, whatever the number of nullable keys (no branches, unlike the laterals).
+/// - `"zn$r"`, the groups of at most `rows` records: `SELECT "zn$x"."k0", ..., array_agg(...) AS
+///   "a" FROM (SELECT <columns>, <refs>, <files>, <order keys>, <keys> AS "k<i>" FROM (SELECT
+///   <alias>.*, row_number() OVER (PARTITION BY <keys> ORDER BY <order>) AS "zn$n" FROM <table> AS
+///   <alias> WHERE <tenant, scope, filter> AND (<keys>) IN (SELECT <page keys> FROM "zn$p" WHERE
+///   "zn$p"."c<k>" <= $s)) AS <alias> <joins> WHERE <alias>."zn$n" <= $r) AS "zn$x" GROUP BY
+///   "zn$x"."k0", ...`. One scan keeps the rows of those groups only (a hashed semi join), numbers
+///   them per group in the records' order (which ends in a unique column, so the cut is stable),
+///   and drops the rows past `cap + 1` before the `ref` and file joins, so those run for the kept
+///   rows only. It sorts at most `rows` rows a group. With no such group the semi join's inner side
+///   is empty and the hash join ends before it reads the table.
+/// - `"zn$l"`, the larger groups: the laterals of [`records_lateral`] on `"zn$p"`'s keys, every
+///   branch gated on `"zn$p"."c<k>" > $s`, so a small group's lateral reads nothing. A large group
+///   holds more than `rows` of the filter's rows, so its lateral stops at the cap after about `cap
+///   + 1` times its share of them.
+///
+/// A nullable key is compared on the scan side as `ARRAY[<key>]`: array equality takes two nulls
+/// as equal and still hashes, so the null group is one more key of the same semi join and the same
+/// join back, whatever the number of nullable keys (no branches). The laterals keep their gated
+/// branches. The tenant, scope, filter, joins and select list are rendered once for both sides.
 ///
 /// # Errors
 /// `ZN-S301` a cap above [`super::MAX_LIMIT`], `ZN-S302` no columns, `ZN-S304`, `ZN-S309`,
 /// `ZN-S306`, `ZN-S308`.
-fn records_scan(w: &mut Writer, r: &GroupRecords, scoped: bool) -> Result<String, RenderError> {
+fn records_split(
+    w: &mut Writer,
+    r: &GroupRecords,
+    scoped: bool,
+    rows: u32,
+) -> Result<(), RenderError> {
     check_limit(Some(r.cap))?;
     if r.columns.is_empty() {
         return Err(RenderError::Empty("grouped records columns"));
     }
+    let by = key_order(r);
     w.enter(&r.from.alias)?;
-    let text = branch_text(w, r, &r.order, scoped)?;
+    let text = branch_text(w, r, &by, scoped)?;
+    let mark = w.sql.len();
+    order(w, &r.order)?;
+    let ordered = w.sql.split_off(mark);
+    w.value(&Value::Int(rows.into()));
+    let small = w.sql.split_off(mark);
+    let count = format!("\"zn$p\".\"c{}\"", r.keys.len());
+    w.push(" LEFT JOIN (");
+    let on = records_scan(w, r, &text, &ordered, &format!("{count} <= {small}"));
+    w.push(") AS \"zn$r\" ON ");
+    w.push(&on);
+    let outer: Vec<String> = (0..r.keys.len())
+        .map(|i| format!("\"zn$p\".\"c{i}\""))
+        .collect();
+    lateral(
+        w,
+        r,
+        &text,
+        &outer,
+        Some(&format!("{count} > {small}")),
+        "zn$l",
+    );
     for _ in 0..=r.refs.len() + 2 * r.files.len() {
         w.leave();
     }
+    Ok(())
+}
+
+/// The scan side of [`records_split`] (`"zn$r"`) from the shared text, `ordered` the records'
+/// own order (` ORDER BY <order>`) and `small` the condition on `"zn$p"` its groups meet. Returns
+/// the condition that joins a group of `"zn$p"` to its row of `"zn$r"`.
+fn records_scan(
+    w: &mut Writer,
+    r: &GroupRecords,
+    text: &BranchText,
+    ordered: &str,
+    small: &str,
+) -> String {
     // A nullable key compares as a one-element array: equal for two nulls, and hashable.
     let keyed = |column: String, nullable: bool| {
         if nullable {
@@ -675,7 +752,7 @@ fn records_scan(w: &mut Writer, r: &GroupRecords, scoped: bool) -> Result<String
         window.push_str(if i == 0 { "PARTITION BY " } else { ", " });
         window.push_str(column);
     }
-    window.push_str(&text.ordered);
+    window.push_str(ordered);
     w.push(window.trim_start());
     w.push(") AS \"zn$n\" FROM ");
     w.ident(&r.from.table);
@@ -684,24 +761,30 @@ fn records_scan(w: &mut Writer, r: &GroupRecords, scoped: bool) -> Result<String
     w.push(" WHERE ");
     w.push(&text.filter);
     let mut on = Vec::with_capacity(r.keys.len());
-    if !r.keys.is_empty() {
-        let mut row = Vec::with_capacity(r.keys.len());
-        let mut page = Vec::with_capacity(r.keys.len());
-        for (i, ((_, nullable), column)) in r.keys.iter().zip(&text.inner).enumerate() {
-            let key = keyed(format!("\"zn$p\".\"c{i}\""), *nullable);
-            row.push(keyed(column.clone(), *nullable));
-            on.push(format!(
-                "{} = {key}",
-                keyed(format!("\"zn$r\".\"k{i}\""), *nullable)
-            ));
-            page.push(key);
-        }
-        w.push(" AND (");
+    let mut row = Vec::with_capacity(r.keys.len());
+    let mut page = Vec::with_capacity(r.keys.len());
+    for (i, ((_, nullable), column)) in r.keys.iter().zip(&text.inner).enumerate() {
+        let key = keyed(format!("\"zn$p\".\"c{i}\""), *nullable);
+        row.push(keyed(column.clone(), *nullable));
+        on.push(format!(
+            "{} = {key}",
+            keyed(format!("\"zn$r\".\"k{i}\""), *nullable)
+        ));
+        page.push(key);
+    }
+    // No grouping: the page's one group, kept when it is small.
+    w.push(" AND ");
+    if page.is_empty() {
+        w.push("EXISTS (SELECT FROM \"zn$p\" WHERE ");
+    } else {
+        w.push("(");
         w.push(&row.join(", "));
         w.push(") IN (SELECT ");
         w.push(&page.join(", "));
-        w.push(" FROM \"zn$p\")");
+        w.push(" FROM \"zn$p\" WHERE ");
     }
+    w.push(small);
+    w.push(")");
     w.push(") AS ");
     w.ident(&r.from.alias);
     w.push(&text.joins);
@@ -716,11 +799,11 @@ fn records_scan(w: &mut Writer, r: &GroupRecords, scoped: bool) -> Result<String
         w.push(&i.to_string());
         w.push("\"");
     }
-    Ok(if on.is_empty() {
+    if on.is_empty() {
         "true".to_owned()
     } else {
         on.join(" AND ")
-    })
+    }
 }
 
 #[cfg(test)]

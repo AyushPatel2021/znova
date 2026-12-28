@@ -427,15 +427,18 @@ fn branches_combine_the_nullable_keys_only() {
 
 // ── One partitioned scan for an unindexed grouping (#841) ──
 
+/// The split's group count in these tests: groups of at most this many records go by the scan.
+const SCAN_ROWS: u32 = 100;
+
 /// [`grouped`] read along [`KeyPath::Scan`].
 fn scanned(keys: &[(&str, bool)]) -> GroupedRead {
     let mut q = grouped(keys);
-    q.records.path = KeyPath::Scan;
+    q.records.path = KeyPath::Scan { rows: SCAN_ROWS };
     q
 }
 
 #[test]
-fn an_unindexed_key_reads_every_group_by_one_partitioned_scan() {
+fn an_unindexed_key_reads_small_groups_by_one_scan_and_large_ones_by_gated_laterals() {
     let st = grouped_read(&scanned(&[("state", false)])).unwrap();
     assert_eq!(
         st.sql,
@@ -444,27 +447,70 @@ fn an_unindexed_key_reads_every_group_by_one_partitioned_scan() {
             r#"SELECT "t0"."state" AS "c0", count(*) AS "c1" FROM "sales_order" AS "t0" "#,
             r#"WHERE "t0"."tenant_id" = $1::int8 GROUP BY "t0"."state" "#,
             r#"ORDER BY "t0"."state" ASC NULLS LAST LIMIT $2::int8) "#,
-            r#"SELECT "zn$p".*, "zn$r"."a" FROM "zn$p" LEFT JOIN (SELECT "zn$x"."k0", "#,
+            r#"SELECT "zn$p".*, COALESCE("zn$r"."a", "zn$l"."a") AS "a" FROM "zn$p" "#,
+            // The small groups: one scan of their rows, numbered per group and cut.
+            r#"LEFT JOIN (SELECT "zn$x"."k0", "#,
             r#"array_agg(ROW("zn$x"."c0", "zn$x"."c1") "#,
             r#"ORDER BY "zn$x"."o0" ASC NULLS LAST, "zn$x"."o1" ASC NULLS LAST) AS "a" FROM ("#,
             r#"SELECT "g1"."id" AS "c0", "g1"."name" AS "c1", "g1"."name" AS "o0", "g1"."id" AS "o1", "#,
             r#""g1"."state" AS "k0" FROM (SELECT "g1".*, row_number() OVER (PARTITION BY "g1"."state" "#,
             r#"ORDER BY "g1"."name" ASC NULLS LAST, "g1"."id" ASC NULLS LAST) AS "zn$n" "#,
             r#"FROM "sales_order" AS "g1" WHERE "g1"."tenant_id" = $1::int8 "#,
-            r#"AND ("g1"."state") IN (SELECT "zn$p"."c0" FROM "zn$p")) AS "g1" "#,
-            r#"WHERE "g1"."zn$n" <= $3::int8) AS "zn$x" GROUP BY "zn$x"."k0") AS "zn$r" "#,
-            r#"ON "zn$r"."k0" = "zn$p"."c0") AS "zn$g" ORDER BY "zn$g"."c0" ASC NULLS LAST"#,
+            r#"AND ("g1"."state") IN (SELECT "zn$p"."c0" FROM "zn$p" WHERE "zn$p"."c1" <= $4::int8)) "#,
+            r#"AS "g1" WHERE "g1"."zn$n" <= $3::int8) AS "zn$x" GROUP BY "zn$x"."k0") AS "zn$r" "#,
+            r#"ON "zn$r"."k0" = "zn$p"."c0" "#,
+            // The large groups: a lateral each, gated on the group's count.
+            r#"LEFT JOIN LATERAL (SELECT array_agg(ROW("zn$x"."c0", "zn$x"."c1") "#,
+            r#"ORDER BY "zn$x"."o0" ASC NULLS LAST, "zn$x"."o1" ASC NULLS LAST) AS "a" FROM (("#,
+            r#"SELECT "g1"."id" AS "c0", "g1"."name" AS "c1", "g1"."name" AS "o0", "g1"."id" AS "o1" "#,
+            r#"FROM (SELECT "g1".* FROM "sales_order" AS "g1" WHERE "g1"."tenant_id" = $1::int8 "#,
+            r#"AND "zn$p"."c1" > $4::int8 AND "g1"."state" = "zn$p"."c0" "#,
+            r#"ORDER BY "g1"."state" ASC NULLS LAST, "g1"."name" ASC NULLS LAST, "#,
+            r#""g1"."id" ASC NULLS LAST LIMIT $3::int8) AS "g1")) AS "zn$x") AS "zn$l" ON true"#,
+            r#") AS "zn$g" ORDER BY "zn$g"."c0" ASC NULLS LAST"#,
         )
     );
-    // The same values as the laterals: tenant, page, cap + 1.
+    // The laterals' values (tenant, page, cap + 1), then the split's count, bound once for both
+    // sides.
     assert_eq!(
         st.params,
         vec![
             Some(Value::Int(7)),
             Some(Value::Int(20)),
-            Some(Value::Int(6))
+            Some(Value::Int(6)),
+            Some(Value::Int(SCAN_ROWS.into()))
         ]
     );
+    assert_eq!(st.sql.matches("$4::int8").count(), 2, "{}", st.sql);
+    // 0: no group is small, so every group goes by its lateral (the scan side's inner set is
+    // empty); the text is the same.
+    let mut q = scanned(&[("state", false)]);
+    q.records.path = KeyPath::Scan { rows: 0 };
+    let zero = grouped_read(&q).unwrap();
+    assert_eq!(zero.sql, st.sql);
+    assert_eq!(zero.params.last(), Some(&Some(Value::Int(0))));
+}
+
+#[test]
+fn the_split_needs_the_count_of_every_row_as_the_first_measure() {
+    // The split compares each group's count with the setting: a first measure other than
+    // `count(*)` (a sum, or the count of one column's values) would send a group down the wrong
+    // side, or, null, down neither.
+    for first in [
+        (Agg::Sum, Some(col("t0", "amount"))),
+        (Agg::Count, Some(col("t0", "amount"))),
+    ] {
+        let mut q = scanned(&[("state", false)]);
+        q.groups.measures.insert(0, first.clone());
+        assert_eq!(
+            grouped_read(&q).err().map(|e| e.code()),
+            Some("ZN-S302"),
+            "{first:?}"
+        );
+        // The laterals need no count.
+        q.records.path = KeyPath::Index;
+        assert!(grouped_read(&q).is_ok(), "{first:?}");
+    }
 }
 
 #[test]
@@ -475,24 +521,44 @@ fn a_nullable_key_of_the_scan_compares_as_an_array_in_one_scan_at_any_count() {
     assert!(
         s.contains(concat!(
             r#"AND (ARRAY["g1"."state"], "g1"."kind") IN "#,
-            r#"(SELECT ARRAY["zn$p"."c0"], "zn$p"."c1" FROM "zn$p")"#
+            r#"(SELECT ARRAY["zn$p"."c0"], "zn$p"."c1" FROM "zn$p" WHERE "zn$p"."c2" <= $4::int8)"#
         )),
         "{s}"
     );
     assert!(
-        s.contains(r#"ON ARRAY["zn$r"."k0"] = ARRAY["zn$p"."c0"] AND "zn$r"."k1" = "zn$p"."c1")"#),
+        s.contains(concat!(
+            r#"ON ARRAY["zn$r"."k0"] = ARRAY["zn$p"."c0"] AND "zn$r"."k1" = "zn$p"."c1" "#,
+            r#"LEFT JOIN LATERAL"#
+        )),
+        "{s}"
+    );
+    // The large groups' laterals keep their gated branches, each behind the count's gate.
+    assert!(
+        s.contains(concat!(
+            r#"AND "zn$p"."c2" > $4::int8 AND "zn$p"."c0" IS NOT NULL AND "g1"."state" = "zn$p"."c0" "#,
+            r#"AND "g1"."kind" = "zn$p"."c1" ORDER BY"#
+        )),
+        "{s}"
+    );
+    assert!(
+        s.contains(concat!(
+            r#"AND "zn$p"."c2" > $4::int8 AND "zn$p"."c0" IS NULL AND "g1"."state" IS NULL "#,
+            r#"AND "g1"."kind" = "zn$p"."c1" ORDER BY"#
+        )),
         "{s}"
     );
     assert!(
         s.contains(r#"PARTITION BY "g1"."state", "g1"."kind" ORDER BY"#),
         "{s}"
     );
-    // Past the gated terms of the laterals: still one scan, no branch, no null-safe compare.
+    // Past the gated terms of the laterals: the scan still compares arrays, and the laterals read
+    // one null-safe branch (two reads of the table in all).
     let keys = [("a", true), ("b", true), ("c", true), ("d", false)];
     assert_eq!(keys.iter().filter(|k| k.1).count(), GATED_NULL_TERMS + 1);
     let s = sql(&scanned(&keys));
-    assert_eq!(s.matches(r#"FROM "sales_order" AS "g1""#).count(), 1, "{s}");
-    assert!(!s.contains(" UNION ALL ") && !s.contains("DISTINCT"), "{s}");
+    assert_eq!(s.matches(r#"FROM "sales_order" AS "g1""#).count(), 2, "{s}");
+    assert!(!s.contains(" UNION ALL "), "{s}");
+    assert_eq!(s.matches(" IS NOT DISTINCT FROM ").count(), 3, "{s}");
     assert!(
         s.contains(r#"(ARRAY["g1"."a"], ARRAY["g1"."b"], ARRAY["g1"."c"], "g1"."d") IN"#),
         "{s}"
@@ -516,8 +582,15 @@ fn a_scan_without_a_grouping_numbers_the_one_group_without_a_partition() {
         s.starts_with(r#"SELECT "zn$g"."c0", "zn$g"."a" FROM"#),
         "{s}"
     );
+    // The one group is read by the scan when it is small, by the lateral when it is not.
     assert!(
-        s.ends_with(r#"AS "zn$r" ON true) AS "zn$g""#),
+        s.contains(r#"AND EXISTS (SELECT FROM "zn$p" WHERE "zn$p"."c0" <= $4::int8)) AS "g1""#),
+        "{s}"
+    );
+    assert!(s.contains(r#"AS "zn$r" ON true LEFT JOIN LATERAL"#), "{s}");
+    assert!(s.contains(r#"AND "zn$p"."c0" > $4::int8 ORDER BY"#), "{s}");
+    assert!(
+        s.ends_with(r#"AS "zn$l" ON true) AS "zn$g""#),
         "no outer order: {s}"
     );
     // An order of no terms: the window numbers in no order (the model always ends in `id`).
@@ -590,15 +663,25 @@ fn the_scoped_scan_guards_both_tables_binds_each_value_once_and_keeps_the_key_re
         "{}",
         st.sql
     );
+    // Both sides read behind the tenant gate, the records filter bound once for both.
+    assert!(
+        st.sql.contains(concat!(
+            r#"FROM "sales_order" AS "g1" WHERE "zn$t"."t" IS NOT NULL AND "g1"."tenant_id" = $1::int8 "#,
+            r#"AND "g1"."amount" > $4::int8 AND "zn$p"."c1" > $6::int8 AND"#
+        )),
+        "{}",
+        st.sql
+    );
+    assert_eq!(st.sql.matches("$4::int8").count(), 3, "{}", st.sql);
     assert_eq!(
         st.params.len(),
-        5,
-        "tenant, page filter, limit, records filter, cap"
+        6,
+        "tenant, page filter, limit, records filter, cap, split"
     );
     let guarded = guarded_grouped_read(&q, "2026-12-27T10:00:00Z").unwrap();
     assert!(
         guarded.sql.contains(&format!(
-            r#"AS "t" WHERE "{}"($6::text) = 0) AS "zn$t" CROSS JOIN LATERAL (WITH "zn$p""#,
+            r#"AS "t" WHERE "{}"($7::text) = 0) AS "zn$t" CROSS JOIN LATERAL (WITH "zn$p""#,
             crate::control::GUARD_FUNCTION
         )),
         "{}",
@@ -627,19 +710,20 @@ fn the_scan_joins_refs_and_files_once_after_the_cut() {
         blob: id("b3"),
     }];
     let s = sql(&q);
+    // Once in the scan, once in each of the laterals' two branches.
     assert_eq!(
         s.matches(r#"LEFT JOIN "contacts_contact" AS "r1""#).count(),
-        1,
+        3,
         "{s}"
     );
     assert_eq!(
         s.matches(r#"LEFT JOIN "zn_file" AS "f2""#).count(),
-        1,
+        3,
         "{s}"
     );
     // The joins come after the numbered rows and before the cut, so only kept rows join.
     let joins = s.find(r#"LEFT JOIN "contacts_contact" AS "r1""#).unwrap();
-    let numbered = s.find(r#"FROM "zn$p")) AS "g1""#).unwrap();
+    let numbered = s.find(r#"<= $4::int8)) AS "g1""#).unwrap();
     let cut = s.find(r#"WHERE "g1"."zn$n" <= $3::int8"#).unwrap();
     assert!(numbered < joins && joins < cut, "{s}");
     assert!(

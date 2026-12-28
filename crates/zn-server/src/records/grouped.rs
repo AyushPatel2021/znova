@@ -211,7 +211,7 @@ pub async fn records(
         .unwrap_or(DEFAULT_LIMIT)
         .min(reads.page_max);
     let keys = key_cols(&grouping.group_by, &groups.keys.nullable);
-    let path = key_path(model, &grouping.group_by);
+    let path = key_path(model, &grouping.group_by, reads.group_scan_rows);
     let mut read = GroupedRead {
         groups: Aggregate {
             tenant: caller.tenant(),
@@ -324,14 +324,15 @@ impl Page {
 // ── The key path of the records (docs/decisions.md section 5, *A view's grouping*, #841) ──
 
 /// How the groups' records are read: a lateral per group when an index the planner builds on
-/// `model` leads with the group terms' columns, one partitioned scan for the page otherwise
-/// ([`Model::groups_by_index`]).
-fn key_path(model: &Model, group_by: &[Col]) -> KeyPath {
+/// `model` leads with the group terms' columns ([`Model::groups_by_index`]); otherwise the groups
+/// of at most `scan_rows` records by one partitioned scan for the page and the larger ones by a
+/// lateral each (`ZN_GROUP_SCAN_ROWS`).
+fn key_path(model: &Model, group_by: &[Col], scan_rows: u32) -> KeyPath {
     let columns: Vec<zn_sql::Ident> = group_by.iter().map(|c| c.column.clone()).collect();
     if model.groups_by_index(&columns) {
         KeyPath::Index
     } else {
-        KeyPath::Scan
+        KeyPath::Scan { rows: scan_rows }
     }
 }
 
