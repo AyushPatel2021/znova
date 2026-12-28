@@ -81,7 +81,7 @@ fn a_same_row_product_reads_each_column_as_stored() {
                 Box::new(Expr::col(column(&reg, r, "t0", "quantity"))),
                 Box::new(fixed(column(&reg, r, "t0", "price"), 12, 2)),
             )),
-            scale: 2,
+            scale: zn_sql::query::Scale::Digits(2),
             mode: R::HalfUp,
         }
     );
@@ -93,7 +93,7 @@ fn a_same_row_product_reads_each_column_as_stored() {
                 Box::new(fixed(column(&reg, r, "t0", "amount"), 16, 2)),
                 Box::new(Expr::Lit("1.2".to_owned())),
             )),
-            scale: 2,
+            scale: zn_sql::query::Scale::Digits(2),
             mode: R::HalfUp,
         }
     );
@@ -148,7 +148,7 @@ fn a_formula_without_a_column_is_inlined() {
     let half = Expr::Div {
         num: Box::new(fixed(column(&reg, r, "t0", "amount"), 16, 2)),
         den: Box::new(Expr::Lit("2".to_owned())),
-        scale: 3,
+        scale: zn_sql::query::Scale::Digits(3),
         mode: R::HalfEven,
     };
     assert_eq!(
@@ -171,8 +171,9 @@ fn sums_go_over_children_and_links_and_refs_become_hops() {
                     inverse: inverse.clone(),
                 },
                 of: fixed(column(&reg, "calc:line", "f1", "amount"), 12, 2),
+                mix: None,
             }))),
-            scale: 2,
+            scale: zn_sql::query::Scale::Digits(2),
             mode: R::HalfUp,
         }
     );
@@ -191,6 +192,7 @@ fn sums_go_over_children_and_links_and_refs_become_hops() {
                     value: fixed(column(&reg, "calc:product", "f2", "cost"), 12, 2),
                 }))),
             ),
+            mix: None,
         }))
     );
     let Storage::Link(link) = &model(&reg, r).field("tags").unwrap().storage else {
@@ -220,9 +222,10 @@ fn sums_go_over_children_and_links_and_refs_become_hops() {
                         from: table(&reg, "calc:tag", "f4"),
                     },
                     of: fixed(column(&reg, "calc:tag", "f4", "points"), 8, 1),
+                    mix: None,
                 }))),
             )),
-            scale: 4,
+            scale: zn_sql::query::Scale::Digits(4),
             mode: R::Floor,
         }
     );

@@ -920,12 +920,7 @@ fn within(c: &Cond, left: &mut usize) -> bool {
         Cond::Not(c) => within(c, left),
         Cond::Exists(e) => within(&e.filter, left),
         // A probe a column, each one node more.
-        Cond::Cascade(t) => t.cols().iter().all(|_| {
-            left.checked_sub(1).is_some_and(|rest| {
-                *left = rest;
-                true
-            })
-        }),
+        Cond::Cascade(t) => probes_within(t, left),
         Cond::True
         | Cond::False
         | Cond::Cmp { .. }
@@ -935,5 +930,23 @@ fn within(c: &Cond, left: &mut usize) -> bool {
         | Cond::Like { .. }
         | Cond::Row { .. }
         | Cond::RowIn { .. } => true,
+    }
+}
+
+/// Takes one of `left` for each probe of the delete job term `t` (one per column it reads); false
+/// when they run out. Apart from [`within`], so the recursive walk's frame stays as small as it
+/// was: a filter nested [`MAX_ARM_NODES`] deep is walked on a test thread's stack.
+#[inline(never)]
+fn probes_within(t: &crate::query::CascadeTerm, left: &mut usize) -> bool {
+    let probes = t.cols().len();
+    match left.checked_sub(probes) {
+        Some(rest) => {
+            *left = rest;
+            true
+        }
+        None => {
+            *left = 0;
+            false
+        }
     }
 }

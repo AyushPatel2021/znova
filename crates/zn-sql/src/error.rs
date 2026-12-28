@@ -58,6 +58,10 @@ pub enum RenderError {
     /// the grammar, a width out of range, a start out of range, nothing to draw); refused before
     /// anything is sent.
     Sequence(String),
+    /// `ZN-S360`: a cut to the currency's decimals ([`crate::query::Scale::Currency`]) outside an
+    /// [`crate::query::Expr::Money`], which gives them (docs/decisions.md 7.20 part 5). Never
+    /// reached after a clean `zn check`.
+    NoDecimals,
     /// `ZN-S398`: a delete job's overlay read ([`crate::query::OverlaySelect`]) or term
     /// ([`crate::query::CascadeTerm`]) asked out of shape (`why` says how: no column, a column
     /// twice, a key column, a type the overlay cannot hold, a column the select does not read, a
@@ -86,6 +90,7 @@ impl RenderError {
             Self::TooManyRows { .. } => "ZN-S314",
             Self::WrongMethod(_) => "ZN-S315",
             Self::Sequence(_) => "ZN-S350",
+            Self::NoDecimals => "ZN-S360",
             Self::Overlay(_) => "ZN-S398",
         }
     }
@@ -127,6 +132,9 @@ impl fmt::Display for RenderError {
             }
             Self::WrongMethod(why) => write!(f, "sent through the wrong method: {why}"),
             Self::Sequence(what) => write!(f, "a sequence draw cannot be rendered: {what}"),
+            Self::NoDecimals => f.write_str(
+                "a formula cuts to the currency's decimals outside the money node that reads them",
+            ),
             Self::Overlay(why) => write!(f, "a delete job's overlay or term is malformed: {why}"),
         }
     }
@@ -252,6 +260,18 @@ pub enum DbError {
     /// every slot was in use: for the log and the metrics only, never the caller's answer. Busy, not
     /// too big: retry shortly.
     AggregateBusy { tenant_share: bool, waited_ms: u64 },
+    /// `ZN-S361`, `ZN-S362`, `ZN-S363` or `ZN-S365`: a money function refused a value in SQL
+    /// (docs/decisions.md 7.20 parts 4 and 5; [`crate::money::MoneyState`] says which). `at` is the
+    /// index the statement gave the function, per state: `ZNM01`, and `ZNM03` or `ZNM04` raised by
+    /// `zn_money_fit`, carry the [`crate::query::Fit`]'s `at`; `ZNM02` carries the computed or set
+    /// column's index (an [`crate::query::Adjust`] sends 0); `ZNM03` or `ZNM04` raised by a cut
+    /// (`zn_money_d`, `zn_pow10`, `zn_unit10`) carry `None`, as they have no index to give. `row` is
+    /// the owner a sum mixed for (`ZNM02` only), else `None`. Never a value.
+    Money {
+        state: crate::money::MoneyState,
+        at: Option<u16>,
+        row: Option<i64>,
+    },
 }
 
 impl DbError {
@@ -283,6 +303,7 @@ impl DbError {
             Self::CounterMax => "ZN-S351",
             Self::Unsettled { .. } => "ZN-S333",
             Self::AggregateBusy { .. } => "ZN-S337",
+            Self::Money { state, .. } => state.code(),
         }
     }
 
@@ -296,6 +317,7 @@ impl DbError {
             Self::LockCap { .. } => Some(LOCK_CAP_STATE),
             Self::Series { .. } => Some(crate::sequence::SERIES_STATE),
             Self::CounterMax => Some("23514"),
+            Self::Money { state, .. } => Some(state.sqlstate()),
             _ => None,
         }
     }
@@ -522,7 +544,7 @@ impl fmt::Display for DbError {
                 "the rows below a delete kept changing while it locked them ({tries} walks); \
                  nothing was deleted, retry shortly"
             ),
-            Self::AggregateBusy { .. } => self.fmt_aggregate(f),
+            Self::AggregateBusy { .. } | Self::Money { .. } => self.fmt_late(f),
         }
     }
 }
@@ -542,6 +564,7 @@ impl From<tokio_postgres::Error> for DbError {
                 Self::Ended(format!("{} ({})", db.message(), db.code().code()))
             }
             Some(db) if let Some(v) = verdict(db.code().code(), db.detail()) => v,
+            Some(db) if let Some(m) = money(db.code().code(), db.detail()) => m,
             Some(db)
                 if db.code().code() == "23514"
                     && db.constraint() == Some(crate::sequence::NEXT_CHECK) =>
@@ -601,6 +624,42 @@ fn verdict(sqlstate: &str, detail: Option<&str>) -> Option<DbError> {
         return Some(DbError::Series { rule, ids });
     }
     Verdict::from_sqlstate(sqlstate, rule).map(|verdict| DbError::Verdict { verdict, op, ids })
+}
+
+impl DbError {
+    /// The text of [`DbError::AggregateBusy`] and [`DbError::Money`] after their code; for money,
+    /// what was refused, its index and record, never the value.
+    fn fmt_late(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self::Money { state, at, row } = self else {
+            return self.fmt_aggregate(f);
+        };
+        f.write_str(state.describe())?;
+        if let Some(at) = at {
+            write!(f, " (at {at})")?;
+        }
+        if let Some(row) = row {
+            write!(f, " (record {row})")?;
+        }
+        Ok(())
+    }
+}
+
+/// A money function's raise (`ZNM01`-`ZNM04`, `DETAIL` `{"at": n[, "owner": id]}` or none) as its
+/// error; `None` for any other SQLSTATE. A `DETAIL` that is not ours leaves `at` and `row` empty.
+fn money(sqlstate: &str, detail: Option<&str>) -> Option<DbError> {
+    let state = crate::money::MoneyState::from_sqlstate(sqlstate)?;
+    let detail: Option<serde_json::Value> = detail.and_then(|d| serde_json::from_str(d).ok());
+    let number = |key: &str| {
+        detail
+            .as_ref()
+            .and_then(|d| d.get(key))
+            .and_then(serde_json::Value::as_i64)
+    };
+    Some(DbError::Money {
+        state,
+        at: number("at").and_then(|n| u16::try_from(n).ok()),
+        row: number("owner"),
+    })
 }
 
 /// The server's message, unless it may echo a bound value: data exceptions (class `22`, e.g.

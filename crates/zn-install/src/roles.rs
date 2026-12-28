@@ -87,6 +87,7 @@ pub async fn sync(tx: &Tx, registry: &Registry) -> Result<Roles, InstallError> {
             computed: Vec::new(),
             rows: inserts,
             returning: vec![],
+            money: Vec::new(),
         })
         .await
         .map_err(InstallError::db("creating role records"))?;
@@ -103,6 +104,7 @@ pub async fn sync(tx: &Tx, registry: &Registry) -> Result<Roles, InstallError> {
             rows: updates,
             filter: Cond::True,
             old: Vec::new(),
+            money: Vec::new(),
         })
         .await
         .map_err(InstallError::db("relabelling role records"))?;

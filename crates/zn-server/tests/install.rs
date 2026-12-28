@@ -229,6 +229,7 @@ async fn unit_by_hand(
             computed: Vec::new(),
             rows: vec![vec![Some(zn_sql::query::Value::Text(code.into()))]],
             returning: vec![zn_sql::Ident::new("id")?],
+            money: Vec::new(),
         })
         .await?;
     tx.commit().await?;

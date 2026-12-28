@@ -23,6 +23,7 @@ fn guard_spec() -> FunctionSpec {
         security: Security::Invoker,
         execute: vec![role("zn_app")],
         public: false,
+        parallel_safe: false,
     }
 }
 
@@ -49,6 +50,7 @@ fn depth_spec() -> FunctionSpec {
         },
         execute: vec![role("zn_app")],
         public: false,
+        parallel_safe: false,
     }
 }
 
@@ -358,6 +360,7 @@ fn trigger_spec() -> FunctionSpec {
         security: Security::Invoker,
         execute: vec![],
         public: false,
+        parallel_safe: false,
     }
 }
 
@@ -503,6 +506,7 @@ fn append_spec() -> FunctionSpec {
         },
         execute: vec![role("zn_app")],
         public: false,
+        parallel_safe: false,
     }
 }
 
@@ -583,6 +587,7 @@ fn a_table_writer_and_a_declare_body_are_its_entry_too() {
         },
         execute: vec![role("zn_operator")],
         public: false,
+        parallel_safe: false,
     };
     let f = Function::writer(spec).expect("the entry's shape");
     assert_eq!(
@@ -718,6 +723,7 @@ fn public_spec() -> FunctionSpec {
         security: Security::Invoker,
         execute: vec![],
         public: true,
+        parallel_safe: false,
     }
 }
 
@@ -769,6 +775,7 @@ fn a_public_function_is_an_immutable_standard_sql_invoker() {
     // Without PUBLIC, a function still needs a role to execute it.
     let unheld = refused(FunctionSpec {
         public: false,
+        parallel_safe: false,
         ..public_spec()
     });
     assert!(unheld.contains("no role may execute it"), "{unheld}");
@@ -843,4 +850,92 @@ fn a_partial_index_may_compare_two_columns_of_the_row() {
         one(&op(Compare::Less))
             .ends_with(" WHERE \"state\" = E'running' AND \"attempts\" < \"max_attempts\"")
     );
+}
+
+// ── Inline functions and PARALLEL SAFE (docs/decisions.md 7.20, the money functions) ──
+
+/// An inline function: one expression, an immutable, parallel-safe invoker.
+fn inline_spec() -> FunctionSpec {
+    FunctionSpec {
+        name: id("zn_probe_twice"),
+        args: vec![(id("d"), SqlType::Int4)],
+        returns: Returns::Scalar(SqlType::Numeric),
+        body: "d * 2",
+        language: Language::SqlInline,
+        volatility: Volatility::Immutable,
+        security: Security::Invoker,
+        execute: vec![role("zn_app")],
+        public: false,
+        parallel_safe: true,
+    }
+}
+
+#[test]
+fn an_inline_function_is_a_standard_body_without_a_search_path() {
+    let op = built(inline_spec());
+    assert_eq!(
+        op.statements()[0],
+        "CREATE OR REPLACE FUNCTION \"zn_probe_twice\"(\"d\" int4)\n RETURNS numeric\n LANGUAGE sql \
+         IMMUTABLE PARALLEL SAFE SECURITY INVOKER\nRETURN d * 2"
+    );
+    // A plpgsql function keeps its search path, and says PARALLEL SAFE only when asked to.
+    let mut spec = guard_spec();
+    spec.volatility = Volatility::Immutable;
+    spec.parallel_safe = true;
+    spec.returns = Returns::Scalar(SqlType::Bool);
+    assert!(built(spec.clone()).statements()[0].contains(
+        "\n RETURNS bool\n LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE SECURITY INVOKER SET \
+         search_path = pg_catalog, pg_temp\nAS $zn$"
+    ));
+    spec.parallel_safe = false;
+    assert!(
+        built(spec).statements()[0]
+            .contains(" LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER SET search_path")
+    );
+}
+
+#[test]
+fn an_inline_function_of_another_shape_is_refused() {
+    type Change = fn(&mut FunctionSpec);
+    let cases: [(Change, &str); 6] = [
+        (
+            |s| s.body = "d * 2;",
+            "an inline body is one expression, without ;",
+        ),
+        (
+            |s| s.volatility = Volatility::Stable,
+            "an inline function is IMMUTABLE",
+        ),
+        (
+            |s| s.returns = Returns::Table(vec![(id("v"), SqlType::Numeric)]),
+            "an inline function returns one value",
+        ),
+        (
+            |s| s.public = true,
+            "PUBLIC may not execute an inline function",
+        ),
+        (
+            |s| {
+                s.security = Security::Definer {
+                    owner: role("zn_across"),
+                    reads: Vec::new(),
+                };
+            },
+            "an inline function runs as its caller (SECURITY INVOKER)",
+        ),
+        (
+            |s| {
+                s.language = Language::Plpgsql;
+                s.body = "BEGIN\n  RETURN 0;\nEND";
+                s.volatility = Volatility::Volatile;
+            },
+            "a VOLATILE function is never PARALLEL SAFE",
+        ),
+    ];
+    for (change, why) in cases {
+        let mut spec = inline_spec();
+        change(&mut spec);
+        let e = refused(spec);
+        assert!(e.starts_with("ZN-S391") && e.contains(why), "{why}: {e}");
+    }
 }

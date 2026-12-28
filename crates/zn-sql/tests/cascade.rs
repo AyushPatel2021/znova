@@ -482,6 +482,7 @@ fn write(ids: &[i64], own_job: Option<i64>) -> Update {
             .collect(),
         filter: relied(own_job),
         old: vec![],
+        money: Vec::new(),
     }
 }
 

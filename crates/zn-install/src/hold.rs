@@ -158,6 +158,7 @@ pub(crate) async fn hold(
             rows: vec![(id, values)],
             filter: Cond::True,
             old: Vec::new(),
+            money: Vec::new(),
         })
         .await
         .map_err(InstallError::db(&step))?;
@@ -170,6 +171,7 @@ pub(crate) async fn hold(
             computed: Vec::new(),
             rows: vec![values],
             returning: vec![],
+            money: Vec::new(),
         })
         .await
         .map_err(InstallError::db(&step))?;
@@ -376,6 +378,7 @@ pub(crate) async fn release_by_operator(
                 Some(Value::Text(release.by.clone())),
             ]],
             returning: vec![a.id.clone(), a.released_as.clone(), a.released_at.clone()],
+            money: Vec::new(),
         })
         .await
         .map_err(InstallError::db(&step))?;
@@ -499,6 +502,7 @@ fn mark_released(n: &HoldNames, tenant: TenantId, id: i64, at: &str) -> Update {
         rows: vec![(id, vec![Some(Value::Timestamp(at.to_owned()))])],
         filter: Cond::True,
         old: Vec::new(),
+        money: Vec::new(),
     }
 }
 

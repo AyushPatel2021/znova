@@ -774,3 +774,6 @@ fn a_row_membership_moves_with_its_alias() {
 
 // Appended: caller checks (decisions 2.2 "Caller checks").
 mod failing;
+
+// Appended: money (docs/decisions.md 7.20).
+mod money;

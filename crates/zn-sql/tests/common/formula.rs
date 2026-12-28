@@ -109,9 +109,10 @@ pub fn table(t: &str, a: &str) -> TableRef {
 }
 
 /// The tables of the shared formula vectors (`spec/vectors/formula.json`): an operand sum table and
-/// its terms for the `sum` ops, and the models the `formulas` cases read (a record with its
-/// customer and region, lines with their parts and products and the products' groups, and tags
-/// linked to the record). Inputs have the vectors' declared types; `r` holds a formula's exact
+/// its terms for the `sum` ops, and the models the `formulas` and `currency` cases read (a record
+/// with its customer and region, lines with their parts and products and the products' groups,
+/// tags linked to the record, and the currencies `mcur` the record and its lines name, with the
+/// decimals the money functions read). Inputs have the vectors' declared types; `r` holds a formula's exact
 /// value, and one `d_<p>_<s>` column per decimal target of the vectors proves the precision check.
 /// No foreign keys, as above.
 const VECTOR_SCHEMA: &str = r#"
@@ -139,6 +140,10 @@ CREATE TABLE formula_record (
   discount numeric(5,3),
   fee numeric,
   customer bigint,
+  currency bigint,
+  amount numeric,
+  measure numeric(40,20),
+  per numeric(6,2),
   r numeric,
   r_text text GENERATED ALWAYS AS (r::text) STORED,
   {targets}
@@ -166,6 +171,7 @@ CREATE TABLE formula_rline (
   weight numeric(10,3),
   charge numeric,
   product bigint,
+  currency bigint,
   PRIMARY KEY (tenant_id, id)
 );
 CREATE INDEX formula_rline_record ON formula_rline (tenant_id, record);
@@ -202,6 +208,12 @@ CREATE TABLE formula_record_point (
   source bigint NOT NULL,
   target bigint NOT NULL,
   PRIMARY KEY (tenant_id, source, target)
+);
+CREATE TABLE mcur (
+  tenant_id bigint NOT NULL,
+  id bigint NOT NULL,
+  decimals bigint,
+  PRIMARY KEY (tenant_id, id)
 );
 "#;
 
@@ -246,6 +258,7 @@ pub fn vector_setup(targets: &[(u8, u8)]) -> String {
         "formula_group",
         "formula_point",
         "formula_record_point",
+        "mcur",
     ] {
         let p = zn_sql::TENANT_POLICY_EXPR;
         let _ = write!(
@@ -255,4 +268,27 @@ pub fn vector_setup(targets: &[(u8, u8)]) -> String {
         );
     }
     sql
+}
+
+/// The money functions (`sql-0018-money`) migrated into the test database, as the server's start
+/// runs them.
+pub async fn money_functions(t: &zn_testkit::TestDb) -> Result<(), Box<dyn std::error::Error>> {
+    let m = zn_sql::control::Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
+    let app = zn_sql::ddl::AppRole::new(id(&app))?;
+    for entry in zn_sql::money::framework_migrations(&app)? {
+        m.apply(&entry).await?;
+    }
+    m.unlock().await?;
+    Ok(())
+}
+
+/// The currency table of the fixtures: `mcur`, its decimals in `decimals`.
+pub fn currencies() -> zn_sql::query::CurrencyTable {
+    zn_sql::query::CurrencyTable {
+        table: id("mcur"),
+        decimals: id("decimals"),
+    }
 }

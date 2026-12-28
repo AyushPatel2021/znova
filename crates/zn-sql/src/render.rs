@@ -40,8 +40,8 @@ use crate::error::{DbError, RenderError};
 use crate::ident::Ident;
 use crate::param::{Kind, id_array_text};
 use crate::query::{
-    Agg, Aggregate, Delete, DeleteLinks, Dir, Expr, Insert, OrderBy, Recompute, RowLock, Select,
-    Statement, TenantId, Update, Value,
+    Agg, Aggregate, Col, Delete, DeleteLinks, Dir, Expr, Fit, Insert, OrderBy, Recompute, RowLock,
+    Select, Statement, TenantId, Update, Value,
 };
 
 /// Highest `limit` a read may ask for.
@@ -364,6 +364,9 @@ fn value_or_null(w: &mut Writer, v: Option<&Value>) {
 /// <formulas> FROM (VALUES (1::int8, ...), ...) AS "zn$rows" ("zn$n", ...)`, or the `MERGE` form
 /// above with the formulas in its `VALUES` list. A formula names the new row by `alias`.
 ///
+/// With `money`, each fitted column is written through `zn_money_fit` in that same `SELECT` (or
+/// `MERGE`) form (`render/money.rs`), which reads the row's currency from the new row.
+///
 /// # Errors
 /// `ZN-S302` no rows, `ZN-S303` row width, `ZN-S304` duplicate column (also a computed column in
 /// `columns` or twice), `ZN-S305` system column, `ZN-S306`, `ZN-S308` mixed kinds in a column,
@@ -397,13 +400,19 @@ pub(crate) fn insert_with(
         }
     }
     let formulas = formulas(&q.alias, &q.columns, &kinds, &q.computed, false)?;
+    let written: Vec<&Ident> = q
+        .columns
+        .iter()
+        .chain(q.computed.iter().map(|(c, _)| c))
+        .collect();
+    money::check_fits(&q.money, Some(&written))?;
     if !q.returning.is_empty() && q.rows.len() > 1 {
         let cells = Cells { fills, guards };
         return numbered_insert(q, &kinds, formulas.as_ref(), &cells);
     }
-    if let Some(s) = formulas {
+    if formulas.is_some() || !q.money.is_empty() {
         let cells = Cells { fills, guards };
-        return computed_insert(q, &kinds, &s, &cells);
+        return computed_insert(q, &kinds, formulas.as_ref(), &cells);
     }
     let cells = Cells { fills, guards };
     let mut w = Writer::new(q.tenant.0);
@@ -443,6 +452,10 @@ pub(crate) fn insert_with(
 /// column of `from.alias` reads its new value (`"zn$rows"."c"`) when it is in `columns`, an earlier
 /// computed column's formula, inlined, or else its stored value.
 ///
+/// With `money`, a fitted column the update writes is set through `zn_money_fit` against the
+/// row's currency after the update, and a fitted column it leaves out whose currency column it
+/// writes is re-fitted to the new currency (`render/money.rs`).
+///
 /// With `old`, each updated row returns its id and those columns as they were before the update:
 /// `RETURNING WITH (OLD AS "zn$old") "zn$old"."id", "zn$old"."c", ...` (Postgres 18), in the same
 /// statement, so an import keeps what it overwrote for undo at no extra round trip. The output
@@ -474,6 +487,7 @@ pub(crate) fn update_with(
     let rows: Vec<&[Option<Value>]> = q.rows.iter().map(|(_, r)| r.as_slice()).collect();
     let kinds = column_kinds(&rows, &q.columns)?;
     let formulas = formulas(&q.from.alias, &q.columns, &kinds, &q.computed, true)?;
+    money::check_fits(&q.money, None)?;
     let mut ids: Vec<i64> = q.rows.iter().map(|(id, _)| *id).collect();
     ids.sort_unstable();
     if let Some(w) = ids.windows(2).find(|w| w[0] == w[1]) {
@@ -494,9 +508,22 @@ pub(crate) fn update_with(
             crate::sequence::fill_set(&mut w, f, &q.from.alias, &q.columns, &kinds, ROWS);
         } else if kinds[i].is_some() {
             w.push(" = ");
-            w.push(ROWS);
-            w.push(".");
-            w.ident(c);
+            if let Some(f) = money::fit_of(&q.money, c) {
+                let cell = update_currency(q, &kinds, f);
+                money::fit(
+                    &mut w,
+                    f,
+                    |w| {
+                        rows_col(w, c);
+                        Ok(())
+                    },
+                    cell,
+                    Some(&q.from.alias),
+                    ROWS,
+                )?;
+            } else {
+                rows_col(&mut w, c);
+            }
         } else {
             w.push(" = NULL");
         }
@@ -508,13 +535,9 @@ pub(crate) fn update_with(
         crate::sequence::fill_set(&mut w, f, &q.from.alias, &q.columns, &kinds, ROWS);
     }
     if let Some(s) = &formulas {
-        for (c, e) in &q.computed {
-            w.push(", ");
-            w.ident(c);
-            w.push(" = ");
-            expr(&mut w, e, s)?;
-        }
+        update_computed(&mut w, q, &kinds, s)?;
     }
+    refit(&mut w, q, &kinds)?;
     w.push(" FROM (VALUES ");
     for (n, (id, row)) in q.rows.iter().enumerate() {
         w.push(if n == 0 { "(" } else { ", (" });
@@ -726,39 +749,51 @@ fn source_values(
     w.push(TENANT);
     for (i, c) in q.columns.iter().enumerate() {
         w.push(", ");
-        if kinds[i].is_some() {
-            w.push(ROWS);
-            w.push(".");
-            w.ident(c);
-        } else {
-            w.push("NULL");
+        match (kinds[i].is_some(), money::fit_of(&q.money, c)) {
+            (true, Some(f)) => {
+                let cell = insert_currency(q, kinds, f);
+                let value = |w: &mut Writer| {
+                    rows_col(w, c);
+                    Ok(())
+                };
+                money::fit(w, f, value, cell, None, ROWS)?;
+            }
+            (true, None) => rows_col(w, c),
+            (false, _) => w.push("NULL"),
         }
     }
     if let Some(s) = formulas {
-        for (_, e) in &q.computed {
+        for (i, (c, e)) in q.computed.iter().enumerate() {
             w.push(", ");
-            expr(w, e, s)?;
+            if let Some(f) = money::fit_of(&q.money, c) {
+                let cell = insert_currency(q, kinds, f);
+                money::fit(w, f, |w| expr(w, e, s, i), cell, None, ROWS)?;
+            } else {
+                expr(w, e, s, i)?;
+            }
         }
     }
     Ok(())
 }
 
-/// [`insert`] with formulas and without numbered `RETURNING` rows: `INSERT ... SELECT` over the
-/// numbered rows, so each formula reads its row's values.
+/// [`insert`] with formulas or money fits and without numbered `RETURNING` rows: `INSERT ...
+/// SELECT` over the numbered rows, so each formula and each fit reads its row's values.
 fn computed_insert(
     q: &Insert,
     kinds: &[Option<Kind>],
-    s: &Subst,
+    s: Option<&Subst>,
     cells: &Cells<'_>,
 ) -> Result<Statement, RenderError> {
     let mut w = Writer::new(q.tenant.0);
-    w.enter(&q.alias)?;
+    if s.is_some() {
+        w.enter(&q.alias)?;
+    }
     w.push("INSERT INTO ");
     w.ident(&q.table);
     w.push(" (");
     insert_columns(&mut w, q);
     w.push(") SELECT ");
-    source_values(&mut w, q, kinds, Some(s))?;
+    source_values(&mut w, q, kinds, s)?;
     w.push(" FROM ");
     numbered_rows(&mut w, q, kinds, cells);
     for (n, c) in q.returning.iter().enumerate() {
@@ -832,7 +867,7 @@ pub fn recompute(q: &Recompute) -> Result<Statement, RenderError> {
     w.push(".\"id\"");
     for (i, (_, e)) in q.set.iter().enumerate() {
         w.push(", ");
-        expr(&mut w, e, &s)?;
+        expr(&mut w, e, &s, i)?;
         w.push(" AS \"v");
         w.push(&i.to_string());
         w.push("\"");
@@ -1042,6 +1077,78 @@ mod bucket;
 // ── The grouped records read (docs/decisions.md 4.2 part 3, #602) ──
 mod grouped;
 pub use grouped::{GATED_NULL_TERMS, grouped_read, guarded_grouped_read, scoped_grouped_read};
+
+// ── Money: the write check in inserts and updates (docs/decisions.md 7.20 part 4) ──
+mod money;
+pub use money::recut_page;
+
+/// `"zn$rows"."<c>"`: the new value of a column.
+fn rows_col(w: &mut Writer, c: &Ident) {
+    w.push(ROWS);
+    w.push(".");
+    w.ident(c);
+}
+
+/// What the currency column of fit `f` reads in an insert: the new value, or NULL when the insert
+/// does not write it or it is NULL in every row (an inserted row has nothing stored).
+fn insert_currency(q: &Insert, kinds: &[Option<Kind>], f: &Fit) -> money::Cell {
+    match q.columns.iter().position(|c| *c == f.currency) {
+        Some(i) if kinds[i].is_some() => money::Cell::Rows,
+        _ => money::Cell::Null,
+    }
+}
+
+/// What the currency column of fit `f` reads in an update: the new value when the update writes
+/// it (NULL when it is NULL in every row), else the stored one.
+fn update_currency(q: &Update, kinds: &[Option<Kind>], f: &Fit) -> money::Cell {
+    match q.columns.iter().position(|c| *c == f.currency) {
+        Some(i) if kinds[i].is_some() => money::Cell::Rows,
+        Some(_) => money::Cell::Null,
+        None => money::Cell::Stored,
+    }
+}
+
+/// `, "f" = <formula>` for each computed column of an update, through the fit when it is money.
+fn update_computed(
+    w: &mut Writer,
+    q: &Update,
+    kinds: &[Option<Kind>],
+    s: &Subst,
+) -> Result<(), RenderError> {
+    for (i, (c, e)) in q.computed.iter().enumerate() {
+        w.push(", ");
+        w.ident(c);
+        w.push(" = ");
+        if let Some(f) = money::fit_of(&q.money, c) {
+            let cell = update_currency(q, kinds, f);
+            money::fit(w, f, |w| expr(w, e, s, i), cell, Some(&q.from.alias), ROWS)?;
+        } else {
+            expr(w, e, s, i)?;
+        }
+    }
+    Ok(())
+}
+
+/// `, "c" = zn_money_fit("<alias>"."c", <decimals of the new currency>, <at>)` for each money
+/// column an update leaves out whose currency column it writes: the re-fit to the new currency.
+fn refit(w: &mut Writer, q: &Update, kinds: &[Option<Kind>]) -> Result<(), RenderError> {
+    for f in q.money.iter().filter(|f| {
+        !q.columns.contains(&f.column)
+            && !q.computed.iter().any(|(c, _)| *c == f.column)
+            && q.columns.contains(&f.currency)
+    }) {
+        w.push(", ");
+        w.ident(&f.column);
+        w.push(" = ");
+        let cell = update_currency(q, kinds, f);
+        let stored = Col {
+            alias: q.from.alias.clone(),
+            column: f.column.clone(),
+        };
+        money::fit(w, f, |w| w.col(&stored), cell, Some(&q.from.alias), ROWS)?;
+    }
+    Ok(())
+}
 
 // Appended: delete jobs inside a read, the hiding term, the `ZN-H446` probe and the overlay (#833).
 mod cascade;

@@ -84,6 +84,7 @@ fn insert(tenant: i64, n: u32) -> Result<Insert> {
             Some(Value::Decimal("1.25".into())),
         ]],
         returning: vec![ident("id")?],
+        money: Vec::new(),
     })
 }
 

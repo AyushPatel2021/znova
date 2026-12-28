@@ -819,6 +819,7 @@ async fn a_commit_the_server_refuses_keeps_its_connection() -> Result {
         computed: Vec::new(),
         rows: vec![vec![text("refused@commit"), None]],
         returning: vec![],
+        money: Vec::new(),
     })
     .await?;
     let e = tx.commit().await.err();
@@ -852,6 +853,7 @@ fn one_item(email: &str) -> Insert {
         computed: Vec::new(),
         rows: vec![vec![text(email), None]],
         returning: vec![],
+        money: Vec::new(),
     }
 }
 
@@ -982,6 +984,7 @@ async fn a_commit_refused_by_a_lock_wait_is_counted() -> Result {
         computed: Vec::new(),
         rows: vec![vec![text("locked@commit"), None]],
         returning: vec![],
+        money: Vec::new(),
     })
     .await?;
     assert_eq!(db.lanes().write.lock_timeouts, 0);
