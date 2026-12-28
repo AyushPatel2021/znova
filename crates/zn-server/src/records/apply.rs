@@ -310,26 +310,7 @@ impl<'a> Writer<'a> {
             )?;
         }
         let names: BTreeSet<&String> = rows.iter().flat_map(|r| r.values.keys()).collect();
-        let mut columns = Vec::with_capacity(names.len() + 2);
-        for name in &names {
-            match model.field(name).and_then(Field::column) {
-                Some(c) => columns.push(c.clone()),
-                None => return Err(ApiError::internal(&format!("{name} has no column"))),
-            }
-        }
-        columns.extend([ident("created_by")?, ident("updated_by")?]);
-        let user = self.caller.user.map(Value::Int);
-        let values: Vec<Vec<Option<Value>>> = rows
-            .iter()
-            .map(|r| {
-                let mut v: Vec<Option<Value>> = names
-                    .iter()
-                    .map(|n| r.values.get(*n).cloned().flatten())
-                    .collect();
-                v.extend([user.clone(), user.clone()]);
-                v
-            })
-            .collect();
+        let (columns, values) = insert_rows(model, &names, &rows, self.caller.user)?;
         if model
             .constraints
             .iter()
@@ -2543,6 +2524,43 @@ impl Writer<'_> {
         let rows = rows.iter().map(Vec::as_slice);
         money_checked(self.state.registry(), model, columns, rows, write)
     }
+}
+
+// ── a create's columns and rows, kept out of `Writer::create` (MO2b: its length) ──
+
+/// One row of an insert, its values in its columns' order.
+type Row = Vec<Option<Value>>;
+
+/// The columns of a create of `model` writing the fields `names`, then `created_by` and
+/// `updated_by`, and each of `rows` in that order (a field a row leaves out is NULL), both stamped
+/// with `user`.
+fn insert_rows(
+    model: &Model,
+    names: &BTreeSet<&String>,
+    rows: &[NewRow],
+    user: Option<i64>,
+) -> Result<(Vec<Ident>, Vec<Row>), ApiError> {
+    let mut columns = Vec::with_capacity(names.len() + 2);
+    for name in names {
+        match model.field(name).and_then(Field::column) {
+            Some(c) => columns.push(c.clone()),
+            None => return Err(ApiError::internal(&format!("{name} has no column"))),
+        }
+    }
+    columns.extend([ident("created_by")?, ident("updated_by")?]);
+    let user = user.map(Value::Int);
+    let values = rows
+        .iter()
+        .map(|r| {
+            let mut v: Vec<Option<Value>> = names
+                .iter()
+                .map(|n| r.values.get(*n).cloned().flatten())
+                .collect();
+            v.extend([user.clone(), user.clone()]);
+            v
+        })
+        .collect();
+    Ok((columns, values))
 }
 
 #[cfg(test)]
