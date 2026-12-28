@@ -343,46 +343,94 @@ impl Tx {
 
     /// The move of a `fencing` job into `checking`, with `cursor` (docs/decisions.md 2.2): one per
     /// tenant, oldest first. It stays `fencing`, `ahead` naming the other job, while another job of
-    /// the tenant is in the phase ([`PHASE`]) or an older one (by `(created_at, id)`) waits in
-    /// `fencing` with its queue job live ([`LIVE_QUEUE`]: a dead queue job is not waited for). Send
-    /// [`Tx::phase_entry`] first, in the same transaction. One statement.
+    /// the tenant is in the phase ([`PHASE`]) with its queue job live ([`LIVE_QUEUE`]) or past its
+    /// point of no return (`deleting`, `blocked`: an operator's requeue resumes such a job, so it
+    /// keeps the phase), or an older one (by `(created_at, id)`) waits in `fencing` with its queue
+    /// job live (a dead queue job is not waited for). The same statement refuses the tenant's jobs
+    /// still before their point of no return ([`super::BEFORE_NO_RETURN`]) whose queue job is dead
+    /// (buried, or given up), at most the lock cap of them and none another transaction holds: each
+    /// becomes `refused` at its clean-up's first step, with no code, and its queue job `ready` again
+    /// at once with its attempts restarted, so the handler's refused branch clears its rows and lets
+    /// its records go (#833 step 5b, system review 2026-12-28b). Send [`Tx::phase_entry`] first, in
+    /// the same transaction. One statement.
     ///
     /// # Errors
     /// As [`Tx::cascade_job`].
-    pub async fn cascade_phase(&self, job: i64, at: &Cursor) -> Result<PhaseMove, DbError> {
-        let st = cursor(at).map(|c| {
+    pub async fn cascade_phase(&self, job: i64, at: &Cursor) -> Result<Phased, DbError> {
+        let refused = Cursor::Refused {
+            refusal: None,
+            clean: super::cursor::Clean::Work,
+        };
+        let st = cursor(at).and_then(|c| {
+            let gone = cursor(&refused)?;
+            let past: Vec<&str> = PHASE
+                .iter()
+                .copied()
+                .filter(|s| !super::BEFORE_NO_RETURN.contains(s))
+                .collect();
             let sql = format!(
                 "WITH me AS (SELECT m.created_at, m.id FROM zn_cascade AS m \
                  WHERE m.tenant_id = $1::int8 AND m.id = $2::int8), \
+                 d AS MATERIALIZED (SELECT o.id FROM zn_cascade AS o \
+                 JOIN zn_job AS q ON q.tenant_id = o.tenant_id AND q.id = o.queue_job \
+                 WHERE o.tenant_id = $1::int8 AND o.state IN ({before}) AND o.id <> $2::int8 \
+                 AND q.state = 'dead' ORDER BY o.id LIMIT $4::int8 FOR UPDATE OF o SKIP LOCKED), \
+                 r AS (UPDATE zn_cascade AS x SET state = 'refused', ahead = NULL, code = NULL, \
+                 cursor = $5::jsonb, updated_at = now() FROM d \
+                 WHERE x.tenant_id = $1::int8 AND x.id = d.id RETURNING x.queue_job), \
+                 rq AS (UPDATE zn_job AS g SET state = 'ready', attempts = 0, run_at = now(), \
+                 finished_at = NULL FROM r \
+                 WHERE g.tenant_id = $1::int8 AND g.id = r.queue_job AND g.state = 'dead' RETURNING 1), \
                  a AS (SELECT coalesce((SELECT o.id FROM zn_cascade AS o \
-                 WHERE o.tenant_id = $1::int8 AND o.state IN ({}) AND o.id <> $2::int8 \
+                 LEFT JOIN zn_job AS q ON q.tenant_id = o.tenant_id AND q.id = o.queue_job \
+                 WHERE o.tenant_id = $1::int8 AND o.state IN ({phase}) AND o.id <> $2::int8 \
+                 AND (o.state IN ({past}) OR q.state IN ({live})) \
                  ORDER BY o.id LIMIT 1), \
                  (SELECT o.id FROM zn_cascade AS o CROSS JOIN me \
                  JOIN zn_job AS q ON q.tenant_id = o.tenant_id AND q.id = o.queue_job \
                  WHERE o.tenant_id = $1::int8 AND o.state = 'fencing' \
-                 AND (o.created_at, o.id) < (me.created_at, me.id) AND q.state IN ({}) \
-                 ORDER BY o.created_at, o.id LIMIT 1)) AS id) \
-                 UPDATE zn_cascade AS c SET \
+                 AND (o.created_at, o.id) < (me.created_at, me.id) AND q.state IN ({live}) \
+                 ORDER BY o.created_at, o.id LIMIT 1)) AS id), \
+                 m AS (UPDATE zn_cascade AS c SET \
                  state = CASE WHEN a.id IS NULL THEN 'checking' ELSE 'fencing' END, ahead = a.id, \
                  cursor = CASE WHEN a.id IS NULL THEN $3::jsonb ELSE c.cursor END, \
                  updated_at = now() FROM a \
                  WHERE c.tenant_id = $1::int8 AND c.id = $2::int8 AND c.state = 'fencing' \
-                 RETURNING c.ahead",
-                quoted(&PHASE),
-                quoted(&LIVE_QUEUE)
+                 RETURNING c.ahead) \
+                 SELECT (SELECT count(*) FROM m), (SELECT m.ahead FROM m), (SELECT count(*) FROM r), \
+                 (SELECT count(*) FROM rq)",
+                before = quoted(&super::BEFORE_NO_RETURN),
+                phase = quoted(&PHASE),
+                past = quoted(&past),
+                live = quoted(&LIVE_QUEUE)
             );
-            Statement {
+            Ok(Statement {
                 sql,
-                params: vec![int(self.tenant().0), int(job), c],
-            }
+                params: vec![
+                    int(self.tenant().0),
+                    int(job),
+                    c,
+                    int(i64::from(self.lock_cap())),
+                    gone,
+                ],
+            })
         });
         let rows = self.rows(self.tenant(), st).await?;
-        match rows.first().map(Vec::as_slice) {
-            None => Ok(PhaseMove::Stayed),
-            Some([None]) => Ok(PhaseMove::Moved),
-            Some([Some(Value::Int(ahead))]) => Ok(PhaseMove::Behind(*ahead)),
-            Some(_) => Err(shape("a phase move")),
-        }
+        let moved = match rows.first().map(Vec::as_slice) {
+            Some([Some(Value::Int(0)), None, ..]) => PhaseMove::Stayed,
+            Some([Some(Value::Int(1)), None, ..]) => PhaseMove::Moved,
+            Some([Some(Value::Int(1)), Some(Value::Int(ahead)), ..]) => PhaseMove::Behind(*ahead),
+            _ => return Err(shape("a phase move")),
+        };
+        let count = |at: usize| match rows.first().and_then(|r| r.get(at)) {
+            Some(Some(Value::Int(n))) => u64::try_from(*n).map_err(|_| shape("a phase move")),
+            _ => Err(shape("a phase move")),
+        };
+        Ok(Phased {
+            moved,
+            refused: count(2)?,
+            requeued: count(3)?,
+        })
     }
 
     /// One clean-up page of the job's work rows ([`CLEAN`]): the first lock cap of them go, and
@@ -686,6 +734,19 @@ fn unhex(text: &str) -> Option<[u8; super::EDGES_BYTES as usize]> {
         *b = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
     }
     Some(out)
+}
+
+// ── Dead queue jobs at the phase move (docs/decisions.md 2.2, #833 step 5b) ──
+
+/// What one phase move did ([`Tx::cascade_phase`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Phased {
+    /// The job's own move.
+    pub moved: PhaseMove,
+    /// The tenant's jobs refused for a dead queue job before their point of no return.
+    pub refused: u64,
+    /// Of their queue jobs, those made `ready` again (all of them, unless one was requeued meanwhile).
+    pub requeued: u64,
 }
 
 #[cfg(test)]

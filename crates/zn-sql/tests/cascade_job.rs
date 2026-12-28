@@ -24,8 +24,8 @@ use common::id;
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
 use zn_sql::cascade::{
-    After, Clean, Cursor, JobState, MAX_CURSOR_OCTETS, PhaseMove, Reach, Refusal, Start, Walk,
-    WalkEdge, printed_octets,
+    After, Clean, Cursor, JobState, MAX_CURSOR_OCTETS, PhaseMove, Phased, Reach, Refusal, Start,
+    Walk, WalkEdge, printed_octets,
 };
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
@@ -875,15 +875,7 @@ async fn job_in(
 }
 
 async fn phase(db: &Db, tenant: i64, job: i64) -> Result<PhaseMove> {
-    let tx = db.begin(TenantId(tenant)).await?;
-    let (moved, sent) = measure(tx.cascade_phase(job, &Cursor::Clear)).await;
-    Budget {
-        statements: 1,
-        round_trips: 1,
-    }
-    .check("the phase move", sent)?;
-    tx.commit().await?;
-    Ok(moved?)
+    Ok(phased(db, tenant, job).await?.moved)
 }
 
 #[tokio::test]
@@ -1482,5 +1474,119 @@ fn one(what: &str, sent: zn_testkit::Counts) -> Result {
         round_trips: 1,
     }
     .check(what, sent)?;
+    Ok(())
+}
+
+// ── dead queue jobs at the phase move (#833 step 5b) ──
+
+/// [`Tx::cascade_phase`] of `job` in its own transaction, in one statement.
+async fn phased(db: &Db, tenant: i64, job: i64) -> Result<Phased> {
+    let tx = db.begin(TenantId(tenant)).await?;
+    let (moved, sent) = measure(tx.cascade_phase(job, &Cursor::Clear)).await;
+    Budget {
+        statements: 1,
+        round_trips: 1,
+    }
+    .check("the phase move", sent)?;
+    tx.commit().await?;
+    Ok(moved?)
+}
+
+/// A job whose queue job died (buried, or given up) holds nothing back before its point of no
+/// return: the next phase move goes past a dead `checking` job, refuses every dead job of the
+/// tenant still before that point (`walking`, `fencing`, `checking`) at its clean-up's first step,
+/// and makes their queue jobs `ready` again with their attempts restarted, so the handler clears
+/// their rows. A dead job past its point of no return (`deleting`) keeps the phase: an operator's
+/// requeue resumes it. Another tenant's dead job is left alone.
+#[tokio::test]
+async fn phase_move_refuses_dead_jobs_before_no_return() -> Result {
+    let (_t, owner, db) = migrated(100).await?;
+    let dead_checking = job_in(&owner, 1, "checking", 0, Some("dead")).await?;
+    let dead_walking = job_in(&owner, 1, "walking", 1, Some("dead")).await?;
+    let dead_fencing = job_in(&owner, 1, "fencing", 2, Some("dead")).await?;
+    let elsewhere = job_in(&owner, 2, "checking", 0, Some("dead")).await?;
+    let mine = job_in(&owner, 1, "fencing", 3, Some("running")).await?;
+    owner
+        .batch_execute("UPDATE zn_job SET attempts = 3, finished_at = now() WHERE state = 'dead'")
+        .await?;
+    let got = phased(&db, 1, mine).await?;
+    assert_eq!(
+        got,
+        Phased {
+            moved: PhaseMove::Moved,
+            refused: 3,
+            requeued: 3,
+        }
+    );
+    let refused = Cursor::Refused {
+        refusal: None,
+        clean: Clean::Work,
+    }
+    .encode()?;
+    let rows = owner
+        .query(
+            "SELECT c.id, c.state, c.ahead, c.code, c.cursor::text, q.state, q.attempts, \
+             q.finished_at IS NULL FROM zn_cascade AS c JOIN zn_job AS q \
+             ON q.tenant_id = c.tenant_id AND q.id = c.queue_job ORDER BY c.id",
+            &[],
+        )
+        .await?;
+    for r in &rows {
+        let id: i64 = r.get(0);
+        let state: String = r.get(1);
+        let cursor = parsed(r.get(4))?;
+        let queue: String = r.get(5);
+        let attempts: i64 = r.get(6);
+        if [dead_checking, dead_walking, dead_fencing].contains(&id) {
+            assert_eq!(state, "refused", "job {id}");
+            assert_eq!(r.get::<_, Option<i64>>(2), None);
+            assert_eq!(r.get::<_, Option<String>>(3), None);
+            assert_eq!(cursor.as_ref(), Some(&refused));
+            assert_eq!((queue.as_str(), attempts, r.get(7)), ("ready", 0, true));
+        } else if id == elsewhere {
+            assert_eq!((state.as_str(), queue.as_str()), ("checking", "dead"));
+        } else {
+            assert_eq!((id, state.as_str()), (mine, "checking"));
+        }
+    }
+    // Past its point of no return a dead job keeps the phase, and is not refused.
+    owner
+        .batch_execute("DELETE FROM zn_cascade; DELETE FROM zn_job;")
+        .await?;
+    let deleting = job_in(&owner, 1, "deleting", 0, Some("dead")).await?;
+    let mine = job_in(&owner, 1, "fencing", 1, Some("running")).await?;
+    assert_eq!(
+        phased(&db, 1, mine).await?,
+        Phased {
+            moved: PhaseMove::Behind(deleting),
+            refused: 0,
+            requeued: 0,
+        }
+    );
+    // A dead job another transaction holds is skipped, and refused by a later move.
+    owner
+        .batch_execute("DELETE FROM zn_cascade; DELETE FROM zn_job;")
+        .await?;
+    let held = job_in(&owner, 1, "checking", 0, Some("dead")).await?;
+    let mine = job_in(&owner, 1, "fencing", 1, Some("running")).await?;
+    let holder = db.begin(TenantId(1)).await?;
+    holder.cascade_job(held).await?.ok_or("the held job")?;
+    assert_eq!(
+        phased(&db, 1, mine).await?,
+        Phased {
+            moved: PhaseMove::Moved,
+            refused: 0,
+            requeued: 0,
+        },
+        "a dead job no longer holds the phase, even while it is locked"
+    );
+    holder.rollback().await?;
+    let other = job_in(&owner, 1, "fencing", 2, Some("running")).await?;
+    let again = phased(&db, 1, other).await?;
+    assert_eq!(
+        (again.refused, again.requeued),
+        (1, 1),
+        "refused once nothing holds it"
+    );
     Ok(())
 }
