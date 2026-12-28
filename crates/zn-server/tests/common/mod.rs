@@ -246,6 +246,8 @@ impl Server {
         }]);
         // The delete jobs' tables, which every write checks (docs/decisions.md 2.2).
         lists.push(zn_sql::cascade::framework_migrations(&app_role()?)?);
+        // The money functions every write of a money field calls (docs/decisions.md 7.20 part 4).
+        lists.push(zn_sql::money::framework_migrations(&app_role()?)?);
         zn_server::migrate::run(db.owner_url(), &lists).await?;
         // Marked by a run of this framework with G a day, so the view is trusted for a day.
         owner

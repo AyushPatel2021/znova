@@ -248,7 +248,9 @@ znova/
                                   money and languages (decisions 7.20): `registry/currency.rs` (the
                                   currency model, `Registry::currency`), the principal's language in
                                   `registry/principal.rs` (`ZN-E478`), `check/money.rs` (`ZN-E470`,
-                                  `E472`-`E474`, `E479`; `E471` in `check/formula.rs`), `tests/money.rs`
+                                  `E472`-`E474`, `E479`; `E471` in `check/formula.rs`), `money.rs`
+                                  (`fits`: the money a write fits, `ZN-H872`, `ZN-H873`; unit tests
+                                  in `money/tests.rs`), `tests/money.rs`
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -454,7 +456,9 @@ znova/
                                   (`cascade.rs`, `ZN-M096`; decisions 5 "The install waits for delete
                                   jobs"; `tests/cascade_hold.rs`) and the check of the references the install's logic sets
                                   (`recompute.rs`, `shipped/load.rs`; decisions 2.2 "The install's
-                                  own references"; `tests/cascade_refs.rs`)
+                                  own references"; `tests/cascade_refs.rs`); the stored-values step
+                                  that re-cuts money stored before the fit check (`money.rs`; decisions
+                                  7.20 part 15; `tests/money.rs`)
     zn-logic/                   ● module logic against stored records, shared by the server's write path
                                   and `zn-install`: batch loading (`Loader`: trusted, or cut to the
                                   caller's reads, within the logic input limit while it reads), values between the database, columns and logic JSON, the
@@ -466,10 +470,13 @@ znova/
                                   `formula` (the Rust formula evaluator, `eval`, `RowSource`,
                                   `eval_money` with its `Money` context for a cut to the currency
                                   and the mix check of a sum of children's money, and `delta`, a
-                                  child write's change to a stored sum), tested on every group of
+                                  child write's change to a stored sum, `delta_money` for children's
+                                  money with its currencies), `money` (`fit`: an action's money
+                                  argument fitted to its currency), tested on every group of
                                   `spec/vectors/formula.json`; the bench `benches/currency_cut.rs`
                                   (one record's cut to the currency); `tests/delta.rs` proves the delta
-                                  equals a full recompute over 1,000 random child writes
+                                  equals a full recompute over 1,000 random child writes, with
+                                  currencies too
     zn-jobs/                    ● background jobs and schedules: `enqueue` (idempotency keys), the
                                   `Worker` (lease with SKIP LOCKED, one transaction per job with its
                                   completion, retry with backoff, dead letter, timeout, panic left to

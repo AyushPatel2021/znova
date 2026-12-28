@@ -863,4 +863,43 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn a_money_refusal_answers_at_its_field_and_names_no_value() {
+        use zn_sql::money::MoneyState;
+        let refused = |state| DbError::Money {
+            state,
+            at: Some(1),
+            row: Some(42),
+        };
+        let at = Some("/values/amount".to_owned());
+        for (state, status, code) in [
+            (MoneyState::Fit, StatusCode::UNPROCESSABLE_ENTITY, "ZN-H870"),
+            (MoneyState::Mixed, StatusCode::CONFLICT, "ZN-H871"),
+            (
+                MoneyState::NoCurrency,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ZN-H411",
+            ),
+        ] {
+            let e = ApiError::money(&refused(state), at.clone());
+            assert_eq!((e.status, e.code), (status, code), "{state:?}");
+            assert_eq!(e.pointer.as_deref(), Some("/values/amount"));
+            assert!(!e.message.contains("42"), "{}", e.message);
+            assert_eq!(ApiError::money(&refused(state), None).pointer, None);
+        }
+        let range = ApiError::money(&refused(MoneyState::Decimals), at);
+        assert_eq!(range.status, StatusCode::INTERNAL_SERVER_ERROR);
+        // Another database error is answered as any other.
+        let other = DbError::Connect("x".into());
+        assert_eq!(
+            ApiError::money(&other, None).code,
+            ApiError::db(&other).code
+        );
+        // The general answer of a database error routes a money refusal here.
+        assert_eq!(
+            ApiError::db_answer(&refused(MoneyState::Mixed)).code,
+            "ZN-H871"
+        );
+    }
 }

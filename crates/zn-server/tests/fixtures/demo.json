@@ -233,11 +233,11 @@
       {"model": "demo:tag", "role": "demo:user", "read": true},
       {"model": "demo:tag", "role": "demo:manager", "read": true, "create": true, "update": true, "delete": true},
       {"model": "demo:group", "role": "demo:user", "read": true, "create": true, "delete": true},
-      {"model": "demo:unit", "role": "demo:user", "read": true, "create": true, "delete": true},
+      {"model": "demo:unit", "role": "demo:user", "read": true, "create": true, "update": true, "delete": true},
       {"model": "demo:note", "role": "demo:user", "read": true, "create": true, "update": true, "delete": true},
       {"model": "demo:vault", "role": "demo:manager", "read": true, "create": true},
       {"model": "demo:wide", "role": "demo:user", "read": true},
-      {"model": "demo:price", "role": "demo:user", "read": true, "create": true}
+      {"model": "demo:price", "role": "demo:user", "read": true, "create": true, "update": true}
     ],
     "rules": [
       {"name": "own_items", "model": "demo:item", "roles": ["demo:user"],

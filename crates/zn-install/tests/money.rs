@@ -1,0 +1,255 @@
+//! Money in a tenant's data half against Postgres 18, as `zn_app` (docs/decisions.md 7.20 parts 4
+//! and 15): shipped amounts are fitted to their currency's decimals in the writing statement (one
+//! that does not fit holds the tenant, `ZN-M090`), shipped data never changes an existing
+//! currency's decimals (`ZN-H877`, logged; the record keeps its own), and the stored-values step
+//! re-cuts amounts stored before the fit check that carry only zeros past their decimals, page by
+//! page, counts the others and keeps them, touches no version, resumes after a stop and sends
+//! nothing for a registry without money.
+
+mod common;
+
+use std::num::NonZeroU32;
+use std::path::Path;
+use std::time::Duration;
+
+use common::{Result, T1, T2, database, empty_lock, rows};
+use serde_json::{Value as Json, json};
+use zn_install::money::{Recuts, Step, recut};
+use zn_install::{Module, Options, Retry};
+use zn_sql::admin::Admin;
+use zn_sql::query::{Cond, TableRef, TenantId, Update, Value};
+use zn_sql::{Db, Ident};
+
+/// Module `till`: currencies (the currency capability) and charges (an amount in a currency).
+fn till() -> Json {
+    json!({"format": 1,
+        "module": {"name": "till", "version": "1.0.0", "framework": "^0.1", "label": "Till",
+                   "summary": "Charges in currencies"},
+        "models": [
+            {"id": "till:currency", "stable_id": 1, "label": "Currency", "help": "Money",
+             "capabilities": {"currency": {"code": "code", "decimals": "decimals"}},
+             "fields": [
+                {"name": "code", "stable_id": 1, "label": "Code", "help": "ISO code",
+                 "type": {"kind": "string", "max": 3}, "required": true, "pii": false},
+                {"name": "decimals", "stable_id": 2, "label": "Decimals", "help": "Digits kept",
+                 "type": {"kind": "int"}, "required": true, "default": 2}],
+             "constraints": [{"kind": "unique", "name": "code_unique", "fields": ["code"],
+                              "message": "Once"}]},
+            {"id": "till:charge", "stable_id": 2, "label": "Charge", "help": "An amount",
+             "fields": [
+                {"name": "currency", "stable_id": 1, "label": "Currency", "help": "Its money",
+                 "type": {"kind": "ref", "target": "till:currency"}, "required": true},
+                {"name": "amount", "stable_id": 2, "label": "Amount", "help": "Charged",
+                 "type": {"kind": "money", "currency": "currency"}}]}]})
+}
+
+fn write(dir: &Path, entity: &str, records: &Json) -> Result {
+    std::fs::create_dir_all(dir.join("data"))?;
+    let body = json!({"format": 1, "model": format!("till:{entity}"), "records": records});
+    std::fs::write(
+        dir.join("data").join(format!("{entity}.json")),
+        body.to_string(),
+    )?;
+    Ok(())
+}
+
+/// Writes `till` shipping currency EUR at `decimals` and charge `c1` of `amount`; loads it.
+fn till_path(path: &common::ModulePath, decimals: i64, amount: &str) -> Result<Vec<Module>> {
+    let dir = path.write(&till(), None, Some(&empty_lock()))?;
+    write(
+        &dir,
+        "currency",
+        &json!([{"key": "eur", "values": {"code": "EUR", "decimals": decimals}}]),
+    )?;
+    write(
+        &dir,
+        "charge",
+        &json!([{"key": "c1", "values": {"currency": {"$key": "till.eur"}, "amount": amount}}]),
+    )?;
+    path.load()
+}
+
+fn table(outcome: &zn_install::Outcome, model: &str) -> Result<String> {
+    Ok(outcome
+        .registry
+        .model(model)
+        .ok_or("no model")?
+        .table
+        .as_str()
+        .to_owned())
+}
+
+/// The `column` of every row of `table` in `tenant`, in id order, as text.
+async fn column(db: &Db, tenant: TenantId, table: &str, column: &str) -> Result<Vec<String>> {
+    Ok(rows(db, tenant, table, &[column])
+        .await?
+        .into_iter()
+        .map(|r| match r.first() {
+            Some(Some(Value::Decimal(d) | Value::Text(d))) => d.clone(),
+            Some(Some(Value::Int(i))) => i.to_string(),
+            other => format!("{other:?}"),
+        })
+        .collect())
+}
+
+#[tokio::test]
+async fn shipped_amounts_are_fitted_and_shipped_decimals_never_change_a_currency() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let modules = till_path(&path, 2, "1.5")?;
+    let outcome = executor.run(&modules, &[T1], &Options::default()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    let (currencies, charges) = (
+        table(&outcome, "till:currency")?,
+        table(&outcome, "till:charge")?,
+    );
+    assert_eq!(column(t.db(), T1, &charges, "amount").await?, ["1.50"]);
+    // A new shipment of the euro at three decimals leaves the tenant's two, counted as kept; the
+    // new amount is fitted to the two it keeps.
+    let modules = till_path(&path, 3, "2.5")?;
+    let outcome = executor.run(&modules, &[T1], &Options::default()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    assert_eq!(outcome.tenants[0].data.kept, 1, "{:?}", outcome.tenants);
+    assert_eq!(column(t.db(), T1, &currencies, "decimals").await?, ["2"]);
+    assert_eq!(column(t.db(), T1, &charges, "amount").await?, ["2.50"]);
+    // An amount with a digit past them holds the tenant; nothing of it is written.
+    let modules = till_path(&path, 2, "2.555")?;
+    let outcome = executor.run(&modules, &[T1], &Options::default()).await?;
+    let [held] = outcome.held.as_slice() else {
+        return Err(format!("expected one hold, got {:?}", outcome.held).into());
+    };
+    assert_eq!((held.tenant, held.code.as_str()), (T1, "ZN-M090"));
+    assert!(!held.message.contains("2.555"), "{}", held.message);
+    assert_eq!(column(t.db(), T1, &charges, "amount").await?, ["2.50"]);
+    Ok(())
+}
+
+/// The step's settings for a test: `rows` per page, a short lock wait, one try.
+fn step<'a>(db: &'a Db, outcome: &'a zn_install::Outcome, rows: u32) -> Result<Step<'a>> {
+    Ok(Step {
+        db,
+        registry: &outcome.registry,
+        rows: NonZeroU32::new(rows).ok_or("no rows")?,
+        page_lock: Duration::from_millis(200),
+        page_statement: Duration::from_secs(60),
+        retry: Retry {
+            attempts: 1,
+            ..Retry::DEFAULT
+        },
+    })
+}
+
+/// 10,000 charges in `tenant` written past the fit check, by the owner: every hundredth at three
+/// decimals that do not fit (`1.234`), every other tenth already fitting (`1.50`), the other 9,000
+/// carrying a zero past two (`1.500`); all at version 1.
+async fn unfitted(owner: &Admin, tenant: TenantId, charges: &str, currency: i64) -> Result {
+    owner
+        .script(&format!(
+            "SELECT set_config('zn.tenant_id', '{t}', false); \
+             INSERT INTO \"{charges}\" (tenant_id, currency, amount) \
+             SELECT {t}, {currency}, CASE WHEN g % 100 = 0 THEN 1.234 WHEN g % 10 = 0 THEN 1.50 \
+                                      ELSE 1.500 END \
+             FROM generate_series(1, 10000) g",
+            t = tenant.0
+        ))
+        .await?;
+    Ok(())
+}
+
+/// How many of `tenant`'s charges hold each of `1.500`, `1.50` and `1.234` as stored (scale kept),
+/// the shipped one left out.
+async fn stored(db: &Db, tenant: TenantId, charges: &str) -> Result<(usize, usize, usize)> {
+    let all = column(db, tenant, charges, "amount").await?;
+    let n = |text: &str| all.iter().skip(1).filter(|a| a.as_str() == text).count();
+    Ok((n("1.500"), n("1.50"), n("1.234")))
+}
+
+#[tokio::test]
+async fn the_stored_values_step_recuts_zeros_counts_the_rest_and_resumes() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let modules = till_path(&path, 2, "1.5")?;
+    let outcome = executor
+        .run(&modules, &[T1, T2], &Options::default())
+        .await?;
+    let charges = table(&outcome, "till:charge")?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let eur = |tenant| {
+        zn_install::shipped::record_id(t.db(), &outcome.registry, tenant, "till:currency", "eur")
+    };
+    let (e1, e2) = (
+        eur(T1).await?.ok_or("no euro")?,
+        eur(T2).await?.ok_or("no euro")?,
+    );
+    unfitted(&owner, T1, &charges, e1).await?;
+    unfitted(&owner, T2, &charges, e2).await?;
+    let marks = rows(t.db(), T1, &charges, &["version", "updated_at"]).await?;
+    // A row of the third page is held by another transaction: the step stops there, after the
+    // first two pages committed their re-cuts.
+    let tx = t.db().begin(T1).await?;
+    tx.update(&Update {
+        tenant: T1,
+        from: TableRef {
+            table: Ident::new(&charges)?,
+            alias: Ident::new("t")?,
+        },
+        columns: vec![Ident::new("updated_by")?],
+        computed: Vec::new(),
+        rows: vec![(2_500, vec![None])],
+        filter: Cond::True,
+        old: Vec::new(),
+        money: Vec::new(),
+    })
+    .await?;
+    let stopped = recut(&step(t.db(), &outcome, 1_000)?, T1).await;
+    assert!(stopped.is_err(), "{stopped:?}");
+    tx.rollback().await?;
+    // The two pages (ids up to 2,001: the shipped charge is id 1) hold 1,800 re-cut values.
+    assert_eq!(
+        stored(t.db(), T1, &charges).await?,
+        (9_000 - 1_800, 900 + 1_800, 100)
+    );
+    // Run again, it reads every page from the start: the re-cut ones fit and change nothing, the
+    // rest are re-cut, the hundred that do not fit are counted and kept.
+    let (done, sent) = zn_sql::meter::measure(recut(&step(t.db(), &outcome, 1_000)?, T1)).await;
+    let done = done?;
+    assert_eq!(
+        done,
+        Recuts {
+            pages: 11,
+            rows: 10_001,
+            recut: 9_000 - 1_800,
+            unfit: vec![("till:charge".to_owned(), "amount".to_owned(), 100)],
+        }
+    );
+    // One page statement per page, in its own transaction: three round trips each (the opening
+    // with its lock wait and statement bound, the page, the commit).
+    assert_eq!(
+        (sent.round_trips, sent.statements),
+        (11 * 3, 11 * 4),
+        "{sent}"
+    );
+    assert_eq!(stored(t.db(), T1, &charges).await?, (0, 9_900, 100));
+    // No version or update time moved, and the other tenant was not touched.
+    assert_eq!(
+        rows(t.db(), T1, &charges, &["version", "updated_at"]).await?,
+        marks
+    );
+    assert_eq!(stored(t.db(), T2, &charges).await?, (9_000, 900, 100));
+    // A second run re-cuts nothing and still counts the hundred.
+    let again = recut(&step(t.db(), &outcome, 1_000)?, T1).await?;
+    assert_eq!((again.recut, again.unfit.len()), (0, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_stored_values_step_sends_nothing_without_money() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let modules = path.shop(common::Shop::V1)?;
+    let outcome = executor.run(&modules, &[T1], &Options::default()).await?;
+    let (done, sent) = zn_sql::meter::measure(recut(&step(t.db(), &outcome, 1_000)?, T1)).await;
+    assert_eq!(done?, Recuts::default());
+    assert_eq!(sent.statements, 0, "{sent}");
+    Ok(())
+}

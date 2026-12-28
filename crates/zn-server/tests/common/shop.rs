@@ -38,7 +38,9 @@
 //!   five rows), `seen` (how many lines of a line's order echo its terms) and `balance` (a contact's
 //!   rounded sum of its orders' totals), `jobTerms` (sets order 1's terms) and the constraint
 //!   function `lineFits` (no line breaks it), for the settle page tests that add those fields
-//!   (`tests/common/settle.rs`).
+//!   (`tests/common/settle.rs`);
+//! - the action function `takeDeposit`, which writes its `amount` argument to the `deposit` of each
+//!   of its orders, for the money tests that add that field and action (`tests/money.rs`).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -191,6 +193,9 @@ export function jobTerms() {
 export function lineFits() {
   return [];
 }
+export function takeDeposit(batch, params) {
+  return { ops: Array.from(batch.cols.id, (id) => ({ op: "update", model: "sales:order", id: String(id), values: { deposit: params.args.amount } })) };
+}
 "#;
 
 fn example(module: &str) -> Result<Json> {
@@ -339,6 +344,8 @@ async fn shop_pooled(
         zn_sql::sequence::framework_migrations(&app_role()?)?,
         // The delete jobs' tables, which every write checks (docs/decisions.md 2.2).
         zn_sql::cascade::framework_migrations(&app_role()?)?,
+        // The money functions every write of an order's money calls (docs/decisions.md 7.20).
+        zn_sql::money::framework_migrations(&app_role()?)?,
     ];
     zn_server::migrate::run(db.owner_url(), &lists).await?;
     let (manifests, bundle) = manifests_patched(patch)?;

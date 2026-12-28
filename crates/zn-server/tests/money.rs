@@ -1,0 +1,407 @@
+//! Money on the write paths (docs/decisions.md 7.20 parts 2 and 4): every money value a write sends
+//! is fitted to its currency's decimals in the writing statement (padded, zeros past them dropped,
+//! `422 ZN-H870` for a digit past them), a currency change re-fits the amounts naming it, a
+//! currency's decimals stay within 0 to 18 (`422 ZN-H872`) and never change through a record write
+//! (`409 ZN-H873`), and an action's money argument is fitted to the decimals its currency argument's
+//! readable statement reads. Through the record API (the demo fixture's `demo:price` in a
+//! `demo:unit`), an action's write set, an action's arguments and a stored compute's result (the
+//! examples' orders), as `zn_app`.
+mod common;
+
+use axum::http::StatusCode;
+use common::shop::{ALICE, CURRENCY, MIA, Patch, RICH, order, shop_patched};
+use common::{ACME, Result, Server, USER, err};
+use serde_json::{Value as Json, json};
+
+/// A unit (the demo fixture's currency model) of `decimals` (`None`: its default, 2).
+async fn unit(s: &Server, code: &str, decimals: Option<i64>) -> Result<i64> {
+    let mut values = json!({"code": code});
+    if let Some(d) = decimals {
+        values["decimals"] = json!(d);
+    }
+    s.create(ACME, USER, "demo:unit", &values).await
+}
+
+/// The price `id`'s stored amount and version.
+async fn price(s: &Server, id: i64) -> Result<(Json, i64)> {
+    let (status, body) = s.get(ACME, USER, "demo:price", id).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let version = body["record"]["version"].as_i64().ok_or("no version")?;
+    Ok((body["record"]["amount"].clone(), version))
+}
+
+/// Creates a price of `amount` in `unit`.
+async fn create_price(s: &Server, unit: i64, amount: &str) -> Result<(StatusCode, Json)> {
+    let body = json!({"values": {"unit": unit, "amount": amount}});
+    s.post(ACME, USER, "demo:price", "records", &body).await
+}
+
+#[test]
+fn an_amount_is_stored_at_its_currencys_decimals_or_refused() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let kg = unit(&s, "kg", None).await?;
+        // Padded, and zeros past the decimals dropped.
+        for (sent, stored) in [("1.5", "1.50"), ("7", "7.00"), ("-3.100", "-3.10")] {
+            let (status, body) = create_price(&s, kg, sent).await?;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            assert_eq!(body["record"]["amount"], json!(stored), "{sent}");
+        }
+        // A digit past them is refused at the field, naming no value.
+        let refused = create_price(&s, kg, "1.234").await?;
+        assert_eq!(
+            err(&refused),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ZN-H870",
+                Some("/values/amount")
+            ),
+            "{}",
+            refused.1
+        );
+        assert!(!refused.1.to_string().contains("1.234"), "{}", refused.1);
+        // The same on an update; the record keeps its amount.
+        let id = s
+            .create(
+                ACME,
+                USER,
+                "demo:price",
+                &json!({"unit": kg, "amount": "2"}),
+            )
+            .await?;
+        let body = json!({"version": 1, "values": {"amount": "2.345"}});
+        let refused = s.patch(ACME, USER, "demo:price", id, &body).await?;
+        assert_eq!(
+            err(&refused),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ZN-H870",
+                Some("/values/amount")
+            ),
+            "{}",
+            refused.1
+        );
+        assert_eq!(price(&s, id).await?, (json!("2.00"), 1));
+        let body = json!({"version": 1, "values": {"amount": "2.3"}});
+        let (status, body) = s.patch(ACME, USER, "demo:price", id, &body).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["record"]["amount"], json!("2.30"), "{body}");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_currency_change_refits_the_amount_or_refuses() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let kg = unit(&s, "kg", None).await?;
+        let pc = unit(&s, "pc", Some(0)).await?;
+        // Whole amounts follow their new currency down to no decimals.
+        let whole = s
+            .create(
+                ACME,
+                USER,
+                "demo:price",
+                &json!({"unit": kg, "amount": "2"}),
+            )
+            .await?;
+        let body = json!({"version": 1, "values": {"unit": pc}});
+        let (status, body) = s.patch(ACME, USER, "demo:price", whole, &body).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["record"]["amount"], json!("2"), "{body}");
+        // An amount with cents does not fit a currency without them: refused at the amount, though
+        // the request named only the currency, and nothing changed.
+        let cents = s
+            .create(
+                ACME,
+                USER,
+                "demo:price",
+                &json!({"unit": kg, "amount": "2.5"}),
+            )
+            .await?;
+        let body = json!({"version": 1, "values": {"unit": pc}});
+        let refused = s.patch(ACME, USER, "demo:price", cents, &body).await?;
+        assert_eq!(
+            err(&refused),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ZN-H870",
+                Some("/values/amount")
+            ),
+            "{}",
+            refused.1
+        );
+        assert_eq!(price(&s, cents).await?, (json!("2.50"), 1));
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_currencys_decimals_stay_within_0_to_18_and_no_record_write_changes_them() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        for (code, d) in [("aa", 19), ("bb", -1), ("cc", 1_000)] {
+            let body = json!({"values": {"code": code, "decimals": d}});
+            let refused = s.post(ACME, USER, "demo:unit", "records", &body).await?;
+            assert_eq!(
+                err(&refused),
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "ZN-H872",
+                    Some("/values/decimals")
+                ),
+                "{d}: {}",
+                refused.1
+            );
+        }
+        let edge = unit(&s, "dd", Some(18)).await?;
+        unit(&s, "ee", Some(0)).await?;
+        // Any update naming the decimals is refused before any statement, even to the same value;
+        // the other fields still change.
+        for d in [18, 3] {
+            let body = json!({"version": 1, "values": {"decimals": d}});
+            let refused = s.patch(ACME, USER, "demo:unit", edge, &body).await?;
+            assert_eq!(
+                err(&refused),
+                (StatusCode::CONFLICT, "ZN-H873", Some("/values/decimals")),
+                "{}",
+                refused.1
+            );
+        }
+        let body = json!({"version": 1, "values": {"code": "ff"}});
+        let (status, body) = s.patch(ACME, USER, "demo:unit", edge, &body).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["record"]["decimals"], json!(18), "{body}");
+        Ok(())
+    })?
+}
+
+/// What changing a currency's decimals from 2 to 3 does to amounts (the change itself is the
+/// currency change job's; here the owner's raw update stands in for it).
+#[test]
+fn raised_decimals_keep_the_stored_amounts_and_pad_new_writes() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let kg = unit(&s, "kg", None).await?;
+        let id = s
+            .create(
+                ACME,
+                USER,
+                "demo:price",
+                &json!({"unit": kg, "amount": "1.5"}),
+            )
+            .await?;
+        assert_eq!(price(&s, id).await?, (json!("1.50"), 1));
+        s.owner(&format!(
+            "UPDATE demo_unit SET decimals = 3 WHERE id = {kg}"
+        ))
+        .await?;
+        // The stored amount still fits (two decimals are within three) and reads as it was.
+        assert_eq!(price(&s, id).await?, (json!("1.50"), 1));
+        // New writes pad to three, and a fourth digit is refused.
+        let (status, body) = create_price(&s, kg, "2.5").await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["record"]["amount"], json!("2.500"), "{body}");
+        let refused = create_price(&s, kg, "2.5001").await?;
+        assert_eq!(err(&refused).1, "ZN-H870", "{}", refused.1);
+        let body = json!({"version": 1, "values": {"amount": "1.50"}});
+        let (status, body) = s.patch(ACME, USER, "demo:price", id, &body).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["record"]["amount"], json!("1.500"), "{body}");
+        // The decimals themselves still change only through their own route.
+        let body = json!({"version": 1, "values": {"decimals": 2}});
+        let refused = s.patch(ACME, USER, "demo:unit", kg, &body).await?;
+        assert_eq!(err(&refused).1, "ZN-H873", "{}", refused.1);
+        Ok(())
+    })?
+}
+
+// ── the examples' orders: an action's write set, its money argument and a stored compute ──
+
+/// The examples with an order `deposit` (money in the order's currency), the action
+/// `take_deposit` (`takeDeposit`: writes its `amount` in its `currency` to each order) and a
+/// currency `HID` that salespeople cannot read (rule `seen_currencies`).
+const DEPOSIT: Patch<'static> = &|sales| {
+    let order = sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
+        .ok_or("no sales:order")?;
+    order["fields"]
+        .as_array_mut()
+        .ok_or("no fields")?
+        .push(json!({
+            "name": "deposit", "stable_id": 90, "label": "Deposit", "help": "Paid up front",
+            "type": { "kind": "money", "currency": "currency" },
+        }));
+    order["actions"]
+        .as_array_mut()
+        .ok_or("no actions")?
+        .push(json!({
+            "name": "take_deposit", "label": "Take deposit", "help": "Records a deposit on each order",
+            "function": "takeDeposit", "ai": "never", "records": "many", "roles": ["sales:user"],
+            "writes": ["deposit"],
+            "params": [
+                { "name": "amount", "label": "Amount", "help": "The deposit",
+                  "type": { "kind": "money", "currency": "currency" } },
+                { "name": "currency", "label": "Currency", "help": "Its currency",
+                  "type": { "kind": "ref", "target": "base:currency" }, "required": true },
+            ],
+        }));
+    let exports = sales["logic"]["exports"]
+        .as_array_mut()
+        .ok_or("no exports")?;
+    exports.push(json!("takeDeposit"));
+    exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    sales["rules"]
+        .as_array_mut()
+        .ok_or("no rules")?
+        .push(json!({
+            "name": "seen_currencies", "model": "base:currency", "roles": ["sales:user"],
+            "filter": ["code", "!=", "HID"], "ops": { "read": true },
+        }));
+    Ok(())
+};
+
+/// An order `number` of Rich for Alice with one line of `price`; its id.
+async fn one_order(s: &Server, number: &str, price: &str) -> Result<i64> {
+    let body = json!({ "values": order(number, RICH, &[("Pens", "1", price)]) });
+    let (status, created) = s.post(ACME, ALICE, "sales:order", "records", &body).await?;
+    if status != StatusCode::CREATED {
+        return Err(format!("{status} {created}").into());
+    }
+    created["record"]["id"]
+        .as_i64()
+        .ok_or_else(|| "no id".into())
+}
+
+/// Runs `take_deposit` on order `id` as Alice with `args`.
+async fn take_deposit(s: &Server, id: i64, args: &Json) -> Result<(StatusCode, Json)> {
+    let body = json!({"ids": [id], "args": args});
+    s.post(ACME, ALICE, "sales:order", "actions/take_deposit", &body)
+        .await
+}
+
+/// The order `id`'s deposit.
+async fn deposit(s: &Server, id: i64) -> Result<Json> {
+    let (status, body) = s.get(ACME, ALICE, "sales:order", id).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(body["record"]["deposit"].clone())
+}
+
+#[test]
+fn an_actions_money_argument_is_fitted_to_its_currency_argument() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(1_000, DEPOSIT).await?;
+        s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'JPY', 0)")
+            .await?;
+        let id = one_order(&s, "D1", "10").await?;
+        // Padded to the currency's two decimals before the logic sees it.
+        let (status, body) =
+            take_deposit(&s, id, &json!({"amount": "1.5", "currency": CURRENCY})).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(deposit(&s, id).await?, json!("1.50"));
+        // Checked against the currency argument, not the order's: three decimals never fit two,
+        // and cents never fit the yen.
+        for (amount, currency) in [("1.505", CURRENCY), ("1.5", 2)] {
+            let refused =
+                take_deposit(&s, id, &json!({"amount": amount, "currency": currency})).await?;
+            assert_eq!(
+                err(&refused),
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "ZN-H870",
+                    Some("/args/amount")
+                ),
+                "{amount} in {currency}: {}",
+                refused.1
+            );
+        }
+        let (status, body) =
+            take_deposit(&s, id, &json!({"amount": "3.00", "currency": 2})).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        Ok(())
+    })?
+}
+
+#[test]
+fn an_unreadable_currency_argument_answers_like_a_missing_one() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(1_000, DEPOSIT).await?;
+        s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'HID', 2)")
+            .await?;
+        let id = one_order(&s, "D2", "10").await?;
+        let hidden = take_deposit(&s, id, &json!({"amount": "1.234", "currency": 2})).await?;
+        let missing = take_deposit(&s, id, &json!({"amount": "1.234", "currency": 999})).await?;
+        assert_eq!(
+            err(&hidden),
+            (StatusCode::NOT_FOUND, "ZN-H406", Some("/args/currency")),
+            "{}",
+            hidden.1
+        );
+        assert_eq!(err(&hidden), err(&missing), "{} / {}", hidden.1, missing.1);
+        // Refused before the amount is checked: the same answer whatever it holds.
+        let fits = take_deposit(&s, id, &json!({"amount": "1.23", "currency": 2})).await?;
+        assert_eq!(err(&fits), err(&hidden), "{}", fits.1);
+        assert_eq!(deposit(&s, id).await?, Json::Null);
+        Ok(())
+    })?
+}
+
+#[test]
+fn an_actions_write_set_is_fitted_like_a_record_write() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(1_000, DEPOSIT).await?;
+        let id = one_order(&s, "D3", "10").await?;
+        let run = |value: &str| {
+            let ops = json!([{"op": "update", "model": "sales:order", "id": id.to_string(),
+                              "values": {"deposit": value}}]);
+            json!({"ids": [id], "args": {"ops": ops.to_string()}})
+        };
+        let (status, body) = s
+            .post(ACME, MIA, "sales:order", "actions/run_ops", &run("4.1"))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(deposit(&s, id).await?, json!("4.10"));
+        let refused = s
+            .post(ACME, MIA, "sales:order", "actions/run_ops", &run("4.125"))
+            .await?;
+        assert_eq!(err(&refused).1, "ZN-H870", "{}", refused.1);
+        assert_eq!(deposit(&s, id).await?, json!("4.10"));
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_computed_amount_that_does_not_fit_its_currency_is_refused() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(1_000, DEPOSIT).await?;
+        // The order's total is the sum of its lines rounded to two decimals; with the currency at
+        // none, 7.50 does not fit it, 17.00 does.
+        s.owner("UPDATE base_currency SET decimals = 0 WHERE tenant_id = 1")
+            .await?;
+        let body = json!({ "values": order("C1", RICH, &[("Pens", "1", "7.5")]) });
+        let refused = s.post(ACME, ALICE, "sales:order", "records", &body).await?;
+        assert_eq!(
+            err(&refused),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ZN-H870",
+                Some("/values/total")
+            ),
+            "{}",
+            refused.1
+        );
+        let body = json!({ "values": order("C2", RICH, &[("Pens", "2", "8.5")]) });
+        let (status, created) = s.post(ACME, ALICE, "sales:order", "records", &body).await?;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["record"]["total"], json!("17"), "{created}");
+        // Through a line's change, the recompute's write refuses it the same way.
+        let line = created["record"]["lines"][0].as_i64().ok_or("no line")?;
+        let body = json!({"version": 1, "values": {"price": "8.25"}});
+        let refused = s
+            .patch(ACME, ALICE, "sales:order_line", line, &body)
+            .await?;
+        assert_eq!(err(&refused).1, "ZN-H870", "{}", refused.1);
+        Ok(())
+    })?
+}

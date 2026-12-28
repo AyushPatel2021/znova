@@ -178,6 +178,16 @@ pub(crate) async fn sync(
         report.recomputed += recompute::run(&job, call, paging).await?;
     }
     report.paging = *paging;
+    // Money stored before the fit check, once the recomputes wrote theirs (7.20 part 15).
+    let step = crate::money::Step {
+        db: c.db,
+        registry: c.registry,
+        rows: c.rows,
+        page_lock: c.page_lock,
+        page_statement: c.page_statement,
+        retry: c.retry,
+    };
+    crate::money::recut(&step, tenant).await?;
     for (manifest, previous, sha, logic_sha) in changed {
         record_module(c, tenant, manifest, previous, &sha, logic_sha).await?;
         report.modules.push(manifest.module.name.clone());

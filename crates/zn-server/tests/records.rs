@@ -751,8 +751,9 @@ fn the_largest_filter_settings_run_on_every_route() -> Result {
     })?
 }
 
-/// A money field keeps every digit it is given (an unconstrained `numeric`) beside its required
-/// currency, and the currency model's `decimals` takes its default when a create leaves it out.
+/// A money field is stored at its currency's decimals beside its required currency (zeros past them
+/// dropped, docs/decisions.md 7.20 part 4), and the currency model's `decimals` takes its default
+/// when a create leaves it out.
 #[test]
 fn money_is_written_and_read_back_in_its_currency() -> Result {
     zn_sql::block_on(async {
@@ -766,7 +767,7 @@ fn money_is_written_and_read_back_in_its_currency() -> Result {
         let (status, body) = s.get(ACME, USER, "demo:price", id).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["record"]["unit"], json!(unit), "{body}");
-        assert_eq!(body["record"]["amount"], json!("1234567.8900"), "{body}");
+        assert_eq!(body["record"]["amount"], json!("1234567.89"), "{body}");
         Ok(())
     })?
 }

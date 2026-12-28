@@ -6426,7 +6426,9 @@ measured unless marked as a guess.
     declaration (R3) exists. Designed in section 7.20 (2026-12-23): `scale: "currency"`, built in MO0 to MO2.
     In SQL (MO2a) a cut to the currency is `Scale::Currency` inside an `Expr::Money`, whose currency's decimals the
     statement reads and checks once per record in its own fence (`zn_money_d`, inlined), so the text stays one per
-    formula and the record's currency gives the digits (7.20 "As built").
+    formula and the record's currency gives the digits (7.20 "As built"). The formula compiler emits it (MO2b): a
+    money target whose formula cuts to the currency is wrapped in one `Expr::Money` on the record's currency, an
+    inlined formula in its own, and a sum whose term reads children's money carries the mix check (`Sum.mix`).
   - Formula rounding modes and the shared vectors (2026-12-06, C1b part 1): `mul` with a `scale`, `div` and `round` take an optional `mode` (the six names of
     `@znova/sdk/decimal` `Rounding`), written into the manifest only when it is not `half_up`, so every
     manifest without one keeps its bytes and each formula has one form; the schema refuses it on `add`, `sub` and an exact `mul`, and an explicit `half_up` anywhere. SDK:
@@ -6519,7 +6521,14 @@ measured unless marked as a guess.
     children's money into money (7.20, O8 of MO2) keeps the delta path: `Adjust.currencies` carries each owner's
     delta currency and writes where `delta <> 0 OR (delta currency <> owner currency) IS TRUE`, so a zero delta in
     another currency still refuses (`ZN-S362`); a cut to the currency over decimal terms and any sum into a decimal
-    target stay a full `Recompute`. Proven by `zn-logic/tests/delta.rs`: 1,000
+    target stay a full `Recompute`. As built (MO2b): `zn_logic::formula::delta_money(f, relation, currency, old,
+    new)` follows `sum(<child money>)` cut to the currency or to digits every term fits, over one `children`
+    relation, and gives every touched owner (a zero delta kept), its delta and the currency of the children it comes
+    from (`MoneyDelta`, the arrays of `Adjust` and `AdjustMix`); a null amount counts as zero, a null currency
+    carries none, and two currencies among one owner's children refuse the write before any statement
+    (`Fault::Mixed`, `ZN-H871`). `delta` stays for decimal sums. `zn-logic/tests/delta.rs` runs 1,000 random child
+    writes of amount, currency and owner in two tenants against a full `Recompute` of the cut sum: both give the
+    same sums, or both refuse. Proven by `zn-logic/tests/delta.rs`: 1,000
     random child creates, updates of amount, rate and owner, and deletes over 20 owners in two tenants
     with the same ids, as `zn_app` with row-level security forced; after every step each owner's
     adjusted sum equals a full recompute to the last digit. Wiring into the write path is C4c's
@@ -22000,7 +22009,8 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   refuses money read there. Every cut to the currency then cuts at the record's decimals, also inside a sum's term
   (the owner's, never a child's). `eval` and `eval_into` keep their signatures and give `Fault::NoDecimals`
   (`ZN-S360`, internal) for a formula holding a cut to the currency, before any operand, so an empty value or an empty sum refuses too, as the bundle's evaluator does; `formula::delta` answers `None` (a full recompute) for a sum whose term cuts to the currency, since the decimals are the owner's (MO2). `fit` and
-  `recut` are test helpers over `Dec::round` (O7): no production caller exists before MO2 and MO3. `zn check`: a
+  `recut` are test helpers over `Dec::round` (O7): no production caller exists before MO2 and MO3 (MO2b made `fit`
+  production code, `zn_logic::money::fit`, for an action's money argument). `zn check`: a
   formula with a cut to the currency into money must list `<currency ref>.<decimals field>` in its `depends`,
   appended last, or left where the formula reads it already (from `Registry::currency()`), as the SDK derives them (`ZN-E230` otherwise; nothing allocated for
   any other formula); money read inside a sum inside a sum is `ZN-E472` at that input (O5), since neither the
@@ -22046,7 +22056,7 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   that finds two currencies among one owner's children refuses it itself (`ZN-H871`), so `of` holds one currency
   per owner. `Recompute` and `Adjust` write money without `zn_money_fit`: their values fit by construction, since
   `zn check` admits a money formula only with a result scale its currency keeps (`ZN-E471`, whose interim refusal
-  of a currency cut into money goes in MO2c) and the mix check refuses, in the same statement, a sum or a delta of
+  of a currency cut into money MO2b removed, once the compiler renders the cut) and the mix check refuses, in the same statement, a sum or a delta of
   another currency, whose digits could differ. The decimals
   come from one writer, `money::decimals` (`tenant_id = $1` and the row's tenant, the currency's key), which MO4
   extends. The stored-values step's statement is `RecutPage` (`render::recut_page`, `Tx::recut`): one statement per
@@ -22080,6 +22090,38 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
     the owner's, whatever the owner's is, so that refusal is never wrong; the caller holds every delta before it
     sends them, so it costs no statement and names the record. The statement then compares one currency per owner
     with the owner row's in `<mixed>`, and the array stays one entry per owner.
+- MO2b, money on the write paths (#430). Compile: `zn_engine::compile::formula` wraps a money target's formula that
+  cuts to the currency in one `Expr::Money` on the record's currency column (an inlined formula in its own) and
+  gives a sum whose term reads money its `Sum.mix`, spending the nodes zn-sql charges, so `ZN-E271` and `ZN-S311`
+  agree. Writes: `zn_engine::money::fits(registry, model, written, write)` answers the `Fit`s of a write of those
+  columns: every money column it writes, and on an update each non-computed money column whose currency column it
+  writes (the re-fit); `at` is the field's index, which `fitted` reads back into a refused write's pointer. It
+  refuses an update that names the currency model's decimals (`ZN-H873`, 409, any value, no statement), and
+  `decimals_outside` finds a write of decimals outside 0 to 18 (`ZN-H872`, 422, no statement). Every write path
+  passes them: the record API's inserts, updates and write runs, an action's write set (through the same writer),
+  a stored compute's result (`zn_logic::effects`), the install recompute and shipped data; framework tables hold
+  no money and keep none. The server answers `ZN-S361` as `422 ZN-H870` at `/values/<field>`, `ZN-S362` as `409
+  ZN-H871`, `ZN-S365` as `422 ZN-H411` and `ZN-S363`/`ZN-S360` as `500`; a stored compute's refusal is
+  `LogicFault::Money` with its field. An action's money argument is fitted in Rust (`zn_logic::money::fit`, the
+  `fit` vectors) to the decimals its currency argument's readable statement reads as one more column: a currency
+  argument is a `ref` argument, so an unreadable one answers exactly like a missing one (`404 ZN-H406` at
+  `/args/<name>`, before any decimals are seen), a digit past them `422 ZN-H870` at `/args/<name>`, no decimals
+  `422 ZN-H411`. Shipped data drops a shipment's decimals for an existing currency (`ZN-H877`, logged, counted as
+  kept); a shipped amount that does not fit holds the tenant (`ZN-M090`), and an install recompute's too
+  (`ZN-M160`). `zn check`: the interim refusal of a currency cut into money (`ZN-E471`) is gone, and a stored `get`
+  compute into money must depend on its currency (`ZN-E473` at `compute/depends`), since a currency switch re-fits
+  only non-computed amounts. The stored-values step is `zn_install::money::recut`, run after the recomputes of every
+  data-half run (`SOURCES` gains `money.rs`, `SYNC_VERSION` is raised): per model with money, `RecutPage`s of
+  `ZN_INSTALL_PAGE_ROWS` rows keyed by id, each its own transaction under the page lock wait, tried again like a
+  recompute page; amounts with only zeros past their decimals are re-cut without a version change, the others
+  counted per field and logged (`ZN-H870`); a stopped step starts over and re-cuts nothing twice; no statement
+  without money. Rule 17: no route's budget changes (the fit is inside the writing statement, the argument's
+  decimals inside the readable statement it already sends); the step costs one statement per page per model.
+  Tests: zn-engine `fits` and `decimals_outside`, the compiled cut and mix; zn-logic `fit` against every vector and
+  the money delta property test; zn-server `tests/money.rs` (the record API, a currency switch, the decimals bound
+  and route, raised decimals, an action's argument, an unreadable currency argument, a write set, a stored
+  compute); zn-install `tests/money.rs` (shipped amounts and decimals, the step over 10,000 rows in two tenants,
+  resumed after a stop, nothing sent without money).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
@@ -22097,7 +22139,7 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
 - MO2, SQL and writes: `zn_money_fit`, `zn_money_mixed`, `zn_pow10` (a framework migration), the currency cut's
   rendering, the write check and the re-fit on a currency change, the `Recompute` and `Adjust` currency checks, the
   once-per-tenant check of stored values (in `SOURCES`, with `SYNC_VERSION` raised); `ZN-S360`-`ZN-S363`,
-  `ZN-S365`, `ZN-H870`-`ZN-H873`. Acceptance: every vector rendered and run on Postgres 18 as `zn_app`, the
+  `ZN-S365`, `ZN-H870`-`ZN-H873` and `ZN-H877` (taken from MO4, since `ZN-H873` lands here). Acceptance: every vector rendered and run on Postgres 18 as `zn_app`, the
   round-trip budgets unchanged, refusals at 0 and 18 decimals, a null `d`, `NaN` and the infinities refused, two
   tenants with the same currency ids and different decimals, a sum of children's money into a `decimal` target
   over two currencies refused.
@@ -22105,7 +22147,7 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   rendering, import and export of money. Acceptance: the answer's shape, one statement for three currencies, totals
   per currency.
 - MO4, the decimals change: `zn_currency_change`, the route, the job, raise, lower with its check, fence, pages and
-  recompute, the state route; `ZN-S364`, `ZN-H874`-`ZN-H877`, `ZN_CURRENCY_CHANGES_PER_TENANT`,
+  recompute, the state route; `ZN-S364`, `ZN-H874`-`ZN-H876`, `ZN_CURRENCY_CHANGES_PER_TENANT`,
   `ZN_CURRENCY_PAGE_ROWS`. Acceptance: each step over a 10,000-row tenant, a job stopped mid-page that resumes,
   writes during a lowering refused past the new decimals, a write with a currency-cut formula during a lowering
   accepted and cut to the new decimals, a job-lane transaction that writes before the mark and commits after it
