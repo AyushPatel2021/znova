@@ -25857,6 +25857,53 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   not at all, and costs no statement more. Its size follows the pages, not the rows: one row per model, page and
   worker while ids are consecutive, which a single insert of one session gives in practice, at most one per row in
   the worst interleaving.
+- **As built (DD3, #524, 2026-12-28).** `zn_sql::bulk`: a `Bulk` is one page, a tree of `BulkModel`s, parents first;
+  each holds its rows as an `Insert` (row-major, the write path's own input) with a declared `Kind` per column (B3:
+  `param::Kind` is public, so an all-NULL column keeps its type and the text depends only on the shape), the write
+  path's fills and guards, an optional `Parent { model, column, positions }` (an earlier model, 1-based, one per row)
+  and an optional `RunsInto { table, keys, first_item }`. `Tx::bulk_insert` sends the whole page as **one statement
+  whatever the rows and models** (B2): per model a data-modifying CTE `MERGE INTO t USING (SELECT ... FROM unnest(<one
+  typed array per column, flags and positions>) WITH ORDINALITY ...) AS "zn$rows" ON FALSE WHEN NOT MATCHED THEN
+  INSERT ... RETURNING "zn$rows"."zn$n", t."id"` (B1: `INSERT ... RETURNING` cannot name the source's ordinal; MERGE
+  can, inside `WITH`, on Postgres 17 and later), a child joining its parent's CTE on the position and ordered by its
+  own ordinal so its ids stay one run; per model a gaps-and-islands CTE turning `(ordinal, id)` into id runs; with
+  `RunsInto` an `INSERT` writing the same runs into the caller's tenant table offset by `first_item`; and the runs
+  answered (B4: they grow with pages, not rows; `IdRun::id_of` maps an ordinal to its id; the answer is checked to
+  cover every row of every model once, `ZN-S322` otherwise). Arrays are text array literals with a typed cast, every
+  non-NULL element quoted; the source alias and column names stay those of `render::insert_with`, so money fits,
+  same-row formulas, series date fills (a `bool[]` flag per column) and cascade guards render as there. Refusals,
+  all before sending: `ZN-S318` (a parent that is not an earlier model, a position outside its parent's rows,
+  positions not one per row, the parent column also written, another tenant, `returning` given, a runs sink column
+  that is not a name), `ZN-S319` (an array above Postgres' 1 GiB value limit, `MAX_ARRAY_BYTES`, a hard limit
+  mirrored like `MAX_PARAMS`), and the write path's `ZN-S302`, `ZN-S303`, `ZN-S305`, `ZN-S306` (columns times models,
+  never rows) and `ZN-S308`. No setting (B6): the page and its timeout are the caller's (DD5). Proved against
+  Postgres 18 in `crates/zn-sql/tests/bulk.rs` (parity with `insert_guarded`, children by position, row-level
+  security on every row, tenant isolation, a refused row rolling back the page, ids with gaps, one statement at 1,
+  100 and 50,000 rows); the render is under the bench gate (`zn-sql/bulk_insert`).
+  Measured by `crates/zn-sql/examples/bulk_measure.rs` (as `zn_app`, forced row-level security, a money fit on the
+  heads, 10-column heads with three indexes and 6-column lines under a composite foreign key; median of 7 after 2
+  warm-ups, rows per second, one page's transaction; a shared 2-core machine, so read ratios, not absolutes):
+
+  | rows (heads, or heads plus 4 lines each) | A bulk MERGE | A' INSERT ... SELECT, no ids | B today's VALUES, split | C COPY to a temporary table |
+  |---|---|---|---|---|
+  | 1 head | 306 | 370 | 368 | |
+  | 100 heads | 15,609 | 19,251 | 13,084 | |
+  | 1,000 heads | 35,498 | 38,548 | 19,315 | |
+  | 10,000 heads | 34,055 to 39,363 | 38,051 to 44,309 | 18,395 to 18,749 | 43,725 to 49,776 |
+  | 50,000 heads | 28,433 to 34,141 | 31,641 to 34,848 | 16,688 to 17,915 | 40,707 to 43,029 |
+  | 50,000 (10,000 heads) | 39,800 to 40,550 | | 26,223 to 27,498 | 48,398 to 49,106 |
+  | 250,000 (50,000 heads) | 47,659 to 47,782 | | 28,050 to 31,934 | 45,510 to 48,890 |
+
+  A sends 4 statements in 3 round trips (`BEGIN` with the tenant, the page, `COMMIT`) at every size; B needs one
+  statement more per 65,535 parameters (30 statements at 250,000 rows); C took 6 round trips as `psql` sent it (8 with
+  lines). C (without the money fit and with its CSV made beforehand, both in its favour) is 1.2 to 1.3 times A at
+  10,000 rows and 1.0 to 1.5 times at 50,000, not the 1.5 times at both sizes the keep rule asks (B5): **A is kept,
+  nothing of `COPY` is built and the application role gets no `TEMPORARY` privilege.** A beats B from about 100 rows
+  (1.2 times there, 1.5 to 2 times from 1,000) by round trips and the client's work per parameter: the server's own
+  time is the same to 1.4 times higher for A (its arrays, the runs and the children's join). The record API and
+  imports keep the VALUES form here (B7); moving imports to the array form is a separate measured item (#893, P3). For
+  DD5 (B8): the numbered draw, the change log and history need the page's ids, which the next statement of the same
+  pipelined transaction reads from the runs table the bulk statement wrote; DD5 designs that form.
 - **Picks without holding targets.** A `pick` of a target this run generates draws the target's item index and maps it
   to an id through those runs: held in memory as the run writes them, and read back in keyset pages after a resume or
   an extend, within `ZN_GENERATE_PICK_BYTES`; past that bound the statement looks each picked item up in
