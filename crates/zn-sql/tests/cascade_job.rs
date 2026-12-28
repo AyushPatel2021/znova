@@ -1311,6 +1311,8 @@ async fn job_statements_tenant_led() -> Result {
             .iter()
             .map(|r| r.get::<_, String>(0))
             .collect();
+        // With sequential scans off, one left in a plan means no index serves the statement.
+        assert!(!plan.iter().any(|l| l.contains("Seq Scan")), "{plan:?}");
         let conds: Vec<&String> = plan.iter().filter(|l| l.contains("Index Cond:")).collect();
         assert!(!conds.is_empty(), "{plan:?}");
         for line in conds {

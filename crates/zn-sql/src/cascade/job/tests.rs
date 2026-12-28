@@ -74,6 +74,15 @@ fn statements_asked_out_of_shape_are_refused_with_their_code() {
         )),
         Some("ZN-S399")
     );
+    // A cursor above its octets is refused before it is bound.
+    let long = Cursor::Refused {
+        refusal: Some(super::super::cursor::Refusal {
+            model: "zt_task".to_owned(),
+            constraint: "c".repeat(600),
+        }),
+        clean: super::super::cursor::Clean::Work,
+    };
+    assert_eq!(code(cursor(&long)), Some("ZN-S399"));
 }
 
 #[test]
