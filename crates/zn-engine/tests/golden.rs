@@ -414,3 +414,21 @@ fn a_role_runs_days_are_in_utc() {
         "(t0.last_contacted >= local 2024-07-01 UTC AND t0.last_contacted < local 2024-07-02 UTC)"
     );
 }
+
+/// A delete job term (#833) prints every column of the row it reads, so a golden hides none of it.
+#[test]
+fn a_delete_job_term_shows_every_column_it_reads() {
+    use zn_sql::Ident;
+    use zn_sql::query::{CascadeTerm, Col, Cond, Jobs, Without};
+    let id = |n: &str| Ident::new(n).unwrap_or_else(|e| panic!("{e:?}"));
+    let col = |c: &str| Col {
+        alias: id("t0"),
+        column: id(c),
+    };
+    let term = Cond::Cascade(Box::new(CascadeTerm::Without(Without {
+        jobs: Jobs::Hiding,
+        row: Some((id("contacts_contact"), col("id"))),
+        refs: vec![(col("parent"), id("contacts_contact"))],
+    })));
+    assert_eq!(common::show(&term), "CASCADE(t0.id, t0.parent)");
+}

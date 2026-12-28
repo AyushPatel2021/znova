@@ -232,6 +232,7 @@ pub fn show(cond: &Cond) -> String {
                 .collect();
             format!("({}) IN [{}]", cols.join(", "), rows.join(", "))
         }
+        // Every column the term reads, so a golden hides none of it.
         Cond::Cascade(t) => {
             let cols: Vec<String> = t.cols().into_iter().map(col).collect();
             format!("CASCADE({})", cols.join(", "))

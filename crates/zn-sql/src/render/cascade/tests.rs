@@ -423,3 +423,17 @@ fn the_overlay_keeps_the_selects_own_refusals() {
     q.select.columns.push(col("zz", "x"));
     assert_eq!(overlay_select(&q).unwrap_err().code(), "ZN-S309");
 }
+
+/// The hiding term's states and the `ZN-H446` gate's agree: every hiding state is in the phase,
+/// and the phase's one other state is `checking`, whose records stay visible (the check pass has
+/// decided nothing) while its values are relied on.
+#[test]
+fn the_hiding_states_are_the_phase_past_its_check() {
+    assert!(HIDING.iter().all(|s| PHASE.contains(s)), "{HIDING:?}");
+    let visible: Vec<&str> = PHASE
+        .iter()
+        .copied()
+        .filter(|s| !HIDING.contains(s))
+        .collect();
+    assert_eq!(visible, ["checking"]);
+}

@@ -1144,8 +1144,12 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     until steps 4 to 6 call it). Three forms, each composed into a statement its caller already sends, so none adds
     a statement:
     - *One condition variant,* `Cond::Cascade(Box<CascadeTerm>)`: the job terms live in zn-sql's own enum, so a
-      later term is a variant there and `Cond` changes once. Three exhaustive matches outside zn-sql (zn-server's
-      `reads_stored` and `reads_any`, zn-engine's test printer) got one arm each; nothing builds the variant yet.
+      later term is a variant there and `Cond` changes once. Three exhaustive matches outside zn-sql got one
+      explicit arm each (never `#[non_exhaustive]`, so a later variant is a compile error at each), each the
+      stricter answer, with its test: zn-server's `reads_stored` counts the term as reading a stored compute (the
+      check stays after the write) and `reads_any` as reading every table (a run goes op by op), both feeding
+      read permission and stale computes; zn-engine's test printer shows every column the term reads. Nothing
+      builds the variant yet; the step that builds it (4 to 6) may narrow the two answers, with a test.
     - *The hiding term* (`CascadeTerm::Without`, the design's `Visibility::Without(job)`): a row is hidden when a
       work row names it (a member or a root) or one of the columns the caller names points at one (an attached
       row's cascade reference to a member, a link row's source or target). The catalog knows those columns, so the
@@ -1153,8 +1157,13 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       root condition. `Jobs::One(job)` hides one job's records whatever its state (its own check pass and pages,
       no gate). `Jobs::Hiding` hides the records of every job of the tenant in `zn_sql::cascade::HIDING`:
       `deleting`, and `blocked`, which is deleting, waiting for an outside referrer, so an outside write sees the
-      tree as gone there too (the design named `deleting`; `blocked` follows Round 7's reading of the `ZN-H446`
-      states). Behind an uncorrelated gate on the tenant's jobs in those states.
+      tree as gone there too. A refinement of the design's "`Without(j)` for each job in `deleting`": a job moves
+      between `deleting` and `blocked` while it waits, so hiding `deleting` alone would show an outside write the
+      tree again while the job waits and hide it once it goes on, two answers for the same records past the point
+      of no return (it follows Round 7's reading of the `ZN-H446` states). The two state lists agree, and a test
+      pins it (`render/cascade/tests.rs`): every `HIDING` state is in `PHASE`, the `ZN-H446` gate's, whose one
+      other state, `checking`, keeps its records visible (the check pass has decided nothing) while its values
+      are relied on. Behind an uncorrelated gate on the tenant's jobs in those states.
     - *The `ZN-H446` probe* (`CascadeTerm::NotRelied`): no job in `PHASE` (`checking`, `deleting`, `blocked`) but
       `own_job` holds a check-pass value of the row, so a write may change its computed values; composed into a
       recompute `UPDATE`'s filter and a constraint load's root filter, the rows left out told by the count falling
@@ -1180,7 +1189,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       JSON `null` with the key present (an absent key reads the live column). A `jsonb` value is wrapped,
       `[value]`, and read as `nullif(vals -> key, 'null') -> 0`, so JSON `null` and SQL `NULL` stay apart (`->
       0` of a bare scalar answers the scalar itself). Both are refinements of the design's encoding, for
-      exactness.
+      exactness, each with its test: `the_float_strings_read_back_exactly` reads `-0` back as `-0` (compared as
+      `float8` and as its text) beside `NaN` and both infinities; `overlay_encoding_vectors_round_trip_unchanged`
+      keeps a JSON `null` value apart from SQL `NULL` and a nested `jsonb` value (`{"a": [1, {"b": null}]}`)
+      unchanged; `cascade/encode/tests.rs` holds each kind's vector.
     - *Round trips and limits* (rules 17, 18): 0 statements more on every path. With no job in the gate's states
       the probes never run (tested by `EXPLAIN ANALYZE`: "never executed"); with one, one index probe per
       loaded row and named column. Bounded by the schema (columns named per table), and a term counts a node per
