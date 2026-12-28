@@ -39,6 +39,8 @@
 //!   rounded sum of its orders' totals), `jobTerms` (sets order 1's terms) and the constraint
 //!   function `lineFits` (no line breaks it), for the settle page tests that add those fields
 //!   (`tests/common/settle.rs`).
+//! - the compute function `crewOf`, how many people (contacts whose `parent` it is) an order's
+//!   customer has, for a test that adds that stored field (`tests/cascade.rs`).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -190,6 +192,10 @@ export function jobTerms() {
 }
 export function lineFits() {
   return [];
+}
+const __crewS = __znRecords.frozenJson("{\"customer\":{\"k\":\"ref\",\"s\":{\"people\":{\"k\":\"children\",\"s\":{\"name\":{\"k\":\"string\"}}}}}}");
+export function crewOf(batch) {
+  return __znRecords.compute((r) => r.customer === null ? null : r.customer.people.length, "crew", { k: "int" }, __crewS, batch);
 }
 "#;
 

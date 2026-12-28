@@ -1511,48 +1511,74 @@ fn h444_comes_before_h446_on_one_write() -> Result {
     })?
 }
 
+/// The shop with the stored `sales:order.crew` (`crewOf`: how many people its customer has), and
+/// people 101 and 102 of customer 1 (Rich).
+async fn crewed() -> Result<Server> {
+    let s = shop_patched(zn_sql::db::LOCK_CAP, &|sales: &mut Json| {
+        let exports = sales["logic"]["exports"]
+            .as_array_mut()
+            .ok_or("no exports")?;
+        exports.push(json!("crewOf"));
+        exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        let order = sales["models"]
+            .as_array_mut()
+            .ok_or("no models")?
+            .iter_mut()
+            .find(|m| m["id"] == "sales:order")
+            .ok_or("no order")?;
+        order["fields"].as_array_mut().ok_or("no fields")?.push(json!({
+            "name": "crew", "stable_id": 90, "label": "Crew", "help": "The customer's people",
+            "type": {"kind": "int"}, "readonly": true,
+            "compute": {"function": "crewOf", "depends": ["customer.people.name"], "store": true}
+        }));
+        Ok(())
+    })
+    .await?;
+    let a = s.acme.0;
+    s.owner(&format!(
+        "SELECT set_config('zn.tenant_id', '{a}', false);
+         INSERT INTO contacts_contact (tenant_id, id, name, owner, parent)
+           VALUES ({a}, 101, 'First', 1, 1), ({a}, 102, 'Second', 1, 1);"
+    ))
+    .await?;
+    Ok(s)
+}
+
+/// Creates an order of customer 1 as Alice and answers its stored `crew` read as the owner.
+async fn crew_of_new_order(s: &Server, number: &str) -> Result<i64> {
+    let values = json!({"values": {"number": number, "customer": 1, "currency": CURRENCY}});
+    let made = s
+        .post(ACME, ALICE, "sales:order", "records", &values)
+        .await?;
+    assert_eq!(made.0, StatusCode::CREATED, "{made:?}");
+    let id = made.1["record"]["id"].as_i64().ok_or("no id")?;
+    for crew in 0..3 {
+        if holds(
+            s,
+            &format!("(SELECT crew = {crew} FROM sales_order WHERE id = {id})"),
+        )
+        .await
+        {
+            return Ok(crew);
+        }
+    }
+    Err(format!("order {id}: no crew of 0 to 2").into())
+}
+
 #[test]
 fn a_creates_computes_skip_the_rows_a_delete_job_takes() -> Result {
-    use common::settle::{PAGE, Shape, shop_settled, two_threads};
     zn_sql::block_on(async {
-        let s = shop_settled(Shape::Seen, two_threads(), PAGE).await?;
-        product_lines(&s).await?;
-        // A job deleting the product takes line 1 with it (its `product` cascades). A new line of
-        // order 1 counts the lines of its order echoing the terms (`seen`): line 2 and itself, not
-        // line 1, which its create's compute reads as gone (`Create::jobs`).
-        hide_in(&s, s.acme, "deleting", "sales_product", &[1]).await?;
-        let line =
-            json!({"values": {"order": 1, "description": "C", "quantity": "1", "price": "1"}});
-        let made = s
-            .post(ACME, MIA, "sales:order_line", "records", &line)
-            .await?;
-        assert_eq!(made.0, StatusCode::CREATED, "{made:?}");
-        let id = made.1["record"]["id"].as_i64().ok_or("no id")?;
-        assert!(
-            holds(
-                &s,
-                &format!(
-                    "(SELECT echo = 'old' AND seen = 2 FROM sales_order_line WHERE id = {id})"
-                )
-            )
-            .await,
-            "the new line's seen skips line 1"
-        );
-        // With no job, line 1 counts.
+        let s = crewed().await?;
+        assert_eq!(crew_of_new_order(&s, "C1").await?, 2, "both people");
+        // A job deleting person 102: the new order's compute (`Create::jobs`) reads Rich's people
+        // with 102 gone. Nothing recomputes a new order's crew after its create, so the value
+        // written is the create's own.
+        hide_in(&s, s.acme, "deleting", "contacts_contact", &[102]).await?;
+        assert_eq!(crew_of_new_order(&s, "C2").await?, 1, "102 read as gone");
+        // Still checking, the job has decided nothing: both count.
         release(&s, s.acme).await?;
-        let made = s
-            .post(ACME, MIA, "sales:order_line", "records", &line)
-            .await?;
-        assert_eq!(made.0, StatusCode::CREATED, "{made:?}");
-        let id = made.1["record"]["id"].as_i64().ok_or("no id")?;
-        assert!(
-            holds(
-                &s,
-                &format!("(SELECT seen = 4 FROM sales_order_line WHERE id = {id})")
-            )
-            .await,
-            "every line counts"
-        );
+        hide_in(&s, s.acme, "checking", "contacts_contact", &[102]).await?;
+        assert_eq!(crew_of_new_order(&s, "C3").await?, 2, "nothing hidden");
         Ok(())
     })?
 }
