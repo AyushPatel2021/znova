@@ -5,7 +5,8 @@
 //! budget ends the page at a whole group and fits a first group alone; the plans read each group's
 //! records as one index range in order (no sort, the null branch included), the group page by its
 //! index (no hash aggregate), a twin order backwards; a read trusting the relaxed view goes out
-//! only before its instant.
+//! only before its instant; an unindexed grouping's one partitioned scan answers what the laterals
+//! answer, reads the records once behind the tenant gate, in one statement (#841).
 mod common;
 
 use std::error::Error;
@@ -16,8 +17,8 @@ use tokio_postgres::NoTls;
 use tokio_postgres::types::{ToSql, Type};
 use zn_sql::db::{GroupedRows, MIN_ANSWER_BYTES, Sent, Trust};
 use zn_sql::query::{
-    Agg, Aggregate, CmpOp, Cond, Dir, GroupRecords, GroupedRead, OrderBy, RefJoin, Statement,
-    TenantId, Value,
+    Agg, Aggregate, CmpOp, Cond, Dir, GroupRecords, GroupedRead, KeyPath, OrderBy, RefJoin,
+    Statement, TenantId, Value,
 };
 use zn_sql::render::scoped_grouped_read;
 use zn_sql::{Db, DbConfig};
@@ -107,7 +108,7 @@ fn cards(keys: &[(&str, bool)], limit: u32, cap: u32) -> GroupedRead {
             order: vec![asc("g1", "seq"), asc("g1", "id")],
             cap,
             names: vec![],
-            path: zn_sql::query::KeyPath::Index,
+            path: KeyPath::Index,
         },
     }
 }
@@ -709,5 +710,264 @@ async fn a_ref_key_keeps_its_display_under_every_join_method() -> Result {
             "{methods}: the key's target waits behind the tenant setting: {gate}\n{shown}"
         );
     }
+    Ok(())
+}
+
+// ── One partitioned scan for an unindexed grouping | #841 ──
+
+/// `q` read along `path`.
+fn along(q: &GroupedRead, path: KeyPath) -> GroupedRead {
+    let mut q = q.clone();
+    q.records.path = path;
+    q
+}
+
+/// Every read the laterals answer, as the scan must answer it: groups by one nullable, one
+/// required, two and three nullable keys and none; a page of one and the page after a cursor (the
+/// null group last); a narrowed records filter; no match; a twin order; a `ref` key under its
+/// scope, and the records' own `ref` with its display.
+fn variants() -> Vec<(&'static str, GroupedRead)> {
+    let mut out = vec![
+        ("state", cards(&[("state", true)], 20, 20)),
+        ("state, two a group", cards(&[("state", true)], 20, 2)),
+        ("kind (required)", cards(&[("kind", false)], 20, 1)),
+        (
+            "state, owner",
+            cards(&[("state", true), ("owner", true)], 20, 3),
+        ),
+        (
+            "state, owner, amount",
+            cards(&[("state", true), ("owner", true), ("amount", true)], 20, 3),
+        ),
+        ("no grouping", cards(&[], 20, 2)),
+        ("a page of one", cards(&[("state", true)], 1, 5)),
+    ];
+    let mut after = cards(&[("state", true)], 20, 5);
+    after.groups.filter = zn_sql::keyset(&[asc("t0", "state")], &[text("open")], &[true]);
+    out.push(("after open", after));
+    let mut narrowed = cards(&[("state", true)], 20, 5);
+    narrowed.records.filter = Cond::Cmp {
+        col: col("g1", "seq"),
+        op: CmpOp::Eq,
+        value: Value::Int(0),
+    };
+    out.push(("narrowed records", narrowed));
+    let mut none = cards(&[("state", true)], 20, 5);
+    none.groups.filter = Cond::False;
+    none.records.filter = Cond::False;
+    out.push(("no match", none));
+    let mut twin = cards(&[("state", true)], 20, 4);
+    twin.records.order = vec![
+        OrderBy {
+            col: col("g1", "seq"),
+            dir: Dir::Desc,
+            nulls_first: true,
+        },
+        OrderBy {
+            col: col("g1", "id"),
+            dir: Dir::Desc,
+            nulls_first: true,
+        },
+    ];
+    out.push(("twin order", twin));
+    let mut named = cards(&[("owner", true)], 20, 2);
+    named.key_refs = vec![RefJoin {
+        column: col("t0", "owner"),
+        from: table("person", "k1"),
+        filter: Cond::Cmp {
+            col: col("k1", "name"),
+            op: CmpOp::Ne,
+            value: Value::Text("Hid".into()),
+        },
+        display: Some(id("name")),
+        inner: false,
+    }];
+    named.records.columns.push(col("g1", "owner"));
+    named.records.refs = vec![RefJoin {
+        column: col("g1", "owner"),
+        from: table("person", "r1"),
+        filter: Cond::Cmp {
+            col: col("r1", "name"),
+            op: CmpOp::Ne,
+            value: Value::Text("Hid".into()),
+        },
+        display: Some(id("name")),
+        inner: false,
+    }];
+    out.push(("ref key and record refs", named));
+    out
+}
+
+/// Both forms answer the same groups, counts, measures, key names and records in the same order,
+/// with the same `more` on every group, over the fixture and over 15,000 more cards (where the
+/// null group holds 12,004 and each list is cut at its cap).
+#[tokio::test]
+async fn the_scan_answers_exactly_what_the_laterals_answer() -> Result {
+    for fixture in [schema(), format!("{}{MANY}", schema())] {
+        let t = TestDb::new("sql", &fixture).await?;
+        for (what, q) in variants() {
+            let laterals = t.db().grouped(&along(&q, KeyPath::Index)).await?;
+            let scan = t.db().grouped(&along(&q, KeyPath::Scan)).await?;
+            assert_eq!(scan.groups, laterals.groups, "{what}");
+            assert_eq!(scan.cut, laterals.cut, "{what}");
+            assert_eq!(scan.bytes, laterals.bytes, "{what}");
+        }
+        // The answers themselves, not two equal mistakes: the first variant as the laterals'
+        // own test reads it.
+        let found = t
+            .db()
+            .grouped(&along(&cards(&[("state", true)], 20, 2), KeyPath::Scan))
+            .await?;
+        let counts: Vec<Option<Value>> = shown(&found).into_iter().map(|s| s.1).collect();
+        let many = fixture.contains("'m' || g");
+        assert_eq!(
+            counts,
+            if many {
+                vec![
+                    Some(Value::Int(3_057)),
+                    Some(Value::Int(3)),
+                    Some(Value::Int(12_004)),
+                ]
+            } else {
+                vec![
+                    Some(Value::Int(57)),
+                    Some(Value::Int(3)),
+                    Some(Value::Int(4)),
+                ]
+            }
+        );
+        let open = shown(&found).first().map(|s| s.2.clone());
+        assert_eq!(
+            open,
+            Some(if many {
+                vec!["o0".to_owned(), "o1".to_owned()]
+            } else {
+                names("o", 0..2)
+            })
+        );
+        assert!(
+            shown(&found).iter().all(|s| s.3),
+            "every group holds more than two"
+        );
+    }
+    Ok(())
+}
+
+/// The scan of a read, `EXPLAIN (ANALYZE)` after `methods` as `zn_app`: its plan lines.
+async fn analyzed(t: &TestDb, st: &Statement, methods: &str) -> Result<Vec<String>> {
+    let (c, conn) = tokio_postgres::connect(t.app_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    c.batch_execute(methods).await?;
+    let params = texts(st)?;
+    let refs: Vec<(&(dyn ToSql + Sync), Type)> = params
+        .iter()
+        .map(|p| (p as &(dyn ToSql + Sync), Type::TEXT))
+        .collect();
+    Ok(c.query_typed(
+        &format!(
+            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {}",
+            st.sql
+        ),
+        &refs,
+    )
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect::<std::result::Result<_, _>>()?)
+}
+
+/// The loops of each plan node that reads the records' table (`card g1`).
+fn record_scans(lines: &[String]) -> Vec<(usize, u64)> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.contains(" card g1") && l.contains("Scan"))
+        .map(|(i, l)| {
+            let loops = l
+                .split("loops=")
+                .nth(1)
+                .and_then(|r| r.split(')').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            (i, loops)
+        })
+        .collect()
+}
+
+/// A page of 20 groups by `seq` (no index leads with it) over 15,000 more cards: the laterals read
+/// the table once per group (20 loops), the scan once, numbered by one window, with a merge join
+/// or a nested loop avoided too (avoiding the hash join, the planner may probe an index per key
+/// instead, each loop one group's rows), and always behind the gate that holds the tenant
+/// setting's `set_config`, so the row level policy never runs before the setting.
+#[tokio::test]
+async fn the_scan_reads_the_records_once_not_once_per_group() -> Result {
+    let t = TestDb::new("sql", &format!("{}{MANY}", schema())).await?;
+    let mut q = cards(&[("seq", false)], 20, 5);
+    q.groups.measures = vec![(Agg::Count, None)];
+    let laterals = analyzed(&t, &scoped_grouped_read(&along(&q, KeyPath::Index))?, "").await?;
+    let shown = laterals.join("\n");
+    assert!(
+        record_scans(&laterals)
+            .iter()
+            .all(|&(_, loops)| loops == 20)
+            && !record_scans(&laterals).is_empty(),
+        "the laterals read the records per group\n{shown}"
+    );
+    for methods in [
+        "RESET ALL",
+        "SET enable_hashjoin = off",
+        "SET enable_mergejoin = off",
+        "SET enable_nestloop = off",
+    ] {
+        let lines = analyzed(
+            &t,
+            &scoped_grouped_read(&along(&q, KeyPath::Scan))?,
+            methods,
+        )
+        .await?;
+        let shown = lines.join("\n");
+        let scans = record_scans(&lines);
+        assert_eq!(
+            scans.len(),
+            1,
+            "{methods}: one scan of the records\n{shown}"
+        );
+        let (at, loops) = scans[0];
+        if methods.contains("hashjoin = off") {
+            // With no hash join to meet the page's keys, the planner may probe an index per key
+            // instead (Postgres 18 skips over its leading column): then each loop reads one
+            // group's own rows by an index condition on the key, never the filter's whole range.
+            let node = &lines[at..];
+            let cond = node
+                .iter()
+                .skip(1)
+                .take_while(|l| !l.contains("->"))
+                .find(|l| l.contains("Index Cond:"));
+            assert!(
+                loops == 1 || cond.is_some_and(|c| c.contains("seq = ")),
+                "{methods}: read once, or one group's rows a loop\n{shown}"
+            );
+        } else {
+            assert_eq!(loops, 1, "{methods}: read once\n{shown}");
+        }
+        assert!(
+            lines.iter().filter(|l| l.contains("WindowAgg")).count() == 1,
+            "{methods}: one window numbers every group\n{shown}"
+        );
+        let gate = lines[..at]
+            .iter()
+            .rev()
+            .find(|l| l.contains("One-Time Filter:"))
+            .ok_or_else(|| format!("{methods}: no gate above the records\n{shown}"))?;
+        assert!(gate.contains("set_config"), "{methods}: {gate}\n{shown}");
+    }
+    // And one statement, one round trip (rule 17), after a first read warms the connection.
+    let scan = along(&q, KeyPath::Scan);
+    t.db().grouped(&scan).await?;
+    let (found, sent) = zn_sql::meter::measure(t.db().grouped(&scan)).await;
+    assert_eq!(found?.groups.len(), 20);
+    assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
     Ok(())
 }

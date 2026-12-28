@@ -617,4 +617,98 @@ mod tests {
             Vec::<Cond>::new()
         );
     }
+
+    // ── A grouping's key path (#841) ──
+
+    /// `t:card` in `when DESC NULLS LAST, number`: `owner` a `ref`, `tag` marked `index`, a unique
+    /// constraint on `(code, kind)`, a sole rule on `k` (its list index `(k, when DESC, number,
+    /// id)`), and `x`, `kind`, `lane`, `s` with no index of their own.
+    fn carded() -> Registry {
+        let int = json!({"kind": "int"});
+        let mut owner = field(
+            "owner",
+            9,
+            &json!({"kind": "ref", "target": "t:card"}),
+            false,
+        );
+        owner["type"]["on_delete"] = json!("set_null");
+        let mut tag = field("tag", 10, &int, false);
+        tag["index"] = json!(true);
+        let manifest = json!({
+            "format": 1,
+            "module": {"name": "t", "version": "0.1.0", "framework": "^0.1", "label": "T",
+                       "summary": "S"},
+            "roles": [{"id": "t:user", "label": "U", "help": "H"}],
+            "models": [{"id": "t:card", "stable_id": 1, "label": "M", "help": "H",
+                "order": [{"field": "when", "desc": true}, {"field": "number"}],
+                "fields": [field("k", 1, &int, false), field("x", 2, &int, false),
+                           field("kind", 3, &int, false), field("code", 4, &int, false),
+                           field("lane", 5, &int, false),
+                           field("when", 6, &json!({"kind": "datetime"}), false),
+                           field("number", 7, &json!({"kind": "string", "max": 32}), true),
+                           field("s", 8, &json!({"kind": "string"}), false), owner, tag],
+                "constraints": [{"kind": "unique", "name": "code_kind", "fields": ["code", "kind"],
+                                 "message": "M"}]}],
+            "rules": [{"name": "by_k", "model": "t:card", "roles": ["t:user"],
+                       "filter": ["k", "=", 1], "ops": {"read": true}}]
+        });
+        let manifests: Vec<Manifest> =
+            vec![serde_json::from_value(manifest).unwrap_or_else(|e| panic!("{e}"))];
+        Registry::load(&manifests, &Catalog::default()).unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    #[test]
+    fn a_grouping_has_an_index_path_only_where_a_planned_index_leads_with_its_columns() {
+        let reg = carded();
+        let m = reg.model("t:card").unwrap_or_else(|| panic!("model"));
+        let by = |names: &[&str]| {
+            let columns: Vec<Ident> = names
+                .iter()
+                .map(|n| {
+                    m.field(n)
+                        .and_then(super::super::Field::column)
+                        .cloned()
+                        .or_else(|| Ident::new(n).ok())
+                        .unwrap_or_else(|| panic!("{n}"))
+                })
+                .collect();
+            m.groups_by_index(&columns)
+        };
+        // The order's index leads with `when`; the rule's list index; the primary key; a ref's and
+        // an `index` field's `(column)`; the unique constraint's two fields, in either order.
+        for led in [
+            &["when"][..],
+            &["when", "number"],
+            &["number", "when"],
+            &["k"],
+            &["k", "when"],
+            &["when", "k"],
+            &["id"],
+            &["owner"],
+            &["tag"],
+            &["code", "kind"],
+            &["kind", "code"],
+            &["code"],
+            &[],
+        ] {
+            assert!(by(led), "{led:?}");
+        }
+        // A column no index leads; one behind the lead (`number`, `kind`); a set wider than the
+        // single-column indexes; a set the unique index holds only in part with another column;
+        // a term twice counts once.
+        for unled in [
+            &["x"][..],
+            &["s"],
+            &["number"],
+            &["kind"],
+            &["owner", "tag"],
+            &["code", "x"],
+            &["k", "number"],
+            &["lane"],
+            &["x", "x"],
+        ] {
+            assert!(!by(unled), "{unled:?}");
+        }
+        assert!(by(&["k", "k"]), "a term twice is the set of one");
+    }
 }
