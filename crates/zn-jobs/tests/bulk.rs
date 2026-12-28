@@ -140,7 +140,7 @@ async fn bulk_pages_commit_one_by_one() -> common::Result {
     );
     let (state, attempts, error) = row(t.db(), T1, id).await?;
     assert_eq!((state.as_str(), attempts), ("ready", 1));
-    assert_eq!(error.as_deref(), Some("page 3 failed"));
+    assert_eq!(error.as_deref(), Some("ZN-J703: page 3 failed"));
     Ok(())
 }
 

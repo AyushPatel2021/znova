@@ -1250,11 +1250,14 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       the page, the rows inserted at their round or a joiner's round moved up, never a root's, the cursor patched
       in place in the same statement); the re-walk's escapee page (the job's rows of an older round of the
       generation, deleted in pages over the round index, the cursor's count patched); the fence's start
-      (`fence_xid` the snapshot's `xmax`, only from `walking`); the phase move (into `checking` unless another job
-      of the tenant is in the phase or an older job waits in `fencing` with its queue job live, which it then
-      waits behind, `ahead`); the clean-up pages of the work rows, then of the value rows (the first N of the
-      job by `(tenant_id, job, model, id)`; also run in `fencing` before the phase move, the amendment of step
-      6's design); the job row's deletion once its rows are gone (refused or done only); and a plain state move.
+      (`fence_xid` the page transaction's own id, only from `walking`: every transaction that held an id
+      before it holds a smaller one; not the snapshot's `xmax`, the last completed id plus one, which a running
+      transaction may hold: a writer's open id equal to it passed the fence at once in the test); the phase move
+      (into `checking` unless another job of the tenant is in the phase or an older job waits in `fencing` with
+      its queue job live, which it then waits behind, `ahead`); the clean-up pages of the work rows, then of the
+      value rows (the first N of the job by `(tenant_id, job, model, id)`; also run in `fencing` before the phase
+      move, the amendment of step 6's design); the job row's deletion once its rows are gone (refused or done
+      only); and a plain state move.
       Per record 0; per page bounded by the edges of the schema; nothing in a per-record loop.
     - *The route's read* (`Tx::cascade_status`, `cascade/route.rs`): one statement, the job only when the caller
       started it (anything else reads as no job), with the job it waits behind, whether the caller started that

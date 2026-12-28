@@ -183,10 +183,13 @@ const ESCAPE: &str = "WITH e AS (SELECT w.model, w.id FROM zn_cascade_work AS w 
      WHERE j.tenant_id = $1::int8 AND j.id = $2::int8 RETURNING 1) \
      SELECT n.gone FROM n";
 
-/// The fence's start, in a page after the last membership commit (its snapshot follows it): the
-/// next id to be assigned is stored, and the job waits until every transaction below it ended.
+/// The fence's start, in a page after the last membership commit: the page transaction's own id
+/// is stored (taken here if the page has none yet), and the job waits until every transaction
+/// below it ended: every transaction that held an id before it holds a smaller one. Never the
+/// snapshot's `xmax`: that is the last completed id plus one, which a transaction still running
+/// may hold (measured: a writer's open id equal to it passed the fence at once).
 const FENCE: &str = "UPDATE zn_cascade SET \
-     fence_xid = pg_snapshot_xmax(pg_current_snapshot())::text::int8, state = 'fencing', \
+     fence_xid = pg_current_xact_id()::text::int8, state = 'fencing', \
      cursor = $3::jsonb, updated_at = now() \
      WHERE tenant_id = $1::int8 AND id = $2::int8 AND state = 'walking' RETURNING fence_xid";
 
@@ -322,8 +325,8 @@ impl Tx {
         self.gone(st, "an escapee page").await
     }
 
-    /// Starts the fence of a `walking` job ([`FENCE`]): stores the next id Postgres will assign
-    /// and moves it to `fencing` with `cursor`. The id stored, or `None` when the job was not
+    /// Starts the fence of a `walking` job ([`FENCE`]): stores the transaction's own id and
+    /// moves it to `fencing` with `cursor`. The id stored, or `None` when the job was not
     /// `walking`.
     ///
     /// # Errors

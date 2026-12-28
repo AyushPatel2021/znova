@@ -642,31 +642,39 @@ async fn walk_reads_levels_by_the_round_index() -> Result {
         int(&owner, "SELECT max(round) FROM zn_cascade_work").await?,
         1000
     );
-    owner.batch_execute("ANALYZE zn_cascade_work;").await?;
-    // The deepest level's statement reads its sources by the round index, a few buffers whatever
-    // the job's 1,001 rows.
+    // Vacuumed, so the index-only read visits no heap page (as autovacuum leaves a settled table).
+    owner
+        .batch_execute("VACUUM ANALYZE zn_cascade_work")
+        .await?;
+    // A level's statement reads its sources by the round index: the deepest level of the job's
+    // 1,001 rows costs what the first one does, no row of another level read.
     let c = raw(t.app_url(), 1).await?;
-    let source = 1000_i64;
-    let sql = format!(
-        "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT w.id FROM zn_cascade_work AS w \
-         WHERE w.tenant_id = 1 AND w.job = {job} AND w.round = {source} AND w.model = 'zt_task' \
-         ORDER BY w.id LIMIT 100"
-    );
-    let plan: Vec<String> = c
-        .query(&sql, &[])
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect();
-    let text = plan.join("\n");
-    assert!(text.contains("zn_cascade_work__round__ix"), "{text}");
-    let buffers: u64 = plan
-        .iter()
-        .filter_map(|l| l.trim_start().strip_prefix("Buffers: shared hit="))
-        .filter_map(|n| n.split_whitespace().next()?.parse().ok())
-        .max()
-        .unwrap_or(0);
-    assert!(buffers <= 4, "{text}");
+    let mut read = Vec::new();
+    for source in [1_i64, 1000] {
+        let sql = format!(
+            "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT w.id FROM zn_cascade_work AS w \
+             WHERE w.tenant_id = 1 AND w.job = {job} AND w.round = {source} \
+             AND w.model = 'zt_task' ORDER BY w.id LIMIT 100"
+        );
+        let plan: Vec<String> = c
+            .query(&sql, &[])
+            .await?
+            .iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect();
+        let text = plan.join("\n");
+        assert!(text.contains("zn_cascade_work__round__ix"), "{text}");
+        assert!(text.contains("Heap Fetches: 0"), "{text}");
+        let buffers: u64 = plan
+            .iter()
+            .filter_map(|l| l.trim_start().strip_prefix("Buffers: shared hit="))
+            .find_map(|n| n.split_whitespace().next()?.parse().ok())
+            .unwrap_or(0);
+        // The top node's count, the whole execution (the planning's own count comes after it).
+        assert!(buffers <= 8, "{text}");
+        read.push(buffers);
+    }
+    assert!(read[1] <= read[0] + 1, "level 1,000 read {read:?}");
     Ok(())
 }
 
