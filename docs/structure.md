@@ -1506,9 +1506,11 @@ by runs", 5 *One branch per rule*);
 ZN_GROUP_SCAN_ROWS 2000 (0..1000000; a
 group of a grouping no index leads with is
 read by the page's one partitioned scan while
-its count is at most this, by its own lateral
-above it; 0 reads every group by its lateral;
-out of range ZN-H733 inside ZN-H430;
+its count is at most this; above it, walked
+along the records' order when an index holds
+it whole (#881), else by its own lateral; 0
+walks (or reads by its lateral) every group
+first; out of range ZN-H733 inside ZN-H430;
 decisions 5 *A view's grouping*);
 writes, decisions 8 "Waves":
 ZN_LOCK_CAP 10000 (1 to 1000000; also cuts
