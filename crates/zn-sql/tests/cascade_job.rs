@@ -25,7 +25,7 @@ use serde_json::json;
 use tokio_postgres::{Client, NoTls};
 use zn_sql::cascade::{
     After, Ahead, Clean, Cursor, JobState, MAX_CURSOR_OCTETS, PhaseMove, Phased, Reach, Refusal,
-    Start, Walk, WalkEdge, printed_octets,
+    Start, Started, Walk, WalkEdge, printed_octets,
 };
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
@@ -161,9 +161,12 @@ async fn start(db: &Db, tenant: i64, model: &str, roots: &[i64]) -> Result<i64> 
                 expected: &expected,
             },
             max_attempts: 3,
+            live: 8,
         })
-        .await?
-        .ok_or("the gate passes")?;
+        .await?;
+    let Started::Job(job) = job else {
+        return Err(format!("the gate passes: {job:?}").into());
+    };
     tx.commit().await?;
     Ok(job)
 }
@@ -429,6 +432,7 @@ async fn start_writes_job_roots_and_queue_row() -> Result {
             expected: &expected,
         },
         max_attempts: 3,
+        live: 8,
     }))
     .await;
     Budget {
@@ -436,7 +440,9 @@ async fn start_writes_job_roots_and_queue_row() -> Result {
         round_trips: 1,
     }
     .check("the start", sent)?;
-    let job = job?.ok_or("started")?;
+    let Started::Job(job) = job? else {
+        return Err("started".into());
+    };
     tx.commit().await?;
     assert_eq!(
         work(&owner, 1, job).await?,
@@ -491,7 +497,7 @@ async fn try_start(
     db: &Db,
     roots: &[i64],
     expected: &[String],
-) -> Result<(zn_sql::Tx, std::result::Result<Option<i64>, DbError>)> {
+) -> Result<(zn_sql::Tx, std::result::Result<Started, DbError>)> {
     let tables = strings(&["zt_project", "zt_task"]);
     let model = ident("zt_project");
     let tx = db.begin(TenantId(1)).await?;
@@ -507,6 +513,7 @@ async fn try_start(
                 expected,
             },
             max_attempts: 3,
+            live: 8,
         })
         .await;
     Ok((tx, got))
@@ -516,7 +523,7 @@ async fn try_start(
 async fn start_gate_refused_writes_nothing() -> Result {
     let (_t, owner, db) = migrated(2).await?;
     let (tx, got) = try_start(&db, &[1], &strings(&EXPECTED[..1])).await?;
-    assert_eq!(got?, None, "the gate failed");
+    assert_eq!(got?, Started::Gate, "the gate failed");
     tx.commit().await?;
     for table in ["zn_cascade", "zn_cascade_work", "zn_job"] {
         assert_eq!(
@@ -535,7 +542,7 @@ async fn start_gate_refused_writes_nothing() -> Result {
         Some(DbError::LockCapSetting { asked: 3, max: 2 })
     );
     let (tx, got) = try_start(&db, &[1, 2, 1, 2], &all).await?;
-    assert!(got?.is_some(), "repeats count once");
+    assert!(matches!(got?, Started::Job(_)), "repeats count once");
     tx.rollback().await?;
     Ok(())
 }
@@ -1622,4 +1629,93 @@ async fn phase_move_refuses_dead_jobs_before_no_return() -> Result {
         "refused once nothing holds it"
     );
     Ok(())
+}
+
+// ── the live delete jobs a tenant may hold (#833 step 5b) ──
+
+/// A start of tenant 1 on project 1 allowing `live` live jobs, committed; what it did.
+async fn start_capped(db: &Db, live: u32) -> Result<Started> {
+    let tables = strings(&["zt_project", "zt_task"]);
+    let expected = strings(&EXPECTED);
+    let model = ident("zt_project");
+    let tx = db.begin(TenantId(1)).await?;
+    let (got, sent) = measure(tx.cascade_start(&Start {
+        model: &model,
+        roots: &[1],
+        starter: Some(5),
+        edges: &[7; 32],
+        reach: Reach {
+            schema: "public",
+            tables: &tables,
+            expected: &expected,
+        },
+        max_attempts: 3,
+        live,
+    }))
+    .await;
+    one("the start", sent)?;
+    tx.commit().await?;
+    Ok(got?)
+}
+
+/// `ZN_CASCADE_LIVE_JOBS`: a tenant holding that many live delete jobs starts none more, in the
+/// start's own statement, and writes nothing; jobs no longer live (refused, done) and another
+/// tenant's do not count. A failed gate answers as such whatever the count; a cap of 0 is refused
+/// before anything is sent.
+#[tokio::test]
+async fn start_refused_at_the_live_job_cap() -> Result {
+    let (_t, owner, db) = migrated(100).await?;
+    owner
+        .batch_execute("INSERT INTO zt_project VALUES (1, 1);")
+        .await?;
+    let first = start_capped(&db, 2).await?;
+    assert!(matches!(first, Started::Job(_)), "{first:?}");
+    assert!(matches!(start_capped(&db, 2).await?, Started::Job(_)));
+    assert_eq!(start_capped(&db, 2).await?, Started::Full, "two live");
+    assert_eq!(written(&owner).await?, (2, 2, 2), "nothing written");
+    assert!(matches!(start_capped(&db, 3).await?, Started::Job(_)));
+    // Jobs no longer live free their places; another tenant's never took one.
+    owner
+        .batch_execute(
+            "UPDATE zn_cascade SET state = 'refused' WHERE id = (SELECT min(id) FROM zn_cascade); \
+             UPDATE zn_cascade SET state = 'done' WHERE id = (SELECT max(id) FROM zn_cascade);",
+        )
+        .await?;
+    job_in(&owner, 2, "walking", 0, Some("ready")).await?;
+    assert!(matches!(start_capped(&db, 2).await?, Started::Job(_)));
+    assert_eq!(start_capped(&db, 2).await?, Started::Full);
+    // A failed gate answers as such, full or not.
+    let (tx, got) = try_start(&db, &[1], &strings(&EXPECTED[..1])).await?;
+    assert_eq!(got?, Started::Gate);
+    tx.rollback().await?;
+    // No live job allowed at all: refused before anything is sent.
+    let tx = db.begin(TenantId(1)).await?;
+    let model = ident("zt_project");
+    let (tables, expected) = (strings(&["zt_project", "zt_task"]), strings(&EXPECTED));
+    let (got, sent) = measure(tx.cascade_start(&Start {
+        model: &model,
+        roots: &[1],
+        starter: Some(5),
+        edges: &[7; 32],
+        reach: Reach {
+            schema: "public",
+            tables: &tables,
+            expected: &expected,
+        },
+        max_attempts: 3,
+        live: 0,
+    }))
+    .await;
+    assert_eq!(sent.statements, 0);
+    assert!(got.is_err());
+    Ok(())
+}
+
+/// The delete jobs, work rows and queue jobs of every tenant, read by the owner.
+async fn written(owner: &Client) -> Result<(i64, i64, i64)> {
+    Ok((
+        int(owner, "SELECT count(*) FROM zn_cascade").await?,
+        int(owner, "SELECT count(*) FROM zn_cascade_work").await?,
+        int(owner, "SELECT count(*) FROM zn_job").await?,
+    ))
 }
