@@ -175,10 +175,15 @@ pub enum DbError {
     /// connection was lost mid-transaction); nothing of it was committed. A connection lost at the
     /// `COMMIT` itself is [`DbError::CommitUnknown`] instead.
     Ended(String),
-    /// `ZN-S321` with SQLSTATE `55P03`: a read (point or range lane) waited past its `lock_timeout`.
-    /// Reads take only `AccessShareLock`, so this means a schema change holds the table, never that
+    /// `ZN-S321`: a read (point or range lane) waited past its `lock_timeout` (`sqlstate`
+    /// [`LOCK_NOT_AVAILABLE`]) or lost a deadlock while it waited ([`DEADLOCK_DETECTED`]). Reads
+    /// take only `AccessShareLock`, so this means a schema change holds the table, never that
     /// another change holds a record.
-    ReadLocked { lane: Lane, message: String },
+    ReadLocked {
+        lane: Lane,
+        sqlstate: &'static str,
+        message: String,
+    },
     /// `ZN-S329`: the connection was lost, or the server ended the session, after `COMMIT` was sent
     /// and before its answer came: the transaction may have committed (a session terminated while
     /// it waited for a synchronous standby has committed locally) or not. Read before repeating it.
@@ -300,7 +305,7 @@ impl DbError {
     pub fn sqlstate(&self) -> Option<&str> {
         match self {
             Self::Query { sqlstate, .. } => sqlstate.as_deref(),
-            Self::ReadLocked { .. } => Some(LOCK_NOT_AVAILABLE),
+            Self::ReadLocked { sqlstate, .. } => Some(sqlstate),
             Self::Verdict { verdict, .. } => Some(verdict.sqlstate()),
             Self::LockCap { .. } => Some(LOCK_CAP_STATE),
             Self::Series { .. } => Some(crate::sequence::SERIES_STATE),
@@ -311,8 +316,9 @@ impl DbError {
     }
 
     /// How soon a retry may get past this error, for every channel's answer (`Retry-After`): every
-    /// connection busy, a lock wait and a delete's walk that did not settle 1 s, a statement past
-    /// its bound 2 s; `None` for anything a quick retry does not fix.
+    /// connection busy, a lock wait, a transaction lost to another (a deadlock `40P01` or a
+    /// serialization failure `40001`, #762) and a delete's walk that did not settle 1 s, a statement
+    /// past its bound 2 s; `None` for anything a quick retry does not fix.
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
@@ -322,7 +328,9 @@ impl DbError {
             | Self::Unsettled { .. }
             | Self::AggregateBusy { .. } => Some(Duration::from_secs(1)),
             _ => match self.sqlstate() {
-                Some(LOCK_NOT_AVAILABLE) => Some(Duration::from_secs(1)),
+                Some(LOCK_NOT_AVAILABLE | DEADLOCK_DETECTED | SERIALIZATION_FAILURE) => {
+                    Some(Duration::from_secs(1))
+                }
                 Some(QUERY_CANCELED) => Some(Duration::from_secs(2)),
                 _ => None,
             },
@@ -330,10 +338,15 @@ impl DbError {
     }
 }
 
-/// `lock_not_available`: a lock wait ran past `lock_timeout`.
-const LOCK_NOT_AVAILABLE: &str = "55P03";
-/// `query_canceled`: a statement ran past `statement_timeout`.
-const QUERY_CANCELED: &str = "57014";
+/// SQLSTATE `lock_not_available`: a lock wait ran past `lock_timeout`.
+pub const LOCK_NOT_AVAILABLE: &str = "55P03";
+/// SQLSTATE `deadlock_detected`: the transaction was chosen to end a deadlock and rolled back (#762).
+pub const DEADLOCK_DETECTED: &str = "40P01";
+/// SQLSTATE `serialization_failure`: the transaction lost a serialization conflict and rolled
+/// back (#762).
+pub const SERIALIZATION_FAILURE: &str = "40001";
+/// SQLSTATE `query_canceled`: a statement ran past `statement_timeout`.
+pub const QUERY_CANCELED: &str = "57014";
 
 impl DbError {
     /// The text of the migration lock errors ([`DbError::MigrationLockBusy`],
@@ -361,6 +374,22 @@ impl DbError {
             ),
             _ => Ok(()),
         }
+    }
+
+    /// [`DbError::ReadLocked`]'s text, with the SQLSTATE it saw.
+    fn fmt_read_locked(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self::ReadLocked {
+            lane,
+            sqlstate,
+            message,
+        } = self
+        else {
+            return Ok(());
+        };
+        write!(
+            f,
+            "statement failed ({sqlstate}) on a {lane}: {message} (a schema change holds the table)"
+        )
     }
 }
 
@@ -460,10 +489,7 @@ impl fmt::Display for DbError {
                  or later"
             ),
             Self::Ended(m) => write!(f, "the transaction was ended: {m}"),
-            Self::ReadLocked { lane, message } => write!(
-                f,
-                "statement failed (55P03) on a {lane}: {message} (a schema change holds the table)"
-            ),
+            Self::ReadLocked { .. } => self.fmt_read_locked(f),
             Self::CommitUnknown(m) => write!(
                 f,
                 "the connection was lost before the commit was answered, so it may or may not have \
@@ -793,6 +819,7 @@ mod tests {
             },
             DbError::ReadLocked {
                 lane: Lane::Range,
+                sqlstate: LOCK_NOT_AVAILABLE,
                 message: "canceling statement due to lock timeout".into(),
             },
         ];
@@ -805,6 +832,14 @@ mod tests {
             Some(Some("55P03")),
             "retries see it as a lock timeout"
         );
+        // A read that lost a deadlock says so, in its text too.
+        let lost = DbError::ReadLocked {
+            lane: Lane::Point,
+            sqlstate: DEADLOCK_DETECTED,
+            message: "deadlock detected".into(),
+        };
+        assert_eq!(lost.sqlstate(), Some("40P01"));
+        assert!(lost.to_string().contains("(40P01)"), "{lost}");
         let secs = |e: &DbError| e.retry_after().map(|d| d.as_secs());
         let failed = |s: &str| DbError::Query {
             sqlstate: Some(s.to_owned()),
@@ -813,6 +848,9 @@ mod tests {
         };
         assert_eq!(secs(&failed("57014")), Some(2));
         assert_eq!(secs(&failed("55P03")), Some(1));
+        // A transaction lost to another is retried like a lock wait (#762).
+        assert_eq!(secs(&failed("40P01")), Some(1));
+        assert_eq!(secs(&failed("40001")), Some(1));
         assert_eq!(all.last().and_then(secs), Some(1));
         assert_eq!(
             secs(&DbError::Busy {

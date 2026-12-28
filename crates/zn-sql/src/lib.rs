@@ -41,7 +41,10 @@ pub use db::{
     CommitWatch, Db, DbConfig, Lane, LaneStat, LaneStats, Limits, Opening, PoolRole, Row, Tx, TxId,
     Waits, block_on,
 };
-pub use error::{DbError, RenderError, TlsError};
+pub use error::{
+    DEADLOCK_DETECTED, DbError, LOCK_NOT_AVAILABLE, QUERY_CANCELED, RenderError,
+    SERIALIZATION_FAILURE, TlsError,
+};
 pub use ident::{Ident, IdentError};
 pub use keyset::keyset;
 pub use render::{TENANT_POLICY_EXPR, TENANT_SETTING};

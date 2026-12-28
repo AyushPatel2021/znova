@@ -17825,8 +17825,11 @@ on the same events and run through the same job kinds and the same access path.
   7.11 PV1a), so the read sees defaults and computes. Trigger ops are applied in (model, id) order, like every lock
   the write path takes (section 8 "Waves", *Locks*), so two writes firing triggers on overlapping rows queue rather
   than deadlock. A lock not granted within `ZN_DB_LOCK_TIMEOUT_MS` (`55P03`) answers `409 ZN-H454` with
-  `Retry-After`, as any write does; a lost deadlock (`40P01`) and a serialization failure (`40001`), which the write
-  path does not map yet, answer the same `409 ZN-H454` (the build PR maps them there), and the write's normal retry
+  `Retry-After`, as any write does; a lost deadlock (`40P01`) and a serialization failure (`40001`) answer the same
+  `409 ZN-H454` with `Retry-After: 1` (as built, #762: `ApiError::db`, also for a credential write through
+  `auth_error`, where a lock wait or a lost deadlock, the audit append's included, arrives as
+  `AuthError::Database`; its `Audit(Append)` arm only ever sees the append's shape error and stays as a defence;
+  the transaction was rolled back, so nothing was saved), and the write's normal retry
   rule applies: a client retries after `Retry-After`, with its `Idempotency-Key` when it sent one (section 3
   "Request keys"); in a job they are transient and retry.
 - **Recursion and loops, in the transaction.** A commit trigger's ops may fire commit triggers again: each level is
@@ -25960,10 +25963,12 @@ measurement asks for one).
   migrations all sleep `Retry::wait`: the backoff delay with equal jitter (half fixed, half random).
   **Answers** (`zn_server::error::ApiError::db`, the one mapping for the record API, actions and every
   channel built on them): `57014` `503 ZN-H453` `Retry-After: 2` with the fix to narrow the request or
-  use the capped count; `55P03` on a writer `409 ZN-H454` `Retry-After: 1` (another change holds the
-  record); `55P03` on a reader or scanner (`DbError::ReadLocked`: a read takes no row lock, so a schema
-  change holds its table) and `ZN-S327` `503 ZN-H452` `Retry-After: 1` (busy, not a conflict over a
-  record); the transaction ended by the server (`25P03`, `25P04`, `57P01`-`57P03`, the connection
+  use the capped count; `55P03` on a writer, and a transaction lost to another (a deadlock `40P01` or a
+  serialization failure `40001`, rolled back; #762), `409 ZN-H454` `Retry-After: 1` (another change holds the
+  record); `55P03` or `40P01` on a reader or scanner (`DbError::ReadLocked`, which keeps the SQLSTATE it saw for its
+  text, its log line and retries: a read takes no row lock, so a
+  schema change holds its table; 7.14's mapping is for writes) and `ZN-S327` `503 ZN-H452` `Retry-After: 1`
+  (busy, not a conflict over a record); the transaction ended by the server (`25P03`, `25P04`, `57P01`-`57P03`, the connection
   lost inside it or at `ROLLBACK`: `DbError::Ended`, `ZN-S320`, nothing committed) `503 ZN-H419` like
   the request deadline. **A lost `COMMIT`** (the connection closed, a fatal answer or a terminated
   session after `COMMIT` was sent and before its answer) is `DbError::CommitUnknown`, `ZN-S329`,
@@ -25974,7 +25979,8 @@ measurement asks for one).
   `Idempotency-Key` repeats with it and resolves exactly (section 3 "Request keys"); one sent without
   reads first. `Tx::commit` runs the `COMMIT` in a task of its own, so a request cut off by its deadline (or any cancelled caller) never cuts it short: it runs to its answer, the connection goes back to the lane and the outcome is logged; the deadline middleware runs each request under a `CommitWatch`, and a request past its deadline after its `COMMIT` was sent answers `503 ZN-H455`, not `ZN-H419`. A `COMMIT`
   the server refuses on a healthy session (a deferred constraint, `40001`) is passed on as `ZN-S321`
-  and the connection goes back to the lane. A `BEGIN` that meets a dead idle connection drops it
+  and the connection goes back to the lane, counted by its lane like any statement's (a lock timeout or a
+  deadlock at `COMMIT`, #762). A `BEGIN` that meets a dead idle connection drops it
   first, so its place is free for the new one even on a full lane. The wait comes from one place,
   `DbError::retry_after`, which `ApiError::db` copies into its `Retry-After` and the sign-in routes of zn-auth
   (their own `503 ZN-A512`) use for their `Retry-After` too. The answer never names a tenant or a statement; the log line carries the
@@ -25982,8 +25988,9 @@ measurement asks for one).
   request runs in a span with its declared path). **Metrics** (rule 20): `Db::lanes` gives per lane
   the size, connections in use, connections open (`open`: on a leased lane those open or opening,
   the census; on the readers those the server has not closed), waits and their total
-  (`lane_wait_seconds`), refusals, statement and lock timeouts (`statement_timeouts_total`) and
-  reopens; the lane is their only label (never the
+  (`lane_wait_seconds`), refusals, statement and lock timeouts (`statement_timeouts_total`), deadlocks
+  lost (`zn_db_deadlocks_total`, `40P01` only, a read's counted before it is mapped to a lock wait; #762)
+  and reopens; the lane is their only label (never the
   tenant, never the route: per-route numbers come from the error counters of the observability work,
   which also brings the exporter).
   **Connections per process** (owner question 3, accepted 2026-12-02 on the lead's recommendation): 2
@@ -26812,26 +26819,14 @@ measurement asks for one).
     10's rules (a release binary with its checksum pinned, as cargo-deny is, the 7-day cooldown, a row in
     `DEPENDENCIES.md`) when the shard measurements above ask for it.
 - **Lessons a script could catch** (RO6, #348; a draft list, 2026-12-28). A lesson that repeats becomes a gate
-  (CLAUDE.md "Routines"). These recorded lessons have no gate yet and a script could catch them. Each one that is
+  (CLAUDE.md "Routines"). These recorded lessons had no gate and a script could catch them. Each one that is
   built goes in `tools/guard.sh`, `tools/check_repo.py` or `tools/hooks/pre_bash.py` with a self-test, and moves
   to the RO6 row of `docs/status.md`. Lessons that need judgement (a design traced through the gates, a check of
-  every caller of a refused route) stay with the reviews. Built and moved out: a module's dist changed without a
-  version raise, two branches taking one migration number and debug output left in a test (`check_repo.py`,
-  `docs/structure.md` section 8 "Lessons as gates"), and a builder commit whose subject ends in `(#N)` (`guard.sh`
-  rule 8).
-  - *A `gh` command that cannot work here.* `gh pr edit` and `gh issue view` without `--json` fail on the Projects
-    classic GraphQL field (`gh issue view N --json title,body,comments` works), and `gh api` takes no `-R` (the
-    repository goes in the endpoint path). Each of these made a loop or a monitor spin on an error. Gate:
-    `pre_bash.py` refuses `gh pr edit`, `gh issue view` without `--json` and `gh api -R`, and names the call to use
-    instead; its self-test's allowed cases (`gh issue view 7`, `gh pr edit 3 --body-file=...`) change with it.
-  - *A piped test run cut short.* `cargo test ... | head -N` stops the run at line N and exits 0. The pipe check
-    (`check_unchecked_pipes`) covers scripts, not an agent's own shell. Gate: `pre_bash.py` refuses `cargo test`,
-    `pnpm test` or `node --test` piped into `head`, `grep -q` or `grep -m` (a plain `grep` or `tail` reads the
-    whole run).
-  - *A shared Cargo target directory.* One `CARGO_TARGET_DIR` across worktrees mixed the workspace crates of
-    different branches, and a build went falsely green. Gate: `pre_bash.py` refuses a `CARGO_TARGET_DIR` shared
-    across worktrees (the same path whichever worktree runs it, such as `/tmp/target`); a directory of the
-    worktree's own, inside it or outside, passes.
+  every caller of a refused route) stay with the reviews. All seven are built and moved out: a module's dist
+  changed without a version raise, two branches taking one migration number and debug output left in a test
+  (`check_repo.py`, `docs/structure.md` section 8 "Lessons as gates"), a builder commit whose subject ends in `(#N)`
+  (`guard.sh` rule 8), and a `gh` command that cannot work here, a piped test run cut short and a shared Cargo target
+  directory (`pre_bash.py`, its bullet in `docs/structure.md` section 8).
 
 ## 10. Dependencies and supply chain
 
