@@ -111,8 +111,8 @@ impl IdRun {
 /// (1 GiB less two bytes, `PQ_LARGE_MESSAGE_LIMIT`) and drops the connection instead, so a page
 /// above this is refused before anything is sent (`ZN-S319`), whatever each array's own size. 64
 /// bytes are kept for the message's own head (its length, the portal and statement names, the
-/// counts and the result formats). A hard limit of the server mirrored as a constant, like
-/// [`crate::render::MAX_PARAMS`], not a protection setting.
+/// counts and the result formats: 14 bytes as sent today). A hard limit of the server mirrored as
+/// a constant, like [`crate::render::MAX_PARAMS`], not a protection setting.
 pub const MAX_PAGE_BYTES: usize = 1_073_741_823 - 1 - 64;
 
 impl crate::Tx {

@@ -494,20 +494,19 @@ impl std::fmt::Write for Escaped<'_> {
 }
 
 /// The bytes `params` take in a `Bind` message: per parameter its format code (2) and length word
-/// (4), then its value as sent, a NULL none. Text-like values count their text, and a numeric's
-/// at most its text and 8, so the count never falls below what is sent.
+/// (4), then its value as sent, a NULL none. Every parameter goes out in the text format
+/// ([`crate::param::Bound`]), so a value counts its text form's bytes ([`crate::param::text`]): the
+/// count is what is sent, never less. A text-like value counts its own text, without a copy.
 pub(crate) fn bind_bytes(params: &[Option<Value>]) -> usize {
     params
         .iter()
         .map(|p| {
             6 + match p {
                 None => 0,
-                Some(Value::Bool(_)) => 1,
-                Some(Value::Date(_)) => 4,
-                Some(Value::Int(_) | Value::Float(_) | Value::Timestamp(_)) => 8,
-                Some(Value::Text(t)) => t.len(),
-                Some(Value::Decimal(d)) => d.len() + 8,
-                Some(Value::Json(j)) => 1 + j.to_string().len(),
+                Some(Value::Text(s) | Value::Decimal(s) | Value::Date(s) | Value::Timestamp(s)) => {
+                    s.len()
+                }
+                Some(v) => crate::param::text(v).len(),
             }
         })
         .fold(0, usize::saturating_add)

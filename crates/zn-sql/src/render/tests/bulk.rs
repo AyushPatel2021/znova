@@ -412,8 +412,8 @@ fn a_page_whose_parameters_pass_one_message_is_refused_whatever_each_array() {
     let q = page(vec![wide(600)]);
     let sent = bulk_insert(&q).unwrap();
     let total = bytes(&sent.params);
-    // The tenant (6 + 8) and the two arrays, each `{"x..x"}` (6 + 604).
-    assert_eq!(total, 14 + 2 * 610);
+    // The tenant `7` as text (6 + 1) and the two arrays, each `{"x..x"}` (6 + 604).
+    assert_eq!(total, 7 + 2 * 610);
     assert!(sent.params.iter().all(|p| match p {
         Some(Value::Text(t)) => t.len() < 1_000,
         _ => true,
@@ -437,23 +437,67 @@ fn a_page_whose_parameters_pass_one_message_is_refused_whatever_each_array() {
 }
 
 #[test]
-fn a_parameter_counts_its_format_code_length_word_and_value() {
+fn a_parameter_counts_its_format_code_length_word_and_text_form() {
     let bytes = super::super::bulk::bind_bytes;
     let one = |v: Option<Value>| bytes(&[v]);
+    // Every parameter is sent in the text format: its text form's bytes, never a binary width.
     assert_eq!(one(None), 6);
-    assert_eq!(one(Some(Value::Bool(true))), 7);
-    assert_eq!(one(Some(Value::Int(1))), 14);
-    assert_eq!(one(Some(Value::Float(1.5))), 14);
-    assert_eq!(one(Some(Value::Date("2026-12-29".into()))), 10);
+    assert_eq!(one(Some(Value::Bool(true))), 6 + 4);
+    assert_eq!(one(Some(Value::Bool(false))), 6 + 5);
+    assert_eq!(one(Some(Value::Int(1))), 6 + 1);
+    assert_eq!(one(Some(Value::Int(i64::MIN))), 6 + 20);
+    assert_eq!(one(Some(Value::Float(1.5))), 6 + 3);
+    assert_eq!(one(Some(Value::Float(f64::NEG_INFINITY))), 6 + 9);
+    // The largest float8 is 309 digits as text, not 8 bytes.
+    assert_eq!(one(Some(Value::Float(f64::MAX))), 6 + 309);
+    assert_eq!(one(Some(Value::Date("2026-12-29".into()))), 6 + 10);
     assert_eq!(
-        one(Some(Value::Timestamp("2026-12-29T00:00:00Z".into()))),
-        14
+        one(Some(Value::Timestamp(
+            "2026-12-29T00:00:00.123456+05:30".into()
+        ))),
+        6 + 32
     );
-    assert_eq!(one(Some(Value::Text("abc".into()))), 9);
-    assert_eq!(one(Some(Value::Decimal("-12.34".into()))), 6 + 6 + 8);
-    assert_eq!(one(Some(Value::Json(serde_json::json!([1])))), 6 + 1 + 3);
-    assert_eq!(bytes(&[None, Some(Value::Int(1))]), 20);
+    assert_eq!(one(Some(Value::Text("abc".into()))), 6 + 3);
+    assert_eq!(one(Some(Value::Decimal("-12.34".into()))), 6 + 6);
+    assert_eq!(one(Some(Value::Json(serde_json::json!({"a": [1]})))), 6 + 9);
+    assert_eq!(bytes(&[None, Some(Value::Int(1))]), 13);
     assert_eq!(bytes(&[]), 0);
+}
+
+#[test]
+fn a_page_counts_its_scalars_as_text_near_the_bound() {
+    let within = super::super::bulk::bulk_insert_within;
+    let bytes = super::super::bulk::bind_bytes;
+    // A 19-digit tenant and runs sink offset: each is 19 bytes as sent, not an int8's 8.
+    let tenant = TenantId(i64::MAX);
+    let mut m = orders(1);
+    m.insert.tenant = tenant;
+    m.runs = Some(RunsInto {
+        table: id("generated_ids"),
+        keys: Vec::new(),
+        first_item: i64::MAX,
+    });
+    let q = Bulk {
+        tenant,
+        models: vec![m],
+    };
+    let sent = bulk_insert(&q).unwrap();
+    let total = bytes(&sent.params);
+    let scalars: usize = sent
+        .params
+        .iter()
+        .filter(|p| matches!(p, Some(Value::Int(_))))
+        .map(|p| bytes(std::slice::from_ref(p)))
+        .sum();
+    assert_eq!(scalars, 2 * (6 + 19), "the tenant and the sink's offset");
+    assert_eq!(within(&q, total).unwrap(), sent, "at the bound");
+    assert_eq!(
+        within(&q, total - 1).unwrap_err(),
+        RenderError::PageTooLarge {
+            bytes: total,
+            max: total - 1
+        }
+    );
 }
 
 #[test]

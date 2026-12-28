@@ -26307,8 +26307,8 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   positions not one per row, the parent column also written, another tenant, `returning` given, a runs sink column
   that is not a name), `ZN-S319` (a page's parameters above what one message carries, `MAX_PAGE_BYTES`: Postgres
   reads no message above 1 GiB less two bytes and drops the connection, so one running total over every array of
-  every model, with each length word and format code, is checked whatever each array's size; a hard limit mirrored
-  like `MAX_PARAMS`), and the write path's `ZN-S302`, `ZN-S303`, `ZN-S305`, `ZN-S306` (columns times models,
+  every model and each scalar, counted as the text form it is sent in with each length word and format code, is
+  checked whatever each array's size; a hard limit mirrored like `MAX_PARAMS`), and the write path's `ZN-S302`, `ZN-S303`, `ZN-S305`, `ZN-S306` (columns times models,
   never rows) and `ZN-S308`. No setting (B6): the page and its timeout are the caller's (DD5). Proved against
   Postgres 18 in `crates/zn-sql/tests/bulk.rs` (parity with `insert_guarded`, children by position, row-level
   security on every row, tenant isolation, a refused row rolling back the page, ids with gaps, one statement at 1,
