@@ -141,8 +141,9 @@ statements in `zn_sql::cascade` (the typed cursor, the start, the walk, the fenc
 route's read; `crates/zn-sql/tests/cascade_job.rs`) and `sql-0023-cascade-walk`. Step 5b, its zn-sql half (decisions 2.2
 "The delete job, part 1 continued"): the phase move refuses a dead queue job's delete job before its point of no
 return and counts it (`zn_cascade_refused_total`), `ZN_CASCADE_LIVE_JOBS` bounds a tenant's live delete jobs in the
-start's one statement, and the jobs route names another user's job ahead by nothing. The server's handler, start and
-route, then steps 6 and 7, follow the part 3b plan.
+start's one statement, and the jobs route names another user's job ahead by nothing. Step 5b, its server half
+(`crates/zn-server/src/cascade/`): what a job of each root model relies on (the foreign keys Postgres must hold and the
+walk edges, from the registry), the start, the handler and the jobs route. Steps 6 and 7 follow the part 3b plan.
 Money and languages, the contract (MO0, #428; decisions 7.20): `capabilities.currency`, `scale: "currency"`
 (`FormulaScale`, `ResultScale::Currency`), `principal.language` and a module's source `language` in the manifest,
 the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E479` (`check/money.rs`,
