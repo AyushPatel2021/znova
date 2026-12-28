@@ -1487,7 +1487,9 @@ mod tests {
             "q.\"state\" = 'running' AND q.\"attempts\" < q.\"max_attempts\" ORDER BY q.\"kind\"",
             "'ZN-J820: no worker ran this kind within the grace'",
             "n.\"unhandled\", n.\"kinds\", ",
-            "n.\"bury_in\", n.\"parked\" FROM n",
+            "n.\"bury_in\", n.\"parked\", ",
+            // The job's age, for a page's give-up horizon (#833 step 4).
+            "now() - u.\"created_at\") * 1000000)::int8 FROM n LEFT JOIN",
             // Parking only under `$11`, of kinds not leased now (#753).
             "WHERE $11::bool AND NOT $4::jsonb ? e.\"kind\" AND NOT $6::jsonb ? e.\"kind\"",
             // The running kinds' walk and the expired branch behind it start only when a lease ran
