@@ -1560,7 +1560,8 @@ async fn behind_first(
         release = release.id,
         tenants = ids.len(),
         first = ?first_ids(&ids),
-        "tenants behind the pending release: the run plans nothing until a walk moves them"
+        "tenants behind the pending release: the run plans nothing until a walk moves them; run zn migrate \
+         for every tenant, and a held tenant moves once its data is fixed or its hold is released (zn tenant release)"
     );
     let none = empty_plan();
     let sha = plan_sha256(&none);

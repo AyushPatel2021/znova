@@ -9988,8 +9988,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
           and T1 stays held until a run for every tenant moves it; a contract reads past a released hold and a
           `ZN-H819` hold to the first that holds it back, and runs once none does) and
           `crates/zn-install/tests/install.rs` (a
-          same-target plan that adds a path index: the run for T2, like the run for both, is refused naming
-          T1 with nothing applied; released, the run for T2 contracts and builds the index). A full run is
+          same-target plan that adds a path index: while T1 is held, the run for T2 plans nothing on every run
+          and is never refused (see "No deadlock" below); released, the run for T2 contracts and builds the
+          index). A full run is
           unchanged (its tenants' holds were always seen).
     - **Releasing a hold** (lead, 2026-12-16; replaces deleting the `zn_tenant_hold` row by hand):
       `zn tenant release <host> --reason <text>` (`zn_install::Executor::release_hold`,
