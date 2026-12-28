@@ -678,7 +678,11 @@ mod tests {
             Ok(())
         );
         for (run, pause, setting) in [
-            (crate::MIN_BULK_RUN - ms(1), Duration::ZERO, "ZN_BULK_RUN_S"),
+            (
+                crate::MIN_BULK_RUN.saturating_sub(ms(1)),
+                Duration::ZERO,
+                "ZN_BULK_RUN_S",
+            ),
             (crate::MAX_BULK_RUN + ms(1), Duration::ZERO, "ZN_BULK_RUN_S"),
             (
                 crate::BULK_RUN,

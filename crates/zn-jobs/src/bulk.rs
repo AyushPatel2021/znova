@@ -208,19 +208,7 @@ pub(crate) async fn run(
                 };
                 (later(tenant, row, delay), Then::Waits(delay))
             }
-            Step::More => match halted(worker, tenant, &row.kind) {
-                Some(halt) => (later(tenant, row, halt.wait()), Then::Halts(halt)),
-                None => match after(Instant::now(), slice_end, pace.pause, longest) {
-                    After::Release(wait) => {
-                        let wait = wait.min(MAX_LATER);
-                        (later(tenant, row, wait), Then::Yields(wait))
-                    }
-                    goes => (
-                        queue::lease_held(tenant, row.id, &row.token),
-                        Then::Goes(goes),
-                    ),
-                },
-            },
+            Step::More => goes_on(worker, tenant, row, slice_end, pace.pause, longest),
         };
         if !commit(tx, item, row).await? {
             return Ok(Outcome::LeaseLost);
@@ -228,27 +216,61 @@ pub(crate) async fn run(
         progressed = true;
         metrics.bulk_page(kind);
         match then {
-            Then::Halts(halt) => {
-                metrics.bulk_yield(kind);
-                halt.log(row);
-                return Ok(Outcome::Later);
-            }
-            Then::Waits(wait) | Then::Yields(wait) => {
-                if matches!(then, Then::Yields(_)) {
-                    metrics.bulk_yield(kind);
-                }
-                tracing::info!(
-                    job = row.id,
-                    kind = %row.kind,
-                    wait_s = wait.as_secs_f64(),
-                    "job waits"
-                );
-                return Ok(Outcome::Later);
-            }
             Then::Goes(After::Sleep(pause)) => tokio::time::sleep(pause).await,
             Then::Goes(_) => {}
+            given_back => return Ok(gave_back(worker, row, given_back)),
         }
     }
+}
+
+/// The guard of a page that went on, and what follows its commit: the job given back when the run
+/// is halted ([`halted`]) or [`after`] says so, else the lease check.
+fn goes_on(
+    worker: &Worker,
+    tenant: TenantId,
+    row: &Leased,
+    slice_end: Instant,
+    pause: Duration,
+    longest: Duration,
+) -> (zn_sql::Fixed, Then) {
+    if let Some(halt) = halted(worker, tenant, &row.kind) {
+        return (later(tenant, row, halt.wait()), Then::Halts(halt));
+    }
+    match after(Instant::now(), slice_end, pause, longest) {
+        After::Release(wait) => {
+            let wait = wait.min(MAX_LATER);
+            (later(tenant, row, wait), Then::Yields(wait))
+        }
+        goes => (
+            queue::lease_held(tenant, row.id, &row.token),
+            Then::Goes(goes),
+        ),
+    }
+}
+
+/// Counts and logs a run that gave its job back with its last page's commit.
+fn gave_back(worker: &Worker, row: &Leased, then: Then) -> Outcome {
+    let metrics = &worker.inner.metrics;
+    let kind = metrics.kind(&row.kind);
+    match then {
+        Then::Halts(halt) => {
+            metrics.bulk_yield(kind);
+            halt.log(row);
+        }
+        Then::Waits(wait) | Then::Yields(wait) => {
+            if matches!(then, Then::Yields(_)) {
+                metrics.bulk_yield(kind);
+            }
+            tracing::info!(
+                job = row.id,
+                kind = %row.kind,
+                wait_s = wait.as_secs_f64(),
+                "job waits"
+            );
+        }
+        Then::Goes(_) => {}
+    }
+    Outcome::Later
 }
 
 /// What follows a page's commit.
