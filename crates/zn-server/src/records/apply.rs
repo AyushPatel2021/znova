@@ -24,6 +24,7 @@ use axum::http::StatusCode;
 use serde_json::{Value as Json, json};
 use zn_engine::compile::{CompanyScope, ROOT_ALIAS, Scope};
 use zn_engine::manifest::{Constraint, FieldKind, OnDelete};
+use zn_engine::money::Write as MoneyWrite;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
 use zn_logic::plan::Watch;
@@ -118,6 +119,11 @@ pub(crate) fn fault(e: LogicFault) -> ApiError {
         }
         // Names neither the target model nor a record: logic chose the reference, not the caller.
         LogicFault::Deleting { .. } => being_deleted_computed(),
+        // A computed amount that does not fit its currency, at the field it is computed into.
+        LogicFault::Money { field, error, .. } => ApiError::money(
+            &error,
+            field.map(|f| format!("/values/{}", super::body::escape(&f))),
+        ),
         LogicFault::Logic {
             module,
             function,
@@ -342,6 +348,7 @@ impl<'a> Writer<'a> {
             &drafts,
             &columns,
         );
+        let money = self.money(model, &columns, &values, MoneyWrite::Insert)?;
         let insert = Insert {
             tenant: self.caller.tenant(),
             table: model.table.clone(),
@@ -350,7 +357,7 @@ impl<'a> Writer<'a> {
             computed: Vec::new(),
             rows: values,
             returning: vec![ident("id")?],
-            money: Vec::new(),
+            money,
         };
         let tx = self.tx;
         let held = self.meter.reserve(drafts.len());
@@ -434,6 +441,8 @@ impl<'a> Writer<'a> {
         // a `when` value makes it due and fills its null series date (docs/decisions.md 7.17).
         let (guards, due, fills) = sequence::update(model, &columns, &values)?;
         let series_guarded = !guards.is_empty();
+        let row = std::slice::from_ref(&values);
+        let money = self.money(model, &columns, row, MoneyWrite::Update)?;
         let mut filter = vec![self.guarded(model, scope, id), same_version];
         filter.extend(guards);
         let held = self.meter.reserve(1);
@@ -448,7 +457,7 @@ impl<'a> Writer<'a> {
                     rows: vec![(id, values)],
                     filter: Cond::And(filter),
                     old: Vec::new(),
-                    money: Vec::new(),
+                    money,
                 },
                 &fills,
             )
@@ -1335,6 +1344,13 @@ impl Writer<'_> {
             ]);
             values.push((*id, row));
         }
+        let money = money_checked(
+            self.state.registry(),
+            model,
+            &columns,
+            values.iter().map(|(_, row)| row.as_slice()),
+            MoneyWrite::Update,
+        )?;
         Ok(Update {
             tenant: self.caller.tenant(),
             from: root(model)?,
@@ -1343,7 +1359,7 @@ impl Writer<'_> {
             rows: values,
             filter,
             old: Vec::new(),
-            money: Vec::new(),
+            money,
         })
     }
 
@@ -2425,6 +2441,58 @@ fn answered(deleted: u64, cascaded: u64) -> u64 {
         0
     } else {
         deleted.saturating_add(cascaded)
+    }
+}
+
+// ── Money on writes (docs/decisions.md 7.20 parts 2 and 4, MO2b) ──
+
+/// The money a write of `columns` of `model` fits in its statement ([`zn_engine::money::fits`]),
+/// after the checks no statement needs: `409 ZN-H873` an update naming a currency's decimals, `422
+/// ZN-H872` a currency's decimals outside 0 to 18 in any row.
+fn money_checked<'r>(
+    reg: &Registry,
+    model: &Model,
+    columns: &[Ident],
+    rows: impl Iterator<Item = &'r [Option<Value>]>,
+    write: MoneyWrite,
+) -> Result<Vec<zn_sql::query::Fit>, ApiError> {
+    let fits = zn_engine::money::fits(reg, model, columns, write).map_err(|r| match r {
+        zn_engine::money::Refusal::Decimals { field } => ApiError::new(
+            StatusCode::CONFLICT,
+            code::DECIMALS_NAMED,
+            format!("{field:?} of a currency changes through its own route, not a record write"),
+        )
+        .at(format!("/values/{}", super::body::escape(&field))),
+        zn_engine::money::Refusal::Internal(why) => ApiError::internal(&why),
+    })?;
+    for row in rows {
+        if let Some(field) = zn_engine::money::decimals_outside(reg, model, columns, row) {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code::CURRENCY_DECIMALS,
+                format!(
+                    "{:?} must be a whole number from 0 to {}",
+                    field.name,
+                    zn_sql::money::MAX_DECIMALS
+                ),
+            )
+            .at(format!("/values/{}", super::body::escape(&field.name))));
+        }
+    }
+    Ok(fits)
+}
+
+impl Writer<'_> {
+    /// [`money_checked`] over `rows` as the write sends them.
+    fn money(
+        &self,
+        model: &Model,
+        columns: &[Ident],
+        rows: &[Vec<Option<Value>>],
+        write: MoneyWrite,
+    ) -> Result<Vec<zn_sql::query::Fit>, ApiError> {
+        let rows = rows.iter().map(Vec::as_slice);
+        money_checked(self.state.registry(), model, columns, rows, write)
     }
 }
 

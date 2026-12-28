@@ -1072,7 +1072,11 @@ fn refused(model: &Model, page: &Page) -> impl FnOnce(DbError) -> InstallError {
     let first = page.ids.first().copied().unwrap_or_default();
     let last = page.ids.last().copied().unwrap_or_default();
     move |error| {
-        if error.sqlstate().is_some_and(|s| s.starts_with("23")) {
+        // A computed amount that does not fit its currency (docs/decisions.md 7.20 part 4) is
+        // refused data too: a retry never gets past it.
+        if error.sqlstate().is_some_and(|s| s.starts_with("23"))
+            || matches!(error, DbError::Money { .. })
+        {
             InstallError::ComputeRefused(Box::new(Refused {
                 model,
                 rows: Some((first, last)),
@@ -1153,6 +1157,24 @@ async fn write_changed(
     };
     let most = write_rows(p.columns.len(), checked);
     let per = job.write_rows.map_or(most, |n| n.get().min(most));
+    // Every computed amount is fitted to its currency in the writing statement (7.20 part 4).
+    let money = zn_engine::money::fits(
+        job.registry,
+        model,
+        p.columns,
+        zn_engine::money::Write::Update,
+    )
+    .map_err(|e| InstallError::Value {
+        model: model.id.clone(),
+        field: match &e {
+            zn_engine::money::Refusal::Decimals { field } => field.clone(),
+            zn_engine::money::Refusal::Internal(_) => String::new(),
+        },
+        message: format!(
+            "{}: the amounts cannot be fitted to their currency",
+            e.code()
+        ),
+    })?;
     while !to_write.is_empty() {
         let rest = to_write.split_off(to_write.len().min(per));
         let (filter, checked) = if p.refs {
@@ -1173,7 +1195,7 @@ async fn write_changed(
                 rows: to_write,
                 filter,
                 old: Vec::new(),
-                money: Vec::new(),
+                money: money.clone(),
             })
             .await
             .map_err(refused(model, page))?;

@@ -10,6 +10,8 @@
 //!   re-fitting its stale value first would refuse a switch the recompute makes right.
 //! - An update naming the currency model's declared decimals field is refused here, before any
 //!   statement (`ZN-H873`): decimals change through their own route, which re-cuts what they hold.
+//! - A write of the currency model giving decimals outside 0 to 18 is refused ([`decimals_outside`],
+//!   `ZN-H872`), so every currency a cut or a fit reads holds decimals in range.
 //!
 //! Allocates nothing for a model without money.
 
@@ -128,6 +130,31 @@ fn currency_table(reg: &Registry) -> Result<CurrencyTable, Refusal> {
             })
         })
         .ok_or_else(|| Refusal::Internal("money without a model holding currencies".to_owned()))
+}
+
+/// The currency model's decimals field when a write of `model` gives it a value outside 0 to
+/// `zn_sql::money::MAX_DECIMALS` among `columns` (`row` in the same order): `ZN-H872`, refused
+/// before any statement. `None` for any other model, column or value (a null is the required
+/// check's).
+#[must_use]
+pub fn decimals_outside<'m>(
+    reg: &Registry,
+    model: &'m Model,
+    columns: &[Ident],
+    row: &[Option<zn_sql::query::Value>],
+) -> Option<&'m Field> {
+    let currency = reg.currency().filter(|c| c.model == model.handle())?;
+    let field = model.field(&currency.decimals)?;
+    let column = field.column()?;
+    let i = columns.iter().position(|c| c == column)?;
+    match row.get(i) {
+        Some(Some(zn_sql::query::Value::Int(d)))
+            if !(0..=i64::from(zn_sql::money::MAX_DECIMALS)).contains(d) =>
+        {
+            Some(field)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

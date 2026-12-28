@@ -365,6 +365,15 @@ impl From<zn_logic::LogicFault> for InstallError {
                 target,
                 checked,
             },
+            // Computed money that does not fit its currency (docs/decisions.md 7.20 part 4).
+            // A retry never gets past it, so the tenant is held like any refused compute.
+            zn_logic::LogicFault::Money { model, error, .. } => {
+                Self::ComputeRefused(Box::new(Refused {
+                    model,
+                    rows: None,
+                    error,
+                }))
+            }
         }
     }
 }

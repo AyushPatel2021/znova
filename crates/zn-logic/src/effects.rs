@@ -613,6 +613,18 @@ impl<'a> Effects<'a> {
     ) -> Result<Vec<i64>, LogicFault> {
         let changed: Vec<i64> = rows.iter().map(|r| r.0).collect();
         let (filter, targets) = self.free_refs(model, &columns, &rows, current)?;
+        // Computed money goes through the fit in the same statement (docs/decisions.md 7.20 part 4).
+        let money = zn_engine::money::fits(
+            self.registry,
+            model,
+            &columns,
+            zn_engine::money::Write::Update,
+        )
+        .map_err(|r| LogicFault::Value {
+            model: model.id.clone(),
+            field: String::new(),
+            message: format!("{}: {r:?}", r.code()),
+        })?;
         let written = self
             .tx
             .update(&Update {
@@ -626,10 +638,10 @@ impl<'a> Effects<'a> {
                 rows,
                 filter: filter.clone(),
                 old: Vec::new(),
-                money: Vec::new(),
+                money,
             })
             .await
-            .map_err(LogicFault::db(format!("writing {}", model.id)))?;
+            .map_err(|e| money_fault(model, e))?;
         // A row left out points at a record being deleted, or was deleted meanwhile by another
         // transaction (a silent skip, as without the check): one statement, on this path only, tells.
         if let Some(first) = targets.first()
@@ -1134,7 +1146,10 @@ fn halves(fault: &PageFault, room: bool) -> bool {
             LogicCode::Timeout | LogicCode::Expired => room,
             _ => false,
         },
-        LogicFault::Db { .. } | LogicFault::Value { .. } | LogicFault::Deleting { .. } => false,
+        LogicFault::Db { .. }
+        | LogicFault::Value { .. }
+        | LogicFault::Deleting { .. }
+        | LogicFault::Money { .. } => false,
     }
 }
 
@@ -1331,6 +1346,23 @@ pub fn checked_columns(registry: &Registry, model: &Model, columns: &[Ident]) ->
         .iter()
         .filter(|c| checked_target(registry, model, c).is_some())
         .count()
+}
+
+// ── Computed money that does not fit (docs/decisions.md 7.20 part 4, MO2b) ──
+
+/// A failed write of computed values of `model`: a money refusal as [`LogicFault::Money`] naming
+/// the field its index points at, anything else as the write's database error.
+fn money_fault(model: &Model, error: zn_sql::DbError) -> LogicFault {
+    match &error {
+        zn_sql::DbError::Money { at, .. } => LogicFault::Money {
+            model: model.id.clone(),
+            field: at
+                .and_then(|at| zn_engine::money::fitted(model, at))
+                .map(|f| f.name.clone()),
+            error,
+        },
+        _ => LogicFault::db(format!("writing {}", model.id))(error),
+    }
 }
 
 #[cfg(test)]

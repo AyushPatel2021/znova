@@ -126,3 +126,30 @@ fn a_model_without_money_or_without_the_capability() {
     );
     assert!(fitted(record, u16::MAX).is_none());
 }
+
+#[test]
+fn decimals_outside_0_to_18_are_found_on_the_currency_model_only() {
+    use zn_sql::query::Value;
+    let reg = registry(true);
+    let currency = reg.model("calc:currency").unwrap();
+    let both = columns(currency, &["code", "decimals"]);
+    let row = |d: Option<i64>| vec![Some(Value::Text("KWD".to_owned())), d.map(Value::Int)];
+    let outside = |d| decimals_outside(&reg, currency, &both, &row(d)).map(|f| f.name.clone());
+    assert_eq!(outside(Some(0)), None);
+    assert_eq!(outside(Some(18)), None);
+    assert_eq!(outside(Some(19)), Some("decimals".to_owned()));
+    assert_eq!(outside(Some(-1)), Some("decimals".to_owned()));
+    assert_eq!(outside(None), None, "a null is the required check's");
+    // Not written, or another model's int field: nothing to check.
+    let code = columns(currency, &["code"]);
+    assert_eq!(
+        decimals_outside(&reg, currency, &code, &[Some(Value::Int(99))]),
+        None
+    );
+    let record = reg.model("calc:record").unwrap();
+    let quantity = columns(record, &["quantity"]);
+    assert_eq!(
+        decimals_outside(&reg, record, &quantity, &[Some(Value::Int(99))]),
+        None
+    );
+}
