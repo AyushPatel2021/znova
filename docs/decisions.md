@@ -10518,7 +10518,7 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     A contract can add a `NOT NULL` or a `CHECK`, or drop a column whose backfill that tenant never got, and soft
     drops do not make the other contracts safe. So on every path that runs the pending release's contract (asked
     for, run first by a new target with or without `--contract`), before the replan and the contract lock, the run
-    lists the tenants **of the database** under no hold that have not finished that release's data steps and
+    lists the tenants **of the database**, held or not, that have not finished that release's data steps and
     refuses with `ZN-M091` (`InstallError::ContractBehind`) naming the release and them, nothing changed, the
     release still `Expanded` and serving. Every tenant, not only the run's: the contract changes the shared tables
     for all of them, so a run for some tenants (`zn tenant create`, `zn migrate` for a few) is refused for a tenant
@@ -10529,7 +10529,13 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
       (`zn_schema_release.sync_sha256`, the key of the target the run that recorded it moved tenants to). A run
       writes a tenant's row only after its data half finished in full, and forgets it before touching the tenant,
       so a tenant passed over, stopped part way or never reached (one created after the release included) has
-      none, and one moved on a later visit of the same run has a fresh one.
+      none, and one moved on a later visit of the same run has a fresh one. A tenant held for repeated numbers
+      (`ZN-H819`) keeps its row with a key no target has (`zn_sql::control::migrator::HELD_NUMBERS_KEY`,
+      `held:numbers`, never 64 hexadecimal characters, so it matches no run's key and no release's): written
+      over its key when its numbers are found repeating (its time kept, but stamped now when the row held the
+      run's own key, that is when the tenant had finished the run's very target), and written with a fresh
+      time by the walk that moves its data while the index is unbuilt (section 7.17 part 4 (2), refined). So
+      it is behind a release exactly when its data has not moved since, as any tenant is.
     - *Why the times compare:* `synced_at` and `created_at` are both the same database's `now()` (no clock but the
       server's), and the release row is committed, by its own statement on the owner connection under the
       migration lock, before its run starts any tenant's transaction; every run that writes a row holds the same
@@ -10553,16 +10559,33 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
       it, and the new target then contracts. Three `tests/numbered.rs` cases showed the false
       positive (each refused for all tenants by time alone) and are the regression, with
       `a_release_with_the_target_unchanged_lets_the_next_plain_run_contract_it`: a release with the target
-      unchanged, then a new target that contracts it in one plain run. The data half's writes do not change (the
-      key rides on the release row the schema half writes), so `SYNC_VERSION` stays; the RO2 gate needs no
-      `VALUE_CHANGES` or `UNSEEDED` entry (a new column on a seeded table, null on rows recorded before it).
-    - *Holds:* a tenant under any hold (released or not) is never listed: it never has a row, and whether it holds
-      back a contract is the holds' rule (section 5 "A hold holds back the contract": an unreleased hold refuses
-      with `ContractHeld` before this, also outside the run, #672; a released one or one for repeated numbers does
-      not). So a held tenant is named once, by the rule that applies to it.
+      unchanged, then a new target that contracts it in one plain run. The key rides on the release row the
+      schema half writes; the data half now writes the held key for a tenant held for its numbers (above), so
+      `SYNC_VERSION` is raised to 2 with it (`lib.rs` is among the sources too, so the key moves either way). The
+      RO2 gate needs no `VALUE_CHANGES` or `UNSEEDED` entry (a new column on a seeded table, null on rows recorded
+      before it; `zn_tenant_sync.sync_sha256` already moves on every upgrade run, `UPGRADE_RUN`).
+    - *Holds:* a held tenant is listed like any other, and the install leaves out only the tenants the holds' own
+      rule names (section 5 "A hold holds back the contract": an unreleased hold of a code other than repeated
+      numbers refuses with `ContractHeld` before this, also outside the run, #672). A released hold, or one for
+      repeated numbers, holds back no contract by itself, so this rule names such a tenant when its data has not
+      moved since the release (review of #861: a tenant under such a hold that a run passed over, `ZN-M096`, was
+      named by neither rule before). So every tenant behind is named once, by one rule. The listing reads no
+      hold; `zn_tenant_hold` is not granted to it.
+    - *No deadlock with the numbered build:* the check runs in the schema half, before the walk. A run of the
+      installed target whose only change is the numbered fields' index build would contract the settled release
+      first and so be refused, run after run, for a tenant only its own walk could move. While tenants are held
+      for repeated numbers whose numbers no longer repeat and any tenant is behind the settled release still
+      expanded, such a run plans without the build, as it already does for a tenant under another hold (section
+      7.17 part 4): it records nothing and runs no contract, its walk moves the tenants, and the next run builds
+      after the contract. One listing more, only on that path. This also covers an upgrade from the framework
+      before, which deleted a held tenant's row and wrote none when it moved: the first plain run moves and
+      records it, the next contracts. A new target first is refused for those tenants, and the same plain run is
+      the way out.
     - *Round trips* (rule 17): one statement per 10,000 tenants of the database, and one more when their number is
       a multiple of 10,000, on the application pool's point reader; nothing on a run that does not run that
-      contract.
+      contract. Recording the tenants a walk moved while held for their numbers is one statement more per 10,000
+      of them, none without them; writing the held key when numbers are found repeating replaces the delete it
+      did before (the same count).
     - *The way out* is the installed release run again for those tenants once their jobs end (`zn migrate` on the
       installed target, without `--contract`, which moves every tenant), then the new target or the contract.
     - *Not chosen:* a release id per `zn_tenant_sync` row (a migration of a table with a row per tenant, and rows
@@ -10578,7 +10601,15 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
       contracts and installs; a tenant moved on a later visit of the run lets the next target contract; a tenant
       outside the run, created after the release and never moved, refuses a run for both, for one, asked to
       contract or not, naming it alone, until a run moves it; a held tenant outside the run is refused for its
-      hold (`ContractHeld`), never as behind, and once released holds back nothing. zn-sql `tests/across.rs`
+      hold (`ContractHeld`), never as behind, and once released and moved holds back nothing; and a tenant behind
+      under each kind of hold (unreleased of another code, released, repeated numbers unreleased and released)
+      is named exactly once, by one rule. `tests/numbered.rs`: a tenant held for its numbers outside every run, its row written
+      by a run of its own, is stamped up to date and lets the build contract; one that never moved (no row)
+      refuses `--contract` and a new target, while a plain run builds nothing and refuses nothing, until a run
+      moves it; and the upgrade case (the rows deleted as the framework before did): a new target is refused
+      for them, the first plain run moves and records them with the held key, the next contracts and builds.
+      Each of the three parts (the held key's mark after the move, the stamp for the run's own key, the plan
+      without the build while a tenant is behind) was mutated away and a test failed. zn-sql `tests/across.rs`
       covers the listing (section 7.1). What changed for operators: `zn migrate --contract` run again after a run
       that moved no tenant (its own contract refused under the lock, before its walk) or left one unmoved used to
       contract the release before those tenants moved; it is now refused until a run without `--contract` moves
@@ -12475,13 +12506,13 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   "A contract waits for every tenant of its release"). A sixth reviewed definer, `zn_behind_tenants(release
   int8, after int8, "limit" int4) RETURNS TABLE (tenant_id int8, walked int4)`: owned by the across role,
   `EXECUTE` to the application role only, **tenant ids and a count only**. The across role is granted
-  `zn_tenant (id)`, `zn_tenant_hold (tenant_id)` (the columns `zn_held_tenants` reads), `zn_tenant_sync
-  (tenant_id, synced_at, sync_sha256)` and `zn_schema_release (id, created_at, sync_sha256)`: never a tenant's
-  name or status, a plan, a release's state or a hold's code or message (the keys are SHA-256 hashes of a
-  target, not row data). Its body (`zn_sql::across::BEHIND_TENANTS_BODY`) walks at most `least(greatest($3,
-  1), 10000)` tenants after `after` over `zn_tenant`'s primary key and, for each, probes the primary keys of
-  `zn_tenant_hold` and `zn_tenant_sync` (both `(tenant_id)`), written as correlated subqueries with `LIMIT 1`
-  so they stay probes (as `NOT EXISTS` the planner may turn them into a hash anti join that reads every
+  `zn_tenant (id)`, `zn_tenant_sync (tenant_id, synced_at, sync_sha256)` and `zn_schema_release (id,
+  created_at, sync_sha256)`: never a tenant's name or status, a plan, a release's state or any hold (the keys
+  are SHA-256 hashes of a target, or the fixed held key of section 7.17 part 4, not row data). It reads no
+  hold: a held tenant is listed like any other, and the install leaves out the ones the holds' own rule names
+  (review of #861). Its body (`zn_sql::across::BEHIND_TENANTS_BODY`) walks at most `least(greatest($3,
+  1), 10000)` tenants after `after` over `zn_tenant`'s primary key and, for each, probes the primary key of
+  `zn_tenant_sync` (`(tenant_id)`), written as a correlated subquery with `LIMIT 1` so it stays a probe (as `NOT EXISTS` the planner may turn it into a hash anti join that reads every
   finished target of the database on each page); the release is read once. It answers one row per walked
   tenant behind the release (`walked` null) and one marker row with the last tenant walked and how many were,
   so the walk, not the answer, is the page: a page reads at most 10,000 tenants however many are behind, and
@@ -12490,15 +12521,17 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   bound outside 1 to 10,000 is `ZN-S390`, nothing sent) and `Db::behind_pages(release, page)`, on the
   application pool's point reader (its statement timeout applies). Migration `sql-0020-behind-tenants` (risk
   R0: a new function), last in the server's lists: the definer binds the control list's `zn_tenant` and
-  zn-install's hold, release (with `install-0009-release-sync`) and finished target tables when created.
+  zn-install's release (with `install-0009-release-sync`) and finished target tables when created.
   *Round trips:* one statement per 10,000 tenants of the database, and one more when their number is a
   multiple of 10,000 (1 at none and at 9,999, 2 at 10,000 and 10,001). Measured on the dev Postgres 18 at
-  10,001 tenants, 9,000 of them up to date and 100 held: 48,924 shared buffers for a walk of 10,000 (about 5
-  per tenant), about 0.1 s, no sequential scan of `zn_tenant` or `zn_tenant_sync`. *Tests* (zn-sql
+  10,001 tenants, 9,000 of them up to date and 100 held for their numbers (the held key, an older time): 29,131
+  shared buffers for a walk of 10,000 (about 3 per tenant: one probe of `zn_tenant_sync`'s key each), about
+  25 ms, no sequential scan of `zn_tenant` or `zn_tenant_sync` (with the hold probe the body had first: 48,924
+  buffers, about 0.1 s). *Tests* (zn-sql
   `tests/across.rs`): the catalog and the columns granted, tenant ids only (no other column of the answer; the
   across role reads none of the other columns), another role refused, the keyset walk with its marker, the
   bound refused before anything is sent, behind or not (a row before the release, none, one created after the
-  release, a held tenant never listed, a release missing, the release's own key), and the statement counts;
+  release, a held tenant listed like any other, a release missing, the release's own key), and the statement counts;
   the start check `ZN-H497` covers it like the others (`crates/zn-server/tests/startup.rs`).
 
 ### 7.2 Egress (batch D)
@@ -20116,6 +20149,22 @@ counts, the measured contention, the names of the functions and settings it adde
   - The targets of every tenant found repeating are forgotten first, before any hold is written, so a run that
     stops between two holds (an error on one tenant, a crash) never leaves a held tenant recorded as up to date,
     which would keep it held after its numbers are fixed.
+  - *Refined (2026-12-28, lead under autopilot, #849, review of #861):* "forgotten" no longer deletes the row,
+    and "records no target" no longer writes nothing. A contract waits for every tenant whose data has not moved
+    since its release (section 5 "A contract waits for every tenant of its release"), and a held tenant with no
+    row could not tell a moved tenant from one never moved: a tenant held for its numbers that a run passed over
+    would contract past, and one whose data moved would hold back the very contract the next build needs. So a
+    tenant found repeating keeps its row, with the key no target has written over its key
+    (`zn_sql::control::migrator::HELD_NUMBERS_KEY`, `held:numbers`, `Migrator::hold_synced`): its time is kept,
+    but a row that held the run's own key (the tenant had finished that very target) is stamped now, as up to
+    date as the release the run records with that key. The walk that moves such a tenant while the index is
+    unbuilt records it with the held key and the time (`Migrator::mark_synced`, one statement for all of them,
+    none without them; not while its shipped data waits for a delete job). Skipping is unchanged: no run's key
+    matches the held one, so every run still visits the tenant. Contracts: a held tenant whose data moved since
+    the release is up to date, so the hold still never holds back the contract (no deadlock with the build); one
+    whose data never moved holds it back like any tenant behind (`ZN-M091`), and while it does, a run of the
+    installed target whose only change is the builds plans without them (above) so its walk can move it. No
+    schema change (the column stays `NOT NULL`); `zn_install::sync::SYNC_VERSION` is raised to 2.
   - The approval (`Options::approved`) of the plan with the builds carries over to the plan without them only when
     the second is the first minus its numbered index builds step for step, in order: both plans are made and
     compared (`apply::carry`), never assumed. Any other difference keeps the approval on the old hash, so a plan

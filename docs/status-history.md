@@ -702,13 +702,17 @@ instead of `500 ZN-H499` at error level. Decisions 4 "Filters" (#844).
 
 The pending release's contract, asked for with `--contract` or run first by a new target, now refuses with
 `ZN-M091` (`InstallError::ContractBehind`, the release and the tenants named, nothing changed) while any tenant of
-the database under no hold, in the run or not, has not finished that release's data steps: its `zn_tenant_sync` row
+the database, held or not, in the run or not, has not finished that release's data steps: its `zn_tenant_sync` row
 missing, or written before the release's row for another target than the release's (the release now records its
 target's key, migration `install-0009-release-sync`, so a release made with the target unchanged never leaves every
 tenant behind). Before, a tenant a run left unmoved (`ZN-M096`) whose delete job had ended since was not seen, so the
 next deploy contracted past it, and a run for some tenants never saw the others. The tenants come from a sixth
 reviewed cross-tenant listing, `zn_behind_tenants` (tenant ids only, `sql-0020-behind-tenants`, one statement per
-10,000 tenants of the database); the holds still decide for held tenants. The way out is the installed release run
+10,000 tenants of the database); a tenant the holds' own rule names (an unreleased hold of another code than
+repeated numbers) is named by it alone. A tenant held for repeated numbers keeps its finished target with a key no
+target has (`held:numbers`), stamped when its data moves, instead of losing the row, so a moved one never holds back
+the build's contract and one never moved does; while one is behind, a run whose only change is the numbered build
+plans without it so its walk can move the tenant (`SYNC_VERSION` 2). The way out is the installed release run
 again, which moves them. With it: the walk
 names its `ZN-M096` tenants in the run's order again, a planner test also checks a fresh install's keys are made in
 the foreign key stage, and two doc wordings. Decisions 5 "A contract waits for every tenant of its release" (#849).
