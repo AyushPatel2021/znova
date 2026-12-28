@@ -182,8 +182,8 @@ function paramsJson(action: string, params: { readonly [name: string]: FieldDef 
     if (def.secret === true) throw new DefinitionError(`${what} is secret`, "an argument is shown to the user and in AI proposals; pass secrets through a secret field instead");
     const stored = (["readonly", "index", "compute", "defaultFunction"] as const).filter((key) => def[key] !== undefined);
     if (stored.length > 0) throw new DefinitionError(`${what} sets ${stored.join(", ")}`, "an argument is never stored: keep help, label, required, pii and a literal default");
-    // Refs #436: an argument comes from the calling user and is never stored, so no AI tool reads it back;
-    // the manifest has no `untrusted` key on an argument, so refuse it here rather than drop it.
+    // An argument comes from the calling user and is never stored, so no AI tool reads it back (decisions 7.19
+    // part 6); the manifest has no `untrusted` key on an argument, so refuse it here rather than drop it.
     if (def.untrusted === true) throw new DefinitionError(`${what} is untrusted`, "an argument comes from the calling user and is never stored or read back by AI: remove untrusted, or flag the stored field that keeps text from outside", CODES.authoring);
     if (def.type.kind === "ref" && def.type.on_delete !== undefined) {
       throw new DefinitionError(`${what} sets onDelete`, "an argument is never stored, so nothing happens when its record is deleted: remove onDelete");

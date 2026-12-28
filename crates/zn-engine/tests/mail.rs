@@ -12,6 +12,7 @@ use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
 
 const SALES: usize = 1;
+const SALES_INVOICING: usize = 3;
 /// `sales:order` is the second model of the fixture; its first action is `confirm`.
 const ORDER: usize = 1;
 const AT: &str = "/mails/0";
@@ -68,6 +69,17 @@ fn changed(key: &str, value: Json) -> Vec<Json> {
 /// `orders_in()` with one key changed, beside a clean quote mail.
 fn mailbox(key: &str, value: Json) -> Vec<Json> {
     with(&[quote()], &[set(orders_in(), key, value)])
+}
+
+/// `orders_in()` writing only `field`, added to orders, with no mail.
+fn inbound_to(field: Json) -> Vec<Json> {
+    let name = field["name"].clone();
+    let mut m = with(&[], &[set(orders_in(), "writes", json!([name]))]);
+    let fields = m[SALES]["models"][ORDER]["fields"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("no order fields"));
+    fields.push(field);
+    m
 }
 
 /// The quote mail, with the fixture's `confirm` action of orders changed.
@@ -415,6 +427,44 @@ fn cases() -> Vec<(&'static str, String, Vec<Json>)> {
                 )],
             ),
         ),
+        // A text field that inbound mail cannot write at all is ZN-E306 alone, never also ZN-E307: a
+        // secret, a computed, a file and an unseen module's field.
+        (
+            code::MAILBOX,
+            b("writes/0"),
+            inbound_to(
+                json!({"name": "pin", "stable_id": 8, "label": "Pin", "help": "Pin",
+                              "type": {"kind": "string"}, "pii": false, "secret": true}),
+            ),
+        ),
+        (
+            code::MAILBOX,
+            b("writes/0"),
+            inbound_to(
+                json!({"name": "summary", "stable_id": 8, "label": "Summary", "help": "Summary",
+                              "type": {"kind": "text"}, "pii": false, "readonly": true,
+                              "compute": {"function": "computeTotal", "depends": ["number"], "store": true}}),
+            ),
+        ),
+        (
+            code::MAILBOX,
+            b("writes/0"),
+            inbound_to(
+                json!({"name": "scan", "stable_id": 8, "label": "Scan", "help": "Scan",
+                              "type": {"kind": "file"}, "pii": false}),
+            ),
+        ),
+        (code::MAILBOX, b("writes/0"), {
+            let mut m = with(&[], &[set(orders_in(), "writes", json!(["billing_note"]))]);
+            let fields = m[SALES_INVOICING]["extensions"][0]["fields"]
+                .as_array_mut()
+                .unwrap_or_else(|| panic!("no extension fields"));
+            fields.push(
+                json!({"name": "billing_note", "stable_id": 2, "label": "Billing note",
+                               "help": "Billing note", "type": {"kind": "text"}, "pii": false}),
+            );
+            m
+        }),
         // A reply on a thread changes the record, so the role needs update (ZN-E306).
         (code::MAILBOX, b("reply"), {
             let mut m = mailbox("reply", json!("confirmOrders"));

@@ -21198,8 +21198,8 @@ nothing secret is ever in a prompt.
   reserved by this design in `docs/error-codes.md`) marks a text-holding field whose value comes from outside the
   tenant's people: inbound mail (7.12, `ZN-E307`), what a call writes (2.3, `ZN-E310`-`E319`), an inbound definition's
   text (7.18). SDK `.untrusted()`; `zn check` refuses it on a kind that holds no text (`ZN-E251`) and on a secret
-  field or one the module computes (`compute`, `default_function`), whose value comes from module code and not from
-  outside (`ZN-E450`). `ZN-E451`-`ZN-E469` stay for the AI build pull requests and feature tools.
+  field, one the module computes (`compute`, `default_function`) or a sequence, whose value comes from module code or
+  the framework and not from outside (`ZN-E450`). `ZN-E451`-`ZN-E469` stay for the AI build pull requests and feature tools.
 - **What taints.** A tool result that holds a non-null value of an untrusted field, any result of a feature tool
   declared untrusted (an import's profile, sample and errors, 3.1) and every MCP call. The executor reports it; the
   chat run takes `tainted_at` at once for the rest of the turn and stores it with the turn (part 8), so the thread
