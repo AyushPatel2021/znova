@@ -48,11 +48,12 @@ impl Definer {
 }
 
 /// The `SECURITY DEFINER` functions that may exist, each with its exact arguments and the exact
-/// columns it returns: a tenant id (`tenant_id int8`), counts (`int4` or `int8`) and, for
-/// `zn_due_tenants`, which half a marker row resumes (`resume`, 1 to 3), nothing else. Adding one is
+/// columns it returns: a tenant id (`tenant_id int8`), counts (`int4` or `int8`; `zn_behind_tenants`'
+/// `walked`, the tenants its marker row walked) and, for `zn_due_tenants`, which half a marker row
+/// resumes (`resume`, 1 to 3), nothing else. Adding one is
 /// a decision recorded in docs/decisions.md 7.1; a catalog test fails on any definer function outside
 /// this list, and the start check (`ZN-H497`) on any other function or relation the across role owns.
-pub const DEFINERS: [Definer; 5] = [
+pub const DEFINERS: [Definer; 6] = [
     Definer {
         name: "zn_due_tenants",
         args: &[
@@ -92,6 +93,11 @@ pub const DEFINERS: [Definer; 5] = [
         name: "zn_parked_tenants",
         args: &[SqlType::Int8, SqlType::Int4],
         returns: &[("tenant_id", SqlType::Int8)],
+    },
+    Definer {
+        name: "zn_behind_tenants",
+        args: &[SqlType::Int8, SqlType::Int8, SqlType::Int4],
+        returns: &[("tenant_id", SqlType::Int8), ("walked", SqlType::Int4)],
     },
 ];
 
