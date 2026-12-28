@@ -1302,6 +1302,9 @@ a finished item moves to `docs/status-history.md`.
       `zn_sequence_draws_total{kind}` and `zn_sequence_refused_total{reason}`, and the benches
       `zn-sql/sequence_draw`, `sequence_draw_page` and `sequence_format`, merged in #889 (decisions 7.17 "As
       built", #557).
+    - Scope fields no write moves (#558): `ZN-E433` refuses a computed scope field for either kind and a scope
+      reference that sets null on delete, so only the guarded update moves a series, merged in #892 (decisions
+      7.17 part 2 and "As built", #558).
 
 ## Next 42: Incoming webhooks
 

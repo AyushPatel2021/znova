@@ -26,6 +26,7 @@ import type {
   WriteAnswer,
 } from "@znova/sdk/api";
 import type { ActionAnswer, ActionRequest, PasswordRequest } from "@znova/sdk/api";
+import type { JobId, JobStarted, StartedJob } from "@znova/sdk/api";
 import type { Json } from "../src/manifest.ts";
 
 // ── Pages: `next` answered, `after` sent back ──
@@ -178,3 +179,37 @@ export const messages: readonly string[] = ran.messages;
 // @ts-expect-error: an action answers ids, never field values
 export const actionRecords = ran.records;
 export const phraseShape: PasswordRequest = { password: phrase };
+
+// ── Delete jobs: a delete answers nothing or the job it started; an action names its jobs (#877) ──
+
+type DeleteAnswer = RecordRoutes["DELETE /models/{model}/records/{id}"]["answer"];
+declare const removed: DeleteAnswer;
+/** The job a delete started, or `null` when every row went inline (`204`). */
+export const startedJob: JobId | null = removed === null ? null : removed.job;
+// @ts-expect-error: a delete may answer `204` with no body, so `job` is not known to be there
+export const alwaysJob: JobId = removed.job;
+export const deletedInline: DeleteAnswer = null;
+export const deleteStarted: DeleteAnswer = { job: 41 };
+export const jobShape: JobStarted = { job: 41 };
+// @ts-expect-error: a job id is a JSON number, never a string
+export const textJob: JobId = "41";
+// @ts-expect-error: the started answer is the job id alone
+export const jobWithDeleted: JobStarted = { job: 41, deleted: 12 };
+
+const ranPlain: ActionAnswer = { action: "close", ai: "confirm", created: [], updated: [], deleted: [{ model: "contacts:contact", id: 3 }], messages: [] };
+const ranWithJob: ActionAnswer = {
+  ...ranPlain,
+  deleted: [],
+  jobs: [{ kind: "delete", model: "contacts:contact", ids: [3, 4], job: 41 }],
+};
+export const actionAnswers: readonly ActionAnswer[] = [ranPlain, ranWithJob];
+export const jobIds: readonly JobId[] = (ran.jobs ?? []).map((j) => j.job);
+export const jobRoots: readonly RecordId[] = (ran.jobs ?? []).flatMap((j) => j.ids);
+// @ts-expect-error: `jobs` is left out when no job started, so it may be missing
+export const jobsAlways: readonly StartedJob[] = ran.jobs;
+// @ts-expect-error: the roots of a started job are read only
+ran.jobs?.[0]?.ids.push(5);
+// @ts-expect-error: a job of an action is a delete job
+export const otherKind: StartedJob = { kind: "import", model: "contacts:contact", ids: [3], job: 41 };
+// @ts-expect-error: present only when one started, never written as undefined
+export const undefinedJobs: ActionAnswer = { ...ranPlain, jobs: undefined };

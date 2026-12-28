@@ -139,6 +139,9 @@ pub enum Check {
     AtLeast { column: Ident, min: i64 },
     /// `column BETWEEN min AND max`, such as a sequence counter's range (docs/decisions.md 7.17).
     Between { column: Ident, min: i64, max: i64 },
+    /// `octet_length(column::text) <= max`: a `jsonb` column's size as Postgres prints it, such as
+    /// a delete job's cursor (docs/decisions.md 2.2).
+    JsonOctets { column: Ident, max: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

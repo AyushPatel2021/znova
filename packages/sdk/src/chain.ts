@@ -453,7 +453,10 @@ export interface SequenceOptions {
   readonly format: string;
   /** When a series starts again at `start` (default `never`); the format must show the period. */
   readonly reset?: "never" | "year" | "month" | "day";
-  /** Up to 4 fields of the model whose values pick the series (a company, a kind of document). */
+  /**
+   * Up to 4 stored fields of the model without a compute whose values pick the series (a company, a kind of
+   * document); a reference among them keeps the default restrict or cascades, never sets null.
+   */
   readonly scope?: readonly string[];
   /**
    * A stored date field of the model dating the series; without it, the tenant's today. The write that
