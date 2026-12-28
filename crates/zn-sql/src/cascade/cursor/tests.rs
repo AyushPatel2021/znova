@@ -13,11 +13,10 @@ fn walk() -> Walk {
     }
 }
 
-fn refusal(message: &str) -> Refusal {
+fn refusal(constraint: &str) -> Refusal {
     Refusal {
         model: "contacts_contact".into(),
-        constraint: "credit_within_limit".into(),
-        message: message.into(),
+        constraint: constraint.into(),
     }
 }
 
@@ -44,7 +43,7 @@ fn every_phase() -> Vec<Cursor> {
             clean: Clean::Work,
         },
         Cursor::Refused {
-            refusal: Some(refusal("the credit is above its limit")),
+            refusal: Some(refusal("credit_within_limit")),
             clean: Clean::Value,
         },
         Cursor::Refused {
@@ -114,14 +113,14 @@ fn the_widest_walk_fits_far_below_the_bound() {
 
 #[test]
 fn a_refusal_too_long_to_store_is_refused_not_cut() {
-    let fits = |message: &str| {
+    let fits = |constraint: &str| {
         Cursor::Refused {
-            refusal: Some(refusal(message)),
+            refusal: Some(refusal(constraint)),
             clean: Clean::Work,
         }
         .encode()
     };
-    // The cursor's own keys and texts, then the message: find the longest that fits.
+    // The cursor's own keys and texts, then a constraint name: find the longest that fits.
     let base = printed_octets(&fits("").unwrap_or_default());
     let room = MAX_CURSOR_OCTETS - base;
     let at_bound = fits(&"m".repeat(room)).unwrap_or_default();
@@ -170,6 +169,13 @@ fn a_stored_value_of_another_shape_is_malformed() {
     assert!(
         malformed(json!({"p": "refused", "clean": "work", "model": "m"})),
         "half a refusal"
+    );
+    assert!(
+        malformed(
+            json!({"p": "refused", "clean": "work", "model": "m", "constraint": "c",
+                         "message": "no longer kept"})
+        ),
+        "a message, which the registry gives"
     );
     let long = json!({"p": "fence", "pad": "x".repeat(MAX_CURSOR_OCTETS)});
     assert!(matches!(

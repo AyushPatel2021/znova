@@ -1222,8 +1222,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       octets refused), one variant per phase in the order a job moves through them: the walk (`s0`, level, edge,
       the keyset inside the edge, `joined`, `found`), the re-walk's escapee pages, the fence, the wait for the
       phase move, the check pass's phases (`clear`, `zero`, `round`, `constraint`, `checked`; step 6 fills them),
-      step 7's recount, and `refused` with what it was refused for (model, constraint and message, `None` for a
-      refusal of the install's breaker) and where its clean-up stands. Every variant fits in
+      step 7's recount, and `refused` with what it was refused for (model and constraint, `None` for a refusal of
+      the install's breaker; the jobs route reads the constraint's message from the registry when it answers the
+      refusal, a fixed generic message once a release removed the constraint, step 6b) and where its clean-up
+      stands. Every variant fits in
       `MAX_CURSOR_OCTETS` (512, as Postgres prints it: `octet_length(cursor::text)`, counted the same in Rust and
       pinned against Postgres) but a refusal whose texts are too long, which `encode` refuses.
     - *The start* (`Tx::cascade_start`, `cascade/start.rs`): one statement of data-modifying parts behind one
@@ -10902,7 +10904,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
   listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) is
   held too (MO2's money functions took `sql-0018-money`, since both designs picked 0017), and
   `sql-0019-role-rights` for the framework right grants (#822). `sql-0020-behind-tenants` is taken by #849, and
-  `sql-0021-id-range` and `sql-0022-id-range-validate` are held for #754 (identity column checks). A pull request
+  `sql-0021-id-range` and `sql-0022-id-range-validate` are held for #754 (identity column checks).
+  `sql-0023-cascade-walk` is taken by #833 step 5a, `sql-0024` is held for SQ3's period index (#454) and `sql-0014`
+  and `sql-0015` stay held for #749, so the next free one is `sql-0025`. A pull request
   that needs a zn-sql id before those land takes the next free one after the highest reserved here, and a
   reservation is removed in the change that builds it. Grep `sql-00` in `crates/` and this file before choosing
   one. The same goes for zn-install ids (`install-00`): `install-0009-release-sync` is taken by #849 (section 5
@@ -10921,7 +10925,6 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     by it, its buffers bounded; the check passes 512 octets and refuses 513 by its name; the Rust count of the
     printed octets equals Postgres's) and the cascade migration tests that apply every tenant migration in
     order.
-
 
 ## 6. AI
 

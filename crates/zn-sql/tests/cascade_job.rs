@@ -262,16 +262,18 @@ fn parsed(text: Option<String>) -> Result<Option<serde_json::Value>> {
 /// Moves the job to the next generation (from the roots, its first round after the last).
 async fn next_generation(db: &Db, tenant: i64, job: i64) -> Result {
     let tx = db.begin(TenantId(tenant)).await?;
-    let row = tx.cascade_job(job).await?.ok_or("the job")?;
-    let moved = tx
-        .cascade_move(
-            job,
-            &[JobState::Walking, JobState::Fencing],
-            JobState::Walking,
-            &Cursor::walk_from(row.round + 1),
-        )
-        .await?;
-    assert!(moved);
+    let (row, sent) = measure(tx.cascade_job(job)).await;
+    one("the job read", sent)?;
+    let row = row?.ok_or("the job")?;
+    let (moved, sent) = measure(tx.cascade_move(
+        job,
+        &[JobState::Walking, JobState::Fencing],
+        JobState::Walking,
+        &Cursor::walk_from(row.round + 1),
+    ))
+    .await;
+    one("a state move", sent)?;
+    assert!(moved?);
     tx.commit().await?;
     Ok(())
 }
@@ -557,7 +559,9 @@ async fn walk_page_at_most_cap_resumes_from_cursor() -> Result {
         return Err("a new job walks".into());
     };
     let next = Cursor::Walk(Walk { edge: 1, ..at });
-    let walked = tx.cascade_walk(job, edges.list()[0], &at, 4, &next).await?;
+    let (walked, sent) = measure(tx.cascade_walk(job, edges.list()[0], &at, 4, &next)).await;
+    one("a walk statement", sent)?;
+    let walked = walked?;
     assert_eq!(
         (walked.hits, walked.stamped, walked.joined, walked.ended),
         (4, 4, 4, false)
@@ -749,7 +753,9 @@ async fn rewalk_escapees_in_pages() -> Result {
     let mut pages = Vec::new();
     loop {
         let tx = db.begin(TenantId(1)).await?;
-        let gone = tx.cascade_escape(tasks, &escape).await?;
+        let (gone, sent) = measure(tx.cascade_escape(tasks, &escape)).await;
+        one("an escapee page", sent)?;
+        let gone = gone?;
         escape = tx
             .cascade_job(tasks)
             .await?
@@ -794,10 +800,9 @@ async fn fence_passes_only_after_an_older_xid_ends() -> Result {
         .batch_execute("BEGIN; SELECT pg_current_xact_id();")
         .await?;
     let tx = db.begin(TenantId(1)).await?;
-    let fence = tx
-        .cascade_fence(job, &Cursor::Fence)
-        .await?
-        .ok_or("walking")?;
+    let (fence, sent) = measure(tx.cascade_fence(job, &Cursor::Fence)).await;
+    one("the fence's start", sent)?;
+    let fence = fence?.ok_or("walking")?;
     assert_eq!(tx.cascade_fence(job, &Cursor::Fence).await?, None, "once");
     tx.commit().await?;
     let fenced = || async {
@@ -1043,18 +1048,17 @@ async fn adoption_one_row_for_two_workers() -> Result {
         expected: &fewer,
         ..reach
     };
-    assert_eq!(
-        tx.cascade_adopt(
-            job,
-            &[9; 32],
-            &[8; 32],
-            &other,
-            &Cursor::start(),
-            &Cursor::Recount
-        )
-        .await?,
-        None
-    );
+    let (adopted, sent) = measure(tx.cascade_adopt(
+        job,
+        &[9; 32],
+        &[8; 32],
+        &other,
+        &Cursor::start(),
+        &Cursor::Recount,
+    ))
+    .await;
+    one("an adoption", sent)?;
+    assert_eq!(adopted?, None);
     Ok(())
 }
 
@@ -1143,6 +1147,7 @@ async fn cleanup_pages_work_then_values_2cap_plus_1() -> Result {
     let (_t, owner, db) = migrated(3).await?;
     let job = job_in(&owner, 1, "refused", 1, Some("ready")).await?;
     let other = job_in(&owner, 1, "walking", 2, Some("ready")).await?;
+    let empty = job_in(&owner, 1, "walking", 3, Some("ready")).await?;
     owner
         .batch_execute(&format!(
             "INSERT INTO zn_cascade_work (tenant_id, model, id, job) \
@@ -1170,6 +1175,13 @@ async fn cleanup_pages_work_then_values_2cap_plus_1() -> Result {
         }
         .check("a clean-up page", sent)?;
         pages.push(gone?);
+        if pages.len() < 3 {
+            assert_eq!(
+                tx.cascade_job(job).await?.and_then(|r| r.cursor),
+                None,
+                "a full page leaves the cursor"
+            );
+        }
         tx.commit().await?;
     }
     assert_eq!(pages, vec![3, 3, 1]);
@@ -1182,6 +1194,13 @@ async fn cleanup_pages_work_then_values_2cap_plus_1() -> Result {
     let mut pages = Vec::new();
     for _ in 0..3 {
         pages.push(tx.cascade_clean_values(job, Some(&kept)).await?);
+        if pages.len() < 3 {
+            assert_eq!(
+                tx.cascade_job(job).await?.and_then(|r| r.cursor),
+                Some(values.clone()),
+                "a full page leaves the cursor"
+            );
+        }
     }
     assert_eq!(pages, vec![3, 3, 1]);
     assert_eq!(
@@ -1193,7 +1212,13 @@ async fn cleanup_pages_work_then_values_2cap_plus_1() -> Result {
         !tx.cascade_forget(other).await?,
         "a live job is never forgotten"
     );
-    assert!(tx.cascade_forget(job).await?);
+    assert!(
+        !tx.cascade_forget(empty).await?,
+        "nor one with nothing left"
+    );
+    let (forgot, sent) = measure(tx.cascade_forget(job)).await;
+    one("the forget", sent)?;
+    assert!(forgot?);
     tx.commit().await?;
     assert_eq!(
         int(&owner, "SELECT count(*) FROM zn_cascade_work").await?,
@@ -1246,6 +1271,37 @@ async fn job_statements_tenant_led() -> Result {
         ),
         "SELECT c.id FROM zt_task c WHERE c.tenant_id = 1 AND c.parent = 1 ORDER BY c.id LIMIT 10"
             .to_owned(),
+        // The values' clean-up page, by the job.
+        format!(
+            "SELECT model, id FROM zn_cascade_value WHERE tenant_id = 1 AND job = {job} \
+             ORDER BY model, id LIMIT 10"
+        ),
+        // The phase move's two reads, over the live jobs' index.
+        format!(
+            "SELECT o.id FROM zn_cascade o WHERE o.tenant_id = 1 AND o.state IN ({}) \
+             AND o.id <> {job} ORDER BY o.id LIMIT 1",
+            quoted(&zn_sql::cascade::PHASE)
+        ),
+        format!(
+            "SELECT o.id FROM zn_cascade o JOIN zn_job q ON q.tenant_id = o.tenant_id \
+             AND q.id = o.queue_job WHERE o.tenant_id = 1 AND o.state = 'fencing' \
+             AND q.state IN ({}) ORDER BY o.created_at, o.id LIMIT 1",
+            quoted(&zn_sql::cascade::LIVE_QUEUE)
+        ),
+        // The route's read and its two joins.
+        format!(
+            "SELECT j.state, a.state, q.state FROM zn_cascade j \
+             LEFT JOIN zn_cascade a ON (a.tenant_id, a.id) = (j.tenant_id, j.ahead) \
+             LEFT JOIN zn_job q ON (q.tenant_id, q.id) = (a.tenant_id, a.queue_job) \
+             WHERE j.tenant_id = 1 AND j.id = {job} AND j.starter = 7"
+        ),
+        // The forget's probes of what is left.
+        format!(
+            "DELETE FROM zn_cascade j WHERE j.tenant_id = 1 AND j.id = {job} \
+             AND j.state IN ('refused', 'done') \
+             AND NOT EXISTS (SELECT 1 FROM zn_cascade_work w WHERE w.tenant_id = 1 AND w.job = {job}) \
+             AND NOT EXISTS (SELECT 1 FROM zn_cascade_value v WHERE v.tenant_id = 1 AND v.job = {job})"
+        ),
     ];
     c.batch_execute("SET enable_seqscan = off").await?;
     for sql in plans {
@@ -1258,7 +1314,12 @@ async fn job_statements_tenant_led() -> Result {
         let conds: Vec<&String> = plan.iter().filter(|l| l.contains("Index Cond:")).collect();
         assert!(!conds.is_empty(), "{plan:?}");
         for line in conds {
-            assert!(line.contains("Index Cond: ((tenant_id = "), "{plan:?}");
+            // `(tenant_id = 1)` alone, or first of several: `((tenant_id = 1) AND ...)`.
+            assert!(
+                line.contains("Index Cond: ((tenant_id = ")
+                    || line.contains("Index Cond: (tenant_id = "),
+                "{plan:?}"
+            );
         }
     }
     Ok(())
@@ -1304,8 +1365,7 @@ async fn the_walk_migration_holds_its_index_and_bounds_the_cursor() -> Result {
     let refused = Cursor::Refused {
         refusal: Some(Refusal {
             model: "zt_task".into(),
-            constraint: "a \"quoted\" name".into(),
-            message: "tab\there, é, \u{1}".into(),
+            constraint: "a \"quoted\" name, tab\there, é, \u{1}".into(),
         }),
         clean: Clean::Work,
     };
@@ -1377,6 +1437,9 @@ async fn values_cleared_in_pages_while_fencing_then_await() -> Result {
         pages.push(gone?);
         let row = tx.cascade_job(job).await?.ok_or("the job")?;
         assert_eq!(row.state, JobState::Fencing, "the clean-up moves no state");
+        if pages.len() == 1 {
+            assert_eq!(row.cursor, None, "a full page leaves the cursor");
+        }
         tx.commit().await?;
     }
     // A full page leaves the cursor; the last, short one sets it, ready for the phase move.
@@ -1397,5 +1460,25 @@ async fn values_cleared_in_pages_while_fencing_then_await() -> Result {
         1,
         "the other job's values stay"
     );
+    Ok(())
+}
+
+/// `'a', 'b'`: fixed lowercase words as SQL literals.
+fn quoted(values: &[&str]) -> String {
+    values
+        .iter()
+        .map(|v| format!("'{v}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Fails unless `sent` is one statement in one round trip (rule 17; the page budgets of step 5b
+/// add these up).
+fn one(what: &str, sent: zn_testkit::Counts) -> Result {
+    Budget {
+        statements: 1,
+        round_trips: 1,
+    }
+    .check(what, sent)?;
     Ok(())
 }

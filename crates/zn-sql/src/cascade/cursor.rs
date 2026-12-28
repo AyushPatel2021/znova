@@ -51,13 +51,13 @@ pub enum Clean {
     Kept,
 }
 
-/// What a job was refused for, kept for the jobs route (step 6, `ZN-H422`): the model, the logic
-/// constraint and the constraint's own message, never a value.
+/// What a job was refused for, kept for the jobs route (step 6, `ZN-H422`): the model and the logic
+/// constraint, never a value. The route reads the constraint's message from the registry when it
+/// answers (a fixed generic one once a release removed the constraint).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub model: String,
     pub constraint: String,
-    pub message: String,
 }
 
 /// Where a delete job resumes.
@@ -192,7 +192,6 @@ impl Cursor {
                 if let Some(r) = refusal {
                     m.insert("model".to_owned(), Json::from(r.model.as_str()));
                     m.insert("constraint".to_owned(), Json::from(r.constraint.as_str()));
-                    m.insert("message".to_owned(), Json::from(r.message.as_str()));
                 }
             }
             Self::Fence
@@ -308,13 +307,12 @@ fn refused(m: &Map<String, Json>) -> Result<(Cursor, &'static [&'static str]), C
         let refusal = Refusal {
             model: text("model")?,
             constraint: text("constraint")?,
-            message: text("message")?,
         };
         let cursor = Cursor::Refused {
             refusal: Some(refusal),
             clean,
         };
-        Ok((cursor, &["clean", "model", "constraint", "message"]))
+        Ok((cursor, &["clean", "model", "constraint"]))
     } else {
         let cursor = Cursor::Refused {
             refusal: None,

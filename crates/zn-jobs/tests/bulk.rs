@@ -33,6 +33,8 @@ enum Page {
     Steal,
     /// Waits 30 s: cut at shutdown or at the lease's end.
     Hang,
+    /// Says it started (after its write), then waits until the test opens the gate.
+    Gated,
 }
 
 /// A bulk handler that plays `script`, one entry per page (`Done` past its end), counting pages.
@@ -41,6 +43,10 @@ struct Pager {
     script: Arc<Vec<Page>>,
     pages: Arc<AtomicUsize>,
     owner: String,
+    /// Told when a [`Page::Gated`] page started.
+    started: Arc<tokio::sync::Notify>,
+    /// Opened by the test to let a [`Page::Gated`] page go on.
+    gate: Arc<tokio::sync::Notify>,
 }
 
 impl Pager {
@@ -49,6 +55,8 @@ impl Pager {
             script: Arc::new(script.to_vec()),
             pages: Arc::new(AtomicUsize::new(0)),
             owner: owner.to_owned(),
+            started: Arc::new(tokio::sync::Notify::new()),
+            gate: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -79,6 +87,11 @@ impl BulkHandler for Pager {
                 }
                 Page::Hang => {
                     tokio::time::sleep(Duration::from_secs(30)).await;
+                    Ok(Step::More)
+                }
+                Page::Gated => {
+                    self.started.notify_one();
+                    self.gate.notified().await;
                     Ok(Step::More)
                 }
             }
@@ -231,13 +244,13 @@ async fn bulk_pause_of_a_second_releases_the_slot() -> common::Result {
 async fn bulk_short_pause_holds_no_transaction_and_no_row_lock() -> common::Result {
     let t = database().await?;
     let owner = Admin::connect(t.owner_url()).await?;
-    let pager = Pager::new(&[Page::More, Page::Done], t.owner_url());
+    let pager = Pager::new(&[Page::More, Page::Gated, Page::Done], t.owner_url());
     let mut config = quick();
     config.lease = Duration::from_secs(10);
     let w = worker(
         t.db(),
         &pager,
-        Pace::new(Duration::from_secs(30), Duration::from_millis(900)),
+        Pace::new(Duration::from_secs(30), Duration::from_millis(50)),
         config,
     )?;
     let id = add(t.db()).await?;
@@ -245,39 +258,34 @@ async fn bulk_short_pause_holds_no_transaction_and_no_row_lock() -> common::Resu
         let w = w.clone();
         async move { w.pass(T1).await }
     });
-    // Page 1 committed (its row is visible to another session): the run is in its pause.
-    let mut committed = false;
-    for _ in 0..2000 {
-        if runs(t.db(), T1).await?.len() == 1 {
-            committed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    assert!(committed, "page 1 never committed");
-    owner.script(NO_OPEN_TRANSACTION).await?;
+    // Page 2 wrote its row and waits: page 1 committed and paused before it, holding nothing it
+    // still holds now. Nothing here depends on how long the pause lasts.
+    pager.started.notified().await;
+    assert_eq!(
+        runs(t.db(), T1).await?,
+        [id],
+        "page 1 committed, page 2 not yet"
+    );
+    owner.script(ONE_OPEN_TRANSACTION).await?;
     owner
         .script(&format!(
             "SELECT 1 FROM zn_job WHERE id = {id} FOR UPDATE NOWAIT"
         ))
         .await?;
-    assert_eq!(w.slots().in_use, 1, "the pause keeps only its writer slot");
-    assert_eq!(
-        pager.pages(),
-        1,
-        "the probes ran inside the pause, before page 2"
-    );
+    assert_eq!(w.slots().in_use, 1, "one writer slot for the run");
+    pager.gate.notify_one();
     assert_eq!(pass.await??.outcomes, [(id, Outcome::Done)]);
-    assert_eq!(runs(t.db(), T1).await?, [id, id]);
+    assert_eq!(pager.pages(), 3);
+    assert_eq!(runs(t.db(), T1).await?, [id, id, id]);
     Ok(())
 }
 
-/// Fails unless no session of the application role in this database is idle in a transaction or
-/// running a statement.
-const NO_OPEN_TRANSACTION: &str = "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_stat_activity \
+/// Fails unless exactly one session of the application role in this database is in a transaction:
+/// the page in flight (idle in it while it waits), never the one before it.
+const ONE_OPEN_TRANSACTION: &str = "DO $$ BEGIN IF (SELECT count(*) FROM pg_stat_activity \
      WHERE datname = current_database() AND usename <> current_user \
-     AND (state LIKE 'idle in transaction%' OR state = 'active')) \
-     THEN RAISE EXCEPTION 'a transaction is open'; END IF; END $$";
+     AND state LIKE 'idle in transaction%') <> 1 \
+     THEN RAISE EXCEPTION 'not one transaction open'; END IF; END $$";
 
 #[tokio::test]
 async fn bulk_wait_keeps_the_page_and_releases_later() -> common::Result {

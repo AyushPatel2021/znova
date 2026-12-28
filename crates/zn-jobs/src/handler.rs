@@ -419,12 +419,6 @@ impl Handlers {
         );
         self
     }
-
-    /// The bulk kinds, sorted.
-    #[must_use]
-    pub fn bulk_kinds(&self) -> Vec<String> {
-        self.sorted(|e| matches!(e.runs, Runs::Bulk(..)))
-    }
 }
 
 #[cfg(test)]

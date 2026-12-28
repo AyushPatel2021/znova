@@ -150,6 +150,11 @@ pub(crate) async fn run(
             return worker.release(tenant, row, &timed_out()).await;
         };
         let tx = begun?;
+        // As a plain job: a connection that came at the deadline runs nothing.
+        if Instant::now() >= deadline {
+            drop(tx);
+            return worker.release(tenant, row, &timed_out()).await;
+        }
         let step = match tokio::time::timeout_at(until, handler.page(job, &tx)).await {
             Ok(Ok(step)) => step,
             Ok(Err(failure)) => {
@@ -166,8 +171,11 @@ pub(crate) async fn run(
         // long enough to free the slot, gives the job back with its `COMMIT`.
         let (item, then) = match step {
             Step::Done => {
-                metrics.bulk_page(kind);
-                return worker.finish(tx, row).await;
+                let outcome = worker.finish(tx, row).await?;
+                if outcome == Outcome::Done {
+                    metrics.bulk_page(kind);
+                }
+                return Ok(outcome);
             }
             Step::Wait(wait) => {
                 let Ok(delay) = crate::effect::later_delay(wait) else {
