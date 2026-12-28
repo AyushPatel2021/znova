@@ -42,12 +42,22 @@
 //! order until it holds `cap + 1` of the group's rows: the whole range for a small group, and for
 //! a large one cheap only when its rows are spread along the order (when the key follows the order,
 //! a period or batch field on records ordered by a sequence or date, it reads up to the whole
-//! range too, so a page of such groups can pass the statement timeout, `ZN-H453`, until #881). So
-//! the page's subquery splits the page by each group's count: `(WITH "zn$p" AS
+//! range too, which is why a walk exists: [`Walk::Order`], below). So the page's subquery splits
+//! the page by each group's count: `(WITH "zn$p" AS
 //! MATERIALIZED (<the group page>) SELECT "zn$p".*, COALESCE("zn$r"."a", "zn$l"."a") AS "a" FROM
 //! "zn$p" LEFT JOIN (<one partitioned scan of the small groups>) AS "zn$r" ON <keys match> LEFT
 //! JOIN LATERAL (<the laterals, gated on a large count>) AS "zn$l" ON true) AS "zn$g"`, the select
 //! list naming `"zn$g"`'s columns and the `ref` keys' laterals as above (`records_split`).
+//!
+//! With [`Walk::Order`] (#881: an index holds the records' whole order) a large group is read by a
+//! bounded walk instead of a lateral: the page also takes each group's seek (`"s"`, the extreme of
+//! the order's first term over its rows), and `"zn$l"` becomes a materialized step that reads, per
+//! large group, the order index from that seek for at most the group's count of the tenant's rows,
+//! then keeps the group's rows under the scope and filter up to `cap + 1`. Every row of the group
+//! sits at or after its seek, so a walk that comes back with fewer than `least(count, cap + 1)`
+//! rows only means other rows were read first; such a group joins the scan side's keys (a `UNION
+//! ALL` into its semi join) and the scan answers it. Each group's read is bounded by its count, the
+//! whole page's by the filter (`records_walk`).
 
 use super::cond::and_filter;
 use super::read::{direction, file_columns, file_join, out, ref_columns, ref_join};
@@ -55,8 +65,8 @@ use super::writer::{TENANT, Writer};
 use super::{TENANT_SETTING, agg_name, check_limit, order};
 use crate::error::RenderError;
 use crate::query::{
-    Agg, Col, Dir, FILE_WIDTH, GroupRecords, GroupedRead, KeyPath, OrderBy, RefJoin, Statement,
-    Value,
+    Agg, Col, Dir, FILE_WIDTH, GroupRecords, GroupedRead, KeyPath, OrderBy, RefJoin, Seek,
+    Statement, Value, Walk,
 };
 
 /// Nullable key columns a group's records are read for by gated branches, one index range each
@@ -117,26 +127,21 @@ fn grouped_in(
             "a split grouped read's first measure, count(*),",
         ));
     }
-    group_page(&mut w, q, scoped, !scan)?;
+    let seek = match q.records.path {
+        KeyPath::Scan {
+            walk: Walk::Order { seek },
+            ..
+        } => seek_of(&q.records, seek)?,
+        _ => None,
+    };
+    group_page(&mut w, q, scoped, !scan, seek)?;
     let page = w.sql.split_off(mark);
     let mut refs = Vec::with_capacity(q.key_refs.len());
     for r in &q.key_refs {
         refs.push(key_join(&mut w, q, r, scoped)?);
     }
     let joins = w.sql.split_off(mark);
-    // Without an index on the keys, the small groups by one partitioned scan and the large ones by
-    // their laterals, inside the page's subquery (#841).
-    let records = match q.records.path {
-        KeyPath::Index => {
-            let outer: Vec<String> = (0..g.group_by.len()).map(group_col).collect();
-            records_lateral(&mut w, &q.records, &outer, "zn$r", scoped)?;
-            w.sql.split_off(mark)
-        }
-        KeyPath::Scan { rows, .. } => {
-            records_split(&mut w, &q.records, scoped, rows)?;
-            w.sql.split_off(mark)
-        }
-    };
+    let (walks, records) = group_records(&mut w, q, scoped, seek, mark)?;
     if scan {
         for i in 0..g.group_by.len() + g.measures.len() {
             w.push(if i == 0 { "SELECT " } else { ", " });
@@ -169,6 +174,10 @@ fn grouped_in(
     if scan {
         w.push("(WITH \"zn$p\" AS MATERIALIZED (");
         w.push(&page);
+        if let Some(walks) = &walks {
+            w.push("), \"zn$l\" AS MATERIALIZED (");
+            w.push(walks);
+        }
         w.push(
             ") SELECT \"zn$p\".*, COALESCE(\"zn$r\".\"a\", \"zn$l\".\"a\") AS \"a\" FROM \"zn$p\"",
         );
@@ -230,6 +239,7 @@ fn group_page(
     q: &GroupedRead,
     scoped: bool,
     wrap: bool,
+    seek: Option<(&str, &OrderBy)>,
 ) -> Result<(), RenderError> {
     let page = &q.groups;
     w.enter(&page.from.alias)?;
@@ -254,6 +264,16 @@ fn group_page(
         }
         w.push(")");
         out(w, &mut at);
+    }
+    // A walked page's seek (#881): the records' first order term's extreme per group, as `"s"`.
+    if let Some((agg, first)) = seek {
+        w.push(", ");
+        w.push(agg);
+        w.col(&Col {
+            alias: page.from.alias.clone(),
+            column: first.col.column.clone(),
+        })?;
+        w.push(") AS \"s\"");
     }
     super::from_where(w, &page.from.table, &page.from.alias, scoped);
     and_filter(w, &page.filter)?;
@@ -464,6 +484,9 @@ fn array_head(w: &mut Writer, r: &GroupRecords) {
 struct BranchText {
     /// The tenant, scope and filter.
     filter: String,
+    /// Its first part, the tenant (and the gate when scoped); the rest of `filter` is ` AND <scope
+    /// and filter>`, or nothing.
+    head: usize,
     /// Each key column, as `"<alias>"."<column>"`.
     inner: Vec<String>,
     /// ` ORDER BY <keys>, <order>`.
@@ -510,6 +533,7 @@ fn branch_text(
         w.push("\"zn$t\".\"t\" IS NOT NULL AND ");
     }
     w.tenant_filter(&r.from.alias);
+    let head = w.sql.len() - mark;
     and_filter(w, &r.filter)?;
     let filter = w.sql.split_off(mark);
     let mut inner = Vec::with_capacity(r.keys.len());
@@ -548,6 +572,7 @@ fn branch_text(
     let select = w.sql.split_off(mark);
     Ok(BranchText {
         filter,
+        head,
         inner,
         ordered,
         limit,
@@ -670,8 +695,8 @@ fn array_agg(w: &mut Writer, r: &GroupRecords) {
 ///   branch gated on `"zn$p"."c<k>" > $s`, so a small group's lateral reads nothing. A large group
 ///   holds more than `rows` of the filter's rows, so its lateral stops at the cap after about
 ///   `cap + 1` times its share of them when its rows are spread along the records' order, and after
-///   up to the whole filter when the key follows that order (a page of such groups can pass the
-///   statement timeout and is refused with `ZN-H453` until #881; see the module doc).
+///   up to the whole filter when the key follows that order (a walk, [`Walk::Order`], bounds that
+///   by the group's count; see the module doc and `records_walk`).
 ///
 /// A nullable key is compared on the scan side as `ARRAY[<key>]`: array equality takes two nulls
 /// as equal and still hashes, so the null group is one more key of the same semi join and the same
@@ -701,7 +726,7 @@ fn records_split(
     let small = w.sql.split_off(mark);
     let count = format!("\"zn$p\".\"c{}\"", r.keys.len());
     w.push(" LEFT JOIN (");
-    let on = records_scan(w, r, &text, &ordered, &format!("{count} <= {small}"));
+    let on = records_scan(w, r, &text, &ordered, &format!("{count} <= {small}"), None);
     w.push(") AS \"zn$r\" ON ");
     w.push(&on);
     let outer: Vec<String> = (0..r.keys.len())
@@ -722,14 +747,16 @@ fn records_split(
 }
 
 /// The scan side of [`records_split`] (`"zn$r"`) from the shared text, `ordered` the records'
-/// own order (` ORDER BY <order>`) and `small` the condition on `"zn$p"` its groups meet. Returns
-/// the condition that joins a group of `"zn$p"` to its row of `"zn$r"`.
+/// own order (` ORDER BY <order>`) and `small` the condition on `"zn$p"` its groups meet; with
+/// `also`, a condition on `"zn$l"` (the walks of [`records_walk`]) whose groups it reads too.
+/// Returns the condition that joins a group of `"zn$p"` to its row of `"zn$r"`.
 fn records_scan(
     w: &mut Writer,
     r: &GroupRecords,
     text: &BranchText,
     ordered: &str,
     small: &str,
+    also: Option<&str>,
 ) -> String {
     // A nullable key compares as a one-element array: equal for two nulls, and hashable.
     let keyed = |column: String, nullable: bool| {
@@ -774,8 +801,10 @@ fn records_scan(
     let mut on = Vec::with_capacity(r.keys.len());
     let mut row = Vec::with_capacity(r.keys.len());
     let mut page = Vec::with_capacity(r.keys.len());
+    let mut walked = Vec::with_capacity(r.keys.len());
     for (i, ((_, nullable), column)) in r.keys.iter().zip(&text.inner).enumerate() {
         let key = keyed(format!("\"zn$p\".\"c{i}\""), *nullable);
+        walked.push(keyed(format!("\"zn$l\".\"c{i}\""), *nullable));
         row.push(keyed(column.clone(), *nullable));
         on.push(format!(
             "{} = {key}",
@@ -795,6 +824,15 @@ fn records_scan(
         w.push(" FROM \"zn$p\" WHERE ");
     }
     w.push(small);
+    if let Some(also) = also {
+        w.push(" UNION ALL SELECT");
+        if !walked.is_empty() {
+            w.push(" ");
+            w.push(&walked.join(", "));
+        }
+        w.push(" FROM \"zn$l\" WHERE ");
+        w.push(also);
+    }
     w.push(")");
     w.push(") AS ");
     w.ident(&r.from.alias);
@@ -815,6 +853,220 @@ fn records_scan(
     } else {
         on.join(" AND ")
     }
+}
+
+// ── The bounded walk (docs/decisions.md section 5, *An unindexed grouping*, #881) ──
+
+/// The records of each group, written from `mark` on and split off: with an index on the keys a
+/// lateral each; without one the small groups by one partitioned scan and the large ones by their
+/// laterals (#841) or their walks (#881), inside the page's subquery. Answers the walks' `"zn$l"`
+/// step, when there is one, and the records' text.
+fn group_records(
+    w: &mut Writer,
+    q: &GroupedRead,
+    scoped: bool,
+    seek: Option<(&str, &OrderBy)>,
+    mark: usize,
+) -> Result<(Option<String>, String), RenderError> {
+    let walks = match q.records.path {
+        KeyPath::Index => {
+            let outer: Vec<String> = (0..q.groups.group_by.len()).map(group_col).collect();
+            records_lateral(w, &q.records, &outer, "zn$r", scoped)?;
+            None
+        }
+        KeyPath::Scan {
+            rows,
+            walk: Walk::Laterals,
+        } => {
+            records_split(w, &q.records, scoped, rows)?;
+            None
+        }
+        KeyPath::Scan {
+            rows,
+            walk: Walk::Order { .. },
+        } => Some(records_walk(w, &q.records, scoped, rows, seek)?),
+    };
+    Ok((walks, w.sql.split_off(mark)))
+}
+
+/// The seek of a walked page ([`Walk::Order`]): the aggregate (with its opening parenthesis) the
+/// group page gives as `"s"` and the records' first order term, or `None` for [`Seek::None`]. `min`
+/// for an ascending term and `max` for a descending one, `bool_and` and `bool_or` for a `bool`.
+///
+/// # Errors
+/// `ZN-S302` a records order without terms (a walk needs one to read in); `ZN-S309` a first term
+/// on another alias than the records'.
+fn seek_of(r: &GroupRecords, seek: Seek) -> Result<Option<(&'static str, &OrderBy)>, RenderError> {
+    let Some(first) = r.order.first() else {
+        return Err(RenderError::Empty("a walked group's records order"));
+    };
+    if first.col.alias != r.from.alias {
+        return Err(RenderError::UnknownAlias(format!(
+            "{}.{} is no column of the walked records",
+            first.col.alias.as_str(),
+            first.col.column.as_str()
+        )));
+    }
+    let desc = first.dir == Dir::Desc;
+    Ok(match seek {
+        Seek::Extreme => Some((if desc { "max(" } else { "min(" }, first)),
+        Seek::Bool => Some((if desc { "bool_or(" } else { "bool_and(" }, first)),
+        Seek::None => None,
+    })
+}
+
+/// The walks of a page whose records' whole order an index holds ([`Walk::Order`]), as the text of
+/// the CTE `"zn$l"`, and, written to `w`, the joins that follow `FROM "zn$p"`: ` LEFT JOIN "zn$l"
+/// ON <keys match> LEFT JOIN (<scan>) AS "zn$r" ON <keys match>`.
+///
+/// - `"zn$l"`: per group of more than `rows` records (bound once as `$s`), its keys, its count,
+///   its records `"a"` and how many it kept, `"n"`: `SELECT "zn$p"."c0", ..., "zn$w"."a",
+///   "zn$w"."n" FROM "zn$p" CROSS JOIN LATERAL (SELECT array_agg(...) AS "a", count(*) AS "n" FROM
+///   (SELECT <columns>, <refs>, <files>, <order keys> FROM (SELECT <alias>.* FROM (SELECT
+///   <alias>.* FROM <table> AS <alias> WHERE <tenant> [AND <first term> >= "zn$p"."s"] ORDER BY
+///   <order> LIMIT "zn$p"."c<k>") AS <alias> WHERE [<scope, filter> AND] <keys match> ORDER BY
+///   <order> LIMIT $r) AS <alias> <joins>) AS "zn$x") AS "zn$w" WHERE "zn$p"."c<k>" > $s`. The
+///   innermost read walks the order index from the group's seek (`<=` for a descending first
+///   term; none for [`Seek::None`]) and reads at most the group's own count of rows, so the walks
+///   of a page read at most the filter once whatever the layout; the scope and filter apply after
+///   that cut on purpose, so the cut counts index rows read, whatever the filter drops (a row they
+///   drop is read and dropped before anything ranks, counts or leaves the statement). The key
+///   match is `=` for a column that never holds null and `IS NOT DISTINCT FROM` for a nullable
+///   one (at most `c` rows, no index needed, so no branches). The `ref` and file joins run after
+///   the cut at `cap + 1`.
+/// - A walk is complete when it kept `least(count, cap + 1)` rows: every row of the group whose
+///   first term is not null lies at or after the seek in the records' order, so the rows it kept
+///   are the group's first ones. Otherwise its group joins the small ones on the scan side of
+///   [`records_split`], whose semi join reads `<small keys> UNION ALL SELECT <keys> FROM "zn$l"
+///   WHERE "zn$l"."n" < least("zn$l"."c<k>", $r)`, and the answer's `COALESCE("zn$r"."a",
+///   "zn$l"."a")` takes the scan's row. A null first term sorts last (or never holds null, for a
+///   twin order), so the seek only ever makes a walk come back short, never take a wrong row.
+///
+/// # Errors
+/// `ZN-S301` a cap above [`super::MAX_LIMIT`], `ZN-S302` no columns or no order, `ZN-S304`,
+/// `ZN-S309`, `ZN-S306`, `ZN-S308`.
+fn records_walk(
+    w: &mut Writer,
+    r: &GroupRecords,
+    scoped: bool,
+    rows: u32,
+    seek: Option<(&str, &OrderBy)>,
+) -> Result<String, RenderError> {
+    check_limit(Some(r.cap))?;
+    if r.columns.is_empty() {
+        return Err(RenderError::Empty("grouped records columns"));
+    }
+    if r.order.is_empty() {
+        return Err(RenderError::Empty("a walked group's records order"));
+    }
+    let by = key_order(r);
+    w.enter(&r.from.alias)?;
+    let text = branch_text(w, r, &by, scoped)?;
+    let mark = w.sql.len();
+    order(w, &r.order)?;
+    let ordered = w.sql.split_off(mark);
+    w.value(&Value::Int(rows.into()));
+    let small = w.sql.split_off(mark);
+    let from = if let Some((_, first)) = seek {
+        w.col(&first.col)?;
+        let column = w.sql.split_off(mark);
+        let op = if first.dir == Dir::Desc { "<=" } else { ">=" };
+        format!(" AND {column} {op} \"zn$p\".\"s\"")
+    } else {
+        String::new()
+    };
+    let k = r.keys.len();
+    let count = format!("\"zn$p\".\"c{k}\"");
+    let (matched, on) = walk_matches(r, &text);
+    // The walks, as the CTE's text.
+    w.push("SELECT ");
+    for i in 0..=k {
+        w.push("\"zn$p\".\"c");
+        w.push(&i.to_string());
+        w.push("\", ");
+    }
+    w.push("\"zn$w\".\"a\", \"zn$w\".\"n\" FROM \"zn$p\" CROSS JOIN LATERAL (SELECT ");
+    array_agg(w, r);
+    w.push(", count(*) AS \"n\" FROM (SELECT ");
+    w.push(&text.select);
+    w.push(" FROM (SELECT ");
+    w.ident(&r.from.alias);
+    w.push(".* FROM (SELECT ");
+    w.ident(&r.from.alias);
+    w.push(".* FROM ");
+    w.ident(&r.from.table);
+    w.push(" AS ");
+    w.ident(&r.from.alias);
+    w.push(" WHERE ");
+    w.push(&text.filter[..text.head]);
+    w.push(&from);
+    w.push(&ordered);
+    w.push(" LIMIT ");
+    w.push(&count);
+    w.push(") AS ");
+    w.ident(&r.from.alias);
+    if !matched.is_empty() {
+        w.push(" WHERE ");
+        w.push(&matched.join(" AND "));
+    }
+    w.push(&ordered);
+    w.push(" LIMIT ");
+    w.push(&text.limit);
+    w.push(") AS ");
+    w.ident(&r.from.alias);
+    w.push(&text.joins);
+    w.push(") AS \"zn$x\") AS \"zn$w\" WHERE ");
+    w.push(&count);
+    w.push(" > ");
+    w.push(&small);
+    let walks = w.sql.split_off(mark);
+    // The joins after `FROM "zn$p"`: the walks, then the scan of the small and short groups.
+    w.push(" LEFT JOIN \"zn$l\" ON ");
+    w.push(&if on.is_empty() {
+        "true".to_owned()
+    } else {
+        on.join(" AND ")
+    });
+    w.push(" LEFT JOIN (");
+    let short = format!("\"zn$l\".\"n\" < least(\"zn$l\".\"c{k}\", {})", text.limit);
+    let joined = records_scan(
+        w,
+        r,
+        &text,
+        &ordered,
+        &format!("{count} <= {small}"),
+        Some(&short),
+    );
+    w.push(") AS \"zn$r\" ON ");
+    w.push(&joined);
+    for _ in 0..=r.refs.len() + 2 * r.files.len() {
+        w.leave();
+    }
+    Ok(walks)
+}
+
+/// What a walk keeps after its cut and how `"zn$l"` joins back: the scope and filter (the part of
+/// the branch filter after the tenant's) and each key matching the page's, `=` for a column that
+/// never holds null and `IS NOT DISTINCT FROM` for a nullable one; and the join's terms, `=` or
+/// `ARRAY[..] = ARRAY[..]` (array equality takes two nulls as equal and still hashes).
+fn walk_matches(r: &GroupRecords, text: &BranchText) -> (Vec<String>, Vec<String>) {
+    let k = r.keys.len();
+    let mut matched: Vec<String> = Vec::with_capacity(k + 1);
+    if let Some(scope) = text.filter[text.head..].strip_prefix(" AND ") {
+        matched.push(scope.to_owned());
+    }
+    let mut on = Vec::with_capacity(k);
+    for (i, ((_, nullable), column)) in r.keys.iter().zip(&text.inner).enumerate() {
+        let (key, walked) = (format!("\"zn$p\".\"c{i}\""), format!("\"zn$l\".\"c{i}\""));
+        if *nullable {
+            matched.push(format!("{column} IS NOT DISTINCT FROM {key}"));
+            on.push(format!("ARRAY[{walked}] = ARRAY[{key}]"));
+        } else {
+            matched.push(format!("{column} = {key}"));
+            on.push(format!("{walked} = {key}"));
+        }
+    }
+    (matched, on)
 }
 
 #[cfg(test)]

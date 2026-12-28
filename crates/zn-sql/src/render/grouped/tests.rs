@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::Ident;
-use crate::query::{Aggregate, CmpOp, Cond, TableRef, TenantId};
+use crate::query::{Aggregate, CmpOp, Cond, Seek, TableRef, TenantId, Walk};
 
 fn id(s: &str) -> Ident {
     Ident::new(s).unwrap()
@@ -766,4 +766,267 @@ fn each_refusal_of_the_scan_has_its_code() {
     let mut q = scanned(&[("state", true)]);
     q.records.columns.push(col("t0", "name"));
     assert_eq!(grouped_read(&q).err().map(|e| e.code()), Some("ZN-S309"));
+}
+
+// ── The bounded walk (#881) ──
+
+/// [`grouped`] read along [`KeyPath::Scan`] with its large groups walked from `seek`.
+fn walked(keys: &[(&str, bool)], seek: Seek) -> GroupedRead {
+    let mut q = grouped(keys);
+    q.records.path = KeyPath::Scan {
+        rows: SCAN_ROWS,
+        walk: Walk::Order { seek },
+    };
+    q
+}
+
+/// The CTE of the walks, `"zn$l"`, of a walked statement.
+fn walks(s: &str) -> &str {
+    let start = s.find(r#""zn$l" AS MATERIALIZED ("#).unwrap();
+    let end = s.find(r#") SELECT "zn$p".*"#).unwrap();
+    &s[start..end]
+}
+
+#[test]
+fn a_walked_key_reads_each_large_group_from_its_seek_bounded_by_its_count() {
+    let st = grouped_read(&walked(&[("state", false)], Seek::Extreme)).unwrap();
+    let array = concat!(
+        r#"array_agg(ROW("zn$x"."c0", "zn$x"."c1") "#,
+        r#"ORDER BY "zn$x"."o0" ASC NULLS LAST, "zn$x"."o1" ASC NULLS LAST) AS "a""#
+    );
+    let select =
+        r#"SELECT "g1"."id" AS "c0", "g1"."name" AS "c1", "g1"."name" AS "o0", "g1"."id" AS "o1""#;
+    let order = r#"ORDER BY "g1"."name" ASC NULLS LAST, "g1"."id" ASC NULLS LAST"#;
+    assert_eq!(
+        st.sql,
+        [
+            r#"SELECT "zn$g"."c0", "zn$g"."c1", "zn$g"."a" FROM (WITH "zn$p" AS MATERIALIZED ("#,
+            r#"SELECT "t0"."state" AS "c0", count(*) AS "c1", min("t0"."name") AS "s" "#,
+            r#"FROM "sales_order" AS "t0" WHERE "t0"."tenant_id" = $1::int8 GROUP BY "t0"."state" "#,
+            r#"ORDER BY "t0"."state" ASC NULLS LAST LIMIT $2::int8), "#,
+            // The walks: from the seek, at most the group's count, then the key, then the cut.
+            r#""zn$l" AS MATERIALIZED (SELECT "zn$p"."c0", "zn$p"."c1", "zn$w"."a", "zn$w"."n" "#,
+            r#"FROM "zn$p" CROSS JOIN LATERAL (SELECT "#,
+            array,
+            r#", count(*) AS "n" FROM ("#,
+            select,
+            r#" FROM (SELECT "g1".* FROM (SELECT "g1".* FROM "sales_order" AS "g1" "#,
+            r#"WHERE "g1"."tenant_id" = $1::int8 AND "g1"."name" >= "zn$p"."s" "#,
+            order,
+            r#" LIMIT "zn$p"."c1") AS "g1" WHERE "g1"."state" = "zn$p"."c0" "#,
+            order,
+            r#" LIMIT $3::int8) AS "g1") AS "zn$x") AS "zn$w" WHERE "zn$p"."c1" > $4::int8) "#,
+            r#"SELECT "zn$p".*, COALESCE("zn$r"."a", "zn$l"."a") AS "a" FROM "zn$p" "#,
+            r#"LEFT JOIN "zn$l" ON "zn$l"."c0" = "zn$p"."c0" "#,
+            // The small groups and the short walks: one scan.
+            r#"LEFT JOIN (SELECT "zn$x"."k0", "#,
+            array,
+            " FROM (",
+            select,
+            r#", "g1"."state" AS "k0" FROM (SELECT "g1".*, row_number() OVER ("#,
+            r#"PARTITION BY "g1"."state" "#,
+            order,
+            r#") AS "zn$n" FROM "sales_order" AS "g1" WHERE "g1"."tenant_id" = $1::int8 "#,
+            r#"AND ("g1"."state") IN (SELECT "zn$p"."c0" FROM "zn$p" WHERE "zn$p"."c1" <= $4::int8 "#,
+            r#"UNION ALL SELECT "zn$l"."c0" FROM "zn$l" "#,
+            r#"WHERE "zn$l"."n" < least("zn$l"."c1", $3::int8))) "#,
+            r#"AS "g1" WHERE "g1"."zn$n" <= $3::int8) AS "zn$x" GROUP BY "zn$x"."k0") AS "zn$r" "#,
+            r#"ON "zn$r"."k0" = "zn$p"."c0") AS "zn$g" ORDER BY "zn$g"."c0" ASC NULLS LAST"#,
+        ]
+        .concat()
+    );
+    // Tenant, page, cap + 1 and the split's count, each bound once.
+    assert_eq!(
+        st.params,
+        vec![
+            Some(Value::Int(7)),
+            Some(Value::Int(20)),
+            Some(Value::Int(6)),
+            Some(Value::Int(SCAN_ROWS.into()))
+        ]
+    );
+}
+
+#[test]
+fn the_seek_follows_the_first_terms_direction_and_type() {
+    let mut q = walked(&[("state", false)], Seek::Extreme);
+    q.records.order[0].dir = Dir::Desc;
+    let s = sql(&q);
+    assert!(s.contains(r#"max("t0"."name") AS "s""#), "{s}");
+    assert!(s.contains(r#""g1"."name" <= "zn$p"."s""#), "{s}");
+    // The twin: every term descending nulls first, walked backward from the greatest.
+    for o in &mut q.records.order {
+        o.dir = Dir::Desc;
+        o.nulls_first = true;
+    }
+    let s = sql(&q);
+    assert!(s.contains(r#"max("t0"."name") AS "s""#), "{s}");
+    assert!(
+        s.contains(concat!(
+            r#"AND "g1"."name" <= "zn$p"."s" ORDER BY "g1"."name" DESC NULLS FIRST, "#,
+            r#""g1"."id" DESC NULLS FIRST LIMIT "zn$p"."c1""#
+        )),
+        "{s}"
+    );
+    // A `bool` first term: `bool_and` ascending, `bool_or` descending.
+    let mut q = walked(&[("state", false)], Seek::Bool);
+    let s = sql(&q);
+    assert!(s.contains(r#"bool_and("t0"."name") AS "s""#), "{s}");
+    assert!(s.contains(r#""g1"."name" >= "zn$p"."s""#), "{s}");
+    q.records.order[0].dir = Dir::Desc;
+    let s = sql(&q);
+    assert!(s.contains(r#"bool_or("t0"."name") AS "s""#), "{s}");
+    assert!(s.contains(r#""g1"."name" <= "zn$p"."s""#), "{s}");
+    // No aggregate for the type: no seek column and the walk starts at the tenant's first row.
+    let s = sql(&walked(&[("state", false)], Seek::None));
+    assert!(
+        !s.contains(r#"AS "s""#) && !s.contains(r#""zn$p"."s""#),
+        "{s}"
+    );
+    assert!(
+        s.contains(r#"WHERE "g1"."tenant_id" = $1::int8 ORDER BY "g1"."name" ASC"#),
+        "{s}"
+    );
+}
+
+#[test]
+fn a_nullable_walked_key_matches_null_safe_without_branches() {
+    let s = sql(&walked(&[("state", true), ("kind", false)], Seek::Extreme));
+    let l = walks(&s);
+    assert!(
+        l.contains(concat!(
+            r#"WHERE "g1"."state" IS NOT DISTINCT FROM "zn$p"."c0" "#,
+            r#"AND "g1"."kind" = "zn$p"."c1" ORDER BY"#
+        )),
+        "{l}"
+    );
+    assert!(!l.contains(" UNION ALL "), "{l}");
+    // Both joins compare the nullable key as an array.
+    assert!(
+        s.contains(concat!(
+            r#"LEFT JOIN "zn$l" ON ARRAY["zn$l"."c0"] = ARRAY["zn$p"."c0"] "#,
+            r#"AND "zn$l"."c1" = "zn$p"."c1" LEFT JOIN ("#
+        )),
+        "{s}"
+    );
+    assert!(
+        s.contains(concat!(
+            r#"UNION ALL SELECT ARRAY["zn$l"."c0"], "zn$l"."c1" FROM "zn$l" "#,
+            r#"WHERE "zn$l"."n" < least("zn$l"."c2", $3::int8)"#
+        )),
+        "{s}"
+    );
+    // Two and three nullable keys: still one walk, no branches; the one UNION ALL is the scan's.
+    for keys in [
+        &[("a", true), ("b", true)][..],
+        &[("a", true), ("b", true), ("c", true)][..],
+    ] {
+        let s = sql(&walked(keys, Seek::Extreme));
+        assert!(!walks(&s).contains(" UNION ALL "), "{s}");
+        assert_eq!(s.matches(" UNION ALL ").count(), 1, "{s}");
+        for (i, (k, _)) in keys.iter().enumerate() {
+            let same = format!(r#""g1"."{k}" IS NOT DISTINCT FROM "zn$p"."c{i}""#);
+            assert!(walks(&s).contains(&same), "{same}: {s}");
+        }
+    }
+}
+
+#[test]
+fn a_walk_without_a_grouping_walks_the_one_group() {
+    let s = sql(&walked(&[], Seek::Extreme));
+    let l = walks(&s);
+    assert!(
+        l.contains(r#"SELECT "zn$p"."c0", "zn$w"."a", "zn$w"."n" FROM "zn$p""#),
+        "{l}"
+    );
+    assert!(
+        l.contains(r#"LIMIT "zn$p"."c0") AS "g1" ORDER BY "g1"."name""#),
+        "no key to match: {l}"
+    );
+    assert!(s.contains(r#"LEFT JOIN "zn$l" ON true LEFT JOIN ("#), "{s}");
+    assert!(
+        s.contains(concat!(
+            r#"AND EXISTS (SELECT FROM "zn$p" WHERE "zn$p"."c0" <= $4::int8 "#,
+            r#"UNION ALL SELECT FROM "zn$l" WHERE "zn$l"."n" < least("zn$l"."c0", $3::int8))"#
+        )),
+        "{s}"
+    );
+}
+
+#[test]
+fn the_walk_filters_after_its_count_and_joins_refs_and_files_after_its_cut() {
+    let mut q = walked(&[("state", false)], Seek::Extreme);
+    let amount = Cond::Cmp {
+        col: col("g1", "amount"),
+        op: CmpOp::Ge,
+        value: Value::Int(90),
+    };
+    q.records.filter = amount;
+    q.records.columns.push(col("g1", "customer"));
+    q.records.columns.push(col("g1", "photo"));
+    q.records.refs = vec![RefJoin {
+        column: col("g1", "customer"),
+        from: TableRef {
+            table: id("contacts_contact"),
+            alias: id("r1"),
+        },
+        filter: Cond::True,
+        display: Some(id("name")),
+        inner: false,
+    }];
+    q.records.files = vec![crate::query::FileJoin {
+        column: col("g1", "photo"),
+        file: id("f2"),
+        blob: id("b3"),
+    }];
+    let st = scoped_grouped_read(&q).unwrap();
+    let s = st.sql.as_str();
+    let l = walks(s);
+    // The innermost read holds the gate, the tenant and the seek only; the filter comes after the
+    // count's cut, before the key.
+    assert!(
+        l.contains(concat!(
+            r#"WHERE "zn$t"."t" IS NOT NULL AND "g1"."tenant_id" = $1::int8 "#,
+            r#"AND "g1"."name" >= "zn$p"."s" ORDER BY"#
+        )),
+        "{l}"
+    );
+    let cut = l.find(r#"LIMIT "zn$p"."c1") AS "g1" WHERE "g1"."amount" >= $3::int8 AND "g1"."state" = "zn$p"."c0""#);
+    assert!(cut.is_some(), "{l}");
+    // The joins run inside the walks after the cap's cut, once there and once in the scan.
+    let joins = l.find(r#"LEFT JOIN "contacts_contact" AS "r1""#).unwrap();
+    let capped = l.find(r#"LIMIT $4::int8) AS "g1""#).unwrap();
+    assert!(capped < joins, "{l}");
+    assert_eq!(
+        s.matches(r#"LEFT JOIN "contacts_contact" AS "r1""#).count(),
+        2,
+        "{s}"
+    );
+    assert_eq!(
+        s.matches(r#"LEFT JOIN "zn_file" AS "f2""#).count(),
+        2,
+        "{s}"
+    );
+    // The records' filter is bound once and read by the walks and the scan.
+    assert_eq!(s.matches(r#""g1"."amount" >= $3::int8"#).count(), 2, "{s}");
+    assert_eq!(st.params.len(), 5, "{:?}", st.params);
+}
+
+#[test]
+fn each_refusal_of_the_walk_has_its_code() {
+    let mut q = walked(&[("state", true)], Seek::Extreme);
+    q.records.order.clear();
+    assert_eq!(grouped_read(&q).err().map(|e| e.code()), Some("ZN-S302"));
+    let mut q = walked(&[("state", true)], Seek::None);
+    q.records.order.clear();
+    assert_eq!(grouped_read(&q).err().map(|e| e.code()), Some("ZN-S302"));
+    let mut q = walked(&[("state", true)], Seek::Extreme);
+    q.records.order[0].col = col("t0", "name");
+    assert_eq!(grouped_read(&q).err().map(|e| e.code()), Some("ZN-S309"));
+    let mut q = walked(&[("state", true)], Seek::Extreme);
+    q.records.columns.clear();
+    assert_eq!(grouped_read(&q).err().map(|e| e.code()), Some("ZN-S302"));
+    let mut q = walked(&[("state", true)], Seek::Extreme);
+    q.records.cap = super::super::MAX_LIMIT + 1;
+    assert_eq!(grouped_read(&q).err().map(|e| e.code()), Some("ZN-S301"));
 }

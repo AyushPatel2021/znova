@@ -168,11 +168,11 @@ fn the_records_take_a_lateral_per_group_only_where_an_index_leads_with_the_keys(
         rows: 37,
         walk: zn_sql::query::Walk::Laterals,
     };
-    assert_eq!(key_path(item, &cols(&["state"]), 37), scan);
-    assert_eq!(key_path(item, &cols(&["state", "group"]), 37), scan);
-    assert_eq!(key_path(item, &cols(&["weight"]), 37), scan);
+    assert_eq!(key_path(item, &cols(&["state"]), &[], 37), scan);
+    assert_eq!(key_path(item, &cols(&["state", "group"]), &[], 37), scan);
+    assert_eq!(key_path(item, &cols(&["weight"]), &[], 37), scan);
     assert_eq!(
-        key_path(item, &cols(&["state"]), 0),
+        key_path(item, &cols(&["state"]), &[], 0),
         KeyPath::Scan {
             rows: 0,
             walk: zn_sql::query::Walk::Laterals,
@@ -182,9 +182,103 @@ fn the_records_take_a_lateral_per_group_only_where_an_index_leads_with_the_keys(
     // rule path (`created_by`): a range per group. No grouping: one group, read like a list.
     for indexed in [&["group"][..], &["title"], &["email"], &["created_by"], &[]] {
         assert_eq!(
-            key_path(item, &cols(indexed), 37),
+            key_path(item, &cols(indexed), &[], 37),
             KeyPath::Index,
             "{indexed:?}"
         );
+    }
+}
+
+// ── The walk's choice (#881) ──
+
+#[test]
+fn large_groups_are_walked_only_along_an_order_an_index_holds_whole() {
+    let reg = demo();
+    let Some(item) = reg.model("demo:item") else {
+        panic!("demo:item");
+    };
+    let term = |name: &str, dir: Dir| {
+        let (Ok(alias), Ok(column)) = (ident("t0"), ident(name)) else {
+            panic!("names");
+        };
+        OrderBy {
+            col: Col { alias, column },
+            dir,
+            nulls_first: false,
+        }
+    };
+    let state = {
+        let (Ok(alias), Ok(column)) = (ident("t0"), ident("state")) else {
+            panic!("names");
+        };
+        vec![Col { alias, column }]
+    };
+    // The model's order, `title` then `id`: the planner's order index holds it whole.
+    let titled = [term("title", Dir::Asc), term("id", Dir::Asc)];
+    assert_eq!(item.held(&titled), 2);
+    assert_eq!(
+        key_path(item, &state, &titled, 37),
+        KeyPath::Scan {
+            rows: 37,
+            walk: Walk::Order {
+                seek: Seek::Extreme
+            },
+        }
+    );
+    // A caller's order no index holds (`weight`), or holds only in part: the laterals.
+    for order in [
+        vec![term("weight", Dir::Asc), term("id", Dir::Asc)],
+        vec![
+            term("title", Dir::Asc),
+            term("weight", Dir::Asc),
+            term("id", Dir::Asc),
+        ],
+    ] {
+        assert!(item.held(&order) < order.len());
+        assert_eq!(
+            key_path(item, &state, &order, 37),
+            KeyPath::Scan {
+                rows: 37,
+                walk: Walk::Laterals,
+            },
+            "{order:?}"
+        );
+    }
+    // An indexed key still reads a range per group, whatever the order.
+    let (Ok(alias), Ok(column)) = (ident("t0"), ident("group")) else {
+        panic!("names");
+    };
+    assert_eq!(
+        key_path(item, &[Col { alias, column }], &titled, 37),
+        KeyPath::Index
+    );
+}
+
+#[test]
+fn the_seek_is_named_for_every_field_kind() {
+    let reg = demo();
+    let Some(item) = reg.model("demo:item") else {
+        panic!("demo:item");
+    };
+    // Each field by its own column (a file's is not its name); `id` is no field.
+    let at = |name: &str| {
+        let column = if let Some(c) = item.field(name).and_then(|f| f.column()) {
+            c.clone()
+        } else {
+            let Ok(c) = ident(name) else {
+                panic!("{name}");
+            };
+            c
+        };
+        seek(item, &column)
+    };
+    assert_eq!(at("enabled"), Seek::Bool);
+    for name in [
+        "title", "body", "email", "weight", "ratio", "unit", "due", "seen_at", "state", "id",
+    ] {
+        assert_eq!(at(name), Seek::Extreme, "{name}");
+    }
+    for name in ["data", "attachment"] {
+        assert_eq!(at(name), Seek::None, "{name}");
     }
 }

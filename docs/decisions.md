@@ -9441,9 +9441,58 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     the id), a group's (`limit + 1`)-th row sits wherever the group starts, up to the end of the filter, so a page
     of p large groups costs up to p x the filter's rows. Measured at 1M rows, 80 groups of 12,500 in sequence
     order, a page of 80, `limit` 20: the split 8.23 s against 1.28 s for the scan alone, over the 5 s statement
-    bound, so such a page is refused with `ZN-H453`. Main ran the same laterals before, so it is no regression;
-    the page stays refused until #881 bounds that case. The crossing moves with the filter's size and `limit` (a
-    larger filter favours a higher setting), so the setting is the operator's.
+    bound, so such a page was refused with `ZN-H453`; #881 bounds that case by the walk below, which takes the
+    laterals' place whenever an index the planner builds holds the records' whole order. The crossing moves with
+    the filter's size and `limit` (a larger filter favours a higher setting), so the setting is the operator's.
+    *The bounded walk* (2026-12-28, #881). When an index the planner builds holds the records' whole order
+    (`Model::held(order) == order.len()`), a large group is walked instead of read by its lateral
+    (`KeyPath::Scan { rows, walk: Walk::Order { seek } }`; `Walk::Laterals` keeps the laterals byte for byte where
+    no index holds the order). The group page gives one more column, `"s"`, the first order term's extreme over
+    the group's filtered rows (`min` ascending, `max` descending, `bool_and` and `bool_or` for a `bool`, none for a
+    type with neither: `Seek`, chosen by the server from the field's kind). A second `MATERIALIZED` CTE, `"zn$l"`,
+    walks each group of more than `rows` records: the innermost read holds the tenant gate, the tenant and the seek
+    only (`<first term> >= "s"`, `<=` descending, an index condition of the order index), in the records' order,
+    `LIMIT` the group's own count; around it the caller's scope and filter, the key match (`=`, or `IS NOT
+    DISTINCT FROM` for a nullable key: it filters at most the count's rows, so no branches), the records' order
+    again and `LIMIT cap + 1`, then the `ref` and file joins. A walk is complete when it kept `least(count, cap +
+    1)` rows: every row of the group whose first term is not null lies at or after the seek in the records'
+    order, so the rows it kept are the group's first ones; a null first term sorts last (a twin order's terms
+    never hold null), so the seek can only make a walk come back short. A short walk sends its group to the scan
+    side, whose semi join reads `<small keys> UNION ALL <keys of "zn$l" WHERE n < least(count, cap + 1)>`, and the
+    answer takes the scan's row (`COALESCE`). The scope and filter sit after the walk's `LIMIT` on purpose: the
+    limit then counts index rows read, whatever the filter drops (a filter clustered along the order took 20.3 s
+    with it inside the limit, 0.26 s outside). Rows the scope drops are read inside the walk's index read and
+    dropped before anything ranks, counts or leaves the statement, like any filtered index scan, and a walk they
+    make short goes to the scan, which numbers the group after its filter, so the answer never depends on an
+    unreadable row (rule 9; a test compares a group whose head is 600 hidden rows with the same group once they
+    are gone). No new setting: the walk's bound is the group's own count, a plan shape (`ZN_GROUP_SCAN_ROWS` 0 now
+    walks every group first). The new bound: the group page reads the filter once; the walks read at most the
+    page's large groups' counts in index rows, together at most the filter once; the scan side, when a group is
+    small or a walk came back short, reads the filter once more and sorts at most those groups' rows. So a page
+    costs a few passes over the filter and one sort of it, never groups x rows. Measured on a scratch database
+    (1M rows of one tenant beside 200k and 1k of others, FORCE RLS as the application role, `jit` off, a page of
+    80, `limit` 20, `rows` 2,000, the VM under build load, best of three): 80 groups of 12,500 in sequence order
+    0.24 s (main 12.57 s, refused); the same with one early row per group 1.21 s (main 12.73 s; the seek alone
+    7.50 s, so a seek without the bound is not enough); spread 0.32 s (main 0.34 s); 5 groups of 199,000 in order
+    with 75 small 0.40 s (main 1.27 s); 5 spread groups of 200,000 0.29 s (0.39 s); 80 x 5,000 spread 0.38 s
+    (0.60 s); 80 x 2,500 spread 0.73 s (0.70 s: groups just above the split walk their count, come back short and
+    go to the scan, a small cost accepted for a bound that holds on every layout). The tenant of 1,000 rows is
+    unchanged within noise (2 to 4 ms). Rejected: one walk of the order index stopping once every group is full
+    (SQL cannot stop a scan on a per-group condition; a window needs the input sorted by key, the scan side's
+    cost); an expression index made on demand (runtime DDL needs an owner connection outside the planner, rule
+    19, and fixes neither ad hoc groupings nor the first reads; a grouping used often belongs in the view's
+    declared `group_by`, which the planner indexes); the seek alone (one early row per group puts it back at the
+    start, 7.5 to 8.8 s); every group by the scan (2.3 to 2.7 s where the laterals take 0.3 to 0.4 s). A records
+    order no index holds whole keeps the laterals (9.3 s for 80 spread large groups, where the scan alone takes
+    2.6 s but loses on few huge groups): its own issue, #891. Proved in `crates/zn-sql/tests/grouped.rs`: over
+    four layouts (the key following the order, an early row per group, spread, few huge with many tiny), a
+    nullable first order term both ways, a twin order, the null key group, a filter dropping each group's head,
+    a clustered filter and the fixture's own reads, at splits 0, 3, 100 and every group, from the seek and
+    without, the walk answers what the laterals answer; by `EXPLAIN (ANALYZE)` rows, never time: on the
+    key-follows-order page each of the 20 walks is a `Limit` over the order index's scan with the seek in its
+    index condition and reads at most `cap + 1` rows while the scan side fetches at most one, and on the
+    early-row page each walk reads at most its count and the scan numbers exactly the short groups' rows; a
+    group of exactly the split is not walked; one statement.
     Should a page pass the statement bound (a 10M row filter is about ten times these times, the aggregate
     alone near the bound), the read is refused with `ZN-H453` like any aggregate under the lane limits, never
     cut silently, and a narrower filter is answered (rule 18). The caller's scope and filter stay in the `WHERE`
