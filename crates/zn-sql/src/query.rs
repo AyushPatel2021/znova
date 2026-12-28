@@ -1237,8 +1237,8 @@ pub enum KeyPath {
     /// whole range of the filter once per group (groups x rows); a scan of a large group would
     /// sort all of its rows to keep `cap + 1`. Both sides sit in the one
     /// statement; a side no group of the page takes reads nothing. `rows` is the server's
-    /// `ZN_GROUP_SCAN_ROWS`; 0 reads every group by its lateral. `walk` says how a large group is
-    /// read ([`Walk`]).
+    /// `ZN_GROUP_SCAN_ROWS`; 0 sends every group to its lateral, or to its walk under
+    /// [`Walk::Order`]. `walk` says how a large group is read ([`Walk`]).
     Scan { rows: u32, walk: Walk },
 }
 

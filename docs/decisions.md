@@ -7451,8 +7451,9 @@ lists what the backend has and what is missing, each piece to get its own issue.
     method turned off in turn, the values alone proving nothing; the round-trip budgets are unchanged (one statement).
   - *A grouping no index leads with* (2026-12-28, #841): the per-group laterals above are one index range only
     for an indexed term; otherwise the page's small groups (count at most `ZN_GROUP_SCAN_ROWS`) are read by one
-    partitioned scan and its large ones by gated laterals, in the same statement (5 *A view's grouping*, "An
-    unindexed grouping reads its records in one scan").
+    partitioned scan and its large ones by gated laterals, or walked along the order index when an index holds the
+    records' whole order (#881, 5 *The bounded walk*), in the same statement (5 *A view's grouping*, "An unindexed
+    grouping reads its records in one scan").
 - **Board lanes: a board's second term** (lead, 2026-12-25, #609). A board whose grouping has two terms shows the
   first as its columns and the second as lanes: rows across the board in which every column repeats, so the columns
   line up in every lane. A third term and later are not shown. A grouping of one term is the board above, unchanged.
@@ -9527,7 +9528,8 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     read by the lateral above, every branch gated on `count > rows` (checked once per group before it reads). A
     group takes exactly one side; when no group is small, the semi join's inner side is empty and the hash join
     ends after the one outer row it fetches first, so the scan side costs nothing. `rows` is `ZN_GROUP_SCAN_ROWS`
-    (default 2,000, 0 to 1,000,000; 0 reads every group by its lateral; out of range `ZN-H733` inside
+    (default 2,000, 0 to 1,000,000; 0 reads every group by its lateral (or by its walk, #881); out of range
+    `ZN-H733` inside
     `ZN-H430`), bound once for both sides. The `ref` keys' laterals stay behind the gate (#848), and so do both
     sides. On the scan side a nullable key compares as `ARRAY[k]` (array equality takes two nulls as equal and
     still hashes), so the null group needs no branch; the laterals keep their gated branches. The server picks
