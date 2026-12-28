@@ -21623,8 +21623,8 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   default, an extension field. `ZN-E307` is live: a mailbox whose `writes` names a field that holds text and is not
   untrusted, at `writes/<j>`, after the `ZN-E306` checks of the same entry. The per-field check is a branch on the
   flag and builds nothing without a finding, so the check pass's cost is unchanged. An action argument has no flag
-  (an argument comes from the caller and is never stored, so no tool reads it back): the manifest's `Param` refuses
-  the key, and the SDK refuses `untrusted: true` on an argument (`ZN-M047`) rather than drop it silently. The rest of the contract (route levels, rights, flags,
+  (an argument comes from the caller and is never stored in a record, so no record tool returns it): the manifest's
+  `Param` refuses the key, and the SDK refuses any `untrusted` value on an argument (`ZN-M047`) rather than drop it silently. The rest of the contract (route levels, rights, flags,
   the request key scope) is AI0b's.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:

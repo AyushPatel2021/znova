@@ -182,12 +182,13 @@ function paramsJson(action: string, params: { readonly [name: string]: FieldDef 
     if (def.secret === true) throw new DefinitionError(`${what} is secret`, "an argument is shown to the user and in AI proposals; pass secrets through a secret field instead");
     // Refs #879: every key that acts on a stored value is refused, never dropped (decisions 2.2 "Action arguments").
     const stored = (["readonly", "index", "compute", "defaultFunction", "sensitive", "lookup", "erase", "ai", "subject", "sequence"] as const).filter((key) => def[key] !== undefined);
-    if (stored.length > 0) throw new DefinitionError(`${what} sets ${stored.join(", ")}`, "an argument is never stored, so nothing seals, hashes, erases, numbers or masks it: keep help, label, required, pii and a literal default", CODES.authoring);
-    // An argument comes from the calling user and is never stored, so no AI tool reads it back (decisions 7.19
-    // part 6); the manifest has no `untrusted` key on an argument, so refuse it here rather than drop it.
-    if (def.untrusted === true) throw new DefinitionError(`${what} is untrusted`, "an argument comes from the calling user and is never stored or read back by AI: remove untrusted, or flag the stored field that keeps text from outside", CODES.authoring);
+    if (stored.length > 0) throw new DefinitionError(`${what} sets ${stored.join(", ")}`, "an argument is never stored in a record, so nothing seals, hashes, erases, numbers or masks it: keep help, label, required, pii and a literal default", CODES.authoring);
+    // An argument comes from the calling user and is never stored in a record, so no tool that reads records
+    // returns it (decisions 7.19 part 6); the manifest has no `untrusted` key on an argument, so any value of it
+    // is refused here rather than dropped.
+    if (def.untrusted !== undefined) throw new DefinitionError(`${what} sets untrusted`, "an argument comes from the calling user and is never stored in a record or returned by a record tool: remove untrusted, or flag the stored field that keeps text from outside", CODES.authoring);
     if (def.type.kind === "ref" && def.type.on_delete !== undefined) {
-      throw new DefinitionError(`${what} sets onDelete`, "an argument is never stored, so nothing happens when its record is deleted: remove onDelete");
+      throw new DefinitionError(`${what} sets onDelete`, "an argument is never stored in a record, so nothing happens when its record is deleted: remove onDelete");
     }
     if (NO_PARAM_KINDS.includes(def.type.kind)) {
       throw new DefinitionError(`${what} is a ${def.type.kind}, which an action cannot take`, "take a ref argument per record, or attach files to the record before the action");
