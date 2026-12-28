@@ -1308,8 +1308,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     - *Tests:* `crates/zn-server/tests/cascade.rs` (each phase state refuses, a job outside the phase and
       another tenant's refuse nothing, every channel, unreadable like missing, the schedule wait, the race
       orders above, a create's computes reading a relation a job partly takes) and `tests/load.rs` (the hiding
-      load in the same statements, the widest model); zn-install `tests/cascade_refs.rs` (an install meeting
-      a relied row never probes and sends what it sends with no job); the two-session race of a check page
+      load in the same statements, the widest model); zn-install `tests/cascade_refs.rs` (a held tenant's
+      install recomputing a relied row moves, sending what it sends when the job relies on nothing); the two-session race of a check page
       against a job entering the phase lands with step 6a.
   - *Left for part 3:* the job's `cursor` gets an octet bound when part 3 defines its shape. Part 3c (the request
     switch, which sends such a walk to a job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached
