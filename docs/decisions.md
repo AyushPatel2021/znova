@@ -11008,8 +11008,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
   held too (MO2's money functions took `sql-0018-money`, since both designs picked 0017), and
   `sql-0019-role-rights` for the framework right grants (#822). `sql-0020-behind-tenants` is taken by #849, and
   `sql-0021-id-range` and `sql-0022-id-range-validate` are held for #754 (identity column checks).
-  `sql-0023-cascade-walk` is taken by #833 step 5a, `sql-0024` is held for SQ3's period index (#454) and `sql-0014`
-  and `sql-0015` stay held for #749, so the next free one is `sql-0025`. A pull request
+  `sql-0023-cascade-walk` is taken by #833 step 5a, `sql-0024` is held for SQ3's period index (#454),
+  `sql-0025-usage` for the usage tables (UM0, #510) and `sql-0014` and `sql-0015` stay held for #749, so the next
+  free one is `sql-0026`. A pull request
   that needs a zn-sql id before those land takes the next free one after the highest reserved here, and a
   reservation is removed in the change that builds it. Grep `sql-00` in `crates/` and this file before choosing
   one. The same goes for zn-install ids (`install-00`): `install-0009-release-sync` is taken by #849 (section 5
