@@ -113,7 +113,9 @@ pub(crate) fn is_decimal(s: &str) -> bool {
 }
 
 /// RFC 3339 instant: `YYYY-MM-DDTHH:MM:SS[.fraction](Z|+HH:MM|-HH:MM)`, its offset at most 15:59
-/// either way, the most Postgres's `timestamptz` input takes (`+16:00` raises `22008`, #844).
+/// either way, the most Postgres's `timestamptz` input takes (`+16:00` raises `22008`, #844), and
+/// the instant within the UTC years 1 to 9999, the range a stored instant reads back in
+/// (`zn_sql`'s decode, `ZN-S322` past it).
 pub fn is_timestamp(s: &str) -> bool {
     let (Some(day), Some(rest)) = (s.get(..10), s.get(10..)) else {
         return false;
@@ -150,7 +152,7 @@ pub fn is_timestamp(s: &str) -> bool {
             && zone.as_bytes().get(3) == Some(&b':')
             && two(zone.get(1..3), 15)
             && two(zone.get(4..6), 59));
-    parse_date(day).is_some() && time_ok && zone_ok
+    parse_date(day).is_some() && time_ok && zone_ok && within_utc_years(day, rest, zone)
 }
 
 impl Compiler<'_> {
@@ -553,6 +555,24 @@ fn nul_at(value: &FilterValue, at: &str) -> Option<String> {
     }
 }
 
+/// Whether an instant valid in form falls within the UTC years 1 to 9999: only the first day, with
+/// an offset ahead of UTC, and the last day, with one behind it, can leave them. `rest` is the time
+/// after the `T`, `zone` the offset (`Z` or `+HH:MM` / `-HH:MM`), both checked already; a fraction
+/// never moves the answer (at the first day's edge the whole seconds decide, at the last one the
+/// sum of whole seconds stays below a day).
+fn within_utc_years(day: &str, rest: &str, zone: &str) -> bool {
+    let part = |s: &str, at: std::ops::Range<usize>| {
+        s.get(at).and_then(|p| p.parse::<u32>().ok()).unwrap_or(0)
+    };
+    let secs = part(rest, 0..2) * 3_600 + part(rest, 3..5) * 60 + part(rest, 6..8);
+    let offset = part(zone, 1..3) * 3_600 + part(zone, 4..6) * 60;
+    match (day, zone.as_bytes().first()) {
+        ("0001-01-01", Some(b'+')) => secs >= offset,
+        ("9999-12-31", Some(b'-')) => secs + offset < 86_400,
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,6 +631,17 @@ mod tests {
             "2026-11-20T00:00:00-08:00",
             "2026-11-20T00:00:00+15:59",
             "2026-11-20T00:00:00-15:59",
+            // The UTC years 1 to 9999 at their edges, each offset to the minute (and a fraction).
+            "0001-01-01T00:00:00Z",
+            "0001-01-01T15:59:00+15:59",
+            "0001-01-01T15:59:00.000001+15:59",
+            "0001-01-01T00:00:00-15:59",
+            "0001-01-01T00:00:00+00:00",
+            "9999-12-31T23:59:59.999999Z",
+            "9999-12-31T08:00:59-15:59",
+            "9999-12-31T08:00:59.999999999-15:59",
+            "9999-12-31T23:59:59+15:59",
+            "9999-12-31T23:59:59-00:00",
         ] {
             assert!(is_timestamp(ok), "{ok}");
         }
@@ -628,6 +659,15 @@ mod tests {
             "2026-11-20T09:30:00-16:00",
             "2026-02-30T09:30:00Z",
             "2026-11-20T9:30:00Z",
+            // Before UTC year 1 or after UTC year 9999 by a second, or by the whole offset.
+            "0001-01-01T00:00:00+15:59",
+            "0001-01-01T15:58:59+15:59",
+            "0001-01-01T15:58:59.999999+15:59",
+            "0001-01-01T00:00:00+00:01",
+            "9999-12-31T23:59:59-15:59",
+            "9999-12-31T08:01:00-15:59",
+            "9999-12-31T23:59:00-00:01",
+            "0000-12-31T23:59:59Z",
         ] {
             assert!(!is_timestamp(bad), "{bad}");
         }
