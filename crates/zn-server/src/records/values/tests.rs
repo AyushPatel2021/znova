@@ -103,6 +103,9 @@ fn every_kind_refuses_other_forms() {
     refused("seen_at", &json!("2026-01-31T09:30:00"));
     // An offset past 15:59, which only the database refused before (#844).
     refused("seen_at", &json!("2026-01-31T09:30:00+16:00"));
+    // An instant outside the UTC years 1 to 9999, which no stored instant reads back as.
+    refused("seen_at", &json!("0001-01-01T00:00:00+15:59"));
+    refused("seen_at", &json!("9999-12-31T23:59:59-15:59"));
     refused("state", &json!("gone"));
     refused("data", &json!({"k": "\u{0}"}));
     refused("data", &json!({"k\u{0}": 1}));

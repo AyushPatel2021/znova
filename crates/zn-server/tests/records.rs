@@ -5,6 +5,7 @@ mod common;
 use axum::http::StatusCode;
 use common::{ACME, MANAGER, Result, Server, USER, err};
 use serde_json::{Value as Json, json};
+use zn_testkit::{Budget, measure};
 
 /// A unit, a group and three tags (one named `hidden`, which nobody may read), as the manager.
 async fn basics(s: &Server) -> Result<(i64, i64, [i64; 3])> {
@@ -1233,6 +1234,62 @@ fn a_hand_made_read_or_related_cursor_key_is_refused() -> Result {
             "related: {}",
             answer.1
         );
+        Ok(())
+    })?
+}
+
+/// An instant whose UTC time leaves the years 1 to 9999 is refused as the field's value (`422`,
+/// its pointer) before anything is sent, at each edge; the instant at the edge itself is stored
+/// and reads back in UTC.
+#[test]
+fn an_instant_outside_the_utc_years_1_to_9999_is_refused_before_anything_is_sent() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        for (edge, utc) in [
+            ("0001-01-01T15:59:00+15:59", "0001-01-01T00:00:00Z"),
+            (
+                "9999-12-31T08:00:59.999999-15:59",
+                "9999-12-31T23:59:59.999999Z",
+            ),
+        ] {
+            let id = s
+                .create(
+                    ACME,
+                    USER,
+                    "demo:item",
+                    &json!({"title": "edge", "seen_at": edge}),
+                )
+                .await?;
+            let (status, body) = s.get(ACME, USER, "demo:item", id).await?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["record"]["seen_at"], json!(utc), "{body}");
+        }
+        for past in [
+            "0001-01-01T00:00:00+15:59",
+            "0001-01-01T15:58:59.999999+15:59",
+            "9999-12-31T23:59:59-15:59",
+            "9999-12-31T08:01:00-15:59",
+            "9999-12-31T23:59:59.9999999Z",
+        ] {
+            let body = json!({"values": {"title": "past", "seen_at": past}});
+            let (answer, sent) = measure(s.post(ACME, USER, "demo:item", "records", &body)).await;
+            let answer = answer?;
+            assert_eq!(
+                err(&answer),
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "ZN-H409",
+                    Some("/values/seen_at")
+                ),
+                "{past}: {}",
+                answer.1
+            );
+            Budget {
+                statements: 0,
+                round_trips: 0,
+            }
+            .check(past, sent)?;
+        }
         Ok(())
     })?
 }

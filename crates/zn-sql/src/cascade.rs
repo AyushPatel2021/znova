@@ -666,3 +666,13 @@ impl crate::db::Tx {
         self.rows(self.tenant(), Ok(st)).await.map(drop)
     }
 }
+
+// ── part 3b: the states a hiding term reads and the overlay's encoding (#833 step 2) ──
+
+/// The states of a job whose records an outside write's logic loads read as gone
+/// ([`crate::query::Jobs::Hiding`]): past the point of no return, `deleting`, and `blocked`,
+/// which is deleting, waiting for an outside referrer (docs/decisions.md 2.2, part 3b).
+pub const HIDING: [&str; 2] = ["deleting", "blocked"];
+
+mod encode;
+pub use encode::{encode, vals};

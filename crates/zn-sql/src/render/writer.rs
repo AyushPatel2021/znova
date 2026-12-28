@@ -173,6 +173,21 @@ impl Writer {
     pub(crate) fn typed(&mut self, v: Value, cast: &'static str) {
         self.shared(v, cast, false, "");
     }
+
+    /// Binds `v` without writing it; its parameter number, for [`Writer::placeholder`] to write
+    /// once or more (a delete job overlay's key, read twice per column).
+    pub(crate) fn param(&mut self, v: Value) -> usize {
+        self.params.push(Some(v));
+        self.params.len()
+    }
+
+    /// Writes `$n::<cast>` for parameter `n` bound before ([`Writer::param`]).
+    pub(crate) fn placeholder(&mut self, n: usize, cast: &str) {
+        self.sql.push('$');
+        self.sql.push_str(&n.to_string());
+        self.sql.push_str("::");
+        self.sql.push_str(cast);
+    }
 }
 
 /// Fails when `names` repeats one.

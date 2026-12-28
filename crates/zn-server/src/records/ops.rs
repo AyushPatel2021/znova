@@ -938,6 +938,8 @@ fn reads_stored<'c>(
         | Cond::Like { col, .. } => read(col, aliases),
         Cond::Row { terms, .. } => terms.iter().any(|(col, _)| read(col, aliases)),
         Cond::RowIn { cols, .. } => cols.iter().any(|col| read(col, aliases)),
+        // A delete job term counts as read whatever its columns: the stricter answer keeps the check.
+        Cond::Cascade(_) => true,
         Cond::And(parts) | Cond::Or(parts) => {
             parts.iter().any(|c| reads_stored(c, aliases, stored))
         }
@@ -1104,5 +1106,28 @@ mod tests {
                 savepoints: 2,
             }
         );
+    }
+
+    /// A delete job term counts as reading a stored compute, even on columns that are none: the
+    /// stricter answer keeps the check after the write.
+    #[test]
+    fn a_delete_job_term_counts_as_reading_a_stored_compute() {
+        use zn_sql::query::{CascadeTerm, NotRelied};
+        let id = |n: &str| Ident::new(n).unwrap_or_else(|e| panic!("{e:?}"));
+        let stored = StoredColumns::new();
+        let order = id("shop_order");
+        let term = Cond::Cascade(Box::new(CascadeTerm::NotRelied(NotRelied {
+            table: id("shop_order"),
+            id: Col {
+                alias: id(ROOT_ALIAS),
+                column: id("id"),
+            },
+            own_job: None,
+        })));
+        assert!(reads_stored(
+            &term,
+            &mut vec![(ROOT_ALIAS, &order)],
+            &stored
+        ));
     }
 }

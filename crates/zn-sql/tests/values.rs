@@ -180,6 +180,7 @@ async fn dates_and_instants_read_back_to_the_same_value() -> Result {
             "1969-07-20 20:17:40.5+00",
             "2026-11-20 23:59:59.999999+05:30",
             "0001-01-01 00:00:00+00",
+            "9999-12-31 23:59:59.999999+00",
         ],
     )
     .await?;
@@ -189,6 +190,7 @@ async fn dates_and_instants_read_back_to_the_same_value() -> Result {
         "1969-07-20T20:17:40.5Z",
         "2026-11-20T18:29:59.999999Z",
         "0001-01-01T00:00:00Z",
+        "9999-12-31T23:59:59.999999Z",
     ];
     assert_eq!(
         seen,
