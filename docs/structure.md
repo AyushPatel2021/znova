@@ -488,7 +488,10 @@ znova/
                                   child write's change to a stored sum), tested on every group of
                                   `spec/vectors/formula.json`; the bench `benches/currency_cut.rs`
                                   (one record's cut to the currency); `tests/delta.rs` proves the delta
-                                  equals a full recompute over 1,000 random child writes
+                                  equals a full recompute over 1,000 random child writes; `hide`
+                                  (the hiding terms an outside write's loads ride while a delete job
+                                  deletes, `Loader::hidden`, `Effects::meets_jobs`; decisions 2.2
+                                  part 3b)
     zn-jobs/                    ● background jobs and schedules: `enqueue` (idempotency keys), the
                                   `Worker` (lease with SKIP LOCKED, one transaction per job with its
                                   completion, retry with backoff, dead letter, timeout, panic left to
@@ -1480,6 +1483,12 @@ kinds labelled by name, the rest other),
 ZN_JOBS_DEPTH_MS 15000 (1000..3600000; the
 queue depth read, one statement, jittered),
 ZN_JOBS_DEPTH_CAP 10000 (1..100000);
+a job page a delete job relies on, decisions
+2.2 part 3b: ZN_JOBS_RELIED_GIVE_UP_H 24
+(1..720; hours after its enqueue a page
+refused by ZN-H446 keeps waiting, 15 to
+45 s at a time, before it is buried;
+ZN-H519);
 reads, decisions 3 "No data caps":
 ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
 ZN_RELATED_PAGE_MAX 1000,
