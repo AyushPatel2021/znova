@@ -1454,6 +1454,15 @@ jobs, the first on the first round; a
 reactivation no round saw is caught within
 one pass; ZN-J748; decisions 2.3 "Parked
 jobs of a suspended tenant");
+bulk jobs, decisions 2.3 "Bulk jobs":
+ZN_BULK_RUN_S 30 (1..290, below the
+default lease less its margin; seconds one
+run of a bulk job goes before it gives its
+slot back, cut at the lease's deadline;
+ZN-H516), ZN_BULK_PAUSE_MS 50 (0..60000;
+the pause between its pages, holding only
+its writer slot; 1000 or more gives the
+job back for the pause; ZN-H517);
 the framework sweep, decisions 2.3 "The
 session sweep": ZN_JOBS_KEEP_DONE_H 168
 (24..8760; hours a done job is kept),
