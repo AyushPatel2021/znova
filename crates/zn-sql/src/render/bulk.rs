@@ -7,7 +7,7 @@
 use super::collisions::array_text;
 use super::writer::{TENANT, Writer};
 use super::{INSERT_ORDER, ROWS, check_columns, formulas, insert_columns, money, source_values};
-use crate::bulk::{Bulk, BulkModel, Kind, RunsInto, array_fits};
+use crate::bulk::{Bulk, BulkModel, Kind, MAX_ARRAY_BYTES, RunsInto};
 use crate::error::RenderError;
 use crate::ident::Ident;
 use crate::param::id_array_text;
@@ -31,6 +31,12 @@ const PARENT: &str = "\"zn$p\"";
 /// declared a date, `ZN-S317` a guard out of shape; the formula and money refusals of
 /// [`super::insert`].
 pub fn bulk_insert(q: &Bulk) -> Result<Statement, RenderError> {
+    bulk_insert_within(q, MAX_ARRAY_BYTES)
+}
+
+/// [`bulk_insert`] with arrays of at most `max_bytes` each: the tests reach `ZN-S319` without
+/// allocating a field value's worth.
+pub(crate) fn bulk_insert_within(q: &Bulk, max_bytes: usize) -> Result<Statement, RenderError> {
     let Some(root) = q.models.first() else {
         return Err(RenderError::Empty("bulk models"));
     };
@@ -43,7 +49,7 @@ pub fn bulk_insert(q: &Bulk) -> Result<Statement, RenderError> {
         if k > 0 {
             w.push(", ");
         }
-        model(&mut w, q, k, m)?;
+        model(&mut w, q, k, m, max_bytes)?;
     }
     for (k, m) in q.models.iter().enumerate() {
         w.push(", ");
@@ -137,7 +143,13 @@ fn check(q: &Bulk, k: usize, m: &BulkModel) -> Result<(), RenderError> {
 
 /// `"zn$m<k>" AS (MERGE INTO <table> USING (<the cells over the arrays>) AS "zn$rows" ON FALSE WHEN
 /// NOT MATCHED THEN INSERT (...) VALUES (...) RETURNING "zn$rows"."zn$n", <table>."id")`.
-fn model(w: &mut Writer, q: &Bulk, k: usize, m: &BulkModel) -> Result<(), RenderError> {
+fn model(
+    w: &mut Writer,
+    q: &Bulk,
+    k: usize,
+    m: &BulkModel,
+    max_bytes: usize,
+) -> Result<(), RenderError> {
     check(q, k, m)?;
     let ins = &m.insert;
     let rows = ins.rows.len();
@@ -186,7 +198,7 @@ fn model(w: &mut Writer, q: &Bulk, k: usize, m: &BulkModel) -> Result<(), Render
         w.push(".\"id\" AS \"zn$parent\"");
     }
     w.push(" FROM unnest(");
-    arrays(w, k, m, &fills, &guards)?;
+    arrays(w, (k, max_bytes), m, &fills, &guards)?;
     w.push(") WITH ORDINALITY AS ");
     w.push(RAW);
     w.push(" (");
@@ -284,7 +296,9 @@ fn cell(w: &mut Writer, c: &Ident, i: usize, fill: bool, guard: Option<&Ident>) 
     }
     w.push("CASE");
     if let Some(target) = guard {
-        flag(w, " WHEN ", 'g', i);
+        w.push(" WHEN ");
+        w.push(RAW);
+        flag(w, ".", 'g', i);
         w.push(" AND ");
         raw(w);
         w.push(" IS NOT NULL AND EXISTS (SELECT FROM \"zn_cascade_work\" WHERE ");
@@ -297,7 +311,9 @@ fn cell(w: &mut Writer, c: &Ident, i: usize, fill: bool, guard: Option<&Ident>) 
         w.push(") THEN 0::int8");
     }
     if fill {
-        flag(w, " WHEN ", 'f', i);
+        w.push(" WHEN ");
+        w.push(RAW);
+        flag(w, ".", 'f', i);
         w.push(" THEN COALESCE(");
         raw(w);
         w.push(", ");
@@ -310,11 +326,11 @@ fn cell(w: &mut Writer, c: &Ident, i: usize, fill: bool, guard: Option<&Ident>) 
 }
 
 /// The unnest's arrays of model `k`: one per column of its declared kind, one `bool[]` per filled
-/// and per guarded column, then the parent positions. Each is one text array literal, NULL
+/// and per guarded column, then the parent positions, each at most `max_bytes` (`ZN-S319`). Each is one text array literal, NULL
 /// unquoted and every other element quoted, so the text `NULL` stays a string.
 fn arrays(
     w: &mut Writer,
-    k: usize,
+    (k, max_bytes): (usize, usize),
     m: &BulkModel,
     fills: &[Option<&[bool]>],
     guards: &[crate::cascade::GuardAt<'_>],
@@ -322,7 +338,7 @@ fn arrays(
     let ins = &m.insert;
     let mut first = true;
     let mut bind = |w: &mut Writer, column: &Ident, text: String, cast: &str| {
-        if !array_fits(text.len()) {
+        if text.len() > max_bytes {
             return Err(RenderError::ArrayTooLarge {
                 model: k,
                 column: column.as_str().to_owned(),
