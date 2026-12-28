@@ -530,11 +530,12 @@ fn clean_definitions_resolve() {
     assert_eq!(Some(inbox.role), reg.role("sales:user"));
     assert_eq!(inbox.accept, Accept::Anyone);
     assert_eq!(inbox.acknowledge.as_deref(), Some("sales:quote_sent"));
-    assert_eq!(inbox.writes, ["number", "state"]);
+    assert_eq!(inbox.writes, ["customer", "number", "state"]);
 
     let model = reg
         .model("sales:order")
         .unwrap_or_else(|| panic!("no orders"));
+    assert!(model.field("number").is_some_and(|f| f.untrusted));
     let confirm = model
         .actions
         .iter()
