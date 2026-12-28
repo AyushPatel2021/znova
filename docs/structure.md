@@ -1491,6 +1491,13 @@ index range: the arms of an or times each
 arm's keyset split; 1 sends the nested form
 and no arms; decisions 3 "Keyset pages split
 by runs", 5 *One branch per rule*);
+ZN_GROUP_SCAN_ROWS 2000 (0..1000000; a
+group of a grouping no index leads with is
+read by the page's one partitioned scan while
+its count is at most this, by its own lateral
+above it; 0 reads every group by its lateral;
+out of range ZN-H733 inside ZN-H430;
+decisions 5 *A view's grouping*);
 writes, decisions 8 "Waves":
 ZN_LOCK_CAP 10000 (1 to 1000000; also cuts
 a write set's runs, decisions 2.3

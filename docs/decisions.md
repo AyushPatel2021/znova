@@ -7294,6 +7294,10 @@ lists what the backend has and what is missing, each piece to get its own issue.
     group limit, one primary key probe each), its gate set before the policy. `crates/zn-sql/tests/grouped.rs`
     proves it by the plan shape (a nested loop, the gate holding `set_config` above the target) with each join
     method turned off in turn, the values alone proving nothing; the round-trip budgets are unchanged (one statement).
+  - *A grouping no index leads with* (2026-12-28, #841): the per-group laterals above are one index range only
+    for an indexed term; otherwise the page's small groups (count at most `ZN_GROUP_SCAN_ROWS`) are read by one
+    partitioned scan and its large ones by gated laterals, in the same statement (5 *A view's grouping*, "An
+    unindexed grouping reads its records in one scan").
 - **Board lanes: a board's second term** (lead, 2026-12-25, #609). A board whose grouping has two terms shows the
   first as its columns and the second as lanes: rows across the board in which every column repeats, so the columns
   line up in every lane. A third term and later are not shown. A grouping of one term is the board above, unchanged.
@@ -7342,7 +7346,9 @@ lists what the backend has and what is missing, each piece to get its own issue.
     lane. It does not make the read cheap in every case: the column heads still aggregate the whole filter on every
     read, and with a selective filter the page still walks lanes that hold no matching record until it has found
     `lanes.limit` + 1 keys. A grouping the user picks that no index covers is still
-    answered whole, under part 9's aggregate limits (statement timeout, in-flight share). That includes a board
+    answered whole, under part 9's aggregate limits (statement timeout, in-flight share), its small groups' records
+    read by one partitioned scan for the page and its large groups' by their laterals (5 *A view's grouping*,
+    #841). That includes a board
     whose user removes the second term of a two-term default: the column key page still reads the two-term index,
     but each column's first page no longer has an index range in its order (the lane field sits between) and is
     answered whole under those limits.
@@ -9351,6 +9357,73 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     spec examples' sales list (`state`, `salesperson`) gets `(state, salesperson, ordered_at desc, number, id)`:
     8 path indexes there now (`crates/zn-schema/tests/paths.rs`), three install statements each. A user-picked
     grouping without one is answered whole under the lane limits. Index data only, so `SYNC_VERSION` stays.
+  - *An unindexed grouping reads its records in one scan* (2026-12-28, #841). Each group's lateral is one index
+    range only when an index leads with the group terms; without one it walks the model's order index, keeping the
+    group's rows, until it holds `records.limit + 1` of them: about `limit + 1` times the filter's rows over the
+    group's, cheap for a large group, the whole filter for a small one, so a page of small groups cost groups x rows
+    (measured in the 2026-12-28a review: 6.6 s at 10 groups and 21.1 s at the default 80 on 1M orders, `503
+    ZN-H453` over HTTP). Now the read carries a key path (`zn_sql::query::KeyPath`, a field of `GroupRecords`):
+    `Index` keeps the laterals byte for byte; `Scan { rows }` splits the page by each group's own count (the group
+    page's first measure, `count(*)`), still in one statement. The group page becomes a `MATERIALIZED` CTE
+    `"zn$p"` inside the page's subquery (behind the same tenant gate). The groups of at most `rows` records are
+    read by one partitioned scan: the rows the groups count are kept by a hashed semi join on those groups' keys
+    (`WHERE count <= rows`), numbered by `row_number() OVER (PARTITION BY <keys> ORDER BY <records order>)`, cut
+    at `records.limit + 1` before the records' `ref` and file joins and aggregated per key. Each larger group is
+    read by the lateral above, every branch gated on `count > rows` (checked once per group before it reads). A
+    group takes exactly one side; when no group is small, the semi join's inner side is empty and the hash join
+    ends after the one outer row it fetches first, so the scan side costs nothing. `rows` is `ZN_GROUP_SCAN_ROWS`
+    (default 2,000, 0 to 1,000,000; 0 reads every group by its lateral; out of range `ZN-H733` inside
+    `ZN-H430`), bound once for both sides. The `ref` keys' laterals stay behind the gate (#848), and so do both
+    sides. On the scan side a nullable key compares as `ARRAY[k]` (array equality takes two nulls as equal and
+    still hashes), so the null group needs no branch; the laterals keep their gated branches. The server picks
+    the path with `Model::groups_by_index` (zn-engine `registry/held.rs`), from what the planner builds, never
+    from names: an index whose leading columns after `tenant_id` are exactly the group terms' columns, in any
+    order, among the keys `Model::held` reads (the declared paths' indexes and the primary key), a `ref` field's
+    or an `index` field's `(tenant_id, column)` and a unique constraint's columns. A term behind another column
+    of an index (a lane alone, a second order term) has no range of its own, so it splits.
+    Why the split (the review of the first form, a scan for every group): a grouping of few values (a state, a
+    stage, a kind) puts the whole filter in the page's groups, and the scan sorted all of it to keep `limit + 1`
+    a group: 2.68 to 2.83 s on 1M rows in 5 values (a 1M-row sort spilling 43 MB) against 0.37 to 0.48 s for the
+    laterals, so a 2 to 3M row tenant would have passed the 5 s statement bound on a grouping that worked before.
+    Measured on a scratch database (1M rows of one tenant beside 200k of another, FORCE RLS as the application
+    role, the model's order index, best of three on the VM beside a build; `limit` 20 unless said): 5 groups of
+    200,000: the split 0.44 s, the laterals 0.42 s, the scan alone 2.90 s. Groups of a fixed size, a page of 80
+    (fewer where the size has fewer groups), scan alone against laterals alone: 20 rows 1.50 s against 32.5 s
+    (`limit` 5); 100 rows 1.62 s against 7.9 s (`limit` 5); 500 rows 1.62 s against 5.09 s; 1,000 rows 1.61 s
+    against 3.36 s (1.72 s against 1.81 s at `limit` 5); 2,000 rows (40 groups) 1.53 s against 1.69 s (1.60 s
+    against 1.33 s at `limit` 5); 5,000 rows (20 groups) 1.59 s against 1.19 s; 10,000 rows (10 groups) 1.06 s
+    against 0.53 s. The two cross between 1,000 and 2,000 rows at `limit` 5 and near 2,000 at `limit` 20, hence
+    the default. Mixed pages, the split against the scan alone and the laterals alone: 10 groups of 2,000 with 30
+    of 5,000 and 10,000, 1.66 s, 1.89 s and 1.41 s; 80 groups of 500 to 1,000, 1.65 s, 1.69 s and 2.80 s. About
+    0.44 s of each is the group page's own aggregate, which every form pays.
+    The bound, stated as it is: the group page reads the tenant's whole filtered model once in every form, so a
+    page's cost grows with the rows the filter keeps. On top of it the scan side, when some group is small, reads
+    the filter once more and sorts at most page x `ZN_GROUP_SCAN_ROWS` rows (160,000 at the defaults). Each large
+    group's lateral reads the filter in the records' order up to the group's (`limit + 1`)-th row. When a group's
+    rows are spread evenly along that order, that is about `limit + 1` times the filter's rows over its count, at
+    most (`limit + 1`) x the filter's rows / `ZN_GROUP_SCAN_ROWS` (10,500 rows a group at 1M, `limit` 20), and a
+    few large groups, the case the first form lost, cost `limit + 1` rows a group more than the aggregate. When
+    the group key follows the order (a period, year or batch field on records ordered by a sequence, a date or
+    the id), a group's (`limit + 1`)-th row sits wherever the group starts, up to the end of the filter, so a page
+    of p large groups costs up to p x the filter's rows. Measured at 1M rows, 80 groups of 12,500 in sequence
+    order, a page of 80, `limit` 20: the split 8.23 s against 1.28 s for the scan alone, over the 5 s statement
+    bound, so such a page is refused with `ZN-H453`. Main ran the same laterals before, so it is no regression;
+    the page stays refused until #881 bounds that case. The crossing moves with the filter's size and `limit` (a
+    larger filter favours a higher setting), so the setting is the operator's.
+    Should a page pass the statement bound (a 10M row filter is about ten times these times, the aggregate
+    alone near the bound), the read is refused with `ZN-H453` like any aggregate under the lane limits, never
+    cut silently, and a narrower filter is answered (rule 18). The caller's scope and filter stay in the `WHERE`
+    of the numbered rows, before `row_number`, so an unreadable row never takes a rank (rule 9). The laterals
+    stay for an indexed term (#854: 283 to 460 ms at 10k groups, each group one range stopping at its limit).
+    Rule 17: still one statement (`crates/zn-server/tests/roundtrips.rs` "group orders by an unindexed field with
+    records"). Proved in `crates/zn-sql/tests/grouped.rs`: at splits of 0, 3, 100 and every group, the read
+    answers the same groups, counts, measures, key names, records and `more` as the laterals over a dozen reads
+    (a filter that drops each group's head included); the scan side reads the records' table once (one loop,
+    one window, against 20 loops for the laterals) behind the `set_config` gate with a merge join or a nested
+    loop avoided (with the hash join avoided the planner may probe an index per key instead, each loop one
+    group's rows); with 5 groups of 200,000 the semi join finds no small group, the window numbers no row, each
+    group's lateral reads at most `limit + 1` rows, and a page mixing them with two small groups answers as the
+    laterals and the scan alone do, in one statement.
 - Planner risk: R0 is metadata only, and any step on a table the same plan creates; R1 scans or builds over
   existing rows (validate, index build or drop). The planner never emits R2 or R3: data changes are
   migrations and drops are retirements.
