@@ -975,6 +975,8 @@ def target_dir_self_test() -> None:
         assert verdict(f"cd {here} && CARGO_TARGET_DIR=target cargo build", str(short)) is None
         assert verdict(f"cd {short} && cd {here} && CARGO_TARGET_DIR={here}/target cargo build", str(short)) is None
         assert verdict(f"CARGO_TARGET_DIR={here}/target cargo build && cd {short}", here) is None
+        # Quotes the reader cannot close before the value: the directory is unknown, so an absolute value is refused.
+        assert verdict(f"echo $'a\\'b'; cd {short} && CARGO_TARGET_DIR={here}/target cargo build", here)
 
 # ── The cargo lock around more than one package | #884 ──
 # One builder's five-package test run held /tmp/zn-cargo.lock for 40 minutes while pre-push hooks timed out behind it,
@@ -1414,12 +1416,13 @@ def value_worktree(command: str, at: int, cwd: str | None) -> Path | None:
     """The worktree of the command that sets the target directory standing at `at` in `command`: the directory it runs
     in follows every `cd` before it, as the cargo lock rule reads them (`shell_calls`; a subshell's `cd` ends with the
     subshell). Without a `cd` it is `worktree_root(cwd)`; after one, git's top level of the new directory, and None
-    when that is in no repository or the `cd` cannot be resolved (`cd "$X"`), so an absolute value is refused."""
+    when that is in no repository, the `cd` cannot be resolved (`cd "$X"`) or the quotes before the value cannot be
+    read, so an absolute value is refused."""
     start = cwd or os.getcwd()
     try:
         calls = shell_calls(command[:at] + " ; true", start)
     except ValueError:
-        calls = []
+        return None
     here = calls[-1][1] if calls else start
     if here is None:
         return None
