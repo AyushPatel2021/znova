@@ -19,8 +19,8 @@ use tokio_postgres::NoTls;
 use tokio_postgres::types::{ToSql, Type};
 use zn_sql::db::{GroupedRows, MIN_ANSWER_BYTES, Sent, Trust};
 use zn_sql::query::{
-    Agg, Aggregate, CmpOp, Cond, Dir, GroupRecords, GroupedRead, KeyPath, OrderBy, RefJoin,
-    Statement, TenantId, Value,
+    Agg, Aggregate, CmpOp, Cond, Dir, GroupRecords, GroupedRead, KeyPath, OrderBy, RefJoin, Seek,
+    Statement, TenantId, Value, Walk,
 };
 use zn_sql::render::scoped_grouped_read;
 use zn_sql::{Db, DbConfig};
@@ -803,15 +803,27 @@ fn variants() -> Vec<(&'static str, GroupedRead)> {
 }
 
 /// Every group read by the scan (no count passes it).
-const ALL_SCANNED: KeyPath = KeyPath::Scan { rows: u32::MAX };
+const ALL_SCANNED: KeyPath = KeyPath::Scan {
+    rows: u32::MAX,
+    walk: Walk::Laterals,
+};
 
 /// The splits the answers are compared at: every group by its lateral, the pages mixed (the 3
 /// `won` cards, or every group of the fixture, by the scan, the larger groups of the 15,000 by
 /// their laterals), and every group by the scan.
 const SPLITS: [KeyPath; 4] = [
-    KeyPath::Scan { rows: 0 },
-    KeyPath::Scan { rows: 3 },
-    KeyPath::Scan { rows: 100 },
+    KeyPath::Scan {
+        rows: 0,
+        walk: Walk::Laterals,
+    },
+    KeyPath::Scan {
+        rows: 3,
+        walk: Walk::Laterals,
+    },
+    KeyPath::Scan {
+        rows: 100,
+        walk: Walk::Laterals,
+    },
     ALL_SCANNED,
 ];
 
@@ -967,7 +979,10 @@ async fn the_scan_reads_the_records_once_not_once_per_group() -> Result {
     q.groups.measures = vec![(Agg::Count, None)];
     let laterals = analyzed(&t, &scoped_grouped_read(&along(&q, KeyPath::Index))?, "").await?;
     // The split at its default sends these groups of about 33 cards to the scan.
-    let scan = KeyPath::Scan { rows: 2000 };
+    let scan = KeyPath::Scan {
+        rows: 2000,
+        walk: Walk::Laterals,
+    };
     let shown = laterals.join("\n");
     assert!(
         record_scans(&laterals)
@@ -1021,7 +1036,13 @@ async fn the_scan_reads_the_records_once_not_once_per_group() -> Result {
     // and the window, still in the plan, numbers nothing.
     let none = analyzed(
         &t,
-        &scoped_grouped_read(&along(&q, KeyPath::Scan { rows: 0 }))?,
+        &scoped_grouped_read(&along(
+            &q,
+            KeyPath::Scan {
+                rows: 0,
+                walk: Walk::Laterals,
+            },
+        ))?,
         "RESET ALL",
     )
     .await?;
@@ -1059,7 +1080,10 @@ ANALYZE card;
 #[tokio::test]
 async fn a_few_large_groups_go_by_their_laterals_and_the_scan_reads_nothing() -> Result {
     let t = TestDb::new("sql", &format!("{}{BIG}", schema())).await?;
-    let split = KeyPath::Scan { rows: 2000 };
+    let split = KeyPath::Scan {
+        rows: 2000,
+        walk: Walk::Laterals,
+    };
     // The page after `deal` of five: the five kinds, `task` on the next page.
     let mut big = cards(&[("kind", false)], 5, 5);
     big.groups.measures = vec![(Agg::Count, None)];
@@ -1180,7 +1204,13 @@ async fn a_group_of_exactly_the_split_runs_no_lateral() -> Result {
     q.groups.filter = zn_sql::keyset(&[asc("t0", "state")], &[text("open")], &[true]);
     let at = analyzed(
         &t,
-        &scoped_grouped_read(&along(&q, KeyPath::Scan { rows: 3 }))?,
+        &scoped_grouped_read(&along(
+            &q,
+            KeyPath::Scan {
+                rows: 3,
+                walk: Walk::Laterals,
+            },
+        ))?,
         "RESET ALL",
     )
     .await?;
@@ -1189,7 +1219,13 @@ async fn a_group_of_exactly_the_split_runs_no_lateral() -> Result {
     assert!(window_ran(&at), "the scan reads won at 3\n{shown_at}");
     let below = analyzed(
         &t,
-        &scoped_grouped_read(&along(&q, KeyPath::Scan { rows: 2 }))?,
+        &scoped_grouped_read(&along(
+            &q,
+            KeyPath::Scan {
+                rows: 2,
+                walk: Walk::Laterals,
+            },
+        ))?,
         "RESET ALL",
     )
     .await?;
@@ -1198,7 +1234,16 @@ async fn a_group_of_exactly_the_split_runs_no_lateral() -> Result {
     assert!(!window_ran(&below), "no scan at 2\n{shown_below}");
     // Both answer `won` with its three cards.
     for rows in [2, 3] {
-        let found = t.db().grouped(&along(&q, KeyPath::Scan { rows })).await?;
+        let found = t
+            .db()
+            .grouped(&along(
+                &q,
+                KeyPath::Scan {
+                    rows,
+                    walk: Walk::Laterals,
+                },
+            ))
+            .await?;
         assert_eq!(
             shown(&found),
             vec![(
@@ -1210,5 +1255,366 @@ async fn a_group_of_exactly_the_split_runs_no_lateral() -> Result {
             "{rows}"
         );
     }
+    Ok(())
+}
+
+// ── The bounded walk | #881 ──
+
+/// The records' order index, as the planner builds one for every model's order, and four layouts
+/// of 2,000 cards (plus outliers) in tenants 3 to 6, each `kind` a group, `state` the same but null
+/// for the last group, and `amount` null on every seventh card (a nullable first order term with
+/// nulls inside the groups):
+/// - 3: the key follows the order, eight groups of 250 in sequence order (`f0` to `f7`);
+/// - 4: as 3, plus one early card per group (an outlier whose key is a later group's);
+/// - 5: eight groups spread along the order (`g % 8`);
+/// - 6: two huge groups in sequence order and forty tiny ones spread after them.
+const WALKS: &str = r"
+CREATE INDEX card_order ON card (tenant_id, seq, id);
+INSERT INTO card (tenant_id, state, kind, seq, name, amount)
+  SELECT t, CASE WHEN g / 250 = 7 THEN NULL ELSE 's' || (g / 250) END, 'f' || (g / 250), g + 100,
+    'f' || g, CASE WHEN g % 7 = 0 THEN NULL ELSE g % 250 END
+  FROM generate_series(0, 1999) g CROSS JOIN (VALUES (3), (4)) AS v(t);
+INSERT INTO card (tenant_id, state, kind, seq, name, amount)
+  SELECT 4, CASE WHEN k = 7 THEN NULL ELSE 's' || k END, 'f' || k, k, 'e' || k, 1
+  FROM generate_series(0, 7) k;
+INSERT INTO card (tenant_id, state, kind, seq, name, amount)
+  SELECT 5, CASE WHEN g % 8 = 7 THEN NULL ELSE 's' || (g % 8) END, 'p' || (g % 8), g, 'p' || g,
+    CASE WHEN g % 7 = 0 THEN NULL ELSE g % 250 END
+  FROM generate_series(0, 1999) g;
+INSERT INTO card (tenant_id, state, kind, seq, name, amount)
+  SELECT 6, CASE WHEN g / 900 = 1 THEN NULL ELSE 'h' || (g / 900) END, 'h' || (g / 900), g,
+    'h' || g, CASE WHEN g % 7 = 0 THEN NULL ELSE g % 250 END
+  FROM generate_series(0, 1799) g;
+INSERT INTO card (tenant_id, state, kind, seq, name, amount)
+  SELECT 6, 't' || (g % 40), 't' || lpad((g % 40)::text, 2, '0'), 1800 + g, 't' || g, g % 250
+  FROM generate_series(0, 199) g;
+ANALYZE card;
+";
+
+fn walk_schema() -> String {
+    format!("{}{WALKS}", schema())
+}
+
+/// [`cards`] of tenant `t`.
+fn of(t: i64, keys: &[(&str, bool)], cap: u32) -> GroupedRead {
+    let mut q = cards(keys, 20, cap);
+    q.groups.tenant = TenantId(t);
+    q
+}
+
+fn ordered(alias: &str, column: &str, dir: Dir, nulls_first: bool) -> OrderBy {
+    OrderBy {
+        col: col(alias, column),
+        dir,
+        nulls_first,
+    }
+}
+
+/// Both filters (the page's and the records') set to `make(alias)`, as the server sets them.
+fn filtered(mut q: GroupedRead, make: impl Fn(&str) -> Cond) -> GroupedRead {
+    q.groups.filter = make("t0");
+    q.records.filter = make("g1");
+    q
+}
+
+/// The reads of one layout tenant the walk must answer as the laterals do: a required and a
+/// nullable key (the null group last), a nullable first order term ascending and descending, a twin
+/// order, a filter that drops each group's head, a filter clustered along the order, and no
+/// grouping.
+fn walk_variants(t: i64) -> Vec<(String, GroupedRead)> {
+    let mut out = vec![
+        (format!("{t}: kind"), of(t, &[("kind", false)], 5)),
+        (format!("{t}: state"), of(t, &[("state", true)], 5)),
+        (format!("{t}: no grouping"), of(t, &[], 5)),
+    ];
+    let mut amount = of(t, &[("kind", false)], 4);
+    amount.records.order = vec![
+        ordered("g1", "amount", Dir::Asc, false),
+        ordered("g1", "id", Dir::Asc, false),
+    ];
+    out.push((format!("{t}: amount ascending"), amount.clone()));
+    amount.records.order = vec![
+        ordered("g1", "amount", Dir::Desc, false),
+        ordered("g1", "id", Dir::Desc, false),
+    ];
+    out.push((format!("{t}: amount descending"), amount));
+    let mut twin = of(t, &[("state", true)], 4);
+    twin.records.order = vec![
+        ordered("g1", "seq", Dir::Desc, true),
+        ordered("g1", "id", Dir::Desc, true),
+    ];
+    out.push((format!("{t}: twin"), twin));
+    let head = filtered(of(t, &[("kind", false)], 5), |a| Cond::Cmp {
+        col: col(a, "amount"),
+        op: CmpOp::Gt,
+        value: Value::Int(0),
+    });
+    out.push((format!("{t}: heads dropped"), head));
+    let clustered = filtered(of(t, &[("kind", false)], 5), |a| {
+        Cond::Or(vec![
+            Cond::Cmp {
+                col: col(a, "seq"),
+                op: CmpOp::Lt,
+                value: Value::Int(180),
+            },
+            Cond::Cmp {
+                col: col(a, "seq"),
+                op: CmpOp::Ge,
+                value: Value::Int(1900),
+            },
+        ])
+    });
+    out.push((format!("{t}: clustered filter"), clustered));
+    out
+}
+
+/// The walk at every split, from the seek and without one, answers what the laterals answer over
+/// the four layouts and the fixture's own reads (whose order no index of the fixture holds: the
+/// walk is right without one, only slower).
+#[tokio::test]
+async fn the_walk_answers_exactly_what_the_laterals_answer() -> Result {
+    let t = TestDb::new("sql", &walk_schema()).await?;
+    let mut all: Vec<(String, GroupedRead)> = variants()
+        .into_iter()
+        .map(|(what, q)| (what.to_owned(), q))
+        .collect();
+    for tenant in 3..=6 {
+        all.extend(walk_variants(tenant));
+    }
+    for (what, q) in all {
+        let laterals = t.db().grouped(&along(&q, KeyPath::Index)).await?;
+        assert!(
+            !laterals.groups.is_empty() || what.contains("no match"),
+            "{what}"
+        );
+        for rows in [0, 3, 100, u32::MAX] {
+            for seek in [Seek::Extreme, Seek::None] {
+                let path = KeyPath::Scan {
+                    rows,
+                    walk: Walk::Order { seek },
+                };
+                let walked = t.db().grouped(&along(&q, path)).await?;
+                assert_eq!(walked.groups, laterals.groups, "{what}, {path:?}");
+                assert_eq!(walked.cut, laterals.cut, "{what}, {path:?}");
+            }
+        }
+    }
+    // The answers themselves: the key-follows-order layout's groups list their first five.
+    let found = t
+        .db()
+        .grouped(&along(
+            &of(3, &[("kind", false)], 5),
+            KeyPath::Scan {
+                rows: 100,
+                walk: Walk::Order {
+                    seek: Seek::Extreme,
+                },
+            },
+        ))
+        .await?;
+    let first = shown(&found).into_iter().nth(2).ok_or("no third group")?;
+    assert_eq!(first.0, vec![text("f2")]);
+    assert_eq!(first.1, Some(Value::Int(250)));
+    assert_eq!(first.2, names("f", 500..505));
+    assert!(first.3);
+    Ok(())
+}
+
+/// 40 groups of 500 cards of tenant 7 in sequence order (the #881 case), and the same in tenant 8
+/// with one early card per group.
+const WALK_PLANS: &str = r"
+INSERT INTO card (tenant_id, state, kind, seq, name)
+  SELECT t, 'open', 'g' || lpad((g / 500)::text, 2, '0'), g + 100, 'q' || g
+  FROM generate_series(0, 19999) g CROSS JOIN (VALUES (7), (8)) AS v(t);
+INSERT INTO card (tenant_id, state, kind, seq, name)
+  SELECT 8, 'open', 'g' || lpad(k::text, 2, '0'), k, 'e' || k FROM generate_series(0, 39) k;
+ANALYZE card;
+";
+
+/// The read of the walk's innermost scan: the plan line of the order index's scan whose index
+/// condition holds the seek, with its rows a loop and its loops.
+fn walk_scan(lines: &[String]) -> Option<(usize, f64, f64)> {
+    lines.iter().enumerate().find_map(|(i, l)| {
+        let seeks = lines
+            .get(i + 1)
+            .is_some_and(|c| c.contains("Index Cond:") && c.contains("seq >= "));
+        (l.contains("card_order") && l.contains("Scan") && seeks).then(|| {
+            let loops = l
+                .split("loops=")
+                .nth(1)
+                .and_then(|r| r.split(')').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0.0);
+            (i, actual_rows(l).unwrap_or(f64::MAX), loops)
+        })
+    })
+}
+
+/// The rows the window numbered: the sort under it, the scan side's input after its semi join (the
+/// window's own output stops at the cap by its run condition).
+fn windowed(lines: &[String]) -> Option<f64> {
+    let at = lines.iter().position(|l| l.contains("WindowAgg"))?;
+    lines[at..]
+        .iter()
+        .find(|l| l.contains("->  Sort "))
+        .and_then(|l| actual_rows(l))
+}
+
+/// The #881 proof, by rows, never by time: on the key-follows-order page each of the 20 walks is a
+/// `Limit` over the order index's scan from its seek (no sort between them) and reads at most
+/// `cap + 1` rows, and the scan side fetches at most one row; on the early-card page each walk
+/// reads at most its group's count (the seek is the outlier), all but the first come back short,
+/// and the scan side numbers exactly those groups' rows; one statement either way.
+#[tokio::test]
+async fn each_walk_reads_from_its_seek_at_most_its_count_and_the_short_ones_go_to_the_scan()
+-> Result {
+    let t = TestDb::new("sql", &format!("{}{WALK_PLANS}", walk_schema())).await?;
+    let path = KeyPath::Scan {
+        rows: 100,
+        walk: Walk::Order {
+            seek: Seek::Extreme,
+        },
+    };
+    let follows = along(&of(7, &[("kind", false)], 5), path);
+    let lines = analyzed(&t, &scoped_grouped_read(&follows)?, "RESET ALL").await?;
+    let shown_lines = lines.join("\n");
+    let (at, rows, loops) = walk_scan(&lines).ok_or_else(|| format!("no walk\n{shown_lines}"))?;
+    assert_eq!(loops, 20.0, "{shown_lines}");
+    assert!(
+        rows <= 6.0,
+        "each walk reads at most cap + 1\n{shown_lines}"
+    );
+    let above = lines[..at]
+        .iter()
+        .rev()
+        .find(|l| l.contains("->") && !l.contains("Result"))
+        .ok_or("nothing above the walk")?;
+    assert!(above.contains("Limit"), "{above}\n{shown_lines}");
+    assert!(
+        windowed(&lines).is_none_or(|n| n == 0.0),
+        "every walk complete: the scan side numbers nothing\n{shown_lines}"
+    );
+    let side: Vec<(usize, u64)> = record_scans(&lines)
+        .into_iter()
+        .filter(|&(i, _)| i != at)
+        .collect();
+    for (i, _) in &side {
+        assert!(
+            actual_rows(&lines[*i]).is_some_and(|n| n <= 1.0),
+            "the scan side fetches at most one row\n{shown_lines}"
+        );
+    }
+    let found = t.db().grouped(&follows).await?;
+    assert_eq!(found.groups.len(), 20);
+    let (again, sent) = zn_sql::meter::measure(t.db().grouped(&follows)).await;
+    assert_eq!(again?.groups, found.groups);
+    assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
+    // The early card of each group is its seek: each walk but the first reads its count (501) and
+    // comes back short, so the scan numbers those 19 groups' 9,519 rows and answers them. The first
+    // group's early card sits just before its own run, so its walk fills its cap after 45 rows.
+    let early = along(&of(8, &[("kind", false)], 5), path);
+    let lines = analyzed(&t, &scoped_grouped_read(&early)?, "RESET ALL").await?;
+    let shown_lines = lines.join("\n");
+    let (_, rows, loops) = walk_scan(&lines).ok_or_else(|| format!("no walk\n{shown_lines}"))?;
+    assert_eq!(loops, 20.0, "{shown_lines}");
+    assert!(
+        rows <= 501.0,
+        "each walk reads at most its count\n{shown_lines}"
+    );
+    assert_eq!(windowed(&lines), Some(9_519.0), "{shown_lines}");
+    assert!(
+        (rows * loops).round() <= 19.0 * 501.0 + 45.0,
+        "{shown_lines}"
+    );
+    let laterals = t.db().grouped(&along(&early, KeyPath::Index)).await?;
+    assert_eq!(t.db().grouped(&early).await?.groups, laterals.groups);
+    Ok(())
+}
+
+/// A group of exactly `rows` records is small: the scan reads it and its walk never runs (a gate
+/// of `>=` would walk it too and the answer, preferring the scan's, would not show it).
+#[tokio::test]
+async fn a_group_of_exactly_the_split_is_not_walked() -> Result {
+    let t = TestDb::new("sql", &walk_schema()).await?;
+    let q = of(3, &[("kind", false)], 5);
+    for (rows, walks) in [(250, 0.0), (249, 8.0)] {
+        let path = KeyPath::Scan {
+            rows,
+            walk: Walk::Order {
+                seek: Seek::Extreme,
+            },
+        };
+        let lines = analyzed(&t, &scoped_grouped_read(&along(&q, path))?, "RESET ALL").await?;
+        let shown_lines = lines.join("\n");
+        let loops = walk_scan(&lines).map_or(0.0, |(_, _, loops)| loops);
+        let ran = walk_scan(&lines).is_some_and(|(at, _, _)| !lines[at].contains("never executed"));
+        assert_eq!(
+            if ran { loops } else { 0.0 },
+            walks,
+            "rows {rows}\n{shown_lines}"
+        );
+    }
+    Ok(())
+}
+
+/// Rule 9: rows the caller's scope hides take no place. A large group whose head is 600 hidden
+/// cards (at its first sequence, after its first visible card: the walk reads them inside its count
+/// of 250, drops them and comes back short, so the scan answers the group) answers exactly as it
+/// does once those cards are gone.
+#[tokio::test]
+async fn hidden_rows_inside_a_walk_answer_as_if_they_were_gone() -> Result {
+    let hidden = r"
+INSERT INTO person (tenant_id, id, name) OVERRIDING SYSTEM VALUE VALUES (3, 2, 'Hid');
+INSERT INTO card (tenant_id, state, kind, owner, seq, name, amount)
+  SELECT 3, 's3', 'f3', 2, 850, 'x' || g, 1 FROM generate_series(0, 599) g;
+ANALYZE card;
+";
+    let t = TestDb::new("sql", &format!("{}{hidden}", walk_schema())).await?;
+    let scope = |a: &str| {
+        Cond::Or(vec![
+            Cond::IsNull {
+                col: col(a, "owner"),
+                negated: false,
+            },
+            Cond::Cmp {
+                col: col(a, "owner"),
+                op: CmpOp::Ne,
+                value: Value::Int(2),
+            },
+        ])
+    };
+    let q = filtered(of(3, &[("kind", false)], 5), scope);
+    let mut answers = Vec::new();
+    for rows in [0, 100] {
+        let path = KeyPath::Scan {
+            rows,
+            walk: Walk::Order {
+                seek: Seek::Extreme,
+            },
+        };
+        answers.push(t.db().grouped(&along(&q, path)).await?.groups);
+    }
+    let (owner, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    owner
+        .batch_execute("DELETE FROM card WHERE tenant_id = 3 AND owner = 2")
+        .await?;
+    for (rows, before) in [0, 100].into_iter().zip(&answers) {
+        let path = KeyPath::Scan {
+            rows,
+            walk: Walk::Order {
+                seek: Seek::Extreme,
+            },
+        };
+        let after = t.db().grouped(&along(&q, path)).await?.groups;
+        assert_eq!(&after, before, "rows {rows}");
+    }
+    let f3 = shown(&t.db().grouped(&along(&q, KeyPath::Index)).await?)
+        .into_iter()
+        .nth(3)
+        .ok_or("no f3")?;
+    assert_eq!((f3.1, f3.2), (Some(Value::Int(250)), names("f", 750..755)));
     Ok(())
 }

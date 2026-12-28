@@ -14,7 +14,8 @@
 //
 // No delete is refused for its size either: one too big for one request starts a delete job, answered as
 // `202 {"job"}` with `Location: /api/v1/jobs/<id>` (decisions section 3 "The answer of a delete that starts a
-// job"); an action whose write set started one names it in `jobs`.
+// job"); an action whose write set started one names it in `jobs`. A contract, not sent until #877 (built in its
+// PRs D and E): until then a delete answers `204` and an action never carries `jobs`.
 
 import type { FilterJson } from "./filter.ts";
 import type { Json } from "./manifest.ts";
@@ -228,11 +229,14 @@ export interface ActionAnswer {
   readonly updated: readonly WrittenRecord[];
   readonly deleted: readonly WrittenRecord[];
   readonly messages: readonly string[];
-  /** The delete jobs the write set started; their ids are not in `deleted`. Present only when one started. */
+  /** The delete jobs the write set started; their ids are not in `deleted`. Present only when one started; not sent until #877. */
   readonly jobs?: readonly StartedJob[];
 }
 
-/** Every record route under `/api/v1`, with what it takes and answers (`null`: no body; password answers `204`, delete `204` or `202` with a job). */
+/**
+ * Every record route under `/api/v1`, with what it takes and answers (`null`: no body; password answers `204`,
+ * delete `204` or `202` with a job, the `202` not sent until #877).
+ */
 export interface RecordRoutes {
   "POST /models/{model}/search": { readonly request: SearchRequest; readonly answer: Page };
   "POST /models/{model}/read": { readonly request: ReadRequest; readonly answer: Page };
@@ -247,14 +251,15 @@ export interface RecordRoutes {
   "POST /models/{model}/actions/{name}": { readonly request: ActionRequest; readonly answer: ActionAnswer };
 }
 
-// ── Delete jobs: the answer of a delete too big for one request (decisions section 3, #877) ──
+// ── Delete jobs: the answer of a delete too big for one request (decisions section 3; a contract, not sent until #877) ──
 
 /** A delete job's id: a JSON number on the wire, like `RecordId`. */
 export type JobId = number;
 
 /**
  * The `202` answer of a delete that started a job: nothing is deleted yet, and the answer's `Location` header is
- * `/api/v1/jobs/<job>`. A replay with the same request key answers the same job.
+ * `/api/v1/jobs/<job>`. A replay with the same request key answers the same job. Not sent until #877 (its PRs D
+ * and E build the start and the jobs route).
  */
 export interface JobStarted {
   readonly job: JobId;
