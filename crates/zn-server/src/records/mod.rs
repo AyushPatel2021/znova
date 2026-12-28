@@ -108,6 +108,8 @@ pub use key::{Idempotency, KeyMeter, KeyStat};
 pub use ops::{RunMeter, RunStat};
 // Appended: the grouped read's fit to the answer's cells, public for its bench (#602).
 pub use page::fit_grouped;
+// Appended: the sequence draws' meter, read by the metrics (#557).
+pub use sequence::{SequenceMeter, SequenceStat};
 
 /// The record routes, to nest under `/api/v1`.
 pub fn routes() -> Router<AppState> {

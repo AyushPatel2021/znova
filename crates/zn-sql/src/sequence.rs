@@ -771,6 +771,17 @@ pub fn draw(d: &Draw<'_>) -> Result<Statement, RenderError> {
         let _ = write!(w.sql, " + (SELECT count(*) FROM \"u{u}\")");
     }
     w.push(")::int8 AS \"numbered\"");
+    // The numbers the statement gave, per kind (#557): every `r{i}` row got its number once the
+    // verdicts passed, and holds only records still due.
+    for (kind, name) in [(Kind::Gapless, "gapless"), (Kind::Fast, "fast")] {
+        w.push(", (0");
+        for (i, _, t) in &all {
+            if t.field.kind == kind {
+                let _ = write!(w.sql, " + (SELECT count(*) FROM \"r{i}\")");
+            }
+        }
+        let _ = write!(w.sql, ")::int8 AS \"{name}\"");
+    }
     w.finish()
 }
 
@@ -1423,4 +1434,39 @@ impl Numbering {
         };
         Some(crate::audit::Body::sequence_explicit(actor, via, &given))
     }
+}
+
+// ── the draw's answer | #557 ──
+
+/// What a draw answered ([`draw`]'s one row): the records it numbered (a record with two numbered
+/// fields once) and the numbers it gave per [`Kind`] (that record twice).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Drawn {
+    pub numbered: u64,
+    pub gapless: u64,
+    pub fast: u64,
+}
+
+/// Decodes the rows a draw answered.
+///
+/// # Errors
+/// `ZN-S322` (`DbError::Decode`) for anything but one row of `refused`, `numbered`, `gapless` and
+/// `fast`, the three counts zero or more.
+pub fn drawn(rows: &[crate::db::Row]) -> Result<Drawn, crate::DbError> {
+    let bad = || crate::DbError::Decode("a sequence draw answered another shape".to_owned());
+    let [row] = rows else {
+        return Err(bad());
+    };
+    if row.len() != 4 {
+        return Err(bad());
+    }
+    let count = |at: usize| match row.get(at) {
+        Some(Some(Value::Int(n))) => u64::try_from(*n).map_err(|_| bad()),
+        _ => Err(bad()),
+    };
+    Ok(Drawn {
+        numbered: count(1)?,
+        gapless: count(2)?,
+        fast: count(3)?,
+    })
 }

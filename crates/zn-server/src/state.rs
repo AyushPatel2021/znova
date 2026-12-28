@@ -18,7 +18,7 @@ use crate::admission::Holds;
 use crate::holds::{HoldStats, Watch};
 use crate::inflight::InFlight;
 use crate::proxy::{ProxyCounts, ProxyStats, TrustedProxies};
-use crate::records::{Idempotency, KeyMeter, Reads, RunMeter};
+use crate::records::{Idempotency, KeyMeter, Reads, RunMeter, SequenceMeter};
 use crate::tenant::TenantCache;
 use crate::zones::Zones;
 
@@ -91,6 +91,8 @@ struct Inner {
     /// Notified after each read of the suspended tenants that succeeded
     /// ([`AppState::suspended_read`], #753).
     suspended_read: tokio::sync::Notify,
+    /// What the sequence draws gave and refused (rule 20; decisions 7.17 part 7, #557).
+    sequence_meter: SequenceMeter,
 }
 
 impl AppState {
@@ -160,6 +162,7 @@ impl AppState {
                 cascade_inline: OnceLock::new(),
                 recompute_page: OnceLock::new(),
                 suspended_read: tokio::sync::Notify::new(),
+                sequence_meter: SequenceMeter::default(),
             }),
         }
     }
@@ -614,6 +617,14 @@ impl AppState {
     #[must_use]
     pub fn suspended_read(&self) -> &tokio::sync::Notify {
         &self.inner.suspended_read
+    }
+
+    // ── draw metrics | #557 ──
+
+    /// What the sequence draws gave and refused since start ([`SequenceMeter`], rule 20).
+    #[must_use]
+    pub fn sequence_meter(&self) -> &SequenceMeter {
+        &self.inner.sequence_meter
     }
 }
 
