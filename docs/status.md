@@ -203,9 +203,6 @@ owner (CLAUDE.md "Autopilot mode"). What is left:
   the owner decides where that key is held; the recommendation is in the private owner notes.
 - An operator-paid AI provider and its credits (decisions 7.19 part 1 and "Not now"): waits for the owner; until then
   each tenant brings its own provider entry.
-- Search SE6 (decisions 7.21 part 4): a one-tenant approximate vector index is not led by `tenant_id`, so it needs a
-  second exception to rule 8 that only the owner can grant. Nothing waits on it: every set stays on the exact path
-  (complete, slower) until then.
 Earlier questions the lead decided under autopilot are in `docs/status-history.md`.
 
 ## System reviews

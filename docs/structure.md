@@ -1800,7 +1800,9 @@ when it lands): the job scanners' lane `ZN_JOBS_SCANNERS` 4 (2 to 256), `ZN_JOBS
 at most `ZN_FILES_SPOOL_TENANT_BYTES`), `ZN_EXPORT_MIN_READ_BYTES_PER_S` 4194304 (65536 to
 1073741824); the rows file's `ZN_IMPORT_ROWS_FILE_BYTES` 4294967296 (67108864 to 17592186044416); the import
 worker's `ZN_IMPORT_WORKER_WALL_S` 3600 (10 to 86400). The start checks between them answer `ZN-H648`. The other import and export settings are listed in
-decisions 3.1 "Limits".
+decisions 3.1 "Limits". The search and embedding settings are listed in decisions 7.21 part 12, with SE1's
+measured defaults and its new `ZN_LAUNCHER_RANK_ROWS` 1000 (100 to 100000), `ZN_SEARCH_PRESCAN_CANDIDATES` 400 (10 to
+10000) and `ZN_FIND_PRESCAN_ROWS` 1000000 (10000 to 1000000000); each search build pull request moves its own here.
 
 Test and bench settings (read only by tests, test helpers and the bench examples, never by a server or a CLI command
 in production; listed so every `ZN_*` name the code reads is documented, `check_code_settings`):
