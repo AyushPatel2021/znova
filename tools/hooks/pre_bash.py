@@ -901,7 +901,8 @@ def target_dir_self_test() -> None:
 # One builder's five-package test run held /tmp/zn-cargo.lock for 40 minutes while pre-push hooks timed out behind it,
 # so each package takes the lock in its own command. A command under `flock /tmp/zn-cargo.lock` (any flock options,
 # also as `-c 'script'`) is read through `timeout`, `env` and other prefixes, `bash -c`, `sh -c`, `eval` and a shell's
-# heredoc: all the cargo build, test, clippy, check, bench, doc, fix and llvm-cov runs held by that one lock may name one package together.
+# heredoc: all the cargo build, test, clippy, check, bench, doc, fix and llvm-cov runs held by that one lock may name one package
+# together.
 # `--workspace`, `--all`, a package glob, or no `-p` at the workspace root counts as every package. `git push` takes the
 # lock itself (`.githooks/pre-push` refuses it around flock). Not covered: the descriptor form (`flock 9` inside
 # `( ... ) 9>/tmp/zn-cargo.lock`), a lock path held in a variable, a loop over packages inside one held script and a
@@ -1118,7 +1119,8 @@ def cargo_lock_self_test() -> None:
             # The workspace root, reached in other ways.
             f"cd docs && {lock} cargo test", f"cd a && {lock} cargo test --manifest-path ../Cargo.toml",
             f"(cd a && ls); {lock} cargo test", f'cd "$X" && {lock} cargo test',
-            f'cd a && cd "$X" && {lock} cargo test', f'cd "$X" && cd a && {lock} cargo test', f"cd a && {lock} cargo test --all",
+            f'cd a && cd "$X" && {lock} cargo test', f'cd "$X" && cd a && {lock} cargo test',
+            f"cd a && {lock} cargo test --all",
             f"{lock} --command '{two}'", f"flock --command '{two}' {CARGO_LOCK}", f"{lock} cargo b --workspace",
             f"{lock} cargo c", f"{lock} cargo check", f"{lock} cargo bench", f"{lock} cargo build",
             f"{lock} cargo doc", f"{lock} cargo d", f"{lock} cargo fix", f"{lock} cargo llvm-cov",
