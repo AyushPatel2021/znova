@@ -6145,6 +6145,14 @@ measured unless marked as a guess.
       short string is often personal (a birthday, a name). Every other kind (bool, int, decimal, money,
       enum, ref, ref_many, children) is not personal unless `.pii()` says so (a salary): they hold
       numbers, fixed keys or links, and the record linked to keeps its own answer.
+    - Untrusted text (7.19 part 6; AI0a, #436): `.untrusted()` (the options form's `untrusted: true`,
+      the manifest's `"untrusted": true`, never written false) marks a field that holds text from outside
+      the tenant's people (inbound mail, what a call writes); an AI tool that reads a non-null value
+      taints its run. Only on a kind that holds text (string, text, rich_text, email, phone, url, json,
+      file: `FieldKind::holds_text`, the SDK's `TEXT_KINDS`), refused on any other at build and by `zn
+      check` (ZN-E251), and on a secret, computed, function-defaulted or numbered field, whose value comes
+      from module code or the framework (ZN-E450). It goes with `pii`, `ai`, `sensitive`, `readonly`,
+      `required` and a literal default.
     - Action `when` is a condition on the records; the server checks it with the caller's read scope in
       the one statement that checks the ids (rule 17: no extra round trip; a second statement runs only
       on a refusal, to tell the answers apart): an unreadable id is "not found" (ZN-H406), a readable one
@@ -6662,9 +6670,9 @@ measured unless marked as a guess.
       role may create, and update when `reply` is set, the acknowledgement fits), E308 (a warning: no
       role that may run an action may send a mail it lists in `sends`) and E309 (`company` ends in a
       ref to the company model, the one the principal's `company` points to; not checked when the
-      installation declares no principal). E307 is reserved: inbound text written to a field not
-      declared untrusted, which lands with the AI contract's untrusted flag (E251) before any AI path
-      reads what a mailbox wrote.
+      installation declares no principal) and E307 (inbound text written to a field that holds text
+      and is not declared untrusted; live since the AI contract's untrusted flag, E251, landed with
+      AI0a, #436, before any AI path reads what a mailbox wrote).
     - Not in this step: compiling templates and checking `reads` against them (T2), `z-if`
       conditions, attachments, the `post_message` op, running `data` and the mailbox functions (N1,
       N4), campaign sends over a filter (N3), and typed paths through the generated registry.
@@ -6735,9 +6743,9 @@ measured unless marked as a guess.
       and returns the field values to set. Each is written per record, and one generated batch entry loops
       over the job's units in one sandbox call. They run with no transaction open and read only what `reads`
       names.
-    - Untrusted text: a text field in `writes` holds what a remote service sent, so once the AI
-      contract's `untrusted` field flag lands (`ZN-E251`), a text field a call writes must be declared
-      untrusted, like a mailbox's (`ZN-E307`); its code is reserved now in `ZN-E310`-`E319`.
+    - Untrusted text: a text field in `writes` holds what a remote service sent, so a text field a
+      call writes must be declared untrusted (the AI contract's `untrusted` field flag, `ZN-E251`,
+      landed with AI0a, #436), like a mailbox's (`ZN-E307`); its code is reserved now in `ZN-E310`-`E319`.
     - `zn check` (codes from `ZN-E310`-`E319`, the rest assigned by the builder): the paths of `reads`
       and `to` (one ending in or crossing a compute logic runs on read, `ZN-E311`, assigned now), the
       shape, the headers, the expiry, an unknown or invisible model or role, an action's `calls`,
@@ -17262,11 +17270,10 @@ customises (fields, views, rules, activity types), which the framework must neve
   token being the proof it belongs to that record; it then notifies the followers through the same fan-out, whose
   readability check still applies.
 - **Untrusted text.** Everything that arrives by mail is untrusted: the declaration's `body` must be declared
-  untrusted (`ZN-E352`), a mailbox writing inbound text to a field not declared untrusted is `ZN-E307` (reserved,
-  emitted from the first mail-in PR), and an AI session that reads such a message is tainted, so every later write
-  in it needs confirmation (6 "AI"). The AI contract's `untrusted` field flag (`ZN-E251`, reserved in prose, not
-  built) is therefore a prerequisite: if the AI contract has not landed it, the contract PR of this design adds it
-  first, alone, and announces it.
+  untrusted (`ZN-E352`), a mailbox writing inbound text to a field not declared untrusted is `ZN-E307` (live since
+  AI0a, #436), and an AI session that reads such a message is tainted, so every later write in it needs
+  confirmation (6 "AI"). The AI contract's `untrusted` field flag (`ZN-E251`) is therefore a prerequisite; it
+  landed with AI0a (#436), so this design adds only `rich` to the kinds that hold text.
 
 **9. One access path (rules 9 and 19).**
 
@@ -17427,8 +17434,8 @@ in no table, then erases the person and finds the personal one in no table but t
 
 1. Contracts, first and alone, announced to every builder: `.track()`, `capabilities.followable`, the `anchor`
    and `rich` field kinds in the manifest and the SDK (types only), the `messaging` declaration, the `notify` op
-   (refused at run time with `logic.contract`), the `untrusted` field flag if the AI contract has not landed it,
-   `rich` in place of `rich_text` everywhere the contract names it (section 2), `zn check` `ZN-E350`-`ZN-E355` and
+   (refused at run time with `logic.contract`), `rich` in the kinds that hold text (the `untrusted` field flag
+   landed with AI0a, #436), `rich` in place of `rich_text` everywhere the contract names it (section 2), `zn check` `ZN-E350`-`ZN-E355` and
    `ZN-E307`, SDK `ZN-M180`-`ZN-M184`; and the history table's contract, `source` with its `automation` and `inhook`
    values and the nullable `automation_id` and `endpoint` columns (7.14 names the rule and 7.18 the endpoint in
    history).
@@ -20480,8 +20487,8 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
     module's own models and those it lists in `depends`; the host refuses any other op of the unit's write set
     (`logic.contract`, part 6). Reasons: the role's grant bounds what the role may do anywhere, and `writes` bounds
     what a stranger's call may do through this one door, visible in `zn check` and `zn explain`; and a text field
-    listed here holds a stranger's text, so once the AI contract's `untrusted` flag lands (`ZN-E251`) it must be
-    declared untrusted, like a mailbox's (`ZN-E307`) and a call's writes;
+    listed here holds a stranger's text, so it must be declared untrusted (the AI contract's flag, `ZN-E251`,
+    landed with AI0a, #436), like a mailbox's (`ZN-E307`) and a call's writes;
   - `sends` and `calls` (optional): the mails and call definitions a unit may queue, each also in the action's own
     `sends` and `calls`, so what a stranger can set off is listed where a reviewer reads it.
 - **Typed mapping, no code.** A pointer is RFC 6901 (at most 256 bytes and 16 tokens), resolved by the host in Rust.
@@ -20508,8 +20515,8 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
   not unique, not readable by the role, secret, or sensitive without its equality hash); `ZN-E445` `verify` or
   `sender_id` (an unknown shape, a parameter out of its grammar, `id` in the signed parts without a `sender_id`
   header); `ZN-E446` `when` or `each`; `ZN-E447` `writes`, `sends` or `calls` (a field the role may not change, a
-  computed, readonly, system or file field, a mail or call the action does not list; reserved until the `untrusted` flag
-  lands: a text field not declared untrusted); `ZN-E448` (a warning) the definition allows `token`, so its bodies are
+  computed, readonly, system or file field, a mail or call the action does not list, a text field not declared
+  untrusted); `ZN-E448` (a warning) the definition allows `token`, so its bodies are
   proven by no signature (least privilege: shown wherever the module is reviewed); `ZN-E449` (a warning) a verify
   shape with no timestamp and no signed `sender_id` (no `sender_id`, or one the signature does not cover), whose
   replays are caught only within `ZN_INHOOK_REPLAY_TTL_S` by the signed bytes' hash (part 5). A module whose `needs`
@@ -21377,8 +21384,8 @@ nothing secret is ever in a prompt.
   reserved by this design in `docs/error-codes.md`) marks a text-holding field whose value comes from outside the
   tenant's people: inbound mail (7.12, `ZN-E307`), what a call writes (2.3, `ZN-E310`-`E319`), an inbound definition's
   text (7.18). SDK `.untrusted()`; `zn check` refuses it on a kind that holds no text (`ZN-E251`) and on a secret
-  field or one the module computes (`compute`, `default_function`), whose value comes from module code and not from
-  outside (`ZN-E450`). `ZN-E451`-`ZN-E469` stay for the AI build pull requests and feature tools.
+  field, one the module computes (`compute`, `default_function`) or a sequence, whose value comes from module code or
+  the framework and not from outside (`ZN-E450`). `ZN-E451`-`ZN-E469` stay for the AI build pull requests and feature tools.
 - **What taints.** A tool result that holds a non-null value of an untrusted field, any result of a feature tool
   declared untrusted (an import's profile, sample and errors, 3.1) and every MCP call. The executor reports it; the
   chat run takes `tainted_at` at once for the rest of the turn and stores it with the turn (part 8), so the thread
@@ -21593,6 +21600,22 @@ error. `ZN-C742`-`ZN-C749` stay for its later tools.
 
 **As built.** Each build pull request records here what it settled where this design left room (exact statement
 counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
+
+- AI0a (#436), the `untrusted` field flag: `manifest::Field::untrusted` and `registry::Field::untrusted` (serde
+  default, written only when true, so every manifest without it reads and writes as before), SDK `.untrusted()` on
+  the chain (typed to the text kinds) and `untrusted: true` in the options form of the text, json and file builders.
+  The kinds that hold text are `FieldKind::holds_text`, mirrored by the SDK's `TEXT_KINDS`: `string`, `text`,
+  `rich_text`, `email`, `phone`, `url`, `json` and `file` (a file's name and media type come from outside and reach a
+  model as metadata, so an attachment field can be flagged); `rich` joins them with its kind (7.12). `ZN-E251` at
+  `<field>/untrusted` refuses any other kind; `ZN-E450` at the same pointer refuses a secret, a compute (stored or
+  not), a `default_function` and a `sequence` (the framework writes the number, so it never comes from outside); one
+  finding per field, `ZN-E251` first. Allowed beside it: `pii`, `ai`, `sensitive`, `readonly`, `required`, a literal
+  default, an extension field. `ZN-E307` is live: a mailbox whose `writes` names a field that holds text and is not
+  untrusted, at `writes/<j>`, after the `ZN-E306` checks of the same entry. The per-field check is a branch on the
+  flag and builds nothing without a finding, so the check pass's cost is unchanged. An action argument has no flag
+  (an argument comes from the caller and is never stored, so no tool reads it back): the manifest's `Param` refuses
+  the key, and the SDK refuses `untrusted: true` on an argument (`ZN-M047`) rather than drop it silently. The rest of the contract (route levels, rights, flags,
+  the request key scope) is AI0b's.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 

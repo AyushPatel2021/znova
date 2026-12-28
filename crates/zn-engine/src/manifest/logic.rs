@@ -79,7 +79,8 @@ pub struct Action {
 
 /// One argument of an action: a value of a field kind, never stored. Secrets, files and many-valued
 /// relations are not arguments (`zn check` refuses `file`, `ref_many` and `children`; there is no
-/// `secret` key).
+/// `secret` key). Nor is an argument `untrusted` (decisions 7.19 part 6): it comes from the caller and
+/// is never stored, so no AI tool reads it back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Param {
@@ -233,6 +234,7 @@ mod tests {
             "default_function",
             "readonly",
             "index",
+            "untrusted",
         ] {
             let mut bad = src.clone();
             bad["params"][0][key] = json!(true);
