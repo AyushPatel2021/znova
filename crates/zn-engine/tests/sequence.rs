@@ -705,3 +705,25 @@ fn a_numbered_field_added_through_an_extension_is_checked() {
         )]
     );
 }
+
+// ── the draw's kind | #557 ──
+
+#[test]
+fn the_draw_carries_the_declared_kind() {
+    for (declared, want) in [
+        ("gapless", zn_sql::sequence::Kind::Gapless),
+        ("fast", zn_sql::sequence::Kind::Fast),
+    ] {
+        let mut m = numbered();
+        set(&mut m, &at("/kind"), json!(declared));
+        set(&mut m, &at("/assign"), json!("create"));
+        let reg = Registry::load(&manifests(m), &Catalog::default())
+            .unwrap_or_else(|f| panic!("{declared} loads: {f:#?}"));
+        let order = reg
+            .model("sales:order")
+            .unwrap_or_else(|| panic!("sales:order"));
+        let drawn = order.numbered().unwrap_or_else(|e| panic!("{e}"));
+        let kinds: Vec<_> = drawn.iter().map(|(_, n)| n.kind).collect();
+        assert_eq!(kinds, [want], "{declared}");
+    }
+}

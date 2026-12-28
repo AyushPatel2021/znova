@@ -32,6 +32,7 @@ fn numbered(assign: Assign) -> Numbered {
         date: Some(ident("quoted_on")),
         assign,
         start: 1,
+        kind: Kind::Gapless,
     }
 }
 

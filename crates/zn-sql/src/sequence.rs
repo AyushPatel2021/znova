@@ -108,6 +108,14 @@ pub enum Assign {
     When { column: Ident, values: Vec<String> },
 }
 
+/// A numbered field's kind (docs/decisions.md 7.17): `Gapless` draws every number inside the write
+/// that keeps it; `Fast` may skip numbers (its reserved blocks, SQ2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Gapless,
+    Fast,
+}
+
 /// A numbered field as the draw needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Numbered {
@@ -126,6 +134,7 @@ pub struct Numbered {
     pub assign: Assign,
     /// The first number of a new series (1 to [`COUNTER_MAX`]).
     pub start: i64,
+    pub kind: Kind,
 }
 
 /// A number a write keeps (an explicit value matching the format): its record, its counter and the

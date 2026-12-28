@@ -118,6 +118,7 @@ fn doc(assign: Assign) -> Numbered {
         date: Some(id("dated")),
         assign,
         start: 1,
+        kind: zn_sql::sequence::Kind::Gapless,
     }
 }
 
@@ -133,6 +134,7 @@ fn note() -> Numbered {
         date: None,
         assign: Assign::Create,
         start: 100,
+        kind: zn_sql::sequence::Kind::Gapless,
     }
 }
 
@@ -912,6 +914,7 @@ fn code() -> Numbered {
         date: None,
         assign: Assign::Create,
         start: 1,
+        kind: zn_sql::sequence::Kind::Gapless,
     }
 }
 
@@ -1092,6 +1095,7 @@ fn tagged() -> Numbered {
         date: None,
         assign: Assign::Create,
         start: 1,
+        kind: zn_sql::sequence::Kind::Gapless,
     }
 }
 

@@ -29,6 +29,7 @@ fn order() -> Numbered {
             values: vec!["confirmed".into(), "done".into()],
         },
         start: 1,
+        kind: zn_sql::sequence::Kind::Gapless,
     }
 }
 
