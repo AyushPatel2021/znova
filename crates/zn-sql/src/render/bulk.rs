@@ -201,28 +201,7 @@ fn model(
     arrays(w, (k, max_bytes), m, &fills, &guards)?;
     w.push(") WITH ORDINALITY AS ");
     w.push(RAW);
-    w.push(" (");
-    for (i, c) in ins.columns.iter().enumerate() {
-        if i > 0 {
-            w.push(", ");
-        }
-        w.ident(c);
-    }
-    for (i, (f, g)) in fills.iter().zip(&guards).enumerate() {
-        if f.is_some() {
-            flag(w, ", ", 'f', i);
-        }
-        if g.is_some() {
-            flag(w, ", ", 'g', i);
-        }
-    }
-    if m.parent.is_some() {
-        w.push(if ins.columns.is_empty() { "" } else { ", " });
-        w.push("\"zn$pos\"");
-    }
-    w.push(", ");
-    w.push(INSERT_ORDER);
-    w.push(")");
+    raw_names(w, m, &fills, &guards);
     if let Some(p) = &m.parent {
         // Joined by position; ordered by the row's position so the ids are drawn in it (the runs
         // stay long), which nothing depends on for being right.
@@ -270,6 +249,36 @@ fn model(
     w.ident(&ins.table);
     w.push(".\"id\")");
     Ok(())
+}
+
+/// ` (<columns>, <flags>, "zn$pos", "zn$n")`: the unnest's column names, in the order of
+/// [`arrays`], the ordinal last.
+fn raw_names(
+    w: &mut Writer,
+    m: &BulkModel,
+    fills: &[Option<&[bool]>],
+    guards: &[crate::cascade::GuardAt<'_>],
+) {
+    w.push(" (");
+    for c in &m.insert.columns {
+        w.ident(c);
+        w.push(", ");
+    }
+    for (i, (f, g)) in fills.iter().zip(guards).enumerate() {
+        if f.is_some() {
+            flag(w, "", 'f', i);
+            w.push(", ");
+        }
+        if g.is_some() {
+            flag(w, "", 'g', i);
+            w.push(", ");
+        }
+    }
+    if m.parent.is_some() {
+        w.push("\"zn$pos\", ");
+    }
+    w.push(INSERT_ORDER);
+    w.push(")");
 }
 
 /// `<sep>"zn$<tag><i>"`: a row flag's column of the unnest.
