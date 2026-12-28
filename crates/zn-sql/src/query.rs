@@ -1232,13 +1232,14 @@ pub enum KeyPath {
     /// which reads the filter in the records' order up to the group's `cap + 1`-th row: about
     /// `cap + 1` times its share of the rows when its rows are spread evenly along the order, but
     /// up to the whole filter when the key follows the order (a period or batch field on records
-    /// ordered by a sequence or date), so a page of such large groups can pass the statement
-    /// timeout and is refused (`ZN-H453`) until #881. A lateral per small group would read the
+    /// ordered by a sequence or date); [`Walk::Order`] bounds each large group's read by its count
+    /// when an index holds the records' whole order. A lateral per small group would read the
     /// whole range of the filter once per group (groups x rows); a scan of a large group would
     /// sort all of its rows to keep `cap + 1`. Both sides sit in the one
     /// statement; a side no group of the page takes reads nothing. `rows` is the server's
-    /// `ZN_GROUP_SCAN_ROWS`; 0 reads every group by its lateral.
-    Scan { rows: u32 },
+    /// `ZN_GROUP_SCAN_ROWS`; 0 sends every group to its lateral, or to its walk under
+    /// [`Walk::Order`]. `walk` says how a large group is read ([`Walk`]).
+    Scan { rows: u32, walk: Walk },
 }
 
 // ── Rows removed by a key column (docs/decisions.md 2.2 "Removing users", #833 step 3) ──
@@ -1372,4 +1373,33 @@ pub struct Overlay {
 pub struct OverlaySelect {
     pub select: Select,
     pub overlay: Overlay,
+}
+
+// ── How a large group of an unindexed grouping is read (docs/decisions.md section 5, #881) ──
+
+/// How [`KeyPath::Scan`] reads a group of more than its `rows` records. Chosen by the caller from
+/// the indexes the planner builds (`Model::held`), never from names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Walk {
+    /// No index the planner builds holds the records' whole order: a lateral per large group reads
+    /// the filter in the records' order up to its `cap + 1`-th row.
+    Laterals,
+    /// An index the planner builds holds the records' whole order: each large group walks it from
+    /// its seek ([`Seek`]), reading at most its own count of rows, and a walk that comes back short
+    /// sends its group to the scan of the small ones.
+    Order { seek: Seek },
+}
+
+/// Where a large group's walk ([`Walk::Order`]) starts: the first order term's extreme over the
+/// group's filtered rows, by the aggregate its type has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seek {
+    /// `min` for an ascending first term, `max` for a descending one.
+    Extreme,
+    /// `bool_and` for an ascending `bool` first term, `bool_or` for a descending one (Postgres has
+    /// no `min` or `max` for `bool`).
+    Bool,
+    /// The first term's type has neither: the walk starts at the tenant's first row, still bounded
+    /// by the group's count.
+    None,
 }

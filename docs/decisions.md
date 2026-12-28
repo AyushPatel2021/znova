@@ -7480,8 +7480,9 @@ lists what the backend has and what is missing, each piece to get its own issue.
     method turned off in turn, the values alone proving nothing; the round-trip budgets are unchanged (one statement).
   - *A grouping no index leads with* (2026-12-28, #841): the per-group laterals above are one index range only
     for an indexed term; otherwise the page's small groups (count at most `ZN_GROUP_SCAN_ROWS`) are read by one
-    partitioned scan and its large ones by gated laterals, in the same statement (5 *A view's grouping*, "An
-    unindexed grouping reads its records in one scan").
+    partitioned scan and its large ones by gated laterals, or walked along the order index when an index holds the
+    records' whole order (#881, 5 *The bounded walk*), in the same statement (5 *A view's grouping*, "An unindexed
+    grouping reads its records in one scan").
 - **Board lanes: a board's second term** (lead, 2026-12-25, #609). A board whose grouping has two terms shows the
   first as its columns and the second as lanes: rows across the board in which every column repeats, so the columns
   line up in every lane. A third term and later are not shown. A grouping of one term is the board above, unchanged.
@@ -9556,7 +9557,8 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     read by the lateral above, every branch gated on `count > rows` (checked once per group before it reads). A
     group takes exactly one side; when no group is small, the semi join's inner side is empty and the hash join
     ends after the one outer row it fetches first, so the scan side costs nothing. `rows` is `ZN_GROUP_SCAN_ROWS`
-    (default 2,000, 0 to 1,000,000; 0 reads every group by its lateral; out of range `ZN-H733` inside
+    (default 2,000, 0 to 1,000,000; 0 reads every group by its lateral (or by its walk, #881); out of range
+    `ZN-H733` inside
     `ZN-H430`), bound once for both sides. The `ref` keys' laterals stay behind the gate (#848), and so do both
     sides. On the scan side a nullable key compares as `ARRAY[k]` (array equality takes two nulls as equal and
     still hashes), so the null group needs no branch; the laterals keep their gated branches. The server picks
@@ -9591,9 +9593,58 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     the id), a group's (`limit + 1`)-th row sits wherever the group starts, up to the end of the filter, so a page
     of p large groups costs up to p x the filter's rows. Measured at 1M rows, 80 groups of 12,500 in sequence
     order, a page of 80, `limit` 20: the split 8.23 s against 1.28 s for the scan alone, over the 5 s statement
-    bound, so such a page is refused with `ZN-H453`. Main ran the same laterals before, so it is no regression;
-    the page stays refused until #881 bounds that case. The crossing moves with the filter's size and `limit` (a
-    larger filter favours a higher setting), so the setting is the operator's.
+    bound, so such a page was refused with `ZN-H453`; #881 bounds that case by the walk below, which takes the
+    laterals' place whenever an index the planner builds holds the records' whole order. The crossing moves with
+    the filter's size and `limit` (a larger filter favours a higher setting), so the setting is the operator's.
+    *The bounded walk* (2026-12-28, #881). When an index the planner builds holds the records' whole order
+    (`Model::held(order) == order.len()`), a large group is walked instead of read by its lateral
+    (`KeyPath::Scan { rows, walk: Walk::Order { seek } }`; `Walk::Laterals` keeps the laterals byte for byte where
+    no index holds the order). The group page gives one more column, `"s"`, the first order term's extreme over
+    the group's filtered rows (`min` ascending, `max` descending, `bool_and` and `bool_or` for a `bool`, none for a
+    type with neither: `Seek`, chosen by the server from the field's kind). A second `MATERIALIZED` CTE, `"zn$l"`,
+    walks each group of more than `rows` records: the innermost read holds the tenant gate, the tenant and the seek
+    only (`<first term> >= "s"`, `<=` descending, an index condition of the order index), in the records' order,
+    `LIMIT` the group's own count; around it the caller's scope and filter, the key match (`=`, or `IS NOT
+    DISTINCT FROM` for a nullable key: it filters at most the count's rows, so no branches), the records' order
+    again and `LIMIT cap + 1`, then the `ref` and file joins. A walk is complete when it kept `least(count, cap +
+    1)` rows: every row of the group whose first term is not null lies at or after the seek in the records'
+    order, so the rows it kept are the group's first ones; a null first term sorts last (a twin order's terms
+    never hold null), so the seek can only make a walk come back short. A short walk sends its group to the scan
+    side, whose semi join reads `<small keys> UNION ALL <keys of "zn$l" WHERE n < least(count, cap + 1)>`, and the
+    answer takes the scan's row (`COALESCE`). The scope and filter sit after the walk's `LIMIT` on purpose: the
+    limit then counts index rows read, whatever the filter drops (a filter clustered along the order took 20.3 s
+    with it inside the limit, 0.26 s outside). Rows the scope drops are read inside the walk's index read and
+    dropped before anything ranks, counts or leaves the statement, like any filtered index scan, and a walk they
+    make short goes to the scan, which numbers the group after its filter, so the answer never depends on an
+    unreadable row (rule 9; a test compares a group whose head is 600 hidden rows with the same group once they
+    are gone). No new setting: the walk's bound is the group's own count, a plan shape (`ZN_GROUP_SCAN_ROWS` 0 now
+    walks every group first). The new bound: the group page reads the filter once; the walks read at most the
+    page's large groups' counts in index rows, together at most the filter once; the scan side, when a group is
+    small or a walk came back short, reads the filter once more and sorts at most those groups' rows. So a page
+    costs a few passes over the filter and one sort of it, never groups x rows. Measured on a scratch database
+    (1M rows of one tenant beside 200k and 1k of others, FORCE RLS as the application role, `jit` off, a page of
+    80, `limit` 20, `rows` 2,000, the VM under build load, best of three): 80 groups of 12,500 in sequence order
+    0.24 s (main 12.57 s, refused); the same with one early row per group 1.21 s (main 12.73 s; the seek alone
+    7.50 s, so a seek without the bound is not enough); spread 0.32 s (main 0.34 s); 5 groups of 199,000 in order
+    with 75 small 0.40 s (main 1.27 s); 5 spread groups of 200,000 0.29 s (0.39 s); 80 x 5,000 spread 0.38 s
+    (0.60 s); 80 x 2,500 spread 0.73 s (0.70 s: groups just above the split walk their count, come back short and
+    go to the scan, a small cost accepted for a bound that holds on every layout). The tenant of 1,000 rows is
+    unchanged within noise (2 to 4 ms). Rejected: one walk of the order index stopping once every group is full
+    (SQL cannot stop a scan on a per-group condition; a window needs the input sorted by key, the scan side's
+    cost); an expression index made on demand (runtime DDL needs an owner connection outside the planner, rule
+    19, and fixes neither ad hoc groupings nor the first reads; a grouping used often belongs in the view's
+    declared `group_by`, which the planner indexes); the seek alone (one early row per group puts it back at the
+    start, 7.5 to 8.8 s); every group by the scan (2.3 to 2.7 s where the laterals take 0.3 to 0.4 s). A records
+    order no index holds whole keeps the laterals (9.3 s for 80 spread large groups, where the scan alone takes
+    2.6 s but loses on few huge groups): its own issue, #891. Proved in `crates/zn-sql/tests/grouped.rs`: over
+    four layouts (the key following the order, an early row per group, spread, few huge with many tiny), a
+    nullable first order term both ways, a twin order, the null key group, a filter dropping each group's head,
+    a clustered filter and the fixture's own reads, at splits 0, 3, 100 and every group, from the seek and
+    without, the walk answers what the laterals answer; by `EXPLAIN (ANALYZE)` rows, never time: on the
+    key-follows-order page each of the 20 walks is a `Limit` over the order index's scan with the seek in its
+    index condition and reads at most `cap + 1` rows while the scan side fetches at most one, and on the
+    early-row page each walk reads at most its count and the scan numbers exactly the short groups' rows; a
+    group of exactly the split is not walked; one statement.
     Should a page pass the statement bound (a 10M row filter is about ten times these times, the aggregate
     alone near the bound), the read is refused with `ZN-H453` like any aggregate under the lane limits, never
     cut silently, and a narrower filter is answered (rule 18). The caller's scope and filter stay in the `WHERE`
@@ -10986,8 +11037,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
   held too (MO2's money functions took `sql-0018-money`, since both designs picked 0017), and
   `sql-0019-role-rights` for the framework right grants (#822). `sql-0020-behind-tenants` is taken by #849, and
   `sql-0021-id-range` and `sql-0022-id-range-validate` are held for #754 (identity column checks).
-  `sql-0023-cascade-walk` is taken by #833 step 5a, `sql-0024` is held for SQ3's period index (#454) and `sql-0014`
-  and `sql-0015` stay held for #749, so the next free one is `sql-0025`. A pull request
+  `sql-0023-cascade-walk` is taken by #833 step 5a, `sql-0024` is held for SQ3's period index (#454),
+  `sql-0025-usage` for the usage tables (UM0, #510) and `sql-0014` and `sql-0015` stay held for #749, so the next
+  free one is `sql-0026`. A pull request
   that needs a zn-sql id before those land takes the next free one after the highest reserved here, and a
   reservation is removed in the change that builds it. Grep `sql-00` in `crates/` and this file before choosing
   one. The same goes for zn-install ids (`install-00`): `install-0009-release-sync` is taken by #849 (section 5
@@ -17818,14 +17870,21 @@ server and the CLI, `ZN-E380`-`ZN-E389` for `zn check`, `ZN-J750`-`ZN-J759` for 
   of a written reference, `KeepLinks`' target test, the logic batch reads of computes and constraints, the install
   executor's recompute pages and every job's reads. It lives in the one function every table alias of a compile
   goes through, keyed on the catalog's trash flag (`zn_engine::physical::Catalog`), so no caller adds or forgets
-  it; only the trash routes, the purge and the privacy walks compile with a typed `Visibility::Trash` (and set
-  `zn.trash`), which no request input can reach. The privacy walks are 7.11's erasure plan and apply, its retention
+  it; only the trash routes, the purge, the privacy walks and the delete job's walk, check pass and delete pages
+  compile with a typed `Visibility::Trash` (and set `zn.trash`), which no request input can reach. The privacy walks are 7.11's erasure plan and apply, its retention
   pages, the re-seal walk and the lookup re-hash walk with its clear, the erasure request's person read (a record in the
   trash included, typed by the route, never by input), the 7.11 seal step and its zero-plain check, and section 5's
   data steps and backfills on trash models: a trashed record still holds personal data and sealed values, so each
   must reach it (a zero-plain count that skipped trashed rows would read 0, the hard drop would remove the plain
   column, and a restore would bring the record back with its value gone; a contract's `NOT NULL` scans every heap
-  row and fails on a trashed null). Unreadable means not found: a trashed record answers every record route exactly like a missing one (`404
+  row and fails on a trashed null). The delete job's walk, check pass and delete pages (the cascade job of 2.2
+  "Deletes too big for one request"; added 2026-12-28, system review 28b) see trashed rows for the same kind of
+  reason: run as `zn_app` with the live term the walk and check pass would miss trashed children, so once the trash
+  lands a trashed child would be removed by the foreign key's cascade without being frozen or counted (the #741
+  class of rows the walk never saw); and the policy below hides trashed rows from a `DELETE` run without
+  `zn.trash`, so a page would skip a frozen trashed member and the cascade would remove it without that page's
+  handling.
+  Unreadable means not found: a trashed record answers every record route exactly like a missing one (`404
   ZN-H406`, the same statements, since the term rides in the scope and no existence probe runs apart).
 - **Defence in depth in the policy.** A trash model's row-level policy becomes the tenant policy `AND ("deleted_at" IS
   NULL OR (SELECT current_setting('zn.trash', true) = 'on'))` for `USING` (its `WITH CHECK` stays the tenant's). A
@@ -27141,7 +27200,10 @@ measurement asks for one).
     retry's backoff included, to the lease; for a running job whose lease ran out, from that lease's end,
     so the time a dead worker held it is not counted as queue wait), `zn_job_sandbox_seconds{kind}` and
     `zn_job_sandbox_wait_seconds{kind}` (jobs that called logic), `zn_jobs_expired_total` (running jobs a
-    visit buried, `ZN-J704`; the lease answers a count, so no kind). Each job runs in its own scope
+    visit buried, `ZN-J704`; the lease answers a count, so no kind), `zn_job_bulk_pages_total{kind}` (pages a bulk
+    job committed, each in its own transaction inside one lease) and `zn_job_bulk_yields_total{kind}` (runs of a
+    bulk job that gave the job back at a page boundary, its slice spent or its pause long enough to free the slot;
+    2.3 "Bulk jobs"). Each job runs in its own scope
     (`Channel::Job`, its tenant set), so its statements now count under `zn_db_statements_total{channel="job"}`
     instead of `other`; visits and ticks stay outside a scope.
   - The queue depth: `zn_job_queue{state}` (ready, running, tenants_ready), `zn_job_queue_capped{state}`,

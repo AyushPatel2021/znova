@@ -32,7 +32,9 @@ use zn_engine::registry::{Model, ModelRef};
 use zn_sql::DbError;
 use zn_sql::db::Sent;
 use zn_sql::keyset;
-use zn_sql::query::{Agg, Aggregate, Col, Cond, Dir, GroupedRead, KeyPath, OrderBy, Select};
+use zn_sql::query::{
+    Agg, Aggregate, Col, Cond, Dir, GroupedRead, KeyPath, OrderBy, Seek, Select, Walk,
+};
 
 use super::cursor::Keys;
 use super::fields::{Defaults, Selection, select};
@@ -187,6 +189,7 @@ pub async fn records(
     let order = compiler
         .order(&grouping.scope, &asked.order)
         .map_err(|e| ApiError::compile(&e, "/records/order"))?;
+    let path = key_path(model, &grouping.group_by, &order, reads.group_scan_rows);
     let rows = grouping.scope.rows;
     let root_select = Select {
         tenant: caller.tenant(),
@@ -211,7 +214,6 @@ pub async fn records(
         .unwrap_or(DEFAULT_LIMIT)
         .min(reads.page_max);
     let keys = key_cols(&grouping.group_by, &groups.keys.nullable);
-    let path = key_path(model, &grouping.group_by, reads.group_scan_rows);
     let mut read = GroupedRead {
         groups: Aggregate {
             tenant: caller.tenant(),
@@ -325,14 +327,55 @@ impl Page {
 
 /// How the groups' records are read: a lateral per group when an index the planner builds on
 /// `model` leads with the group terms' columns ([`Model::groups_by_index`]); otherwise the groups
-/// of at most `scan_rows` records by one partitioned scan for the page and the larger ones by a
-/// lateral each (`ZN_GROUP_SCAN_ROWS`).
-fn key_path(model: &Model, group_by: &[Col], scan_rows: u32) -> KeyPath {
+/// of at most `scan_rows` records by one partitioned scan for the page (`ZN_GROUP_SCAN_ROWS`) and
+/// the larger ones walked along the records' `order` when an index the planner builds holds all of
+/// it ([`Model::held`], #881), else by a lateral each.
+fn key_path(model: &Model, group_by: &[Col], order: &[OrderBy], scan_rows: u32) -> KeyPath {
     let columns: Vec<zn_sql::Ident> = group_by.iter().map(|c| c.column.clone()).collect();
     if model.groups_by_index(&columns) {
-        KeyPath::Index
-    } else {
-        KeyPath::Scan { rows: scan_rows }
+        return KeyPath::Index;
+    }
+    let walk = match order.first() {
+        Some(first) if model.held(order) == order.len() => Walk::Order {
+            seek: seek(model, &first.col.column),
+        },
+        _ => Walk::Laterals,
+    };
+    KeyPath::Scan {
+        rows: scan_rows,
+        walk,
+    }
+}
+
+// ── The walk's seek (docs/decisions.md section 5, *An unindexed grouping*, #881) ──
+
+/// The aggregate a walk's seek takes over `column` of `model`, by its field's kind: `min`/`max`
+/// for every kind Postgres orders with them, `bool_and`/`bool_or` for a `bool`, none for a kind
+/// without either. `id` is no field: a number. Every kind is named, so a new one fails to compile
+/// until it is mapped.
+fn seek(model: &Model, column: &zn_sql::Ident) -> Seek {
+    let Some(field) = model.fields().iter().find(|f| f.column() == Some(column)) else {
+        return Seek::Extreme;
+    };
+    match &field.kind {
+        FieldKind::Bool => Seek::Bool,
+        FieldKind::String { .. }
+        | FieldKind::Text
+        | FieldKind::RichText
+        | FieldKind::Email
+        | FieldKind::Phone
+        | FieldKind::Url
+        | FieldKind::Int
+        | FieldKind::Decimal { .. }
+        | FieldKind::Money { .. }
+        | FieldKind::Date
+        | FieldKind::Datetime
+        | FieldKind::Enum { .. }
+        | FieldKind::Ref { .. } => Seek::Extreme,
+        FieldKind::RefMany { .. }
+        | FieldKind::Children { .. }
+        | FieldKind::Json
+        | FieldKind::File { .. } => Seek::None,
     }
 }
 

@@ -8,8 +8,9 @@ Text posted on the public repository (issue, pull request and comment bodies and
 with `tools/guard.sh --text` first (`gh_text_verdict`): an inline body is refused, a body file is checked.
 
 Lessons as gates (RO6, #348; at the end of this file): a `gh` call that cannot work here (`gh_broken_reason`), a test
-run piped into something that stops reading it (`cut_run_reason`) and a Cargo target directory shared across worktrees
-(`target_dir_reason`). The shared cargo lock held around more than one package is refused too (`cargo_lock_reason`).
+run piped into something that stops reading it (`cut_run_reason`, a `sed` or `awk` by `program_stops`) and a Cargo
+target directory shared across worktrees (`target_dir_reason`). The shared cargo lock held around more than one
+package is refused too (`cargo_lock_reason`).
 """
 
 import json
@@ -135,8 +136,10 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
     if reason:
         return reason
     command = QUOTED_REFSPEC.sub(lambda q: q[2], command)
-    blanked = blank_quoted(QUOTED_OPTION.sub(lambda q: q[2] + ("=''" if q[3] else ""), command))
-    return cut_run_reason(blanked) or segment_reason(blanked)
+    command = QUOTED_OPTION.sub(lambda q: q[2] + ("=''" if q[3] else ""), command)
+    blanked = blank_quoted(command)
+    kept: list[str] = []
+    return cut_run_reason(blank_quoted(command, kept), kept) or segment_reason(blanked)
 
 
 def segment_reason(text: str) -> str | None:
@@ -625,11 +628,16 @@ def quote_spans(text: str) -> list[tuple[int, int, str]]:
     return spans
 
 
-def blank_quoted(text: str) -> str:
-    """`text` with every quoted span and comment replaced by `''`."""
+def blank_quoted(text: str, kept: list[str] | None = None) -> str:
+    """`text` with every quoted span and comment replaced by `''`; with `kept`, a quoted span becomes a marker
+    (QUOTE_MARK) and its text, quotes off, goes in `kept`, so a program given to `sed` or `awk` can be read back."""
     parts, at = [], 0
-    for start, end, _ in quote_spans(text):
-        parts += [text[at:start], "''"]
+    for start, end, kind in quote_spans(text):
+        mark = "''"
+        if kept is not None and kind != "#":
+            mark = f"'\x01{len(kept)}\x01'"
+            kept.append(text[start + (2 if kind == "$" else 1):end - 1])
+        parts += [text[at:start], mark]
         at = end
     return "".join(parts) + text[at:]
 
@@ -668,7 +676,9 @@ def broken_gh_self_test() -> None:
 
 # A test run piped into something that stops reading: `cargo test | head -N` ends the run at line N and the pipeline
 # exits 0 (its last command's status), so a failure after that line reads as a pass. `grep -q` and `grep -m` (and
-# `rg -q`, `rg -m`) stop early the same way; a plain `grep`, `tail` or a file read the whole run. Judged per pipeline
+# `rg -q`, `rg -m`) stop early the same way, and so do a `sed` whose script holds a `q` or `Q` command and an `awk`
+# whose program calls `exit` outside its `END` block (`program_stops`, which reads the quoted program back); a plain
+# `grep`, `tail`, a `sed` or `awk` that reads to the end, or a file read the whole run. Judged per pipeline
 # (`|` and `|&` join, also across a line break after the pipe; `;`, `&&`, `||` and other line breaks split) on the
 # command with quoted text blanked. A subshell or brace group piped on is one stage, at any depth: `{ cargo test; } |
 # head`, `( ( cargo test ); ls ) | head`. Cargo's global options may stand before the subcommand (`cargo -q test`,
@@ -722,15 +732,17 @@ def ungroup(text: str) -> str:
     return expand(text)
 
 
-def cut_run_reason(text: str) -> str | None:
+def cut_run_reason(text: str, kept: list[str] | None = None) -> str | None:
     text = re.sub(r"(\|&?)[ \t]*\n\s*", r"\1 ", text)
     text = ungroup(text)
     for pipeline in re.split(r"&&|\|\||;|\n", text):
         stages = re.split(r"\|&?", pipeline)
         for i, stage in enumerate(stages[:-1]):
-            if TEST_RUN.search(stage) and any(STOPS_READING.match(later) for later in stages[i + 1:]):
-                return ("a test run piped into head, grep -q or grep -m (or rg) stops at the first lines and exits 0, so a "
-                        "failure after them reads as a pass: pipe into a plain grep or tail, or write the run to a file")
+            if TEST_RUN.search(stage) and any(STOPS_READING.match(later) or program_stops(later, kept or [])
+                                              for later in stages[i + 1:]):
+                return ("a test run piped into head, grep -q or grep -m (or rg), a sed with a q command or an awk "
+                        "with exit stops at the first lines and exits 0, so a failure after them reads as a pass: pipe "
+                        "into a plain grep or tail, or write the run to a file")
     return None
 
 
@@ -755,7 +767,15 @@ def cut_run_self_test() -> None:
                # Groups at any depth, and a shell's heredoc (a path-prefixed shell too) read as commands.
                "( ( cargo test; ls ) ) | head", "( ( cargo test ); ls ) | head", "{ { cargo test; }; ls; } | head",
                "( x=$(ls); cargo test ) | head", "( { cargo test; } | head )",
-               "bash <<'EOF'\ngit add -A\nEOF", "/bin/bash <<'EOF'\ncargo test | head\nEOF"]
+               "bash <<'EOF'\ngit add -A\nEOF", "/bin/bash <<'EOF'\ncargo test | head\nEOF",
+               # A sed script with a q or Q command, an awk program that calls exit before its END block.
+               "cargo test | sed 5q", "cargo test 2>&1 | sed -n '1,20p;20q'", "cargo test | sed -e '/FAILED/q'",
+               "cargo test | sed '/x/{p;q}'", "cargo test | sed -ne 10q", "pnpm test | sed --expression=3q",
+               "cargo test | sed '$!N;5Q'", "cargo test | /bin/sed -n 's/a/b/p;3q'", "cargo test | sed 0~4q",
+               "cargo test | sed -e 's/a/b/' -e 4q", "cargo test | sed '/a/,/b/ q'", "x=$(cargo test | sed 5q)",
+               "cargo test | awk 'NR>5{exit}'", "cargo test | awk '/FAILED/ {print; exit 1}'",
+               "cargo test | /usr/bin/awk -F: '{print} NR==3 {exit}'", "cargo test | gawk -v n=3 'NR>n{exit}'",
+               "cargo test | awk '{print} END {n=1} /x/ {exit}'", "node --test a.test.ts | mawk -- 'NR==2{exit}'"]
     allowed = ["cargo test -p zn-cli 2>&1 | grep -E 'test result|FAILED'", "cargo test | tail -30",
                "cargo test > /tmp/t.log 2>&1; head -5 /tmp/t.log", "cargo build | head", "pnpm typecheck | head",
                "cargo test; ls | head", "git log | head -3", "cargo test -p x | grep -c ok",
@@ -772,7 +792,15 @@ def cut_run_self_test() -> None:
                # A script written with a quoted delimiter is data, even when its file name ends in `.sh`.
                "cat > /tmp/s.sh <<'EOF'\ncargo test | head\ngit add -A\nEOF", "tee run.sh <<'EOF'\ngit add -A\nEOF",
                # A value-taking cargo option takes its value, even one spelled like a subcommand.
-               "cargo -C test build | head", "cargo --color test build | head", "cargo -j t build | head"]
+               "cargo -C test build | head", "cargo --color test build | head", "cargo -j t build | head",
+               # A sed or awk that reads to the end, a q inside a substitution, an exit in END or in a string.
+               "cargo test | sed -n '/test result/p'", "cargo test | sed 's/q/x/'", "cargo test | sed -e 's;a;q;g'",
+               "cargo test 2>&1 | sed -n '1,20p'", "cargo test | sed y/q/Q/", "cargo test | sed '/quit/d'",
+               "cargo test | sed 'a quit'", "cargo test | sed -f /tmp/s.sed", "cargo test | sed 's/x/y/w /tmp/q'",
+               "git log | sed 5q", "cargo build | sed 5q", "cargo test | awk '/FAILED/'",
+               "cargo test | awk '{n++} END {print n; exit n == 0}'", "cargo test | awk '/x/ {print \"exit\"}'",
+               "cargo test | awk -f /tmp/p.awk", "cargo test | awk '{exits++}'", "git log | awk 'NR>5{exit}'",
+               "cargo test | sed 's/a;q/b/'", "cargo test | sed '/a;q/d'", "cargo test | sed '\\;q;d'"]
     for cmd in refused:
         assert verdict(cmd), f"should block: {cmd}"
     for cmd in allowed:
@@ -1120,7 +1148,7 @@ def cargo_lock_self_test() -> None:
             f"cd docs && {lock} cargo test", f"cd a && {lock} cargo test --manifest-path ../Cargo.toml",
             f"(cd a && ls); {lock} cargo test", f'cd "$X" && {lock} cargo test',
             f'cd a && cd "$X" && {lock} cargo test', f'cd "$X" && cd a && {lock} cargo test',
-            f"cd a && {lock} cargo test --all",
+            f"cd a && {lock} cargo test --all", f'cd a && {lock} cargo test --manifest-path "$X/Cargo.toml"',
             f"{lock} --command '{two}'", f"flock --command '{two}' {CARGO_LOCK}", f"{lock} cargo b --workspace",
             f"{lock} cargo c", f"{lock} cargo check", f"{lock} cargo bench", f"{lock} cargo build",
             f"{lock} cargo doc", f"{lock} cargo d", f"{lock} cargo fix", f"{lock} cargo llvm-cov",
@@ -1147,6 +1175,138 @@ def cargo_lock_self_test() -> None:
             assert verdict(cmd, here) is None, f"should allow: {cmd} ({verdict(cmd, here)})"
         assert verdict(f"{lock} cargo test", str(root / "a")) is None
         assert verdict(f"{lock} {two}", here) == CARGO_LOCK_FIX
+
+
+# ── A sed or awk that stops reading (#272 review 2026-12-28b): read by `cut_run_reason` ──
+
+# A quoted span left as a marker by `blank_quoted(text, kept)`: its index in `kept`.
+QUOTE_MARK = re.compile("'\x01(\\d+)\x01'")
+
+
+def program_stops(stage: str, kept: list[str]) -> bool:
+    """Whether the pipeline stage `stage` is a `sed` whose script quits (`q`, `Q`) or an `awk` whose program calls
+    `exit` outside `END`: either stops reading its input. A script from a file (`-f`) cannot be read: it passes."""
+    words = [QUOTE_MARK.sub(lambda m: kept[int(m[1])] if int(m[1]) < len(kept) else "", w) for w in stage.split()]
+    if not words:
+        return False
+    name = os.path.basename(words[0])
+    if name == "sed":
+        return any(sed_quits(script) for script in program_texts(words[1:], "e", "fl", ("--expression",)))
+    if name in ("awk", "gawk", "mawk", "nawk"):
+        return any(awk_exits(program) for program in program_texts(words[1:], "e", "fvF", ("--source",)))
+    return False
+
+
+def program_texts(args: list[str], script_flags: str, value_flags: str, script_options: tuple[str, ...]) -> list[str]:
+    """The scripts a `sed` or `awk` call runs: each `-e` (or a long `script_options` form), else its first operand;
+    none when one comes from a file (`-f`, `--file`), which cannot be read here."""
+    scripts: list[str] = []
+    operands: list[str] = []
+    from_file = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            operands += args[i + 1:]
+            break
+        if arg.startswith("--"):
+            option, eq, value = arg.partition("=")
+            takes = option in script_options or option in ("--file", "--line-length", "--assign", "--field-separator")
+            if takes and not eq:
+                i += 1
+                value = args[i] if i < len(args) else ""
+            if option in script_options:
+                scripts.append(value)
+            from_file |= option == "--file"
+        elif arg.startswith("-") and len(arg) > 1:
+            for j, flag in enumerate(arg[1:], start=1):
+                if flag in script_flags or flag in value_flags:
+                    value = arg[j + 1:]
+                    if not value:
+                        i += 1
+                        value = args[i] if i < len(args) else ""
+                    if flag in script_flags:
+                        scripts.append(value)
+                    from_file |= flag == "f"
+                    break
+                if flag == "i":
+                    break
+        else:
+            operands.append(arg)
+        i += 1
+    if from_file:
+        return []
+    return scripts or operands[:1]
+
+
+def sed_quits(script: str) -> bool:
+    """Whether a sed script holds a `q` or `Q` command, read command by command past each address, so a `q` inside
+    an address, a substitution, a `y` or the text of `a`, `i` or `c` is not one."""
+    n = len(script)
+
+    def delimited(i: int, close: str) -> int:
+        while i < n and script[i] != close:
+            i += 2 if script[i] == "\\" else 1
+        return i + 1
+
+    def address(i: int) -> int:
+        if i < n and (script[i].isdigit() or script[i] in "+~"):
+            i += 1
+            while i < n and (script[i].isdigit() or script[i] == "~"):
+                i += 1
+        elif i < n and script[i] == "$":
+            i += 1
+        elif i < n and script[i] == "/":
+            i = delimited(i + 1, "/")
+        elif i + 1 < n and script[i] == "\\":
+            i = delimited(i + 2, script[i + 1])
+        while i < n and script[i] in "IM":
+            i += 1
+        return i
+
+    def to_end(i: int, stops: str) -> int:
+        while i < n and script[i] not in stops:
+            i += 1
+        return i
+
+    i = 0
+    while i < n:
+        if script[i] in " \t\n;{}!":
+            i += 1
+            continue
+        i = address(i)
+        while i < n and script[i] in " \t":
+            i += 1
+        if i < n and script[i] == ",":
+            i = address(i + 1)
+        while i < n and script[i] in " \t!":
+            i += 1
+        if i >= n:
+            break
+        command = script[i]
+        i += 1
+        if command in "qQ":
+            return True
+        if command in "sy" and i < n:
+            i = delimited(delimited(i + 1, script[i]), script[i])
+            i = to_end(i, ";\n}")
+        elif command in "aicrRwWe#":
+            i = to_end(i, "\n")
+        elif command not in "{}":
+            i = to_end(i, ";\n}")
+    return False
+
+
+def awk_exits(program: str) -> bool:
+    """Whether an awk program calls `exit` outside its `END` blocks (strings and comments read as nothing)."""
+    text = re.sub(r'"(?:[^"\\\n]|\\.)*"|#[^\n]*', " ", program)
+    for end in reversed(list(re.finditer(r"\bEND\s*\{", text))):
+        depth, j = 1, end.end()
+        while j < len(text) and depth:
+            depth += {"{": 1, "}": -1}.get(text[j], 0)
+            j += 1
+        text = text[:end.start()] + " " + text[j:]
+    return re.search(r"\bexit\b", text) is not None
 
 
 if __name__ == "__main__":
