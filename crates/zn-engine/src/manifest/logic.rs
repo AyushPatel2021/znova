@@ -77,10 +77,11 @@ pub struct Action {
     pub sends: Option<Vec<String>>,
 }
 
-/// One argument of an action: a value of a field kind, never stored. Secrets, files and many-valued
-/// relations are not arguments (`zn check` refuses `file`, `ref_many` and `children`; there is no
-/// `secret` key), and no key acts on a stored value: no `sensitive`, `lookup`, `erase`, `ai`, `subject`
-/// or `sequence` (decisions 2.2 "Action arguments").
+/// One argument of an action: a value of a field kind, never stored in a record. Secrets, files and
+/// many-valued relations are not arguments (`zn check` refuses `file`, `ref_many` and `children`; there
+/// is no `secret` key), and no key acts on a field's stored value: no `sensitive`, `lookup`, `erase`,
+/// `ai`, `subject` or `sequence`. A sealed value never travels as an argument, since arguments are copied
+/// in clear into an AI proposal's request and the chat steps (decisions 2.2 "Action arguments", 7.19).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Param {

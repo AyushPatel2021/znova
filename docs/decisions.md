@@ -970,7 +970,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   `confirm` and AI dry runs roll the savepoint back and show the diff. Names are `snake_case`, unique per model (`ZN-E179`); roles must be visible (`ZN-E180`).
 - **Action arguments** (2026-11-22): an action may declare `params: [{ name, label, help, type,
   required?, pii?, default? }]` in display order, written in the SDK as `params: { reason: f.text({ help,
-  pii, required }) }` with the field builders. An argument is a value of a field kind, never stored: it
+  pii, required }) }` with the field builders. An argument is a value of a field kind, never stored in a
+  record (7.19 keeps copies of it, below): it
   is checked like a field (name, texts, `pii`, kind options, literal default) and may not be a `file`,
   `ref_many` or `children`, nor repeat a name (`ZN-E187`); a `money` argument's `currency` names a `ref`
   argument of the same action (`ZN-E128`); a `ref` argument's target must be visible (`ZN-E130`,
@@ -978,14 +979,14 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   `readonly`, `index`, `compute` or `default_function` key (the manifest refuses them; the SDK says
   why). Nor is there a privacy key that acts on a stored value (#879): the manifest refuses `sensitive`,
   `lookup`, `erase`, `ai`, `subject` and `sequence` on an argument, and the SDK refuses each with
-  `ZN-M047` where it used to drop it. `sensitive` seals a stored value and an argument is never stored
-  (it reaches logic in clear and `ai: confirm` shows it in the proposal; a value to keep sealed goes in
-  a sensitive field of the record); `lookup` is the equality hash of a sensitive value for filters,
-  which an argument never is; `erase` is what an anonymisation writes over a stored value; `ai` lifts
-  the mask on a stored personal value an AI path reads, and no AI path reads an argument back (on an
-  AI path the model itself wrote it in the proposal); `subject` says what erasing a person does to the
-  stored record that points at them; `sequence` numbers a stored record. `pii` stays: it keeps the
-  argument out of logs. The host validates the caller's arguments before the call with the same validators as a
+  `ZN-M047` where it used to drop it. `sensitive`: a sealed value never travels as an argument, since
+  arguments are copied in clear into the proposal's request, the chat steps and the diff (7.19 "What is
+  a copy"), so a value to keep sealed goes in a sensitive field set in its own screen; `lookup` is the
+  equality hash of a sensitive field's value for filters, and nothing filters on an argument; `erase` is
+  what an anonymisation writes over a field's value (an argument's copies are cleared by 7.19's erasure
+  and retention instead); `ai` lifts the mask on a personal field's value an AI path reads, and on an AI
+  path the model wrote the argument itself; `subject` says what erasing a person does to the record that
+  points at them; `sequence` numbers a record. `pii` stays: it keeps the argument out of logs. The host validates the caller's arguments before the call with the same validators as a
   record write and the JSON encoding of section 2.1 (an unknown name, a missing required one or a
   wrong value answers like an invalid write; a `ref` argument the caller cannot read answers not
   found), fills omitted ones with their default or `null`, and passes them as `params.args`; the HTTP

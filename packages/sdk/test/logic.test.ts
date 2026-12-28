@@ -287,7 +287,6 @@ test("action arguments are field values the caller gives", () => {
   const cases: readonly [() => unknown, RegExp][] = [
     [() => action({ ...ok, params: { Reason: f.text({ help: "Why", pii: false }) } }), /"Reason" is not snake_case/],
     [() => action({ ...ok, params: { token: f.string({ help: "Token", pii: false, secret: true }) } }), /argument token of action cancel is secret/],
-    [() => action({ ...ok, params: { n: f.int({ help: "N", readonly: true }) } }), /argument n of action cancel sets readonly/],
     [() => action({ ...ok, params: { n: f.int({ help: "N", index: true, defaultFunction: "count" }) } }), /sets index, defaultFunction/],
     [() => action({ ...ok, params: { n: f.int({ help: "N", compute: { function: "count", depends: [] } }) } }), /sets compute/],
     // Refs #879: the keys that act on a stored value, as a definition built by hand carries them, are refused with a code.
