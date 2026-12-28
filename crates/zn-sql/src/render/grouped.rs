@@ -36,6 +36,13 @@
 //! scan reads it.
 //!
 //! The plain form (inside a transaction that set the tenant) is the same without `zn$t`.
+//!
+//! That is [`KeyPath::Index`]: each group's records one index range. With no index leading with the
+//! keys ([`KeyPath::Scan`], #841) a lateral per group would read the filter's whole range once per
+//! group, so the page's subquery reads them for every group at once: `(WITH "zn$p" AS MATERIALIZED
+//! (<the group page>) SELECT "zn$p".*, "zn$r"."a" FROM "zn$p" LEFT JOIN (<one partitioned scan>)
+//! AS "zn$r" ON <keys match>) AS "zn$g"`, the select list naming `"zn$g"`'s columns and the `ref`
+//! keys' laterals as above (`records_scan`).
 
 use super::cond::and_filter;
 use super::read::{direction, file_columns, file_join, out, ref_columns, ref_join};

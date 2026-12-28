@@ -7206,6 +7206,9 @@ lists what the backend has and what is missing, each piece to get its own issue.
     group limit, one primary key probe each), its gate set before the policy. `crates/zn-sql/tests/grouped.rs`
     proves it by the plan shape (a nested loop, the gate holding `set_config` above the target) with each join
     method turned off in turn, the values alone proving nothing; the round-trip budgets are unchanged (one statement).
+  - *A grouping no index leads with* (2026-12-28, #841): the per-group laterals above serve an indexed term only;
+    otherwise the records of the whole page are one partitioned scan in the same statement (5 *A view's grouping*,
+    "An unindexed grouping reads its records in one scan").
 - **Board lanes: a board's second term** (lead, 2026-12-25, #609). A board whose grouping has two terms shows the
   first as its columns and the second as lanes: rows across the board in which every column repeats, so the columns
   line up in every lane. A third term and later are not shown. A grouping of one term is the board above, unchanged.
@@ -7254,7 +7257,8 @@ lists what the backend has and what is missing, each piece to get its own issue.
     lane. It does not make the read cheap in every case: the column heads still aggregate the whole filter on every
     read, and with a selective filter the page still walks lanes that hold no matching record until it has found
     `lanes.limit` + 1 keys. A grouping the user picks that no index covers is still
-    answered whole, under part 9's aggregate limits (statement timeout, in-flight share). That includes a board
+    answered whole, under part 9's aggregate limits (statement timeout, in-flight share), its records read by one
+    partitioned scan for the page (5 *A view's grouping*, #841). That includes a board
     whose user removes the second term of a two-term default: the column key page still reads the two-term index,
     but each column's first page no longer has an index range in its order (the lane field sits between) and is
     answered whole under those limits.
@@ -9263,6 +9267,34 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     spec examples' sales list (`state`, `salesperson`) gets `(state, salesperson, ordered_at desc, number, id)`:
     8 path indexes there now (`crates/zn-schema/tests/paths.rs`), three install statements each. A user-picked
     grouping without one is answered whole under the lane limits. Index data only, so `SYNC_VERSION` stays.
+  - *An unindexed grouping reads its records in one scan* (2026-12-28, #841). Each group's lateral is one index
+    range only when an index leads with the group terms; without one it walked the model's order index past
+    every other group's rows, so a page cost groups x rows (measured in the 2026-12-28a review: 6.6 s at 10 groups
+    and 21.1 s at the default 80 on 1M orders, `503 ZN-H453` over HTTP). Now the read carries a key path
+    (`zn_sql::query::KeyPath`, a field of `GroupRecords`): `Index` keeps the laterals byte for byte; `Scan` reads
+    the records of the whole page by one partitioned scan inside the same one statement: the group page becomes
+    a `MATERIALIZED` CTE `"zn$p"` inside the page's subquery (behind the same tenant gate), the rows the groups
+    count are kept by a hashed semi join on the page's keys, numbered by `row_number() OVER (PARTITION BY
+    <keys> ORDER BY <records order>)` and cut at `records.limit + 1` before the records' `ref` and file joins,
+    aggregated per key and joined back to the page; the `ref` keys' laterals stay behind the gate (#848). A
+    nullable key compares as `ARRAY[k]` (array equality takes two nulls as equal and still hashes), so the null
+    group needs no branch and any number of nullable keys stays one scan. The server picks the path with
+    `Model::groups_by_index` (zn-engine `registry/held.rs`), from what the planner builds, never from names: an
+    index whose leading columns after `tenant_id` are exactly the group terms' columns, in any order, among the
+    keys `Model::held` reads (the declared paths' indexes and the primary key), a `ref` field's or an `index`
+    field's `(tenant_id, column)` and a unique constraint's columns. A term behind another column of an index
+    (a lane alone, a second order term) has no range of its own, so it scans. Measured on a scratch copy (1M
+    orders of one tenant beside 200k of another, `terms` with 19,600 values of about 50 rows and 20,000 nulls, 5
+    records a group, the model's order index, FORCE RLS as the application role, best of three on the VM beside
+    a build): the laterals 2.55 s at 10 groups and 10.0 s at 80; the scan 0.86 s at 10, 1.05 s at 80 and
+    1.17 s at 1,000, about 0.5 to 0.8 s of it the group page's own aggregate, which both forms share; the last
+    page with the null group 1.57 s against 0.63 s. The laterals stay for an indexed term (#854: 283 to 460 ms
+    at 10k groups, each group one range stopping at its limit). Rule 17: still one statement
+    (`crates/zn-server/tests/roundtrips.rs` "group orders by an unindexed field with records"). Proved in
+    `crates/zn-sql/tests/grouped.rs`: both forms answer the same groups, counts, measures, key names, records and
+    `more` over a dozen reads, and the plan reads the records' table once (one loop, one window, against 20 loops
+    for the laterals) behind the `set_config` gate with a merge join or a nested loop avoided; with the hash join
+    avoided the planner may probe an index per key instead, each loop one group's rows.
 - Planner risk: R0 is metadata only, and any step on a table the same plan creates; R1 scans or builds over
   existing rows (validate, index build or drop). The planner never emits R2 or R3: data changes are
   migrations and drops are retirements.
