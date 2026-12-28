@@ -290,8 +290,9 @@ jobs:
       # 2026-12-21). One build of the whole workspace; its JSON messages name the test binaries.
       - name: build the tests
         run: cargo test --frozen --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/tests.json"
-      # #563: the binaries run in two groups at once, zn-server and zn-cli against the rest, each group one
-      # binary at a time against its own Postgres, as `cargo test` runs them: from the package's folder, with
+      # #563: the binaries run in two groups at once, zn-server, zn-cli and zn-jobs against the rest (zn-jobs moved
+      # into the first group to even their times, #272), each group one binary at a time against its own Postgres,
+      # as `cargo test` runs them: from the package's folder, with
       # CARGO_MANIFEST_DIR. Run from the built binaries because `cargo test -p` would unify features over
       # the chosen packages only and build them again. Clippy runs as a third group beside them, off the job's
       # critical path (the binaries need no cargo lock, so it never waits), and stays in this required check.
@@ -303,14 +304,14 @@ jobs:
           jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null)
             | [.manifest_path, .executable] | @tsv' "$RUNNER_TEMP/tests.json" | sort > "$RUNNER_TEMP/bins.tsv"
           # grep fails on no match, so a group that lost every binary fails the step.
-          first='/crates/zn-(server|cli)/Cargo\.toml'
+          first='/crates/zn-(server|cli|jobs)/Cargo\.toml'
           grep -E "$first" "$RUNNER_TEMP/bins.tsv" > "$RUNNER_TEMP/bins-server.tsv"
           grep -vE "$first" "$RUNNER_TEMP/bins.tsv" > "$RUNNER_TEMP/bins-rest.tsv"
           # The list against cargo's own: every target `cargo test` runs as a binary is in exactly one group.
           want=$(cargo metadata --no-deps --frozen --format-version 1 | jq '[.packages[].targets[] | select(.test)] | length')
           server_count=$(wc -l < "$RUNNER_TEMP/bins-server.tsv")
           rest_count=$(wc -l < "$RUNNER_TEMP/bins-rest.tsv")
-          echo "test binaries: $server_count server+cli, $rest_count rest, $want test targets in cargo metadata"
+          echo "test binaries: $server_count server+cli+jobs, $rest_count rest, $want test targets in cargo metadata"
           [ "$want" -gt 0 ] && [ $((server_count + rest_count)) = "$want" ] \
             || { echo "the groups do not hold cargo's test binaries"; exit 1; }
           # Every binary of the group runs; the group fails if any did.
@@ -326,7 +327,7 @@ jobs:
           }
           # Each line carries its group; the subshell's status is the group's (pipefail). Only the first group
           # names a port: the other keeps ZN_TEST_PG_PORT unset, so the default port is tested (zn-testkit).
-          (export ZN_TEST_PG_PORT=54319; run_group "$RUNNER_TEMP/bins-server.tsv" 2>&1 | sed -u 's/^/[server+cli] /') &
+          (export ZN_TEST_PG_PORT=54319; run_group "$RUNNER_TEMP/bins-server.tsv" 2>&1 | sed -u 's/^/[server+cli+jobs] /') &
           server=$!
           (run_group "$RUNNER_TEMP/bins-rest.tsv" 2>&1 | sed -u 's/^/[rest] /') &
           rest=$!

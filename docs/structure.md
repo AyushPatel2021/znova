@@ -2159,8 +2159,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   It runs with the server flags of `dev/compose.yaml` (`pg_stat_statements` preloaded, which `answers.rs` reads).
   Its tests build in one step (`cargo test --frozen --no-run`, its JSON messages written to a file that names the
   test binaries; the run step fails unless their number is that of cargo metadata's test targets) and run in the next under their own 14-minute
-  `timeout-minutes`, inside the job's 26. There the built test binaries run in two groups at once, `zn-server` and
-  `zn-cli` against the rest (#563), one binary at a time per group, each group against its own Postgres (54318 and
+  `timeout-minutes`, inside the job's 26. There the built test binaries run in two groups at once, `zn-server`,
+  `zn-cli` and `zn-jobs` against the rest (#563; `zn-jobs` joined the first group to even the two, #272), one binary at a time per group, each group against its own Postgres (54318 and
   54319: tests change server-wide state), and `cargo clippy --all-targets -- -D warnings` runs as a third group
   beside them, so it stays in this required check and off the critical path; every line carries its group and
   a failed binary or clippy prints `FAILED:`. Doc tests run after, through cargo.
@@ -2216,9 +2216,13 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   or after cargo's global options such as `-q`, `--locked` or `-j 2`, `cargo nextest`, `pnpm test`, `npm test`,
   `node --test`) piped, at any later stage of its pipeline (also across a line break after the pipe, and from
   inside a subshell or brace group piped on, at any depth, `{ cargo test; } | head`), into `head`, `grep -q`,
-  `grep -m`, `rg -q`, `rg -m` (or `--quiet`, `--silent`, `--max-count`) is refused, since the run stops at the
-  first lines and the pipeline exits 0 (`cut_run_reason`, on the command with quoted text blanked and on a command
-  substitution's text; a plain `grep`, `grep -c` or `tail` passes); and a target directory (`CARGO_TARGET_DIR=` or
+  `grep -m`, `rg -q`, `rg -m` (or `--quiet`, `--silent`, `--max-count`), a `sed` whose script holds a `q` or `Q`
+  command (read command by command past addresses, so a `q` inside an address, a substitution, a `y` or the text of
+  `a`, `i` or `c` is none) or an `awk` whose program calls `exit` outside its `END` blocks (strings and comments
+  aside) is refused, since the run stops at the first lines and the pipeline exits 0 (`cut_run_reason` and
+  `program_stops`, on the command with quoted text blanked, a `sed` or `awk` program read back from its quotes, and
+  on a command substitution's text; a plain `grep`, `grep -c`, `tail`, a `sed` or `awk` that reads to the end or a
+  script from a file (`-f`) passes); and a target directory (`CARGO_TARGET_DIR=` or
   `CARGO_BUILD_TARGET_DIR=`, also exported or under `env`, `--target-dir`, or `--config build.target-dir=`) is
   refused unless it is the worktree's own: relative or `$PWD`- or `$(pwd)`-based without a `..` part (nor another
   `$` or bracket after `$PWD` or `$(pwd)`, nor a command substitution in a relative one), or, made absolute and
