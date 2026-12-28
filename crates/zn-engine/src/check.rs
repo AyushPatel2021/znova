@@ -172,8 +172,7 @@ pub mod code {
     pub const ACTION_SENDS: &str = "ZN-E304";
     pub const SENDS_AI: &str = "ZN-E305";
     pub const MAILBOX: &str = "ZN-E306";
-    /// Reserved: a mailbox writes inbound text to a field not declared untrusted. Lands with the
-    /// `untrusted` field flag of the AI contract (ZN-E251).
+    /// A mailbox writes inbound text to a field that holds text and is not declared `untrusted`.
     pub const MAILBOX_UNTRUSTED: &str = "ZN-E307";
     /// A mail's `company` path ends in a ref that does not point to the company model.
     pub const MAIL_COMPANY: &str = "ZN-E309";
@@ -331,6 +330,12 @@ pub mod code {
     pub const PRINCIPAL_LANGUAGE: &str = "ZN-E478";
     /// A module's source `language` that is not a language tag, or written as `en`.
     pub const MODULE_LANGUAGE: &str = "ZN-E479";
+    // The AI contract's `untrusted` field flag (decisions 7.19 part 6).
+    /// `untrusted` on a field whose kind holds no text.
+    pub const UNTRUSTED_KIND: &str = "ZN-E251";
+    /// `untrusted` on a field whose value comes from module code or the framework: a secret, a
+    /// compute, a function default or a sequence.
+    pub const UNTRUSTED_SOURCE: &str = "ZN-E450";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
