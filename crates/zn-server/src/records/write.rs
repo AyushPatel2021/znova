@@ -415,7 +415,9 @@ async fn updating<'a>(
         ));
     };
     let scope = scope(state, caller, model, Operation::Update, None)?;
-    let changes = changes::read(model, b.get("values"), false)?;
+    // A numbered field written is refused here (`ZN-H811`), counted by its reason (#557).
+    let changes = changes::read(model, b.get("values"), false)
+        .inspect_err(|e| state.sequence_meter().refused(e))?;
     if changes.is_empty() {
         return Err(ApiError::shape("/values", "nothing to change"));
     }

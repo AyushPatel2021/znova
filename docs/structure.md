@@ -127,7 +127,8 @@ znova/
                                   decisions 7.8 "As built, step 3b"); gapless numbering on the
                                   write paths (`records/sequence.rs`, the draw and the
                                   `sequence.explicit` record in `records/key.rs`' commit, decisions
-                                  7.17), `tests/sequence.rs`; caller checks on the write path
+                                  7.17, the draws' meter `SequenceMeter` read by `metrics.rs`
+                                  `Sequences`), `tests/sequence.rs`; caller checks on the write path
                                   (`records/callers.rs`: which checks a written row runs, judged in
                                   the write's transaction, `422 ZN-H950`; decisions 2.2), unit tests
                                   in `records/callers/tests.rs`, live in `tests/callers.rs`;
@@ -347,7 +348,9 @@ znova/
                                   renderer, the draw, the date fills, `Numbering` with a
                                   create's numbering and its `sequence.explicit` record;
                                   decisions 7.17), unit tests in `sequence/tests.rs`, live in
-                                  `tests/sequence.rs`; `cascade` (the delete jobs' tables
+                                  `tests/sequence.rs`, the render benches `benches/sequence_draw.rs`,
+                                  `benches/sequence_draw_page.rs` and `benches/sequence_format.rs`
+                                  (#557); `cascade` (the delete jobs' tables
                                   `zn_cascade` and `zn_cascade_work`, migration
                                   `sql-0011-cascade`, the checks `frozen_row`, `free_row`,
                                   `frozen_targets` and `free_targets` every write composes in;
@@ -1495,6 +1498,13 @@ index range: the arms of an or times each
 arm's keyset split; 1 sends the nested form
 and no arms; decisions 3 "Keyset pages split
 by runs", 5 *One branch per rule*);
+ZN_GROUP_SCAN_ROWS 2000 (0..1000000; a
+group of a grouping no index leads with is
+read by the page's one partitioned scan while
+its count is at most this, by its own lateral
+above it; 0 reads every group by its lateral;
+out of range ZN-H733 inside ZN-H430;
+decisions 5 *A view's grouping*);
 writes, decisions 8 "Waves":
 ZN_LOCK_CAP 10000 (1 to 1000000; also cuts
 a write set's runs, decisions 2.3

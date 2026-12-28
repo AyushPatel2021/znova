@@ -209,6 +209,7 @@ fn grouped_read(groups: u32, cap: u32, columns: usize) -> GroupedRead {
             order: vec![],
             cap,
             names: vec![],
+            path: zn_sql::query::KeyPath::Index,
         },
     }
 }

@@ -36,7 +36,7 @@
   },
   "zn-server/grouped": {
     "blocks": 342.0,
-    "ir": 166342.2,
+    "ir": 156715.7,
     "iterations": 1000
   },
   "zn-server/host": {
@@ -72,6 +72,21 @@
   "zn-sql/declare": {
     "blocks": 0.0,
     "ir": 6700.0,
+    "iterations": 10000
+  },
+  "zn-sql/sequence_draw": {
+    "blocks": 86.0,
+    "ir": 47959.5,
+    "iterations": 10000
+  },
+  "zn-sql/sequence_draw_page": {
+    "blocks": 176.0,
+    "ir": 619770.7,
+    "iterations": 100
+  },
+  "zn-sql/sequence_format": {
+    "blocks": 38.0,
+    "ir": 16871.5,
     "iterations": 10000
   }
 }

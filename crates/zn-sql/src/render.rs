@@ -1150,6 +1150,42 @@ fn refit(w: &mut Writer, q: &Update, kinds: &[Option<Kind>]) -> Result<(), Rende
     Ok(())
 }
 
+// ── Rows removed by a key column (docs/decisions.md 2.2 "Removing users", #833 step 3) ──
+
+/// The [`crate::query::DeleteKeyed`] statement: `DELETE FROM <table> AS <alias> WHERE
+/// <alias>."tenant_id" = $1::int8 AND <alias>.<key> = ANY($2::int8[]) RETURNING <alias>.<key>`, the
+/// keys sorted and without repeats in one array parameter.
+///
+/// # Errors
+/// `ZN-S302` no key.
+pub fn delete_keyed(q: &crate::query::DeleteKeyed) -> Result<Statement, RenderError> {
+    if q.keys.is_empty() {
+        return Err(RenderError::Empty("keyed delete keys"));
+    }
+    let mut keys = q.keys.clone();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut w = Writer::new(q.tenant.0);
+    w.enter(&q.from.alias)?;
+    w.push("DELETE FROM ");
+    w.ident(&q.from.table);
+    w.push(" AS ");
+    w.ident(&q.from.alias);
+    w.push(" WHERE ");
+    w.tenant_filter(&q.from.alias);
+    w.push(" AND ");
+    w.ident(&q.from.alias);
+    w.push(".");
+    w.ident(&q.key);
+    w.push(" = ANY(");
+    w.bound(Value::Text(id_array_text(&keys)), "int8", "[])");
+    w.push(" RETURNING ");
+    w.ident(&q.from.alias);
+    w.push(".");
+    w.ident(&q.key);
+    w.finish()
+}
+
 // Appended: delete jobs inside a read, the hiding term, the `ZN-H446` probe and the overlay (#833).
 mod cascade;
 pub use cascade::overlay_select;

@@ -167,6 +167,53 @@ fn flatten<'c>(c: &'c Cond, or: bool, out: &mut Vec<&'c Cond>) {
     }
 }
 
+// ── A grouping's key path (docs/decisions.md section 5, *A view's grouping*, #841) ──
+
+impl Model {
+    /// Whether an index the planner builds on this model's table leads, after `tenant_id`, with
+    /// exactly `columns` (in any order): then a group's rows, every key fixed, are one range of
+    /// it, and a grouped read reads each group's records with a lateral of its own
+    /// (`zn_sql::query::KeyPath::Index`); otherwise the page's groups are split by group count
+    /// (`KeyPath::Scan`). The indexes are the planner's own, never guessed from names: the
+    /// keys of [`Model::held`] (the declared paths' indexes and the primary key), the
+    /// `(tenant_id, column)` index of a `ref` field or one marked `index` (`zn_schema` plans both),
+    /// and a unique constraint's `(tenant_id, fields...)`. Only non-partial indexes count: each of
+    /// these is built whole (zn-schema's `Index` holds no predicate), and the one partial index the
+    /// planner builds, a numbered field's unique `... WHERE column IS NOT NULL` (decisions 7.17
+    /// part 4), is not read here, so grouping by that field alone scans. No columns: true, nothing
+    /// to range on.
+    #[must_use]
+    pub fn groups_by_index(&self, columns: &[Ident]) -> bool {
+        let wanted: HashSet<&Ident> = columns.iter().collect();
+        if wanted.is_empty() {
+            return true;
+        }
+        let leads = |key: &mut dyn Iterator<Item = Option<&Ident>>| {
+            let mut seen = HashSet::with_capacity(wanted.len());
+            key.take(wanted.len())
+                .all(|c| c.is_some_and(|c| wanted.contains(c) && seen.insert(c)))
+                && seen.len() == wanted.len()
+        };
+        self.keys
+            .iter()
+            .any(|key| leads(&mut key.iter().map(|(c, _)| Some(c))))
+            || self.fields.iter().any(|f| {
+                (f.index || matches!(f.kind, crate::manifest::FieldKind::Ref { .. }))
+                    && leads(&mut std::iter::once(f.column()))
+            })
+            || self.constraints.iter().any(|c| {
+                let crate::manifest::Constraint::Unique { fields, .. } = c else {
+                    return false;
+                };
+                leads(
+                    &mut fields
+                        .iter()
+                        .map(|name| self.field(name).and_then(super::Field::column)),
+                )
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value as Json, json};
@@ -573,5 +620,139 @@ mod tests {
             ),
             Vec::<Cond>::new()
         );
+    }
+
+    // ── A grouping's key path (#841) ──
+
+    /// `t:card` in `when DESC NULLS LAST, number`: `owner` a `ref`, `tag` marked `index`, a unique
+    /// constraint on `(code, kind)`, a sole rule on `k` (its list index `(k, when DESC, number,
+    /// id)`), two rules of one role on `f` (neither sole: the filter path's `(f, id)`), the board
+    /// `t:board` grouped by `(lane, x)` (its grouping index `(lane, x, when DESC, number, id)`), a
+    /// numbered `ref_code` (whose unique index is partial, `WHERE ref_code IS NOT NULL`), and `s`,
+    /// `kind` with no index of their own.
+    fn carded() -> Registry {
+        let int = json!({"kind": "int"});
+        let mut owner = field(
+            "owner",
+            9,
+            &json!({"kind": "ref", "target": "t:card"}),
+            false,
+        );
+        owner["type"]["on_delete"] = json!("set_null");
+        let mut tag = field("tag", 10, &int, false);
+        tag["index"] = json!(true);
+        let mut numbered = field("ref_code", 12, &json!({"kind": "string", "max": 32}), false);
+        numbered["sequence"] = json!({"kind": "gapless", "format": "R{n}", "reset": "never",
+                                      "scope": [], "date": null, "assign": "create", "start": 1});
+        let rule = |name: &str, role: &str, filter: Json| {
+            json!({"name": name, "model": "t:card", "roles": [role], "filter": filter,
+                   "ops": {"read": true}})
+        };
+        let manifest = json!({
+            "format": 1,
+            "module": {"name": "t", "version": "0.1.0", "framework": "^0.1", "label": "T",
+                       "summary": "S"},
+            "roles": [{"id": "t:user", "label": "U", "help": "H"},
+                      {"id": "t:auditor", "label": "A", "help": "H"}],
+            "models": [{"id": "t:card", "stable_id": 1, "label": "M", "help": "H",
+                "order": [{"field": "when", "desc": true}, {"field": "number"}],
+                "fields": [field("k", 1, &int, false), field("x", 2, &int, false),
+                           field("kind", 3, &int, false), field("code", 4, &int, false),
+                           field("lane", 5, &int, false),
+                           field("when", 6, &json!({"kind": "datetime"}), false),
+                           field("number", 7, &json!({"kind": "string", "max": 32}), true),
+                           field("s", 8, &json!({"kind": "string"}), false), owner, tag,
+                           field("f", 11, &int, false), numbered],
+                "constraints": [{"kind": "unique", "name": "code_kind", "fields": ["code", "kind"],
+                                 "message": "M"}]}],
+            "rules": [rule("by_k", "t:user", json!(["k", "=", 1])),
+                      rule("first_f", "t:auditor", json!(["f", "=", 1])),
+                      rule("second_f", "t:auditor", json!(["f", "=", 2]))],
+            "views": [{"id": "t:board", "kind": "board", "model": "t:card",
+                       "group_by": ["lane", "x"]}]
+        });
+        let manifests: Vec<Manifest> =
+            vec![serde_json::from_value(manifest).unwrap_or_else(|e| panic!("{e}"))];
+        Registry::load(&manifests, &Catalog::default()).unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    /// Whether `t:card` grouped by `names` (fields, or system columns) has an index path.
+    fn grouped_by(names: &[&str]) -> bool {
+        let reg = carded();
+        let m = reg.model("t:card").unwrap_or_else(|| panic!("model"));
+        let columns: Vec<Ident> = names
+            .iter()
+            .map(|n| {
+                m.field(n)
+                    .and_then(super::super::Field::column)
+                    .cloned()
+                    .or_else(|| Ident::new(n).ok())
+                    .unwrap_or_else(|| panic!("{n}"))
+            })
+            .collect();
+        m.groups_by_index(&columns)
+    }
+
+    #[test]
+    fn the_default_orders_index_leads_with_its_terms() {
+        assert!(grouped_by(&["when"]));
+        assert!(grouped_by(&["when", "number"]) && grouped_by(&["number", "when"]));
+        // `number` sits behind `when`: no range of its own.
+        assert!(!grouped_by(&["number"]));
+    }
+
+    #[test]
+    fn a_filter_paths_index_leads_with_its_column() {
+        assert!(grouped_by(&["f"]));
+        assert!(grouped_by(&["f", "id"]));
+    }
+
+    #[test]
+    fn a_sole_rules_list_index_leads_with_its_column_then_the_order() {
+        assert!(grouped_by(&["k"]));
+        assert!(grouped_by(&["k", "when"]) && grouped_by(&["when", "k"]));
+        assert!(!grouped_by(&["k", "number"]));
+    }
+
+    #[test]
+    fn a_views_grouping_index_leads_with_its_terms() {
+        assert!(grouped_by(&["lane"]));
+        assert!(grouped_by(&["lane", "x"]) && grouped_by(&["x", "lane"]));
+        // The lane term alone sits behind the column term.
+        assert!(!grouped_by(&["x"]));
+    }
+
+    #[test]
+    fn the_primary_key_leads_with_id() {
+        assert!(grouped_by(&["id"]));
+    }
+
+    #[test]
+    fn a_refs_and_an_index_fields_own_index_lead_with_their_column() {
+        assert!(grouped_by(&["owner"]));
+        assert!(grouped_by(&["tag"]));
+        // Each is one column wide: a pair of them is no range.
+        assert!(!grouped_by(&["owner", "tag"]));
+    }
+
+    #[test]
+    fn a_unique_constraint_leads_with_its_fields_in_either_order() {
+        assert!(grouped_by(&["code", "kind"]) && grouped_by(&["kind", "code"]));
+        assert!(grouped_by(&["code"]));
+        assert!(!grouped_by(&["kind"]));
+        assert!(!grouped_by(&["code", "x"]));
+    }
+
+    #[test]
+    fn a_column_no_whole_index_leads_with_scans() {
+        // No index at all, an unbounded string, and a numbered field whose only index is partial
+        // (only non-partial indexes count).
+        for unled in [&["kind"][..], &["s"], &["ref_code"]] {
+            assert!(!grouped_by(unled), "{unled:?}");
+        }
+        // A term twice is the set of one; no grouping has nothing to range on.
+        assert!(!grouped_by(&["s", "s"]));
+        assert!(grouped_by(&["k", "k"]));
+        assert!(grouped_by(&[]));
     }
 }

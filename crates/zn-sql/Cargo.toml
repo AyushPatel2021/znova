@@ -52,10 +52,23 @@ name = "currency_cut"
 harness = false
 
 [[bench]]
+name = "sequence_draw"
+harness = false
+
+[[bench]]
+name = "sequence_draw_page"
+harness = false
+
+[[bench]]
+name = "sequence_format"
+harness = false
+
+[[bench]]
 name = "bulk_insert"
 harness = false
 
-# The iterations of a bench measured before its baseline exists (tools/bench.py): one render of a
-# 5,000-row page is heavy.
+# Iterations for benches too heavy for the default (tools/bench.py); bulk_insert renders a 5,000-row
+# page each time.
 [package.metadata.zn-bench.iterations]
+sequence_draw_page = 100
 bulk_insert = 20

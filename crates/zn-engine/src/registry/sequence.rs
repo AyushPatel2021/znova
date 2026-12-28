@@ -3,7 +3,7 @@
 //! date and `when` fields and the series key's stable model and field ids.
 
 use zn_sql::Ident;
-use zn_sql::sequence::{Assign, Numbered, Part, Reset};
+use zn_sql::sequence::{Assign, Kind, Numbered, Part, Reset};
 
 use super::{Field, Model};
 use crate::manifest::{self, Format};
@@ -62,6 +62,10 @@ impl Model {
                     date,
                     assign,
                     start,
+                    kind: match seq.kind {
+                        manifest::SequenceKind::Gapless => Kind::Gapless,
+                        manifest::SequenceKind::Fast => Kind::Fast,
+                    },
                 },
             ));
         }

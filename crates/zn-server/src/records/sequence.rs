@@ -13,6 +13,8 @@
 //!   the update's guard ([`series_guard`]), and a draw whose record has no date or keeps a number of
 //!   another period answers the same code.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use axum::http::StatusCode;
 use zn_engine::manifest::Date;
 use zn_engine::registry::{Field, Model};
@@ -231,6 +233,85 @@ pub(crate) fn update(
     }
     let fills = zn_sql::sequence::update_fills(numbered.iter().map(|(_, n)| n), columns);
     Ok((guards, due, fills))
+}
+
+// ── draw metrics | #557 ──
+
+/// The reasons a numbered write is refused, as the metrics label them, each with the answer code
+/// that counts it (`zn_sequence_refused_total{reason}`, decisions 7.17 part 7). `ZN-H816` is the
+/// answer of a field held after a point-in-time restore (`SQ4a`), counted as soon as it exists.
+pub const REFUSALS: [(&str, &str); 5] = [
+    ("explicit", code::SEQUENCE_EXPLICIT),
+    ("immutable", code::SEQUENCE_IMMUTABLE),
+    ("series", code::SEQUENCE_SERIES),
+    ("held", "ZN-H816"),
+    ("exhausted", "ZN-S351"),
+];
+
+/// What the draws of this process gave and refused since start: the numbers the draw statement gave
+/// per kind, and the refusals by [`REFUSALS`] reason. Counts only, never a tenant, model, field or
+/// series (rule 20).
+#[derive(Debug, Default)]
+pub struct SequenceMeter {
+    gapless: AtomicU64,
+    fast: AtomicU64,
+    refused: [AtomicU64; 5],
+}
+
+/// A snapshot of [`SequenceMeter`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SequenceStat {
+    /// Numbers the draw statement gave to gapless fields.
+    pub gapless: u64,
+    /// Numbers the draw statement gave to fast fields.
+    pub fast: u64,
+    /// `403 ZN-H810`: a number given by a caller who does not manage sequences.
+    pub explicit: u64,
+    /// `409 ZN-H811`: an update writing a numbered field.
+    pub immutable: u64,
+    /// `409 ZN-H812`: a write that would move a numbered record into another series, or a record
+    /// its draw could not number in its series.
+    pub series: u64,
+    /// `409 ZN-H816`: a field held after a point-in-time restore.
+    pub held: u64,
+    /// `409 ZN-S351`: a counter at its maximum.
+    pub exhausted: u64,
+}
+
+impl SequenceMeter {
+    /// Counts the numbers a committed draw gave.
+    pub fn drawn(&self, d: &zn_sql::sequence::Drawn) {
+        self.gapless.fetch_add(d.gapless, Ordering::Relaxed);
+        self.fast.fetch_add(d.fast, Ordering::Relaxed);
+    }
+
+    /// Counts `answer` when its code is one of [`REFUSALS`]; any other answer counts nothing.
+    pub fn refused(&self, answer: &ApiError) {
+        if let Some(at) = REFUSALS.iter().position(|(_, c)| *c == answer.code)
+            && let Some(counter) = self.refused.get(at)
+        {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The counts since start.
+    #[must_use]
+    pub fn snapshot(&self) -> SequenceStat {
+        let refused = |at: usize| {
+            self.refused
+                .get(at)
+                .map_or(0, |c| c.load(Ordering::Relaxed))
+        };
+        SequenceStat {
+            gapless: self.gapless.load(Ordering::Relaxed),
+            fast: self.fast.load(Ordering::Relaxed),
+            explicit: refused(0),
+            immutable: refused(1),
+            series: refused(2),
+            held: refused(3),
+            exhausted: refused(4),
+        }
+    }
 }
 
 #[cfg(test)]

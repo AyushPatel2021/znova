@@ -250,8 +250,8 @@ pub enum DbError {
     /// `ZN-S334`: a [`crate::query::Lock`] matched more rows than its `cap`; the statement failed in
     /// SQL, so its wave did not commit. The work belongs in a job.
     LockCap { cap: u32 },
-    /// `ZN-S334`: a [`crate::query::Lock`] asks a `cap` above the pool's
-    /// [`crate::DbConfig::lock_cap`]; refused before anything is sent.
+    /// `ZN-S334`: a [`crate::query::Lock`] asks a `cap`, or a [`crate::query::DeleteKeyed`] names
+    /// more keys, than the pool's [`crate::DbConfig::lock_cap`]; refused before anything is sent.
     LockCapSetting { asked: u32, max: u32 },
     /// `ZN-S335`: a read could not get the answer memory it needed within its wait
     /// ([`crate::DbConfig::answer_memory`]): before it was sent (nothing sent), or for its first row.
@@ -554,7 +554,8 @@ impl fmt::Display for DbError {
             ),
             Self::LockCapSetting { asked, max } => write!(
                 f,
-                "a lock asks a cap of {asked} rows; this pool locks at most {max} (lock_cap)"
+                "a statement asks to lock or delete {asked} rows (a lock's cap or a keyed \
+                 delete's keys); this pool takes at most {max} (lock_cap)"
             ),
             Self::AnswerMemory {
                 tenant_share,
