@@ -474,6 +474,7 @@ pub(super) fn statement<'c>(client: &'c Client, st: &'c Statement, rows: bool) -
     Box::pin(async move {
         let texts = texts(&st.params);
         let refs = typed(&texts, &st.sql);
+        meter::record(st);
         let _sent = meter::send(1);
         if rows {
             client.query_typed(&st.sql, &refs).await.map(Raw::Rows)

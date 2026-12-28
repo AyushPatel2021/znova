@@ -1284,13 +1284,23 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     - *Fan-out* (D4): a source with F children in one inner model reads F index entries per page while it is the
       walk's source (the foreign key's index is `(tenant_id, column)`, not ordered by id), F^2 / cap over its
       pages; accepted and tested at 3 x cap + 1. An index ordered by id is built only if 3c's bench measures it slow.
+      Many wide sources do not multiply it (#897, measured): the walk's sources keep their order into an incremental
+      sort under the page's limit, so a page of 50 sources of cap children each reads the children of the two
+      sources it needs (2 x cap rows), never a lateral per source (50 x cap).
     - *Tests:* `cascade/cursor/tests.rs`, `cascade/job/tests.rs` and `tests/cascade_job.rs` as `zn_app` (the gate
       equal and every difference, in its schema only; the start's rows in one statement and nothing behind a
       failing gate; walk pages at most the cap resuming from the cursor at 3 x cap + 1; a diamond once and a cycle
       ending; levels read by the round index at depth 1,000; joiners and escapees in pages, roots kept; the fence
       passing only after an older transaction ends; the phase move one per tenant, oldest first, waiting only for
       live older jobs; one adoption for two workers; the route for its starter only in one statement; the
-      clean-up in pages; every statement led by `tenant_id`; the role check's schema).
+      clean-up in pages; every statement led by `tenant_id`; the role check's schema). The plan proofs EXPLAIN the
+      statements as the code sends them, never a copy (#897): `zn_sql::meter::capture` (test builds only, with the
+      `meter` feature) returns every rendered statement a future sent with its parameters, and
+      `job_statements_tenant_led` binds them as the client does, with sequential scans off: every statement reads
+      our tables by an index whose condition leads with the tenant as the statement's own value or a join from a
+      row led by it, never by the row policy's setting alone (the start inserts and reads only the catalog).
+      `a_walk_over_wide_sources_reads_about_its_page` reads the walk's rows by EXPLAIN ANALYZE of the statement
+      as sent.
   - *Removing users* (part 3b step 3, 2026-12-28, lead under autopilot). A delete job's pages remove a page of
     principal records at a time, so the credentials go the same way: `zn_auth::credential::remove_users(tx,
     users)` deletes the credentials of every user given in one statement (`zn_sql::query::DeleteKeyed`,

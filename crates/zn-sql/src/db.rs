@@ -607,6 +607,7 @@ pub(crate) async fn run_raw(
 ) -> Result<Vec<tokio_postgres::Row>, DbError> {
     let texts = texts(&st.params);
     let refs = typed(&texts, &st.sql);
+    meter::record(st);
     let _sent = meter::send(1);
     Ok(client.query_typed(&st.sql, &refs).await?)
 }
@@ -615,6 +616,7 @@ pub(crate) async fn run_raw(
 pub(crate) async fn execute(client: &Client, st: &Statement) -> Result<u64, DbError> {
     let texts = texts(&st.params);
     let refs = typed(&texts, &st.sql);
+    meter::record(st);
     let _sent = meter::send(1);
     Ok(client.execute_typed(&st.sql, &refs).await?)
 }
@@ -1338,6 +1340,7 @@ pub(crate) async fn stream_raw(
 ) -> Result<(tokio_postgres::RowStream, meter::Sent), DbError> {
     let texts = texts(&st.params);
     let refs = typed(&texts, &st.sql);
+    meter::record(st);
     let sent = meter::send(1);
     let rows = client.query_typed_raw(&st.sql, refs).await?;
     Ok((rows, sent))

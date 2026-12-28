@@ -20,6 +20,9 @@
 //! The counter exists only with the `meter` feature, which only `zn-testkit` (a dev-dependency)
 //! enables: a release build compiles [`send`] to nothing. [`measure`] scopes a future: everything it
 //! awaits on its own task is counted; work it spawns onto other tasks is not.
+//!
+//! With the same feature, [`capture`] returns the rendered statements a future sent, with their
+//! parameters, so a plan test EXPLAINs the statements as built, never a copy (#897).
 
 /// What a unit of work sent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -180,6 +183,50 @@ pub(crate) fn hold() -> Held {
         _observed: zn_obs::db::hold(),
     }
 }
+
+// ── The statements a unit of work sent, as sent (#897) ──
+
+/// Records `st` as sent, for [`capture`]: every rendered statement passes here on its way to the
+/// client (`db::run_raw`, `db::execute`, `db::stream_raw`, a wave's statement). Nothing without the
+/// `meter` feature.
+pub(crate) fn record(st: &crate::query::Statement) {
+    #[cfg(feature = "meter")]
+    seen::record(st);
+    #[cfg(not(feature = "meter"))]
+    let _ = st;
+}
+
+#[cfg(feature = "meter")]
+mod seen {
+    use std::cell::RefCell;
+    use std::future::Future;
+
+    use crate::query::Statement;
+
+    tokio::task_local! {
+        static SEEN: RefCell<Vec<Statement>>;
+    }
+
+    /// Runs `f` and returns every rendered statement it sent on its own task, in order, with its
+    /// parameters: the text a test EXPLAINs is the text the code sends (rules 8 and 17, #897).
+    /// Simple-protocol batches (`BEGIN` with its settings, the end) carry no rendered statement and
+    /// are not in the list.
+    pub async fn capture<F: Future>(f: F) -> (F::Output, Vec<Statement>) {
+        SEEN.scope(RefCell::new(Vec::new()), async move {
+            let out = f.await;
+            (out, SEEN.with(RefCell::take))
+        })
+        .await
+    }
+
+    pub(super) fn record(st: &Statement) {
+        // Outside a capture there is nothing to record.
+        let _ = SEEN.try_with(|s| s.borrow_mut().push(st.clone()));
+    }
+}
+
+#[cfg(feature = "meter")]
+pub use seen::capture;
 
 #[cfg(all(test, feature = "meter"))]
 mod tests {
