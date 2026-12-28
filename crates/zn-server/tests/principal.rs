@@ -228,7 +228,9 @@ fn the_credential_follows_the_user_record() -> Result {
         );
         let tx = s.db.db().begin(s.acme).await?;
         assert!(
-            !zn_auth::credential::remove(&tx, 1).await?,
+            zn_auth::credential::remove_users(&tx, &[1])
+                .await?
+                .is_empty(),
             "already removed"
         );
         tx.rollback().await?;

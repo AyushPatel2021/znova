@@ -746,6 +746,37 @@ impl Tx {
     }
 }
 
+// ── Rows removed by a key column (docs/decisions.md 7.1, #833 step 3) ──
+
+impl Tx {
+    /// Runs a [`crate::query::DeleteKeyed`]: deletes the rows whose key is one of `q.keys` and
+    /// answers the key of each row deleted, in the order Postgres returns them. One statement.
+    ///
+    /// # Errors
+    /// `ZN-S334` ([`DbError::LockCapSetting`]) more keys than [`Tx::lock_cap`], refused before
+    /// anything is sent (the caller hands more to a job, never cuts them); `ZN-S302` no key
+    /// (nothing sent); as [`Tx::select`]; `ZN-S322` an answer of another shape.
+    pub async fn delete_keyed(&self, q: &crate::query::DeleteKeyed) -> Result<Vec<i64>, DbError> {
+        let asked = u32::try_from(q.keys.len()).unwrap_or(u32::MAX);
+        if asked > self.lane.lock_cap {
+            return Err(DbError::LockCapSetting {
+                asked,
+                max: self.lane.lock_cap,
+            });
+        }
+        self.rows(q.tenant, render::delete_keyed(q))
+            .await?
+            .into_iter()
+            .map(|row| match row.as_slice() {
+                [Some(Value::Int(key))] => Ok(*key),
+                _ => Err(DbError::Decode(
+                    "a keyed delete answers one int8 key a row".to_owned(),
+                )),
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use common::{
     ADDRESS, PASSWORD, Result, T1, T2, auth, config, credential_value, database, empty_database,
-    expect,
+    expect, network_counts,
 };
-use zn_auth::credential::{remove, rename};
+use zn_auth::credential::{remove_users, rename};
 use zn_auth::password::{HashParams, Hasher};
 use zn_auth::{AuthError, SetBy, framework_migrations};
 use zn_sql::Ident;
@@ -19,7 +19,9 @@ use zn_sql::admin::Admin;
 use zn_sql::audit::Via;
 use zn_sql::control::Migrator;
 use zn_sql::ddl::AppRole;
+use zn_sql::meter::measure;
 use zn_sql::query::{Insert, Value};
+use zn_sql::{DbConfig, DbError};
 
 /// The user's own password after the setup one.
 const OWN: &str = "copper meadow violin thirty";
@@ -78,28 +80,6 @@ async fn a_clash_is_login_taken_and_a_rollback_keeps_both() -> Result {
         credential_value(t.db(), T1, "ada@example.org", "user")
             .await?
             .is_some()
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_delete_removes_the_credential_and_its_sessions() -> Result {
-    let t = database().await?;
-    let a = auth(&t, config())?;
-    a.set_password(T1, 7, "ada@example.org", PASSWORD, false, &common::by())
-        .await?;
-    let signed = a.login(T1, "ada@example.org", PASSWORD, ADDRESS).await?;
-    let tx = t.db().begin(T1).await?;
-    assert!(remove(&tx, 7).await?);
-    assert!(!remove(&tx, 7).await?, "already gone");
-    tx.commit().await?;
-    assert_eq!(
-        a.authenticate(T1, &signed.token).await,
-        Err(AuthError::NotSignedIn)
-    );
-    assert_eq!(
-        credential_value(t.db(), T1, "ada@example.org", "user").await?,
-        None
     );
     Ok(())
 }
@@ -234,5 +214,111 @@ async fn the_setup_mark_upgrades_a_credential_of_the_previous_release() -> Resul
     );
     a.login(T1, "ada@example.org", OWN, ADDRESS).await?;
     expect(&owner, "the records", kinds, "password.reset,password.set").await?;
+    Ok(())
+}
+
+// ── Removing users | docs/decisions.md 7.1, #833 step 3 ──
+
+/// A wrong password from [`ADDRESS`], for the failure rows a credential carries.
+const WRONG: &str = "not the password at all";
+
+/// `remove_users` deletes each user's credential with its sessions and failure rows in one
+/// statement, answers the users whose credential went, sends nothing for no user, leaves another
+/// tenant alone and refuses more users than the pool's lock cap before sending, never cut.
+#[tokio::test]
+async fn remove_users_one_and_many() -> Result {
+    let t = database().await?;
+    let a = auth(&t, config())?;
+    for (tenant, user, login) in [
+        (T1, 7, "ada@example.org"),
+        (T1, 8, "bob@example.org"),
+        (T1, 9, "cy@example.org"),
+        (T2, 7, "dee@example.org"),
+    ] {
+        a.set_password(tenant, user, login, PASSWORD, false, &common::by())
+            .await?;
+    }
+    let ada = a.login(T1, "ada@example.org", PASSWORD, ADDRESS).await?;
+    let dee = a.login(T2, "dee@example.org", PASSWORD, ADDRESS).await?;
+    assert_eq!(
+        a.login(T1, "ada@example.org", WRONG, ADDRESS)
+            .await
+            .map(|s| s.user),
+        Err(AuthError::InvalidCredentials)
+    );
+    assert_eq!(
+        network_counts(t.db(), T1, 7).await?.len(),
+        1,
+        "a failure row"
+    );
+    // One user: the credential, its sessions and its failure rows go, in one statement.
+    let tx = t.db().begin(T1).await?;
+    let (gone, sent) = measure(remove_users(&tx, &[7])).await;
+    assert_eq!(gone?, [7]);
+    assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
+    tx.commit().await?;
+    assert_eq!(
+        a.authenticate(T1, &ada.token).await,
+        Err(AuthError::NotSignedIn)
+    );
+    assert_eq!(
+        credential_value(t.db(), T1, "ada@example.org", "user").await?,
+        None
+    );
+    assert_eq!(network_counts(t.db(), T1, 7).await?, []);
+    // Three users, one already without a credential, given twice and out of order: the two that had
+    // one come back, in one statement.
+    let tx = t.db().begin(T1).await?;
+    let (gone, sent) = measure(remove_users(&tx, &[9, 7, 8, 9])).await;
+    let mut gone = gone?;
+    gone.sort_unstable();
+    assert_eq!(gone, [8, 9]);
+    assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
+    // No user: nothing is sent.
+    let (gone, sent) = measure(remove_users(&tx, &[])).await;
+    assert_eq!(gone?, Vec::<i64>::new());
+    assert_eq!((sent.statements, sent.round_trips), (0, 0), "{sent}");
+    tx.commit().await?;
+    for login in ["bob@example.org", "cy@example.org"] {
+        assert_eq!(credential_value(t.db(), T1, login, "user").await?, None);
+    }
+    // The other tenant's user 7 keeps its credential and its session.
+    assert_eq!(
+        credential_value(t.db(), T2, "dee@example.org", "user").await?,
+        Some(Value::Int(7))
+    );
+    assert_eq!(a.authenticate(T2, &dee.token).await.map(|p| p.user), Ok(7));
+    Ok(())
+}
+
+/// More users than the pool's lock cap (`ZN_LOCK_CAP`) are refused before anything is sent
+/// (`ZN-A512` carrying `ZN-S334`), never cut; the cap itself passes.
+#[tokio::test]
+async fn remove_users_past_the_lock_cap_is_refused_before_sending() -> Result {
+    let t = database().await?;
+    let a = auth(&t, config())?;
+    for (user, login) in [(7, "ada@example.org"), (8, "bob@example.org")] {
+        a.set_password(T1, user, login, PASSWORD, false, &common::by())
+            .await?;
+    }
+    let mut capped = DbConfig::new(t.app_url());
+    capped.lock_cap = 2;
+    let db = zn_sql::Db::connect(&capped).await?;
+    let tx = db.begin(T1).await?;
+    let (refused, sent) = measure(remove_users(&tx, &[7, 8, 9])).await;
+    assert_eq!(
+        refused,
+        Err(AuthError::Database(DbError::LockCapSetting {
+            asked: 3,
+            max: 2
+        }))
+    );
+    assert_eq!(sent.statements, 0, "{sent}");
+    tx.rollback().await?;
+    let tx = db.begin(T1).await?;
+    let mut gone = remove_users(&tx, &[7, 8]).await?;
+    gone.sort_unstable();
+    assert_eq!(gone, [7, 8]);
+    tx.commit().await?;
     Ok(())
 }

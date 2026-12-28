@@ -1206,3 +1206,21 @@ pub struct Recut {
     pub recut: u64,
     pub unfit: Vec<u64>,
 }
+
+// ── Rows removed by a key column (docs/decisions.md 7.1, #833 step 3) ──
+
+/// Deletes the rows of `from` whose `key` column is one of `keys` and answers the key of each row
+/// it deleted: `DELETE FROM <table> AS <alias> WHERE <alias>.tenant_id = $1 AND <alias>.<key> =
+/// ANY($keys::int8[]) RETURNING <alias>.<key>`. One statement and no read before it, whatever the
+/// number of keys (one array parameter, sorted and without repeats). Rows that reference the
+/// deleted ones through a cascading foreign key go with them. The caller removing users' credentials
+/// is the use (`zn_auth::credential::remove_users`). [`crate::Tx::delete_keyed`] refuses more keys
+/// than the pool's lock cap before anything is sent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeleteKeyed {
+    pub tenant: TenantId,
+    pub from: TableRef,
+    /// The `int8` column the rows are picked by, and its values.
+    pub key: Ident,
+    pub keys: Vec<i64>,
+}

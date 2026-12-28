@@ -203,9 +203,11 @@ fn user_cases() -> Vec<Case> {
             json!({ "login": "bob.b@example.org" }),
         ),
         Case {
-            what: "delete a user: the credential's read, and its record rides the commit wave (its \
-                   walk a cursor declared with its first page behind the lock of what it reaches, \
-                   two statements more than the capped read before, in the same round trip; #741)",
+            what: "delete a user without a credential: the credential's keyed delete (the read it \
+                   replaced cost the same; a user with one saves the second statement, #833), and its \
+                   record rides the commit wave (its walk a cursor declared with its first page \
+                   behind the lock of what it reaches, two statements more than the capped read \
+                   before, in the same round trip; #741)",
             route: DELETE,
             budget: budget(10, 6),
             method: Method::DELETE,
