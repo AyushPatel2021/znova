@@ -529,9 +529,10 @@ impl<'a> Writer<'a> {
             .map_err(fault)?;
         let principal = self.is_principal(model);
         let credential = if principal {
-            zn_auth::credential::remove(self.tx, id)
+            !zn_auth::credential::remove_users(self.tx, &[id])
                 .await
                 .map_err(|e| auth_error(&e))?
+                .is_empty()
         } else {
             false
         };
