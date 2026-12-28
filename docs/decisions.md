@@ -1140,6 +1140,58 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       test. A contract asked for with a fencing job is refused (`ZN-M091`, nothing changed), and a tenant passed
       over moves inside the run's wait once its job goes; `cascade/tests.rs` counts the probe, and
       `recompute/tests.rs` renders a checked write at its most rows and one more.
+  - *The query model of the delete job* (part 3b step 2, 2026-12-28, lead under autopilot, #833; zn-sql only, inert
+    until steps 4 to 6 call it). Three forms, each composed into a statement its caller already sends, so none adds
+    a statement:
+    - *One condition variant,* `Cond::Cascade(Box<CascadeTerm>)`: the job terms live in zn-sql's own enum, so a
+      later term is a variant there and `Cond` changes once. Three exhaustive matches outside zn-sql (zn-server's
+      `reads_stored` and `reads_any`, zn-engine's test printer) got one arm each; nothing builds the variant yet.
+    - *The hiding term* (`CascadeTerm::Without`, the design's `Visibility::Without(job)`): a row is hidden when a
+      work row names it (a member or a root) or one of the columns the caller names points at one (an attached
+      row's cascade reference to a member, a link row's source or target). The catalog knows those columns, so the
+      caller names them and the renderer knows only the job tables; zn-logic's `Visible` returns the term as a
+      root condition. `Jobs::One(job)` hides one job's records whatever its state (its own check pass and pages,
+      no gate). `Jobs::Hiding` hides the records of every job of the tenant in `zn_sql::cascade::HIDING`:
+      `deleting`, and `blocked`, which is deleting, waiting for an outside referrer, so an outside write sees the
+      tree as gone there too (the design named `deleting`; `blocked` follows Round 7's reading of the `ZN-H446`
+      states). Behind an uncorrelated gate on the tenant's jobs in those states.
+    - *The `ZN-H446` probe* (`CascadeTerm::NotRelied`): no job in `PHASE` (`checking`, `deleting`, `blocked`) but
+      `own_job` holds a check-pass value of the row, so a write may change its computed values; composed into a
+      recompute `UPDATE`'s filter and a constraint load's root filter, the rows left out told by the count falling
+      short. It reads `zn_cascade_value`'s primary key prefix `(tenant_id, model, id)`, the index the design's
+      MUST asked for, already built by `sql-0012-cascade-tenants`: no migration. Behind its own gate.
+    - *The overlay read* (`OverlaySelect`, `render::overlay_select`, `Tx::overlay_select`): the select's root
+      table reads the overlaid stored computed columns as `CASE WHEN vals ? key THEN (vals ->> key)::<type> ELSE
+      <column> END` from a `LEFT JOIN LATERAL` `LIMIT 1` read of the job's value row by its whole key. Refused
+      with `ZN-S398` before anything is sent when out of shape: no column, a column twice, `id` or `tenant_id`,
+      `bytea` or `int4[]` (no field kind maps to them), a column the select does not read, a filter or order on an
+      overlaid column (it would read the live value), a job id below 1, or a hiding term naming nothing.
+    - *Every correlated probe is a scalar subquery,* `(SELECT 1 ... LIMIT 1) IS [NOT] NULL`. Measured
+      (`tests/cascade.rs`): under an `OR`, Postgres ran the `NOT EXISTS` form of the `ZN-H446` probe as a hashed
+      subplan that read every value row of the tenant's model (a finished job's leftovers included), the very
+      hole of the design's index rule; the scalar form is one index probe per row. The overlay's plain `LEFT
+      JOIN` likewise drifted to the job's index prefix with the id as a join filter (every value row of the job
+      per loaded row) when the job had few rows in the statistics; the lateral `LIMIT 1` keeps one probe. The
+      gates are uncorrelated `EXISTS`, run once per statement, and the states are literals in the text so the
+      planner can use the partial live index.
+    - *The encoding* (`zn_sql::cascade::encode`, `vals`), the only way values reach `vals`: `Int` a string of
+      digits, `Float` a number except `NaN`, `Infinity`, `-Infinity` and `-0` as strings (a `jsonb` number is a
+      `numeric`, which has no negative zero), `Decimal`, `Date`, `Timestamp` and `Text` strings, SQL `NULL` a
+      JSON `null` with the key present (an absent key reads the live column). A `jsonb` value is wrapped,
+      `[value]`, and read as `nullif(vals -> key, 'null') -> 0`, so JSON `null` and SQL `NULL` stay apart (`->
+      0` of a bare scalar answers the scalar itself). Both are refinements of the design's encoding, for
+      exactness.
+    - *Round trips and limits* (rules 17, 18): 0 statements more on every path. With no job in the gate's states
+      the probes never run (tested by `EXPLAIN ANALYZE`: "never executed"); with one, one index probe per
+      loaded row and named column. Bounded by the schema (columns named per table), and a term counts a node per
+      probe against `MAX_ARM_NODES`; the statement's parameters stay under `MAX_PARAMS`.
+    - *Tests:* `render/cascade/tests.rs` (the text of each form, each `ZN-S398` case, rebase and folding, the
+      state literals), `cascade/encode/tests.rs`, and `tests/cascade.rs` as `zn_app`: the encoding round-trips
+      every column type a stored compute can have; the float strings read back exactly; the hiding term for one
+      job and for `deleting` and `blocked` only, never another tenant's, one statement each; only the gates run
+      with no job; the `ZN-H446` probe refuses a write to a row another job in the phase relies on and nothing else,
+      by the primary key beside 100,000 rows of a finished job, its buffers bounded (at most one index level more
+      at 100,000 than at 100); the overlay joins by the whole key.
   - *Left for part 3:* the job's `cursor` gets an octet bound when part 3 defines its shape. Part 3c (the request
     switch, which sends such a walk to a job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached
     during a walk", #741): such a walk is read without its lock, so a row another transaction attaches below it
