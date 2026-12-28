@@ -24,8 +24,8 @@ use common::id;
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
 use zn_sql::cascade::{
-    After, Clean, Cursor, JobState, MAX_CURSOR_OCTETS, PhaseMove, Phased, Reach, Refusal, Start,
-    Walk, WalkEdge, printed_octets,
+    After, Ahead, Clean, Cursor, JobState, MAX_CURSOR_OCTETS, PhaseMove, Phased, Reach, Refusal,
+    Start, Walk, WalkEdge, printed_octets,
 };
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
@@ -1107,10 +1107,32 @@ async fn route_waiting_live_only() -> Result {
             Result::Ok(got.ahead.ok_or("ahead")?)
         }
     };
+    // Another user's job ahead: named by nothing, not even its state or code.
+    owner
+        .batch_execute(&format!(
+            "UPDATE zn_cascade SET code = 'ZN-H445' WHERE id = {older};"
+        ))
+        .await?;
+    let got = ahead(5).await?;
+    assert_eq!(
+        got,
+        Ahead {
+            id: None,
+            state: None,
+            code: None,
+            mine: false,
+            live: true,
+        }
+    );
+    owner
+        .batch_execute(&format!(
+            "UPDATE zn_cascade SET code = NULL, starter = 5 WHERE id = {older};"
+        ))
+        .await?;
     let got = ahead(5).await?;
     assert_eq!(
         (got.id, got.state, got.mine, got.live),
-        (older, JobState::Fencing, false, true)
+        (Some(older), Some(JobState::Fencing), true, true)
     );
     // Its queue job died: a stale mark.
     owner
@@ -1120,16 +1142,27 @@ async fn route_waiting_live_only() -> Result {
         )
         .await?;
     assert!(!ahead(5).await?.live);
-    // In the phase it holds the job back whatever its queue job.
+    // In the phase it holds the job back while its queue job lives, or past its point of no
+    // return whatever its queue job, as the phase move counts it.
     owner
         .batch_execute(&format!(
-            "UPDATE zn_cascade SET state = 'checking', starter = 5 WHERE id = {older};"
+            "UPDATE zn_cascade SET state = 'checking' WHERE id = {older};"
         ))
         .await?;
     let got = ahead(5).await?;
     assert_eq!(
         (got.state, got.mine, got.live),
-        (JobState::Checking, true, true)
+        (Some(JobState::Checking), true, false)
+    );
+    owner
+        .batch_execute(&format!(
+            "UPDATE zn_cascade SET state = 'deleting' WHERE id = {older};"
+        ))
+        .await?;
+    let got = ahead(5).await?;
+    assert_eq!(
+        (got.state, got.mine, got.live),
+        (Some(JobState::Deleting), true, true)
     );
     Ok(())
 }
