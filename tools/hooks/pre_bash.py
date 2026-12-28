@@ -901,16 +901,18 @@ def target_dir_self_test() -> None:
 # One builder's five-package test run held /tmp/zn-cargo.lock for 40 minutes while pre-push hooks timed out behind it,
 # so each package takes the lock in its own command. A command under `flock /tmp/zn-cargo.lock` (any flock options,
 # also as `-c 'script'`) is read through `timeout`, `env` and other prefixes, `bash -c`, `sh -c`, `eval` and a shell's
-# heredoc: all the cargo build, test, clippy, check and bench runs held by that one lock may name one package together.
+# heredoc: all the cargo build, test, clippy, check, bench, doc, fix and llvm-cov runs held by that one lock may name one package together.
 # `--workspace`, `--all`, a package glob, or no `-p` at the workspace root counts as every package. `git push` takes the
 # lock itself (`.githooks/pre-push` refuses it around flock). Not covered: the descriptor form (`flock 9` inside
-# `( ... ) 9>/tmp/zn-cargo.lock`), a lock path held in a variable, and a loop over packages inside one held script.
+# `( ... ) 9>/tmp/zn-cargo.lock`), a lock path held in a variable, a loop over packages inside one held script and a
+# script file run under the lock (`flock ... ./x.sh`, `bash script.sh`).
 CARGO_LOCK = "/tmp/zn-cargo.lock"
 CARGO_LOCK_FIX = ("the cargo lock held around more than one package makes every other builder and the pre-push hook "
                   f"wait: take {CARGO_LOCK} per package, one command each (flock {CARGO_LOCK} cargo test -p <crate>), "
                   "and test only what the change touches")
 EVERY_PACKAGE = "every package"
-LOCKED_SUBCOMMANDS = {"build", "b", "test", "t", "clippy", "check", "c", "bench", "nextest"}
+LOCKED_SUBCOMMANDS = {"build", "b", "test", "t", "clippy", "check", "c", "bench", "nextest", "doc", "d", "fix",
+                      "llvm-cov"}
 
 
 def shell_calls(script: str, cwd: str) -> list[tuple[list[str], str | None]]:
@@ -942,6 +944,8 @@ def shell_calls(script: str, cwd: str) -> list[tuple[list[str], str | None]]:
             substitutions += token.count("(") - token.count(")")
         elif set(token) <= set(";&|()<>") and ("<" in token or ">" in token):
             skip = True  # a redirection: its target is no argument
+            if words and words[-1].isdigit():
+                words.pop()  # `2>/dev/null`: the descriptor is no argument either
         elif token.startswith("(") and words and words[-1].endswith("$"):
             substitutions = token.count("(") - token.count(")")  # `-j $(nproc)` does not end the command
         elif set(token) <= set(";&|()"):
@@ -995,7 +999,7 @@ def member_of(folder: str | None) -> str:
 
 
 def cargo_packages(args: list[str], here: str | None) -> set[str]:
-    """The packages the cargo call with `args` builds; empty when it is no build, test, clippy, check or bench."""
+    """The packages the cargo call with `args` builds; empty when its subcommand is not in LOCKED_SUBCOMMANDS."""
     i = 0
     while i < len(args) and args[i].startswith(("-", "+")):
         if args[i] == "-C" and i + 1 < len(args) and here is not None:
@@ -1081,7 +1085,7 @@ def heredoc_lock_reason(line: str, body: str, cwd: str | None) -> str | None:
 def cargo_lock_self_test() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp, "ws")
-        for name, text in ((".", "[workspace]\n"), ("a", '[package]\nname = "zn-a"\n'),
+        for name, text in ((".", '[package]\nname = "root"\n[workspace]\n'), ("a", '[package]\nname = "zn-a"\n'),
                            ("b", '[package]\nname = "zn-b"\n'), ("docs", None)):
             (root / name).mkdir(parents=True, exist_ok=True)
             if text:
@@ -1114,6 +1118,10 @@ def cargo_lock_self_test() -> None:
             # The workspace root, reached in other ways.
             f"cd docs && {lock} cargo test", f"cd a && {lock} cargo test --manifest-path ../Cargo.toml",
             f"(cd a && ls); {lock} cargo test", f'cd "$X" && {lock} cargo test',
+            f'cd a && cd "$X" && {lock} cargo test', f'cd "$X" && cd a && {lock} cargo test', f"cd a && {lock} cargo test --all",
+            f"{lock} --command '{two}'", f"flock --command '{two}' {CARGO_LOCK}", f"{lock} cargo b --workspace",
+            f"{lock} cargo c", f"{lock} cargo check", f"{lock} cargo bench", f"{lock} cargo build",
+            f"{lock} cargo doc", f"{lock} cargo d", f"{lock} cargo fix", f"{lock} cargo llvm-cov",
         ]
         allowed = [
             f"{lock} cargo test -p zn-a", f"{lock} cargo clippy -p zn-a --all-targets --all-features -- -D warnings",
@@ -1128,6 +1136,8 @@ def cargo_lock_self_test() -> None:
             f"flock /tmp/other.lock {two}", two, "cargo test --workspace", "git push -u origin fix/x",
             f"git commit -m '{lock} {two}'", f"cargo test # {lock} {two}",
             f"cat <<'EOF'\n{lock} {two}\nEOF",
+            f"{lock} cargo test -j $(nproc) -p zn-a", f"cd a 2>/dev/null && {lock} cargo test",
+            f"{lock} cargo doc -p zn-a", f"{lock} cargo llvm-cov -p zn-a",
         ]
         for cmd in refused:
             assert verdict(cmd, here), f"should block: {cmd}"
