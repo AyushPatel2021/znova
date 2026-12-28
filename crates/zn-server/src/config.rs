@@ -595,7 +595,6 @@ impl Config {
         let (readers, writers, scanners) = db_lanes(&get)?;
         // No scanner: the writers lease ranges alone.
         let leased = writers.min(if scanners == 0 { writers } else { scanners });
-        let share = u64::try_from(Waits::share(leased)).unwrap_or(1);
         let millis = |var: &'static str, default: u64| {
             number(&get, var, default, 1, MAX_TIMEOUT_MS).map(Duration::from_millis)
         };
@@ -605,10 +604,7 @@ impl Config {
         let config = Self {
             scanners,
             db_wait: millis("ZN_DB_WAIT_MS", 1000)?,
-            per_tenant: usize_of(
-                number(&get, "ZN_DB_PER_TENANT", share, 1, 256)?,
-                "ZN_DB_PER_TENANT",
-            )?,
+            per_tenant: db_per_tenant(&get, leased)?,
             point_statement: millis("ZN_DB_POINT_STATEMENT_TIMEOUT_MS", 2000)?,
             range_statement: millis("ZN_DB_RANGE_STATEMENT_TIMEOUT_MS", 8000)?,
             write_statement: millis("ZN_DB_STATEMENT_TIMEOUT_MS", 5000)?,
@@ -2760,6 +2756,21 @@ fn jobs_relied_give_up(get: &impl Fn(&str) -> Option<String>) -> Result<Duration
     )
     .map(|h| Duration::from_secs(h * 3600))
     .map_err(|e| err(e.var, format!("ZN-H519: {}", e.reason)))
+}
+
+// ── the request lanes' share per tenant, out of `from_vars` (#898: its length) ──
+
+/// `ZN_DB_PER_TENANT`: 1 to 256, by default the fair share ([`Waits::share`]) of the `leased`
+/// lanes (the writers, or the scanners when fewer).
+fn db_per_tenant(
+    get: &impl Fn(&str) -> Option<String>,
+    leased: usize,
+) -> Result<usize, ConfigError> {
+    let share = u64::try_from(Waits::share(leased)).unwrap_or(1);
+    usize_of(
+        number(get, "ZN_DB_PER_TENANT", share, 1, 256)?,
+        "ZN_DB_PER_TENANT",
+    )
 }
 
 #[cfg(test)]
