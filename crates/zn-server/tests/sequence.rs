@@ -628,3 +628,71 @@ fn a_create_numbered_as_it_is_made_counts_its_kind() -> Result {
         Ok(())
     })?
 }
+
+#[test]
+fn a_schedule_page_refused_by_its_counter_counts_the_refusal_and_no_number() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(10_000, &numbered_on_cancel).await?;
+        let across =
+            zn_sql::ddl::AppRole::new(zn_sql::Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
+        zn_server::migrate::run(
+            s.db.owner_url(),
+            &[
+                zn_jobs::framework_migrations(&common::app_role()?)?,
+                zn_sql::across::framework_migrations(&common::app_role()?, &across)?,
+            ],
+        )
+        .await?;
+        let mut pool = zn_sql::DbConfig::jobs(s.db.app_url(), 3);
+        pool.waits.per_tenant = 2;
+        let db = zn_sql::Db::connect(&pool).await?;
+        let worker = zn_server::jobs::worker(
+            &s.state,
+            db,
+            zn_auth::AuthConfig::default(),
+            common::jobs::quick(),
+        )?;
+        let id = s
+            .create(ACME, ALICE, ORDER, &quote("2025-03-10", &json!({})))
+            .await?;
+        // March 2025's counter, made by a kept number drawn outside the record API (so nothing
+        // is counted), then put at its maximum.
+        let registry = s.state.registry();
+        let model = registry.model(ORDER).ok_or("no order model")?;
+        let (_, numbered) = model
+            .numbered()?
+            .into_iter()
+            .next()
+            .ok_or("the order is not numbered")?;
+        let kept = zn_sql::sequence::kept(id, &numbered.parts, "ORD-2503-0005")
+            .ok_or("the number does not match")?;
+        let mut numbering = zn_sql::sequence::Numbering::default();
+        numbering.add(&model.table, numbered, &[], vec![kept]);
+        let tx = s.state.db().begin(s.acme).await?;
+        tx.draw(&numbering.draw(s.acme)).await?;
+        tx.commit().await?;
+        s.owner(&format!(
+            "UPDATE zn_sequence_counter SET next = {} WHERE tenant_id = {}",
+            zn_sql::sequence::COUNTER_MAX,
+            s.acme.0
+        ))
+        .await?;
+        // The nightly expiry cancels the order, and its page's draw would pass the maximum.
+        let job = common::jobs::add(
+            &s,
+            &zn_jobs::NewJob::new(
+                common::jobs::EXPIRE,
+                json!({}),
+                zn_jobs::RunAs::Role("sales:manager".into()),
+            ),
+        )
+        .await?;
+        let pass = worker.pass(s.acme).await?;
+        assert_eq!(pass.outcomes.len(), 1);
+        assert_ne!(pass.outcomes[0], (job, zn_jobs::Outcome::Done), "refused");
+        assert_eq!(record(&s, id).await?["number"], Json::Null);
+        let stat = s.state.sequence_meter().snapshot();
+        assert_eq!((stat.exhausted, stat.gapless), (1, 0), "{stat:?}");
+        Ok(())
+    })?
+}

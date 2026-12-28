@@ -42,7 +42,7 @@ use zn_sql::request_key::{
     self, CLAIM_BYTES, FINGERPRINT_BYTES, KEY_BYTES_MAX, KeyRef, NewClaim, SALT_BYTES, Stored,
 };
 use zn_sql::sequence::{self, Drawn, Numbering};
-use zn_sql::{Answer, Answers, DbError, End, Item, Opening, Outcome, Tx, Wave, WaveError};
+use zn_sql::{Answer, DbError, End, Item, Opening, Outcome, Tx, Wave, WaveError};
 
 use super::apply::auth_error;
 use super::user_audit::UserAudits;
@@ -769,7 +769,7 @@ async fn committed(
     let mut kept = None;
     for (start, wave) in waves {
         match tx.send(wave).await {
-            Ok(answers) => kept = kept.or_else(|| keep_at(answers, start, keep)),
+            Ok(answers) => kept = kept.or_else(|| keep_at(answers.into_vec(), start, keep)),
             Err(e) => {
                 let _ = tx.rollback().await;
                 return Err(shifted(e, start));
@@ -780,7 +780,7 @@ async fn committed(
         .finish(last, End::Commit)
         .await
         .map_err(|e| shifted(e, from))?;
-    Ok(kept.or_else(|| keep_at(answers, from, keep)))
+    Ok(kept.or_else(|| keep_at(answers.into_vec(), from, keep)))
 }
 
 /// Sends `items` ([`waves`]) on `tx` without ending it (a schedule page, which its job commits); a
@@ -797,7 +797,7 @@ pub(crate) async fn sent(
     let mut kept = None;
     for (start, wave) in waves(items) {
         let answers = tx.send(wave).await.map_err(|e| shifted(e, start))?;
-        kept = kept.or_else(|| keep_at(answers, start, keep));
+        kept = kept.or_else(|| keep_at(answers.into_vec(), start, keep));
     }
     Ok(kept)
 }
@@ -836,10 +836,11 @@ pub(crate) fn unflag_principals(answer: &mut Json) {
 
 // ── The draw's answer, counted | #557 ──
 
-/// The answer at `keep` (counted from the first item) of a wave whose first item is `start`.
-fn keep_at(answers: Answers, start: usize, keep: Option<usize>) -> Option<Answer> {
+/// The answer at `keep` (counted from the first item) of a wave whose first item is `start`:
+/// none when `keep` is none, in an earlier wave or past this wave's end.
+fn keep_at<T>(answers: Vec<T>, start: usize, keep: Option<usize>) -> Option<T> {
     let at = keep?.checked_sub(start)?;
-    answers.into_vec().into_iter().nth(at)
+    answers.into_iter().nth(at)
 }
 
 /// The committed draw's answer decoded and its numbers counted (`state.sequence_meter()`). A
@@ -1210,5 +1211,16 @@ mod tests {
         assert_eq!((c.drawn, c.audited, c.users), (None, None, 1..2));
         let c = closing(None, None, None, Vec::new());
         assert_eq!((c.items.len(), c.users), (0, 0..0));
+    }
+
+    #[test]
+    fn the_kept_answer_is_read_only_from_the_wave_holding_it() {
+        // Items 3, 4 and 5 make up this wave.
+        let wave = || vec!["a", "b", "c"];
+        assert_eq!(keep_at(wave(), 3, Some(1)), None, "kept in an earlier wave");
+        assert_eq!(keep_at(wave(), 3, Some(3)), Some("a"));
+        assert_eq!(keep_at(wave(), 3, Some(5)), Some("c"));
+        assert_eq!(keep_at(wave(), 3, None), None, "nothing kept");
+        assert_eq!(keep_at(wave(), 3, Some(6)), None, "kept in a later wave");
     }
 }

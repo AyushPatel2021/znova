@@ -20442,9 +20442,10 @@ counts, the measured contention, the names of the functions and settings it adde
   `fast`) and `zn_sequence_refused_total{reason}`: `explicit` (`ZN-H810`), `immutable` (`ZN-H811`), `series`
   (`ZN-H812`, the draw's three series rules included), `held` (`ZN-H816`, 0 until SQ4a answers it) and `exhausted`
   (`ZN-S351`), every label value always present, no tenant, model, field or series label. When: on the request
-  routes `key::commit` reads the draw's answer back from the wave that carries `COMMIT` (`committed` keeps the
-  answer of the draw's item) and counts only once that wave returned, so a rolled-back or unknown commit counts
-  nothing; it returns `Option<Drawn>` for SQ2's spare. A schedule page counts its draw once `draw_now` sent it,
+  routes `key::commit` keeps the draw's answer from its wave (`committed`, through `keep_at`) and counts it only once
+  the wave carrying `COMMIT` returned, so a rolled-back or unknown commit counts nothing; an answer that does not
+  decode as `Drawn` is logged and counts nothing, an under-count only a bug can cause. It returns `Option<Drawn>`
+  for SQ2's spare. A schedule page counts its draw once `draw_now` sent it,
   before its job commits in zn-jobs (a job failing after its draw has counted numbers that rolled back: rare, and
   said in the help text). Refusals are counted by answer code at the sites that answer them (the update route's
   parse, the update guard, the explicit check, the commit's draw, `draw_now`), so SQ4a's held answer and an SQ2
@@ -20456,7 +20457,9 @@ counts, the measured contention, the names of the functions and settings it adde
   records over two kinds answer 5, 3 and 2; one record drawing both fields 1, 1 and 1; a `when` draw counts only
   the records it numbers; a draw that only keeps counts none), zn-server `tests/sequence.rs` (each reason counted
   once by the route that answers it, a confirm's draws counted, a commit refused after its draw counting nothing, a
-  fast create counted as fast, a schedule page's draw), `tests/observe.rs` (every series present, no other label).
+  fast create counted as fast, a schedule page's draw, a schedule page refused at the counter's maximum counted as
+  `exhausted` by `draw_now` with no number), `tests/observe.rs` (every series present, no other label), and
+  `keep_at`'s cases in `records/key.rs`.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
