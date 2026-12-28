@@ -2181,9 +2181,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   warnings as errors and tests against Postgres 18, and, in its own job (`members`), checks each member's library
   alone (`cargo check -p <member> --lib`: features unify across the workspace build, so a crate that builds only
   beside others fails).
-- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify` and every
-  shortened form from `--no-v` (git accepts them; `--no-verbose` passes; a quoted whole option counts; an
-  alias's value is judged as the command it stands for), force, mirror and deleting pushes (`--delete`, `-d`, a
+- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all` (a quoted `.` or `*` too),
+  `--no-verify` and every shortened form from `--no-v` (git accepts them; `--no-verbose` passes; a quoted whole
+  option counts; an alias's value is judged as the command it stands for), force, mirror and deleting pushes (`--delete`, `-d`, a
   `:ref` refspec), another config file for git (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, a moved `HOME`, an
   `include.path`), `git
   stash` without `-m` (`pop`, `drop`, `clear` and `-u` included; `list`, `show` and `apply` pass: the stack is shared
@@ -2218,11 +2218,13 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   inside a subshell or brace group piped on, at any depth, `{ cargo test; } | head`), into `head`, `grep -q`,
   `grep -m`, `rg -q`, `rg -m` (or `--quiet`, `--silent`, `--max-count`), a `sed` whose script holds a `q` or `Q`
   command (read command by command past addresses, so a `q` inside an address, a substitution, a `y` or the text of
-  `a`, `i` or `c` is none) or an `awk` whose program calls `exit` outside its `END` blocks (strings and comments
-  aside) is refused, since the run stops at the first lines and the pipeline exits 0 (`cut_run_reason` and
-  `program_stops`, on the command with quoted text blanked, a `sed` or `awk` program read back from its quotes, and
-  on a command substitution's text; a plain `grep`, `grep -c`, `tail`, a `sed` or `awk` that reads to the end or a
-  script from a file (`-f`) passes); and a target directory (`CARGO_TARGET_DIR=` or
+  `a`, `i` or `c` is none) or an `awk` whose program calls `exit` outside its `END` blocks (strings, regex literals
+  and comments aside, a `/` read as a regex where an operand may start), each also after assignments and wrappers
+  (`LC_ALL=C`, `env`, `stdbuf`, `nice`, `timeout`, `command`, `nohup`, `unbuffer`), is refused, since the run stops
+  at the first lines and the pipeline exits 0 (`cut_run_reason` and `program_stops`, on the command with quoted text
+  blanked, a `sed` or `awk` program read back from its quotes, and on a command substitution's text, there too with
+  the program read back from its quotes; a plain `grep`, `grep -c`, `tail`, a `sed` or `awk` that reads to the end
+  or a script from a file (`-f`) passes); and a target directory (`CARGO_TARGET_DIR=` or
   `CARGO_BUILD_TARGET_DIR=`, also exported or under `env`, `--target-dir`, or `--config build.target-dir=`) is
   refused unless it is the worktree's own: relative or `$PWD`- or `$(pwd)`-based without a `..` part (nor another
   `$` or bracket after `$PWD` or `$(pwd)`, nor a command substitution in a relative one), or, made absolute and
