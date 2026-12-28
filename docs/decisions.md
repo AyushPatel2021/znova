@@ -17789,17 +17789,20 @@ server and the CLI, `ZN-E380`-`ZN-E389` for `zn check`, `ZN-J750`-`ZN-J759` for 
   of a written reference, `KeepLinks`' target test, the logic batch reads of computes and constraints, the install
   executor's recompute pages and every job's reads. It lives in the one function every table alias of a compile
   goes through, keyed on the catalog's trash flag (`zn_engine::physical::Catalog`), so no caller adds or forgets
-  it; only the trash routes, the purge, the privacy walks and the delete job's walk and check pass compile with a
-  typed `Visibility::Trash` (and set `zn.trash`), which no request input can reach. The privacy walks are 7.11's erasure plan and apply, its retention
+  it; only the trash routes, the purge, the privacy walks and the delete job's walk, check pass and delete pages
+  compile with a typed `Visibility::Trash` (and set `zn.trash`), which no request input can reach. The privacy walks are 7.11's erasure plan and apply, its retention
   pages, the re-seal walk and the lookup re-hash walk with its clear, the erasure request's person read (a record in the
   trash included, typed by the route, never by input), the 7.11 seal step and its zero-plain check, and section 5's
   data steps and backfills on trash models: a trashed record still holds personal data and sealed values, so each
   must reach it (a zero-plain count that skipped trashed rows would read 0, the hard drop would remove the plain
   column, and a restore would bring the record back with its value gone; a contract's `NOT NULL` scans every heap
-  row and fails on a trashed null). The delete job's walk and check pass (the cascade job of 2.2 "Deletes too big
-  for one request"; added 2026-12-28, system review 28b) see trashed rows for the same kind of reason: run as
-  `zn_app` with the live term they would miss trashed children, so once the trash lands a trashed child would be
-  removed by the foreign key's cascade without being frozen or counted (the #741 class of rows the walk never saw).
+  row and fails on a trashed null). The delete job's walk, check pass and delete pages (the cascade job of 2.2
+  "Deletes too big for one request"; added 2026-12-28, system review 28b) see trashed rows for the same kind of
+  reason: run as `zn_app` with the live term the walk and check pass would miss trashed children, so once the trash
+  lands a trashed child would be removed by the foreign key's cascade without being frozen or counted (the #741
+  class of rows the walk never saw); and the policy below hides trashed rows from a `DELETE` run without
+  `zn.trash`, so a page would skip a frozen trashed member and the cascade would remove it without that page's
+  handling.
   Unreadable means not found: a trashed record answers every record route exactly like a missing one (`404
   ZN-H406`, the same statements, since the term rides in the scope and no existence probe runs apart).
 - **Defence in depth in the policy.** A trash model's row-level policy becomes the tenant policy `AND ("deleted_at" IS
