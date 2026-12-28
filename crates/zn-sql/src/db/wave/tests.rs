@@ -148,6 +148,7 @@ fn every_item_names_its_kind_and_answer_shape() {
             computed: Vec::new(),
             rows: vec![vec![Some(Value::Text("x".into()))]],
             returning,
+            money: Vec::new(),
         })
     };
     assert!(!insert(vec![]).rows());

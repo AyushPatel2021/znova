@@ -1173,6 +1173,7 @@ async fn write_changed(
                 rows: to_write,
                 filter,
                 old: Vec::new(),
+                money: Vec::new(),
             })
             .await
             .map_err(refused(model, page))?;

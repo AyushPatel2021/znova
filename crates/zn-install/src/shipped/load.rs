@@ -547,6 +547,7 @@ impl<'a> Load<'a> {
                     computed: Vec::new(),
                     rows: values,
                     returning: vec![ident("id")?],
+                    money: Vec::new(),
                 },
                 &fills,
             )
@@ -669,6 +670,7 @@ impl<'a> Load<'a> {
                         .map(|id| vec![Some(Value::Int(source)), Some(Value::Int(id))])
                         .collect(),
                     returning: vec![],
+                    money: Vec::new(),
                 })
                 .await
                 .map_err(refused(model, keys.to_vec(), &step))?;
@@ -873,6 +875,7 @@ impl<'a> Load<'a> {
                     rows: vec![(id, vals)],
                     filter: Cond::True,
                     old: Vec::new(),
+                    money: Vec::new(),
                 },
                 &fills,
             )

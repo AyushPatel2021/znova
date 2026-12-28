@@ -540,6 +540,7 @@ fn hash_function() -> Result<Function, AuditError> {
         security: Security::Invoker,
         execute: vec![],
         public: true,
+        parallel_safe: false,
     })?)
 }
 
@@ -562,6 +563,7 @@ fn append_function(
         },
         execute: vec![app_role.clone()],
         public: false,
+        parallel_safe: false,
     })?)
 }
 

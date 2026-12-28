@@ -198,6 +198,7 @@ pub async fn insert(tx: &Tx, rows: Vec<New>) -> Result<(), InstallError> {
             })
             .collect(),
         returning: vec![],
+        money: Vec::new(),
     })
     .await
     .map(drop)
@@ -236,6 +237,7 @@ pub async fn shipped_again(
         )],
         filter: Cond::True,
         old: Vec::new(),
+        money: Vec::new(),
     })
     .await
     .map(drop)
@@ -260,6 +262,7 @@ pub async fn retire(tx: &Tx, ids: &[i64]) -> Result<(), InstallError> {
         rows: ids.iter().map(|&id| (id, vec![at.clone()])).collect(),
         filter: Cond::True,
         old: Vec::new(),
+        money: Vec::new(),
     })
     .await
     .map(drop)

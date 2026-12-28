@@ -163,6 +163,7 @@ async fn edit_one(db: &Db, target: &Target, id: i64) -> std::result::Result<(), 
         rows: vec![(id, vec![Some(Value::Text(format!("edited {id}")))])],
         filter: Cond::True,
         old: Vec::new(),
+        money: Vec::new(),
     })
     .await?;
     tx.commit().await

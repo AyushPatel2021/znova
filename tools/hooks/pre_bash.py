@@ -91,7 +91,8 @@ READ_SETTING = re.compile(r"git\s+config(?:\s+get)?(?:\s+--(?:show-origin|show-s
 # A heredoc's body is data (a commit message given with -F -), like quoted text, unless a shell reads it.
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n(.*?)\n\s*\2[ \t]*(?=\n|$)", re.S)
 # A shell or eval reads the heredoc: it is the command before `<<`, or a pipe on the same line leads to one.
-SHELL_HEREDOC = re.compile(r"\b(?:ba|z|da)?sh\b[^\n|;&]*$|\beval\b[^\n|;&]*$")
+# The shell is a whole word, maybe path-prefixed (`bash`, `/bin/sh`), never a file name ending in `.sh`.
+SHELL_HEREDOC = re.compile(r"(?:^|[\s;&|(])(?:\S*/)?(?:ba|z|da)?sh(?=\s|$)[^\n|;&]*$|\beval\b[^\n|;&]*$")
 SHELL_PIPE = re.compile(r"\|\s*(?:\S*/)?(?:(?:ba|z|da)?sh|eval|xargs)\b")
 
 
@@ -666,16 +667,63 @@ def broken_gh_self_test() -> None:
 
 # A test run piped into something that stops reading: `cargo test | head -N` ends the run at line N and the pipeline
 # exits 0 (its last command's status), so a failure after that line reads as a pass. `grep -q` and `grep -m` (and
-# `rg -q`, `rg -m`) stop early the same way; a plain `grep`, `tail` or a file read the whole run. Judged per pipeline (`|` and `|&` join;
-# `;`, `&&`, `||` and newlines split) on the command with quoted text blanked.
-TEST_RUN = re.compile(r"(?:^|[\s;&|(])(?:(?:\S*/)?cargo\s+(?:\+\S+\s+)?(?:test|nextest|t)"
+# `rg -q`, `rg -m`) stop early the same way; a plain `grep`, `tail` or a file read the whole run. Judged per pipeline
+# (`|` and `|&` join, also across a line break after the pipe; `;`, `&&`, `||` and other line breaks split) on the
+# command with quoted text blanked. A subshell or brace group piped on is one stage, at any depth: `{ cargo test; } |
+# head`, `( ( cargo test ); ls ) | head`. Cargo's global options may stand before the subcommand (`cargo -q test`,
+# `cargo --locked test`, `cargo -C dir -j 2 test`). Known limits (this is not a shell parser; CI is the backstop): an
+# `if`, `for` or `while` body piped on is not one stage, a brace expansion (`a{b,c}`) hides the group around it, and
+# `( cargo test > f; grep -q ok f ) | head` is refused although the run goes to a file.
+# An option that takes a value takes the next word, even one spelled like a subcommand (`cargo -C test build`).
+CARGO_OPTIONS = (r"(?:(?:(?:-[CZj]|--(?:color|config|jobs))\s+[^\s|;&()]+"
+                 r"|-(?!(?:[CZj]|-(?:color|config|jobs))\s)[^\s|;&()]+)\s+)*")
+TEST_RUN = re.compile(r"(?:^|[\s;&|(])(?:(?:\S*/)?cargo\s+(?:\+\S+\s+)?" + CARGO_OPTIONS + r"(?:test|nextest|t)"
                       r"|pnpm\s+(?:-\S+\s+(?:\S+\s+)?)*(?:run\s+)?test"
                       r"|npm\s+(?:run\s+)?test|node\s+(?:\S+\s+)*--test)(?:\s|$|\))")
 STOPS_READING = re.compile(r"^\s*(?:\S*/)?(?:head(?:\s|$)|(?:[ef]?grep|rg)\b.*\s(?:-[a-zA-Z]*[qm]"
                            r"|--(?:quiet|silent|max-count)\b))")
 
 
+# An innermost bracket pair: a subshell `( )`, a brace group `{ }`, or `$( )` / `${ }`, which stay as written.
+INNER_GROUP = re.compile(r"(?<!\w)(\$?)\(([^(){}]*)\)|(\$)\{([^(){}]*)\}|(?<![\w$])\{(\s[^(){}]*)\}")
+GROUP_MARK = re.compile("\x00(\\d+)\x00")
+PIPED_ON = re.compile(r"\s*\|(?!\|)")
+SEPARATORS = re.compile(r"&&|\|\||;|\n")
+
+
+def ungroup(text: str) -> str:
+    """`text` without its subshell and brace group brackets: every innermost group becomes a marker until none is
+    left, then each group piped on (or inside one) is read as one stage, its separators as spaces."""
+    groups: list[tuple[str, str, str]] = []
+
+    def mark(g: re.Match[str]) -> str:
+        if g[2] is not None:
+            groups.append(("$(", g[2], ")") if g[1] else ("", g[2], ""))
+        elif g[4] is not None:
+            groups.append(("${", g[4], "}"))
+        else:
+            groups.append(("", g[5], ""))
+        return f"\x00{len(groups) - 1}\x00"
+
+    while (marked := INNER_GROUP.sub(mark, text)) != text:
+        text = marked
+
+    def expand(part: str) -> str:
+        """`part` with its markers replaced, inner ones first; a group piped on flattens all it holds."""
+        def one(m: re.Match[str]) -> str:
+            opening, body, closing = groups[int(m[1])]
+            body = expand(body)
+            if opening:
+                return opening + body + closing
+            return " " + (SEPARATORS.sub(" ", body) if PIPED_ON.match(part, m.end()) else body) + " "
+        return GROUP_MARK.sub(one, part)
+
+    return expand(text)
+
+
 def cut_run_reason(text: str) -> str | None:
+    text = re.sub(r"(\|&?)[ \t]*\n\s*", r"\1 ", text)
+    text = ungroup(text)
     for pipeline in re.split(r"&&|\|\||;|\n", text):
         stages = re.split(r"\|&?", pipeline)
         for i, stage in enumerate(stages[:-1]):
@@ -695,13 +743,35 @@ def cut_run_self_test() -> None:
                "flock /tmp/l cargo test -p x | grep --quiet ok", "cargo t -p x | head", "cargo t | head -3",
                "~/.cargo/bin/cargo test | head", "/usr/bin/cargo +stable test | head", "(cargo test) | head",
                "(cargo test -p x 2>&1) | grep -q ok", 'out="$(cargo test | head)"', "x=$(cargo test -p y | head -1)",
-               "cargo test | rg -q ok", "cargo test | rg -m1 FAILED", "cargo test | rg --quiet ok"]
+               "cargo test | rg -q ok", "cargo test | rg -m1 FAILED", "cargo test | rg --quiet ok",
+               # Cargo's global options before the subcommand, a pipe that ends a line, a group piped on.
+               "cargo -q test | head", "cargo --locked test -p x | head", "cargo -j 2 test | head",
+               "cargo -C crates/x --color always test | head", "cargo -Zunstable-options test | grep -q ok",
+               "cargo --config net.offline=true t | head", "cargo test |\n  head -5", "cargo test 2>&1 |\nhead",
+               "{ cargo test; } | head", "{ cargo test -p x; git log; } | grep -q ok", "( cargo test; ls ) | head",
+               "{ ( cargo test ); } | head", "cargo nextest run | head", "cargo -q nextest run | head",
+               "cargo test | fgrep -q ok", "cargo test | fgrep -m 1 ok", "pnpm test |\n  grep --quiet ok",
+               # Groups at any depth, and a shell's heredoc (a path-prefixed shell too) read as commands.
+               "( ( cargo test; ls ) ) | head", "( ( cargo test ); ls ) | head", "{ { cargo test; }; ls; } | head",
+               "( x=$(ls); cargo test ) | head", "( { cargo test; } | head )",
+               "bash <<'EOF'\ngit add -A\nEOF", "/bin/bash <<'EOF'\ncargo test | head\nEOF"]
     allowed = ["cargo test -p zn-cli 2>&1 | grep -E 'test result|FAILED'", "cargo test | tail -30",
                "cargo test > /tmp/t.log 2>&1; head -5 /tmp/t.log", "cargo build | head", "pnpm typecheck | head",
                "cargo test; ls | head", "git log | head -3", "cargo test -p x | grep -c ok",
                "echo 'cargo test | head'", "cargo test -p x && git log | grep -q fix", "cargo tree | head",
                "cargo test | rg 'test result'", "cargo test | rg -c ok", 'x="$(cargo build | head)"',
-               "(cargo test) > /tmp/t.log", "my-cargo test | head"]
+               "(cargo test) > /tmp/t.log", "my-cargo test | head", "cargo -q build | head",
+               "cargo --locked tree | head", "cargo test || git log | head", "cargo test -p x || echo failed | head -1",
+               "cargo test |\n  tail -5", "cargo test\ngit log | head", "{ cargo test; } > /tmp/t.log; head /tmp/t.log",
+               "{ cargo build; } | head", "echo ${HOME} | head", "x=$(cargo test; ls) ; echo | head",
+               "cargo nextest run | tail", "cargo test | fgrep ok", "( cargo test ) && git log | head",
+               "( cargo test && git log | grep -q fix )", "{ cargo test; git log | head; }",
+               "( ( cargo test ) ) > /tmp/t.log; head /tmp/t.log",
+               "( cargo test; git log | head ) || echo failed", "f() { cargo test; }; f > /tmp/t.log",
+               # A script written with a quoted delimiter is data, even when its file name ends in `.sh`.
+               "cat > /tmp/s.sh <<'EOF'\ncargo test | head\ngit add -A\nEOF", "tee run.sh <<'EOF'\ngit add -A\nEOF",
+               # A value-taking cargo option takes its value, even one spelled like a subcommand.
+               "cargo -C test build | head", "cargo --color test build | head", "cargo -j t build | head"]
     for cmd in refused:
         assert verdict(cmd), f"should block: {cmd}"
     for cmd in allowed:
@@ -715,11 +785,13 @@ def cut_run_self_test() -> None:
 # made absolute and normalised, with the worktree's folder (`git rev-parse --show-toplevel` of `cwd`) as one of its
 # path parts (`<worktree>/target`, `/tmp/g348b/target`). A relative or `$PWD`-based value with a `..` part can leave
 # the worktree, so it is refused; any other path is the same from every worktree and is refused, and so is one written
-# with another variable unless the worktree's folder is one of its parts (it cannot be resolved here).
+# with another variable unless the worktree's folder is one of its parts (it cannot be resolved here). An unquoted value
+# reads through a `$(...)`; after the `$PWD` or `$(pwd)` part no other `$` or bracket may follow, and a relative value
+# holds no command substitution (`$(pwd)/t$(cd /; pwd)`, `t$(echo /../x)` and `` `pwd`/t `` are refused).
 TARGET_DIR = re.compile(r"(?:(?<![\w-])CARGO(?:_BUILD)?_TARGET_DIR=|(?<![\w-])--target-dir(?:=|\s+))"
-                        r"(?:\"((?:\\.|[^\"\\])*)\"|'([^']*)'|([^\s;&|()]*))")
+                        r"(?:\"((?:\\.|[^\"\\])*)\"|'([^']*)'|((?:\$\([^()]*\)|[^\s;&|()])*))")
 # cargo's `--config KEY=VALUE`, whose value is TOML: `--config build.target-dir=/t`, `--config 'build.target-dir="/t"'`.
-CONFIG_ARG = re.compile(r"(?<![\w-])--config(?:=|\s+)(?:\"((?:\\.|[^\"\\])*)\"|'([^']*)'|([^\s;&|()]*))")
+CONFIG_ARG = re.compile(r"(?<![\w-])--config(?:=|\s+)(?:\"((?:\\.|[^\"\\])*)\"|'([^']*)'|((?:\$\([^()]*\)|[^\s;&|()])*))")
 CONFIG_TARGET_DIR = re.compile(r"\s*build\s*\.\s*target-dir\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|(\S*))\s*")
 
 
@@ -756,7 +828,8 @@ def target_dir_reason(command: str, cwd: str | None) -> str | None:
             continue
         pwd = re.match(r"\$(?:\{PWD\}|PWD(?![\w])|\(pwd\))", value)
         if pwd or not value.startswith(("/", "~", "$")):
-            if ".." not in re.split(r"/+", value[pwd.end() if pwd else 0:]):
+            rest = value[pwd.end() if pwd else 0:]
+            if ".." not in re.split(r"/+", rest) and not re.search(r"[$()`]" if pwd else r"\$\(|`", rest):
                 continue  # inside the directory the command runs in
         elif worktree_root(cwd).name in Path(os.path.normpath(os.path.expanduser(value))).parts:
             continue
@@ -783,7 +856,11 @@ def target_dir_self_test() -> None:
                    "CARGO_TARGET_DIR=$TMPDIR/wt-g348b-target cargo build",
                    # `..` leaves the worktree, relative, `$PWD`-based or absolute.
                    "CARGO_TARGET_DIR=../../shared cargo build", "CARGO_TARGET_DIR=$PWD/../../shared cargo build",
-                   "cargo build --target-dir t/../../x", f"CARGO_TARGET_DIR={here}/../shared cargo build",
+                   "cargo build --target-dir t/../../x", "CARGO_TARGET_DIR=$(pwd)/../x cargo build",
+                   "CARGO_TARGET_DIR=$(dirname $PWD)/t cargo build", "CARGO_TARGET_DIR=$(pwd)/t$(cd /; pwd) cargo t",
+                   "CARGO_TARGET_DIR=$(pwd)$(echo /../x) cargo build", 'CARGO_TARGET_DIR="$(pwd)$(echo /x)" cargo t',
+                   "CARGO_TARGET_DIR=$PWD/t$HOME cargo build", "CARGO_TARGET_DIR=t$(echo /../x) cargo build",
+                   "CARGO_TARGET_DIR=`pwd`/t cargo build", f"CARGO_TARGET_DIR={here}/../shared cargo build",
                    # The other spellings: cargo's build.target-dir setting.
                    "CARGO_BUILD_TARGET_DIR=/tmp/t cargo build", "export CARGO_BUILD_TARGET_DIR=/tmp/t",
                    "cargo --config build.target-dir=/tmp/t build", "cargo --config=build.target-dir=/tmp/t build",
@@ -799,7 +876,9 @@ def target_dir_self_test() -> None:
                    "cargo build --target-dir ./t", f"cargo test --target-dir={here}", f"CARGO_TARGET_DIR={here}/. cargo t",
                    f"CARGO_BUILD_TARGET_DIR={here}/t cargo build", f"cargo --config build.target-dir={here}/t build",
                    """cargo --config 'build.target-dir="t"' test""", "cargo --config net.offline=true build",
-                   "echo '--config build.target-dir=/tmp/t'",
+                   "echo '--config build.target-dir=/tmp/t'", "CARGO_TARGET_DIR=$(pwd)/target cargo build",
+                   "cargo build --target-dir $(pwd)/t", 'CARGO_TARGET_DIR="$(pwd)/t" cargo test',
+                   "cargo --config build.target-dir=$(pwd)/t build", "CARGO_TARGET_DIR=target-$USER cargo build",
                    f'bash -c "CARGO_TARGET_DIR={here}/target cargo build"',
                    f"bash <<EOF\nCARGO_TARGET_DIR={here}/target cargo build\nEOF"]
         for cmd in refused:
