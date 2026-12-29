@@ -33,6 +33,7 @@ pub mod cascade;
 pub mod error;
 pub mod fit;
 pub mod hold;
+pub mod money;
 pub mod pages;
 pub mod recompute;
 pub mod record;

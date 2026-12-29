@@ -42,6 +42,14 @@ pub enum LogicFault {
         target: String,
         checked: Vec<crate::effects::Checked>,
     },
+    /// A computed money value of `model` did not fit its currency (`error` a [`DbError::Money`]:
+    /// `ZN-S361`, `ZN-S365` or `ZN-S363`, docs/decisions.md 7.20 part 4); `field` the field its
+    /// index names. Nothing was written.
+    Money {
+        model: String,
+        field: Option<String>,
+        error: DbError,
+    },
     /// A settle of an outside write (a request, an action, a schedule: [`crate::Effects::meets_jobs`])
     /// met a row of `model` whose computed values or constraint a delete job in
     /// `zn_sql::cascade::PHASE` relies on (`zn_cascade_value`; docs/decisions.md 2.2, part 3b; the
@@ -80,6 +88,11 @@ impl fmt::Display for LogicFault {
                 f,
                 "{model}: a computed reference would point at a record of {target} that is being deleted"
             ),
+            Self::Money {
+                model,
+                field,
+                error,
+            } => write!(f, "{model}.{}: {error}", field.as_deref().unwrap_or("?")),
             Self::Relied { model, .. } => {
                 write!(f, "a delete job relies on a value of {model}")
             }

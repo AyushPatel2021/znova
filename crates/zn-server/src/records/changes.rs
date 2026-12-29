@@ -237,6 +237,11 @@ pub fn read_at<'a>(
 /// A failed write as an answer: constraint violations point at the values that caused them.
 #[must_use]
 pub fn db_error(e: &DbError, model: &Model, deleting: bool) -> ApiError {
+    // A money refusal names the field its index points at (docs/decisions.md 7.20 part 4).
+    if let DbError::Money { at, .. } = e {
+        let field = at.and_then(|at| zn_engine::money::fitted(model, at));
+        return ApiError::money(e, field.map(|f| format!("/values/{}", escape(&f.name))));
+    }
     let conflict = |c, m: String| ApiError::new(StatusCode::CONFLICT, c, m);
     match e.sqlstate() {
         Some("23505") => {

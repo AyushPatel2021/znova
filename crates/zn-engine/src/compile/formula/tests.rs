@@ -300,3 +300,149 @@ fn compiling_stops_at_the_node_limit() {
         serde_json::json!({"op": "mul", "args": [factors(42), {"value": "1"}], "scale": 2});
     assert!(half(scaled).is_ok());
 }
+
+// ── Money (docs/decisions.md 7.20 part 5, MO2b) ──
+
+/// The fixture registry with `formula` as the formula of `calc:record.<field>`, and without the
+/// currency capability when `capability` is false.
+fn with_formula(field: &str, formula: serde_json::Value, capability: bool) -> Registry {
+    let mut json: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/formulas.json")).unwrap();
+    let models = json["models"].as_array_mut().unwrap();
+    let record = &mut models[0]["fields"];
+    let target = record
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|f| f["name"] == field)
+        .unwrap();
+    target["compute"]["formula"] = formula;
+    if !capability {
+        for m in models.iter_mut() {
+            if let Some(caps) = m.get_mut("capabilities").and_then(|c| c.as_object_mut()) {
+                caps.remove("currency");
+            }
+        }
+    }
+    let manifest: Manifest = serde_json::from_value(json).unwrap();
+    crate::check::run(&[manifest], &Catalog::default()).0
+}
+
+fn currency_table(reg: &Registry) -> CurrencyTable {
+    CurrencyTable {
+        table: model(reg, "calc:currency").table.clone(),
+        decimals: column(reg, "calc:currency", "x", "decimals").column,
+    }
+}
+
+fn charges(reg: &Registry, owner: Option<Col>) -> Expr {
+    Expr::Sum(Box::new(Sum {
+        rows: Rows::Children {
+            from: table(reg, "calc:line", "f1"),
+            inverse: column(reg, "calc:line", "f1", "record").column,
+        },
+        of: Expr::col(column(reg, "calc:line", "f1", "charge")),
+        mix: Some(Mix {
+            term: column(reg, "calc:line", "f1", "currency").column,
+            owner,
+        }),
+    }))
+}
+
+#[test]
+fn a_money_formula_cutting_to_its_currency_reads_the_record_decimals_once() {
+    let sum = serde_json::json!({"op": "sum", "path": "lines", "of": {"field": "charge"}});
+    let cut =
+        serde_json::json!({"op": "round", "args": [sum], "scale": "currency", "mode": "half_even"});
+    let reg = with_formula("total", cut.clone(), true);
+    let r = "calc:record";
+    let owner = column(&reg, r, "t0", "currency");
+    assert_eq!(
+        compile(&reg, r, "total").unwrap(),
+        Expr::Money(Box::new(Money {
+            currency: owner.clone(),
+            table: currency_table(&reg),
+            value: Expr::Round {
+                arg: Box::new(charges(&reg, Some(owner))),
+                scale: Scale::Currency,
+                mode: R::HalfEven,
+            },
+        }))
+    );
+    // No model holds currencies: internal (`zn check` refuses the money field, ZN-E473).
+    let reg = with_formula("total", cut, false);
+    assert_eq!(codes(compile(&reg, r, "total")), [code::INTERNAL]);
+}
+
+#[test]
+fn a_sum_of_children_money_is_checked_against_what_it_adds_into() {
+    let r = "calc:record";
+    let sum = serde_json::json!({"op": "sum", "path": "lines", "of": {"field": "charge"}});
+    // Into money without a currency cut: the mix against the record's currency, no money hop.
+    let reg = with_formula("total", sum.clone(), true);
+    let owner = column(&reg, r, "t0", "currency");
+    assert_eq!(
+        compile(&reg, r, "total").unwrap(),
+        charges(&reg, Some(owner))
+    );
+    // Into a decimal: the rows in one currency.
+    let reg = with_formula("half", sum.clone(), true);
+    assert_eq!(compile(&reg, r, "half").unwrap(), charges(&reg, None));
+    // A term of decimals only: no check.
+    let plain = serde_json::json!({"op": "sum", "path": "lines", "of": {"field": "amount"}});
+    let reg = with_formula("half", plain, true);
+    let Expr::Sum(s) = compile(&reg, r, "half").unwrap() else {
+        panic!("a sum");
+    };
+    assert_eq!(s.mix, None);
+    // A term mixing money with a decimal still reads money; into an int, no check at all.
+    let scaled = serde_json::json!({"op": "sum", "path": "lines", "of":
+        {"op": "mul", "args": [{"field": "weight"}, {"field": "charge"}], "scale": 2}});
+    let reg = with_formula("half", scaled, true);
+    let Expr::Sum(s) = compile(&reg, r, "half").unwrap() else {
+        panic!("a sum");
+    };
+    assert_eq!(
+        s.mix.map(|m| (m.term, m.owner)),
+        Some((column(&reg, "calc:line", "f1", "currency").column, None))
+    );
+}
+
+#[test]
+fn an_inlined_money_formula_wraps_its_own_currency() {
+    // `half` reads `total`, a money formula cutting `fee` to the currency, made virtual here: the
+    // inlined formula brings its own money hop. Stored, `total` is a column and nothing wraps.
+    let r = "calc:record";
+    let reg_half = {
+        let mut json: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/formulas.json")).unwrap();
+        let fields = json["models"][0]["fields"].as_array_mut().unwrap();
+        let total = fields.iter_mut().find(|f| f["name"] == "total").unwrap();
+        total["compute"]["formula"] =
+            serde_json::json!({"op": "round", "args": [{"field": "fee"}], "scale": "currency"});
+        total["compute"]["store"] = serde_json::json!(false);
+        let half = fields.iter_mut().find(|f| f["name"] == "half").unwrap();
+        half["compute"]["formula"] = serde_json::json!({"field": "total"});
+        let manifest: Manifest = serde_json::from_value(json).unwrap();
+        crate::check::run(&[manifest], &Catalog::default()).0
+    };
+    let owner = column(&reg_half, r, "t0", "currency");
+    assert_eq!(
+        compile(&reg_half, r, "half").unwrap(),
+        Expr::Money(Box::new(Money {
+            currency: owner,
+            table: currency_table(&reg_half),
+            value: Expr::Round {
+                arg: Box::new(Expr::col(column(&reg_half, r, "t0", "fee"))),
+                scale: Scale::Currency,
+                mode: R::HalfUp,
+            },
+        }))
+    );
+    // Stored, it is a column of the row: read as written.
+    let reg = with_half(Some(serde_json::json!({"field": "total"})));
+    assert_eq!(
+        compile(&reg, r, "half").unwrap(),
+        Expr::col(column(&reg, r, "t0", "total"))
+    );
+}

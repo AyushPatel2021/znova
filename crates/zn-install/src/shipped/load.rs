@@ -20,6 +20,7 @@ use std::time::SystemTime;
 use serde_json::{Map, Value as Json, json};
 use zn_engine::compile::ROOT_ALIAS;
 use zn_engine::manifest::{Constraint, FieldKind};
+use zn_engine::money::Write;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Storage};
 use zn_logic::{Broken, Change, Create, Effects, Halving, LogicFault, NewRow, prepare, values};
@@ -140,7 +141,10 @@ fn first_ints(rows: &[Vec<Option<Value>>]) -> Vec<i64> {
 fn refused(model: &Model, keys: Vec<String>, step: &str) -> impl FnOnce(DbError) -> InstallError {
     let (model, step) = (model.id.clone(), step.to_owned());
     move |error| {
-        if error.sqlstate().is_some_and(|s| s.starts_with("23")) {
+        // Money that does not fit its currency is refused data too (7.20 part 4).
+        if error.sqlstate().is_some_and(|s| s.starts_with("23"))
+            || matches!(error, DbError::Money { .. })
+        {
             InstallError::DataRefused { model, keys, error }
         } else {
             InstallError::Db { step, error }
@@ -536,6 +540,8 @@ impl<'a> Load<'a> {
             })
             .collect();
         let keys: Vec<String> = created.iter().map(|(r, _)| r.key.clone()).collect();
+        let sent = values.iter().map(Vec::as_slice);
+        let money = shipped_money(self.c.registry, model, &columns, sent, Write::Insert)?;
         let step = format!("creating the shipped {} records", model.id);
         let inserted = self
             .tx
@@ -548,7 +554,7 @@ impl<'a> Load<'a> {
                     computed: Vec::new(),
                     rows: values,
                     returning: vec![ident("id")?],
-                    money: Vec::new(),
+                    money,
                 },
                 &fills,
             )
@@ -834,6 +840,7 @@ impl<'a> Load<'a> {
             .await?;
         let numbers = current.get(1 + columns.len()..).unwrap_or_default();
         self.report.kept += keep_series(&mut writes, &moved, numbers);
+        self.report.kept += keep_decimals(self.c.registry, model, &record.key, &mut writes);
         if writes.is_empty() && links.is_empty() {
             return Ok(waits);
         }
@@ -845,25 +852,15 @@ impl<'a> Load<'a> {
             .note(model.handle(), &[id], &change)
             .await
             .map_err(limited(self.module))?;
-        let mut cols = Vec::with_capacity(writes.len() + 3);
-        let mut vals = Vec::with_capacity(writes.len() + 3);
-        for (field, v) in &writes {
-            if let Some(c) = field.column() {
-                cols.push(c.clone());
-                vals.push(v.clone());
-            }
-        }
-        cols.extend([
-            ident("version")?,
-            ident("updated_at")?,
-            ident("updated_by")?,
-        ]);
-        vals.extend([
-            Some(Value::Int(version + 1)),
-            Some(Value::Timestamp(now()?)),
-            None,
-        ]);
+        let (cols, vals) = written_row(&writes, version)?;
         let keys = vec![record.key.clone()];
+        let money = shipped_money(
+            self.c.registry,
+            model,
+            &cols,
+            [vals.as_slice()],
+            Write::Update,
+        )?;
         let step = format!("updating the shipped {} records", model.id);
         let fills = note_updated(&mut self.numbering, model, id, (&cols, &vals))?;
         self.tx
@@ -876,7 +873,7 @@ impl<'a> Load<'a> {
                     rows: vec![(id, vals)],
                     filter: Cond::True,
                     old: Vec::new(),
-                    money: Vec::new(),
+                    money,
                 },
                 &fills,
             )
@@ -1276,4 +1273,89 @@ impl Load<'_> {
         }
         Ok(())
     }
+}
+
+// ── Shipped money | docs/decisions.md 7.20 part 4 ──
+
+/// The money fits of a shipped write of `columns` (`rows` in their order): refused before any
+/// statement when a currency's decimals fall outside 0 to 18 (`ZN-H872`), like any shipped value
+/// that breaks its checks.
+fn shipped_money<'r>(
+    reg: &zn_engine::registry::Registry,
+    model: &Model,
+    columns: &[Ident],
+    rows: impl IntoIterator<Item = &'r [Option<Value>]>,
+    write: Write,
+) -> Result<Vec<zn_sql::query::Fit>, InstallError> {
+    if let Some(field) = rows
+        .into_iter()
+        .find_map(|row| zn_engine::money::decimals_outside(reg, model, columns, row))
+    {
+        return Err(InstallError::Data(vec![format!(
+            "ZN-H872: {}.{} keeps decimals outside 0 to 18",
+            model.id, field.name
+        )]));
+    }
+    zn_engine::money::fits(reg, model, columns, write).map_err(|e| InstallError::Value {
+        model: model.id.clone(),
+        field: String::new(),
+        message: format!(
+            "{}: the amounts cannot be fitted to their currency",
+            e.code()
+        ),
+    })
+}
+
+/// Leaves out of `writes` the decimals of an existing currency record (key `key`), logged as
+/// `ZN-H877`: changing them would re-cut every stored amount, which only the currency change job
+/// does, so the tenant's value stays as it is. The number of fields kept (0 or 1).
+fn keep_decimals(
+    reg: &zn_engine::registry::Registry,
+    model: &Model,
+    key: &str,
+    writes: &mut Vec<(&Field, Option<Value>)>,
+) -> u64 {
+    let Some(currency) = reg.currency().filter(|c| c.model == model.handle()) else {
+        return 0;
+    };
+    let before = writes.len();
+    writes.retain(|(f, _)| f.name != currency.decimals);
+    if writes.len() == before {
+        return 0;
+    }
+    tracing::warn!(
+        code = "ZN-H877",
+        model = %model.id,
+        key,
+        field = %currency.decimals,
+        "shipped data changes the decimals of an existing currency; the record keeps its own"
+    );
+    1
+}
+
+/// The columns and values of a shipped update writing `writes` to a record at `version`: the
+/// written column fields, then the next version, the time and no updating user.
+fn written_row(
+    writes: &[(&Field, Option<Value>)],
+    version: i64,
+) -> Result<(Vec<Ident>, Vec<Option<Value>>), InstallError> {
+    let mut cols = Vec::with_capacity(writes.len() + 3);
+    let mut vals = Vec::with_capacity(writes.len() + 3);
+    for (field, v) in writes {
+        if let Some(c) = field.column() {
+            cols.push(c.clone());
+            vals.push(v.clone());
+        }
+    }
+    cols.extend([
+        ident("version")?,
+        ident("updated_at")?,
+        ident("updated_by")?,
+    ]);
+    vals.extend([
+        Some(Value::Int(version + 1)),
+        Some(Value::Timestamp(now()?)),
+        None,
+    ]);
+    Ok((cols, vals))
 }
