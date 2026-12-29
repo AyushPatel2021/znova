@@ -1009,7 +1009,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   points at them; `sequence` numbers a record. `pii` stays: it keeps the argument out of logs. The host validates the caller's arguments before the call with the same validators as a
   record write and the JSON encoding of section 2.1 (an unknown name, a missing required one or a
   wrong value answers like an invalid write; a `ref` argument the caller cannot read answers not
-  found), fills omitted ones with their default or `null`, and passes them as `params.args`; the HTTP
+  found, at its own pointer and exactly as a missing one; every `ref` argument is read in one statement
+  after all values are checked, a branch per target model with its ids as one array and the currency
+  arguments' decimals composed in (`zn_sql::query::Listed`, #955), so the read never grows with the
+  arguments, and its size is fixed by the declared params, which a request cannot add to), fills omitted ones with their default or `null`, and passes them as `params.args`; the HTTP
   action endpoint takes them as `args` in the request body. `ai: confirm` shows them in the proposal,
   and `pii` arguments are kept out of logs like `pii` fields. Reason: actions such as cancelling with a
   reason or moving to a date need input the records do not hold; reusing the field kinds gives one
@@ -23609,7 +23612,7 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   no money and keep none. The server answers `ZN-S361` as `422 ZN-H870` at `/values/<field>`, `ZN-S362` as `409
   ZN-H871`, `ZN-S365` as `422 ZN-H411` and `ZN-S363`/`ZN-S360` as `500`; a stored compute's refusal is
   `LogicFault::Money` with its field. An action's money argument is fitted in Rust (`zn_logic::money::fit`, the
-  `fit` vectors) to the decimals its currency argument's readable statement reads as one more column: a currency
+  `fit` vectors) to the decimals the arguments' one readable statement reads as one more column (#955): a currency
   argument is a `ref` argument, so an unreadable one answers exactly like a missing one (`404 ZN-H406` at
   `/args/<name>`, before any decimals are seen), a digit past them `422 ZN-H870` at `/args/<name>`, no decimals
   `422 ZN-H411`. Shipped data drops a shipment's decimals for an existing currency (`ZN-H877`, logged, counted as

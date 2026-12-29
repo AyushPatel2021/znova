@@ -6,7 +6,8 @@ use std::collections::HashSet;
 use axum::http::StatusCode;
 use zn_engine::manifest::FieldKind;
 use zn_engine::registry::{Field, ModelRef, Operation};
-use zn_sql::query::{Cond, Select, Value};
+use zn_sql::Ident;
+use zn_sql::query::{Cond, Listed, ListedTable, Select, Value};
 
 use super::{id_in, related_scope, root, sys};
 use crate::caller::Caller;
@@ -120,50 +121,117 @@ pub async fn check(state: &AppState, caller: &Caller, refs: &[&Refs<'_>]) -> Res
     Ok(())
 }
 
-/// The decimals of currency `id` when the caller may read it, through [`readable`]'s one statement
-/// with the decimals column as one more column (docs/decisions.md 7.20 part 4, an action's money
-/// argument): `None` when the record is missing or unreadable, so the caller answers exactly as for
-/// any reference out of reach and no decimals are seen; `Some(None)` for a readable row whose
-/// decimals are empty. It reads the declared decimals column, equal to the effective decimals until
-/// the decimals change (#432), which must read them through `zn_sql::money::decimals`.
+// ── Action arguments: every `ref` argument in one statement (rule 17, #955) ──
+
+/// One `ref` value [`listed`] checks: its target model, the id it names, and whether the row's
+/// currency decimals are read with it (an action's currency argument, docs/decisions.md 7.20
+/// part 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Named {
+    pub target: ModelRef,
+    pub id: i64,
+    pub decimals: bool,
+}
+
+/// For each of `named`, in order: `None` when its record is missing or the caller cannot read it,
+/// so the caller answers both alike and no decimals are seen; else `Some` of the row's decimals
+/// when asked for (`None` when not asked for, or for a readable row whose decimals are empty). It
+/// reads the declared decimals column, equal to the effective decimals until the decimals change
+/// (#432), which must read them through `zn_sql::money::decimals`.
+///
+/// One statement for every value ([`zn_sql::Db::listed`]): a branch per target model under the
+/// caller's read scope, its ids bound as one array, the currency model's branch reading the decimals
+/// column too; none when no target is readable. The statement grows with the distinct target
+/// models, never with the values: an action's arguments are its declared params (the request
+/// names no other, `ZN-H407`), so its size is fixed by the manifest.
 ///
 /// # Errors
-/// Database errors; internal when the registry declares no currency.
-pub async fn readable_decimals(
+/// Database errors; internal when decimals are asked of a model that is not the registry's
+/// currency model (`zn check` refuses that, `ZN-E473`) or the registry declares no currency.
+pub async fn listed(
     state: &AppState,
     caller: &Caller,
-    id: i64,
-) -> Result<Option<Option<i64>>, ApiError> {
+    named: &[Named],
+) -> Result<Vec<Option<Option<i64>>>, ApiError> {
+    let reg = state.registry();
+    // Per target model, in first-seen order: its ids and whether its decimals are read; and the
+    // group of each value.
+    let mut groups: Vec<(ModelRef, Vec<i64>, bool)> = Vec::new();
+    let mut group_of = Vec::with_capacity(named.len());
+    for n in named {
+        if let Some(g) = groups.iter().position(|(m, _, _)| *m == n.target) {
+            groups[g].1.push(n.id);
+            groups[g].2 |= n.decimals;
+            group_of.push(g);
+        } else {
+            group_of.push(groups.len());
+            groups.push((n.target, vec![n.id], n.decimals));
+        }
+    }
+    let mut tables = Vec::with_capacity(groups.len());
+    // The table each group reads, `None` for a model the caller has no right on.
+    let mut table_of: Vec<Option<usize>> = Vec::with_capacity(groups.len());
+    for (target, mut ids, decimals) in groups {
+        let Some(scope) = related_scope(state, caller, target, Operation::Read)? else {
+            table_of.push(None);
+            continue;
+        };
+        let Some(m) = reg.get(target) else {
+            return Err(ApiError::internal("model handle from another registry"));
+        };
+        let number = if decimals {
+            Some(super::col(decimals_column(state, target)?)?)
+        } else {
+            None
+        };
+        ids.sort_unstable();
+        ids.dedup();
+        table_of.push(Some(tables.len()));
+        tables.push(ListedTable {
+            from: root(m)?,
+            filter: scope.rows,
+            ids,
+            number,
+        });
+    }
+    let rows = if tables.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .db()
+            .listed(&Listed {
+                tenant: caller.tenant(),
+                tables,
+            })
+            .await?
+    };
+    Ok(named
+        .iter()
+        .zip(group_of)
+        .map(|(n, g)| {
+            let table = table_of.get(g).copied().flatten()?;
+            rows.iter()
+                .find(|r| r.table == table && r.id == n.id)
+                .map(|r| if n.decimals { r.number } else { None })
+        })
+        .collect())
+}
+
+/// The decimals column of `target`, which must be the registry's currency model.
+fn decimals_column(state: &AppState, target: ModelRef) -> Result<&Ident, ApiError> {
     let reg = state.registry();
     let Some(currency) = reg.currency() else {
         return Err(ApiError::internal(
             "a money argument without the currency capability",
         ));
     };
-    let Some(m) = reg.get(currency.model) else {
-        return Err(ApiError::internal("model handle from another registry"));
-    };
-    let decimals = m
-        .field(&currency.decimals)
+    if currency.model != target {
+        return Err(ApiError::internal(
+            "a money argument's currency argument names another model than the currency model",
+        ));
+    }
+    reg.get(currency.model)
+        .and_then(|m| m.field(&currency.decimals))
         .and_then(Field::column)
-        .ok_or_else(|| ApiError::internal("the currency's decimals field has no column"))?;
-    let Some(scope) = related_scope(state, caller, currency.model, Operation::Read)? else {
-        return Ok(None);
-    };
-    let rows = state
-        .db()
-        .select(&Select {
-            tenant: caller.tenant(),
-            from: root(m)?,
-            columns: vec![sys("id")?, super::col(decimals)?],
-            filter: Cond::And(vec![scope.rows, id_in(sys("id")?, &[id])]),
-            order: vec![],
-            limit: None,
-            offset: None,
-        })
-        .await?;
-    Ok(rows
-        .iter()
-        .find(|r| int(r.first()) == Some(id))
-        .map(|r| int(r.get(1))))
+        .ok_or_else(|| ApiError::internal("the currency's decimals field has no column"))
 }

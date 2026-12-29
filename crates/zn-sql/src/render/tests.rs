@@ -780,3 +780,6 @@ mod money;
 
 // Appended: bulk inserts (docs/decisions.md 7.26 part 6).
 mod bulk;
+
+// Appended: the readable ones of listed ids of several tables (#955).
+mod listed;

@@ -2,6 +2,10 @@
 //! the declared params with the record write validators (values in the record API's JSON form), an
 //! omitted one given its default or `null`, and passed to the logic as `params.args` in logic's JSON
 //! form (2.1), every declared name present. A `ref` argument the caller cannot read answers not found.
+//!
+//! Round trips (rule 17): no statement without a `ref` argument; with any, one statement outside a
+//! transaction for all of them ([`links::listed`]: a branch per target model, the currency
+//! arguments' decimals composed in), whatever their number, sent after every value is checked.
 
 use axum::http::StatusCode;
 use serde_json::{Map, Value as Json};
@@ -57,7 +61,8 @@ pub async fn args(
         }));
     }
     let mut values: Vec<Option<Value>> = Vec::with_capacity(action.params.len());
-    let mut decimals: Vec<(&str, Option<i64>)> = Vec::new();
+    // Every `ref` argument given, with its pointer: read together after the loop (rule 17).
+    let mut refs: Vec<(&str, links::Named, String)> = Vec::new();
     for p in &action.params {
         let at = format!("/args/{}", escape(&p.name));
         let json = given
@@ -73,23 +78,23 @@ pub async fn args(
             )
             .at(at));
         }
-        if let (FieldKind::Ref { .. }, Some(Value::Int(id)), Some(target)) =
-            (&p.kind, &value, p.target)
-        {
-            if names_currency(action, &p.name) {
-                let Some(d) = links::readable_decimals(state, caller, *id).await? else {
-                    return Err(ApiError::no_record(*id).at(at));
-                };
-                decimals.push((&p.name, d));
-            } else if !links::readable(state, caller, target, &[*id])
-                .await?
-                .contains(id)
-            {
-                return Err(ApiError::no_record(*id).at(at));
-            }
+        if let (FieldKind::Ref { .. }, Some(Value::Int(id))) = (&p.kind, &value) {
+            let Some(target) = p.target else {
+                return Err(ApiError::internal(&format!(
+                    "argument {:?} has no target",
+                    p.name
+                )));
+            };
+            let named = links::Named {
+                target,
+                id: *id,
+                decimals: names_currency(action, &p.name),
+            };
+            refs.push((&p.name, named, at));
         }
         values.push(value);
     }
+    let decimals = readable(state, caller, refs).await?;
     let mut out = Map::new();
     for (p, value) in action.params.iter().zip(values) {
         let value = match (&p.kind, value) {
@@ -110,10 +115,39 @@ pub async fn args(
     Ok(Json::Object(out))
 }
 
+/// Checks every `ref` argument of `refs` (name, value, pointer) in one statement
+/// ([`links::listed`]): the first, in param order, naming a record the caller cannot read answers
+/// `404 ZN-H406` at its pointer, exactly as a missing one. The decimals of each currency argument,
+/// by its name.
+///
+/// # Errors
+/// `ZN-H406`; database errors.
+async fn readable<'a>(
+    state: &AppState,
+    caller: &Caller,
+    refs: Vec<(&'a str, links::Named, String)>,
+) -> Result<Vec<(&'a str, Option<i64>)>, ApiError> {
+    if refs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let named: Vec<links::Named> = refs.iter().map(|(_, n, _)| *n).collect();
+    let seen = links::listed(state, caller, &named).await?;
+    let mut decimals = Vec::new();
+    for ((name, n, at), seen) in refs.into_iter().zip(seen) {
+        let Some(d) = seen else {
+            return Err(ApiError::no_record(n.id).at(at));
+        };
+        if n.decimals {
+            decimals.push((name, d));
+        }
+    }
+    Ok(decimals)
+}
+
 // ── Money arguments | Refs #430 ──
 
-/// Whether a money argument of `action` names `param` as its currency, so its readable statement
-/// also reads the currency's decimals.
+/// Whether a money argument of `action` names `param` as its currency, so the arguments' readable
+/// statement also reads the currency's decimals.
 fn names_currency(action: &Action, param: &str) -> bool {
     action
         .params
