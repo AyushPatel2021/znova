@@ -1349,26 +1349,38 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       under autopilot). Only a later start or phase move of the same tenant looked at a dead queue job again, and
       only before the point of no return: a dead job in `checking` held the install's data half and the H446
       gate until then, and a refused job whose queue job died during its clean-up (or a breaker-refused one
-      whose queue job was dead) kept its work rows, so its records stayed frozen for good. `dead_refusal` gains
-      two parts: `e` locks the tenant's dead delete-job queue rows (over `zn_job__dead_kind__ix (tenant_id, kind,
-      id) WHERE state = 'dead'`, in id order, at most the lock cap, `FOR UPDATE OF g SKIP LOCKED`, so it never
-      waits) whose job (by the payload's `job`, written only by the start and `ri`) is `refused` or `done` and
-      still points at them, and `eq` makes them `ready` with their attempts restarted. Those jobs are disjoint
-      from `d`'s and their rows are not written, so the lock order holds; a refused job keeps its cursor and
-      code, so its clean-up resumes where it stood. Bound: the tenant's dead delete-job queue rows, a dead-letter
-      list purged after `ZN_JOBS_KEEP_DEAD_H`. No index or migration. The phase move and the start carry the
-      parts too (no statement more: one empty index range when nothing is dead), and the hourly sweep gains a
-      fifth part, `cascade` (`zn_jobs::SWEEP_CASCADE`, last), which sends them alone (`Tx::cascade_revisit`):
-      per tenant from each tenant's own schedule, under its fair share, never O(tenants) per request and no new
-      cross-tenant function (7.1 unchanged). Not the install's breaker (it runs only during installs, and an
+      whose queue job was dead) kept its work rows, so its records stayed frozen for good. The hourly sweep gains
+      a fifth part, `cascade` (`zn_jobs::SWEEP_CASCADE`, last; `Tx::cascade_revisit`, one statement): the dead
+      refusal's parts (`dead_refusal`, as the phase move and the start send them), then the revival of ended
+      jobs' dead queue jobs. `e` locks the tenant's dead delete-job queue rows (over `zn_job__dead_kind__ix
+      (tenant_id, kind, id) WHERE state = 'dead'`, in id order, at most the lock cap, `FOR UPDATE OF g SKIP
+      LOCKED`, so it never waits) not yet marked abandoned whose job (the payload's `job`, read only when it is
+      a whole number, so a malformed payload is never cast) is `refused` or `done` (`ENDED`) and still points
+      at them; `eq` makes `ready` those under the cap with their attempts restarted, and `ea` marks the others
+      abandoned. A revival is bounded with a backoff (rv948, rule 18): one revived `n` times (the payload's
+      `revivals`, counted by `eq`; no cursor or column change, no migration) is revived again only once it has
+      been dead for the sweep's period (`zn_jobs::SWEEP_PERIOD`, an hour) times 2^n, and at most
+      `ZN_CASCADE_REVIVALS` times (3, 0 to 10, else `ZN-H530`); past the cap it stays dead with `"abandoned":
+      true`, counted once (`zn_cascade_requeued_total{reason="abandoned"}`), and ages out with the dead
+      retention like any dead row. The operator's path is the existing `zn jobs requeue --id N` (or `--kind
+      zn.cascade.delete`), which needs no change; the sweep never revives that row again. The revivals never
+      read as full: the revisit is hourly and idempotent, so only the refusal (`d` at the lock cap) chains a
+      follow-up, and a full page of revivals waits for the next hour instead of chaining sweeps at worker speed.
+      The revivals live only in the sweep: the phase move and the start send the dead refusal alone, so a
+      revival's backoff is counted in sweep periods and never runs at request speed. The jobs `e` reads are
+      disjoint from `d`'s and their rows are not written, so the lock order holds; a refused job keeps its
+      cursor and code, so its clean-up resumes where it stood. Bound: the tenant's dead delete-job queue rows, a
+      dead-letter list purged after `ZN_JOBS_KEEP_DEAD_H`. No index or migration. The part runs per tenant from
+      each tenant's own schedule, under its fair share, never O(tenants) per request and no new cross-tenant
+      function (7.1 unchanged). Not the install's breaker (it runs only during installs, and an
       edit in `zn-install/src` moves every tenant's sync key) and not the jobs poll (a dead job is never due,
       and the due listing must not grow a per-tenant probe). Accepted: a refused or done job whose queue row
       was purged is not found from the queue side (the hourly part requeues a dead row long before its purge,
       24 h at least, and nothing in production runs delete jobs yet); a dead job in `checking` may hold the
       install's data half for up to about an hour (or until the next start or phase move of its tenant), so a
       deploy in that window may answer `ZN-M096` once. Jobs past the point of no return keep their dead queue
-      row (an operator's requeue resumes them). The counts: `keep_dead(refused, requeued, resumed)`, settled on
-      `COMMIT` as before, read as `zn_cascade_requeued_total{reason}`. From the same review (#936): a held queue
+      row (an operator's requeue resumes them). The counts: `keep_dead([refused, requeued, resumed,
+      abandoned])`, settled on `COMMIT` as before, read as `zn_cascade_requeued_total{reason}`. From the same review (#936): a held queue
       row resumes, so `LIVE_QUEUE` holds `held` too (every queue state but `done` and `dead`, tied by a unit test
       to `zn_sql::queue::STATES`); the breaker's `REFUSE` and the adoption clear `ahead` as the dead refusal does
       (the breaker's change is no target data, so `SYNC_VERSION` stays: a re-run of a tenant's data half could not
@@ -1494,7 +1506,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       that moment (both raise the same verdict; telling them apart would cost a statement, #936).
       `zn_cascade_requeued_total{reason}` (`metrics::CascadeRefusals`, beside the refusals, every pool summed,
       counted on commit): `refused`, the queue jobs of jobs refused for a dead queue job, made ready or enqueued
-      anew; `cleanup`, a refused or finished job's dead queue job made ready again (#934).
+      anew; `cleanup`, a refused or finished job's dead queue job the sweep made ready again; `abandoned`, one
+      past `ZN_CASCADE_REVIVALS` revivals left dead, counted once (#934).
     - *Budgets* (rule 17): the route 1 statement (`tests/roundtrips.rs`, a missing job; a malformed id 0); the
       start 2 statements in one round trip (`tests/cascade_job.rs`).
     - *Tests:* `tests/cascade_job.rs` (a job walked over its reach to `checking` with the notes restamped by the
@@ -1518,7 +1531,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       sources, every walk page `{statements: 2, round_trips: 2}`, killed by counting children alone; the dead
       job in `checking` buried after the second start, refused by its phase move, its records writable again;
       the sweep resuming a breaker-refused job's dead queue job to its clean-up's end, refusing a dead job in
-      `checking`, and leaving a `blocked` one); unit tests beside `edges.rs`, `route.rs` and `job.rs`.
+      `checking`, and leaving a `blocked` one; a fence start on a job no longer `walking` failing `Never`; the edge
+      and contract locks released and awaited before the next start or move, never only dropped, #946); unit tests beside `edges.rs`, `route.rs` and `job.rs`.
   - *Removing users* (part 3b step 3, 2026-12-28, lead under autopilot). A delete job's pages remove a page of
     principal records at a time, so the credentials go the same way: `zn_auth::credential::remove_users(tx,
     users)` deletes the credentials of every user given in one statement (`zn_sql::query::DeleteKeyed`,
@@ -2668,7 +2682,8 @@ only wake a worker sooner.
   part alone; part names a release does not know are skipped. A fifth part, `cascade` (2026-12-29, #934;
   2.2 "Dead queue jobs of refused and finished jobs, and the sweep"), revisits the tenant's delete jobs whose
   queue job is dead in one statement (`Tx::cascade_revisit`, at most the lock cap each of refused jobs and
-  resumed queue jobs; full when either read the cap), after the purge part: a dead row is revisited hourly,
+  resumed queue jobs, the revivals under a doubling backoff and `ZN_CASCADE_REVIVALS`; full only when the refusal
+  read the cap, so revivals never chain follow-ups), after the purge part: a dead row is revisited hourly,
   long before `ZN_JOBS_KEEP_DEAD_H` (24 h at least) purges it. Statements of one sweep job (rule 17,
   `crates/zn-server/tests/jobs.rs`): sessions and failures a select and, when it found rows, a delete each,
   the purge one, the keys one, the revisit one, the follow-up one when a page was full: 5 with nothing to

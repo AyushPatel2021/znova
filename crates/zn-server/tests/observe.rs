@@ -1387,6 +1387,7 @@ fn cascade_refusals_scraped(text: &str) {
     let want = [
         "zn_cascade_requeued_total{reason=\"refused\"}",
         "zn_cascade_requeued_total{reason=\"cleanup\"}",
+        "zn_cascade_requeued_total{reason=\"abandoned\"}",
     ];
     for series in want {
         assert!(text.contains(&format!("\n{series} ")), "{series}: {text}");

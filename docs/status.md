@@ -148,7 +148,8 @@ start's one statement, and the jobs route names another user's job ahead by noth
 walk edges, from the registry), the start, the handler and the jobs route. Steps 6 and 7 follow the part 3b plan. The 2026-12-29 area review's fixes, merged in #948 (decisions 2.2 "The first
 generation and the page bound", "Dead queue jobs of refused and finished jobs, and the sweep"): a job whose first walk
 stamps nothing passes its fence (#933), a walk page counts its sources so it sends at most 1 + e statements (#935), the
-hourly sweep's `cascade` part revisits dead delete-job queue jobs (#934), and #936's items 1 to 5 and 7.
+hourly sweep's `cascade` part revisits dead delete-job queue jobs with a doubling backoff and at most
+`ZN_CASCADE_REVIVALS` revivals (#934), #936's items 1 to 5 and 7, and a test flake on a dropped lock holder (#946).
 Money and languages, the contract (MO0, #428; decisions 7.20): `capabilities.currency`, `scale: "currency"`
 (`FormulaScale`, `ResultScale::Currency`), `principal.language` and a module's source `language` in the manifest,
 the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E479` (`check/money.rs`,

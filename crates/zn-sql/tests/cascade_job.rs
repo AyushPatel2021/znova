@@ -28,8 +28,9 @@ use common::id;
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
 use zn_sql::cascade::{
-    After, Ahead, Clean, Cursor, JobState, MAX_CURSOR_OCTETS, MAX_LIVE_JOBS, PhaseMove, Phased,
-    Reach, Refusal, Revisited, Start, Started, Walk, WalkEdge, printed_octets,
+    After, Ahead, Clean, Cursor, JobState, MAX_CURSOR_OCTETS, MAX_LIVE_JOBS, MAX_REVIVALS,
+    PhaseMove, Phased, Reach, Refusal, Revisited, Revive, Start, Started, Walk, WalkEdge,
+    printed_octets,
 };
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
@@ -1378,7 +1379,7 @@ async fn job_statements_tenant_led() -> Result {
     let (status, sent) = capture(tx.cascade_status(job, 5)).await;
     status?;
     statements.push(("the route", sent));
-    let (revisited, sent) = capture(tx.cascade_revisit(3)).await;
+    let (revisited, sent) = capture(tx.cascade_revisit(3, REVIVE)).await;
     revisited?;
     statements.push(("the sweep's revisit", sent));
     tx.rollback().await?;
@@ -1829,7 +1830,6 @@ async fn phase_move_refuses_dead_jobs_before_no_return() -> Result {
             moved: PhaseMove::Moved,
             refused: 3,
             requeued: 3,
-            resumed: 0,
         }
     );
     let refused = Cursor::Refused {
@@ -1875,7 +1875,6 @@ async fn phase_move_refuses_dead_jobs_before_no_return() -> Result {
             moved: PhaseMove::Behind(deleting),
             refused: 0,
             requeued: 0,
-            resumed: 0,
         }
     );
     // A dead job another transaction holds is skipped and still holds the phase: only a job
@@ -1893,7 +1892,6 @@ async fn phase_move_refuses_dead_jobs_before_no_return() -> Result {
             moved: PhaseMove::Behind(held),
             refused: 0,
             requeued: 0,
-            resumed: 0,
         },
         "a dead job not refused here still holds the phase"
     );
@@ -1904,7 +1902,6 @@ async fn phase_move_refuses_dead_jobs_before_no_return() -> Result {
             moved: PhaseMove::Moved,
             refused: 1,
             requeued: 1,
-            resumed: 0,
         },
         "refused once nothing holds it"
     );
@@ -1925,7 +1922,6 @@ async fn phase_move_a_dead_job_past_the_lock_cap_holds_the_phase() -> Result {
             moved: PhaseMove::Behind(checking),
             refused: 1,
             requeued: 1,
-            resumed: 0,
         }
     );
     let state = int(
@@ -1964,7 +1960,6 @@ async fn phase_move_refuses_a_purged_queue_row_and_enqueues_anew() -> Result {
             moved: PhaseMove::Moved,
             refused: 1,
             requeued: 1,
-            resumed: 0,
         }
     );
     purged_enqueued(&owner, lost, old).await
@@ -2211,7 +2206,6 @@ async fn phase_move_waits_out_a_purge_in_flight_and_enqueues_anew() -> Result {
             moved: PhaseMove::Moved,
             refused: 1,
             requeued: 1,
-            resumed: 0,
         }
     );
     purged_enqueued(&owner, lost, old).await
@@ -2234,7 +2228,6 @@ async fn phase_move_a_purged_job_past_the_cap_or_held_holds_the_phase() -> Resul
             moved: PhaseMove::Behind(checking),
             refused: 1,
             requeued: 1,
-            resumed: 0,
         },
         "a purged job past the lock cap"
     );
@@ -2261,7 +2254,6 @@ async fn phase_move_a_purged_job_past_the_cap_or_held_holds_the_phase() -> Resul
             moved: PhaseMove::Behind(held),
             refused: 0,
             requeued: 0,
-            resumed: 0,
         },
         "a purged job another transaction holds"
     );
@@ -2272,7 +2264,6 @@ async fn phase_move_a_purged_job_past_the_cap_or_held_holds_the_phase() -> Resul
             moved: PhaseMove::Moved,
             refused: 1,
             requeued: 1,
-            resumed: 0,
         },
         "refused and enqueued anew once nothing holds it"
     );
@@ -2527,10 +2518,16 @@ async fn resumed(owner: &Client, queue: i64) -> Result<bool> {
         == 1)
 }
 
+/// The revivals the tests use: at most 2, an hour's backoff doubling per revival.
+const REVIVE: Revive = Revive {
+    cap: 2,
+    period: Duration::from_hours(1),
+};
+
 /// One committed revisit of `tenant`, measured: one statement in one round trip.
 async fn revisit(db: &Db, tenant: i64) -> Result<Revisited> {
     let tx = db.begin(TenantId(tenant)).await?;
-    let (got, sent) = measure(tx.cascade_revisit(3)).await;
+    let (got, sent) = measure(tx.cascade_revisit(3, REVIVE)).await;
     Budget {
         statements: 1,
         round_trips: 1,
@@ -2541,10 +2538,22 @@ async fn revisit(db: &Db, tenant: i64) -> Result<Revisited> {
     Ok(got)
 }
 
-/// The sweep's revisit refuses a dead job before its point of no return and makes the dead queue
-/// jobs of refused and finished jobs ready again, at most the lock cap a statement, oldest queue
-/// row first; a job past its point of no return and another tenant's are left; a row another
-/// transaction locks is skipped until it is released; the counts follow the commit.
+/// Queue job `queue` dead again, `hours` ago.
+async fn died(owner: &Client, queue: i64, hours: i64) -> Result {
+    owner
+        .batch_execute(&format!(
+            "UPDATE zn_job SET state = 'dead', attempts = 3, \
+             finished_at = now() - interval '{hours} hours' WHERE id = {queue};"
+        ))
+        .await?;
+    Ok(())
+}
+
+/// The revisit refuses a dead job before its point of no return and makes the dead queue jobs of
+/// refused and finished jobs ready again, at most the lock cap a statement, oldest queue row first;
+/// a job past its point of no return and another tenant's are left; a row another transaction
+/// locks is skipped until it is released; a full page of revivals never reads as full (the next
+/// hourly revisit takes the rest, nothing chains); the counts follow the commit.
 #[tokio::test]
 async fn revisit_refuses_dead_live_jobs_and_requeues_ended_ones() -> Result {
     let (t, owner, db) = migrated(2).await?;
@@ -2563,26 +2572,27 @@ async fn revisit_refuses_dead_live_jobs_and_requeues_ended_ones() -> Result {
             refused: 1,
             requeued: 1,
             resumed: 2,
-            full: true,
-        }
+            abandoned: 0,
+            full: false,
+        },
+        "a full page of revivals does not chain"
     );
     let state =
         |id: i64| format!("SELECT count(*) FROM zn_cascade WHERE id = {id} AND state = 'refused'");
     assert_eq!(int(&owner, &state(walking)).await?, 1);
     assert!(resumed(&owner, ended[0].1).await? && resumed(&owner, ended[1].1).await?);
     assert!(!resumed(&owner, ended[2].1).await?, "past the lock cap");
-    let second = revisit(&db, 1).await?;
-    assert_eq!((second.refused, second.resumed, second.full), (0, 2, true));
-    let third = revisit(&db, 1).await?;
+    assert_eq!(revisit(&db, 1).await?.resumed, 2);
     assert_eq!(
-        third,
+        revisit(&db, 1).await?,
         Revisited {
             refused: 0,
             requeued: 0,
             resumed: 0,
+            abandoned: 0,
             full: false,
         },
-        "nothing left: a revisit is idempotent"
+        "nothing left: a second revisit changes nothing"
     );
     for (_, queue) in &ended {
         assert!(resumed(&owner, *queue).await?, "{queue}");
@@ -2615,7 +2625,7 @@ async fn revisit_refuses_dead_live_jobs_and_requeues_ended_ones() -> Result {
     locker.batch_execute("COMMIT").await?;
     // Rolled back, it counts nothing; committed, it counts once.
     let tx = db.begin(TenantId(1)).await?;
-    assert_eq!(tx.cascade_revisit(3).await?.resumed, 1);
+    assert_eq!(tx.cascade_revisit(3, REVIVE).await?.resumed, 1);
     tx.rollback().await?;
     assert_eq!(db.cascade_refusals().resumed, after.resumed, "rolled back");
     assert!(!resumed(&owner, held).await?);
@@ -2625,27 +2635,74 @@ async fn revisit_refuses_dead_live_jobs_and_requeues_ended_ones() -> Result {
     Ok(())
 }
 
-/// The phase move and the start run the same revisit of ended jobs' dead queue jobs (one path,
-/// three callers).
+/// A queue job that keeps dying is revived only after a backoff that doubles per revival (the
+/// period times 2^n), at most the cap of times; past it the queue job stays dead, marked, and is
+/// counted abandoned once. A revival cap above the largest is refused before anything is sent.
 #[tokio::test]
-async fn phase_move_and_start_resume_an_ended_jobs_dead_queue_job() -> Result {
+async fn revisit_backs_off_and_abandons_a_queue_job_that_keeps_dying() -> Result {
+    let (_t, owner, db) = migrated(100).await?;
+    let (_, queue) = ended_job(&owner, 1, "refused").await?;
+    let revivals = |q: i64| {
+        format!("SELECT coalesce((payload->>'revivals')::int8, 0) FROM zn_job WHERE id = {q}")
+    };
+    // Dead a moment ago: inside the first backoff (one period).
+    died(&owner, queue, 0).await?;
+    assert_eq!(revisit(&db, 1).await?.resumed, 0, "inside its backoff");
+    died(&owner, queue, 2).await?;
+    assert_eq!(revisit(&db, 1).await?.resumed, 1);
+    assert_eq!(int(&owner, &revivals(queue)).await?, 1);
+    // Revived once, it waits two periods: dead for one is not enough, for three is.
+    died(&owner, queue, 1).await?;
+    assert_eq!(revisit(&db, 1).await?.resumed, 0, "the backoff doubled");
+    died(&owner, queue, 3).await?;
+    assert_eq!(revisit(&db, 1).await?.resumed, 1);
+    assert_eq!(int(&owner, &revivals(queue)).await?, 2);
+    // At the cap (2): left dead and counted abandoned, once.
+    died(&owner, queue, 0).await?;
+    let before = db.cascade_refusals().abandoned;
+    let third = revisit(&db, 1).await?;
+    assert_eq!((third.resumed, third.abandoned), (0, 1));
+    assert_eq!(revisit(&db, 1).await?.abandoned, 0, "counted once");
+    assert_eq!(db.cascade_refusals().abandoned, before + 1);
+    let dead = format!(
+        "SELECT count(*) FROM zn_job WHERE id = {queue} AND state = 'dead' \
+         AND payload->>'abandoned' = 'true'"
+    );
+    assert_eq!(int(&owner, &dead).await?, 1);
+    // A malformed payload is never cast: its row is not revived, nothing fails.
+    owner
+        .batch_execute("INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at, state) \
+             VALUES (1, 'zn.cascade.delete', '{\"job\": \"x\", \"revivals\": \"y\"}', 3, now(), 'dead');")
+        .await?;
+    assert_eq!(revisit(&db, 1).await?.resumed, 0);
+    let tx = db.begin(TenantId(1)).await?;
+    let (got, sent) = measure(tx.cascade_revisit(
+        3,
+        Revive {
+            cap: MAX_REVIVALS + 1,
+            ..REVIVE
+        },
+    ))
+    .await;
+    assert_eq!(sent.statements, 0);
+    assert_eq!(got.err().map(|e| e.code()), Some("ZN-S399"));
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// The phase move and the start leave an ended job's dead queue job to the sweep: only the hourly
+/// revisit revives it, under its backoff and cap.
+#[tokio::test]
+async fn phase_move_and_start_leave_an_ended_jobs_dead_queue_job() -> Result {
     let (_t, owner, db) = migrated(100).await?;
     owner
         .batch_execute("INSERT INTO zt_project VALUES (1, 1);")
         .await?;
     let (_, refused) = ended_job(&owner, 1, "refused").await?;
     let mine = job_in(&owner, 1, "fencing", 1, Some("running")).await?;
-    let got = phased(&db, 1, mine).await?;
-    assert_eq!((got.moved, got.resumed), (PhaseMove::Moved, 1));
-    assert!(resumed(&owner, refused).await?);
-    let (_, done) = ended_job(&owner, 1, "done").await?;
-    let before = db.cascade_refusals().resumed;
+    assert_eq!(phase(&db, 1, mine).await?, PhaseMove::Moved);
     start(&db, 1, "zt_project", &[1]).await?;
-    assert!(resumed(&owner, done).await?);
-    assert_eq!(
-        db.cascade_refusals().resumed,
-        before + 1,
-        "counted on commit"
-    );
+    assert!(!resumed(&owner, refused).await?);
+    assert_eq!(revisit(&db, 1).await?.resumed, 1);
     Ok(())
 }

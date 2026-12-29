@@ -320,6 +320,14 @@ fn start_while_edge_lock_held_h445_retry_after_1() -> Result {
         refused(start(&s, &[item], 7).await?, "ZN-H445");
         assert_eq!(count(&s, "zn_cascade").await?, 0);
         assert_eq!(count(&s, "zn_job").await?, 0);
+        // Released and awaited before the next start: dropping the connection does not wait for
+        // Postgres to end its session, so the next start could still see the lock (#946).
+        install
+            .script(&format!(
+                "SELECT pg_advisory_unlock({})",
+                zn_sql::cascade::EDGE_LOCK
+            ))
+            .await?;
         drop(install);
         // Once it ends, the start goes through.
         started(&s, &[item], 7).await?;
@@ -542,6 +550,13 @@ fn the_phase_waits_behind_another_job_and_behind_the_install() -> Result {
         worker.pass(s.acme).await?;
         assert!(s.state.cascade_jobs().cascade_jobs().install_waits > install_before);
         assert_eq!(live_row(&s, second).await?.state, JobState::Fencing);
+        // Released and awaited before the next move (#946).
+        install
+            .script(&format!(
+                "SELECT pg_advisory_unlock({})",
+                zn_sql::cascade::CONTRACT_LOCK
+            ))
+            .await?;
         drop(install);
         drive(&s, &worker, second, in_state(JobState::Checking)).await?;
         Ok(())
@@ -1580,7 +1595,7 @@ fn a_walk_page_counts_childless_sources_against_its_cap() -> Result {
         }
         let id = started(&s, &roots, 7).await?;
         // The statements of each walk page, in order.
-        let mut pages: Vec<u32> = Vec::new();
+        let mut pages: Vec<zn_testkit::Counts> = Vec::new();
         // A hang guard, never a clock bound: a fence waits for every older transaction of the
         // cluster, so its polls may take many pages beside parallel tests.
         for _ in 0..2_000 {
@@ -1588,8 +1603,6 @@ fn a_walk_page_counts_childless_sources_against_its_cap() -> Result {
             if before.state == JobState::Checking {
                 break;
             }
-            let walking = before.state == JobState::Walking
-                || (before.cursor == Some(Cursor::Fence) && before.fenced);
             let tx = db.begin(s.acme).await?;
             let (step, sent) = measure(handler.page_for(s.acme, id, &tx)).await;
             match step {
@@ -1607,15 +1620,16 @@ fn a_walk_page_counts_childless_sources_against_its_cap() -> Result {
                 }
             }
             assert!(sent.statements <= 3, "a page sent {sent}");
-            if walking {
-                pages.push(sent.statements);
-                if sent.statements == 2 {
-                    Budget {
-                        statements: 2,
-                        round_trips: 2,
-                    }
-                    .check("a walk page", sent)?;
-                }
+            // Classified by what the page did, read after it: a walking job's page, or a fence's
+            // page that walked (the fence passed in the page's own read: the job left `fencing`
+            // with the fence cursor).
+            let after = live_row(&s, id).await?;
+            let fence_held =
+                after.state == JobState::Fencing && after.cursor == Some(Cursor::Fence);
+            if before.state == JobState::Walking
+                || (before.cursor == Some(Cursor::Fence) && !fence_held)
+            {
+                pages.push(sent);
             }
         }
         assert_eq!(live_row(&s, id).await?.state, JobState::Checking);
@@ -1624,7 +1638,14 @@ fn a_walk_page_counts_childless_sources_against_its_cap() -> Result {
         // the move.
         let mut want = vec![2; 11];
         want.push(3);
-        assert_eq!(pages, want);
+        assert_eq!(pages.iter().map(|c| c.statements).collect::<Vec<_>>(), want);
+        for (sent, n) in pages.into_iter().zip(want) {
+            Budget {
+                statements: n,
+                round_trips: n,
+            }
+            .check("a walk page", sent)?;
+        }
         let mut rows: Vec<(String, i64, i64)> = roots
             .iter()
             .map(|r| ("demo_item".to_owned(), *r, 0))
@@ -1638,12 +1659,14 @@ fn a_walk_page_counts_childless_sources_against_its_cap() -> Result {
 
 // ── the hourly sweep revisits dead delete jobs | #934 ──
 
-/// Buries queue job `q` of ACME (five failed leases, or given up).
+/// Buries queue job `q` of ACME (five failed leases, or given up) two hours ago: past the sweep's
+/// first revival backoff (one period).
 async fn bury(s: &Server, q: i64) -> Result {
     let t = s.acme.0;
     s.owner(&format!(
         "SELECT set_config('zn.tenant_id', '{t}', false); \
-         UPDATE zn_job SET state = 'dead', attempts = 5 WHERE tenant_id = {t} AND id = {q};"
+         UPDATE zn_job SET state = 'dead', attempts = 5, finished_at = now() - interval '2 hours' \
+         WHERE tenant_id = {t} AND id = {q};"
     ))
     .await
 }
@@ -1764,6 +1787,42 @@ fn the_sweep_leaves_a_blocked_job_with_a_dead_queue_job() -> Result {
         sweep(&s, &worker).await?;
         assert_eq!(live_row(&s, id).await?.state, JobState::Blocked);
         assert_eq!(job(&s, queue).await?.0, "dead");
+        Ok(())
+    })?
+}
+
+/// A fence start that finds the job no longer `walking` fails as an impossible state, never a
+/// silent no-op: hand-set `fencing` with an escapee cursor that counted a joiner (a state no page
+/// writes: a passed fence's page with no edges joins nothing), its escapee page wants to fence
+/// again, and FENCE matches nothing (#933).
+#[test]
+fn a_fence_start_on_a_job_no_longer_walking_fails_never() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (item, _) = item_with_notes(&s, "Lamp", 1).await?;
+        let id = started(&s, &[item], 7).await?;
+        drive(&s, &worker, id, in_state(JobState::Checking)).await?;
+        let escape = Cursor::Escape {
+            s0: 2,
+            joined: 1,
+            escapees: 0,
+        }
+        .encode()?;
+        set_job(
+            &s,
+            id,
+            &format!("state = 'fencing', cursor = '{escape}'::jsonb"),
+        )
+        .await?;
+        let handler =
+            zn_server::cascade::job::Delete::new(s.state.clone(), Duration::from_hours(1));
+        let tx = s.db.db().begin(s.acme).await?;
+        let got = handler.page_for(s.acme, id, &tx).await;
+        tx.rollback().await?;
+        assert!(
+            matches!(&got, Err(zn_jobs::Failure::Never(m)) if m.contains("could not start its fence")),
+            "{got:?}"
+        );
         Ok(())
     })?
 }

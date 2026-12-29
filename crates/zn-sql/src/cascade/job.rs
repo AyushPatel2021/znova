@@ -401,9 +401,8 @@ impl Tx {
             moved,
             refused: count(2)?,
             requeued: count(3)?,
-            resumed: count(4)?,
         };
-        self.keep_dead(phased.refused, phased.requeued, phased.resumed);
+        self.keep_dead([phased.refused, phased.requeued, 0, 0]);
         Ok(phased)
     }
 
@@ -722,9 +721,6 @@ pub struct Phased {
     /// Of their queue jobs, those made `ready` again or enqueued anew for a purged one (all of
     /// them, unless one was requeued meanwhile).
     pub requeued: u64,
-    /// Refused or finished jobs' dead queue jobs made `ready` again, so their clean-up resumes
-    /// (#934).
-    pub resumed: u64,
 }
 
 /// Where [`dead_refusal`]'s parts read their values: parameter numbers, and the attempt limit's
@@ -756,13 +752,7 @@ pub(super) struct Refusal<'a> {
 /// it, since an update of the missing row would match nothing and leave the job refused with no
 /// clean-up. Lost is read from `dq`, never from `d`'s snapshot: a purge committing while the
 /// statement runs would read as present there, and `rq` would then update nothing (rv910d).
-/// Then `e` locks the tenant's dead delete-job queue rows (over `zn_job__dead_kind__ix`, in id
-/// order, at most the lock cap, `SKIP LOCKED` so it never waits) whose job is `refused` or `done`
-/// and still points at them, and `eq` makes them `ready` again with their attempts restarted, so a
-/// refused job's clean-up (from its cursor) and a finished one's retention resume (#934). Those
-/// jobs are disjoint from `d`'s and their rows are not written, so the lock order (job rows, then
-/// queue rows) holds. Counted by the caller as `count(r)`, `count(rq) + count(ri)` and
-/// `count(eq)`.
+/// Counted by the caller as `count(r)` and `count(rq) + count(ri)`.
 pub(super) fn dead_refusal(p: &Refusal<'_>) -> String {
     format!(
         "d AS MATERIALIZED (SELECT o.id, o.queue_job FROM zn_cascade AS o \
@@ -784,15 +774,7 @@ pub(super) fn dead_refusal(p: &Refusal<'_>) -> String {
          ri AS (INSERT INTO \"zn_job\" (\"id\", {columns}) \
          SELECT nq.q, $1::int8, ${kind}::text, jsonb_build_object('job', nq.id), NULL::int8, \
          NULL::text, {attempts}, now(), 'cascade:' || nq.id::text FROM nq \
-         WHERE nq.q IS NOT NULL RETURNING 1), \
-         e AS MATERIALIZED (SELECT o.id, g.id AS queue_job FROM zn_job AS g \
-         JOIN zn_cascade AS o ON o.tenant_id = g.tenant_id AND o.id = (g.payload->>'job')::int8 \
-         WHERE g.tenant_id = $1::int8 AND g.kind = ${kind}::text AND g.state = 'dead' \
-         AND o.queue_job = g.id AND o.state IN ('refused', 'done') \
-         ORDER BY g.id LIMIT ${cap}::int8 FOR UPDATE OF g SKIP LOCKED), \
-         eq AS (UPDATE zn_job AS g SET state = 'ready', attempts = 0, run_at = now(), \
-         finished_at = NULL FROM e WHERE g.tenant_id = $1::int8 AND g.id = e.queue_job \
-         AND g.state = 'dead' RETURNING 1)",
+         WHERE nq.q IS NOT NULL RETURNING 1)",
         before = quoted(&super::BEFORE_NO_RETURN),
         skip = p.skip,
         cap = p.cap,
@@ -868,13 +850,37 @@ fn phase_sql() -> String {
          WHERE c.tenant_id = $1::int8 AND c.id = $2::int8 AND c.state = 'fencing' \
          RETURNING c.ahead) \
          SELECT (SELECT count(*) FROM m), (SELECT m.ahead FROM m), (SELECT count(*) FROM r), \
-         (SELECT count(*) FROM rq) + (SELECT count(*) FROM ri), (SELECT count(*) FROM eq)",
+         (SELECT count(*) FROM rq) + (SELECT count(*) FROM ri)",
         holds = in_phase("o", "q", "o.id IN (SELECT d.id FROM d)"),
         older = fencing_before("o", "q", "me"),
     )
 }
 
 // ── the sweep's revisit of dead delete jobs (docs/decisions.md 2.2, #934) ──
+
+/// The states of a job that ended: [`STATES`] less [`LIVE`].
+pub(crate) const ENDED: [&str; 2] = ["refused", "done"];
+
+/// `ZN_CASCADE_REVIVALS`'s default ([`Revive::cap`]): how many times the sweep makes an ended
+/// job's dead queue job ready again before it leaves it dead for an operator.
+pub const REVIVALS: u32 = 3;
+
+/// The largest `ZN_CASCADE_REVIVALS` (rule 18): the backoff before the tenth revival is the sweep
+/// period times 2^9, 512 hours (about 21 days) at an hourly sweep, so the revivals of one queue job
+/// span about six weeks, past the default dead retention (`ZN_JOBS_KEEP_DEAD_H`, 30 days), which
+/// purges the row first.
+pub const MAX_REVIVALS: u32 = 10;
+
+/// How the revisit revives ended jobs' dead queue jobs ([`Tx::cascade_revisit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Revive {
+    /// The most revivals of one queue job (`ZN_CASCADE_REVIVALS`, 0 to [`MAX_REVIVALS`]); past
+    /// it the queue job stays dead and is counted abandoned once.
+    pub cap: u32,
+    /// The sweep's period: a queue job revived `n` times is revived again only once it has been
+    /// dead for this times 2^n (a backoff that doubles per revival).
+    pub period: Duration,
+}
 
 /// What one revisit did ([`Tx::cascade_revisit`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -883,56 +889,73 @@ pub struct Revisited {
     pub refused: u64,
     /// Of their queue jobs, those made `ready` again or enqueued anew.
     pub requeued: u64,
-    /// Refused or finished jobs' dead queue jobs made `ready` again.
+    /// Ended jobs' dead queue jobs made `ready` again.
     pub resumed: u64,
-    /// Whether a part read the lock cap of rows, so more may be left.
+    /// Ended jobs' dead queue jobs past [`Revive::cap`] revivals, left dead and marked, each counted
+    /// once.
+    pub abandoned: u64,
+    /// Whether the refusal read the lock cap of jobs, so more may be left (the revivals never chain:
+    /// the next hourly revisit takes the rest).
     pub full: bool,
+}
+
+/// The revisit's revival of ended jobs' dead queue jobs, after the dead refusal's parts: `e` locks
+/// the tenant's dead delete-job queue rows (over `zn_job__dead_kind__ix`, in id order, at most the
+/// lock cap `$2`, `SKIP LOCKED` so it never waits) not yet marked abandoned whose job (the payload's
+/// `job`, read only when it is a whole number) is ended and still points at them, and that are
+/// either past the cap `$6` of revivals (the payload's `revivals`, 0 when absent or malformed) or
+/// dead for at least the period `$7` (seconds) times 2^revivals; `eq` makes those under the cap
+/// `ready` with their attempts restarted and their revivals counted in the payload, and `ea` marks
+/// the others abandoned (`"abandoned": true`), so they age out with the dead retention. The jobs are
+/// disjoint from `d`'s and their rows are not written, so the lock order (job rows, then queue
+/// rows) holds.
+fn revive_parts() -> String {
+    format!(
+        "e AS MATERIALIZED (SELECT g.id, c.n FROM zn_job AS g \
+         CROSS JOIN LATERAL (SELECT CASE WHEN g.payload->>'revivals' ~ '^[0-9]{{1,4}}$' \
+         THEN (g.payload->>'revivals')::int8 ELSE 0 END AS n) AS c \
+         JOIN zn_cascade AS o ON o.tenant_id = g.tenant_id AND o.id = CASE \
+         WHEN g.payload->>'job' ~ '^[0-9]{{1,18}}$' THEN (g.payload->>'job')::int8 END \
+         WHERE g.tenant_id = $1::int8 AND g.kind = $4::text AND g.state = 'dead' \
+         AND NOT (g.payload ? 'abandoned') AND o.queue_job = g.id AND o.state IN ({ended}) \
+         AND (c.n >= $6::int8 OR coalesce(g.finished_at, '-infinity'::timestamptz) \
+         <= now() - make_interval(secs => $7::float8 * power(2::float8, least(c.n, 30)))) \
+         ORDER BY g.id LIMIT $2::int8 FOR UPDATE OF g SKIP LOCKED), \
+         eq AS (UPDATE zn_job AS g SET state = 'ready', attempts = 0, run_at = now(), \
+         finished_at = NULL, payload = g.payload || jsonb_build_object('revivals', e.n + 1) \
+         FROM e WHERE g.tenant_id = $1::int8 AND g.id = e.id AND e.n < $6::int8 \
+         AND g.state = 'dead' RETURNING 1), \
+         ea AS (UPDATE zn_job AS g SET payload = g.payload || jsonb_build_object('abandoned', true) \
+         FROM e WHERE g.tenant_id = $1::int8 AND g.id = e.id AND e.n >= $6::int8 \
+         AND g.state = 'dead' RETURNING 1)",
+        ended = quoted(&ENDED),
+    )
 }
 
 impl Tx {
     /// The hourly sweep's part `cascade`: the dead refusal of the phase move and the start
-    /// ([`dead_refusal`]), alone, so a dead job no later start or phase move of its tenant visits
-    /// is refused and its queue job made ready, and a refused or finished job's dead queue job
-    /// resumes its clean-up. A purged one's new queue row takes `max_attempts`. One statement;
-    /// idempotent (a second revisit finds nothing the first changed).
+    /// ([`dead_refusal`]), so a dead job no later start or phase move of its tenant visits is
+    /// refused and its queue job made ready, then the revival of ended jobs' dead queue jobs
+    /// ([`revive_parts`]) under `revive`'s backoff and cap, so a refused job's clean-up and a
+    /// finished one's retention resume, and a queue job that keeps failing is left to an
+    /// operator's `zn jobs requeue`. A purged job's new queue row takes `max_attempts`. One
+    /// statement; a second revisit at once changes nothing the first changed.
     ///
     /// # Errors
-    /// As [`Tx::cascade_job`].
-    pub async fn cascade_revisit(&self, max_attempts: u32) -> Result<Revisited, DbError> {
-        let refused = Cursor::Refused {
-            refusal: None,
-            clean: super::cursor::Clean::Work,
-        };
-        let st = cursor(&refused).map(|gone| {
-            let dead = dead_refusal(&Refusal {
-                skip: "",
-                cap: 2,
-                gone: 3,
-                kind: 4,
-                attempts: "$5::int8",
-            });
-            Statement {
-                sql: format!(
-                    "WITH {dead} SELECT (SELECT count(*) FROM r), \
-                     (SELECT count(*) FROM rq) + (SELECT count(*) FROM ri), \
-                     (SELECT count(*) FROM eq), \
-                     (SELECT count(*) FROM d) >= $2::int8 OR (SELECT count(*) FROM e) >= $2::int8"
-                ),
-                params: vec![
-                    int(self.tenant().0),
-                    int(i64::from(self.lock_cap())),
-                    gone,
-                    Some(Value::Text(super::JOB_KIND.to_owned())),
-                    int(i64::from(max_attempts)),
-                ],
-            }
-        });
+    /// `ZN-S399` (nothing sent) for a cap above [`MAX_REVIVALS`]; as [`Tx::cascade_job`].
+    pub async fn cascade_revisit(
+        &self,
+        max_attempts: u32,
+        revive: Revive,
+    ) -> Result<Revisited, DbError> {
+        let st = revisit_statement(self.tenant().0, self.lock_cap(), max_attempts, revive);
         let rows = self.rows(self.tenant(), st).await?;
         let Some(
             [
-                Some(Value::Int(r)),
-                Some(Value::Int(q)),
-                Some(Value::Int(e)),
+                Some(Value::Int(refused)),
+                Some(Value::Int(requeued)),
+                Some(Value::Int(resumed)),
+                Some(Value::Int(abandoned)),
                 Some(Value::Bool(full)),
             ],
         ) = rows.first().map(Vec::as_slice)
@@ -941,14 +964,60 @@ impl Tx {
         };
         let n = |v: i64| u64::try_from(v).map_err(|_| shape("a revisit"));
         let revisited = Revisited {
-            refused: n(*r)?,
-            requeued: n(*q)?,
-            resumed: n(*e)?,
+            refused: n(*refused)?,
+            requeued: n(*requeued)?,
+            resumed: n(*resumed)?,
+            abandoned: n(*abandoned)?,
             full: *full,
         };
-        self.keep_dead(revisited.refused, revisited.requeued, revisited.resumed);
+        self.keep_dead([
+            revisited.refused,
+            revisited.requeued,
+            revisited.resumed,
+            revisited.abandoned,
+        ]);
         Ok(revisited)
     }
+}
+
+fn revisit_statement(
+    tenant: i64,
+    cap: u32,
+    max_attempts: u32,
+    revive: Revive,
+) -> Result<Statement, RenderError> {
+    if revive.cap > MAX_REVIVALS {
+        return Err(RenderError::Cascade("a revival cap above MAX_REVIVALS"));
+    }
+    let gone = cursor(&Cursor::Refused {
+        refusal: None,
+        clean: super::cursor::Clean::Work,
+    })?;
+    let dead = dead_refusal(&Refusal {
+        skip: "",
+        cap: 2,
+        gone: 3,
+        kind: 4,
+        attempts: "$5::int8",
+    });
+    Ok(Statement {
+        sql: format!(
+            "WITH {dead}, {revive} SELECT (SELECT count(*) FROM r), \
+             (SELECT count(*) FROM rq) + (SELECT count(*) FROM ri), \
+             (SELECT count(*) FROM eq), (SELECT count(*) FROM ea), \
+             (SELECT count(*) FROM d) >= $2::int8",
+            revive = revive_parts(),
+        ),
+        params: vec![
+            int(tenant),
+            int(i64::from(cap)),
+            gone,
+            Some(Value::Text(super::JOB_KIND.to_owned())),
+            int(i64::from(max_attempts)),
+            int(i64::from(revive.cap)),
+            Some(Value::Float(revive.period.as_secs_f64())),
+        ],
+    })
 }
 
 #[cfg(test)]

@@ -394,6 +394,11 @@ pub struct Config {
     /// hold; a start past it writes nothing (`ZN-H528`, [`zn_sql::cascade::Start::live`];
     /// docs/decisions.md 2.2, #833 step 5b).
     pub cascade_live_jobs: u32,
+    /// `ZN_CASCADE_REVIVALS` (3, 0 to 10, else `ZN-H530`): how many times the hourly sweep makes an
+    /// ended delete job's dead queue job ready again, each after a backoff that doubles, before it
+    /// leaves it dead for an operator ([`zn_sql::cascade::Revive::cap`]; docs/decisions.md 2.2,
+    /// #934).
+    pub cascade_revivals: u32,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -544,6 +549,7 @@ impl fmt::Debug for Config {
             .field("bulk_pace", &self.bulk_pace)
             .field("jobs_relied_give_up", &self.jobs_relied_give_up)
             .field("cascade_live_jobs", &self.cascade_live_jobs)
+            .field("cascade_revivals", &self.cascade_revivals)
             .finish()
     }
 }
@@ -689,6 +695,7 @@ impl Config {
             bulk_pace: bulk_pace(&get)?,
             jobs_relied_give_up: jobs_relied_give_up(&get)?,
             cascade_live_jobs: cascade_live_jobs(&get)?,
+            cascade_revivals: cascade_revivals(&get)?,
         };
         config.relax_fits()?;
         config.blocking_fits()?;
@@ -2793,6 +2800,22 @@ fn cascade_live_jobs(get: &impl Fn(&str) -> Option<String>) -> Result<u32, Confi
     )
     .map_err(|e| err(e.var, format!("ZN-H529: {}", e.reason)))?;
     u32::try_from(n).map_err(|_| err("ZN_CASCADE_LIVE_JOBS", "ZN-H529: too large"))
+}
+
+// ── the revivals of an ended delete job's dead queue job | #934 ──
+
+/// `ZN_CASCADE_REVIVALS`: 0 to [`zn_sql::cascade::MAX_REVIVALS`], [`zn_sql::cascade::REVIVALS`]
+/// when unset, else `ZN-H530`.
+fn cascade_revivals(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
+    let n = number(
+        get,
+        "ZN_CASCADE_REVIVALS",
+        u64::from(zn_sql::cascade::REVIVALS),
+        0,
+        u64::from(zn_sql::cascade::MAX_REVIVALS),
+    )
+    .map_err(|e| err(e.var, format!("ZN-H530: {}", e.reason)))?;
+    u32::try_from(n).map_err(|_| err("ZN_CASCADE_REVIVALS", "ZN-H530: too large"))
 }
 
 #[cfg(test)]
@@ -5990,6 +6013,29 @@ mod tests {
                 refused
                     .as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_CASCADE_LIVE_JOBS: ZN-H529")),
+                "{value}: {refused:?}"
+            );
+        }
+    }
+
+    // ── the revivals of an ended delete job's dead queue job | #934 ──
+
+    #[test]
+    fn the_revivals_are_a_setting_checked_at_its_limits() {
+        let revivals = |v: &str| {
+            with(&[("ZN_CASCADE_REVIVALS", v)])
+                .map(|c| c.cascade_revivals)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(with(&[]).map(|c| c.cascade_revivals), Ok(3));
+        assert_eq!(revivals("0"), Ok(0));
+        assert_eq!(revivals("10"), Ok(10));
+        for value in ["11", "1.5", "x", "-1"] {
+            let refused = revivals(value);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_CASCADE_REVIVALS: ZN-H530")),
                 "{value}: {refused:?}"
             );
         }

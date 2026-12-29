@@ -357,6 +357,8 @@ impl Page<'_> {
             )
             .await
             .map_err(|e| failed(&e))?;
+        // Unreachable, so untested: the page holds the job row (`FOR NO KEY UPDATE`) and only
+        // reaches here from `walking` or `fencing`, the states the move takes it from.
         if !moved {
             return Err(Failure::Never(format!(
                 "a delete job {} could not wait for its phase: it is no longer walking or fencing",

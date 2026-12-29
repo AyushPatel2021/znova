@@ -361,9 +361,9 @@ pub(super) struct Counters {
     prepared: AtomicU64,
     /// Audit records committed, by [`Kind`] (its place in [`KINDS`]).
     audits: [AtomicU64; KINDS.len()],
-    /// Delete jobs refused for a dead queue job, their queue jobs requeued, and refused or
-    /// finished jobs' dead queue jobs resumed, committed ([`Db::cascade_refusals`]).
-    dead: [AtomicU64; 3],
+    /// Delete jobs refused for a dead queue job, their queue jobs requeued, and ended jobs' dead
+    /// queue jobs resumed and abandoned, committed ([`Db::cascade_refusals`]).
+    dead: [AtomicU64; 4],
 }
 
 impl Counters {
@@ -1117,18 +1117,20 @@ pub struct CascadeStats {
     pub dead: u64,
     /// Of those refused, the queue jobs made `ready` again or enqueued anew.
     pub requeued: u64,
-    /// Refused or finished jobs' dead queue jobs made `ready` again, so their clean-up resumes
-    /// (#934).
+    /// Ended jobs' dead queue jobs the sweep made `ready` again, so their clean-up resumes
+    /// ([`Tx::cascade_revisit`], #934).
     pub resumed: u64,
+    /// Ended jobs' dead queue jobs past `ZN_CASCADE_REVIVALS` revivals, left dead for an operator.
+    pub abandoned: u64,
 }
 
 impl Tx {
-    /// Keeps `refused` delete jobs refused for a dead queue job, `requeued` of their queue jobs
-    /// made ready again, and `resumed` dead queue jobs of refused or finished jobs until the
-    /// transaction ends: counted when its `COMMIT` succeeds, forgotten when it rolls back or fails,
-    /// like its audit records.
-    pub(crate) fn keep_dead(&self, refused: u64, requeued: u64, resumed: u64) {
-        for (c, n) in self.dead.iter().zip([refused, requeued, resumed]) {
+    /// Keeps `[refused, requeued, resumed, abandoned]`: delete jobs refused for a dead queue job,
+    /// their queue jobs made ready again, and ended jobs' dead queue jobs resumed or abandoned,
+    /// until the transaction ends: counted when its `COMMIT` succeeds, forgotten when it rolls back
+    /// or fails, like its audit records.
+    pub(crate) fn keep_dead(&self, counts: [u64; 4]) {
+        for (c, n) in self.dead.iter().zip(counts) {
             c.fetch_add(n, Ordering::Relaxed);
         }
     }
@@ -1158,6 +1160,7 @@ impl Db {
             dead: n(0),
             requeued: n(1),
             resumed: n(2),
+            abandoned: n(3),
         }
     }
 }

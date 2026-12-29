@@ -95,6 +95,9 @@ pub const SWEEP_KIND: &str = "zn.sweep";
 /// The framework sweep's schedule: hourly, at minute 17 (away from the top of the hour).
 pub const SWEEP_SCHEDULE: &str = "zn:sweep";
 const SWEEP_CRON: &str = "17 * * * *";
+/// The sweep's period, as its cron fires (hourly): the unit of the delete jobs' revival backoff
+/// (`zn_sql::cascade::Revive::period`).
+pub const SWEEP_PERIOD: std::time::Duration = std::time::Duration::from_hours(1);
 
 /// The migrations that create the queue tables, granting DML to `app_role`; the server's runner
 /// applies them after zn-install's.

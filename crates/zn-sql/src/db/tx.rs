@@ -46,9 +46,9 @@ pub struct Tx {
     /// `n`.
     pub(super) parked: AtomicU64,
     /// Delete jobs its statements refused for a dead queue job, their queue jobs requeued, and
-    /// the refused or finished jobs' dead queue jobs resumed, counted when it commits
+    /// the ended jobs' dead queue jobs resumed and abandoned, counted when it commits
     /// (`Tx::keep_dead`).
-    pub(super) dead: [AtomicU64; 3],
+    pub(super) dead: [AtomicU64; 4],
 }
 
 pub(super) async fn begin(

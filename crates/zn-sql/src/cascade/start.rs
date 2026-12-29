@@ -92,9 +92,8 @@ impl Tx {
                     _,
                     Some(Value::Int(refused)),
                     Some(Value::Int(requeued)),
-                    Some(Value::Int(resumed)),
                 ],
-            ) => refused_too(self, [*refused, *requeued, *resumed], Started::Gate),
+            ) => refused_too(self, [*refused, *requeued], Started::Gate),
             Some(
                 [
                     None,
@@ -104,9 +103,8 @@ impl Tx {
                     Some(Value::Bool(false)),
                     Some(Value::Int(refused)),
                     Some(Value::Int(requeued)),
-                    Some(Value::Int(resumed)),
                 ],
-            ) => refused_too(self, [*refused, *requeued, *resumed], Started::Full),
+            ) => refused_too(self, [*refused, *requeued], Started::Full),
             Some(
                 [
                     Some(Value::Int(id)),
@@ -116,10 +114,9 @@ impl Tx {
                     Some(Value::Bool(true)),
                     Some(Value::Int(refused)),
                     Some(Value::Int(requeued)),
-                    Some(Value::Int(resumed)),
                 ],
             ) if usize::try_from(*n).ok() == Some(roots.len()) => {
-                refused_too(self, [*refused, *requeued, *resumed], Started::Job(*id))
+                refused_too(self, [*refused, *requeued], Started::Job(*id))
             }
             _ => Err(shape("a delete job's start")),
         }
@@ -188,7 +185,7 @@ fn start_statement(
          $8::int8, now(), 'cascade:' || n.j::text FROM n RETURNING 1) \
          SELECT (SELECT j.id FROM j), (SELECT count(*) FROM w), (SELECT count(*) FROM q), \
          (SELECT g.ok FROM g), (SELECT g.room FROM g), (SELECT count(*) FROM r), \
-         (SELECT count(*) FROM rq) + (SELECT count(*) FROM ri), (SELECT count(*) FROM eq)"
+         (SELECT count(*) FROM rq) + (SELECT count(*) FROM ri)"
     );
     Ok(Statement { sql, params })
 }
@@ -207,11 +204,10 @@ pub const MAX_LIVE_JOBS: u32 = 1_000;
 
 // ── dead jobs refused at the start | #833 step 5b, review of #910 ──
 
-/// `answer`, keeping the start's refused dead jobs, their requeued queue jobs and the resumed
-/// queue jobs of refused or finished jobs (`[refused, requeued, resumed]`) to count on `COMMIT`
-/// ([`Tx::keep_dead`]).
-fn refused_too(tx: &Tx, counts: [i64; 3], answer: Started) -> Result<Started, DbError> {
+/// `answer`, keeping the start's refused dead jobs and their requeued queue jobs
+/// (`[refused, requeued]`) to count on `COMMIT` ([`Tx::keep_dead`]).
+fn refused_too(tx: &Tx, counts: [i64; 2], answer: Started) -> Result<Started, DbError> {
     let n = |v: i64| u64::try_from(v).map_err(|_| shape("a delete job's start"));
-    tx.keep_dead(n(counts[0])?, n(counts[1])?, n(counts[2])?);
+    tx.keep_dead([n(counts[0])?, n(counts[1])?, 0, 0]);
     Ok(answer)
 }

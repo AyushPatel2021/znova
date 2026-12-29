@@ -73,6 +73,10 @@ pub fn handlers(state: &AppState, auth: AuthConfig, sweep: SweepConfig) -> Handl
         auth,
         key_batch: state.idempotency().sweep_batch,
         config: sweep,
+        revive: zn_sql::cascade::Revive {
+            cap: state.cascade_revivals(),
+            period: zn_jobs::SWEEP_PERIOD,
+        },
     };
     let mut handlers = Handlers::new().with(SWEEP_KIND, sweep);
     // Module schedules run module logic: tenant work, never leased for a tenant admitted for
@@ -153,6 +157,8 @@ struct Sweep {
     auth: AuthConfig,
     key_batch: u32,
     config: SweepConfig,
+    /// The cascade part's revivals (`ZN_CASCADE_REVIVALS`, the sweep's period).
+    revive: zn_sql::cascade::Revive,
 }
 
 impl Handler for Sweep {
@@ -163,6 +169,13 @@ impl Handler for Sweep {
             let now = SystemTime::now();
             let page = self.config.page;
             let mut swept = Swept::default();
+            let mut revisited = zn_sql::cascade::Revisited {
+                refused: 0,
+                requeued: 0,
+                resumed: 0,
+                abandoned: 0,
+                full: false,
+            };
             for part in sweep_parts(&job.payload) {
                 let (deleted, full) = match part {
                     SWEEP_SESSIONS => {
@@ -190,11 +203,14 @@ impl Handler for Sweep {
                         (n, n >= u64::from(self.key_batch))
                     }
                     SWEEP_CASCADE => {
-                        let r = tx
-                            .cascade_revisit(zn_jobs::MAX_ATTEMPTS)
+                        revisited = tx
+                            .cascade_revisit(zn_jobs::MAX_ATTEMPTS, self.revive)
                             .await
                             .map_err(|e| retry(&e))?;
-                        (r.refused + r.requeued + r.resumed, r.full)
+                        let r = &revisited;
+                        // Each changed row once: a refused job's requeued queue job is not counted
+                        // again.
+                        (r.refused + r.resumed + r.abandoned, r.full)
                     }
                     _ => continue,
                 };
@@ -207,7 +223,10 @@ impl Handler for Sweep {
                 failures = swept.deleted(SWEEP_FAILURES),
                 jobs = swept.deleted(SWEEP_JOBS),
                 keys = swept.deleted(SWEEP_KEYS),
-                cascade = swept.deleted(SWEEP_CASCADE),
+                cascade_refused = revisited.refused,
+                cascade_requeued = revisited.requeued,
+                cascade_resumed = revisited.resumed,
+                cascade_abandoned = revisited.abandoned,
                 more,
                 "swept"
             );

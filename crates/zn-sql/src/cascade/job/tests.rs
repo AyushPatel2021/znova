@@ -234,3 +234,26 @@ fn the_phase_move_and_the_route_read_one_holder_rule() {
     // Neither derives the states past the point of no return itself any more.
     assert!(in_phase("o", "q", "true").contains(&quoted(&PAST)));
 }
+
+#[test]
+fn ended_is_every_state_that_is_not_live() {
+    let derived: Vec<&str> = STATES
+        .iter()
+        .copied()
+        .filter(|s| !LIVE.contains(s))
+        .collect();
+    assert_eq!(ENDED.to_vec(), derived);
+}
+
+#[test]
+fn a_revival_cap_above_the_largest_is_refused_before_sending() {
+    let revive = |cap: u32| Revive {
+        cap,
+        period: Duration::from_hours(1),
+    };
+    assert!(revisit_statement(1, 10, 3, revive(MAX_REVIVALS)).is_ok());
+    assert_eq!(
+        code(revisit_statement(1, 10, 3, revive(MAX_REVIVALS + 1))),
+        Some("ZN-S399")
+    );
+}
