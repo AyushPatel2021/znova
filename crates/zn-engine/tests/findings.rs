@@ -691,8 +691,8 @@ fn a_formula_keeps_at_most_the_decimals_of_its_field() {
 
 #[test]
 fn a_money_formula_needs_a_known_scale() {
-    // `total` is money: any known scale is kept as computed (until the currency cut renders, MO2),
-    // and an unknown one is `ZN-E471` (docs/decisions.md 7.20 part 5).
+    // `total` is money: any known scale is kept as computed (`Known(k>0)` refused with MO2c), and
+    // an unknown one is `ZN-E471` (docs/decisions.md 7.20 part 5).
     let at = formula_at("total");
     let charges = json!({"op": "sum", "path": "lines", "of": field("charge")});
     assert_eq!(

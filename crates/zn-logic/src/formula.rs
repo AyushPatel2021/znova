@@ -245,7 +245,9 @@ pub enum Relation<'a> {
 /// already fits, as `round(sum(lines.amount), 2)`), the relation is a `ref_many`, the term holds a
 /// `sum` itself (a grandchild's write changes a child's term: the owners are recomputed in full),
 /// the term cuts to the currency (its decimals are the owner's, which the child row does not hold),
-/// or a term has more decimals than that scale.
+/// or a term has more decimals than that scale. A sum whose term reads the children's money goes
+/// through [`delta_money`] instead, which carries each change's currency for the `Adjust`'s check:
+/// the formula alone does not say which fields are money, so the caller chooses.
 ///
 /// # Errors
 /// As [`eval`]; [`Fault::Malformed`] when the inverse value is not a record id.
@@ -441,6 +443,109 @@ fn reads_money(f: &Formula, prefix: &str, money: &[&str]) -> bool {
         Formula::Sum(s) => reads_money(&s.of, &format!("{prefix}.{}", s.path), money),
         Formula::Op(o) => o.args.iter().any(|a| reads_money(a, prefix, money)),
     }
+}
+
+// ── A delta of children's money (docs/decisions.md 4 "Delta recompute", 7.20 part 5, O8) ──
+
+/// The change one child row's write makes to a stored sum of the children's money into a money
+/// field, with the currency each change is in, for `zn_sql::query::Adjust` and its
+/// `AdjustMix`: every owner the write touches, a zero change included (a child in another currency
+/// mixes even when it adds nothing), in owner order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoneyDelta {
+    pub owners: Vec<i64>,
+    pub deltas: Vec<Dec>,
+    /// One per owner: the currency of the children whose change made its delta, `None` when none
+    /// of them has one (a null currency never mixes).
+    pub currencies: Vec<Option<i64>>,
+}
+
+/// [`delta`] for a sum whose term reads the children's money into a money field: `currency` names
+/// the child's currency reference. Follows `sum(<child money>)` cut to the currency (the children's
+/// amounts fit their own currency, so in the owner's the cut changes nothing, and in another one the
+/// `Adjust`'s check refuses them) or to digits every term already fits; anything else is `Ok(None)`,
+/// as for [`delta`]. A sum of money into a `decimal` never follows a delta: whether its children
+/// share one currency is a question about all of them (7.20).
+///
+/// # Errors
+/// As [`delta`]; [`Fault::Mixed`] when the children one owner's change comes from are in two
+/// currencies (one of them is not the owner's, whatever it is), and [`Fault::Malformed`] when a
+/// currency is not a record id.
+pub fn delta_money<R: RowSource>(
+    f: &Formula,
+    relation: Relation<'_>,
+    currency: &str,
+    old: Option<&R>,
+    new: Option<&R>,
+) -> Result<Option<MoneyDelta>, Fault> {
+    let Relation::Children { inverse } = relation else {
+        return Ok(None);
+    };
+    let (path, term, cut) = match f {
+        Formula::Op(o) if o.op == Arith::Round => match (o.args.as_slice(), o.scale) {
+            ([Formula::Sum(s)], Some(FormulaScale::Digits(scale))) if !s.path.contains('.') => {
+                (&s.path, &*s.of, Some(scale))
+            }
+            ([Formula::Sum(s)], Some(FormulaScale::Currency)) if !s.path.contains('.') => {
+                (&s.path, &*s.of, None)
+            }
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    if holds_sum(term) || term.has_currency_cut() {
+        return Ok(None);
+    }
+    let id = |v: Dec, why: &'static str| -> Result<i64, Fault> {
+        v.to_string().parse().map_err(|_| malformed("", why))
+    };
+    // (owner, delta, currency) per owner touched.
+    let mut out: Vec<(i64, Dec, Option<i64>)> = Vec::new();
+    for (row, minus) in [(old, true), (new, false)] {
+        let Some(row) = row else {
+            continue;
+        };
+        let Some(owner) = row.value(inverse) else {
+            continue;
+        };
+        let owner = id(owner, "names an owner that is not a record id")?;
+        let money = row
+            .value(currency)
+            .map(|c| id(c, "names a currency that is not a record id"))
+            .transpose()?;
+        let mut value = match node(term, row, "/of", None)? {
+            Some(v) => v,
+            None => Dec::zero(),
+        };
+        if let Some(scale) = cut {
+            if value.scale() > scale {
+                return Ok(None);
+            }
+            value = value.round(scale, Rounding::Down)?;
+        }
+        if minus {
+            value = Dec::zero().sub(&value)?;
+        }
+        match out.iter_mut().find(|(o, _, _)| *o == owner) {
+            Some((_, sum, seen)) => {
+                *sum = sum.add(&value)?;
+                match (*seen, money) {
+                    (Some(a), Some(b)) if a != b => {
+                        return Err(Fault::Mixed { path: path.clone() });
+                    }
+                    (None, Some(b)) => *seen = Some(b),
+                    _ => {}
+                }
+            }
+            None => out.push((owner, value, money)),
+        }
+    }
+    out.sort_by_key(|(o, _, _)| *o);
+    Ok(Some(MoneyDelta {
+        owners: out.iter().map(|(o, _, _)| *o).collect(),
+        currencies: out.iter().map(|(_, _, c)| *c).collect(),
+        deltas: out.into_iter().map(|(_, d, _)| d).collect(),
+    }))
 }
 
 #[cfg(test)]
