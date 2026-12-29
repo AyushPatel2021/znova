@@ -1318,7 +1318,14 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       handler's clean-up, not a second writer of it, keeps one path. The refusals count in
       `zn_cascade_refused_total{reason="dead"}` (`Db::cascade_refusals`), kept by the transaction and counted
       once its `COMMIT` succeeds (by `Tx::commit` or a wave ending in `COMMIT`), as the audit records are, so no
-      caller of the phase move can forget it and a rolled-back one never counts.
+      caller of the phase move can forget it and a rolled-back one never counts. A refusal inside a savepoint
+      that is rolled back still counts on `COMMIT`, like the audit counters. From #910's review: a dead job this
+      statement does not refuse (another transaction holds it, or past the lock cap) still holds the phase until
+      a move refuses it, so a job never enters beside one that may still be cleared; a queue row purged past
+      `ZN_JOBS_KEEP_DEAD_H` reads as dead (a left join, `q.id IS NULL`), and since an update of the missing row
+      would match nothing and leave the job refused with no clean-up for good, the same statement enqueues a new
+      queue row as the start does (`cascade:<id>`, the moving job's attempt limit) and points the job at it. The
+      refusal is one set of parts (`cascade::job::dead_refusal`) sent by both the phase move and the start.
     - *Live delete jobs per tenant* (`ZN_CASCADE_LIVE_JOBS`, 16, 1 to 1,000, else `ZN-H529`; `Start::live`).
       The start's one statement counts the tenant's live jobs over `zn_cascade__live__ix` (at most the cap of
       entries) beside its edge gate; at the cap it writes nothing (`Started::Full`, the server's `503 ZN-H528`
@@ -1326,16 +1333,20 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       the `fencing` jobs: the setting also bounds each tenant's work in flight (rule 18 fair share), and with it
       the phase move's read of older `fencing` jobs and the start's count pass over at most 1,000 entries.
       Starts racing each other may pass it by the number in flight: a fair-share bound, not an exact one, so no
-      lock is taken for it.
+      lock is taken for it. The start's statement first refuses the tenant's dead jobs as the phase move does and
+      leaves what it refuses out of the count (#910's review): a cap filled with dead jobs, whose phase move
+      never runs once every start answers full, would otherwise hold the tenant's deletes for good.
     - *Deep chains.* A page ends at each level, so a chain of depth d takes at least d pages per generation
       and at least 2d for a job (the first generation and the one after the fence): depth 1,000 is 2,000 pages
       or more. Left as is: each page stays bounded; #877's B0 bench measures it before anything changes.
-    - *Budgets* (rule 17): the start stays one statement (the count rides in its gate), the phase move one (the
-      refusal and the requeue are parts of it). No server route sends either yet, so no route's count moves.
+    - *Budgets* (rule 17): the start stays one statement (the count and the dead refusal ride in it), the phase
+      move one (the refusal, the requeue and a purged row's new queue row are parts of it). No server route sends either yet, so no route's count moves.
     - *Tests:* `tests/cascade_job.rs` (a dead job in each state before the point of no return refused and its queue
       job ready again, another tenant's untouched, one past it keeping the phase, one another transaction holds
-      skipped and refused by the next move; the refusals counted on commit by either path and never on a rollback;
-      the cap reached, freed by refused and done jobs, never taken by another tenant's, a failed gate first, a cap
+      skipped yet still holding the phase until the next move refuses it, one past the lock cap holding it too, a
+      purged queue row refused and enqueued anew keyed `cascade:<id>`; the refusals counted on commit by either path and never on a rollback;
+      the cap reached, freed by refused and done jobs and by the start refusing dead and purged ones itself, never
+      taken by another tenant's, a failed gate first, a cap
       of 0 or past 1,000 refused unsent; another user's job ahead named by nothing); the setting at 1, 1,000 and
       one past each edge in `config.rs`; the series in `tests/observe.rs`.
   - *Removing users* (part 3b step 3, 2026-12-28, lead under autopilot). A delete job's pages remove a page of
