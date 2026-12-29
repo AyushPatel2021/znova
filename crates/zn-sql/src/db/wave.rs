@@ -1110,8 +1110,8 @@ impl Fixed {
 /// The delete jobs a pool's transactions refused and committed ([`Db::cascade_refusals`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CascadeStats {
-    /// Refused at a phase move because their queue job was dead before their point of no return
-    /// ([`Tx::cascade_phase`]).
+    /// Refused at a phase move or a start because their queue job was dead (or purged) before
+    /// their point of no return ([`Tx::cascade_phase`], [`Tx::cascade_start`]).
     pub dead: u64,
 }
 
@@ -1123,6 +1123,8 @@ impl Tx {
     }
 
     /// Counts the refusals kept by [`Tx::keep_dead_refusals`] when `committed`, else forgets them.
+    /// A refusal made inside a savepoint that was later rolled back still counts on `COMMIT`, like
+    /// the audit counters: the count follows the transaction, not its savepoints.
     fn settle_refusals(&self, committed: bool) {
         let n = self.dead_refused.swap(0, Ordering::Relaxed);
         if committed {

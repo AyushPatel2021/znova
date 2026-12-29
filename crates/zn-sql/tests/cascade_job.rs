@@ -1859,7 +1859,8 @@ async fn phase_move_refuses_dead_jobs_before_no_return() -> Result {
             requeued: 0,
         }
     );
-    // A dead job another transaction holds is skipped, and refused by a later move.
+    // A dead job another transaction holds is skipped and still holds the phase: only a job
+    // this statement refuses lets it go. A later move refuses it and goes in.
     owner
         .batch_execute("DELETE FROM zn_cascade; DELETE FROM zn_job;")
         .await?;
@@ -1870,20 +1871,110 @@ async fn phase_move_refuses_dead_jobs_before_no_return() -> Result {
     assert_eq!(
         phased(&db, 1, mine).await?,
         Phased {
-            moved: PhaseMove::Moved,
+            moved: PhaseMove::Behind(held),
             refused: 0,
             requeued: 0,
         },
-        "a dead job no longer holds the phase, even while it is locked"
+        "a dead job not refused here still holds the phase"
     );
     holder.rollback().await?;
-    let other = job_in(&owner, 1, "fencing", 2, Some("running")).await?;
-    let again = phased(&db, 1, other).await?;
     assert_eq!(
-        (again.refused, again.requeued),
-        (1, 1),
+        phased(&db, 1, mine).await?,
+        Phased {
+            moved: PhaseMove::Moved,
+            refused: 1,
+            requeued: 1,
+        },
         "refused once nothing holds it"
     );
+    Ok(())
+}
+
+/// A dead job past the lock cap is not refused by this move, and so still holds the phase.
+#[tokio::test]
+async fn phase_move_a_dead_job_past_the_lock_cap_holds_the_phase() -> Result {
+    let (_t, owner, db) = migrated(1).await?;
+    let first = job_in(&owner, 1, "walking", 0, Some("dead")).await?;
+    let checking = job_in(&owner, 1, "checking", 1, Some("dead")).await?;
+    let mine = job_in(&owner, 1, "fencing", 2, Some("running")).await?;
+    let got = phased(&db, 1, mine).await?;
+    assert_eq!(
+        got,
+        Phased {
+            moved: PhaseMove::Behind(checking),
+            refused: 1,
+            requeued: 1,
+        }
+    );
+    let state = int(
+        &owner,
+        &format!("SELECT count(*) FROM zn_cascade WHERE id = {first} AND state = 'refused'"),
+    )
+    .await?;
+    assert_eq!(state, 1, "the oldest dead job refused first");
+    assert_eq!(
+        phase(&db, 1, mine).await?,
+        PhaseMove::Moved,
+        "the next move"
+    );
+    Ok(())
+}
+
+/// A queue row purged past `ZN_JOBS_KEEP_DEAD_H` reads as dead: the move refuses the job, and
+/// since no row is left to make ready, the same statement enqueues a new one keyed
+/// `cascade:<id>` and points the job at it, so its clean-up still runs.
+#[tokio::test]
+async fn phase_move_refuses_a_purged_queue_row_and_enqueues_anew() -> Result {
+    let (_t, owner, db) = migrated(100).await?;
+    let lost = job_in(&owner, 1, "checking", 0, Some("dead")).await?;
+    let old = int(
+        &owner,
+        &format!("SELECT queue_job FROM zn_cascade WHERE id = {lost}"),
+    )
+    .await?;
+    owner
+        .batch_execute(&format!("DELETE FROM zn_job WHERE id = {old};"))
+        .await?;
+    let mine = job_in(&owner, 1, "fencing", 1, Some("running")).await?;
+    assert_eq!(
+        phased(&db, 1, mine).await?,
+        Phased {
+            moved: PhaseMove::Moved,
+            refused: 1,
+            requeued: 1,
+        }
+    );
+    purged_enqueued(&owner, lost, old).await
+}
+
+/// Job `lost`, whose queue row `old` was purged, is refused and points at a new `ready` queue row
+/// keyed `cascade:<lost>` of its kind, payload and tenant, run as the framework.
+async fn purged_enqueued(owner: &Client, lost: i64, old: i64) -> Result {
+    let row = owner
+        .query_one(
+            "SELECT c.state, c.queue_job, q.state, q.kind, q.payload::text, q.idempotency_key, \
+             q.attempts, q.max_attempts, q.run_as_user IS NULL AND q.run_as_role IS NULL, \
+             q.tenant_id FROM zn_cascade AS c JOIN zn_job AS q \
+             ON q.tenant_id = c.tenant_id AND q.id = c.queue_job WHERE c.id = $1",
+            &[&lost],
+        )
+        .await?;
+    let queue: i64 = row.get(1);
+    assert_ne!(queue, old, "a new queue row");
+    assert_eq!(row.get::<_, String>(0), "refused");
+    assert_eq!(row.get::<_, String>(2), "ready");
+    assert_eq!(row.get::<_, String>(3), "zn.cascade.delete");
+    assert_eq!(
+        parsed(row.get(4))?,
+        Some(serde_json::json!({ "job": lost }))
+    );
+    assert_eq!(
+        row.get::<_, Option<String>>(5),
+        Some(format!("cascade:{lost}"))
+    );
+    assert_eq!((row.get::<_, i64>(6), row.get::<_, i64>(7)), (0, 3));
+    assert!(row.get::<_, bool>(8), "run as the framework");
+    assert_eq!(row.get::<_, i64>(9), 1);
     Ok(())
 }
 
@@ -1931,6 +2022,36 @@ async fn start_refused_at_the_live_job_cap() -> Result {
         assert_eq!(got, Started::Gate, "{live}");
         tx.rollback().await?;
     }
+    // A cap filled with dead jobs frees itself: the start refuses them in its own statement,
+    // leaves them out of the count, and starts; a purged queue row reads as dead and is enqueued
+    // anew. The refusals count once committed.
+    owner
+        .batch_execute("DELETE FROM zn_cascade_work; DELETE FROM zn_cascade; DELETE FROM zn_job;")
+        .await?;
+    let dead = job_in(&owner, 1, "checking", 0, Some("dead")).await?;
+    let lost = job_in(&owner, 1, "walking", 1, Some("dead")).await?;
+    let old = int(
+        &owner,
+        &format!("SELECT queue_job FROM zn_cascade WHERE id = {lost}"),
+    )
+    .await?;
+    owner
+        .batch_execute(&format!("DELETE FROM zn_job WHERE id = {old};"))
+        .await?;
+    let before = db.cascade_refusals().dead;
+    let got = start_capped(&db, 2).await?;
+    assert!(matches!(got, Started::Job(_)), "{got:?}");
+    assert_eq!(db.cascade_refusals().dead, before + 2, "two refused");
+    let refused = int(
+        &owner,
+        &format!(
+            "SELECT count(*) FROM zn_cascade AS c JOIN zn_job AS q ON q.id = c.queue_job \
+             WHERE c.id = {dead} AND c.state = 'refused' AND q.state = 'ready' AND q.attempts = 0"
+        ),
+    )
+    .await?;
+    assert_eq!(refused, 1, "the dead job refused, its queue job ready");
+    purged_enqueued(&owner, lost, old).await?;
     // A cap of none, or past the largest: refused before anything is sent.
     for live in [0, MAX_LIVE_JOBS + 1] {
         let tx = db.begin(TenantId(1)).await?;

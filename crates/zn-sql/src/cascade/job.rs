@@ -348,11 +348,13 @@ impl Tx {
     /// keeps the phase), or an older one (by `(created_at, id)`) waits in `fencing` with its queue
     /// job live (a dead queue job is not waited for). The same statement refuses the tenant's jobs
     /// still before their point of no return ([`super::BEFORE_NO_RETURN`]) whose queue job is dead
-    /// (buried, or given up), at most the lock cap of them and none another transaction holds: each
-    /// becomes `refused` at its clean-up's first step, with no code, and its queue job `ready` again
-    /// at once with its attempts restarted, so the handler's refused branch clears its rows and lets
-    /// its records go (#833 step 5b, system review 2026-12-28b). Send [`Tx::phase_entry`] first, in
-    /// the same transaction. One statement.
+    /// (buried, or given up) or gone (purged), at most the lock cap of them and none another
+    /// transaction holds ([`dead_refusal`]): each becomes `refused` at its clean-up's first step,
+    /// with no code, and its queue job `ready` again at once with its attempts restarted (a purged
+    /// one enqueued anew), so the handler's refused branch clears its rows and lets its records go
+    /// (#833 step 5b, system review 2026-12-28b). A dead job it could not refuse (another
+    /// transaction holds it, or past the lock cap) still holds the phase until one does. Send
+    /// [`Tx::phase_entry`] first, in the same transaction. One statement.
     ///
     /// # Errors
     /// As [`Tx::cascade_job`].
@@ -368,23 +370,25 @@ impl Tx {
                 .copied()
                 .filter(|s| !super::BEFORE_NO_RETURN.contains(s))
                 .collect();
+            // The refused jobs' new queue rows take the attempt limit of the moving job's own
+            // queue row (every start of a server gives the same one).
+            let dead = dead_refusal(&Refusal {
+                skip: " AND o.id <> $2::int8",
+                cap: 4,
+                gone: 5,
+                kind: 6,
+                attempts: "coalesce((SELECT mq.max_attempts FROM zn_cascade AS m \
+                           JOIN zn_job AS mq ON mq.tenant_id = m.tenant_id AND mq.id = m.queue_job \
+                           WHERE m.tenant_id = $1::int8 AND m.id = $2::int8), 1)",
+            });
             let sql = format!(
                 "WITH me AS (SELECT m.created_at, m.id FROM zn_cascade AS m \
-                 WHERE m.tenant_id = $1::int8 AND m.id = $2::int8), \
-                 d AS MATERIALIZED (SELECT o.id FROM zn_cascade AS o \
-                 JOIN zn_job AS q ON q.tenant_id = o.tenant_id AND q.id = o.queue_job \
-                 WHERE o.tenant_id = $1::int8 AND o.state IN ({before}) AND o.id <> $2::int8 \
-                 AND q.state = 'dead' ORDER BY o.id LIMIT $4::int8 FOR UPDATE OF o SKIP LOCKED), \
-                 r AS (UPDATE zn_cascade AS x SET state = 'refused', ahead = NULL, code = NULL, \
-                 cursor = $5::jsonb, updated_at = now() FROM d \
-                 WHERE x.tenant_id = $1::int8 AND x.id = d.id RETURNING x.queue_job), \
-                 rq AS (UPDATE zn_job AS g SET state = 'ready', attempts = 0, run_at = now(), \
-                 finished_at = NULL FROM r \
-                 WHERE g.tenant_id = $1::int8 AND g.id = r.queue_job AND g.state = 'dead' RETURNING 1), \
+                 WHERE m.tenant_id = $1::int8 AND m.id = $2::int8), {dead}, \
                  a AS (SELECT coalesce((SELECT o.id FROM zn_cascade AS o \
                  LEFT JOIN zn_job AS q ON q.tenant_id = o.tenant_id AND q.id = o.queue_job \
                  WHERE o.tenant_id = $1::int8 AND o.state IN ({phase}) AND o.id <> $2::int8 \
-                 AND (o.state IN ({past}) OR q.state IN ({live})) \
+                 AND (o.state IN ({past}) OR q.state IN ({live}) \
+                 OR ((q.state = 'dead' OR q.id IS NULL) AND o.id NOT IN (SELECT d.id FROM d))) \
                  ORDER BY o.id LIMIT 1), \
                  (SELECT o.id FROM zn_cascade AS o CROSS JOIN me \
                  JOIN zn_job AS q ON q.tenant_id = o.tenant_id AND q.id = o.queue_job \
@@ -398,8 +402,7 @@ impl Tx {
                  WHERE c.tenant_id = $1::int8 AND c.id = $2::int8 AND c.state = 'fencing' \
                  RETURNING c.ahead) \
                  SELECT (SELECT count(*) FROM m), (SELECT m.ahead FROM m), (SELECT count(*) FROM r), \
-                 (SELECT count(*) FROM rq)",
-                before = quoted(&super::BEFORE_NO_RETURN),
+                 (SELECT count(*) FROM rq) + (SELECT count(*) FROM ri)",
                 phase = quoted(&PHASE),
                 past = quoted(&past),
                 live = quoted(&LIVE_QUEUE)
@@ -412,6 +415,7 @@ impl Tx {
                     c,
                     int(i64::from(self.lock_cap())),
                     gone,
+                    Some(Value::Text(super::JOB_KIND.to_owned())),
                 ],
             })
         });
@@ -747,8 +751,61 @@ pub struct Phased {
     pub moved: PhaseMove,
     /// The tenant's jobs refused for a dead queue job before their point of no return.
     pub refused: u64,
-    /// Of their queue jobs, those made `ready` again (all of them, unless one was requeued meanwhile).
+    /// Of their queue jobs, those made `ready` again or enqueued anew for a purged one (all of
+    /// them, unless one was requeued meanwhile).
     pub requeued: u64,
+}
+
+/// Where [`dead_refusal`]'s parts read their values: parameter numbers, and the attempt limit's
+/// expression. The tenant is always `$1`.
+pub(super) struct Refusal<'a> {
+    /// A condition appended to the dead jobs' filter (the moving job left out), or empty.
+    pub skip: &'a str,
+    /// The lock cap's parameter: the most jobs one statement refuses.
+    pub cap: usize,
+    /// The refused cursor's parameter (`jsonb`).
+    pub gone: usize,
+    /// The queue kind's parameter ([`super::JOB_KIND`]).
+    pub kind: usize,
+    /// The attempt limit of a purged job's new queue row, an SQL expression.
+    pub attempts: &'a str,
+}
+
+/// The dead refusal's parts, shared by the phase move and the start (docs/decisions.md 2.2, #833
+/// step 5b): `d` locks the tenant's jobs before their point of no return whose queue job is dead
+/// or gone (a purged row reads as dead through the left join), oldest id first, at most the lock
+/// cap and none another transaction holds; `r` makes them `refused` at the clean-up's first step;
+/// `rq` makes a dead queue job `ready` again with its attempts restarted; for a purged one `nq`
+/// draws a new queue id, `ri` inserts the queue row the start would (keyed `cascade:<id>`), and
+/// `r` points the job at it, since an update of the missing row would match nothing and leave the
+/// job refused with no clean-up. Counted by the caller as `count(r)` and `count(rq) + count(ri)`.
+pub(super) fn dead_refusal(p: &Refusal<'_>) -> String {
+    format!(
+        "d AS MATERIALIZED (SELECT o.id, o.queue_job, q.id IS NULL AS lost FROM zn_cascade AS o \
+         LEFT JOIN zn_job AS q ON q.tenant_id = o.tenant_id AND q.id = o.queue_job \
+         WHERE o.tenant_id = $1::int8 AND o.state IN ({before}){skip} \
+         AND (q.state = 'dead' OR q.id IS NULL) ORDER BY o.id LIMIT ${cap}::int8 \
+         FOR UPDATE OF o SKIP LOCKED), \
+         nq AS MATERIALIZED (SELECT d.id, nextval('\"zn_job__id__seq\"'::regclass) AS q FROM d \
+         WHERE d.lost), \
+         r AS (UPDATE zn_cascade AS x SET state = 'refused', ahead = NULL, code = NULL, \
+         cursor = ${gone}::jsonb, queue_job = coalesce(nq.q, x.queue_job), updated_at = now() \
+         FROM d LEFT JOIN nq ON nq.id = d.id \
+         WHERE x.tenant_id = $1::int8 AND x.id = d.id RETURNING 1), \
+         rq AS (UPDATE zn_job AS g SET state = 'ready', attempts = 0, run_at = now(), \
+         finished_at = NULL FROM d WHERE g.tenant_id = $1::int8 AND g.id = d.queue_job \
+         AND NOT d.lost AND g.state = 'dead' RETURNING 1), \
+         ri AS (INSERT INTO \"zn_job\" (\"id\", {columns}) \
+         SELECT nq.q, $1::int8, ${kind}::text, jsonb_build_object('job', nq.id), NULL::int8, \
+         NULL::text, {attempts}, now(), 'cascade:' || nq.id::text FROM nq RETURNING 1)",
+        before = quoted(&super::BEFORE_NO_RETURN),
+        skip = p.skip,
+        cap = p.cap,
+        gone = p.gone,
+        kind = p.kind,
+        attempts = p.attempts,
+        columns = crate::queue::ENQUEUE_COLUMNS,
+    )
 }
 
 #[cfg(test)]
