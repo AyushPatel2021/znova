@@ -4,7 +4,9 @@
 // Node 26.8.2, and rev40j's TCP handle) and prints, as JSON on stdout, what became of each: "refused" only when the permission
 // model refused it (ERR_ACCESS_DENIED); anything else ("allowed", or another failure) makes the parent
 // refuse the build (ZN-M036). The route that reopens stdout runs last: if it is allowed, the report goes
-// to fd 3 instead of stdout, and the parent refuses on both counts. No module code runs here.
+// to fd 3 instead of stdout, and the parent refuses on both counts. It also reports each built-in the
+// sandbox's flags turn off (`sandbox.ts` `PROBE_ABSENT`) as "absent" or "present"; only "absent" passes.
+// No module code runs here.
 
 import process from "node:process";
 
@@ -16,6 +18,8 @@ const stdout = process.stdout as unknown as {
   readonly _handle: Handle & { readonly constructor: new (type: number) => Handle };
 };
 const RESULT_FD = 3;
+/** `sandbox.ts` `PROBE_ABSENT`: the built-ins the sandbox's flags turn off (a name missing here is "not reported", and the build refuses). */
+const ABSENT = ["sqlite"] as const;
 
 const ROUTES: readonly (readonly [string, () => unknown])[] = [
   // A raw Pipe handle of stdout's own class (0: a plain pipe), opened on fd 3.
@@ -49,6 +53,7 @@ function tcpHandle(): new (type: number) => Handle {
 }
 
 const report: Record<string, string> = {};
+for (const name of ABSENT) report[name] = process.getBuiltinModule(`node:${name}`) === undefined ? "absent" : "present";
 for (const [name, route] of ROUTES) {
   try {
     route();
