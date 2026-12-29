@@ -540,3 +540,47 @@ fn each_value_is_written_as_the_shared_array_literal_writes_it() {
     );
     assert_eq!(super::super::bulk::column_array(&[], 0), "{}");
 }
+
+#[test]
+fn a_values_counted_length_is_its_text_forms_for_every_kind() {
+    let len = super::super::bulk::text_len;
+    let values = [
+        Value::Bool(true),
+        Value::Bool(false),
+        Value::Int(0),
+        Value::Int(-1),
+        Value::Int(1),
+        Value::Int(9),
+        Value::Int(10),
+        Value::Int(-10),
+        Value::Int(99),
+        Value::Int(100),
+        Value::Int(i64::MAX),
+        Value::Int(i64::MIN),
+        Value::Int(i64::MIN + 1),
+        Value::Float(0.0),
+        Value::Float(-0.0),
+        Value::Float(1.5),
+        Value::Float(-2.25),
+        Value::Float(1e21),
+        Value::Float(1e-7),
+        Value::Float(5e-324),
+        Value::Float(f64::MAX),
+        Value::Float(f64::MIN),
+        Value::Float(f64::NAN),
+        Value::Float(f64::INFINITY),
+        Value::Float(f64::NEG_INFINITY),
+        Value::Text(String::new()),
+        Value::Text("é\"quoted\"".into()),
+        Value::Decimal("-12.340".into()),
+        Value::Date("2026-12-29".into()),
+        Value::Timestamp("2026-12-29T00:00:00+05:30".into()),
+        Value::Json(
+            serde_json::json!({"a": "line\nbreak \"q\" \u{1}", "b": [1, -2.5, null, true]}),
+        ),
+        Value::Json(serde_json::json!("é")),
+    ];
+    for v in &values {
+        assert_eq!(len(v), crate::param::text(v).len(), "{v:?}");
+    }
+}

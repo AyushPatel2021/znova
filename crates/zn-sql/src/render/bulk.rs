@@ -496,18 +496,66 @@ impl std::fmt::Write for Escaped<'_> {
 /// The bytes `params` take in a `Bind` message: per parameter its format code (2) and length word
 /// (4), then its value as sent, a NULL none. Every parameter goes out in the text format
 /// ([`crate::param::Bound`]), so a value counts its text form's bytes ([`crate::param::text`]): the
-/// count is what is sent, never less. A text-like value counts its own text, without a copy.
+/// count is what is sent, never less. Counted without allocating ([`text_len`]).
 pub(crate) fn bind_bytes(params: &[Option<Value>]) -> usize {
     params
         .iter()
-        .map(|p| {
-            6 + match p {
-                None => 0,
-                Some(Value::Text(s) | Value::Decimal(s) | Value::Date(s) | Value::Timestamp(s)) => {
-                    s.len()
-                }
-                Some(v) => crate::param::text(v).len(),
-            }
-        })
+        .map(|p| 6 + p.as_ref().map_or(0, text_len))
         .fold(0, usize::saturating_add)
+}
+
+// ── a value's text length without building it (rule 20: the page bound allocates nothing) ──
+
+/// The length of [`crate::param::text`]`(v)`, counted without building it: a text-like value's own
+/// text, a boolean's word, an integer's digits and sign by arithmetic, and a float or JSON value
+/// written through [`Counted`], as `text` writes them.
+pub(crate) fn text_len(v: &Value) -> usize {
+    match v {
+        Value::Text(s) | Value::Decimal(s) | Value::Date(s) | Value::Timestamp(s) => s.len(),
+        Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        Value::Int(i) => {
+            let digits = i
+                .unsigned_abs()
+                .checked_ilog10()
+                .map_or(1, |l| l as usize + 1);
+            digits + usize::from(*i < 0)
+        }
+        Value::Float(x) if x.is_nan() => 3,
+        Value::Float(x) if x.is_infinite() => {
+            if x.is_sign_positive() {
+                8
+            } else {
+                9
+            }
+        }
+        Value::Float(x) => Counted::of(x),
+        Value::Json(j) => Counted::of(j),
+    }
+}
+
+/// A `fmt::Write` sink that only counts the bytes written to it.
+#[derive(Default)]
+struct Counted(usize);
+
+impl Counted {
+    /// The bytes `v`'s `Display` writes.
+    fn of(v: &impl std::fmt::Display) -> usize {
+        let mut c = Self::default();
+        // Writing to a counter never fails: only a `Display` that errors on its own could.
+        let _ = write!(c, "{v}");
+        c.0
+    }
+}
+
+impl std::fmt::Write for Counted {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0 = self.0.saturating_add(s.len());
+        Ok(())
+    }
 }
