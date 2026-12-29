@@ -1516,6 +1516,11 @@ a job page a delete job relies on, decisions
 refused by ZN-H446 keeps waiting, 15 to
 45 s at a time, before it is buried;
 ZN-H519);
+the live delete jobs of one tenant,
+decisions 2.2 part 3b: ZN_CASCADE_LIVE_JOBS
+16 (1..1000; counted in the start's one
+statement, a start past it writes nothing,
+ZN-H528; out of range ZN-H529);
 reads, decisions 3 "No data caps":
 ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
 ZN_RELATED_PAGE_MAX 1000,

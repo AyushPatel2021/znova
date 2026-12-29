@@ -138,8 +138,11 @@ page waits and gives up after `ZN_JOBS_RELIED_GIVE_UP_H` (`crates/zn-server/test
 zn-sql, inert; decisions 2.3 "Bulk jobs", 2.2 "The delete job's statements (part 3b step 5a)"): the bulk runner
 (`zn_jobs::BulkHandler`, pages committed one by one inside one lease, `crates/zn-jobs/tests/bulk.rs`), the delete job's
 statements in `zn_sql::cascade` (the typed cursor, the start, the walk, the fence, the phase move, the clean-up, the
-route's read; `crates/zn-sql/tests/cascade_job.rs`) and `sql-0023-cascade-walk`; steps 5b, 6 and 7 follow the part 3b
-plan.
+route's read; `crates/zn-sql/tests/cascade_job.rs`) and `sql-0023-cascade-walk`. Step 5b, its zn-sql half (decisions 2.2
+"The delete job, part 1 continued"): the phase move refuses a dead queue job's delete job before its point of no
+return and counts it (`zn_cascade_refused_total`), `ZN_CASCADE_LIVE_JOBS` bounds a tenant's live delete jobs in the
+start's one statement, and the jobs route names another user's job ahead by nothing. The server's handler, start and
+route, then steps 6 and 7, follow the part 3b plan.
 Money and languages, the contract (MO0, #428; decisions 7.20): `capabilities.currency`, `scale: "currency"`
 (`FormulaScale`, `ResultScale::Currency`), `principal.language` and a module's source `language` in the manifest,
 the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E479` (`check/money.rs`,
