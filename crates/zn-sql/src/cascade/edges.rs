@@ -4,8 +4,11 @@
 //! schema by name (`pg_namespace`, `pg_class`), never through the search path, so a same-named
 //! table elsewhere is never read; every foreign key into them, whoever owns its table and in
 //! whatever schema, is listed as `"<constraint name>:<confdeltype>"`, sorted by bytes, and
-//! compared with the expected list. A missing table drops out of the set, so its expected keys are
-//! missing and the lists differ. It reads `pg_catalog` only: the same answer for every tenant.
+//! compared with the expected list. Every table must be there too, as a table of that schema: a
+//! table renamed or dropped outside the planner fails the gate even when no foreign key points into
+//! it (a leaf the walk would read by its name), and a table a key points into drops out of the set,
+//! so its expected keys are missing and the lists differ as well. It reads `pg_catalog` only: the
+//! same answer for every tenant.
 
 use serde_json::Value as Json;
 
@@ -20,7 +23,7 @@ pub struct Reach<'a> {
     /// The schema the planner creates module tables in (`Db::across_check`'s `schema`, read once at
     /// the server's start).
     pub schema: &'a str,
-    /// The tables, by name.
+    /// The tables, by name: each must be a table of `schema` for the gate to pass.
     pub tables: &'a [String],
     /// Every foreign key into them as `"<constraint name>:<confdeltype>"`, sorted by bytes.
     pub expected: &'a [String],
@@ -42,7 +45,12 @@ pub(super) fn gate(reach: &Reach<'_>, params: &mut Vec<Option<Value>>) -> String
          JOIN pg_catalog.pg_namespace AS ns ON ns.oid = cl.relnamespace \
          WHERE ns.nspname = ${s}::text \
          AND cl.relname::text = ANY (ARRAY(SELECT jsonb_array_elements_text(${t}::jsonb))))) AS f) \
-         = ARRAY(SELECT jsonb_array_elements_text(${e}::jsonb))::text[]"
+         = ARRAY(SELECT jsonb_array_elements_text(${e}::jsonb))::text[] \
+         AND (SELECT count(*) FROM pg_catalog.pg_class AS cl \
+         JOIN pg_catalog.pg_namespace AS ns ON ns.oid = cl.relnamespace \
+         WHERE ns.nspname = ${s}::text AND cl.relkind IN ('r', 'p') \
+         AND cl.relname::text = ANY (ARRAY(SELECT jsonb_array_elements_text(${t}::jsonb)))) \
+         = (SELECT count(DISTINCT x.n) FROM jsonb_array_elements_text(${t}::jsonb) AS x(n))"
     )
 }
 

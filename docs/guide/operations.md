@@ -160,6 +160,14 @@ are wrapped by the deployment's master key (decisions 7.6).
   its committed pages in `zn_job_bulk_pages_total{kind}` and the runs that gave the job back at a page boundary,
   to share the writers, in `zn_job_bulk_yields_total{kind}`: pages that stop rising while the job stays queued
   mean it is not getting a slot.
+- Delete jobs there (decisions 2.2 "The delete job, part 1: the server"): `zn_cascade_pages_total{step}`,
+  `zn_cascade_generations_total`, `zn_cascade_joiners_total`, `zn_cascade_escapees_total`,
+  `zn_cascade_fence_wait_seconds_total`, `zn_cascade_adoptions_total`, `zn_cascade_wrong_release_total`,
+  `zn_cascade_phase_waits_total{reason}` and `zn_cascade_jobs_total{outcome}`. Alert on
+  `zn_cascade_phase_waits_total{reason="install"}` rising for more than a few minutes (an install holds the
+  tenants' phase: delete jobs cannot move into `checking`) and on `zn_cascade_wrong_release_total` rising
+  outside a rollout (Postgres holds other foreign keys than the release serving expects, for instance after
+  hand-written DDL; new large deletes answer `503 ZN-H445` meanwhile).
 - Stored secrets there: `zn_secret_key{state}` (1 for `absent`, `wrong` or `ready`), and, once the server
   makes outbound calls, `zn_secret_opens_total` and `zn_secret_refusals_total{reason}`. A rising
   `off_origin` or `off_redirect` count means calls or redirects aim a secret at an origin it is not bound to.

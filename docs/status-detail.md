@@ -1726,7 +1726,13 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   `ZN_LOCK_CAP`, and a redo grown past it; decisions 2.2 "Left for part 3"), the trash and purge on the same walk (part 4). Part 3b step 1:
   the install executor's recompute pages and a shipped load's settle and created records check the references
   their logic sets against records being deleted, and a hit passes the tenant over (decisions 2.2 "The install's
-  own references"; tests in `crates/zn-install/tests/cascade_refs.rs`); the rest of part 3b follows its plan.
+  own references"; tests in `crates/zn-install/tests/cascade_refs.rs`). Part 3b step 5b, the server half
+  (decisions 2.2 "The delete job, part 1"): `crates/zn-server/src/cascade/` holds what a job of each root model relies
+  on (`edges.rs`, pinned to `pg_constraint` over the demo and shop fixtures), the start (`start.rs`: the edge guard
+  and the gated insert pipelined, `503 ZN-H445` or `ZN-H528` with `Retry-After: 1`), the handler (`job.rs`, a bulk
+  kind registered with the tenant admission check, which stops at `checking` until step 6) and
+  `GET /api/v1/jobs/{id}` (`route.rs`, `404 ZN-H518`, one statement); tests in
+  `crates/zn-server/tests/cascade_job.rs`. The rest of part 3b follows its plan.
   Follow-up (P2, with part 3b): a retired reference keeps its foreign key until the next release's contract,
   so a delete too big for one request through its table will answer `ZN-H445` for a release cycle; the remedy
   is `zn migrate --contract` once the old release stopped, and the start's refusal should say so.
