@@ -11,8 +11,8 @@
 
 use crate::IdentError;
 use crate::ddl::{
-    AppRole, Check, Column, ColumnType, CreateTable, DdlOp, DefaultExpr, ForeignKey, Identity,
-    Index, NamedCheck, OnDelete, PrimaryKey, SqlText, TENANT_COLUMN, TableColumn,
+    AppRole, Check, Column, ColumnType, CreateTable, DdlOp, DefaultExpr, ForeignKey, Generated,
+    Identity, Index, NamedCheck, OnDelete, PrimaryKey, SqlText, TENANT_COLUMN, TableColumn,
 };
 use crate::ident::Ident;
 
@@ -75,6 +75,7 @@ fn identity(table: &str) -> Result<TableColumn, IdentError> {
         column: id("id")?,
         sequence: object(table, "id", "seq")?,
         start: 1,
+        generated: Generated::Always,
     }))
 }
 

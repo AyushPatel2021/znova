@@ -29,8 +29,8 @@ use zn_sql::Ident;
 use zn_sql::IdentError;
 use zn_sql::ddl::{
     AppRole, Check, Column, ColumnType, CreateTable, DdlOp, DefaultExpr, ForeignKey,
-    FrameworkMigration, Identity, Index, Literal, NamedCheck, OnDelete, PrimaryKey, TENANT_COLUMN,
-    TableColumn,
+    FrameworkMigration, Generated, Identity, Index, Literal, NamedCheck, OnDelete, PrimaryKey,
+    TENANT_COLUMN, TableColumn,
 };
 
 /// Most code points of a login name.
@@ -125,6 +125,7 @@ fn identity(table: &Ident, n: &Names) -> Result<TableColumn, IdentError> {
         column: n.id.clone(),
         sequence: object(table, "id", "seq")?,
         start: 1,
+        generated: Generated::Always,
     }))
 }
 

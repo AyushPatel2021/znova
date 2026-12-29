@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use zn_engine::manifest::Manifest;
 use zn_engine::physical::{Catalog, FieldKey, ModelKey};
-use zn_schema::{CatalogChange, PathColumn, PathIndex, Retired};
+use zn_schema::{CatalogChange, Ids, PathColumn, PathIndex, Retired};
 use zn_sql::Ident;
 
 use crate::error::InstallError;
@@ -31,6 +31,12 @@ pub struct State {
     /// without them, so its contract still hashes to the plan it recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_indexes: Option<Vec<PathIndexName>>,
+    /// The model tables' ids are generated always (docs/decisions.md 5 "Ids generated always",
+    /// #754): every release recorded from then on says so. Absent (false) in a state recorded
+    /// before, so it reads and writes back byte for byte, and its release plans again as it did
+    /// ([`State::ids`], [`State::recorded_ids`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ids_always: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -251,6 +257,7 @@ impl State {
             tables: self.tables.clone(),
             columns: self.columns.clone(),
             path_indexes: Some(self.path_indexes.clone().unwrap_or_default()),
+            ids_always: true,
         };
         for change in changes {
             match change {
@@ -328,6 +335,33 @@ impl State {
                 .columns
                 .iter()
                 .any(|c| c.column.ends_with(zn_engine::physical::FILE_SUFFIX))
+    }
+}
+
+// ── ids generated always (docs/decisions.md 5 "Ids generated always", #754) ──
+
+impl State {
+    /// How a plan from this installed state makes ids: its tables generated always already
+    /// ([`Ids::Held`]), or not yet, so the plan flips each installed model table ([`Ids::Adopt`]).
+    #[must_use]
+    pub fn ids(&self) -> Ids {
+        if self.ids_always {
+            Ids::Held
+        } else {
+            Ids::Adopt
+        }
+    }
+
+    /// How the release that recorded this state planned its ids from `before`: as [`State::ids`]
+    /// of `before` when this framework recorded it, else as before #754 ([`Ids::Older`]), so the
+    /// plan made again hashes to the one it recorded.
+    #[must_use]
+    pub fn recorded_ids(&self, before: &Self) -> Ids {
+        if self.ids_always {
+            before.ids()
+        } else {
+            Ids::Older
+        }
     }
 }
 

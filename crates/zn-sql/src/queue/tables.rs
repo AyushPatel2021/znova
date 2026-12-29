@@ -4,9 +4,9 @@
 use super::{JOB_TABLE, RELEASED_STATES, SCHEDULE_TABLE, STATES};
 use crate::IdentError;
 use crate::ddl::{
-    AppRole, Check, Column, ColumnType, Compare, CreateTable, DdlOp, DefaultExpr, Identity, Index,
-    IndexFilter, Literal, NamedCheck, PartialIndex, PrimaryKey, SqlText, TENANT_COLUMN,
-    TableColumn,
+    AppRole, Check, Column, ColumnType, Compare, CreateTable, DdlOp, DefaultExpr, Generated,
+    Identity, Index, IndexFilter, Literal, NamedCheck, PartialIndex, PrimaryKey, SqlText,
+    TENANT_COLUMN, TableColumn,
 };
 use crate::ident::Ident;
 
@@ -33,11 +33,12 @@ fn column(
     }))
 }
 
-fn identity(table: &str) -> Result<TableColumn, IdentError> {
+fn identity(table: &str, generated: Generated) -> Result<TableColumn, IdentError> {
     Ok(TableColumn::Identity(Identity {
         column: id("id")?,
         sequence: object(table, "id", "seq")?,
         start: 1,
+        generated,
     }))
 }
 
@@ -59,7 +60,8 @@ fn job(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
     let table = CreateTable {
         table: id(t)?,
         columns: vec![
-            identity(t)?,
+            // until sql-0022-ids-always-jobs (#754 PR B)
+            identity(t, Generated::ByDefault)?,
             column(TENANT_COLUMN, ColumnType::Bigint, true, None)?,
             column("kind", ColumnType::Text, true, None)?,
             column("payload", ColumnType::Jsonb, true, None)?,
@@ -128,7 +130,7 @@ fn schedule(app_role: &AppRole) -> Result<DdlOp, IdentError> {
     Ok(DdlOp::CreateTable(CreateTable {
         table: id(t)?,
         columns: vec![
-            identity(t)?,
+            identity(t, Generated::Always)?,
             column(TENANT_COLUMN, ColumnType::Bigint, true, None)?,
             column("name", ColumnType::Text, true, None)?,
             column("cron", ColumnType::Text, true, None)?,

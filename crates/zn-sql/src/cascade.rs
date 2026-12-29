@@ -17,8 +17,8 @@
 use crate::IdentError;
 use crate::ddl::{
     AppRole, Check, Column, ColumnType, CreateTable, DdlOp, DefaultExpr, ForeignKey,
-    FrameworkMigration, FunctionError, Identity, Index, IndexFilter, Literal, NamedCheck, OnDelete,
-    PartialIndex, PrimaryKey, SqlText, TENANT_COLUMN, TableColumn,
+    FrameworkMigration, FunctionError, Generated, Identity, Index, IndexFilter, Literal,
+    NamedCheck, OnDelete, PartialIndex, PrimaryKey, SqlText, TENANT_COLUMN, TableColumn,
 };
 use crate::ident::Ident;
 use crate::query::{CmpOp, Col, Cond, Exists, TableRef, Value};
@@ -182,6 +182,8 @@ fn jobs(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
                 column: id("id")?,
                 sequence: object(t, "id", "seq")?,
                 start: 1,
+                // until sql-0022-ids-always-jobs (#754 PR B)
+                generated: Generated::ByDefault,
             }),
             column("model", ColumnType::Text, true)?,
             column("starter", ColumnType::Bigint, false)?,

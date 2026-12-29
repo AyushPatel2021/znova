@@ -301,6 +301,14 @@ pub enum DbError {
         at: Option<u16>,
         row: Option<i64>,
     },
+    /// `ZN-S305`: the database refused an id a statement gave (`428C9`: an insert or merge giving
+    /// `id`, or an update setting it, on a column generated always; docs/decisions.md 7.1 "Record ids
+    /// are the framework's"). The renderer refuses the same first ([`RenderError::SystemColumn`]),
+    /// so only owner SQL or a framework bug reaches it. Nothing was written.
+    IdGiven,
+    /// `ZN-S393`: a table's id counter reached its end ([`crate::ddl::ID_MAX`], 2^53-1; `2200H`), so
+    /// the next create is refused; ids never wrap. The whole statement failed, nothing was written.
+    IdsSpent,
 }
 
 impl DbError {
@@ -333,6 +341,8 @@ impl DbError {
             Self::Unsettled { .. } => "ZN-S333",
             Self::AggregateBusy { .. } => "ZN-S337",
             Self::Money { state, .. } => state.code(),
+            Self::IdGiven => "ZN-S305",
+            Self::IdsSpent => "ZN-S393",
         }
     }
 
@@ -347,6 +357,8 @@ impl DbError {
             Self::Series { .. } => Some(crate::sequence::SERIES_STATE),
             Self::CounterMax => Some("23514"),
             Self::Money { state, .. } => Some(state.sqlstate()),
+            Self::IdGiven => Some(ID_GIVEN),
+            Self::IdsSpent => Some(IDS_SPENT),
             _ => None,
         }
     }
@@ -575,6 +587,7 @@ impl fmt::Display for DbError {
                  nothing was deleted, retry shortly"
             ),
             Self::AggregateBusy { .. } | Self::Money { .. } => self.fmt_late(f),
+            Self::IdGiven | Self::IdsSpent => self.fmt_ids(f),
         }
     }
 }
@@ -595,6 +608,7 @@ impl From<tokio_postgres::Error> for DbError {
             }
             Some(db) if let Some(v) = verdict(db.code().code(), db.detail()) => v,
             Some(db) if let Some(m) = money(db.code().code(), db.detail()) => m,
+            Some(db) if let Some(i) = ids(db.code().code()) => i,
             Some(db)
                 if db.code().code() == "23514"
                     && db.constraint() == Some(crate::sequence::NEXT_CHECK) =>
@@ -764,6 +778,40 @@ impl std::error::Error for TlsError {}
 impl From<TlsError> for DbError {
     fn from(e: TlsError) -> Self {
         Self::Tls(e)
+    }
+}
+
+// ── ids generated always | docs/decisions.md 7.1 "Record ids are the framework's" (#754) ──
+
+/// SQLSTATE `generated_always`: a statement gave a value to a column generated always.
+pub const ID_GIVEN: &str = "428C9";
+/// SQLSTATE `sequence_generator_limit_exceeded`: `nextval` past the sequence's `MAXVALUE`.
+pub const IDS_SPENT: &str = "2200H";
+
+/// The refusals of an id column generated always as their errors; `None` for any other SQLSTATE.
+fn ids(sqlstate: &str) -> Option<DbError> {
+    match sqlstate {
+        ID_GIVEN => Some(DbError::IdGiven),
+        IDS_SPENT => Some(DbError::IdsSpent),
+        _ => None,
+    }
+}
+
+impl DbError {
+    /// The text of [`DbError::IdGiven`] and [`DbError::IdsSpent`] after their code.
+    fn fmt_ids(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IdGiven => f.write_str(
+                "the database refused an id a statement gave (428C9): ids come from the table's \
+                 counter; nothing was written",
+            ),
+            Self::IdsSpent => write!(
+                f,
+                "a table's id counter reached its end of {} (2200H); nothing was written",
+                crate::ddl::ID_MAX
+            ),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -1023,5 +1071,38 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    // ── ids generated always (#754) ──
+
+    #[test]
+    fn the_refusals_of_ids_generated_always_have_their_codes() {
+        assert_eq!(ids("428C9"), Some(DbError::IdGiven));
+        assert_eq!(ids("2200H"), Some(DbError::IdsSpent));
+        for other in ["23505", "22003", "428C8", ""] {
+            assert_eq!(ids(other), None, "{other}");
+        }
+        let given = DbError::IdGiven;
+        assert_eq!(
+            given.code(),
+            "ZN-S305",
+            "the renderer's code for an id given"
+        );
+        assert_eq!(given.sqlstate(), Some("428C9"));
+        assert_eq!(given.retry_after(), None);
+        assert_eq!(
+            given.to_string(),
+            "ZN-S305: the database refused an id a statement gave (428C9): ids come from the \
+             table's counter; nothing was written"
+        );
+        let spent = DbError::IdsSpent;
+        assert_eq!(spent.code(), "ZN-S393");
+        assert_eq!(spent.sqlstate(), Some("2200H"));
+        assert_eq!(spent.retry_after(), None);
+        assert_eq!(
+            spent.to_string(),
+            "ZN-S393: a table's id counter reached its end of 9007199254740991 (2200H); nothing \
+             was written"
+        );
     }
 }

@@ -31,8 +31,8 @@ use zn_sql::Ident;
 use zn_sql::IdentError;
 use zn_sql::control::{release_tables, sync_table};
 use zn_sql::ddl::{
-    AppRole, Column, ColumnType, CreateTable, DdlOp, DefaultExpr, FrameworkMigration, Identity,
-    PrimaryKey, TENANT_COLUMN, TableColumn,
+    AppRole, Column, ColumnType, CreateTable, DdlOp, DefaultExpr, FrameworkMigration, Generated,
+    Identity, PrimaryKey, TENANT_COLUMN, TableColumn,
 };
 
 /// `zn_module`.
@@ -97,6 +97,7 @@ fn identity(table: &Ident, n: &Names) -> Result<TableColumn, IdentError> {
         column: n.id.clone(),
         sequence: object(table, "id", "seq")?,
         start: 1,
+        generated: Generated::Always,
     }))
 }
 

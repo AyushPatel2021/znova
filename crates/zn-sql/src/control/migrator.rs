@@ -239,9 +239,10 @@ impl Migrator {
             .collect())
     }
 
-    /// Applies one entry and records it. When every op may run in a transaction, the ops and the
-    /// record commit together, so a failure leaves nothing behind. Otherwise (a concurrent index) the
-    /// ops run one by one and the record comes last; a retry skips the ops already in place.
+    /// Applies one entry and records it. When no op needs its own unit ([`DdlOp::own_unit`]), the
+    /// ops and the record commit together, so a failure leaves nothing behind. Otherwise (a
+    /// concurrent index, an id flip) the ops run one by one and the record comes last; a retry skips
+    /// the ops already in place, or runs again the idempotent ones.
     ///
     /// # Errors
     /// `ZN-S321` from the first failing statement.
@@ -250,7 +251,8 @@ impl Migrator {
     }
 
     /// Whether `op` is already in place, from the catalog. Ops that are idempotent as rendered
-    /// (defaults, `DROP NOT NULL`, validation, comments, `DROP INDEX ... IF EXISTS`, functions) always
+    /// (defaults, `DROP NOT NULL`, validation, comments, `DROP INDEX ... IF EXISTS`, functions, an
+    /// id flip) always
     /// run, and so does a constraint added with `replace`. A partial index is checked like an index.
     async fn step(&self, op: &DdlOp) -> Result<Step, DbError> {
         let text = |i: &Ident| Value::Text(i.as_str().to_owned());
@@ -432,7 +434,8 @@ impl Migrator {
             concurrent: false,
         };
         let record = stmt(RECORD, vec![Value::Text(migration.id.to_owned())]);
-        if migration.ops.iter().all(DdlOp::in_transaction) {
+        // An entry holding a concurrent step or an id flip applies op by op ([`DdlOp::own_unit`]).
+        if !migration.ops.iter().any(DdlOp::own_unit) {
             self.client
                 .batch_execute("BEGIN")
                 .await

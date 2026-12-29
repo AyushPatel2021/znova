@@ -521,6 +521,7 @@ mod tests {
                 column: Ident::new("n")?,
                 sequence: Ident::new("zn_forgotten__n__seq")?,
                 start: 1,
+                generated: crate::ddl::Generated::Always,
             }));
         ops.push(DdlOp::CreateControlTable(extra));
         let found = control_relations(&ops);

@@ -36,7 +36,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use zn_engine::manifest::Manifest;
-use zn_schema::{CatalogChange, PathIndex, Phase, Plan, PlanInput, Retired, Risk, Step};
+use zn_schema::{CatalogChange, Ids, PathIndex, Phase, Plan, PlanInput, Retired, Risk, Step};
 use zn_sql::DbError;
 use zn_sql::control::{DEV, Mark, Migrator, RelaxedColumn, Release, ReleasePhase, Seen};
 use zn_sql::ddl::{AppRole, DdlOp, IndexFilter, PartialIndex};
@@ -419,6 +419,8 @@ pub(crate) async fn schema(
     let mut next = state.next(target, retired, &plan.catalog);
     // As the older framework recorded it (none), so its contract plans again without them.
     next.path_indexes = next.path_indexes.take().filter(|_| !older_expanding);
+    // The same for ids generated always (decisions 5 "Ids generated always").
+    next.ids_always = !older_ids(&r);
     let id = match r.expanding {
         Some((id, _, _)) => id,
         // Recorded first, so a run that stops part way can only be resumed toward this target.
@@ -483,7 +485,8 @@ fn changes_path_indexes(plan: &Plan) -> bool {
 /// The plan from `state` to `target`, with the path indexes the database holds; `file` fields as
 /// handles when `older_files` (a release a framework from before file references recorded,
 /// resumed); the installed numbered fields' indexes unless `numbered` (the state's release says
-/// they are built, or a release recorded before they were planned is resumed).
+/// they are built, or a release recorded before they were planned is resumed); ids as the state
+/// says ([`State::ids`]).
 fn plan_next(
     state: &State,
     target: &[Manifest],
@@ -497,7 +500,7 @@ fn plan_next(
         target,
         retired,
         app_role,
-        Some(&held),
+        (Some(&held), state.ids()),
         (older_files, numbered),
     )
 }
@@ -506,7 +509,8 @@ fn plan_next(
 /// with path indexes only when that release recorded them (docs/decisions.md section 5), its
 /// `file` fields as handles when a framework from before file references recorded it (7.8), and
 /// the installed numbered fields' indexes only when it built them over a release that had not
-/// (`(before, state)` of [`Release::numbered_indexes`]; 7.17 part 4, #573).
+/// (`(before, state)` of [`Release::numbered_indexes`]; 7.17 part 4, #573), and its ids as it made
+/// them ([`State::recorded_ids`], decisions 5 "Ids generated always").
 fn plan_recorded(
     (before, state): (&State, &State),
     (numbered_before, numbered_state): (bool, bool),
@@ -520,18 +524,19 @@ fn plan_recorded(
         &state.target,
         &state.retired(),
         app_role,
-        path_indexes,
+        (path_indexes, state.recorded_ids(before)),
         (state.file_handles(), numbered),
     )
 }
 
-/// `(older_files, numbered_held)`: [`PlanInput::older_files`] and [`PlanInput::numbered_held`].
+/// `(path_indexes, ids)`: [`PlanInput::path_indexes`] and [`PlanInput::ids`]; `(older_files,
+/// numbered_held)`: [`PlanInput::older_files`] and [`PlanInput::numbered_held`].
 fn plan_for(
     state: &State,
     target: &[Manifest],
     retired: &Retired,
     app_role: &AppRole,
-    path_indexes: Option<&BTreeSet<PathIndex>>,
+    (path_indexes, ids): (Option<&BTreeSet<PathIndex>>, Ids),
     (older_files, numbered_held): (bool, bool),
 ) -> Result<Plan, InstallError> {
     let catalog = state.catalog()?;
@@ -544,6 +549,7 @@ fn plan_for(
         path_indexes,
         older_files,
         numbered_held,
+        ids,
     })
     .map_err(InstallError::Plan)
 }
@@ -664,7 +670,7 @@ fn serves_as_is(
 /// framework left `expanding`: one that recorded no path indexes is planned without them, as it
 /// was, and its hash matches; the next run adds them (docs/decisions.md section 5 "Indexes for
 /// declared paths"). The same for one recorded before the installed numbered fields' indexes were
-/// planned (7.17 part 4, #573).
+/// planned (7.17 part 4, #573), and for one recorded before ids were generated always ([`older_ids`]).
 fn plan_toward(
     r: &Releases,
     target: &[Manifest],
@@ -683,18 +689,20 @@ fn plan_toward(
         .expanding
         .as_ref()
         .is_some_and(|(_, _, recorded)| recorded.file_handles());
-    let plan = if older {
-        plan_for(
-            &r.state,
-            target,
-            retired,
-            app_role,
-            None,
-            (older_files, numbered),
-        )?
+    let ids = if older_ids(r) {
+        Ids::Older
     } else {
-        plan_next(&r.state, target, retired, app_role, (older_files, numbered))?
+        r.state.ids()
     };
+    let held = r.state.held_path_indexes()?;
+    let plan = plan_for(
+        &r.state,
+        target,
+        retired,
+        app_role,
+        ((!older).then_some(&held), ids),
+        (older_files, numbered),
+    )?;
     Ok((plan, older))
 }
 
@@ -1047,10 +1055,13 @@ impl Eq for RelaxSleep {}
 
 /// A plan that changes the database even with the same target: its path indexes change (a database
 /// installed before them gets them on the next run; docs/decisions.md section 5 "Indexes for
-/// declared paths"), its file handles move to references (7.8), or it builds a numbered field's
-/// unique index (7.17 part 4, #573).
+/// declared paths"), its file handles move to references (7.8), it builds a numbered field's
+/// unique index (7.17 part 4, #573), or it makes installed ids generated always ([`flips_ids`]).
 fn changes_alone(plan: &Plan) -> bool {
-    changes_path_indexes(plan) || builds_numbered_indexes(plan) || moves_file_handles(plan)
+    changes_path_indexes(plan)
+        || builds_numbered_indexes(plan)
+        || moves_file_handles(plan)
+        || flips_ids(plan)
 }
 
 /// A plan that builds a numbered field's unique index: a new numbered field, or an installed one
@@ -1571,6 +1582,24 @@ async fn behind_first(
 /// The first ten of `ids`, for a warning (its count says how many there are).
 fn first_ids(ids: &[i64]) -> &[i64] {
     &ids[..ids.len().min(10)]
+}
+
+// ── ids generated always | docs/decisions.md 5 "Ids generated always" (#754) ──
+
+/// Whether the release `r` resumes was recorded by a framework from before ids were generated
+/// always (its state lacks the flag): it is finished as it was planned ([`Ids::Older`]), and the
+/// next run flips the installed tables.
+fn older_ids(r: &Releases) -> bool {
+    r.expanding
+        .as_ref()
+        .is_some_and(|(_, _, recorded)| !recorded.ids_always)
+}
+
+/// A plan that makes an installed model table's id generated always ([`Ids::Adopt`]).
+fn flips_ids(plan: &Plan) -> bool {
+    plan.steps
+        .iter()
+        .any(|s| matches!(s.op, DdlOp::IdentityAlways { .. }))
 }
 
 #[cfg(test)]

@@ -16,8 +16,8 @@
 use super::{Migrator, stmt};
 use crate::db::{execute, run};
 use crate::ddl::{
-    self, Check, ColumnType, CreateControlTable, DdlOp, DefaultExpr, Identity, NamedCheck,
-    PrimaryKey, SqlText, TableColumn,
+    self, Check, ColumnType, CreateControlTable, DdlOp, DefaultExpr, Generated, Identity,
+    NamedCheck, PrimaryKey, SqlText, TableColumn,
 };
 use crate::error::DbError;
 use crate::ident::{Ident, IdentError};
@@ -120,6 +120,7 @@ pub fn release_tables() -> Result<Vec<DdlOp>, IdentError> {
                 column: id("id")?,
                 sequence: id("zn_schema_release__id__seq")?,
                 start: 1,
+                generated: Generated::Always,
             }),
             column("phase", ColumnType::Text, None)?,
             column("plan_sha256", ColumnType::Text, None)?,
