@@ -46,6 +46,10 @@
 //!   field and action (`tests/money.rs`).
 //! - the compute `sales$order$compute$fee`, the formula `deposit * rate` cut to two decimals, for
 //!   the money test that adds those fields (`tests/money.rs`, #912).
+//! - the compute `flatFee` (an order's `flat`: 10.5 when its terms are `cents`, else 17), and the
+//!   line computes `lineCurrency` (its order's currency), `lineFlat` (10.5 when its description is
+//!   `cents`, else 17) and `sales$order_line$compute$copy` (its price rounded to two digits), for
+//!   the money tests that add those fields (`tests/money.rs`, #937, #940).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -207,6 +211,21 @@ export function takeDeposit(batch, params) {
 }
 export function sales$order$compute$fee(batch) {
   return __znRecords.formula({ op: "mul", args: [{ field: "deposit" }, { field: "rate" }], scale: 2 }, "fee", { k: "money" }, { deposit: { k: "money" }, rate: { k: "decimal" } }, batch, __znDecimal);
+}
+const __flatS = __znRecords.frozenJson("{\"currency\":{\"k\":\"ref\"},\"terms\":{\"k\":\"text\"}}");
+export function flatFee(batch) {
+  return __znRecords.compute((r) => r.terms === "cents" ? "10.5" : "17", "flat", { k: "money" }, __flatS, batch);
+}
+const __lineCurrencyS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"currency\":{\"k\":\"ref\"}}}}");
+export function lineCurrency(batch) {
+  return __znRecords.compute((r) => r.order === null ? null : r.order.currency, "currency", { k: "ref" }, __lineCurrencyS, batch);
+}
+const __lineFlatS = __znRecords.frozenJson("{\"currency\":{\"k\":\"ref\"},\"description\":{\"k\":\"text\"}}");
+export function lineFlat(batch) {
+  return __znRecords.compute((r) => r.description === "cents" ? "10.5" : "17", "line_flat", { k: "money" }, __lineFlatS, batch);
+}
+export function sales$order_line$compute$copy(batch) {
+  return __znRecords.formula({ op: "round", args: [{ field: "price" }], scale: 2 }, "copy", { k: "money" }, { price: { k: "decimal" } }, batch, __znDecimal);
 }
 "#;
 
