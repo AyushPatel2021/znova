@@ -12,7 +12,7 @@ a finished item moves to `docs/status-history.md`.
 4. **CI-1, CI-2, CI-3** (merged, #7; with the daily advisory scan, routine RO1, in the same pull request). CI-1: a Rust build
    cache for the `rust` and `perf` jobs, keyed on the lockfile and toolchain, saved on `main` only. CI-2: lighter
    debug info, no incremental builds and only the needed toolchain components in CI. CI-3: a changes job so
-   docs-only changes skip the slow jobs (a job-level `if`, so the five required checks still report), a failing
+   docs-only changes skip the slow jobs (a job-level `if`, so the required checks still report), a failing
    cheap job stops the slow ones, a pnpm cache. **Merged** (#7, branch `ci/cache-skip-schedule`): the
    `changes` job skips `rust`, `perf` and `cargo-deny` on a change of only markdown or `docs/` (not
    `docs/error-codes.md`, which two crates compile in); caches are restored on every run and saved on `main`
@@ -1056,11 +1056,12 @@ a finished item moves to `docs/status-history.md`.
       `retain` with a reason), model `retention`, `ai: true` on a personal field. `zn check` codes
       `ZN-E260`-`ZN-E269` (search and embeddings never name a sensitive field).
     - Encryption: a seal key per tenant and a lookup key per tenant and field in `zn_field_key`, wrapped by 7.6's
-      master key; AES-256-GCM-SIV bound to tenant, model, record, field and key version (record ids from per-process
-      id blocks, PV1a); HMAC-SHA256 cut to 16 bytes for lookups on string, email, phone and url only; a bounded cache
-      of keys with a time limit, never of values; seal rotation by paged compare-and-set; both hash columns made with
-      the field, so a lookup rotation is driven by key rows through the cache, with no DDL; a field made sensitive
-      takes two releases and drops its plain column hard after a verified seal step.
+      master key; AES-256-GCM-SIV bound to tenant, model, record, field and key version (how the seal gets the record id
+      goes to the owner: PV1a's id blocks are superseded by decisions 7.1, owner, 2026-12-29); HMAC-SHA256 cut to 16
+      bytes for lookups on string, email, phone and url only; a bounded cache of keys with a time limit, never of
+      values; seal rotation by paged compare-and-set; both hash columns made with the field, so a lookup rotation is
+      driven by key rows through the cache, with no DDL; a field made sensitive takes two releases and drops its plain
+      column hard after a verified seal step.
     - Every copy stores a sensitive value sealed or leaves it out (`zn_privacy::REACH` flags, a canary test).
     - Erasure: asked for under the `privacy.erase` right (account-wide administrators only), `ai: never`, checked
       again at the apply's start, then run to its end as the framework; plan pages through the
@@ -1082,9 +1083,9 @@ a finished item moves to `docs/status-history.md`.
       shapes in `crates/zn-engine/tests/privacy_graph.rs`), the analytics projection without sensitive fields,
       retention periods up to 1,000,000 days. After the re-review: a cycle of cascades is one node of the delete
       order, so a model it deletes with waits for the whole cycle.
-    - Build: PV0 the manifest contract; PV1a record ids from id blocks; PV1 field encryption (strongest model's
-      review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and
-      the operations guide. The AI mask lands with the AI path.
+    - Build: PV0 the manifest contract; PV1a (id blocks) is superseded by decisions 7.1 (owner, 2026-12-29); PV1 field
+      encryption (strongest model's review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4
+      retention; PV5 backups and the operations guide. The AI mask lands with the AI path.
 
 ## Next 35: Discussion capabilities and mail
 
@@ -1289,9 +1290,8 @@ a finished item moves to `docs/status-history.md`.
       date parts name, and moves the counter past kept and drawn numbers; changes of kind, scope, reset, date or
       assign, and adding or removing `sequence` on an installed field, are refused by the plan.
     - Administration: `sequence.manage` for account-wide administrators, raise only with a reason, audited, `ai:
-      never`; after a point-in-time restore every numbered field is marked (`zn_sequence_hold`): gapless draws wait
-      for an administrator's confirm per sequence (series first drawn after T included), fast counters jump by
-      `ZN_RESTORE_SEQUENCE_GAP` (1,000,000) and new fast series start past it.
+      never`; after a point-in-time restore there is no hold and no counter move: numbering continues from the restored
+      data (owner, 2026-12-29).
     - Codes `ZN-E430`-`ZN-E439`, `ZN-H810`-`ZN-H818`, `ZN-S350`-`ZN-S353` (reserved).
     - Build: SQ0 the manifest contract and vectors; SQ1 gapless numbering with the tenant's today, the concurrency
       tests and the contention measurement; SQ2 fast numbering; SQ3 administration; SQ4 restores (after DP7). Issues:
