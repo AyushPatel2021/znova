@@ -525,8 +525,10 @@ fn chain_registry() -> Registry {
     Registry::load(&[manifest], &Catalog::default()).unwrap_or_else(|e| panic!("{e:?}"))
 }
 
-/// Every registry the equality tests run over: the spec examples, the base module, the engine
-/// fixtures, the formula fixture, the synthetic chain and a small scale registry.
+/// Every registry the equality tests run over: the spec examples, the engine fixtures, the formula
+/// fixture, the synthetic chain and a small scale registry. Not `modules/`: a crate's source never
+/// compiles a module in (the upgrade gate's inputs), and the base module's one stored compute reads
+/// only its own row and a reference, a shape the examples hold.
 fn every_registry() -> Vec<(&'static str, Registry)> {
     vec![
         (
@@ -538,10 +540,6 @@ fn every_registry() -> Vec<(&'static str, Registry)> {
                 include_str!("../../../../spec/examples/invoicing/dist/manifest.json"),
                 include_str!("../../../../spec/examples/sales_invoicing/dist/manifest.json"),
             ]),
-        ),
-        (
-            "modules/base",
-            load(&[include_str!("../../../../modules/base/dist/manifest.json")]),
         ),
         (
             "engine fixtures",
