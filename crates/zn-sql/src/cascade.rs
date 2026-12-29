@@ -182,8 +182,7 @@ fn jobs(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
                 column: id("id")?,
                 sequence: object(t, "id", "seq")?,
                 start: 1,
-                // until sql-0022-ids-always-jobs (#754 PR B)
-                generated: Generated::ByDefault,
+                generated: Generated::Always,
             }),
             column("model", ColumnType::Text, true)?,
             column("starter", ColumnType::Bigint, false)?,

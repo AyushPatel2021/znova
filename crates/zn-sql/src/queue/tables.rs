@@ -60,8 +60,7 @@ fn job(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
     let table = CreateTable {
         table: id(t)?,
         columns: vec![
-            // until sql-0022-ids-always-jobs (#754 PR B)
-            identity(t, Generated::ByDefault)?,
+            identity(t, Generated::Always)?,
             column(TENANT_COLUMN, ColumnType::Bigint, true, None)?,
             column("kind", ColumnType::Text, true, None)?,
             column("payload", ColumnType::Jsonb, true, None)?,

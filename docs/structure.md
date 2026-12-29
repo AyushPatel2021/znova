@@ -462,7 +462,8 @@ znova/
                                   live in `tests/bulk.rs`, the render bench `benches/bulk_insert.rs`
                                   and the measurement `examples/bulk_measure.rs`;
                                   `ids` (decisions 7.1 "Record ids are the framework's", #754: migration
-                                  `sql-0021-ids-always`, every framework identity `GENERATED ALWAYS`
+                                  `sql-0021-ids-always`, then `sql-0022-ids-always-jobs` for the
+                                  jobs' two tables, every framework identity `GENERATED ALWAYS`
                                   bounded by `ddl::ID_MAX`, 2^53 - 1; `DdlOp::IdentityAlways`), live
                                   in `tests/ids.rs`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;
