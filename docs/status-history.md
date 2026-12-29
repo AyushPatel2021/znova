@@ -720,3 +720,13 @@ plans without it so its walk can move the tenant (`SYNC_VERSION` 2). The way out
 again, which moves them. With it: the walk
 names its `ZN-M096` tenants in the run's order again, a planner test also checks a fresh install's keys are made in
 the foreign key stage, and two doc wordings. Decisions 5 "A contract waits for every tenant of its release" (#849).
+
+## A write's recompute check and a delete run no longer scan the registry (2026-12-29)
+
+The plan indexes each watch under the owner and target it makes due, with the groups whose writes set it off
+(`Plan::watchers`, built once with the plan), so `Effects::may_recompute` (the money re-fit's check, per record and
+money field) walks only what can reach the group (`Plan::upstream`) instead of every watch of the registry for each
+group reached. The watch build finds the watch to merge into through a map, so it is linear in the `depends` paths
+instead of quadratic in the watches of a model every owner watches. Benches `zn-logic/watch_reach` and
+`zn-logic/plan_build` on a registry of 2,000 models of 30 fields. Decisions 2.2 "On the write path, as built"
+(#929).
