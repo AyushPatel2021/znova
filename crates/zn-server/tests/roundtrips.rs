@@ -2078,6 +2078,12 @@ fn jobs_cases() -> Vec<Case> {
 fn the_jobs_route_stays_within_its_budget() -> Result {
     zn_sql::block_on(async {
         let (s, _) = shop(false).await?;
+        // The queue, whose rows the read joins for the job ahead.
+        zn_server::migrate::run(
+            s.db.owner_url(),
+            &[zn_jobs::framework_migrations(&common::app_role()?)?],
+        )
+        .await?;
         // The warm-up: fills the host and time-zone caches.
         s.get(ACME, ALICE, "contacts:contact", 1).await?;
         run(&s, &jobs_cases(), false).await?;

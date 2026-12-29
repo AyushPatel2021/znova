@@ -104,6 +104,12 @@ znova/
                                   clock; `writes/tests.rs`, `tests/write_allowance.rs`;
                                   the job worker (`jobs`: the framework sweep and module schedules, a
                                   page at a time as their role through `records::schedule`, `ZN_JOBS`);
+                                  the delete job (`cascade/`, decisions 2.2 "The delete job, part 1: the
+                                  server"): `edges.rs` what a job of each root model relies on (tables,
+                                  expected foreign keys, walk edges, digest), `start.rs` the start
+                                  (`503 ZN-H445`, `ZN-H528`), `job.rs` the bulk kind's handler and its
+                                  counts, `route.rs` `GET /api/v1/jobs/{id}` (`404 ZN-H518`);
+                                  `tests/cascade_job.rs`;
                                   no data caps on reads (decisions 3): pages cut to the answer
                                   budget (`records/page.rs`, the `ZN_*` read settings `Reads`),
                                   keyset cursors `next`/`after` and `more` (`records/cursor.rs`),
