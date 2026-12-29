@@ -6833,7 +6833,9 @@ measured unless marked as a guess.
       of that file (sent to the parser as `mbMs`), so a large file is not stopped at the 10 s of a request (the
       dense source took about 2.8 s per 600 KB file at load 9). The out-of-memory words are read on every line of
       stderr as it comes, before the kept start and end are cut, since Go prints its words and then every
-      goroutine's stack, longer than the kept end. A compiler that made no program (its client builds the list
+      goroutine's stack, longer than the kept end; a line too long to wait for is read in pieces, and the last 64
+      characters of a piece are read again with the next, so words split between two pieces are found too (#921).
+      A compiler that made no program (its client builds the list
       with `?.`) is the clear error "the TypeScript parser did not read the sources". The test of one module of
       one-line files runs 5,000 of them, not 20,000 (98 s at load 8.4): the old path took 44 s for 1,000, so a
       regression still fails. Tests: both size formulas at their most and every setting at its most cut to the
@@ -6863,8 +6865,11 @@ measured unless marked as a guess.
       above it goes alone. So data is not capped in practice (an answer runs about one byte per source byte, and
       the copy limit's most is 1 GiB of source), but a folder whose answer passes 512 MiB would be refused, and
       that is the one ceiling left. The parent builds the key paths of the compact table only when a position
-      names one, each once, and counts their segments against a third of the folder's bound (`pathBudget`: the
-      plain form spent at least three bytes on a segment), refusing past it; an entry deeper than
+      names one, each once, and counts their segments against a third of the folder's bound cut to the answer
+      ceiling (`pathBudget`: the plain form spent at least three bytes on a segment, so a plain answer within the
+      same cap never held more; at most about 179 million), refusing past it; not a third of the answer's own
+      length, which is shorter than the plain form by the depth of its shared paths and would refuse a sound answer
+      of deeply nested keys; an entry deeper than
       `MAX_SHADOW_DEPTH` or repeating a parent and segment is refused, so a table of long chains (about 420,000
       entries inside 4 MiB would expand to about 9e10 segments) cannot exhaust the parent's heap. Rejected:
       raising the fixed 4 MB (it would still not grow with the folder); positions in a second answer or a file (a

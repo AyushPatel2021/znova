@@ -120,10 +120,11 @@ memory the parser and its compiler may use, each, in MiB, default 5120, 1024 to 
 cut to fit under it, and a folder that needs more on its own is ZN-M036; the host needs about twice
 it free), ZN_BUILD_CHECK_FILE_MS (the time each source file adds to the parser's time and to its wait
 for the syntax trees, default 20, 0 to 60000), ZN_BUILD_CHECK_MB_MS (the time each MB of source adds
-to both, default 15000, 0 to 3600000), ZN_BUILD_CHECK_ANSWER_BYTES (the base of the parser's answer
-per folder, default 4194304, 0 to 1073741824, 0 for the folder's share alone; each folder adds 1024
-per file and 32 per byte of its file names and source, up to V8's longest string, about 512 MiB, for
-one answer) and ZN_BUILD_CACHE (a value out of range is ZN-M122). Exits with zn-build's status.
+to both and, per MB of that file, to each file's request, default 15000, 0 to 3600000),
+ZN_BUILD_CHECK_ANSWER_BYTES (the base of the parser's answer per folder, default 4194304, 0 to
+1073741824, 0 for the folder's share alone; each folder adds 1024 per file and 32 per byte of its file
+names and source, up to V8's longest string, about 512 MiB, for one answer) and ZN_BUILD_CACHE (a
+value out of range is ZN-M122). Exits with zn-build's status.
 
 After the build, zn-build checks the shipped records of each folder (data/*.json, demo/*.json)
 against its manifest without a database: file layout, fields and values, keys and references,

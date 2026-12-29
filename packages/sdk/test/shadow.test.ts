@@ -1071,3 +1071,42 @@ test("one answer is never past V8's longest string: past it, it is refused, code
   assert.match(over.message, /answered more than 4000 bytes, the most one answer can be read in \(V8's longest string\)/);
 });
 
+test("out-of-memory words split across two pieces of one long stderr line are still read", async () => {
+  await withScratch(async (dir) => {
+    // A line longer than the stderr kept is taken in pieces as it comes; V8's words end it, split by a pause between
+    // two writes (were the writes joined, one piece holds them whole and the test still holds).
+    const split = join(dir, "split.mjs");
+    writeFileSync(split, `process.stderr.write("x".repeat(${String(SHADOW_STDERR_BYTES + 100)}) + " JavaScript heap out", () => setTimeout(() => process.stderr.write(" of memory\\n", () => process.exit(3)), 200));\n`);
+    const error = await findShadowedBuilders(new Map([["a.ts", "export {};\n"]]), { timeoutMs: FAR_MS, parser: split }).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    assert.ok(error instanceof DefinitionError, String(error));
+    assert.match(error.message, /failed \(exit code 3\) \(out of memory: /);
+    assert.equal(error.fix, MEMORY_FIX);
+  });
+});
+
+test("the path budget follows the answer's cap, its bound cut to the answer ceiling", async () => {
+  await withScratch(async (dir) => {
+    // A parser answering one 1000-deep chain with a position on every link: 500,500 segments to build, in an answer
+    // of about 20 KB. Under the folder's bound (over 4 MiB) the budget holds them; with the ceiling lowered to 30,000
+    // bytes, which the answer still fits, the budget is 10,000 and the same answer is refused, coded.
+    const deep = join(dir, "deep.mjs");
+    writeFileSync(
+      deep,
+      `const paths = Array.from({ length: 1000 }, (_, i) => [i - 1, ""]);\nconst list = Array.from({ length: 1000 }, (_, i) => [i, 1, 1]);\nprocess.stdout.write(JSON.stringify({ found: [["a.ts", null]], hints: [], more: 0, positions: { paths, files: [["a.ts", list]] } }));\n`,
+    );
+    const sources = new Map([["a.ts", "export {};\n"]]);
+    const read = await readSources(sources, { parser: deep });
+    assert.equal(read.positions.found[0]?.[1].length, 1000);
+    const refused = await readSources(sources, { parser: deep, answerCeiling: 30_000 }).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    assert.ok(refused instanceof DefinitionError, String(refused));
+    assert.equal(refused.code, "ZN-M036");
+    assert.match(refused.message, /more than 10000 segments/);
+  });
+});
+

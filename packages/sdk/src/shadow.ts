@@ -99,6 +99,8 @@ export const SHADOW_CLOSE_MS = 2_000;
  * first) and the rest from its end (V8 and Go print why they died last); what lies between is dropped and counted.
  */
 export const SHADOW_STDERR_BYTES = 16 * 1024;
+/** How much of the end of one piece of a long stderr line is read again with the next ({@link OUT_OF_MEMORY} words are shorter). */
+const STDERR_CARRY = 64;
 /** How much of the start of the parser's stderr is kept, out of SHADOW_STDERR_BYTES. */
 export const SHADOW_STDERR_HEAD_BYTES = 4 * 1024;
 /**
@@ -266,7 +268,7 @@ export async function readSources(sources: ReadonlyMap<string, string>, bounds: 
   if (sources.size === 0) return { found: new Map(), hints: { hints: [], more: 0 }, positions: NO_POSITIONS };
   const answer = answerBytes(sources, bounds.answerBytes);
   const { parsed, stderr } = await ask({ files: [...sources] }, bounds, { folders: 1, files: sources.size, bytes: sourceBytes([sources]), answer });
-  return readAnswer(parsed, sources, stderr, answer);
+  return readAnswer(parsed, sources, stderr, Math.min(answer, bounds.answerCeiling ?? ANSWER_CEILING_BYTES));
 }
 
 /** What {@link ask} may be given: the bounds of one batch and its test seams. */
@@ -458,7 +460,13 @@ async function askOnce(
   }
 }
 
-/** One folder's answer: a finding (or none) for each of `sources`, and the hints of the clean files; `where` names the folder in a batch. */
+/**
+ * One folder's answer: a finding (or none) for each of `sources`, and the hints of the clean files; `where` names the
+ * folder in a batch. `cap` is the most its answer could be, its bound cut to the answer ceiling, which bounds the key
+ * paths its positions may build ({@link pathBudget}): never more segments than a plain-form answer within that cap
+ * could have held. Not the answer's own length: the compact form is shorter than the plain one by the depth of its
+ * shared paths, so a third of it would refuse a sound answer of deeply nested keys.
+ */
 function readAnswer(raw: unknown, sources: ReadonlyMap<string, string>, stderr: string, cap: number, where = ""): Read {
   const parsed = (typeof raw === "object" && raw !== null ? raw : {}) as { readonly found?: unknown; readonly hints?: unknown; readonly more?: unknown; readonly positions?: unknown };
   if (!Array.isArray(parsed.found)) throw parserFailed("answered without findings", stderr, where);
@@ -608,7 +616,7 @@ async function readBatches(
       const named = many ? ` of ${shown[index] ?? ""}` : "";
       const cap = caps[at] ?? 0;
       if (utf8Length(JSON.stringify(group)) > cap) throw parserFailed(`answered more than ${String(cap)} bytes for one module folder (ZN_BUILD_CHECK_ANSWER_BYTES and its share of its files and source)`, stderr, named);
-      done(index, readAnswer(group, sources[at] ?? new Map(), stderr, cap, named));
+      done(index, readAnswer(group, sources[at] ?? new Map(), stderr, Math.min(cap, ANSWER_CEILING_BYTES), named));
     });
   }
 }
@@ -753,6 +761,8 @@ class StderrReader {
   #tail = "";
   #dropped = 0;
   #line = "";
+  /** The end of the last piece of a line too long to wait for, so words split across two pieces are still read. */
+  #carry = "";
 
   add(chunk: string): void {
     this.#line += chunk;
@@ -778,7 +788,8 @@ class StderrReader {
       this.stage = line.slice(STAGE_MARK.length).trimEnd();
       return;
     }
-    if (!this.outOfMemory && OUT_OF_MEMORY.test(line)) this.outOfMemory = true;
+    if (!this.outOfMemory && OUT_OF_MEMORY.test(this.#carry + line)) this.outOfMemory = true;
+    this.#carry = line.endsWith("\n") ? "" : line.slice(-STDERR_CARRY);
     const room = SHADOW_STDERR_HEAD_BYTES - this.#head.length;
     this.#head += line.slice(0, Math.max(0, room));
     this.#tail += line.slice(Math.max(0, room));
@@ -993,8 +1004,9 @@ export function folderAnswerBytes({ files, bytes, names = 0 }: FolderSize, base:
 }
 
 /**
- * The most key path segments the parent builds from one folder's compact positions, under an answer bound of `cap`
- * bytes: a third of it, since in the plain form each segment took at least three bytes (its quotes and a comma).
+ * The most key path segments the parent builds from one folder's compact positions, under an answer cap of `cap`
+ * bytes (its bound, cut to {@link ANSWER_CEILING_BYTES}): a third of it, since in the plain form each segment took at
+ * least three bytes (its quotes and a comma). At the ceiling, about 179 million segments.
  */
 export function pathBudget(cap: number): number {
   return Math.floor(cap / 3);
