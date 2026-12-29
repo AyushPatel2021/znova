@@ -1051,3 +1051,135 @@ fn a_delete_whose_scope_reads_a_stored_compute_keeps_the_check_after_the_write()
         Ok(())
     })?
 }
+
+/// The shop where sales adds the action `contact_ops` (`runOps`, `sales:manager`) to
+/// `contacts:contact` through its extension of that model: contacts, the model's owner, ships no
+/// logic, so only the sales bundle can run it.
+fn contact_ops_patch(sales: &mut Json) -> Result {
+    let ext = sales["extensions"]
+        .as_array_mut()
+        .and_then(|e| e.iter_mut().find(|e| e["target"] == "contacts:contact"))
+        .ok_or("no extension of contacts:contact")?;
+    ext["actions"] = json!([{
+        "name": "contact_ops", "label": "Contact ops", "help": "Applies the write set it is given",
+        "function": "runOps", "ai": "never", "records": "one", "roles": ["sales:manager"],
+        "targets": ["current", "pane"],
+        "params": [
+            { "name": "ops", "label": "Ops", "help": "The write set as JSON text",
+              "type": { "kind": "text" }, "required": true, "pii": false },
+        ],
+    }]);
+    Ok(())
+}
+
+/// An action another module's extension adds is that module's (decisions 2.2 "Actions"): its bundle
+/// runs the function and the write set is applied as that module sees the models, so Mia's call on
+/// a contact updates a sales order. Its declared targets change nothing in the answer.
+#[test]
+fn an_action_an_extension_adds_runs_in_the_extending_modules_bundle() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &contact_ops_patch).await?;
+        let id = alice_order(&s, "X1").await?;
+        let ops = json!([update_op(
+            id,
+            &json!({ "terms": "Agreed with the contact" })
+        )]);
+        let body = json!({ "ids": [RICH], "args": { "ops": ops.to_string() } });
+        let answer = s
+            .post(ACME, MIA, "contacts:contact", "actions/contact_ops", &body)
+            .await?;
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+        assert_eq!(answer.1["action"], json!("contact_ops"));
+        assert!(answer.1.get("open").is_none(), "{}", answer.1);
+        let (_, read) = s.get(ACME, MIA, "sales:order", id).await?;
+        assert_eq!(read["record"]["terms"], json!("Agreed with the contact"));
+        // Alice holds no sales:manager: the action is not hers to run, as for an owned action.
+        let refused = s
+            .post(
+                ACME,
+                ALICE,
+                "contacts:contact",
+                "actions/contact_ops",
+                &body,
+            )
+            .await?;
+        assert_eq!(err(&refused).0, StatusCode::NOT_FOUND, "{}", refused.1);
+        Ok(())
+    })?
+}
+
+/// The shop of [`contact_ops_patch`] with `credit_limit`, the field sales adds to the contact,
+/// read-only.
+fn read_only_credit_patch(sales: &mut Json) -> Result {
+    contact_ops_patch(sales)?;
+    let field = sales["extensions"]
+        .as_array_mut()
+        .and_then(|e| e.iter_mut().find(|e| e["target"] == "contacts:contact"))
+        .and_then(|e| e["fields"].as_array_mut())
+        .and_then(|f| f.iter_mut().find(|f| f["name"] == "credit_limit"))
+        .ok_or("no credit_limit on the contact")?;
+    field["readonly"] = json!(true);
+    Ok(())
+}
+
+/// An action an extension adds writes as its declaring module sees the models (decisions 2.2
+/// "Actions an extension adds"): sales may set the read-only `credit_limit` it declares on the
+/// contact, but a read-only field another module declares (base's role `key`) is a contract breach,
+/// `ZN-H423` with `ZN-L604`, and nothing of the set is written.
+#[test]
+fn an_extension_action_writes_read_only_fields_as_its_own_module_sees_them() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &read_only_credit_patch).await?;
+        // Contacts are updated by their owner (`own_contacts`): Mia owns Rich here.
+        s.owner(&format!(
+            "UPDATE contacts_contact SET owner = 3 WHERE tenant_id = {} AND id = {RICH}",
+            s.acme.0
+        ))
+        .await?;
+        let body = |ops: &Json| json!({ "ids": [RICH], "args": { "ops": ops.to_string() } });
+        let credit = |value: &str| {
+            json!({ "op": "update", "model": "contacts:contact", "id": RICH.to_string(),
+                    "values": { "credit_limit": value } })
+        };
+        let own = json!([credit("750.00")]);
+        let answer = s
+            .post(
+                ACME,
+                MIA,
+                "contacts:contact",
+                "actions/contact_ops",
+                &body(&own),
+            )
+            .await?;
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+        let (_, read) = s.get(ACME, MIA, "contacts:contact", RICH).await?;
+        assert_eq!(read["record"]["credit_limit"], json!("750.00"), "{read}");
+        let other = json!([
+            credit("1.00"),
+            { "op": "update", "model": "base:role", "id": "1", "values": { "key": "sales:root" } },
+        ]);
+        let refused = s
+            .post(
+                ACME,
+                MIA,
+                "contacts:contact",
+                "actions/contact_ops",
+                &body(&other),
+            )
+            .await?;
+        assert_eq!(
+            err(&refused),
+            (StatusCode::INTERNAL_SERVER_ERROR, "ZN-H423", None),
+            "{refused:?}"
+        );
+        let message = refused.1["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("ZN-L604")
+                && message.contains("base:role.key is read-only and declared by another module"),
+            "{message}"
+        );
+        let (_, read) = s.get(ACME, MIA, "contacts:contact", RICH).await?;
+        assert_eq!(read["record"]["credit_limit"], json!("750.00"), "{read}");
+        Ok(())
+    })?
+}

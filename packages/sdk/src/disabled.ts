@@ -121,10 +121,10 @@ export function requireNoDisabledReferences(manifest: ManifestJson, disabled: re
       }
     }
   }
-  for (const model of manifest.models ?? []) {
-    for (const action of model.actions ?? []) {
+  for (const { id, actions } of [...(manifest.models ?? []), ...(manifest.extensions ?? []).map((e) => ({ id: e.target, actions: e.actions }))]) {
+    for (const action of actions ?? []) {
       for (const param of action.params ?? []) {
-        if (param.type.kind === "ref" && offModels.has(param.type.target)) found.push(`argument ${param.name} of action ${model.id}.${action.name} refers to ${param.type.target}`);
+        if (param.type.kind === "ref" && offModels.has(param.type.target)) found.push(`argument ${param.name} of action ${id}.${action.name} refers to ${param.type.target}`);
       }
     }
   }
@@ -217,6 +217,12 @@ function pathUses(manifest: ManifestJson): { readonly what: string; readonly mod
     for (const action of model.actions ?? []) {
       const paths = [...(action.reads ?? []), ...(action.when === undefined ? [] : filterPaths(action.when))];
       uses.push({ what: `action ${action.name} of ${model.id}`, model: model.id, paths });
+    }
+  }
+  for (const ext of manifest.extensions ?? []) {
+    for (const action of ext.actions ?? []) {
+      const paths = [...(action.reads ?? []), ...(action.when === undefined ? [] : filterPaths(action.when))];
+      uses.push({ what: `action ${action.name} of ${ext.target}`, model: ext.target, paths });
     }
   }
   for (const schedule of manifest.schedules ?? []) {

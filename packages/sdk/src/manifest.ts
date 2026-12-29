@@ -75,6 +75,8 @@ export interface ModelExtensionJson {
   readonly fields: readonly FieldJson[];
   /** Logic and caller checks of the target this module switches off, by name, sorted. */
   readonly disable?: readonly string[];
+  /** Actions this module adds to the target, run by its own logic. */
+  readonly actions?: readonly ActionJson[];
 }
 
 export interface FieldJson {
@@ -270,6 +272,8 @@ export interface ActionJson {
   readonly writes?: readonly string[];
   /** The mails the action may send (`ctx.after.mail`), sorted; it may send no other. */
   readonly sends?: readonly string[];
+  /** Where a screen the action opens may appear, the default first (decisions 4.5); left out: `["current"]`. */
+  readonly targets?: readonly string[];
 }
 
 /** One argument of an action: a value of a field kind, never stored. */

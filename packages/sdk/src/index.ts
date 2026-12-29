@@ -58,3 +58,6 @@ export { generators } from "./generate-value.ts";
 export type { GeneratedValue, GeneratorBatch, GeneratorFunction, ValuePlace } from "./generate-value.ts";
 export { within } from "./filter.ts";
 export type { WindowDef, WindowJson } from "./filter.ts";
+// Action targets (decisions 4.5): where a screen an action opens appears.
+export { TARGET_NAMES } from "./targets.ts";
+export type { Target } from "./targets.ts";

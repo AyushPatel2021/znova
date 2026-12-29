@@ -3,7 +3,7 @@
 // fields, wrong return types and JavaScript operators in conditions. `pnpm typecheck` runs this file;
 // every `@ts-expect-error` must stay an error.
 
-import { f, model } from "../src/index.ts";
+import { extend, f, model } from "../src/index.ts";
 
 declare module "../src/rows.ts" {
   interface Models {
@@ -160,4 +160,39 @@ export const WrongRetention = model("test:wrong_retention", {
   fields: { closed: f.date("Closed").help("Closed").pii(false) },
   // @ts-expect-error: no such field
   retention: { field: "nope", after: 30, action: "delete" },
+});
+
+// ── Action targets (decisions 4.5): one target or a non-empty list of the six ──
+
+export const Targets = model("test:targets", {
+  label: "Targets",
+  help: "Action targets the types check",
+  fields: { state: f.enum("Status", { draft: "Draft" }).help("State") },
+  actions: {
+    one: { label: "One", help: "A dialog", ai: "never", target: "new", run() {} },
+    two: { label: "Two", help: "In place or beside", ai: "never", target: ["current", "pane"], run() {} },
+    // @ts-expect-error: not a target
+    nope: { label: "Nope", help: "No such target", ai: "never", target: "nope", run() {} },
+    // @ts-expect-error: a list holds at least one target
+    none: { label: "None", help: "An empty list", ai: "never", target: [], run() {} },
+  },
+});
+
+// `extend()` takes actions, typed against the target's fields and its own.
+export const Extended = extend("test:line", {
+  fields: { note: f.text("Note").help("A note").pii(false) },
+  actions: {
+    mark: {
+      label: "Mark",
+      help: "Marks a line",
+      ai: "never",
+      target: "pane",
+      uses: (l) => [l.amount, l.note],
+      run(line) {
+        line.note = "seen";
+      },
+    },
+    // @ts-expect-error: not a field of the line or of the extension
+    wrong: { label: "Wrong", help: "Reads nothing real", ai: "never", uses: (l) => [l.nope], run() {} },
+  },
 });
