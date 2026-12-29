@@ -198,6 +198,10 @@ of 30 fields, a batch of 16 modules of 14 models and 5,000 one-line files pass a
 its answer bound grows with each folder's files and source (`ZN_BUILD_CHECK_ANSWER_BYTES` is only its base) and the
 source positions travel as a compact table of paths, so a module of 63,000 declared keys builds (#921),
 and a parser out of memory fails once as `ZN-M036` naming the setting (decisions 4 "The check's own bounds").
+Sandbox threat list (#925; decisions 2.1 "The sandbox threat list and its finish line"): `docs/sandbox-threats.md`
+names every class of both sandboxes with its proof test; the build sandboxes' rows are closed (their flags turn off
+the built-ins the permission model does not guard, and its test covers them). Open: the runtime rows R7, R9, R14 and
+R20, for a Rust builder; once they close, hardening passes end.
 Source positions (C1 PR 1, #260; decisions 4 "Source positions"): zn-build writes `dist/sources.json` beside the
 manifest, never inside it: each manifest pointer of a declaration (`defineModule`, `defineRoles`, `model()`,
 `extend()`) to its module file, line and column, read from the syntax tree the module check's parser already holds

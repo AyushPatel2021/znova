@@ -708,7 +708,8 @@ znova/
   recipes/                      ○ framework-upgrade codemods, one folder per release
   e2e/                          ○ end-to-end journeys driven by `zn ui`
   evals/                        ○ AI authoring and agent evals
-  docs/                         decisions.md, structure.md, guide/ (hand-written: operations.md),
+  docs/                         decisions.md, structure.md, sandbox-threats.md (the sandbox threat list,
+                                decisions 2.1), guide/ (hand-written: operations.md),
                                 generated/ (ignored: code-map.md, rebuilt at session start)
   deploy/                       ● landing/ (the znova.in coming-soon page); ○ Containerfile, self-host compose, cluster manifests
 ```
