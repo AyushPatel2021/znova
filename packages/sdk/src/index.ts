@@ -59,3 +59,5 @@ export type { FakeKind } from "./generate-catalogue.ts";
 export type { Dist, Draws } from "./generate-counter.ts";
 export { generators } from "./generate-value.ts";
 export type { GeneratedValue, GeneratorBatch, GeneratorFunction, ValuePlace } from "./generate-value.ts";
+export { within } from "./filter.ts";
+export type { WindowDef, WindowJson } from "./filter.ts";

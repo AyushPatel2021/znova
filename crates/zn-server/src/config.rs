@@ -390,6 +390,10 @@ pub struct Config {
     /// job page refused by a delete job's reliance (`ZN-H446`, a schedule page) keeps waiting for
     /// the job before it is buried (docs/decisions.md 2.2, part 3b; #833).
     pub jobs_relied_give_up: Duration,
+    /// `ZN_CASCADE_LIVE_JOBS` (16, 1 to 1,000, else `ZN-H529`): the live delete jobs one tenant may
+    /// hold; a start past it writes nothing (`ZN-H528`, [`zn_sql::cascade::Start::live`];
+    /// docs/decisions.md 2.2, #833 step 5b).
+    pub cascade_live_jobs: u32,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -539,6 +543,7 @@ impl fmt::Debug for Config {
             .field("aggregates", &self.aggregates)
             .field("bulk_pace", &self.bulk_pace)
             .field("jobs_relied_give_up", &self.jobs_relied_give_up)
+            .field("cascade_live_jobs", &self.cascade_live_jobs)
             .finish()
     }
 }
@@ -683,6 +688,7 @@ impl Config {
             aggregates: aggregate_share(&get, if scanners == 0 { readers } else { scanners })?,
             bulk_pace: bulk_pace(&get)?,
             jobs_relied_give_up: jobs_relied_give_up(&get)?,
+            cascade_live_jobs: cascade_live_jobs(&get)?,
         };
         config.relax_fits()?;
         config.blocking_fits()?;
@@ -2771,6 +2777,22 @@ fn db_per_tenant(
         number(get, "ZN_DB_PER_TENANT", share, 1, 256)?,
         "ZN_DB_PER_TENANT",
     )
+}
+
+// ── the live delete jobs a tenant may hold | #833 step 5b ──
+
+/// `ZN_CASCADE_LIVE_JOBS`: 1 to [`zn_sql::cascade::MAX_LIVE_JOBS`],
+/// [`zn_sql::cascade::LIVE_JOBS`] when unset, else `ZN-H529`.
+fn cascade_live_jobs(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
+    let n = number(
+        get,
+        "ZN_CASCADE_LIVE_JOBS",
+        u64::from(zn_sql::cascade::LIVE_JOBS),
+        1,
+        u64::from(zn_sql::cascade::MAX_LIVE_JOBS),
+    )
+    .map_err(|e| err(e.var, format!("ZN-H529: {}", e.reason)))?;
+    u32::try_from(n).map_err(|_| err("ZN_CASCADE_LIVE_JOBS", "ZN-H529: too large"))
 }
 
 #[cfg(test)]
@@ -5945,6 +5967,29 @@ mod tests {
                 refused
                     .as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_RELIED_GIVE_UP_H: ZN-H519")),
+                "{value}: {refused:?}"
+            );
+        }
+    }
+
+    // ── the live delete jobs a tenant may hold | #833 step 5b ──
+
+    #[test]
+    fn the_live_delete_jobs_are_a_setting_checked_at_its_limits() {
+        let live = |v: &str| {
+            with(&[("ZN_CASCADE_LIVE_JOBS", v)])
+                .map(|c| c.cascade_live_jobs)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(with(&[]).map(|c| c.cascade_live_jobs), Ok(16));
+        assert_eq!(live("1"), Ok(1));
+        assert_eq!(live("1000"), Ok(1_000));
+        for value in ["0", "1001", "1.5", "x", "-1"] {
+            let refused = live(value);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_CASCADE_LIVE_JOBS: ZN-H529")),
                 "{value}: {refused:?}"
             );
         }

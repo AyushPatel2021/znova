@@ -19,6 +19,7 @@ import type { Role, Security } from "./security.ts";
 import type { Authored } from "./define.ts";
 import type { Generator } from "./generator.ts";
 import type { ModelAccessJson, RecordRuleJson } from "./manifest.ts";
+import { declaredAst } from "./filter.ts";
 
 export interface ModuleParts {
   readonly module: Module;
@@ -222,7 +223,7 @@ function capabilitiesJson(caps: Capabilities<Fields>): CapabilitiesJson {
     ...(caps.embed !== undefined && caps.embed.length > 0 ? { embed: [...caps.embed] } : {}),
     ...(caps.files === true ? { files: true as const } : {}),
     ...(caps.analytics === true ? { analytics: true as const } : {}),
-    ...(caps.immutableWhen !== undefined ? { immutable_when: caps.immutableWhen.ast } : {}),
+    ...(caps.immutableWhen !== undefined ? { immutable_when: declaredAst(caps.immutableWhen, "immutable_when") } : {}),
     ...(caps.brand === undefined ? {} : { brand: { logo: caps.brand.logo, color: caps.brand.color, accent: caps.brand.accent } }),
     ...(caps.currency === undefined ? {} : { currency: { code: caps.currency.code, decimals: caps.currency.decimals, ...(caps.currency.symbol === undefined ? {} : { symbol: caps.currency.symbol }) } }),
   };

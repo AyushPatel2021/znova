@@ -240,6 +240,10 @@ impl<'a> Compiler<'a> {
                 }
                 cond
             }
+            Filter::Window(_) => {
+                self.window(at, reader);
+                Cond::False
+            }
         }
     }
 
@@ -642,5 +646,42 @@ pub fn sensitive_refused(f: &Field, verb: &str, pointer: &str) -> CompileError {
         pointer: pointer.to_owned(),
         message: format!("{:?} is sensitive, so nothing may {verb} it", f.name),
         fix: Some(format!("{verb} another field")),
+    }
+}
+
+// ── the window filter | docs/decisions.md 4.2 part 3, #603 PR 0 ──
+
+impl Compiler<'_> {
+    /// A window at `at`: refused, never compiled in PR 0 ([`window_refused`]).
+    fn window(&mut self, at: &str, reader: Reader<'_>) {
+        let declared = matches!(reader, Reader::Declared(_));
+        self.errors
+            .push(window_refused(&format!("{at}/window"), declared));
+    }
+}
+
+/// The refusal of a window at `pointer`: `ZN-F219` in a declared filter (a window is a screen's
+/// read, never a rule, a check or a schedule's filter), `ZN-F217` from a caller until #603 PR 1
+/// compiles it. It names no field, so it says nothing about what the caller may read.
+#[must_use]
+pub(crate) fn window_refused(pointer: &str, declared: bool) -> CompileError {
+    let (code, message, fix) = if declared {
+        (
+            code::WINDOW_DECLARED,
+            "a window belongs to a screen's read, never to a declared filter",
+            "compare the fields with conditions (\"<\", \">=\") instead",
+        )
+    } else {
+        (
+            code::WINDOW,
+            "a window filter is not compiled yet (#603 PR 1)",
+            "compare the fields with conditions (\"<\", \">=\") for now",
+        )
+    };
+    CompileError {
+        code,
+        pointer: pointer.to_owned(),
+        message: message.to_owned(),
+        fix: Some(fix.to_owned()),
     }
 }

@@ -92,6 +92,9 @@ pub use aggregate::{
 };
 use aggregate::{AggregateSlot, Aggregates};
 
+// Appended: delete jobs refused for a dead queue job (docs/decisions.md 2.2, #833 step 5b).
+pub use wave::CascadeStats;
+
 use crate::decode::Cell;
 use crate::error::DbError;
 use crate::meter;

@@ -128,8 +128,12 @@ export const CODES = {
   ctxCompanies: "ZN-M174",
   /** A formula cuts to the currency, but its money field's currency reference does not reach the model that declares the currency capability among the module and its dependencies (decisions 7.20 part 5). */
   currencyRef: "ZN-E473",
-  /** The source table the build would write to `dist/sources.json` names a file the check did not read, a line past a file's end, or does not match its schema: a bug of the build (C1, decisions 4 "Source positions"). */
+  /** The source table the build would write to `dist/sources.json` names a file the check did not read, a line past a file's end or a column past a line's end, or does not match its schema: a bug of the build (C1, decisions 4 "Source positions"). */
   sourcePosition: "ZN-M205",
+  /** A window names a dotted path or the same field as its start and end, or reaches the engine before it compiles one (#603 PR 1). */
+  window: "ZN-F217",
+  /** A window inside a declared filter: a record rule, a check, an `immutable_when` or a schedule's filter (a window belongs to a screen's read). */
+  windowDeclared: "ZN-F219",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];
@@ -233,3 +237,6 @@ export interface BuildWarning {
  * U+0085; decisions 4.2 part 11.1).
  */
 export const BLANK = /^\p{White_Space}*$/u;
+
+/** The fix of an error that is a bug of the build, never of the module (ZN-M205, a malformed answer of the build's own parser, ZN-M036). */
+export const BUILD_BUG_FIX = "this is a bug of the build, not of the module: report it with the module folder";

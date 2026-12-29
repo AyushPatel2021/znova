@@ -10,7 +10,8 @@
         { "$ref": "#/$defs/and" },
         { "$ref": "#/$defs/or" },
         { "$ref": "#/$defs/not" },
-        { "$ref": "#/$defs/condition" }
+        { "$ref": "#/$defs/condition" },
+        { "$ref": "#/$defs/window" }
       ]
     },
     "and": {
@@ -72,6 +73,25 @@
       "required": ["$date"],
       "additionalProperties": false,
       "properties": { "$date": { "type": "string", "pattern": "^today([+-][1-9][0-9]*[dwmy])?$" } }
+    },
+    "window": {
+      "description": "Records whose span [start, end) meets the half-open range [from, to): start and end are stored date or datetime fields of the model itself (end left out: start alone), from and to are dates or instants. Only a screen's read takes one, never a declared filter.",
+      "type": "object",
+      "required": ["window"],
+      "additionalProperties": false,
+      "properties": {
+        "window": {
+          "type": "object",
+          "required": ["start", "from", "to"],
+          "additionalProperties": false,
+          "properties": {
+            "start": { "$ref": "#/$defs/path" },
+            "end": { "$ref": "#/$defs/path" },
+            "from": { "type": "string" },
+            "to": { "type": "string" }
+          }
+        }
+      }
     }
   }
 }

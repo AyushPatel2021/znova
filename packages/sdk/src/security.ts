@@ -13,7 +13,7 @@
 import { DefinitionError, requireModelId, requireSnake, requireText } from "./errors.ts";
 import { plainCopy, sealed } from "./snapshot.ts";
 import type { AnyFields } from "./fields.ts";
-import type { Filter, LooseFields } from "./filter.ts";
+import { declaredAst, type Filter, type LooseFields } from "./filter.ts";
 import type { ModelAccessJson, RecordRuleJson, RuleOpsJson } from "./manifest.ts";
 
 /** Anything that names a model: a `defineModel` result or `modelRef(id)`. */
@@ -102,10 +102,11 @@ export function rule<F extends AnyFields>(model: ModelRef<F>, def: NoInfer<RuleD
   requireSnake("rule name", def.name);
   const roles = (def.roles ?? []).map(roleId);
   const ops = opsJson(def.ops, `rule ${def.name}`);
+  const filter = declaredAst(def.filter, `rule ${def.name}`);
   const json: RecordRuleJson =
     roles.length > 0
-      ? { name: def.name, model: model.id, roles, filter: def.filter.ast, ops }
-      : { name: def.name, model: model.id, filter: def.filter.ast, ops };
+      ? { name: def.name, model: model.id, roles, filter, ops }
+      : { name: def.name, model: model.id, filter, ops };
   return { kind: "rule", json };
 }
 

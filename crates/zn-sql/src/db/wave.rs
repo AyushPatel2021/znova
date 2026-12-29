@@ -361,6 +361,8 @@ pub(super) struct Counters {
     prepared: AtomicU64,
     /// Audit records committed, by [`Kind`] (its place in [`KINDS`]).
     audits: [AtomicU64; KINDS.len()],
+    /// Delete jobs refused for a dead queue job, committed ([`Db::cascade_refusals`]).
+    dead_refused: AtomicU64,
 }
 
 impl Counters {
@@ -717,8 +719,10 @@ impl Tx {
         let mut kept = self.audits.lock().unwrap_or_else(PoisonError::into_inner);
         if committed {
             self.lane.waves.audited(kept.drain(..).chain(wave));
+            self.settle_refusals(true);
         } else if result.is_err() || end.is_some() {
             kept.clear();
+            self.settle_refusals(false);
         } else {
             kept.extend(wave);
         }
@@ -733,6 +737,7 @@ impl Tx {
         } else {
             kept.clear();
         }
+        self.settle_refusals(committed);
     }
 }
 
@@ -960,6 +965,7 @@ impl Db {
             _share: share,
             cursors: AtomicU32::new(0),
             parked: AtomicU64::new(0),
+            dead_refused: AtomicU64::new(0),
         };
         let judged = tx.run(Some(&begin), &wave.items, &statements, end).await;
         if let Some(g) = judged.stale.filter(|_| !judged.gone) {
@@ -1096,6 +1102,47 @@ impl Fixed {
             what: "bump",
             audit: None,
         })
+    }
+}
+
+// ── Delete jobs refused for a dead queue job | docs/decisions.md 2.2, #833 step 5b ──
+
+/// The delete jobs a pool's transactions refused and committed ([`Db::cascade_refusals`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CascadeStats {
+    /// Refused at a phase move or a start because their queue job was dead (or purged) before
+    /// their point of no return ([`Tx::cascade_phase`], [`Tx::cascade_start`]).
+    pub dead: u64,
+}
+
+impl Tx {
+    /// Keeps `n` delete jobs refused for a dead queue job until the transaction ends: counted when
+    /// its `COMMIT` succeeds, forgotten when it rolls back or fails, like its audit records.
+    pub(crate) fn keep_dead_refusals(&self, n: u64) {
+        self.dead_refused.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Counts the refusals kept by [`Tx::keep_dead_refusals`] when `committed`, else forgets them.
+    /// A refusal made inside a savepoint that was later rolled back still counts on `COMMIT`, like
+    /// the audit counters: the count follows the transaction, not its savepoints.
+    fn settle_refusals(&self, committed: bool) {
+        let n = self.dead_refused.swap(0, Ordering::Relaxed);
+        if committed {
+            self.lane.waves.dead_refused.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Db {
+    /// The delete jobs this pool's transactions refused for a dead queue job, once committed:
+    /// `zn_cascade_refused_total{reason="dead"}` (docs/decisions.md 2.2). Counted where the
+    /// refusal is written, so no caller of the phase move can forget it, and a rolled-back one
+    /// never counts.
+    #[must_use]
+    pub fn cascade_refusals(&self) -> CascadeStats {
+        CascadeStats {
+            dead: self.inner.write.waves.dead_refused.load(Ordering::Relaxed),
+        }
     }
 }
 

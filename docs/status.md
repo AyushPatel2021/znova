@@ -138,8 +138,11 @@ page waits and gives up after `ZN_JOBS_RELIED_GIVE_UP_H` (`crates/zn-server/test
 zn-sql, inert; decisions 2.3 "Bulk jobs", 2.2 "The delete job's statements (part 3b step 5a)"): the bulk runner
 (`zn_jobs::BulkHandler`, pages committed one by one inside one lease, `crates/zn-jobs/tests/bulk.rs`), the delete job's
 statements in `zn_sql::cascade` (the typed cursor, the start, the walk, the fence, the phase move, the clean-up, the
-route's read; `crates/zn-sql/tests/cascade_job.rs`) and `sql-0023-cascade-walk`; steps 5b, 6 and 7 follow the part 3b
-plan.
+route's read; `crates/zn-sql/tests/cascade_job.rs`) and `sql-0023-cascade-walk`. Step 5b, its zn-sql half (decisions 2.2
+"The delete job, part 1 continued"): the phase move refuses a dead queue job's delete job before its point of no
+return and counts it (`zn_cascade_refused_total`), `ZN_CASCADE_LIVE_JOBS` bounds a tenant's live delete jobs in the
+start's one statement, and the jobs route names another user's job ahead by nothing. The server's handler, start and
+route, then steps 6 and 7, follow the part 3b plan.
 Money and languages, the contract (MO0, #428; decisions 7.20): `capabilities.currency`, `scale: "currency"`
 (`FormulaScale`, `ResultScale::Currency`), `principal.language` and a module's source `language` in the manifest,
 the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E479` (`check/money.rs`,
@@ -176,6 +179,11 @@ bench `zn-server/grouped` (fit and render, 20 groups of 20). A grouping no index
 count (#841): the small ones by one partitioned scan, the large ones walked along the order index from their seek
 when an index holds the records' order, each read bounded by its group's count (#881, decisions 5 *The bounded
 walk*; bench `zn-server/grouped_walk`), else by a lateral each.
+Window filter contract (#603, VK4 PR 0; decisions 4.2 part 3 "The window filter: its contract"): the
+`{"window": ...}` node in the engine, the filter schema and its vectors and the SDK (`within()`), refused in every
+declared filter (`ZN-F219`, `zn check` and the SDK's `declaredAst`) and from every caller until it compiles
+(`ZN-F217`), its walker arms, the `__wx` index name and the install state's span (read back as `ZN-M079`). Next:
+PR 1 (the compile and SQL, `ZN-F218`, the span class and index), then PR 2 (VK3 laterals, the month).
 The build's child processes, the sandbox children and the module check's parser, start under `prlimit` with a core
 limit of 0 and their own address space (`packages/sdk/src/prlimit.ts`); the parser's grows with its request,
 and a parser out of memory fails once as `ZN-M036` with a hint (decisions 4 "The check's own bounds").

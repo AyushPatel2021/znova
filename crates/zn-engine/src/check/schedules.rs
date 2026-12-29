@@ -6,7 +6,7 @@
 use super::filters::{check_ctx, finding};
 use super::logic::paths;
 use super::{Finding, code};
-use crate::compile::{Access, Compiler, Ctx, Date};
+use crate::compile::{Access, Compiler, Ctx, Date, window_refused};
 use crate::filter::{CtxKey, Filter, FilterValue, Op};
 use crate::registry::{Model, Operation, Registry, RoleSet, Schedule};
 use zn_sql::query::Cond;
@@ -38,10 +38,16 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
                 let fat = format!("{at}/filter");
                 // A sensitive field past what 7.11 allows is the privacy check's `ZN-E262`, once;
                 // the compiler's caller refusal (`ZN-H687`) would report the same condition again.
+                // The filter compiles under the role's scope, so a window answers as a caller's
+                // (`ZN-F217`); a schedule's filter is declared, so it is `ZN-F219` there (#603).
                 findings.extend(
                     errors
                         .into_iter()
                         .filter(|e| e.code != code::SENSITIVE)
+                        .map(|e| match e.code {
+                            code::WINDOW => window_refused(&e.pointer, true),
+                            _ => e,
+                        })
                         .map(|e| finding(e, module, &fat)),
                 );
             }
@@ -190,6 +196,7 @@ fn names_company(filter: &Filter) -> bool {
         Filter::And(all) | Filter::Or(all) => all.iter().any(names_company),
         Filter::Not(inner) => names_company(inner),
         Filter::Cond(c) => c.value == FilterValue::Ctx(CtxKey::Company),
+        Filter::Window(_) => false,
     }
 }
 
@@ -271,6 +278,7 @@ fn companies_paths<'f>(filter: &'f Filter, out: &mut Vec<&'f str>) {
                 out.push(&c.path);
             }
         }
+        Filter::Window(_) => {}
     }
 }
 
