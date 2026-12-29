@@ -187,14 +187,21 @@ test("the file holds module-relative paths only, never the private copy's folder
 test("a position the build cannot trust refuses the build (ZN-M205); one outside the definers' files declares nothing", () => {
   const manifest = manifestOf(join(SPEC, "examples", "sales"));
   const module = { path: ["module"], line: 3, column: 29 };
-  assert.throws(() => sourcesOf(manifest, { lines: new Map([["module.ts", 2]]), found: [["module.ts", [module]]] }), /ZN-M205: .*puts module at line 3 of module\.ts, which has 2 lines/);
+  const nine = Array.from({ length: 9 }, () => 40);
+  assert.throws(() => sourcesOf(manifest, { lines: new Map([["module.ts", [40, 40]]]), found: [["module.ts", [module]]] }), /ZN-M205: .*puts module at line 3 of module\.ts, which has 2 lines/);
+  assert.throws(
+    () => sourcesOf(manifest, { lines: new Map([["module.ts", [40, 40, 28]]]), found: [["module.ts", [module]]] }),
+    /ZN-M205: .*puts module at column 29 of line 3 of module\.ts, which is 28 UTF-16 code units long/,
+    "a column past its line's end",
+  );
+  assert.deepEqual(sourcesOf(manifest, { lines: new Map([["module.ts", [40, 40, 29]]]), found: [["module.ts", [module]]] }).at, [["/module", 0, 3, 29]], "the line's last code unit is on it");
   assert.throws(() => sourcesOf(manifest, { lines: new Map(), found: [["module.ts", [module]]] }), /ZN-M205: .*names module\.ts, which the check of the module files did not read/);
   const model = { path: ["model", "sales:order"], line: 1, column: 1 };
   const elsewhere = sourcesOf(manifest, {
     lines: new Map([
-      ["generators/order.ts", 9],
-      ["module.ts", 9],
-      ["lib/helpers.ts", 9],
+      ["generators/order.ts", nine],
+      ["module.ts", nine],
+      ["lib/helpers.ts", nine],
     ]),
     found: [
       ["generators/order.ts", [model]],
@@ -203,7 +210,7 @@ test("a position the build cannot trust refuses the build (ZN-M205); one outside
     ],
   });
   assert.deepEqual(elsewhere, { files: [], at: [] }, "model() is read from models/ only");
-  const kept = sourcesOf(manifest, { lines: new Map([["module.ts", 9]]), found: [["module.ts", [module, { ...module, line: 5 }]]] });
+  const kept = sourcesOf(manifest, { lines: new Map([["module.ts", nine]]), found: [["module.ts", [module, { ...module, line: 5 }]]] });
   assert.deepEqual(kept, { files: ["module.ts"], at: [["/module", 0, 3, 29]] }, "of two positions for one node, the first is kept");
 });
 

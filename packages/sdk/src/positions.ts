@@ -162,12 +162,13 @@ function unwrapped(node: Node): Node {
 }
 
 /**
- * What the check read of one module folder for its source positions: each file the parser was sent, to its
- * number of lines (counted by the build from the text it sent, never by the parser), and the positions of each
- * file without a finding that has any, in file order.
+ * What the check read of one module folder for its source positions: each file the parser was sent, to the length
+ * of each of its lines in UTF-16 code units (counted by the build from the text it sent, never by the parser,
+ * with the line breaks TypeScript counts: CR, LF, CRLF, U+2028 and U+2029), and the positions of each file
+ * without a finding that has any, in file order.
  */
 export interface SourcePositions {
-  readonly lines: ReadonlyMap<string, number>;
+  readonly lines: ReadonlyMap<string, readonly number[]>;
   readonly found: readonly (readonly [string, readonly Position[]])[];
 }
 

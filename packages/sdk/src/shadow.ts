@@ -36,7 +36,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { type FileHint, type HintList, MAX_HINTS, readHint } from "./arithmetic.ts";
-import { type Code, CODES, DefinitionError } from "./errors.ts";
+import { BUILD_BUG_FIX, type Code, CODES, DefinitionError } from "./errors.ts";
 import { NO_POSITIONS, type Position, type SourcePositions } from "./positions.ts";
 import { prlimitArgs, prlimitPath } from "./prlimit.ts";
 import type { PurityCode } from "./purity.ts";
@@ -135,10 +135,13 @@ function codeOf(shadow: Shadow): Code {
   return shadow.reserved === true ? CODES.reservedName : shadow.global === true ? CODES.runtimeGlobal : CODES.recordedCall;
 }
 
-/** `where` names the module folders of a batch (`" of a, b"`), empty for one folder alone. */
-function parserFailed(why: string, stderr: string, where = "", stage?: string): DefinitionError {
+/**
+ * `where` names the module folders of a batch (`" of a, b"`), empty for one folder alone; `fix` is a slow or
+ * failed parser's unless the answer itself is wrong ({@link BUILD_BUG_FIX}).
+ */
+function parserFailed(why: string, stderr: string, where = "", stage?: string, fix = "retry; split very large files, or raise ZN_BUILD_CHECK_MS or ZN_BUILD_CHECK_REQUEST_MS on a slow machine"): DefinitionError {
   const tail = stderr.trim() === "" ? "" : `:\n${stderr.trim()}`;
-  return new DefinitionError(`the check of today, always and never${where} ${why}${stageOf(stage)}${tail}`, "retry; split very large files, or raise ZN_BUILD_CHECK_MS or ZN_BUILD_CHECK_REQUEST_MS on a slow machine", CODES.evaluation);
+  return new DefinitionError(`the check of today, always and never${where} ${why}${stageOf(stage)}${tail}`, fix, CODES.evaluation);
 }
 
 /**
@@ -659,14 +662,15 @@ export function sourceBytes(folders: readonly ReadonlyMap<string, string>[]): nu
  * The parser's `positions` for one folder, checked entry by entry: each entry `[name, positions]` names a file it
  * was sent and read clean, once; each position has a key path of strings (at least one) and a line and column
  * that are positive safe integers. The parser is our own process, so a malformed answer is a bug of ours and
- * fails the build (ZN-M036), never a silently shorter `dist/sources.json`; an answer without `positions` (an older
- * parser, a test's stand-in) has none. Each file sent gets its number of lines, counted from the text sent.
+ * fails the build (ZN-M036, with {@link BUILD_BUG_FIX}), never a silently shorter `dist/sources.json`; an answer
+ * without `positions` (an older parser, a test's stand-in) has none. Each file sent gets the length of each of its
+ * lines, counted from the text sent with the line breaks TypeScript counts ({@link lineLengths}).
  */
 export function readPositions(raw: unknown, sources: ReadonlyMap<string, string>, found: ReadonlyMap<string, Shadow | undefined>, stderr = "", where = ""): SourcePositions {
-  const lines = new Map<string, number>();
-  for (const [name, text] of sources) lines.set(name, lineCount(text));
+  const lines = new Map<string, readonly number[]>();
+  for (const [name, text] of sources) lines.set(name, lineLengths(text));
   if (raw === undefined) return { lines, found: [] };
-  const bad = (why: string): DefinitionError => parserFailed(`answered malformed source positions (${why})`, stderr, where);
+  const bad = (why: string): DefinitionError => parserFailed(`answered malformed source positions (${why})`, stderr, where, undefined, BUILD_BUG_FIX);
   if (!Array.isArray(raw)) throw bad("not a list");
   const files: (readonly [string, readonly Position[]])[] = [];
   const seen = new Set<string>();
@@ -698,9 +702,18 @@ function positionOf(raw: unknown): Position | undefined {
   return { path: [...(path as readonly string[])], line, column };
 }
 
-/** The number of lines of `text`: its line feeds plus one. */
-function lineCount(text: string): number {
-  let lines = 1;
-  for (let at = text.indexOf("\n"); at >= 0; at = text.indexOf("\n", at + 1)) lines += 1;
-  return lines;
+/**
+ * The length of each line of `text` in UTF-16 code units, without its line break. The breaks are the ones the
+ * parser (TypeScript) counts lines by: CR, LF, CRLF, U+2028 and U+2029, so a lone CR or a U+2028 in a string
+ * moves the build's lines exactly as it moves the parser's.
+ */
+function lineLengths(text: string): number[] {
+  const lengths: number[] = [];
+  let start = 0;
+  for (const found of text.matchAll(/\r\n?|[\n\u2028\u2029]/g)) {
+    lengths.push(found.index - start);
+    start = found.index + found[0].length;
+  }
+  lengths.push(text.length - start);
+  return lengths;
 }
