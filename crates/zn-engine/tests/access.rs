@@ -693,3 +693,76 @@ fn caller_filter_limits_follow_the_operators_settings() {
     assert_eq!(FilterLimits::DEFAULT.nodes, MAX_FILTER_NODES);
     assert_eq!(FilterLimits::DEFAULT.list_values, MAX_LIST_VALUES);
 }
+
+// ── the window filter from a caller | docs/decisions.md 4.2 part 3, #603 PR 0 ──
+
+#[test]
+fn a_callers_window_is_f217_at_its_pointer_until_it_compiles() {
+    let reg = registry();
+    let user = |filter: Json| {
+        scoped(
+            &reg,
+            &["contacts:user"],
+            "contacts:contact",
+            Operation::Read,
+            Some(&filter),
+        )
+    };
+    let window =
+        json!({"window": {"start": "last_contacted", "from": "2026-01-01", "to": "2026-02-01"}});
+    assert_eq!(
+        user(window.clone()),
+        Err(vec![(code::WINDOW, "/window".to_owned())])
+    );
+    assert_eq!(
+        user(json!({"and": [window.clone(), ["owner", "=", 7]]})),
+        Err(vec![(code::WINDOW, "/and/0/window".to_owned())])
+    );
+    // The refusal names no field: an unknown or unreadable start answers the same.
+    for start in ["nope", "company.name", "notes"] {
+        let other = json!({"window": {"start": start, "end": "x", "from": "a", "to": "b"}});
+        assert_eq!(
+            user(other),
+            Err(vec![(code::WINDOW, "/window".to_owned())]),
+            "{start}"
+        );
+    }
+    // A malformed window is the parser's, at its part.
+    assert_eq!(
+        user(json!({"window": {"start": "a..b", "from": "a", "to": "b"}})),
+        Err(vec![(code::FILTER_SYNTAX, "/window/start".to_owned())])
+    );
+}
+
+#[test]
+fn a_window_counts_as_one_node_of_a_callers_filter() {
+    use zn_engine::compile::FilterLimits;
+    let reg = registry();
+    let set = reg.role_set(["contacts:user"]);
+    let model = handle(&reg, "contacts:contact");
+    let ctx = ctx().with_filter_limits(FilterLimits {
+        nodes: 3,
+        list_values: 2,
+        values: 3,
+    });
+    let run = |filter: Json| {
+        Compiler::new(&reg, &ctx)
+            .scope_json(model, &set, Operation::Read, Some(&filter))
+            .map(|_| ())
+            .map_err(|e| {
+                e.into_iter()
+                    .map(|e| (e.code, e.pointer))
+                    .collect::<Vec<_>>()
+            })
+    };
+    let window = json!({"window": {"start": "last_contacted", "end": "last_contacted", "from": "a", "to": "b"}});
+    // The group, the window and one condition: at the limit, so only the window's own refusal.
+    assert_eq!(
+        run(json!({"or": [window.clone(), ["owner", "=", 1]]})),
+        Err(vec![(code::WINDOW, "/or/0/window".to_owned())])
+    );
+    assert_eq!(
+        run(json!({"or": [window, ["owner", "=", 1], ["owner", "=", 2]]})),
+        Err(vec![(code::FILTER_SIZE, String::new())])
+    );
+}
