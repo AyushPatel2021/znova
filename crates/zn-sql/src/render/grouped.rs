@@ -703,11 +703,12 @@ fn array_agg(w: &mut Writer, r: &GroupRecords) {
 ///   "a" FROM (SELECT <columns>, <refs>, <files>, <order keys>, <keys> AS "k<i>" FROM (SELECT
 ///   <alias>.*, row_number() OVER (PARTITION BY <keys> ORDER BY <order>) AS "zn$n" FROM <table> AS
 ///   <alias> WHERE <tenant, scope, filter> AND (<keys>) IN (SELECT <page keys> FROM "zn$p" WHERE
-///   "zn$p"."c<k>" <= $s)) AS <alias> <joins> WHERE <alias>."zn$n" <= $r) AS "zn$x" GROUP BY
+///   ("zn$p"."c<k>" <= $s OR "zn$p"."c<k>" * 8 <= (SELECT sum("zn$q"."c<k>") FROM "zn$p" AS
+///   "zn$q")))) AS <alias> <joins> WHERE <alias>."zn$n" <= $r) AS "zn$x" GROUP BY
 ///   "zn$x"."k0", ...`. One scan keeps the rows of those groups only (a hashed semi join), numbers
 ///   them per group in the records' order (which ends in a unique column, so the cut is stable),
 ///   and drops the rows past `cap + 1` before the `ref` and file joins, so those run for the kept
-///   rows only. It sorts at most `rows` rows a group. With no such group the semi join's inner side
+///   rows only. It sorts at most the page's rows. With no such group the semi join's inner side
 ///   is empty and the hash join ends after the one row of the table it fetches first.
 /// - `"zn$l"`, the larger groups: the laterals of [`records_lateral`] on `"zn$p"`'s keys, every
 ///   branch gated on `"zn$p"."c<k>" > $s AND "zn$p"."c<k>" * 8 > (SELECT sum("zn$q"."c<k>") FROM

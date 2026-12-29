@@ -810,9 +810,10 @@ const ALL_SCANNED: KeyPath = KeyPath::Scan {
     walk: Walk::Laterals,
 };
 
-/// The splits the answers are compared at: every group by its lateral, the pages mixed (the 3
-/// `won` cards, or every group of the fixture, by the scan, the larger groups of the 15,000 by
-/// their laterals), and every group by the scan.
+/// The splits the answers are compared at: every group large (by its lateral past an eighth of the
+/// page, #891, by the scan below it), the pages mixed (the 3 `won` cards, or every group of the
+/// fixture, by the scan, the larger groups of the 15,000 by their laterals when they hold more than
+/// an eighth of the page, by the scan otherwise), and every group by the scan.
 const SPLITS: [KeyPath; 4] = [
     KeyPath::Scan {
         rows: 0,

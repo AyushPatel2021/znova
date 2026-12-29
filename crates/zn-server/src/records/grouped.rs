@@ -329,7 +329,8 @@ impl Page {
 /// `model` leads with the group terms' columns ([`Model::groups_by_index`]); otherwise the groups
 /// of at most `scan_rows` records by one partitioned scan for the page (`ZN_GROUP_SCAN_ROWS`) and
 /// the larger ones walked along the records' `order` when an index the planner builds holds all of
-/// it ([`Model::held`], #881), else by a lateral each.
+/// it ([`Model::held`], #881), else by a lateral each, only past an eighth of the page's records
+/// (the rest by the scan, #891).
 fn key_path(model: &Model, group_by: &[Col], order: &[OrderBy], scan_rows: u32) -> KeyPath {
     let columns: Vec<zn_sql::Ident> = group_by.iter().map(|c| c.column.clone()).collect();
     if model.groups_by_index(&columns) {
