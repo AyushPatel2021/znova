@@ -147,3 +147,31 @@ test("the parser's positions are checked: a malformed answer fails the build (ZN
   ]);
   assert.throws(() => readPositions([["module.ts", [good]]], sources, found), /module\.ts has a finding/);
 });
+
+test("a file the compute check refuses has no positions, and its clean neighbours keep theirs", async () => {
+  const item = [
+    'import { f, model } from "@znova/sdk";',
+    'import { lookup } from "../lib/rates.server.ts";',
+    'export const Item = model("crm:item", {',
+    '  label: "Item",',
+    '  help: "A thing sold",',
+    '  fields: { price: f.decimal("Price", 12, 2).help("Price of one"), total: f.decimal("Total", 12, 2).help("Price with tax").computed() },',
+    "  computes: { total: { uses: (i) => [i.price], get: (i) => lookup(i.price) } },",
+    "});",
+    "",
+  ].join("\n");
+  const rates = "export function lookup(value: unknown): unknown {\n  return value;\n}\n";
+  const module = 'import { defineModule } from "@znova/sdk";\nexport default defineModule({ name: "crm", version: "0.1.0", framework: "^0.1", label: "CRM", summary: "Customers", depends: [] });\n';
+  const read = await readSources(
+    new Map([
+      ["lib/rates.server.ts", rates],
+      ["models/item.ts", item],
+      ["module.ts", module],
+    ]),
+  );
+  assert.equal(read.found.get("models/item.ts")?.code, "ZN-M051");
+  assert.deepEqual(
+    read.positions.found.map(([file]) => file),
+    ["module.ts"],
+  );
+});

@@ -218,6 +218,11 @@ async function check(groups: readonly (readonly (readonly [string, string])[])[]
       mark(`read ${which}`);
     }
     computeFindings(parsed, unstripped, answers);
+    // A file the compute check refused is no longer clean: its positions go, as the build reads none of a file with a finding.
+    for (const answer of answers) {
+      const refused = new Set(answer.found.flatMap(([name, shadow]) => (shadow === null ? [] : [name])));
+      answer.positions.splice(0, answer.positions.length, ...answer.positions.filter(([name]) => !refused.has(name)));
+    }
     mark("checked the computes");
   } finally {
     // Bounded: the build stops this process and the compiler anyway once it has the answer. A compiler
