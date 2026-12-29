@@ -327,3 +327,430 @@ fn a_money_currency_and_a_mix_owner_on_the_row_are_columns_it_reads() {
     assert_eq!(columns(&other), Vec::<Ident>::new());
     assert_eq!(columns(&sum(None)), Vec::<Ident>::new());
 }
+
+// ── Who watches a group | #929 ──
+
+#[path = "../../benches/common/scale.rs"]
+mod scale;
+
+/// An answer of [`Plan::upstream`] in a comparable form: the groups reached, whether the start
+/// feeds itself, and each watch as its model and its index in that model's watches, sorted.
+type Reach = (BTreeSet<(ModelRef, usize)>, bool, Vec<(ModelRef, usize)>);
+
+fn comparable(plan: &Plan, up: &Upstream<'_>) -> Reach {
+    let mut watches: Vec<(ModelRef, usize)> = up
+        .watches
+        .iter()
+        .map(|(at, w)| {
+            let k = plan
+                .watches(*at)
+                .iter()
+                .position(|x| std::ptr::eq(x, *w))
+                .unwrap_or_else(|| panic!("a watch of the plan"));
+            (*at, k)
+        })
+        .collect();
+    watches.sort_unstable();
+    (up.reached.clone(), up.feeds_itself, watches)
+}
+
+/// The walk of `Effects::may_recompute` before the reverse index, verbatim: each group reached
+/// scans every watch of the registry. The reference [`Plan::upstream`] must answer exactly like.
+fn scan_upstream<'p>(
+    registry: &Registry,
+    plan: &'p Plan,
+    model: ModelRef,
+    group: usize,
+) -> Upstream<'p> {
+    let start = (model, group);
+    let mut reached = BTreeSet::from([start]);
+    let mut feeds_itself = false;
+    let mut todo = vec![start];
+    let mut watches: Vec<(ModelRef, &Watch)> = Vec::new();
+    while let Some((owner, g)) = todo.pop() {
+        for watched in registry.models() {
+            let at = watched.handle();
+            for watch in plan.watches(at) {
+                if watch.owner != owner || watch.target != Target::Compute(g) {
+                    continue;
+                }
+                watches.push((at, watch));
+                for (i, up) in plan.computes(at).iter().enumerate() {
+                    if !up.fields.iter().any(|f| watch.triggers.contains(f)) {
+                        continue;
+                    }
+                    if (at, i) == start {
+                        feeds_itself = true;
+                    } else if reached.insert((at, i)) {
+                        todo.push((at, i));
+                    }
+                }
+            }
+        }
+    }
+    Upstream {
+        reached,
+        feeds_itself,
+        watches,
+    }
+}
+
+fn load(texts: &[&str]) -> Registry {
+    let manifests: Vec<Manifest> = texts
+        .iter()
+        .map(|t| serde_json::from_str(t).unwrap_or_else(|e| panic!("{e}")))
+        .collect();
+    Registry::load(&manifests, &Catalog::default()).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn chain_field(name: &str, kind: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "name": name, "stable_id": 0, "label": name, "help": "A field",
+        "type": kind, "pii": false })
+}
+
+fn chain_compute(
+    model: &str,
+    name: &str,
+    kind: &serde_json::Value,
+    depends: &[&str],
+) -> serde_json::Value {
+    let mut f = chain_field(name, kind);
+    f["readonly"] = true.into();
+    f["compute"] = serde_json::json!({
+        "function": format!("chain${model}$compute${name}"), "depends": depends, "store": true,
+    });
+    f
+}
+
+fn chain_model(id: &str, stable_id: usize, fields: Vec<serde_json::Value>) -> serde_json::Value {
+    let fields: Vec<serde_json::Value> = fields
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut f)| {
+            f["stable_id"] = (i + 1).into();
+            f
+        })
+        .collect();
+    serde_json::json!({ "id": id, "stable_id": stable_id, "label": id, "help": "A model",
+        "fields": fields })
+}
+
+fn chain_ref(target: &str, cascade: bool) -> serde_json::Value {
+    let mut kind = serde_json::json!({ "kind": "ref", "target": target });
+    if cascade {
+        kind["on_delete"] = "cascade".into();
+    }
+    kind
+}
+
+fn chain_children(target: &str, inverse: &str) -> serde_json::Value {
+    serde_json::json!({ "kind": "children", "target": target, "inverse": inverse })
+}
+
+/// A synthetic chain: an account's `balance` over its orders' `total`, over the lines' `amount`
+/// (three levels); a line's `seen` over `order.lines.echo`, where `echo` reads `order.terms`; a
+/// logic constraint on the order; and a node whose `total` reads its children's `total`.
+fn chain_registry() -> Registry {
+    let number = serde_json::json!({ "kind": "decimal", "precision": 12, "scale": 2 });
+    let text = serde_json::json!({ "kind": "string" });
+    let mut order = chain_model(
+        "chain:order",
+        2,
+        vec![
+            chain_field("customer", &chain_ref("chain:account", false)),
+            chain_field("terms", &text),
+            chain_field("lines", &chain_children("chain:line", "order")),
+            chain_compute("order", "total", &number, &["lines.amount"]),
+        ],
+    );
+    order["constraints"] = serde_json::json!([{
+        "kind": "logic", "name": "within_limit", "function": "chain$order$check$within_limit",
+        "depends": ["total", "customer.limit"], "message": "The total stays within the limit",
+    }]);
+    let models = vec![
+        chain_model(
+            "chain:account",
+            1,
+            vec![
+                chain_field("limit", &number),
+                chain_field("orders", &chain_children("chain:order", "customer")),
+                chain_compute("account", "balance", &number, &["orders.total"]),
+            ],
+        ),
+        order,
+        chain_model(
+            "chain:line",
+            3,
+            vec![
+                chain_field("order", &chain_ref("chain:order", true)),
+                chain_field("quantity", &number),
+                chain_field("price", &number),
+                chain_field("description", &text),
+                chain_compute("line", "amount", &number, &["quantity", "price"]),
+                chain_compute("line", "echo", &text, &["order.terms", "description"]),
+                chain_compute("line", "seen", &text, &["order.terms", "order.lines.echo"]),
+            ],
+        ),
+        chain_model(
+            "chain:node",
+            4,
+            vec![
+                chain_field("f0", &number),
+                chain_field("parent", &chain_ref("chain:node", false)),
+                chain_field("kids", &chain_children("chain:node", "parent")),
+                chain_compute("node", "total", &number, &["kids.total", "f0"]),
+            ],
+        ),
+    ];
+    let mut exports = vec![
+        "chain$account$compute$balance",
+        "chain$line$compute$amount",
+        "chain$line$compute$echo",
+        "chain$line$compute$seen",
+        "chain$node$compute$total",
+        "chain$order$check$within_limit",
+        "chain$order$compute$total",
+    ];
+    exports.sort_unstable();
+    let manifest = serde_json::json!({
+        "format": 1,
+        "module": { "name": "chain", "version": "0.1.0", "framework": "^0.1", "label": "Chain",
+            "summary": "Computes over computes" },
+        "models": models,
+        "logic": { "file": "dist/logic.js",
+            "sha256": "5f2b8c0e6a1d4f3b9e7c2a8d0b6f4e1c3a5d7b9f2e4c6a8b0d1f3e5a7c9b2d4f",
+            "exports": exports, "files": [{ "path": "logic/chain.ts", "line": 1 }] },
+    });
+    let manifest: Manifest = serde_json::from_value(manifest).unwrap_or_else(|e| panic!("{e}"));
+    Registry::load(&[manifest], &Catalog::default()).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+/// Every registry the equality tests run over: the spec examples, the engine fixtures, the formula
+/// fixture, the synthetic chain and a small scale registry. Not `modules/`: a crate's source never
+/// compiles a module in (the upgrade gate's inputs), and the base module's one stored compute reads
+/// only its own row and a reference, a shape the examples hold.
+fn every_registry() -> Vec<(&'static str, Registry)> {
+    vec![
+        (
+            "examples",
+            load(&[
+                include_str!("../../../../spec/examples/base/dist/manifest.json"),
+                include_str!("../../../../spec/examples/contacts/dist/manifest.json"),
+                include_str!("../../../../spec/examples/sales/dist/manifest.json"),
+                include_str!("../../../../spec/examples/invoicing/dist/manifest.json"),
+                include_str!("../../../../spec/examples/sales_invoicing/dist/manifest.json"),
+            ]),
+        ),
+        (
+            "engine fixtures",
+            load(&[
+                include_str!("../../../zn-engine/tests/fixtures/contacts.json"),
+                include_str!("../../../zn-engine/tests/fixtures/sales.json"),
+                include_str!("../../../zn-engine/tests/fixtures/invoicing.json"),
+                include_str!("../../../zn-engine/tests/fixtures/sales_invoicing.json"),
+            ]),
+        ),
+        ("formulas", formula_registry(None)),
+        ("chain", chain_registry()),
+        (
+            "scale",
+            scale::registry(20).unwrap_or_else(|e| panic!("{e}")),
+        ),
+    ]
+}
+
+#[test]
+fn upstream_matches_the_scan_on_every_example_and_module() {
+    let (mut groups, mut feeds_itself, mut deep) = (0, 0, 0);
+    for (name, reg) in every_registry() {
+        let plan = Plan::new(&reg);
+        for model in reg.models() {
+            let m = model.handle();
+            for g in 0..plan.computes(m).len() {
+                let up = plan.upstream(m, g);
+                assert_eq!(
+                    comparable(&plan, &up),
+                    comparable(&plan, &scan_upstream(&reg, &plan, m, g)),
+                    "{name}: {} group {g}",
+                    model.id
+                );
+                groups += 1;
+                feeds_itself += usize::from(up.feeds_itself);
+                deep += usize::from(up.reached.len() >= 3);
+            }
+        }
+    }
+    // Not only trivial shapes: a group its own write reaches again, and chains of three levels.
+    assert!(
+        groups > 20 && feeds_itself > 0 && deep > 0,
+        "{groups} {feeds_itself} {deep}"
+    );
+}
+
+#[test]
+fn every_watch_is_indexed_once_under_its_owner() {
+    for (name, reg) in every_registry() {
+        let plan = Plan::new(&reg);
+        let mut indexed: HashMap<(ModelRef, usize), usize> = HashMap::new();
+        for (&(owner, target), list) in &plan.watchers {
+            for w in list {
+                *indexed.entry((w.at, w.watch)).or_default() += 1;
+                let watch = &plan.watches(w.at)[w.watch];
+                assert_eq!((watch.owner, watch.target), (owner, target), "{name}");
+                let feeders: Vec<usize> = plan
+                    .computes(w.at)
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| g.fields.iter().any(|f| watch.triggers.contains(f)))
+                    .map(|(i, _)| i)
+                    .collect();
+                assert_eq!(w.feeders, feeders, "{name}: {watch:?}");
+            }
+        }
+        let every: usize = reg
+            .models()
+            .iter()
+            .map(|m| plan.watches(m.handle()).len())
+            .sum();
+        assert_eq!(indexed.len(), every, "{name}: every watch is indexed");
+        assert!(indexed.values().all(|&n| n == 1), "{name}: each once");
+    }
+}
+
+#[test]
+fn with_path_indexes_the_added_watch() {
+    let reg = registry();
+    let order = handle(&reg, "sales:order");
+    let user = handle(&reg, "base:user");
+    let plan = Plan::default().with_path(&reg, order, "salesperson");
+    assert_eq!(
+        plan.watchers(order, Target::Constraint(0))
+            .iter()
+            .map(|w| w.at)
+            .collect::<Vec<_>>(),
+        [user, order],
+        "registry model order"
+    );
+    // Added to a built plan, a path merges into the watches the same owner just added: the watch
+    // on the order itself gains the second path's trigger, and the index holds the merged watch.
+    let more = Plan::new(&reg)
+        .with_path(&reg, order, "salesperson")
+        .with_path(&reg, order, "customer");
+    let own: Vec<&Watch> = more
+        .watches(order)
+        .iter()
+        .filter(|w| w.target == Target::Constraint(0) && w.hops.is_empty())
+        .collect();
+    assert_eq!(own.len(), 1, "{own:?}");
+    assert_eq!(
+        own[0].triggers,
+        BTreeSet::from(["customer".to_owned(), "salesperson".to_owned()])
+    );
+    let contact = handle(&reg, "contacts:contact");
+    assert_eq!(
+        more.watchers(order, Target::Constraint(0))
+            .iter()
+            .map(|w| w.at)
+            .collect::<Vec<_>>(),
+        [user, contact, order],
+        "registry model order"
+    );
+}
+
+/// The tail search of the watch build is exact only owner by owner: a watch of an earlier owner
+/// after a later owner's on the same model is refused (in debug builds, where tests run).
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "owner by owner")]
+fn a_watch_added_out_of_owner_order_is_refused() {
+    let reg = registry();
+    let contact = handle(&reg, "contacts:contact");
+    // The order's credit check already watches the contact; the contact comes before the order.
+    let _ = Plan::new(&reg).with_path(&reg, contact, "credit_limit");
+}
+
+#[test]
+fn two_plans_of_one_registry_compare_equal() {
+    for (name, reg) in every_registry() {
+        assert_eq!(Plan::new(&reg), Plan::new(&reg), "{name}");
+    }
+}
+
+#[test]
+fn the_watch_build_merges_every_trigger_of_one_watch() {
+    // The build merges a trigger only among its owner's watches at the end of the list: each
+    // (owner, target, hops) is still one watch on every model, as a search of the whole list made
+    // it.
+    for (name, reg) in every_registry() {
+        let plan = Plan::new(&reg);
+        for model in reg.models() {
+            let mut seen = HashSet::new();
+            for w in plan.watches(model.handle()) {
+                assert!(
+                    seen.insert((w.owner, w.target, w.hops.clone())),
+                    "{name}: {} {w:?}",
+                    model.id
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn upstream_does_not_grow_with_the_registry() {
+    // Per probe: groups reached, feeds itself, watches on the way, and the walk's visits.
+    let walk = |n: usize| -> Vec<(usize, bool, usize, usize)> {
+        let reg = scale::registry(n).unwrap_or_else(|e| panic!("{e}"));
+        let plan = Plan::new(&reg);
+        let probes = scale::probes(&reg, n);
+        assert_eq!(probes.len(), 3);
+        // The probes and every group of 64 models spread evenly answer as the scan did.
+        let step = (reg.models().len() / 64).max(1);
+        let sampled = reg
+            .models()
+            .iter()
+            .step_by(step)
+            .flat_map(|m| (0..plan.computes(m.handle()).len()).map(move |g| (m.handle(), g)));
+        for (m, g) in probes.iter().copied().chain(sampled) {
+            assert_eq!(
+                comparable(&plan, &plan.upstream(m, g)),
+                comparable(&plan, &scan_upstream(&reg, &plan, m, g)),
+                "{n}: {m:?} {g}"
+            );
+        }
+        probes
+            .iter()
+            .map(|&(m, g)| {
+                let mut visits = 0;
+                let up = plan.walk_upstream(m, g, &mut visits);
+                (up.reached.len(), up.feeds_itself, up.watches.len(), visits)
+            })
+            .collect()
+    };
+    let small = walk(20);
+    assert_eq!(small, walk(2_000));
+    // The last model's `c` reaches `b` and `a` of the model before it over five watches;
+    // `node.total` feeds itself.
+    assert_eq!((small[0].0, small[0].2), (3, 5), "{small:?}");
+    assert!(small[2].1, "{small:?}");
+}
+
+#[test]
+fn referring_lists_every_reference_and_link_to_a_model() {
+    let reg = registry();
+    let plan = Plan::new(&reg);
+    for target in reg.models() {
+        let mut expected = Vec::new();
+        for m in reg.models() {
+            for (i, f) in m.fields().iter().enumerate() {
+                let pointer = matches!(f.kind, FieldKind::Ref { .. } | FieldKind::RefMany { .. });
+                if pointer && f.target == Some(target.handle()) {
+                    expected.push((m.handle(), i));
+                }
+            }
+        }
+        assert_eq!(plan.referring(target.handle()), expected, "{}", target.id);
+    }
+    let contact = handle(&reg, "contacts:contact");
+    assert_ne!(plan.referring(contact).len(), 0);
+}

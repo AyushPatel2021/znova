@@ -748,7 +748,20 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
 - **On the write path, as built** (2026-11-22): each `depends` path of a stored compute or logic
   constraint is watched at every model it passes through (`zn_logic::plan`): a change to the field
   the path reads next there, or past a `children` hop to the child's inverse reference (new, moved and
-  deleted children), makes the owner rows reached by walking the path back due. A write notes its
+  deleted children), makes the owner rows reached by walking the path back due. The plan also indexes
+  each watch under the owner and target it makes due, with the groups whose writes set it off
+  (`Plan::watchers`, built once in `Plan::new`, linear in the watches' triggers), and `Plan::upstream`
+  walks it in the size of what it reaches, never the registry. The watch build merges a trigger only
+  among its owner's watches at the end of the watched model's list (the plan is built owner by owner,
+  so they are all there), so it is linear in the registry, not quadratic in the watches of a model
+  every owner watches; a map from (watched model, owner, target, hops) to the watch was measured
+  first and cost more than the scan it saved (`zn-logic/plan_build` at 2,000 models: 129.7M
+  instructions against 91.5M for the scan), the end of the list costs nothing to keep (#929).
+  Measured at 2,000 models of 30 fields (valgrind, CI): one walk of a probe 951,247 instructions with
+  the scan, 2,561 through the index (`zn-logic/watch_reach`); a plan build 91.5M before, 103.7M with
+  the index and `Plan::referring` built (`zn-logic/plan_build`): once per registry snapshot, the
+  index is worth its 13 % there, and the quadratic search it drops grows a hundredfold at 20,000
+  models where the index grows tenfold (by reading, not measured at that size). A write notes its
   changes before (rows it is about to move or delete) and after; recomputes run to a fixed point
   (at most 256 rounds, else `logic.contract`), then logic constraints, all before commit. A
   recompute writes only the computed columns and leaves `version`, `updated_at` and `updated_by`
@@ -3818,7 +3831,13 @@ only wake a worker sooner.
     included: a record's walk would read another record of the run, so which records are due could
     depend on the op order); and for deletes a reference of the model to a model its deletes reach (a
     self reference), a cascade leading back to it (a cycle), or a restricting reference among the
-    models its deletes reach (an earlier delete would change or refuse a later row).
+    models its deletes reach (an earlier delete would change or refuse a later row). `run_deletes`
+    reads only the fields pointing at the models it reaches (`Plan::referring`, every `ref` and
+    `ref_many` field by the model it points at, built with the plan) and the links of those models,
+    so its cost per delete run is the size of what it reaches, never the registry (#942). Its answer
+    is not cached per model at registry build: that is a transitive walk from every model, which is
+    not linear in the registry (a long cascade chain makes it quadratic), while the walk per run is
+    as cheap as its answer.
   - **The same records due.** With one step on the model, each record's walk back reads only its own
     row, which only its own op changes, so noting all records before and after makes due exactly what
     noting each before and after its op makes due. For deletes, walking all before any is deleted
@@ -23635,10 +23654,11 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   answers the same value writes nothing (`10.50` would stay under a currency of 0 digits); one whose `depends` miss
   it (`sum(lines.amount)`, `fee + fee`) waits when the same write may still recompute it (`Effects::may_recompute`:
   its group due for the row, a group whose change reaches it due for any row, or a later op of the write set
-  setting off a watch of those groups; the plan alone, no statement; a group due later in the settle's current
-  round counts too, #940), and is otherwise re-fitted in the statement on its final value, answering `ZN-H870`
-  when it does not fit, never kept mixed. The writer hands what waits to the settle after its statement succeeded
-  (`Effects::refit_update`). The settle's own write of a group computing a currency defers the same way, what is
+  setting off a watch of those groups; the plan alone, no statement, through `Plan::upstream`, linear in what it
+  reaches, #929; a group due later in the settle's current round counts too, #940), and is otherwise re-fitted in
+  the statement on its final value, answering `ZN-H870` when it does not fit, never kept mixed. The writer hands
+  what waits to the settle after its statement succeeded (`Effects::refit_update`). The settle's own write of a
+  group computing a currency defers the same way, what is
   still to come being that write's own other fields, whose watches set off once it is done (review of #951); a shipped update always defers (install-time: nothing knows what the load's later
   records write), and its settle's refusal holds the tenant (`ZN-M160`); the install recompute, whose pages commit
   alone, leaves a waiting amount out of its statement when its group is scheduled after this pass in the run (or
