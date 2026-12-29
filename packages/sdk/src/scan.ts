@@ -6,6 +6,8 @@
 // heuristic, and these scans are early, readable refusals only, never the guard itself:
 // - `findDynamicImport`: logic and tests load nothing at run time and have no module URL
 //   (docs/decisions.md section 2.2); the runtime has no module loader either.
+// - `findLoads`: the same scan and the re-exports of a bundled file, in one pass over its tokens: a bundled
+//   file exports only what it declares, and the bundle keeps no import below the top of a file (#928).
 // - `findRecordingOperator`: recorded lambdas are then parsed by `grammar.ts`, which refuses every form
 //   outside its grammar.
 // The checks that must be exact (today, always and never keep the SDK's meaning, ZN-M092; computes reach
@@ -187,15 +189,15 @@ function braceKind(list: readonly Token[], head: SyntaxKind | undefined): After 
 /** Offset of the first `import(` or `import.meta` in `text` (comments between count as nothing), or -1. */
 export function findDynamicImport(text: string): number {
   const list = tokens(text);
-  for (let i = 0; i < list.length; i += 1) {
-    const t = list[i];
-    const before = list[i - 1]?.kind;
-    const next = list[i + 1]?.kind;
-    if (t?.kind === SyntaxKind.ImportKeyword && before !== SyntaxKind.DotToken && before !== SyntaxKind.QuestionDotToken && (next === SyntaxKind.OpenParenToken || next === SyntaxKind.DotToken)) {
-      return t.start;
-    }
-  }
+  for (let i = 0; i < list.length; i += 1) if (isDynamicImport(list, i)) return list[i]?.start ?? -1;
   return -1;
+}
+
+/** Whether the token at `i` starts an `import(` or an `import.meta`. */
+function isDynamicImport(list: readonly Token[], i: number): boolean {
+  const before = list[i - 1]?.kind;
+  const next = list[i + 1]?.kind;
+  return list[i]?.kind === SyntaxKind.ImportKeyword && before !== SyntaxKind.DotToken && before !== SyntaxKind.QuestionDotToken && (next === SyntaxKind.OpenParenToken || next === SyntaxKind.DotToken);
 }
 
 // ── Operators in recorded lambdas (ZN-M047, ZN-M048, ZN-M049) ──
@@ -280,4 +282,44 @@ function gap(text: string, start: number, end: number, beforeToken: boolean): st
   const parts = trivia.split(LINE_BREAKS);
   // Odd indexes are the line breaks; the last part is what stands before the token on its line.
   return parts.map((part, i) => (i % 2 === 1 ? part : i === parts.length - 1 && beforeToken ? " ".repeat(part.length) : "")).join("");
+}
+
+// ── Re-exports in bundled files | #928 ──
+
+/**
+ * A re-export: where it starts, and whether its braces are empty. Node's strip turns a type-only name in a
+ * value re-export (`export { type A } from "./x.ts"`) into nothing, leaving `export {  } from "./x.ts"`.
+ */
+export interface Reexport {
+  readonly at: number;
+  readonly empty: boolean;
+}
+
+/**
+ * In one pass over the tokens of `text` (a bundled file reads both): the offset of the first `import(` or
+ * `import.meta` (-1 when none), and the first `export * from`, `export * as name from` or `export { ... }
+ * from`.
+ */
+export function findLoads(text: string): { readonly dynamic: number; readonly reexport: Reexport | undefined } {
+  const list = tokens(text);
+  let dynamic = -1;
+  let reexport: Reexport | undefined;
+  for (let i = 0; i < list.length && (dynamic < 0 || reexport === undefined); i += 1) {
+    if (dynamic < 0 && isDynamicImport(list, i)) dynamic = list[i]?.start ?? -1;
+    if (reexport === undefined) reexport = reexportAt(list, i);
+  }
+  return { dynamic, reexport };
+}
+
+/** The re-export the token at `i` starts, or `undefined`. */
+function reexportAt(list: readonly Token[], i: number): Reexport | undefined {
+  const t = list[i];
+  if (t?.kind !== SyntaxKind.ExportKeyword || isProperty(list, i)) return undefined;
+  const next = list[i + 1]?.kind;
+  if (next === SyntaxKind.AsteriskToken) return { at: t.start, empty: false };
+  if (next !== SyntaxKind.OpenBraceToken) return undefined;
+  let close = i + 2;
+  while (close < list.length && list[close]?.kind !== SyntaxKind.CloseBraceToken) close += 1;
+  if (list[close + 1]?.kind !== SyntaxKind.FromKeyword || list[close + 2]?.kind !== SyntaxKind.StringLiteral) return undefined;
+  return { at: t.start, empty: close === i + 2 };
 }

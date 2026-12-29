@@ -898,6 +898,8 @@ CLOCK_BOUND_ALLOWED = {
         (1, "hang guard: the poll loop gives up at 5 s instead of hanging"),
     "crates/zn-sql/tests/wave.rs::a_lost_commit_is_unknown_and_a_dead_idle_writer_is_replaced":
         (1, "hang guard: the poll loop gives up at 5 s instead of hanging"),
+    "crates/zn-sql/tests/money.rs::a_recut_page_rechecks_a_row_changed_while_it_waits":
+        (1, "hang guard: the poll loop gives up at 5 s instead of hanging"),
 }
 # Upper bounds that were there before the gate, to be replaced (#612). "timeout proof": shows a timeout fired, so
 # assert the outcome and code, with at most a generous hang ceiling. "speed assert": shows something is fast, so

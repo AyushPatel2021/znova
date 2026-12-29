@@ -12,7 +12,7 @@ mod common;
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
-use common::jobs::{job, quick, worker_of};
+use common::jobs::{job, job as job_state, quick, worker_of};
 use common::{ACME, BETA, OTHER, Result, Server, USER};
 use serde_json::{Value as Json, json};
 use zn_jobs::Worker;
@@ -320,6 +320,14 @@ fn start_while_edge_lock_held_h445_retry_after_1() -> Result {
         refused(start(&s, &[item], 7).await?, "ZN-H445");
         assert_eq!(count(&s, "zn_cascade").await?, 0);
         assert_eq!(count(&s, "zn_job").await?, 0);
+        // Released and awaited before the next start: dropping the connection does not wait for
+        // Postgres to end its session, so the next start could still see the lock (#946).
+        install
+            .script(&format!(
+                "SELECT pg_advisory_unlock({})",
+                zn_sql::cascade::EDGE_LOCK
+            ))
+            .await?;
         drop(install);
         // Once it ends, the start goes through.
         started(&s, &[item], 7).await?;
@@ -458,20 +466,46 @@ fn a_dead_job_in_checking_lets_the_next_delete_through() -> Result {
         let checking = drive(&s, &worker, first, in_state(JobState::Checking))
             .await?
             .ok_or("gone")?;
-        // Its queue job is buried before its point of no return.
+        // Its queue job is buried before its point of no return, after the second start, so the
+        // start's own refusal cannot see it: the second job's phase move refuses it (#936).
         let queue = checking.queue_job.ok_or("queue job")?;
+        let second = started(&s, &[b], 7).await?;
         let t = s.acme.0;
         s.owner(&format!(
             "SELECT set_config('zn.tenant_id', '{t}', false); \
              UPDATE zn_job SET state = 'dead' WHERE tenant_id = {t} AND id = {queue};"
         ))
         .await?;
-        let second = started(&s, &[b], 7).await?;
         drive(&s, &worker, second, in_state(JobState::Checking)).await?;
         // The dead one was refused and its queue job made ready for the clean-up.
         let gone = live_row(&s, first).await?;
         assert_eq!(gone.state, JobState::Refused);
         assert_ne!(job(&s, queue).await?.0, "dead");
+        // Its clean-up runs, and its records are writable again.
+        drive(&s, &worker, first, |r| {
+            r.is_some_and(|r| {
+                matches!(
+                    r.cursor,
+                    Some(Cursor::Refused {
+                        clean: Clean::Kept,
+                        ..
+                    })
+                )
+            })
+        })
+        .await?;
+        let (status, read) = s.get(ACME, USER, "demo:item", a).await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = s
+            .patch(
+                ACME,
+                USER,
+                "demo:item",
+                a,
+                &json!({ "version": read["record"]["version"], "values": { "title": "Lit" } }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
         Ok(())
     })?
 }
@@ -516,6 +550,13 @@ fn the_phase_waits_behind_another_job_and_behind_the_install() -> Result {
         worker.pass(s.acme).await?;
         assert!(s.state.cascade_jobs().cascade_jobs().install_waits > install_before);
         assert_eq!(live_row(&s, second).await?.state, JobState::Fencing);
+        // Released and awaited before the next move (#946).
+        install
+            .script(&format!(
+                "SELECT pg_advisory_unlock({})",
+                zn_sql::cascade::CONTRACT_LOCK
+            ))
+            .await?;
         drop(install);
         drive(&s, &worker, second, in_state(JobState::Checking)).await?;
         Ok(())
@@ -1358,6 +1399,430 @@ fn the_live_job_cap_follows_its_setting() -> Result {
         started(&s, &items[1..2], 7).await?;
         refused(start(&s, &items[2..], 7).await?, "ZN-H528");
         assert_eq!(count(&s, "zn_cascade").await?, 2);
+        Ok(())
+    })?
+}
+
+// ── the first generation and the page bound | #933, #935 ──
+
+/// Starts a delete job of the `model` records `ids` in ACME for user `starter`, committed: its id.
+async fn start_of(s: &Server, model: &str, ids: &[i64], starter: i64) -> Result<i64> {
+    let root = s.state.registry().model(model).ok_or("model")?.handle();
+    let tx = s.db.db().begin(s.acme).await?;
+    match zn_server::cascade::start::start(&s.state, &tx, root, ids, Some(starter)).await {
+        Ok(Answer::Started(id)) => {
+            tx.commit().await?;
+            Ok(id)
+        }
+        Ok(Answer::Refused(e)) | Err(e) => {
+            tx.rollback().await?;
+            Err(format!("{} {}", e.code, e.message).into())
+        }
+    }
+}
+
+/// An item with no notes: its first walk stamps nothing, so the job's round stays 0. Its first
+/// fence passes, the next generation walks from round 1, and as the last fence passed that
+/// generation ends the job's walk (it no longer fences again for ever, #933).
+#[test]
+fn a_childless_root_reaches_checking() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (item, _) = item_with_notes(&s, "Bare", 0).await?;
+        let id = started(&s, &[item], 7).await?;
+        let before = s.state.cascade_jobs().cascade_jobs();
+        let checking = drive(&s, &worker, id, in_state(JobState::Checking))
+            .await?
+            .ok_or("gone")?;
+        assert_eq!(checking.cursor, Some(Cursor::Zero));
+        assert_eq!(
+            work(&s, s.acme, id).await?,
+            [("demo_item".to_owned(), item, 0)]
+        );
+        let after = s.state.cascade_jobs().cascade_jobs();
+        assert!(after.generations >= before.generations + 2, "{after:?}");
+        Ok(())
+    })?
+}
+
+/// A root model no reference walks from: its walk has no edges, so every generation ends at once
+/// and the job still reaches `checking` once its fence passed (#933).
+#[test]
+fn a_model_without_edges_reaches_checking() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (_, notes) = item_with_notes(&s, "Lamp", 1).await?;
+        let [note] = notes[..] else {
+            return Err("one note".into());
+        };
+        let handle = s
+            .state
+            .registry()
+            .model("demo:note")
+            .ok_or("demo:note")?
+            .handle();
+        let relied = relied(s.state.registry(), s.state.plan(), handle).ok_or("relied")?;
+        assert!(relied.edges().is_empty(), "demo:note has no walk edges");
+        let id = start_of(&s, "demo:note", &[note], 7).await?;
+        let checking = drive(&s, &worker, id, in_state(JobState::Checking))
+            .await?
+            .ok_or("gone")?;
+        assert_eq!(checking.cursor, Some(Cursor::Zero));
+        assert_eq!(
+            work(&s, s.acme, id).await?,
+            [("demo_note".to_owned(), note, 0)]
+        );
+        Ok(())
+    })?
+}
+
+/// A job adopted while its fence has not passed walks again from its roots and, as that fence is
+/// still open, fences again (a writer that began before the first walk may still add a child the
+/// walk did not see): it stays `fencing` while the writer runs, and reaches `checking` once the
+/// writer commits (#933).
+#[test]
+fn an_adopted_job_fences_again_when_its_fence_had_not_passed() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (lamp, _) = item_with_notes(&s, "Lamp", 2).await?;
+        let (_, desks) = item_with_notes(&s, "Desk", 1).await?;
+        let [other] = desks[..] else {
+            return Err("one note".into());
+        };
+        let t = s.acme.0;
+        let writer = Admin::connect(s.db.owner_url()).await?;
+        writer
+            .script(&format!(
+                "BEGIN; SELECT set_config('zn.tenant_id', '{t}', true); \
+                 UPDATE demo_note SET text = 'held' WHERE tenant_id = {t} AND id = {other};"
+            ))
+            .await?;
+        let id = started(&s, &[lamp], 7).await?;
+        let fencing = |r: Option<&JobRow>| {
+            r.is_some_and(|r| r.state == JobState::Fencing && r.cursor == Some(Cursor::Fence))
+        };
+        let first = drive(&s, &worker, id, fencing).await?.ok_or("gone")?;
+        assert!(!first.fenced, "the writer holds the fence");
+        let zeros = format!("'\\x{}'::bytea", "00".repeat(32));
+        set_job(&s, id, &format!("edges = {zeros}")).await?;
+        let queue = first.queue_job.ok_or("queue job")?;
+        let mut adopted = None;
+        for _ in 0..20 {
+            due(&s, queue).await?;
+            worker.pass(s.acme).await?;
+            let now = live_row(&s, id).await?;
+            assert!(
+                !matches!(now.cursor, Some(Cursor::Await)) && now.state != JobState::Checking,
+                "it left its fence while the writer runs: {now:?}"
+            );
+            if now.edges != [0; 32] && fencing(Some(&now)) && now.fence_xid != first.fence_xid {
+                adopted = Some(now);
+                break;
+            }
+        }
+        let adopted = adopted.ok_or("it never fenced again")?;
+        assert!(adopted.round > first.round, "walked again: {adopted:?}");
+        // While the writer runs it stays at its fence.
+        due(&s, queue).await?;
+        worker.pass(s.acme).await?;
+        assert!(fencing(Some(&live_row(&s, id).await?)));
+        writer.script("COMMIT").await?;
+        drive(&s, &worker, id, in_state(JobState::Checking)).await?;
+        Ok(())
+    })?
+}
+
+/// A job `fencing` with an escapee cursor (a passed fence's page with no edges, cut after the lock
+/// cap of escapees) resumes its escapee pages, then moves into `checking` (#933).
+#[test]
+fn a_fencing_job_resumes_its_escapee_pages() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (item, notes) = item_with_notes(&s, "Lamp", 1).await?;
+        let (_, others) = item_with_notes(&s, "Desk", 1).await?;
+        let ([note], [escapee]) = (&notes[..], &others[..]) else {
+            return Err("one note each".into());
+        };
+        let id = started(&s, &[item], 7).await?;
+        drive(&s, &worker, id, in_state(JobState::Checking)).await?;
+        // A row of the first generation (round 1) the re-walk from round 2 did not reach.
+        let escape = Cursor::Escape {
+            s0: 2,
+            joined: 0,
+            escapees: 0,
+        }
+        .encode()?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "SELECT set_config('zn.tenant_id', '{t}', false); \
+             INSERT INTO zn_cascade_work (tenant_id, model, id, job, round) \
+             VALUES ({t}, 'demo_note', {escapee}, {id}, 1);"
+        ))
+        .await?;
+        set_job(
+            &s,
+            id,
+            &format!("state = 'fencing', cursor = '{escape}'::jsonb"),
+        )
+        .await?;
+        drive(&s, &worker, id, in_state(JobState::Checking)).await?;
+        let mut want = vec![
+            ("demo_item".to_owned(), item, 0),
+            ("demo_note".to_owned(), *note, 2),
+        ];
+        want.sort();
+        assert_eq!(work(&s, s.acme, id).await?, want);
+        Ok(())
+    })?
+}
+
+/// A walk page counts the sources it read against its rows, so childless sources end it as
+/// children do: behind an item whose notes nearly fill the page, three lock caps of childless
+/// items cost one walk statement a page, never one per childless source (#935, rule 17).
+#[test]
+fn a_walk_page_counts_childless_sources_against_its_cap() -> Result {
+    zn_sql::block_on(async {
+        let (s, _worker) = setup().await?;
+        let mut pool = zn_sql::DbConfig::jobs(s.db.app_url(), 2);
+        pool.lock_cap = 4;
+        let db = zn_sql::Db::connect(&pool).await?;
+        let handler =
+            zn_server::cascade::job::Delete::new(s.state.clone(), Duration::from_hours(1));
+        let (first, notes) = item_with_notes(&s, "Lamp", 3).await?;
+        let mut roots = vec![first];
+        for n in 0..12 {
+            roots.push(item_with_notes(&s, &format!("Bare {n}"), 0).await?.0);
+        }
+        let id = started(&s, &roots, 7).await?;
+        // The statements of each walk page, in order.
+        let mut pages: Vec<zn_testkit::Counts> = Vec::new();
+        // A hang guard, never a clock bound: a fence waits for every older transaction of the
+        // cluster, so its polls may take many pages beside parallel tests.
+        for _ in 0..2_000 {
+            let before = live_row(&s, id).await?;
+            if before.state == JobState::Checking {
+                break;
+            }
+            let tx = db.begin(s.acme).await?;
+            let (step, sent) = measure(handler.page_for(s.acme, id, &tx)).await;
+            match step {
+                Ok(step) => {
+                    tx.commit().await?;
+                    if matches!(step, zn_jobs::Step::Wait(_))
+                        || before.cursor == Some(Cursor::Fence)
+                    {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+                Err(e) => {
+                    tx.rollback().await?;
+                    return Err(format!("{e:?}").into());
+                }
+            }
+            assert!(sent.statements <= 3, "a page sent {sent}");
+            // Classified by what the page did, read after it: a walking job's page, or a fence's
+            // page that walked (the fence passed in the page's own read: the job left `fencing`
+            // with the fence cursor).
+            let after = live_row(&s, id).await?;
+            let fence_held =
+                after.state == JobState::Fencing && after.cursor == Some(Cursor::Fence);
+            if before.state == JobState::Walking
+                || (before.cursor == Some(Cursor::Fence) && !fence_held)
+            {
+                pages.push(sent);
+            }
+        }
+        assert_eq!(live_row(&s, id).await?.state, JobState::Checking);
+        // Generation 1: four pages of sources, the empty level 1, its end (the fence). Generation
+        // 2: the passed fence's page, three more of sources, level 1, then the escapee page with
+        // the move.
+        let mut want = vec![2; 11];
+        want.push(3);
+        assert_eq!(pages.iter().map(|c| c.statements).collect::<Vec<_>>(), want);
+        for (sent, n) in pages.into_iter().zip(want) {
+            Budget {
+                statements: n,
+                round_trips: n,
+            }
+            .check("a walk page", sent)?;
+        }
+        let mut rows: Vec<(String, i64, i64)> = roots
+            .iter()
+            .map(|r| ("demo_item".to_owned(), *r, 0))
+            .collect();
+        rows.extend(notes.iter().map(|n| ("demo_note".to_owned(), *n, 2)));
+        rows.sort();
+        assert_eq!(work(&s, s.acme, id).await?, rows);
+        Ok(())
+    })?
+}
+
+// ── the hourly sweep revisits dead delete jobs | #934 ──
+
+/// Buries queue job `q` of ACME (five failed leases, or given up) two hours ago: past the sweep's
+/// first revival backoff (one period).
+async fn bury(s: &Server, q: i64) -> Result {
+    let t = s.acme.0;
+    s.owner(&format!(
+        "SELECT set_config('zn.tenant_id', '{t}', false); \
+         UPDATE zn_job SET state = 'dead', attempts = 5, finished_at = now() - interval '2 hours' \
+         WHERE tenant_id = {t} AND id = {q};"
+    ))
+    .await
+}
+
+/// Enqueues a sweep of ACME naming its delete-job part (this fixture holds no session tables; the
+/// scheduled run's parts are counted in `tests/jobs.rs`) and runs one pass.
+async fn sweep(s: &Server, worker: &Worker) -> Result {
+    let job = zn_jobs::NewJob::new(
+        zn_jobs::SWEEP_KIND,
+        json!({ zn_jobs::PARTS_KEY: [zn_jobs::SWEEP_CASCADE] }),
+        zn_jobs::RunAs::Framework,
+    );
+    let id = common::jobs::add(s, &job).await?;
+    worker.pass(s.acme).await?;
+    let (state, error) = job_state(s, id).await?;
+    assert_eq!(state, "done", "the sweep ran: {error:?}");
+    Ok(())
+}
+
+/// Item `id` of ACME takes a write.
+async fn writable(s: &Server, id: i64) -> Result {
+    let (status, read) = s.get(ACME, USER, "demo:item", id).await?;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    let (status, body) = s
+        .patch(
+            ACME,
+            USER,
+            "demo:item",
+            id,
+            &json!({ "version": read["record"]["version"], "values": { "title": "Lit" } }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(())
+}
+
+fn kept(r: Option<&JobRow>) -> bool {
+    r.is_some_and(|r| {
+        matches!(
+            r.cursor,
+            Some(Cursor::Refused {
+                clean: Clean::Kept,
+                ..
+            })
+        )
+    })
+}
+
+/// A job the install's breaker refused whose queue job then died: no start or phase move of the
+/// tenant would look at it again, so its records stayed frozen. The hourly sweep makes its queue
+/// job ready again, and its clean-up runs to its end.
+#[test]
+fn the_sweep_requeues_a_refused_jobs_dead_queue_job() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (item, _) = item_with_notes(&s, "Lamp", 1).await?;
+        let id = started(&s, &[item], 7).await?;
+        let checking = drive(&s, &worker, id, in_state(JobState::Checking))
+            .await?
+            .ok_or("gone")?;
+        set_job(&s, id, "state = 'refused', code = 'ZN-M096'").await?;
+        let queue = checking.queue_job.ok_or("queue job")?;
+        bury(&s, queue).await?;
+        let before = worker.db().cascade_refusals();
+        sweep(&s, &worker).await?;
+        assert_ne!(job(&s, queue).await?.0, "dead");
+        let after = worker.db().cascade_refusals();
+        assert_eq!(
+            (after.resumed - before.resumed, after.dead - before.dead),
+            (1, 0)
+        );
+        drive(&s, &worker, id, kept).await?;
+        assert_eq!(work(&s, s.acme, id).await?, []);
+        writable(&s, item).await
+    })?
+}
+
+/// A job in `checking` whose queue job died, with no later start or phase move in its tenant:
+/// the sweep refuses it and makes its queue job ready, so its clean-up lets its records go.
+#[test]
+fn the_sweep_refuses_a_dead_job_in_checking() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (item, _) = item_with_notes(&s, "Lamp", 1).await?;
+        let id = started(&s, &[item], 7).await?;
+        let checking = drive(&s, &worker, id, in_state(JobState::Checking))
+            .await?
+            .ok_or("gone")?;
+        let queue = checking.queue_job.ok_or("queue job")?;
+        bury(&s, queue).await?;
+        let before = worker.db().cascade_refusals();
+        sweep(&s, &worker).await?;
+        assert_eq!(live_row(&s, id).await?.state, JobState::Refused);
+        assert_ne!(job(&s, queue).await?.0, "dead");
+        let after = worker.db().cascade_refusals();
+        assert_eq!(
+            (after.dead - before.dead, after.requeued - before.requeued),
+            (1, 1)
+        );
+        drive(&s, &worker, id, kept).await?;
+        writable(&s, item).await
+    })?
+}
+
+/// A job past its point of no return keeps its dead queue job: an operator's requeue resumes it.
+#[test]
+fn the_sweep_leaves_a_blocked_job_with_a_dead_queue_job() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (item, _) = item_with_notes(&s, "Lamp", 1).await?;
+        let id = started(&s, &[item], 7).await?;
+        let checking = drive(&s, &worker, id, in_state(JobState::Checking))
+            .await?
+            .ok_or("gone")?;
+        set_job(&s, id, "state = 'blocked'").await?;
+        let queue = checking.queue_job.ok_or("queue job")?;
+        bury(&s, queue).await?;
+        sweep(&s, &worker).await?;
+        assert_eq!(live_row(&s, id).await?.state, JobState::Blocked);
+        assert_eq!(job(&s, queue).await?.0, "dead");
+        Ok(())
+    })?
+}
+
+/// A fence start that finds the job no longer `walking` fails as an impossible state, never a
+/// silent no-op: hand-set `fencing` with an escapee cursor that counted a joiner (a state no page
+/// writes: a passed fence's page with no edges joins nothing), its escapee page wants to fence
+/// again, and FENCE matches nothing (#933).
+#[test]
+fn a_fence_start_on_a_job_no_longer_walking_fails_never() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (item, _) = item_with_notes(&s, "Lamp", 1).await?;
+        let id = started(&s, &[item], 7).await?;
+        drive(&s, &worker, id, in_state(JobState::Checking)).await?;
+        let escape = Cursor::Escape {
+            s0: 2,
+            joined: 1,
+            escapees: 0,
+        }
+        .encode()?;
+        set_job(
+            &s,
+            id,
+            &format!("state = 'fencing', cursor = '{escape}'::jsonb"),
+        )
+        .await?;
+        let handler =
+            zn_server::cascade::job::Delete::new(s.state.clone(), Duration::from_hours(1));
+        let tx = s.db.db().begin(s.acme).await?;
+        let got = handler.page_for(s.acme, id, &tx).await;
+        tx.rollback().await?;
+        assert!(
+            matches!(&got, Err(zn_jobs::Failure::Never(m)) if m.contains("could not start its fence")),
+            "{got:?}"
+        );
         Ok(())
     })?
 }

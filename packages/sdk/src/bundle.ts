@@ -25,7 +25,7 @@ import { CODES, DefinitionError } from "./errors.ts";
 import { HARDENER, hardenerPrelude, isModuleLibrary, loadLibrary, prelude } from "./libraries.ts";
 import { BUNDLED } from "./runtime.ts";
 import type { LogicFileJson } from "./manifest.ts";
-import { findDynamicImport } from "./scan.ts";
+import { findLoads, type Reexport } from "./scan.ts";
 
 export interface Bundle {
   readonly text: string;
@@ -103,7 +103,7 @@ export function splitImports(
     if (!out.startsWith("import", i) || IDENT.test(out.charAt(i + 6))) break;
     const match = IMPORT.exec(out.slice(i));
     const where = `${file}:${lineOf(out, i)}`;
-    if (match === null) throw form(`${where} imports in a form the logic bundle cannot keep`);
+    if (match === null) throw form(`${where} imports in a form the logic bundle cannot keep${unkept(out.slice(i))}`);
     const [statement, list = "", , specifier = ""] = match;
     const imported = list.split(",").map((n) => n.trim()).filter((n) => n !== "");
     for (const name of imported) {
@@ -130,10 +130,11 @@ export function splitImports(
   }
   const late = LATE_IMPORT.exec(out.slice(i));
   if (late !== null) throw form(`${file}:${lineOf(out, i + late.index)} imports after other statements`);
-  const dynamic = findDynamicImport(out);
-  if (dynamic >= 0) {
-    throw form(`${file}:${lineOf(out, dynamic)} uses import() or import.meta`, "logic loads nothing at run time: import named functions of other logic files at the top");
+  const loads = findLoads(out);
+  if (loads.dynamic >= 0) {
+    throw form(`${file}:${lineOf(out, loads.dynamic)} uses import() or import.meta`, "logic loads nothing at run time: import named functions of other logic files at the top");
   }
+  refuseReexport(file, out, loads.reexport);
   return { text: out, deps, names, libraries, sdk: [] };
 }
 
@@ -173,44 +174,32 @@ function readFolder(dir: string, folder: Folder, off: ReadonlySet<string>): Map<
   return out;
 }
 
-/** A model file that imports `model` or `extend` from `@znova/sdk` by name: the files the bundle holds. */
-export function isAuthored(text: string): boolean {
-  let i = 0;
-  for (;;) {
-    i = skipTrivia(text, i);
-    if (!text.startsWith("import", i) || IDENT.test(text.charAt(i + 6))) return false;
-    const match = IMPORT.exec(text.slice(i));
-    if (match === null) return false;
-    const [statement, list = "", , specifier = ""] = match;
-    if (specifier === "@znova/sdk" && list.split(",").some((n) => ["model", "extend"].includes(n.trim()))) return true;
-    i += statement.length;
-  }
-}
-
 /**
  * Bundle the module in `dir` (decisions 2.2 and 4 "Module authoring"): `lib/*.ts`, the model files
- * written with `model()` / `extend()` (`models/*.ts`, less `parts.disabledModels`), `logic/*.ts` (less
- * the `disabled` names), each after the files it imports, then `parts.glue`. Model files import from
- * `@znova/sdk` the names of `runtime.ts`, which the bundle binds; `undefined` when nothing is left.
+ * (`models/*.ts`, less `parts.disabledModels`), `logic/*.ts` (less the `disabled` names), each after the
+ * files it imports, then `parts.glue`. Model files import from `@znova/sdk` the names of `runtime.ts`,
+ * which the bundle binds; `undefined` when nothing is left. Every model file is a `model()` or `extend()`
+ * file (`load.ts` refuses any other), so none is left out: an import the bundle cannot keep (renamed,
+ * namespace, default, a re-export) is a ZN-M038, with or without glue, never a file missing from the
+ * bundle that the glue still calls (#928).
  */
 export function bundleLogic(dir: string, disabled: ReadonlySet<string> = new Set(), parts: BundleParts = {}): Bundle | undefined {
   const sources = new Map<string, { readonly folder: Folder; readonly text: string }>();
   const glueText = parts.glue ?? "";
-  // Model files with no section function run nothing: without glue the bundle is logic/ alone.
-  for (const folder of glueText === "" ? (["logic"] as const) : FOLDERS) {
+  for (const folder of FOLDERS) {
     const off = folder === "logic" ? disabled : folder === "models" ? (parts.disabledModels ?? new Set<string>()) : new Set<string>();
-    for (const [name, text] of readFolder(dir, folder, off)) {
-      if (folder === "models" && !isAuthored(text)) continue;
-      sources.set(`${folder}/${name}`, { folder, text });
-    }
+    for (const [name, text] of readFolder(dir, folder, off)) sources.set(`${folder}/${name}`, { folder, text });
   }
-  if (sources.size === 0 && glueText === "") return undefined;
   const names = (folder: Folder): Set<string> => new Set([...sources.keys()].filter((k) => k.startsWith(`${folder}/`)).map((k) => k.slice(folder.length + 1)));
   const known = { logic: names("logic"), lib: names("lib") };
   const parsed = new Map<string, ReturnType<typeof splitImports>>();
   for (const [key, source] of sources) {
-    parsed.set(key, source.folder === "logic" ? prefixed(splitImports(`${key}.ts`, source.text, known.logic, disabled), "logic") : splitAuthored(`${key}.ts`, source.text, source.folder, known.lib));
+    const entry = source.folder === "logic" ? prefixed(splitImports(`${key}.ts`, source.text, known.logic, disabled), "logic") : splitAuthored(`${key}.ts`, source.text, source.folder, known.lib);
+    // Model files with no section function run nothing: without glue the bundle is logic/ alone, but every
+    // file's imports were read above, so a form the bundle cannot keep is refused with logic or without (#928).
+    if (glueText !== "" || source.folder === "logic") parsed.set(key, entry);
   }
+  if (parsed.size === 0 && glueText === "") return undefined;
   const order: string[] = [];
   const state = new Map<string, "visiting" | "done">();
   const visit = (key: string, path: readonly string[]): void => {
@@ -285,7 +274,7 @@ export function splitAuthored(file: string, text: string, folder: "lib" | "model
     if (!out.startsWith("import", i) || IDENT.test(out.charAt(i + 6))) break;
     const match = IMPORT.exec(out.slice(i));
     const where = `${file}:${lineOf(out, i)}`;
-    if (match === null) throw form(`${where} imports in a form the logic bundle cannot keep`, AUTHORED_FIX);
+    if (match === null) throw form(`${where} imports in a form the logic bundle cannot keep${unkept(out.slice(i))}`, AUTHORED_FIX);
     const [statement, list = "", , specifier = ""] = match;
     const imported = list.split(",").map((n) => n.trim()).filter((n) => n !== "");
     for (const name of imported) {
@@ -317,8 +306,9 @@ export function splitAuthored(file: string, text: string, folder: "lib" | "model
   }
   const late = LATE_IMPORT.exec(out.slice(i));
   if (late !== null) throw form(`${file}:${lineOf(out, i + late.index)} imports after other statements`, AUTHORED_FIX);
-  const dynamic = findDynamicImport(out);
-  if (dynamic >= 0) throw form(`${file}:${lineOf(out, dynamic)} uses import() or import.meta`, "logic loads nothing at run time: import named functions at the top");
+  const loads = findLoads(out);
+  if (loads.dynamic >= 0) throw form(`${file}:${lineOf(out, loads.dynamic)} uses import() or import.meta`, "logic loads nothing at run time: import named functions at the top");
+  refuseReexport(file, out, loads.reexport);
   return { text: out, deps, names, libraries, sdk };
 }
 
@@ -415,4 +405,29 @@ function describeLoad(error: unknown, files: readonly LogicFileJson[]): Definiti
   const frame = top === undefined ? null : /:(\d+):(\d+)\)?$/.exec(top.trim());
   const at = frame === null ? "" : ` at ${sourceOf(files, Number(frame[1]))}:${frame[2] ?? "?"}`;
   return load(`the top-level code of the logic threw${at}: ${name}: ${message}`, "logic files declare functions; keep top-level code to constants");
+}
+
+// ── Import forms named in refusals | #928 ──
+
+/**
+ * Which form an import the bundle does not keep has (`text` starts at its `import`), for the message: the
+ * files share one scope and the bundle binds the SDK's names itself, so it keeps no other binding of them.
+ */
+function unkept(text: string): string {
+  const head = /^import\s*([^"'`;]*?)\s*(?:\bfrom\s*)?["']/.exec(text)?.[1];
+  if (head === undefined) return "";
+  if (head === "") return ": a side-effect import";
+  if (head.startsWith("*")) return ": a namespace import (import * as name)";
+  // A phase word only when a binding follows it: `import defer from` and `import source from` are default imports.
+  if (/^defer\s*\*/.test(head)) return ": a deferred namespace import (import defer * as name)";
+  if (/^source\s+[A-Za-z_$]/.test(head)) return ": a source phase import (import source name)";
+  return /^[A-Za-z_$]/.test(head) ? ": a default import" : "";
+}
+
+/** A re-export (`export * from`, `export { a } from`): the bundle keeps no import below the top, so the file is refused where it says it. */
+function refuseReexport(file: string, text: string, found: Reexport | undefined): void {
+  if (found === undefined) return;
+  // Node's strip leaves `export {  } from` of `export { type A } from`: say so, the source shows a name.
+  const typeOnly = found.empty ? "; a type-only re-export is written export type { A } from, which leaves nothing in the bundle" : "";
+  throw form(`${file}:${lineOf(text, found.at)} re-exports from another module (export ... from)`, `import the names at the top of the file that uses them; a file exports only what it declares${typeOnly}`);
 }

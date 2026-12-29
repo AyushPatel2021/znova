@@ -101,13 +101,19 @@ const PAGE: &str = "\"zn$p\"";
 const READ: &str = "\"zn$r\"";
 const TARGET: &str = "\"zn$a\"";
 
-/// The one statement of a [`RecutPage`]: reads the page in id order and locks its rows (`FOR NO
-/// KEY UPDATE`, as every recompute page does, decisions 5 "Recompute pages"), with each money value
-/// and its currency's decimals ([`crate::money::decimals`]); re-cuts in the same statement the
+/// The one statement of a [`RecutPage`]: reads the page in id order without a lock, with each money
+/// value and its currency's decimals ([`crate::money::decimals`]); re-cuts in the same statement the
 /// values whose digits past the decimals are all zeros, setting only the money columns; and answers
 /// one row: the last id read, the rows read, the rows re-cut and, per fit, the values kept that do
 /// not fit (`NaN`, an infinity, a non-zero digit past the decimals, no currency or decimals out of
 /// range). `$1` the tenant, `$2` the id after which the page starts, `$3` its rows.
+///
+/// Only the rows the read finds to re-cut are locked, by the `UPDATE`, which re-tests each on the
+/// target row and cuts the target's own value with its own currency's decimals (#939): a row held
+/// by another transaction that needs no re-cut is never waited for, and a candidate row changed
+/// meanwhile is judged again on its new version once the holder commits (READ COMMITTED re-checks
+/// an `UPDATE`'s conditions on the latest row), so a concurrent write is never overwritten with a
+/// cut of the value read. The counts of values kept come from the read (a log only).
 ///
 /// # Errors
 /// `ZN-S302` with no fit or no rows, `ZN-S301` above [`super::MAX_LIMIT`] rows, and the fits'
@@ -162,8 +168,6 @@ pub fn recut_page(q: &crate::query::RecutPage) -> Result<crate::query::Statement
     w.push(READ);
     w.push(".\"id\" LIMIT ");
     w.bound(crate::query::Value::Int(i64::from(q.rows)), "int8", "");
-    w.push(" FOR NO KEY UPDATE OF ");
-    w.push(READ);
     w.push("), \"zn$u\" AS (UPDATE ");
     w.ident(&q.table);
     w.push(" AS ");
@@ -174,13 +178,13 @@ pub fn recut_page(q: &crate::query::RecutPage) -> Result<crate::query::Statement
             w.push(", ");
         }
         w.ident(&f.column);
-        w.push(" = CASE WHEN ");
-        w.push(&recut(i));
-        w.push(&format!(
-            " THEN round({PAGE}.\"v{i}\", {PAGE}.\"d{i}\"::int4) ELSE {TARGET}."
-        ));
+        w.push(" = coalesce(");
+        target_cut(&mut w, f)?;
+        w.push(", ");
+        w.push(TARGET);
+        w.push(".");
         w.ident(&f.column);
-        w.push(" END");
+        w.push(")");
     }
     w.push(" FROM ");
     w.push(PAGE);
@@ -195,6 +199,16 @@ pub fn recut_page(q: &crate::query::RecutPage) -> Result<crate::query::Statement
     w.push(".\"id\" AND (");
     let any: Vec<String> = (0..q.fits.len()).map(recut).collect();
     w.push(&any.join(" OR "));
+    // Re-tested on the target row as it is now: the conjunct above filters the read before the
+    // join, so this one runs for the candidates alone.
+    w.push(") AND (");
+    for (i, f) in q.fits.iter().enumerate() {
+        if i > 0 {
+            w.push(" OR ");
+        }
+        target_cut(&mut w, f)?;
+        w.push(" IS NOT NULL");
+    }
     w.push(") RETURNING 1) SELECT (SELECT max(\"id\") FROM ");
     w.push(PAGE);
     w.push("), (SELECT count(*) FROM ");
@@ -217,6 +231,39 @@ fn recut(i: usize) -> String {
         "CASE WHEN {PAGE}.\"d{i}\" BETWEEN 0 AND {max} AND scale({PAGE}.\"v{i}\") > {PAGE}.\"d{i}\" \
          THEN round({PAGE}.\"v{i}\", {PAGE}.\"d{i}\"::int4) = {PAGE}.\"v{i}\" ELSE false END"
     )
+}
+
+/// Writes the target row's value of `f` cut to its own currency's decimals when it is re-cut (as
+/// [`recut`] judges, over the target row and [`crate::money::decimals`] of its currency column),
+/// else null: a scalar subquery over the decimals, written once. The `CASE` nesting keeps `round`
+/// from ever seeing decimals out of range.
+fn target_cut(w: &mut Writer, f: &crate::query::Fit) -> Result<(), RenderError> {
+    let max = crate::money::MAX_DECIMALS;
+    let k = format!("\"zn$k{}\"", w.fence());
+    let value = |w: &mut Writer| {
+        w.push(TARGET);
+        w.push(".");
+        w.ident(&f.column);
+    };
+    w.push(&format!(
+        "(SELECT CASE WHEN {k}.\"d\" BETWEEN 0 AND {max} AND scale("
+    ));
+    value(w);
+    w.push(&format!(") > {k}.\"d\" THEN CASE WHEN round("));
+    value(w);
+    w.push(&format!(", {k}.\"d\"::int4) = "));
+    value(w);
+    w.push(" THEN round(");
+    value(w);
+    w.push(&format!(", {k}.\"d\"::int4) END END FROM (SELECT "));
+    crate::money::decimals(w, &f.table, Some(TARGET), |w| {
+        w.push(TARGET);
+        w.push(".");
+        w.ident(&f.currency);
+        Ok(())
+    })?;
+    w.push(&format!(" AS \"d\") AS {k})"));
+    Ok(())
 }
 
 /// Whether the `i`th value fits its decimals as it is or once re-cut (`NaN` and the infinities,

@@ -1,6 +1,6 @@
 //! The framework sweep, bounded (docs/decisions.md 2.3 "The session sweep"): a `zn.sweep` job deletes
 //! at most one page of each of its parts (spent sessions, spent failed sign-ins, finished jobs past
-//! their retention, expired request keys), and when a page came back full it enqueues one follow-up
+//! their retention, expired request keys) and revisits one page of dead delete jobs, and when a page came back full it enqueues one follow-up
 //! job for the full parts alone, keyed by its own id, committed with it. A backlog (the first run
 //! after an outage, a burst of a million jobs) drains job by job, each a short transaction under the
 //! tenant's fair share, instead of one long transaction holding row locks.
@@ -25,8 +25,18 @@ pub const SWEEP_FAILURES: &str = "failures";
 pub const SWEEP_JOBS: &str = "jobs";
 /// The part that deletes expired request keys.
 pub const SWEEP_KEYS: &str = "keys";
+/// The part that revisits the tenant's delete jobs whose queue job is dead (docs/decisions.md 2.2
+/// "Dead queue jobs at the phase move", #934): refuses those before their point of no return and
+/// makes the dead queue jobs of refused or finished ones ready again.
+pub const SWEEP_CASCADE: &str = "cascade";
 /// Every part, in the order a scheduled sweep runs them.
-pub const SWEEP_PARTS: [&str; 4] = [SWEEP_SESSIONS, SWEEP_FAILURES, SWEEP_JOBS, SWEEP_KEYS];
+pub const SWEEP_PARTS: [&str; 5] = [
+    SWEEP_SESSIONS,
+    SWEEP_FAILURES,
+    SWEEP_JOBS,
+    SWEEP_KEYS,
+    SWEEP_CASCADE,
+];
 /// The payload key of a follow-up: the parts it runs.
 pub const PARTS_KEY: &str = "parts";
 /// The payload key of a follow-up enqueued before the parts were named (`{"keys": true}`): expired

@@ -80,9 +80,12 @@
 //!   `crate::records::SequenceMeter`): the numbers the draw statement gave per kind and the
 //!   numbered writes refused per reason (docs/decisions.md 7.17 part 7, #557).
 //! - [`CascadeRefusals`]: `Db::cascade_refusals` of every pool summed, the delete jobs a phase
-//!   move refused because their queue job was dead before their point of no return
-//!   (`zn_cascade_refused_total{reason="dead"}`; docs/decisions.md 2.2, #833 step 5b). Counted in
-//!   zn-sql once the refusal's `COMMIT` succeeded, so no caller of the phase move can forget it.
+//!   move, a start or the sweep refused because their queue job was dead before their point of no
+//!   return (`zn_cascade_refused_total{reason="dead"}`; docs/decisions.md 2.2, #833 step 5b), and
+//!   the queue jobs made ready again or left dead (`zn_cascade_requeued_total{reason}`: `refused`
+//!   for those jobs', `cleanup` for a refused or finished job's dead one the sweep revived,
+//!   `abandoned` for one past `ZN_CASCADE_REVIVALS`, #934). Counted in zn-sql once the
+//!   `COMMIT` succeeded, so no caller can forget it.
 //! - [`CascadeJobs`]: what the delete job's handler did (`AppState::cascade_jobs`, a
 //!   `crate::cascade::job::Counters`): its pages per step, generations, joiners, escapees, the
 //!   fences' waits, adoptions, pages of a release without the job's foreign keys, phase waits per
@@ -1782,8 +1785,29 @@ impl Source for CascadeRefusals {
             })
             .sum();
         out.counter(CASCADE_REFUSED, &[("reason", "dead")], dead as f64);
+        let (requeued, resumed, abandoned) =
+            self.dbs.iter().fold((0u64, 0u64, 0u64), |(q, e, a), db| {
+                let s: CascadeStats = db.cascade_refusals();
+                (q + s.requeued, e + s.resumed, a + s.abandoned)
+            });
+        for (reason, n) in [
+            ("refused", requeued),
+            ("cleanup", resumed),
+            ("abandoned", abandoned),
+        ] {
+            out.counter(CASCADE_REQUEUED, &[("reason", reason)], n as f64);
+        }
     }
 }
+
+const CASCADE_REQUEUED: Family = Family {
+    name: "zn_cascade_requeued_total",
+    help: "Delete job queue jobs the dead refusal and the hourly sweep handled, committed, per \
+           reason: refused (the queue job of a job refused for its dead queue job, made ready or \
+           enqueued anew), cleanup (the dead queue job of a refused or finished job made ready \
+           again by the sweep, so its clean-up resumes) or abandoned (one past ZN_CASCADE_REVIVALS \
+           revivals, left dead for an operator's zn jobs requeue, counted once).",
+};
 
 // ── The delete job's handler (docs/decisions.md 2.2 "The delete job, part 1", #833 step 5b) ──
 
@@ -1827,8 +1851,10 @@ const CASCADE_WRONG_RELEASE: Family = Family {
 
 const CASCADE_PHASE_WAITS: Family = Family {
     name: "zn_cascade_phase_waits_total",
-    help: "Delete job moves into checking that waited, per reason: install (the install held the \
-           tenant's phase) or ahead (another delete job of the tenant held it).",
+    help: "Delete job moves into checking that waited, per reason: install (the tenant's phase key \
+           was busy: the install's data half held it, or another delete job of the tenant was \
+           moving into the phase at that moment) or ahead (another delete job of the tenant held \
+           the phase).",
 };
 
 const CASCADE_JOBS: Family = Family {

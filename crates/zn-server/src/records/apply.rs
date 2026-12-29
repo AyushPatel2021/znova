@@ -430,25 +430,23 @@ impl<'a> Writer<'a> {
         // a `when` value makes it due and fills its null series date (docs/decisions.md 7.17).
         let (guards, due, fills) = sequence::update(model, &columns, &values)?;
         let series_guarded = !guards.is_empty();
-        let (money, refits) = self.update_money(model, &columns, &values, id)?;
+        let (money, deferred) = self.update_money(model, &columns, &values, id)?;
         let mut filter = vec![self.guarded(model, scope, id), same_version];
         filter.extend(guards);
         let held = self.meter.reserve(1);
+        let update = Update {
+            tenant: self.caller.tenant(),
+            from: root(model)?,
+            columns,
+            computed: Vec::new(),
+            rows: vec![(id, values)],
+            filter: Cond::And(filter),
+            old: Vec::new(),
+            money,
+        };
         let affected = self
             .tx
-            .update_filling(
-                &Update {
-                    tenant: self.caller.tenant(),
-                    from: root(model)?,
-                    columns,
-                    computed: Vec::new(),
-                    rows: vec![(id, values)],
-                    filter: Cond::And(filter),
-                    old: Vec::new(),
-                    money,
-                },
-                &fills,
-            )
+            .update_filling(&update, &fills)
             .await
             .map_err(|e| changes::db_error(&e, model, false))?;
         self.meter.answer(held, affected);
@@ -465,7 +463,7 @@ impl<'a> Writer<'a> {
         for n in due {
             self.numbering.add(&model.table, n, &[id], Vec::new());
         }
-        self.refit(model, refits);
+        self.refit(model, &update, &deferred);
         self.unguard(model, id);
         if let Some((_, now)) = active {
             self.audits.active(&model.id, id, was.active, now);
@@ -1389,9 +1387,6 @@ impl Writer<'_> {
             .map_err(fault)?;
         let (q, deferred) =
             self.run_update(model, filter, rows, |id| versions.get(&id).map(|(v, _)| *v))?;
-        let written: Vec<(i64, &[Option<Value>])> =
-            q.rows.iter().map(|(id, r)| (*id, r.as_slice())).collect();
-        let refits = refit_rows(model, &q.columns, &written, &deferred);
         let numbered = sequence::numbered(model)?;
         let fills = numbering::update_fills(numbered.iter().map(|(_, n)| n), &q.columns);
         let held = self.meter.reserve(ids.len());
@@ -1413,7 +1408,7 @@ impl Writer<'_> {
             self.numbering.add(&model.table, n, &due, Vec::new());
         }
         self.effects.keep();
-        self.refit(model, refits);
+        self.refit(model, &q, &deferred);
         for (id, changes) in rows {
             self.unguard(model, *id);
             let old = versions.get(id).map_or(&[][..], |(_, old)| old.as_slice());
@@ -2525,7 +2520,8 @@ fn relied_answer(job: Option<i64>) -> ApiError {
 
 // ── Money on writes (docs/decisions.md 7.20 parts 2 and 4, MO2b) ──
 
-/// The money a write of `columns` of `model` fits in its statement ([`zn_engine::money::fits`]),
+/// The money a write of `columns` of `model` fits in its statement, and the re-fits that wait for
+/// the settle ([`zn_engine::money::fits_deferring`]),
 /// after the checks no statement needs: `409 ZN-H873` an update naming a currency's decimals, `422
 /// ZN-H872` a currency's decimals outside 0 to 18 in any row.
 fn money_checked<'r>(
@@ -2624,48 +2620,6 @@ fn insert_rows(
 
 // ── A currency switch's re-fit after the recomputes (docs/decisions.md 7.20 part 4, #912) ──
 
-/// What an update of `columns` of `model` hands the settle per currency column it writes: the
-/// column, each of `rows` with the value it gives that column, and the re-fits of `deferred` to
-/// that currency. A currency column with no deferred re-fit is still listed, so a row already
-/// waiting is re-fitted to its latest currency ([`zn_logic::Effects::refit`]).
-type Refit = (Ident, Vec<(i64, Option<Value>)>, Vec<Fit>);
-
-/// The [`Refit`]s of an update of `columns` of `model` writing `rows`, given its `deferred`
-/// re-fits; none for a model without money.
-fn refit_rows(
-    model: &Model,
-    columns: &[Ident],
-    rows: &[(i64, &[Option<Value>])],
-    deferred: &[Fit],
-) -> Vec<Refit> {
-    let mut out: Vec<Refit> = Vec::new();
-    for field in model.fields() {
-        let FieldKind::Money { currency } = &field.kind else {
-            continue;
-        };
-        let Some(column) = model.field(currency).and_then(Field::column) else {
-            continue;
-        };
-        let Some(at) = columns.iter().position(|c| c == column) else {
-            continue;
-        };
-        if out.iter().any(|(c, ..)| c == column) {
-            continue;
-        }
-        let values = rows
-            .iter()
-            .map(|(id, row)| (*id, row.get(at).cloned().flatten()))
-            .collect();
-        let fits = deferred
-            .iter()
-            .filter(|f| f.currency == *column)
-            .cloned()
-            .collect();
-        out.push((column.clone(), values, fits));
-    }
-    out
-}
-
 /// The writes an action's write set sends, for what is still to come after the op being written
 /// (#912): per model, the last op creating or deleting one of its rows and the last op writing
 /// each field. Built once per set; each question costs one look-up per trigger. Generic only so a
@@ -2728,8 +2682,9 @@ impl Writer<'_> {
         self.coming.from = Some(op);
     }
 
-    /// Whether the re-fit of the computed money `field` of `model` that a currency switch of the
-    /// records `ids` makes waits for the settle: this write may still recompute it
+    /// Whether the re-fit of the computed money `field` of `model` (one whose depends miss its
+    /// currency: the others always wait) that a currency switch of the records `ids` makes waits
+    /// for the settle: this write may still recompute it
     /// ([`zn_logic::Effects::may_recompute`]), so its stored value may not be its final one.
     fn later(&self, model: &Model, field: &Field, ids: &[i64]) -> bool {
         self.effects
@@ -2739,32 +2694,31 @@ impl Writer<'_> {
     }
 
     /// The money of an update of record `id` writing `values` in `columns`: the fits of its
-    /// statement ([`money_checked`]) and what it hands the settle once it succeeded
-    /// ([`refit_rows`]).
+    /// statement ([`money_checked`]) and the re-fits it hands the settle once it succeeded
+    /// ([`zn_logic::Effects::refit_update`]).
     fn update_money(
         &self,
         model: &Model,
         columns: &[Ident],
         values: &[Option<Value>],
         id: i64,
-    ) -> Result<(Vec<Fit>, Vec<Refit>), ApiError> {
+    ) -> Result<(Vec<Fit>, Vec<Fit>), ApiError> {
         let reg = self.state.registry();
         let rows = std::iter::once(values);
         let later = |f: &Field| self.later(model, f, &[id]);
-        let (money, deferred) =
-            money_checked(reg, model, columns, rows, MoneyWrite::Update, later)?;
-        Ok((
-            money,
-            refit_rows(model, columns, &[(id, values)], &deferred),
-        ))
+        money_checked(reg, model, columns, rows, MoneyWrite::Update, later)
     }
 
-    /// Hands the settle what an update wrote to its currency columns, after its statement
-    /// succeeded ([`refit_rows`]).
-    fn refit(&mut self, model: &Model, refits: Vec<Refit>) {
-        for (currency, rows, fits) in refits {
-            self.effects.refit(model.handle(), &currency, &rows, &fits);
-        }
+    /// Hands the settle the `deferred` re-fits of `update` and the currencies it wrote, after its
+    /// statement succeeded ([`zn_logic::Effects::refit_update`]).
+    fn refit(&mut self, model: &Model, update: &Update, deferred: &[Fit]) {
+        let written: Vec<(i64, &[Option<Value>])> = update
+            .rows
+            .iter()
+            .map(|(id, r)| (*id, r.as_slice()))
+            .collect();
+        self.effects
+            .refit_update(model, &update.columns, &written, deferred);
     }
 }
 

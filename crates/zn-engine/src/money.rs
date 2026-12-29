@@ -5,15 +5,16 @@
 //!
 //! - An insert fits every money column it writes.
 //! - An update fits every money column it writes and re-fits each money column it leaves out whose
-//!   currency column it writes (a currency switch keeps every amount fitting, or refuses), except a
-//!   computed one whose `depends` reach that currency ([`follows_currency`]: a cut formula, a `get`
-//!   compute past `ZN-E473`): the same transaction recomputes it and writes it through the fit
-//!   (O5), and re-fitting its stale value first would refuse a switch the recompute makes right. A
-//!   computed one whose `depends` do not reach it (a formula without a cut, `sum(lines.amount)`)
-//!   is not recomputed by the switch itself, so it is re-fitted like a stored one and nothing mixed
-//!   is kept. Its stale value is the final one only when nothing else in the write recomputes it:
-//!   the writer defers each such re-fit the same write may still recompute ([`fits_deferring`]),
-//!   so the fit judges the value the settle leaves, never the one the switch found (#912).
+//!   currency column it writes (a currency switch keeps every amount fitting, or refuses). A stored
+//!   one is re-fitted in the statement. A computed one's re-fit leaves the statement whenever the
+//!   write may still recompute it ([`fits_deferring`]), and always when its `depends` reach that
+//!   currency ([`follows_currency`]: a cut formula, a `get` compute past `ZN-E473`), since the switch
+//!   itself sets its recompute off: the writer judges it after the recomputes, against the value
+//!   they leave (#912, #937). A recompute that changes the value writes it through the fit (O5); one
+//!   that leaves it unchanged writes nothing, so the deferred re-fit is what keeps it fitting.
+//!   Re-fitting the stale value first would refuse a switch the recompute makes right; skipping it
+//!   would keep `10.50` under a currency of 0 digits. [`fits`] is for inserts only, so no update
+//!   path can drop the deferred list.
 //! - An update naming the currency model's declared decimals field is refused here, before the
 //!   write statement (`ZN-H873`): decimals change through their own route, which re-cuts what they
 //!   hold.
@@ -56,30 +57,26 @@ impl Refusal {
     }
 }
 
-/// The money columns of `model` a write of `written` (its columns) keeps fitting, each with its
-/// currency column, the currency table and, as `at`, the field's index in [`Model::fields`] (the
-/// pointer [`fitted`] reads back from a refusal).
+/// The money columns of `model` an insert of `written` (its columns) fits, each with its currency
+/// column, the currency table and, as `at`, the field's index in [`Model::fields`] (the pointer
+/// [`fitted`] reads back from a refusal). An update asks [`fits_deferring`], which also answers the
+/// re-fits that wait for the recomputes.
+///
+/// # Errors
+/// [`Refusal::Internal`] past a clean `zn check` never.
+pub fn fits(reg: &Registry, model: &Model, written: &[Ident]) -> Result<Vec<Fit>, Refusal> {
+    fits_deferring(reg, model, written, Write::Insert, |_| false).map(|(fits, _)| fits)
+}
+
+/// The fits of a write, with the computed re-fits that wait for the recomputes taken out of the
+/// statement: an update writing a currency column defers each computed money field it leaves out
+/// whose `depends` reach that currency, and asks `defer` for each other computed one, for that
+/// field alone. Answers the fits of the statement, then the deferred ones, which the caller checks
+/// once the write's recomputes are done, against the value they leave (#912, #937).
 ///
 /// # Errors
 /// [`Refusal::Decimals`] for an update naming the currency model's decimals field;
 /// [`Refusal::Internal`] past a clean `zn check` never.
-pub fn fits(
-    reg: &Registry,
-    model: &Model,
-    written: &[Ident],
-    write: Write,
-) -> Result<Vec<Fit>, Refusal> {
-    fits_deferring(reg, model, written, write, |_| false).map(|(fits, _)| fits)
-}
-
-/// [`fits`], with the re-fits `defer` picks taken out of the statement: an update writing a
-/// currency column re-fits each computed money field whose `depends` miss that currency as stored,
-/// and asks `defer` first, for that field alone. Answers the fits of the statement, then the
-/// deferred ones, which the caller checks once the write's recomputes are done, against the value
-/// they leave (#912).
-///
-/// # Errors
-/// As [`fits`].
 pub fn fits_deferring(
     reg: &Registry,
     model: &Model,
@@ -116,16 +113,14 @@ pub fn fits_deferring(
         let refitted = !written.contains(column)
             && write == Write::Update
             && written.contains(currency_column);
-        let fitted = written.contains(column)
-            || (refitted
-                && !field
-                    .compute
-                    .as_ref()
-                    .is_some_and(|c| follows_currency(&c.depends, currency)));
-        if !fitted {
+        if !written.contains(column) && !refitted {
             continue;
         }
-        let later = refitted && field.compute.is_some() && defer(field);
+        let later = refitted
+            && field
+                .compute
+                .as_ref()
+                .is_some_and(|c| follows_currency(&c.depends, currency) || defer(field));
         let at = u16::try_from(i)
             .map_err(|_| Refusal::Internal(format!("{:?} has too many fields", model.id)))?;
         if table.is_none() {
