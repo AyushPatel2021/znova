@@ -20,9 +20,11 @@ use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
 
 use crate::query::Value;
 
-/// The kind of a value, which fixes its SQL cast.
+/// The kind of a value, which fixes its SQL cast. Public so a bulk insert declares each column's
+/// kind (`crate::bulk::BulkModel::kinds`): a column NULL in every row keeps its type, and the text
+/// depends only on the shape (docs/decisions.md 7.26 part 6, DD3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kind {
+pub enum Kind {
     Bool,
     Int,
     Float,
