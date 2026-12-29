@@ -642,4 +642,39 @@ mod tests {
             Some("ZN-M079")
         );
     }
+
+    // ── ids generated always (#754) ──
+
+    #[test]
+    fn a_state_from_before_ids_always_reads_and_writes_as_it_did_and_plans_as_it_was() {
+        let old = State::default();
+        assert!(!old.ids_always, "absent reads false");
+        let json = old.to_json().map_err(|e| e.to_string());
+        assert_eq!(
+            json.as_ref().map(|j| j.get("ids_always").is_none()),
+            Ok(true),
+            "not written while false, so the state reads byte for byte as it did"
+        );
+        assert_eq!(
+            old.ids(),
+            Ids::Adopt,
+            "its installed tables are flipped next"
+        );
+        let next = old.next(&[], &Retired::default(), &[]);
+        assert!(next.ids_always, "every release from #754 records it");
+        let json = next.to_json().map_err(|e| e.to_string());
+        assert_eq!(
+            json.as_ref().map(|j| j.get("ids_always").cloned()),
+            Ok(Some(serde_json::Value::Bool(true)))
+        );
+        let back = json.and_then(|j| State::from_json(j).map_err(|e| e.to_string()));
+        assert_eq!(back.as_ref(), Ok(&next));
+        assert_eq!(next.ids(), Ids::Held);
+        // The release that recorded a state planned its ids from the one before it: as that one
+        // says when this framework recorded it, else as before #754.
+        assert_eq!(next.recorded_ids(&old), Ids::Adopt);
+        assert_eq!(next.recorded_ids(&next), Ids::Held);
+        assert_eq!(old.recorded_ids(&next), Ids::Older);
+        assert_eq!(old.recorded_ids(&old), Ids::Older);
+    }
 }

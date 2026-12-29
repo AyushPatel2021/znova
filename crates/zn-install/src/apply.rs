@@ -1923,4 +1923,47 @@ mod tests {
         assert_eq!(carry(Some(&plan_sha256(&reduced)), &full, &reduced), None);
         assert_eq!(carry(None, &full, &reduced), None);
     }
+
+    // ── ids generated always (#754) ──
+
+    #[test]
+    fn a_plan_that_flips_ids_changes_alone_and_an_older_expanding_release_plans_as_it_was() {
+        let flip = step(
+            DdlOp::IdentityAlways {
+                table: ident("item"),
+                column: ident("id"),
+            },
+            "shop:item",
+        );
+        assert!(flips_ids(&plan_of(vec![other("a"), flip])));
+        assert!(changes_alone(&plan_of(vec![step(
+            DdlOp::IdentityAlways {
+                table: ident("item"),
+                column: ident("id"),
+            },
+            "shop:item",
+        )])));
+        assert!(!flips_ids(&plan_of(vec![other("a")])));
+        assert!(!changes_alone(&plan_of(vec![other("a")])));
+        let releases = |expanding: Option<State>| Releases {
+            settled: None,
+            state: State::default(),
+            before: State::default(),
+            expanding: expanding.map(|s| (2, String::new(), s)),
+            numbered: NumberedBy::default(),
+        };
+        assert!(!older_ids(&releases(None)), "nothing resumed");
+        assert!(
+            older_ids(&releases(Some(State::default()))),
+            "recorded before #754"
+        );
+        let ours = State {
+            ids_always: true,
+            ..State::default()
+        };
+        assert!(
+            !older_ids(&releases(Some(ours))),
+            "recorded by this framework"
+        );
+    }
 }
