@@ -716,6 +716,7 @@ async fn run(
     state.set_recompute_page(config.recompute_page);
     state.set_relied_give_up(config.jobs_relied_give_up);
     state.set_cascade_live_jobs(config.cascade_live_jobs);
+    state.set_cascade_revivals(config.cascade_revivals);
     state.set_bulk_pace(config.bulk_pace);
     state.set_cascade_schema(schema);
     state.set_in_flight(

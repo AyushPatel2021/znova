@@ -609,9 +609,10 @@ fn a_stale_held_view_runs_framework_work_only_for_every_tenant() -> Result {
 const JOB: u32 = 4;
 
 /// Rule 17: a sweep job sends one page per part: the sessions and the failed sign-ins a select each
-/// and a delete when it found rows, the jobs' purge one statement, the request keys one, and the
-/// follow-up one when a page came back full. With nothing to sweep 4; with every page but the keys'
-/// full 7, and the follow-up then runs only the full parts, one more page each, until none is full.
+/// and a delete when it found rows, the jobs' purge one statement, the request keys one, the dead
+/// delete jobs' revisit one (#934), and the follow-up one when a page came back full. With nothing
+/// to sweep 5; with every page but the keys' and the revisit's full 8, and the follow-up then runs
+/// only the full parts, one more page each, until none is full.
 /// Each count is asserted with its round trips: two fewer than the job's statements.
 #[test]
 fn a_sweep_job_sends_one_page_per_part_and_follows_up_for_the_full_ones() -> Result {
@@ -624,7 +625,7 @@ fn a_sweep_job_sends_one_page_per_part_and_follows_up_for_the_full_ones() -> Res
         add(&s, &sweep(json!({}))).await?;
         let (pass, sent) = measure(worker.pass(s.acme)).await;
         assert_eq!(pass?.outcomes.len(), 1);
-        assert_eq!(cost(sent), (JOB + 4, JOB + 2), "nothing to sweep");
+        assert_eq!(cost(sent), (JOB + 5, JOB + 3), "nothing to sweep");
 
         // A page and one of each: a full page leaves one of each for the follow-up.
         s.owner(&format!(
@@ -647,8 +648,8 @@ fn a_sweep_job_sends_one_page_per_part_and_follows_up_for_the_full_ones() -> Res
         assert_eq!(pass?.outcomes, [(first, Outcome::Done)]);
         assert_eq!(
             cost(sent),
-            (JOB + 7, JOB + 5),
-            "every page but the keys' full"
+            (JOB + 8, JOB + 6),
+            "every page but the keys' and the revisit's full"
         );
         let left = |n: u32| {
             format!(
@@ -701,8 +702,8 @@ fn a_backlog_of_whole_pages_ends_with_a_job_that_finds_nothing() -> Result {
         add(&s, &NewJob::new(SWEEP_KIND, json!({}), RunAs::Framework)).await?;
         for (statements, why) in [
             (
-                JOB + 6,
-                "a full page of sessions: select, delete, follow-up",
+                JOB + 7,
+                "a full page of sessions: select, delete, follow-up (and the revisit)",
             ),
             (JOB + 3, "the follow-up: a full page again"),
             (JOB + 1, "the last follow-up finds nothing"),
