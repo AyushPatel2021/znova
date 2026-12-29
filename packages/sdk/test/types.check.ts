@@ -1,36 +1,23 @@
 // Compile-time tests: `tsc -p packages/sdk` fails if a line marked @ts-expect-error compiles, or if a
 // valid line does not. Never executed.
 
-import { and, check, cond, ctx, date, defineModel, f, type Filter, modelRef, not, or, rule, unique } from "../src/index.ts";
+import { and, cond, ctx, date, f, type FieldDef, type Filter, type LooseFields, not } from "../src/index.ts";
+import type { FieldChain, TraitsFor } from "../src/chain.ts";
 
-const Lead = defineModel(
-  "crm:lead",
-  {
-    label: "Lead",
-    help: "A potential deal",
-    fields: {
-      name: f.string({ help: "Title", pii: false, required: true }),
-      fee: f.decimal({ help: "Expected fee", precision: 12, scale: 2 }),
-      probability: f.int({ help: "Chance in percent", default: 10 }),
-      state: f.enum({ help: "Stage", values: { new: "New", won: "Won", lost: "Lost" }, default: "new" }),
-      owner: f.ref({ help: "Salesperson", target: "base:user" }),
-      closed_on: f.date({ help: "Closing day", pii: false }),
-      active: f.bool({ help: "Shown in lists", default: true }),
-      notes: f.json({ help: "Free data", pii: false }),
-    },
-  },
-  {
-    display: "name",
-    order: [{ field: "closed_on", desc: true }],
-    capabilities: { search: ["name"], embed: ["name", "owner.name"], immutableWhen: cond("state", "in", ["won", "lost"]) },
-    constraints: [
-      unique("name_unique", ["name"], "Two leads cannot share a title"),
-      check("fee_positive", or(cond("fee", "=", null), cond("fee", ">=", 0)), "The fee cannot be negative"),
-    ],
-  },
-);
+const fields = {
+  name: f.string("Name").help("Title").pii(false).required(),
+  fee: f.decimal("Fee", 12, 2).help("Expected fee"),
+  probability: f.int("Probability").help("Chance in percent").default(10),
+  state: f.enum("State", { new: "New", won: "Won", lost: "Lost" }).help("Stage").default("new"),
+  owner: f.ref("base:user", "Owner").help("Salesperson"),
+  closed_on: f.date("Closed on").help("Closing day").pii(false),
+  active: f.bool("Active").help("Shown in lists").default(true),
+  notes: f.json("Notes").help("Free data").pii(false),
+};
 
-type LeadFields = typeof Lead.fields;
+/** The filter traits of chain fields (`TraitsFor`), as a typed filter reads them. */
+type Typed<F> = { readonly [K in keyof F]: F[K] extends FieldChain<infer S> ? FieldDef<TraitsFor<S>> : never };
+type LeadFields = Typed<typeof fields>;
 
 export const typed: readonly Filter<LeadFields>[] = [
   cond("name", "icontains", "big"),
@@ -97,47 +84,16 @@ export const wrong: readonly Filter<LeadFields>[] = [
   cond("created_at", "contains", "2026"),
 ];
 
-defineModel(
-  "crm:stage",
-  { label: "Stage", help: "A pipeline step", fields: { name: f.string({ help: "Name", pii: false }) } },
-  {
-    // @ts-expect-error display must be a field of this model
-    display: "title",
-    constraints: [
-      // @ts-expect-error unique() names fields of this model only
-      unique("u", ["title"], "m"),
-      // @ts-expect-error check() filters on fields of this model only
-      check("c", cond("title", "=", "x"), "m"),
-      // @ts-expect-error check() rejects values that do not fit the field
-      check("d", cond("name", "=", 3), "m"),
-      unique("v", ["name"], "m"),
-      check("e", cond("name", "!=", null), "m"),
-    ],
-  },
-);
-
-defineModel("crm:tag", {
-  label: "Tag",
-  help: "A label",
-  // @ts-expect-error pii is mandatory on string-like fields
-  fields: { name: f.string({ help: "Name" }) },
-});
-
-// @ts-expect-error pii is mandatory on json fields
-f.json({ help: "x" });
-// @ts-expect-error pii is mandatory on file fields
-f.file({ help: "x" });
 // @ts-expect-error references have no default
-f.ref({ help: "x", target: "a:b", default: 1 });
+f.ref("a:b", "X").default(1);
 // @ts-expect-error the enum default must be one of its keys
-f.enum({ help: "x", values: { a: "A" }, default: "b" });
+f.enum("X", { a: "A" }).default("b");
 
-rule(Lead, { name: "own", ops: { read: true }, filter: cond("owner", "=", ctx("user")) });
-// @ts-expect-error a rule filter names fields of its model
-rule(Lead, { name: "own", ops: { read: true }, filter: cond("customer", "=", ctx("user")) });
-rule(modelRef("contacts:contact"), { name: "any", ops: { read: true }, filter: cond("company.name", "=", "x") });
-rule(Lead, { name: "members", ops: { read: true }, filter: cond("id", "in", ctx("companies")) });
-// System columns are typed on a model of another module too.
-rule(modelRef("contacts:contact"), { name: "mine", ops: { read: true }, filter: cond("created_by", "=", ctx("user")) });
-// @ts-expect-error even through modelRef, an id is compared, not searched
-rule(modelRef("contacts:contact"), { name: "bad", ops: { read: true }, filter: cond("id", "contains", "1") });
+// Paths through a model of another module are left to zn check; system columns are typed there too.
+export const loose: readonly Filter<LooseFields>[] = [
+  cond("company.name", "=", "x"),
+  cond("created_by", "=", ctx("user")),
+  cond("id", "in", ctx("companies")),
+];
+// @ts-expect-error even on another module's model, an id is compared, not searched
+export const looseWrong: Filter<LooseFields> = cond("id", "contains", "1");

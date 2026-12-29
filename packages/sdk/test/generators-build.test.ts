@@ -13,13 +13,14 @@ import { CODES, DefinitionError } from "../src/errors.ts";
 import { recipe } from "../src/generate-recipe.ts";
 import { extendGenerator, generator, generatorFile, GENERATORS_FILE, readGenerators } from "../src/generator.ts";
 import { requireGeneratorFiles } from "../src/load.ts";
+import { sentence } from "../src/emit.ts";
 import { build, buildMany, copyExample, EXAMPLES, MODEL_TS, MODULE_TS, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 const coded = (code: string, message: RegExp) => (error: unknown) => error instanceof DefinitionError && error.code === code && message.test(error.message);
 
 /** An extension file of `target` adding string fields. */
 const EXTEND_TS = (target: string, fields: readonly string[]): string =>
-  `import { extendModel, f } from "@znova/sdk";\nexport const E = extendModel(${JSON.stringify(target)}, { fields: { ${fields.map((n) => `${n}: f.string({ help: "x", pii: false })`).join(", ")} } });\n`;
+  `import { extend, f } from "@znova/sdk";\nexport const E = extend(${JSON.stringify(target)}, { fields: { ${fields.map((n) => `${n}: f.string(${JSON.stringify(sentence(n))}).help("x").pii(false)`).join(", ")} } });\n`;
 
 /** A module `own` with model `own:item` (and `own:tag`), and a module `ext` that extends `own:item`. */
 function ownAndExt(dir: string, ownFiles: Readonly<Record<string, string>> = {}, extFiles: Readonly<Record<string, string>> = {}): { own: string; ext: string } {

@@ -8,10 +8,13 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 
-import { action, defineModel, f, logic, model } from "../src/index.ts";
+import { f, model } from "../src/index.ts";
+import { chainDef, type FieldChain, type Spec, type TraitsFor } from "../src/chain.ts";
+import type { FieldDef } from "../src/fields.ts";
+import { action, logic } from "../src/logic.ts";
 import { isSystemColumnName, SYSTEM_COLUMN_CLASSES, SYSTEM_COLUMN_NAMES } from "../src/fields.ts";
 import type { Batch, Nested, Params } from "../src/logic-types.ts";
-import { PG_SYSTEM_COLUMNS, SYSTEM_COLUMNS } from "../src/model.ts";
+import { defineModel, PG_SYSTEM_COLUMNS, SYSTEM_COLUMNS } from "../src/model.ts";
 import { SYSTEM_VALUES } from "../src/records.ts";
 import { build, MODULE_TS, REPO, withScratch, writeModule } from "./helpers.ts";
 
@@ -62,10 +65,13 @@ test("isSystemColumnName names the six system columns and nothing else", () => {
   assert.ok(Object.isFrozen(SYSTEM_COLUMN_NAMES));
 });
 
+// `defineModel`, `action` and `logic`, internal since #400, are what `model()` builds on; they take manifest fields.
+// Typed with the chain's filter traits (`TraitsFor`), so a path may continue through `owner`.
+const typed = <S extends Spec>(name: string, chain: FieldChain<S>): FieldDef<TraitsFor<S>> => chainDef("todo:task", name, chain) as FieldDef<TraitsFor<S>>;
 const fields = {
-  title: f.string({ help: "What the task is", pii: false, required: true }),
-  due_on: f.date({ help: "When it is due", pii: false }),
-  owner: f.ref({ help: "Who does it", target: "base:user" }),
+  title: typed("title", f.string("Title").help("What the task is").pii(false).required()),
+  due_on: typed("due_on", f.date("Due on").help("When it is due").pii(false)),
+  owner: typed("owner", f.ref("base:user", "Owner").help("Who does it")),
 };
 const def = { label: "Task", help: "Something to do", fields };
 

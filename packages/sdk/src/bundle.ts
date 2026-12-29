@@ -173,7 +173,7 @@ function readFolder(dir: string, folder: Folder, off: ReadonlySet<string>): Map<
   return out;
 }
 
-/** A model file written with `model()` or `extend()` (bundled); `defineModel` files are definitions only. */
+/** A model file that imports `model` or `extend` from `@znova/sdk` by name: the files the bundle holds. */
 export function isAuthored(text: string): boolean {
   let i = 0;
   for (;;) {

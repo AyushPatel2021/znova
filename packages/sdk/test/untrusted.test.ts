@@ -9,7 +9,8 @@ import { test } from "node:test";
 import { emitTemplate } from "../src/emit.ts";
 import { TEXT_KINDS } from "../src/fields.ts";
 import { SchemaSet } from "../src/json-schema.ts";
-import { defineModel, defineModule, f, model } from "../src/index.ts";
+import { defineModule, f, model } from "../src/index.ts";
+import { chainDef } from "../src/chain.ts";
 import { readJson, SPEC } from "./helpers.ts";
 
 const HEAD = { label: "Ticket", help: "A request from outside" } as const;
@@ -34,26 +35,12 @@ test("the chain and the options form record untrusted on every kind that holds t
     assert.equal(m.fields[name]?.untrusted, true, name);
   }
   assert.equal(m.fields["note"]?.untrusted, undefined, "left out when not declared");
-  const legacy = defineModel("t:mail", {
-    label: "Mail",
-    help: "A message",
-    fields: {
-      body: f.text({ help: "The body", pii: true, untrusted: true }),
-      raw: f.json({ help: "Headers", pii: false, untrusted: true }),
-      attachment: f.file({ help: "An attachment", pii: true, untrusted: true }),
-      plain: f.string({ help: "Ours", pii: false, untrusted: false }),
-    },
-  });
-  assert.deepEqual(
-    [legacy.fields.body.untrusted, legacy.fields.raw.untrusted, legacy.fields.attachment.untrusted, legacy.fields.plain.untrusted],
-    [true, true, true, undefined],
-  );
 });
 
 test("the manifest writes untrusted beside ai, only when set, and the schema accepts it", () => {
   const m = model("t:ticket", { ...HEAD, fields: { body: f.text("Body").help("The message").pii({ ai: true }).untrusted(), note: f.text("Note").help("Ours").pii(false) } });
   const module = defineModule({ name: "t", version: "0.1.0", framework: "^0.1", label: "T", summary: "Test module", depends: [] });
-  const template = emitTemplate({ module, models: [m], extensions: [], security: undefined, schedules: [] });
+  const template = emitTemplate({ module, models: [m], extensions: [], schedules: [] });
   const [body, note] = template.models?.[0]?.fields ?? [];
   assert.deepEqual(Object.keys(body ?? {}), ["name", "stable_id", "label", "help", "type", "pii", "ai", "untrusted"]);
   assert.equal(body?.untrusted, true);
@@ -91,16 +78,17 @@ test("untrusted is refused where zn check would refuse it, the kind first", () =
   }
   // @ts-expect-error a number holds no text, so the chain has no .untrusted()
   assert.throws(() => f.int("N").help("A number").untrusted(), /ZN-E251/);
-  const options = (def: unknown): unknown => defineModel("t:mail", { label: "Mail", help: "A message", fields: { other: def as never } });
-  assert.throws(() => options(f.int({ help: "How many", untrusted: true } as never)), /ZN-M047: a int field holds no text[^]*ZN-E251/);
+  // A compute or function default the model's sections give (`chainDef`'s sources), on an untrusted text field.
+  const sourced = (chain: unknown, sources: Parameters<typeof chainDef>[3]): unknown => chainDef("t:mail", "other", chain as never, sources);
+  const computed = { compute: { function: "computeIt", depends: ["x"] } };
 
   const source: [() => unknown, RegExp][] = [
     [() => field(f.string("Key").help("A key").pii(false).secret().untrusted()), /ZN-M047: a secret field never reaches an AI path, so it cannot be untrusted \(zn check ZN-E450\)/],
-    [() => options(f.text({ help: "Computed", pii: false, untrusted: true, compute: { function: "computeIt", depends: ["x"] } })), /a computed field's value comes from module code[^]*ZN-E450/],
-    [() => options(f.text({ help: "Defaulted", pii: false, untrusted: true, defaultFunction: "fillIt" })), /a field with a function default[^]*ZN-E450/],
+    [() => sourced(f.text("Computed").help("Computed").pii(false).untrusted(), computed), /a computed field's value comes from module code[^]*ZN-E450/],
+    [() => sourced(f.text("Defaulted").help("Defaulted").pii(false).untrusted(), { defaultFunction: "fillIt" }), /a field with a function default[^]*ZN-E450/],
     [() => field(f.string("Number").help("Given by the framework").pii(false).readonly().max(32).sequence({ format: "T-{n:5}" }).untrusted()), /a numbered field's value comes from the framework[^]*ZN-E450/],
     // A computed json field holds text, so the source decides: ZN-E450.
-    [() => options(f.json({ help: "Data", pii: false, untrusted: true, compute: { function: "computeIt", depends: ["x"] } })), /a computed field's value[^]*ZN-E450/],
+    [() => sourced(f.json("Data").help("Data").pii(false).untrusted(), computed), /a computed field's value[^]*ZN-E450/],
   ];
   for (const [define, message] of source) assert.throws(define, message);
 });

@@ -4,8 +4,8 @@
 //   cond("state", "in", ["new", "won"])
 //   and(cond("fee", ">=", 1000), not(cond("owner", "=", ctx("user"))))
 //
-// `cond` infers the model from the type the filter is expected to have: a model's `constraints`, a
-// record `rule(Model, ...)`, or an annotation such as `const open: Filter<typeof Lead.fields>`. Paths and
+// `cond` infers the model from the type the filter is expected to have: a schedule's `filter`, or an
+// annotation such as `const open: Filter<typeof Lead.fields>`. Paths and
 // values are then checked against that model's fields and the system columns every table has (`id`,
 // `created_at`, ...: `SystemColumns`); dotted paths through references (`customer.name`) are accepted and
 // checked by `zn check`.
