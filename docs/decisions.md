@@ -6785,7 +6785,7 @@ measured unless marked as a guess.
       folder at the limit (in one-byte, two-byte and JSON-escaped characters) runs under exactly it and one byte
       over is refused without a parser; two folders that fit only apart go to two parsers; a build passes the
       setting; the defaults agree; the setting at its bounds and past them; one module of 250 and one of 500
-      models of 30 fields, 16 modules of 14 models and one module of 20,000 one-line files pass the check at
+      models of 30 fields, 16 modules of 14 models and one module of 5,000 one-line files pass the check at
       all its default bounds, any refusal failing the test (`check-memory.test.ts`); and every spawn of
       `shadow.ts` is `prlimit` with `prlimitArgs`.
       (2026-12-29, #930, the review of #920) Three gaps the first fix left. (1) V8's heap did not follow the
@@ -6823,6 +6823,24 @@ measured unless marked as a guess.
       formula over a batch's folders, files and bytes (a silent compiler, a hanging parser, a build); the
       allowance and both settings at their bounds and past them; the out-of-memory words, V8's and Go's, and
       text that only says "out of memory"; the kept start and end of stderr.
+      (2026-12-29, the review of #930) Every deadline the check computes from its settings goes through one cut,
+      `timerMs`, to Node's longest timer, `TIMER_MAX_MS` = 2^31 - 1 ms (about 24.8 days): the time bound
+      (`batchDeadlineMs`), the wait for the syntax trees (`treesDeadlineMs`) and each request about one file
+      (`fileDeadlineMs`), and the parser cuts every wait again where it sets its timer. Node fires a longer timer
+      after 1 ms, with a warning, and the settings' ranges allow longer ones (`ZN_BUILD_CHECK_FILE_MS` at 60 s for
+      35,800 files, `ZN_BUILD_CHECK_MB_MS` at 1 h for one 1 GiB folder), so a raised setting failed the check at once.
+      Each request about one file (its syntax tree, its syntax errors) now also waits `ZN_BUILD_CHECK_MB_MS` per MB
+      of that file (sent to the parser as `mbMs`), so a large file is not stopped at the 10 s of a request (the
+      dense source took about 2.8 s per 600 KB file at load 9). The out-of-memory words are read on every line of
+      stderr as it comes, before the kept start and end are cut, since Go prints its words and then every
+      goroutine's stack, longer than the kept end. A compiler that made no program (its client builds the list
+      with `?.`) is the clear error "the TypeScript parser did not read the sources". The test of one module of
+      one-line files runs 5,000 of them, not 20,000 (98 s at load 8.4): the old path took 44 s for 1,000, so a
+      regression still fails. Tests: both size formulas at their most and every setting at its most cut to the
+      timers' most, one below kept, each formula as written below it; a check whose every deadline is past the
+      timers' most passes (unclamped it fails at once); the compiler's `GOMEMLIMIT` read in a stand-in, 85 % of
+      the limit in bytes; a parser that prints the out-of-memory words between a full kept start and a long dump
+      fails as out of memory with its fix.
       (2026-12-29, #921) The parser's answer had a fixed cap of 4 MB per folder, and the source positions of the
       definitions (`dist/sources.json`) count toward it, so a module with many declared keys was refused for its
       size, against rule 18: one module of 500 models of 30 fields and 30 unique checks (63,007 positions from
@@ -7017,6 +7035,10 @@ measured unless marked as a guess.
     formula and the record's currency gives the digits (7.20 "As built"). The formula compiler emits it (MO2b): a
     money target whose formula cuts to the currency is wrapped in one `Expr::Money` on the record's currency, an
     inlined formula in its own, and a sum whose term reads children's money carries the mix check (`Sum.mix`).
+    **Built, not wired (2026-12-29, #938).** No production code runs this SQL path, nor the delta recompute below:
+    nothing outside tests reads `Plan::formulas`, every write sends `computed` empty, and `Recompute` and `Adjust`
+    run only in tests and benches. Until it is wired, the bundle computes formulas and sums in the settle: each
+    child write recomputes the whole sum, and a mixed sum answers `422 ZN-H423` (`ZN-H871` in its message).
   - Formula rounding modes and the shared vectors (2026-12-06, C1b part 1): `mul` with a `scale`, `div` and `round` take an optional `mode` (the six names of
     `@znova/sdk/decimal` `Rounding`), written into the manifest only when it is not `half_up`, so every
     manifest without one keeps its bytes and each formula has one form; the schema refuses it on `add`, `sub` and an exact `mul`, and an explicit `half_up` anywhere. SDK:
@@ -7071,7 +7093,7 @@ measured unless marked as a guess.
     no statement (metered). `zn_logic::decimal` (`Dec`, `Big`: base-10^9 limbs, schoolbook multiply,
     Knuth division, the six cuts) and `zn_logic::formula::eval` give the digits of the SQL rendering
     and the bundle on every vector (`formula/tests.rs`, and `zn-sql/tests/formula.rs` renders and runs
-    every vector on Postgres 18 as `zn_app`); used by the write path when a formula feeds logic (C4c).
+    every vector on Postgres 18 as `zn_app`); meant for the write path when a formula feeds logic (C4c; not wired yet, #938).
     Deviations from contracts-next 1.5-1.6, accepted by the lead (2026-12-11): `Dec`'s scale is `u16`
     up to 16,383 and its range Postgres `numeric`'s (131,072 integer digits), not `u8`, because a
     `money` input may hold any scale and the evaluator must give what SQL gives; `eval` answers
@@ -7120,7 +7142,7 @@ measured unless marked as a guess.
     random child creates, updates of amount, rate and owner, and deletes over 20 owners in two tenants
     with the same ids, as `zn_app` with row-level security forced; after every step each owner's
     adjusted sum equals a full recompute to the last digit. Wiring into the write path is C4c's
-    (contracts-next 4.4): nothing in zn-server calls `Adjust` yet; the delta then runs in the same
+    (contracts-next 4.4): nothing in zn-server calls `Adjust` yet (still so on 2026-12-29, #938); the delta then runs in the same
     transaction as the child write (rule 21, SQL transactions). Known limit, hot owners: one row
     receiving most child writes serialises them on its row lock. The alternative, recorded for when a
     benchmark shows it: an append-only balance model (each child write appends its delta as a row)
@@ -22674,7 +22696,9 @@ shipped with modules; screens format in the browser, documents and mail on the s
   `UPDATE ... FROM`. Into a `decimal` target (a count of amounts, a ratio) the terms share one currency:
   `count(DISTINCT term currency) > 1` raises `ZNM02`; such a sum takes the full `Recompute`, never the delta path
   (a delta cannot see the other children's currencies). Zero statements more. A `sum` of a `decimal` term has no
-  check. The delta path stays open for `sum(lines.amount).round("currency")`: a term in the owner's currency holds
+  check. Both statement checks here are built but not wired (2026-12-29, #938): today the bundle refuses a mixed
+  sum, `422 ZN-H423` with `ZN-H871` in its message, and recomputes the whole sum on each child write. The delta
+  path stays open for `sum(lines.amount).round("currency")`: a term in the owner's currency holds
   at most its decimals, so the cut changes nothing, which the currency check guarantees.
 - **SQL rendering of a currency cut.** `half_up` is `round(x, d)` and `down` `trunc(x, d)`, both taking an integer
   expression. The other four modes and `div` take `10^d` from `zn_pow10(d int)`, created by a framework migration:
@@ -22901,6 +22925,7 @@ statement meters); none raises a route's budget.
 - A write: zero more. The fit check, the cut and a currency change's re-fit are in the write statement; the decimals
   subquery probes the currency's key and the running change's partial unique index.
 - A formula, a `Recompute`, an `Adjust`: zero more (the `Related` hop and the currency comparison are inside them).
+  These are the SQL formula path, not wired yet (2026-12-29, #938; part 5): the settle computes in the bundle.
 - An aggregate: zero more (one group column). An action's money argument: zero more (inside the `ref` argument's
   check).
 - Languages: zero per request (principal cache); the principal reader stays one statement on a miss (one join

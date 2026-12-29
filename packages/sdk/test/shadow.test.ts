@@ -13,8 +13,8 @@ import { test } from "node:test";
 import * as url from "node:url";
 
 import { DefinitionError } from "../src/errors.ts";
-import { CHECK_ANSWER_BYTES, CHECK_BATCH_BYTES, CHECK_FILE_MS, CHECK_MB_MS, CHECK_MEMORY_MB, COPY_BYTES, wholeSetting } from "../src/settings.ts";
-import { batchesOf, ceilingBytes, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, MEMORY_FIX, OUT_OF_MEMORY, PARSER_HEAP_SHARE, PARSER_MEMORY_BYTES, PARSER_MEMORY_PER_BYTE, PARSER_RESERVE_BYTES, parserHeapMb, parserMemory, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_FILE_MS, SHADOW_MB_MS, SHADOW_STDERR_BYTES, SHADOW_STDERR_HEAD_BYTES, sizeMs, sourceBytes, ANSWER_PER_BYTE, ANSWER_PER_FILE, answerBytes } from "../src/shadow.ts";
+import { CHECK_ANSWER_BYTES, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_FILE_MS, CHECK_MB_MS, CHECK_MEMORY_MB, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, wholeSetting } from "../src/settings.ts";
+import { batchesOf, ceilingBytes, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, MEMORY_FIX, OUT_OF_MEMORY, PARSER_HEAP_SHARE, PARSER_MEMORY_BYTES, PARSER_MEMORY_PER_BYTE, PARSER_RESERVE_BYTES, parserHeapMb, parserMemory, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_FILE_MS, SHADOW_MB_MS, SHADOW_STDERR_BYTES, SHADOW_STDERR_HEAD_BYTES, sizeMs, sourceBytes, batchDeadlineMs, compilerSoftLimit, fileDeadlineMs, TIMER_MAX_MS, timerMs, treesDeadlineMs, utf8Length, ANSWER_PER_BYTE, ANSWER_PER_FILE, answerBytes } from "../src/shadow.ts";
 import { build, MODULE_TS, REPO, withScratch, writeModule } from "./helpers.ts";
 
 const SDK = 'import { always, f, model, never, today } from "@znova/sdk";\n';
@@ -743,7 +743,7 @@ test("the compiler runs under the parser's memory limit: one that runs out of it
       greedy,
       `import { appendFileSync, readFileSync } from "node:fs";\nconst kept = [];\nfor (;;) { kept.push(new ArrayBuffer(64 * 1024 * 1024)); const kb = /^VmData:\\s+(\\d+) kB$/m.exec(readFileSync("/proc/self/status", "utf8"))[1]; appendFileSync(${JSON.stringify(seen)}, \`data \${Math.floor(kb / 1024)}\\n\`); }\n`,
     );
-    const compiler = standIn(join(dir, "compiler"), `cat /proc/self/limits >> '${seen}'\nexec '${process.execPath}' '${greedy}'`);
+    const compiler = standIn(join(dir, "compiler"), `cat /proc/self/limits >> '${seen}'\necho "GOMEMLIMIT=$GOMEMLIMIT" >> '${seen}'\nexec '${process.execPath}' '${greedy}'`);
     // The compiler's client never answers once its compiler died, so the request deadline ends the wait: seconds, with
     // room for a busy machine to start the stand-in and fill its limit first.
     const outcome = await readSources(new Map([["a.ts", "export {};\n"]]), { compiler, memoryMb: 1100, requestMs: HANG_BOUND_MS, timeoutMs: FAR_MS }).then(
@@ -760,6 +760,9 @@ test("the compiler runs under the parser's memory limit: one that runs out of it
     assert.equal((text.match(/^Max data size/gm) ?? []).length, 1, text);
     assert.equal(limitOf(text, "data size"), 1100 * MIB, text);
     assert.equal(limitOf(text, "address space"), 1100 * MIB + PARSER_RESERVE_BYTES, text);
+    // Its Go heap's soft limit, in bytes: 85 % of the data limit.
+    assert.equal(/^GOMEMLIMIT=(\d+)$/m.exec(text)?.[1], String(Math.floor(1100 * MIB * 0.85)), text);
+    assert.equal(compilerSoftLimit(1100 * MIB), 980_418_560);
     assert.ok(stoppedAt(text.split("\n"), 1100), text);
   });
 });
@@ -912,6 +915,73 @@ test("only V8's and Go's own out-of-memory words read as out of memory", () => {
   }
   for (const words of ["models/a.ts: the text says out of memory", "Error: ran out of memory somewhere", "out of memory", "a fatal error: out of memory in a comment"]) {
     assert.ok(!OUT_OF_MEMORY.test(words), words);
+  }
+});
+
+// ── Deadlines within Node's timers, the out-of-memory words in a long dump (#930, the review of #930) ──
+
+test("every deadline the settings produce is cut to Node's longest timer, 2^31 - 1 ms: both size formulas at their most", () => {
+  assert.equal(TIMER_MAX_MS, 2_147_483_647);
+  assert.equal(timerMs(TIMER_MAX_MS - 1), TIMER_MAX_MS - 1);
+  assert.equal(timerMs(TIMER_MAX_MS), TIMER_MAX_MS);
+  assert.equal(timerMs(TIMER_MAX_MS + 1), TIMER_MAX_MS);
+  // ZN_BUILD_CHECK_FILE_MS at its most (60 s) for 35,800 files, and ZN_BUILD_CHECK_MB_MS at its most (1 h) for one
+  // folder at the copy limit's most (1 GiB): each allowance is past the timers' most, and every deadline is cut to it.
+  const perFile = sizeMs(35_800, 0, CHECK_FILE_MS.max, 0);
+  const perMb = sizeMs(1, COPY_BYTES.max, 0, CHECK_MB_MS.max);
+  for (const allowance of [perFile, perMb]) {
+    assert.ok(allowance > TIMER_MAX_MS, String(allowance));
+    assert.equal(batchDeadlineMs(CHECK_MS.fallback, 1, allowance), TIMER_MAX_MS);
+    assert.equal(treesDeadlineMs(CHECK_REQUEST_MS.fallback, 1, allowance), TIMER_MAX_MS);
+  }
+  assert.equal(fileDeadlineMs(CHECK_REQUEST_MS.fallback, COPY_BYTES.max, CHECK_MB_MS.max), TIMER_MAX_MS);
+  // Every setting at its most for the largest batch: still within the timers.
+  assert.equal(batchDeadlineMs(CHECK_MS.max, CHECK_BATCH_FOLDERS.max, perMb), TIMER_MAX_MS);
+  assert.equal(treesDeadlineMs(CHECK_REQUEST_MS.max, CHECK_BATCH_FOLDERS.max, perFile), TIMER_MAX_MS);
+  // At the edge: one below the most is kept as it is, one above is cut.
+  assert.equal(batchDeadlineMs(1, 1, TIMER_MAX_MS - 2), TIMER_MAX_MS - 1);
+  assert.equal(batchDeadlineMs(1, 1, TIMER_MAX_MS), TIMER_MAX_MS);
+  assert.equal(treesDeadlineMs(1, 1, TIMER_MAX_MS - 2), TIMER_MAX_MS - 1);
+  assert.equal(treesDeadlineMs(1, 1, TIMER_MAX_MS), TIMER_MAX_MS);
+  // Below it, each formula as written: the time bound per folder, the trees' request per folder, each file's request.
+  assert.equal(batchDeadlineMs(30_000, 2, 15), 60_015);
+  assert.equal(treesDeadlineMs(10_000, 3, 7), 30_007);
+  assert.equal(fileDeadlineMs(10_000, MIB / 2, 15_000), 17_500);
+  assert.equal(fileDeadlineMs(10_000, 1, 15_000), 10_001);
+  assert.equal(fileDeadlineMs(10_000, MIB, 0), 10_000);
+});
+
+test("a deadline past Node's timers waits, never fires at once: a check with a huge allowance passes", async () => {
+  // Each deadline computed here is past 2^31 - 1 ms: the batch's (and the trees') through the per-file part, each
+  // file's request through the per-MB part. Unclamped, Node warns and fires each after 1 ms, and the check fails at once.
+  const { found } = await readSources(new Map([["a.ts", "export {};\n"]]), { fileMs: 2 ** 31, mbMs: 2 ** 50 });
+  assert.deepEqual([...found.keys()], ["a.ts"]);
+});
+
+test("the out-of-memory words are read on every line as it comes: a long dump after them still fails as out of memory", async () => {
+  await withScratch(async (dir) => {
+    // Lines enough to fill the kept start of stderr, then Go's words, then every goroutine's stack: far more than the
+    // kept end, so the words fall in what is left out.
+    const dumping = join(dir, "dumping.mjs");
+    writeFileSync(dumping, `process.stderr.write("note: working\\n".repeat(600) + "fatal error: out of memory\\n" + "goroutine 7 [running]:\\n\\tmain.walk(0x1)\\n".repeat(4000), () => process.exit(2));\n`);
+    const error = await findShadowedBuilders(new Map([["a.ts", "export {};\n"]]), { timeoutMs: FAR_MS, parser: dumping }).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    assert.ok(error instanceof DefinitionError, String(error));
+    assert.equal(error.code, "ZN-M036");
+    assert.match(error.message, /failed \(exit code 2\) \(out of memory: it and its compiler may use \d+ MiB each, ZN_BUILD_CHECK_MEMORY_MB\)/);
+    assert.equal(error.fix, MEMORY_FIX);
+    // The words themselves were left out of the kept stderr, so only the line-by-line reading found them.
+    assert.ok(!/fatal error: out of memory/.test(error.message), error.message);
+    assert.match(error.message, /characters left out/);
+  });
+});
+
+test("UTF-8 bytes are counted without encoding, as TextEncoder writes them", () => {
+  const encoder = new TextEncoder();
+  for (const text of ["", "ab", "\u00e9", "\u0800", "\uffff", "\u{1f600}", "\ud800", "\udc00x", "a\ud83d", `${"x".repeat(100)}\u00e9\u{1f600}`]) {
+    assert.equal(utf8Length(text), encoder.encode(text).length, JSON.stringify(text));
   }
 });
 

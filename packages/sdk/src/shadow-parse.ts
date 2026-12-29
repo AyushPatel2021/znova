@@ -52,7 +52,8 @@
 // Bounds of its own (#464): every request to the compiler has a deadline (`ZN_BUILD_CHECK_REQUEST_MS`, sent
 // in the request as `requestMs`; the request for the batch's syntax trees gets it once per folder, and the
 // batch's size allowance on top, `ZN_BUILD_CHECK_FILE_MS` per file and `ZN_BUILD_CHECK_MB_MS` per MB of source,
-// sent as `sizeMs`, #920). The
+// sent as `sizeMs`, #920; each request about one file gets `ZN_BUILD_CHECK_MB_MS` per MB of that file on top, sent as
+// `mbMs`; every deadline cut to Node's longest timer, `shadow.ts` TIMER_MAX_MS, #930). The
 // compiler's client never answers a pending request when the compiler process exits, so a compiler that
 // dies or stalls would otherwise hold the parser until the build's own timeout; at the deadline, or as soon
 // as the client sees the connection lost, the parser says which request it was and exits with
@@ -93,7 +94,7 @@ import { API } from "typescript/async";
 import { type ArithmeticHint, arithmeticHints, MAX_HINTS } from "./arithmetic.ts";
 import { compactPositions, type Position, positionsOf } from "./positions.ts";
 import { type Facts, factsOf, findImpureComputes, isAssigned, note, type ParsedFile, PURITY_CODES, UNPARSED_BUNDLED } from "./purity.ts";
-import { COMPILER_STALLED, MAX_SHADOW_DEPTH, SHADOW_CLOSE_MS, type Shadow, STAGE_MARK } from "./shadow.ts";
+import { COMPILER_STALLED, fileDeadlineMs, MAX_SHADOW_DEPTH, SHADOW_CLOSE_MS, type Shadow, STAGE_MARK, timerMs, treesDeadlineMs, utf8Length } from "./shadow.ts";
 import { CHECK_REQUEST_MS } from "./settings.ts";
 import { sourcesOnly, SYNTAX_OPTIONS } from "./shadow-host.ts";
 
@@ -159,7 +160,7 @@ function computeFindings(parsed: readonly Map<string, ParsedFile | undefined>[],
  * within `requestMs`, and the request for the syntax trees within `requestMs` per group and `sizeMs` (the batch's
  * size allowance, `shadow.ts` `sizeMs`).
  */
-async function check(groups: readonly (readonly (readonly [string, string])[])[], requestMs: number, sizeMs: number, compiler: string | undefined): Promise<Answer[]> {
+async function check(groups: readonly (readonly (readonly [string, string])[])[], requestMs: number, sizeMs: number, mbMs: number, compiler: string | undefined): Promise<Answer[]> {
   const answers: Answer[] = groups.map(() => ({ found: [], hints: [], more: 0, positions: [] }));
   // Each folder's files as parsed, in order (`undefined`: did not strip or parse), for the compute check.
   const parsed: Map<string, ParsedFile | undefined>[] = groups.map(() => new Map());
@@ -200,9 +201,12 @@ async function check(groups: readonly (readonly (readonly [string, string])[])[]
     // with the square of the files (measured: 250 files 3.8 s, 500 files 12.8 s, 1000 files 44 s; one program of
     // 1000 files 0.3 s, of 20000 files 4 s; decisions 4 "The check's own bounds").
     mark(`started the compiler and asked it for the syntax trees of ${total}`);
-    const treesMs = requestMs * groups.length + sizeMs;
+    const treesMs = treesDeadlineMs(requestMs, groups.length, sizeMs);
     const snapshot = await answered("the syntax trees", api.createSnapshot({ createPrograms: [{ rootFiles: [...virtual.keys()], compilerOptions: SYNTAX_OPTIONS }], fileSystem: files.request }), treesMs, TREES_SETTINGS);
-    const [program] = snapshot.operation.createdPrograms;
+    // Typed as always there, but its client builds it with `?.`: a compiler that made no program is a clear error.
+    const created = snapshot.operation.createdPrograms as typeof snapshot.operation.createdPrograms | undefined;
+    const program = created?.[0];
+    if (program === undefined) throw new Error("the TypeScript parser did not read the sources: the compiler made no program");
     mark("had the syntax trees");
     for (const [path, { group, name }] of virtual) {
       const answer = answers[group];
@@ -210,9 +214,11 @@ async function check(groups: readonly (readonly (readonly [string, string])[])[]
       if (answer === undefined) throw new Error(`no answer for folder ${String(group)}`);
       const text = texts.get(path) ?? "";
       const which = `file ${String(read + 1)} of ${String(virtual.size)}`;
-      const file = await answered(`the syntax tree of ${which}`, program.getSourceFile(path), requestMs);
+      // Each request about one file waits its share of the size allowance too, so a large file is not stopped for its size.
+      const fileMs = fileDeadlineMs(requestMs, utf8Length(text), mbMs);
+      const file = await answered(`the syntax tree of ${which}`, program.getSourceFile(path), fileMs, FILE_SETTINGS);
       if (file === undefined) throw new Error(`the TypeScript parser did not read ${name}`);
-      const syntax = (await answered(`the syntax errors of ${which}`, program.getSyntacticDiagnostics(path), requestMs))[0];
+      const syntax = (await answered(`the syntax errors of ${which}`, program.getSyntacticDiagnostics(path), fileMs, FILE_SETTINGS))[0];
       const lineOf = lineTable(text);
       const facts = factsOf(file);
       const shadow = syntax === undefined ? shadowIn(file, lineOf, facts) : unreadable(lineOf, syntax.pos, syntax.text);
@@ -437,6 +443,7 @@ function giveUp(why: string): Promise<never> {
 /** The settings a request's deadline comes from: ZN_BUILD_CHECK_REQUEST_MS, and for the syntax trees the size allowance's too. */
 const REQUEST_SETTINGS = "ZN_BUILD_CHECK_REQUEST_MS";
 const TREES_SETTINGS = "ZN_BUILD_CHECK_REQUEST_MS, ZN_BUILD_CHECK_FILE_MS and ZN_BUILD_CHECK_MB_MS";
+const FILE_SETTINGS = "ZN_BUILD_CHECK_REQUEST_MS and ZN_BUILD_CHECK_MB_MS";
 
 /**
  * `pending`, a request to the compiler for `what`, answered within `ms` (from `settings`, which the error names);
@@ -444,7 +451,9 @@ const TREES_SETTINGS = "ZN_BUILD_CHECK_REQUEST_MS, ZN_BUILD_CHECK_FILE_MS and ZN
  * was sent, so this deadline is what ends a wait on a compiler that died; a lost connection the client does see gives
  * up at once.
  */
-async function answered<T>(what: string, pending: Promise<T>, ms: number, settings = REQUEST_SETTINGS): Promise<T> {
+async function answered<T>(what: string, pending: Promise<T>, wanted: number, settings = REQUEST_SETTINGS): Promise<T> {
+  // Within Node's timers, whatever the caller computed (`shadow.ts` TIMER_MAX_MS).
+  const ms = timerMs(wanted);
   let timer: unknown;
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Late()), ms);
@@ -477,17 +486,18 @@ process.stdin.setEncoding("utf8");
 let input = "";
 for await (const chunk of process.stdin) input += chunk;
 type Files = readonly (readonly [string, string])[];
-const request = JSON.parse(input) as { readonly files?: Files; readonly groups?: readonly Files[]; readonly requestMs?: unknown; readonly sizeMs?: unknown; readonly compiler?: unknown };
+const request = JSON.parse(input) as { readonly files?: Files; readonly groups?: readonly Files[]; readonly requestMs?: unknown; readonly sizeMs?: unknown; readonly mbMs?: unknown; readonly compiler?: unknown };
 // The parent sends its setting; run alone (a test), the parser uses the default. `compiler` is a test seam
 // of the parent (`shadow.ts` `AskBounds`): another program in place of the TypeScript compiler.
 const requestMs = typeof request.requestMs === "number" && Number.isSafeInteger(request.requestMs) && request.requestMs > 0 ? request.requestMs : CHECK_REQUEST_MS.fallback;
 const sizeMs = typeof request.sizeMs === "number" && Number.isSafeInteger(request.sizeMs) && request.sizeMs >= 0 ? request.sizeMs : 0;
+const mbMs = typeof request.mbMs === "number" && Number.isSafeInteger(request.mbMs) && request.mbMs >= 0 ? request.mbMs : 0;
 const compiler = typeof request.compiler === "string" ? request.compiler : undefined;
 const folders = request.groups?.length ?? 1;
 mark(`read the request (${String(folders)} ${folders === 1 ? "folder" : "folders"})`);
 // Each folder's positions go out in their compact form (`positions.ts` `compactPositions`, #921).
 const wire = (answer: Answer): object => ({ ...answer, positions: compactPositions(answer.positions) });
-const answer = request.groups === undefined ? wire((await check([request.files ?? []], requestMs, sizeMs, compiler))[0] ?? { found: [], hints: [], more: 0, positions: [] }) : { groups: (await check(request.groups, requestMs, sizeMs, compiler)).map(wire) };
+const answer = request.groups === undefined ? wire((await check([request.files ?? []], requestMs, sizeMs, mbMs, compiler))[0] ?? { found: [], hints: [], more: 0, positions: [] }) : { groups: (await check(request.groups, requestMs, sizeMs, mbMs, compiler)).map(wire) };
 // The compile cache's entries (`compile-cache.ts`, on when the parent set NODE_COMPILE_CACHE) are written
 // now: the parent stops this process group as soon as it has the answer, so nothing is written at exit.
 // Its Node version folder is touched too, so pruning (`compile-cache.ts` `prune`) never removes one in use.
