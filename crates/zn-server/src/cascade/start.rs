@@ -4,11 +4,14 @@
 //! release's expected foreign keys and the tenant's live job cap). Two statements pipelined in
 //! one round trip, inside the caller's transaction: +2 statements, +1 round trip.
 //!
-//! - The install changing the foreign keys (the guard's verdict) or Postgres holding other keys
-//!   than this release expects (the gate) answers `503 ZN-H445` with `Retry-After: 1`: nothing is
-//!   written, and after the guard's verdict the transaction is failed, so the caller rolls back.
-//! - The tenant holding `ZN_CASCADE_LIVE_JOBS` live jobs answers `503 ZN-H528` with
-//!   `Retry-After: 1`: nothing is written.
+//! - The install changing the foreign keys (the guard's verdict) answers `Err(503 ZN-H445)` with
+//!   `Retry-After: 1`: the transaction is failed, so the caller rolls back.
+//! - Postgres holding other keys than this release expects (the gate) answers
+//!   [`Answer::Refused`] with `503 ZN-H445`, and the tenant holding `ZN_CASCADE_LIVE_JOBS` live jobs
+//!   with `503 ZN-H528`, both with `Retry-After: 1`: no job is written, but the start's statement
+//!   may have refused the tenant's dead jobs (`zn_sql::cascade::Started`), so the caller COMMITS
+//!   and then answers the error. Rolled back, those refusals would be lost, and a cap filled with
+//!   dead jobs would answer full for good.
 //! - More distinct roots than the lock cap is `ZN-S334` before anything is sent: a caller cuts its
 //!   runs at the cap.
 //!
@@ -39,19 +42,32 @@ pub const RETRY: Duration = Duration::from_secs(1);
 /// The guard's operation number in its verdict (a start is one operation).
 const OP: u32 = 0;
 
-/// Starts a delete job of `root` over `ids` in `tx`, `starter` the user who asked: the job's id.
+/// What a start answers when its transaction is to be committed ([`start`]).
+#[derive(Debug)]
+#[must_use = "commit the transaction, then answer"]
+pub enum Answer {
+    /// The job's id.
+    Started(i64),
+    /// `503 ZN-H445` (the gate) or `503 ZN-H528` (the live job cap) with `Retry-After: 1`: no job
+    /// was written. Commit the transaction first (the dead jobs the statement refused), then
+    /// answer this error.
+    Refused(ApiError),
+}
+
+/// Starts a delete job of `root` over `ids` in `tx`, `starter` the user who asked. On `Ok` the
+/// caller commits `tx`, whichever [`Answer`] it holds; on `Err` it rolls back.
 ///
 /// # Errors
-/// `503 ZN-H445` or `503 ZN-H528` with `Retry-After: 1` (above); `500` when `root` is no model of
-/// the registry or the planner's schema was never read; a database failure as [`ApiError::db`]
-/// (`ZN-S334` past the lock cap, before anything is sent).
+/// `503 ZN-H445` with `Retry-After: 1` on the guard's verdict (above); `500` when `root` is no
+/// model of the registry or the planner's schema was never read; a database failure as
+/// [`ApiError::db`] (`ZN-S334` past the lock cap, before anything is sent).
 pub async fn start(
     state: &AppState,
     tx: &Tx,
     root: ModelRef,
     ids: &[i64],
     starter: Option<i64>,
-) -> Result<i64, ApiError> {
+) -> Result<Answer, ApiError> {
     let Some(relied) = relied(state.registry(), state.plan(), root) else {
         return Err(ApiError::internal("a delete job's root is no model"));
     };
@@ -75,11 +91,11 @@ pub async fn start(
         Err(DbError::Verdict { .. }) => return Err(changing()),
         Err(e) => return Err(ApiError::db(&e)),
     }
-    match inserted.map_err(|e| ApiError::db(&e))? {
-        Started::Job(id) => Ok(id),
-        Started::Gate => Err(changing()),
-        Started::Full => Err(full()),
-    }
+    Ok(match inserted.map_err(|e| ApiError::db(&e))? {
+        Started::Job(id) => Answer::Started(id),
+        Started::Gate => Answer::Refused(changing()),
+        Started::Full => Answer::Refused(full()),
+    })
 }
 
 /// `503 ZN-H445`.

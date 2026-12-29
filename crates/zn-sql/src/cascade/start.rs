@@ -62,7 +62,10 @@ pub enum Started {
 impl Tx {
     /// Starts a delete job of the transaction's tenant: one statement. Its id, or why no job was
     /// written ([`Started`]): the gate failed, or the tenant holds [`Start::live`] live jobs. A
-    /// failed gate answers [`Started::Gate`] whatever the count.
+    /// failed gate answers [`Started::Gate`] whatever the count. Every answer, [`Started::Gate`]
+    /// and [`Started::Full`] included, may have refused the tenant's dead jobs in the same
+    /// statement: the caller commits on each of them (and answers its refusal after), or those
+    /// refusals are lost and a cap filled with dead jobs stays full.
     ///
     /// # Errors
     /// `ZN-S399` (nothing sent) without roots or with a `live` outside 1 to [`MAX_LIVE_JOBS`];

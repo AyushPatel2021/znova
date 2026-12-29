@@ -1329,11 +1329,18 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       `ZN_JOBS_KEEP_DEAD_H` reads as dead (a left join, `q.id IS NULL`), and since an update of the missing row
       would match nothing and leave the job refused with no clean-up for good, the same statement enqueues a new
       queue row as the start does (`cascade:<id>`, the moving job's attempt limit) and points the job at it. The
-      refusal is one set of parts (`cascade::job::dead_refusal`) sent by both the phase move and the start.
+      refusal is one set of parts (`cascade::job::dead_refusal`) sent by both the phase move and the start. From
+      rv910d (5b-2): whether a queue row is gone is read from a part that locks the refused jobs' queue rows
+      (`FOR UPDATE`, no `SKIP LOCKED`), never from the statement's snapshot: a purge committing while the
+      statement runs left the row visible there, the requeue then updated nothing and the job stayed refused with
+      no clean-up. The lock waits a purge in flight out (under the transaction's lock timeout) and a row deleted
+      meanwhile is not returned, so the job is enqueued anew. Only a purge or an operator's requeue touches a dead
+      queue row, and neither locks a delete job's row, so the order (job rows, then queue rows) never deadlocks.
     - *Live delete jobs per tenant* (`ZN_CASCADE_LIVE_JOBS`, 16, 1 to 1,000, else `ZN-H529`; `Start::live`).
       The start's one statement counts the tenant's live jobs over `zn_cascade__live__ix` (at most the cap plus
-      the lock cap of entries: the dead jobs it refuses are read, then left out) beside its edge gate; at the cap it writes nothing (`Started::Full`, the server's `503 ZN-H528`
-      with `Retry-After: 1`; a failed gate answers as such whatever the count). Chosen over a partial index of
+      the lock cap of entries: the dead jobs it refuses are read, then left out) beside its edge gate; at the cap
+      it writes no job (`Started::Full`, the server's `503 ZN-H528` with `Retry-After: 1`; a failed gate answers
+      as such whatever the count). Chosen over a partial index of
       the `fencing` jobs: the setting also bounds each tenant's work in flight (rule 18 fair share), and with it
       the phase move's read of older `fencing` jobs passes over at most the tenant's live jobs, and the start's
       count over at most 1,000 plus the lock cap of entries.
@@ -1349,7 +1356,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     - *Tests:* `tests/cascade_job.rs` (a dead job in each state before the point of no return refused and its queue
       job ready again, another tenant's untouched, one past it keeping the phase, one another transaction holds
       skipped yet still holding the phase until the next move refuses it, one past the lock cap holding it too, a
-      purged queue row refused and enqueued anew keyed `cascade:<id>`; the refusals counted on commit by either path and never on a rollback;
+      purged queue row refused and enqueued anew keyed `cascade:<id>`, also when the purge commits while the move
+      waits for it, a purged job past the lock cap or held keeping the phase too; the refusals counted on commit
+      by either path and never on a rollback;
       the cap reached, freed by refused and done jobs and by the start refusing dead and purged ones itself, never
       taken by another tenant's, a failed gate first, a cap
       of 0 or past 1,000 refused unsent; another user's job ahead named by nothing); the setting at 1, 1,000 and
@@ -1371,8 +1380,12 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     - *The start* (`start.rs`, called by tests now and by the record delete in 3c): the edge guard and the gated
       insert pipelined (`tokio::join!`, the guard first, so after its verdict the insert only fails with the
       transaction): +2 statements in one round trip inside the caller's transaction. The guard's verdict and a
-      failed gate answer `503 ZN-H445`, the live job cap `503 ZN-H528`, both with `Retry-After: 1` and nothing
-      written. Every access decision is the caller's, before it calls the start (D5).
+      failed gate answer `503 ZN-H445`, the live job cap `503 ZN-H528`, both with `Retry-After: 1` and no job
+      written. The guard's verdict is an `Err` (the transaction failed: the caller rolls back); a failed gate and
+      the cap are `Ok(Answer::Refused(error))`, which the caller COMMITS before it answers the error (rv910d):
+      the start's statement refuses the tenant's dead jobs on every answer, and rolled back those refusals would
+      be lost, so a cap filled with dead jobs would answer full for good. Every access decision is the caller's,
+      before it calls the start (D5).
     - *The handler* (`job.rs`, `zn_server::cascade::job::Delete`): the bulk kind `zn.cascade.delete`, registered
       with `Handlers::with_bulk` at `ZN_BULK_RUN_S` and `ZN_BULK_PAUSE_MS` (`AppState::bulk_pace`) and the
       server's admission check (`with_admission`, the due listing's: a held or suspended tenant writes no page
@@ -1412,7 +1425,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     - *Tests:* `tests/cascade_job.rs` (a job walked over its reach to `checking` with the notes restamped by the
       second generation; the start refused while the install holds the edge lock and behind a foreign key the
       planner never made, writing nothing; the live job cap; what every model relies on equal to
-      `pg_constraint`; a breaker-refused job cleared, its records writable, kept, then forgotten; a dead job in
+      `pg_constraint`, and not after a table it reaches was renamed (a leaf included: the start refused, nothing
+      written) until it is renamed back; a start refused by the cap or the gate committing the dead jobs it
+      refused; a breaker-refused job cleared, its records writable, kept, then forgotten, and one whose worker
+      stopped part way through its clean-up taken over by a new worker once the lease ran out; a dead job in
       `checking` letting the next delete through; the phase one job per tenant and behind the install's lock;
       another release's job adopted and walked again, and a catalog neither release expects waiting; the route
       for its starter only in one statement, the same `404` for the rest, the job ahead named only to its

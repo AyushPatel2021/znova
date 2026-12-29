@@ -1,7 +1,9 @@
 //! The delete job, part 1 (docs/decisions.md 2.2 "The delete job, part 1", #833 step 5b): the
 //! start behind the edge guard, the gate and the live job cap; the handler walking a job's reach,
 //! fencing it and moving it into `checking` one job per tenant; the adoption of another release's
-//! job; a refused job's clean-up and retention; the jobs route. Jobs run through the server's own
+//! job; a refused job's clean-up and retention, resumed by a new worker after a stop; a start
+//! refused by the cap or the gate committing the dead jobs it refused; the gate after a renamed
+//! table; the jobs route. Jobs run through the server's own
 //! worker (`zn_server::jobs::worker`), one pass at a time; a job that waits is made due again by
 //! hand, so no test waits on a clock.
 
@@ -15,6 +17,7 @@ use common::{ACME, BETA, OTHER, Result, Server, USER};
 use serde_json::{Value as Json, json};
 use zn_jobs::Worker;
 use zn_server::cascade::edges::relied;
+use zn_server::cascade::start::Answer;
 use zn_server::error::ApiError;
 use zn_sql::Ident;
 use zn_sql::admin::Admin;
@@ -56,7 +59,9 @@ async fn item_with_notes(s: &Server, title: &str, notes: usize) -> Result<(i64, 
     Ok((item, ids))
 }
 
-/// Starts a delete job of items `ids` in ACME for user `starter`, committed when it started.
+/// Starts a delete job of items `ids` in ACME for user `starter`: committed when it started and
+/// when the gate or the cap refused it (the dead jobs its statement refused stand), rolled back on
+/// an error.
 async fn start(
     s: &Server,
     ids: &[i64],
@@ -69,13 +74,20 @@ async fn start(
         .ok_or("demo:item")?
         .handle();
     let tx = s.db.db().begin(s.acme).await?;
-    let answer = zn_server::cascade::start::start(&s.state, &tx, root, ids, Some(starter)).await;
-    if answer.is_ok() {
-        tx.commit().await?;
-    } else {
-        tx.rollback().await?;
+    match zn_server::cascade::start::start(&s.state, &tx, root, ids, Some(starter)).await {
+        Ok(Answer::Started(id)) => {
+            tx.commit().await?;
+            Ok(Ok(id))
+        }
+        Ok(Answer::Refused(e)) => {
+            tx.commit().await?;
+            Ok(Err(e))
+        }
+        Err(e) => {
+            tx.rollback().await?;
+            Ok(Err(e))
+        }
     }
-    Ok(answer)
 }
 
 async fn started(s: &Server, ids: &[i64], starter: i64) -> Result<i64> {
@@ -252,7 +264,9 @@ fn a_started_job_walks_its_reach_and_waits_in_checking() -> Result {
             round_trips: 1,
         }
         .check("the start", sent)?;
-        let id = id.map_err(|e| e.message)?;
+        let Answer::Started(id) = id.map_err(|e| e.message)? else {
+            return Err("the start was refused".into());
+        };
         tx.commit().await?;
         let row = live_row(&s, id).await?;
         assert_eq!(row.state, JobState::Walking);
@@ -1061,4 +1075,173 @@ fn job_lines_written(log: &str, id: i64, queue: i64) {
             .any(|l| l["msg"] == "request" && l["route"] == "GET /api/v1/jobs/{id}"),
         "the route's request line"
     );
+}
+
+// ── a refused start commits, a stopped clean-up resumes, a renamed table (#833 step 5b-2) ──
+
+/// A delete job `id` of ACME walking, written by the owner, its queue job `queue` buried (`Some`)
+/// or purged (`None`): one its start's statement refuses.
+async fn dead_job(s: &Server, id: i64, queue: Option<i64>) -> Result {
+    let t = s.acme.0;
+    let buried = queue.map_or(String::new(), |q| {
+        format!(
+            "INSERT INTO zn_job (id, tenant_id, kind, payload, max_attempts, run_at) \
+             OVERRIDING SYSTEM VALUE VALUES ({q}, {t}, '{kind}', '{{}}', 3, now()); \
+             UPDATE zn_job SET state = 'dead' WHERE tenant_id = {t} AND id = {q};",
+            kind = zn_sql::cascade::JOB_KIND
+        )
+    });
+    let queue = queue.map_or("NULL".to_owned(), |q| q.to_string());
+    s.owner(&format!(
+        "SELECT set_config('zn.tenant_id', '{t}', false); {buried} \
+         INSERT INTO zn_cascade (id, tenant_id, model, state, edges, queue_job) \
+         OVERRIDING SYSTEM VALUE VALUES ({id}, {t}, 'demo_item', 'walking', \
+         decode(repeat('00', 32), 'hex'), {queue});"
+    ))
+    .await
+}
+
+/// A start the live job cap or the gate refuses still refused the tenant's dead jobs in its
+/// statement; committed by the caller on those answers, the refusals stand (and are counted), so
+/// a cap filled with dead jobs frees itself.
+#[test]
+fn a_refused_start_commits_the_dead_jobs_it_refused() -> Result {
+    zn_sql::block_on(async {
+        let (s, _worker) = setup().await?;
+        s.state.set_cascade_live_jobs(1);
+        let mut items = Vec::new();
+        for title in ["Lamp", "Desk", "Shelf"] {
+            items.push(item_with_notes(&s, title, 0).await?.0);
+        }
+        started(&s, &items[..1], 7).await?;
+        // The cap of 1 is full with the started job once the purged one is refused.
+        let (purged, buried) = (1_000_001, 1_000_002);
+        dead_job(&s, purged, None).await?;
+        let dead = s.db.db().cascade_refusals().dead;
+        refused(start(&s, &items[1..2], 7).await?, "ZN-H528");
+        assert_eq!(live_row(&s, purged).await?.state, JobState::Refused);
+        assert_eq!(s.db.db().cascade_refusals().dead, dead + 1, "counted");
+        // A failed gate commits its refusals too.
+        dead_job(&s, buried, Some(1_000_003)).await?;
+        s.owner(
+            "ALTER TABLE demo_note ADD CONSTRAINT demo_note__extra__fk \
+             FOREIGN KEY (tenant_id, item) REFERENCES demo_item (tenant_id, id) NOT VALID",
+        )
+        .await?;
+        refused(start(&s, &items[2..], 7).await?, "ZN-H445");
+        assert_eq!(live_row(&s, buried).await?.state, JobState::Refused);
+        assert_eq!(
+            job(&s, 1_000_003).await?.0,
+            "ready",
+            "made ready for its clean-up"
+        );
+        assert_eq!(s.db.db().cascade_refusals().dead, dead + 2);
+        assert_eq!(count(&s, "zn_cascade").await?, 3, "no job written");
+        Ok(())
+    })?
+}
+
+/// A worker stopping part way through a refused job's clean-up (its first page committed, the
+/// next not) loses nothing: once the lease it held runs out, a new worker takes the job and goes
+/// on from the cursor, clears what is left, keeps it, then forgets it.
+#[test]
+fn refused_cleanup_crash_resume() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (item, notes) = item_with_notes(&s, "Lamp", 2).await?;
+        let id = started(&s, &[item], 7).await?;
+        let checking = drive(&s, &worker, id, in_state(JobState::Checking))
+            .await?
+            .ok_or("gone")?;
+        let queue = checking.queue_job.ok_or("queue job")?;
+        // The breaker refused it, a first page of its clean-up went (the root's work row), values
+        // are left, and the worker stopped: its queue job running behind a lease that ran out.
+        let work_step = Cursor::Refused {
+            refusal: None,
+            clean: Clean::Work,
+        }
+        .encode()?;
+        set_job(
+            &s,
+            id,
+            &format!("state = 'refused', code = 'ZN-M091', cursor = '{work_step}'::jsonb"),
+        )
+        .await?;
+        let t = s.acme.0;
+        let note = notes.first().ok_or("a note")?;
+        s.owner(&format!(
+            "SELECT set_config('zn.tenant_id', '{t}', false); \
+             DELETE FROM zn_cascade_work WHERE tenant_id = {t} AND job = {id} \
+             AND model = 'demo_item'; \
+             INSERT INTO zn_cascade_value (tenant_id, job, model, id) \
+             VALUES ({t}, {id}, 'demo_note', {note}); \
+             UPDATE zn_job SET state = 'running', attempts = 1, lease_token = 'stopped', \
+             lease_until = now() - interval '1 minute' WHERE tenant_id = {t} AND id = {queue};"
+        ))
+        .await?;
+        assert_eq!(work(&s, s.acme, id).await?.len(), 2, "the notes' rows left");
+        let next = worker_of(&s, quick()).await?;
+        let kept = drive(&s, &next, id, |r| {
+            r.is_some_and(|r| {
+                matches!(
+                    r.cursor,
+                    Some(Cursor::Refused {
+                        clean: Clean::Kept,
+                        ..
+                    })
+                )
+            })
+        })
+        .await?
+        .ok_or("gone")?;
+        assert_eq!(kept.state, JobState::Refused);
+        assert_eq!(kept.queue_job, Some(queue), "the same queue job");
+        assert_eq!(work(&s, s.acme, id).await?, []);
+        assert_eq!(count(&s, "zn_cascade_value").await?, 0);
+        // Its records are writable again.
+        let (status, body) = write_note(&s, *note, &json!({ "text": "kept" })).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        set_job(&s, id, "updated_at = now() - interval '9000 hours'").await?;
+        drive(&s, &next, id, |r| r.is_none()).await?;
+        assert_eq!(job(&s, queue).await?.0, "done");
+        Ok(())
+    })?
+}
+
+/// Whether the gate of a job of `model` passes against what Postgres holds now.
+async fn gate_passes(s: &Server, model: &str) -> Result<bool> {
+    let handle = s.state.registry().model(model).ok_or("model")?.handle();
+    let relied = relied(s.state.registry(), s.state.plan(), handle).ok_or("relied")?;
+    let tx = s.db.db().begin(s.acme).await?;
+    let ok = tx.cascade_edges_match(&relied.reach("public")).await?;
+    tx.rollback().await?;
+    Ok(ok)
+}
+
+/// A table a job reaches renamed outside the planner (a renamed model keeps its table, so the
+/// planner never does): the expected edges no longer match, a leaf no key points into included,
+/// and a start answers `503 ZN-H445` with nothing written; renamed back, every model matches and
+/// the start goes through.
+#[test]
+fn expected_edges_after_a_renamed_table() -> Result {
+    zn_sql::block_on(async {
+        let (s, _worker) = setup().await?;
+        let (item, _) = item_with_notes(&s, "Lamp", 1).await?;
+        assert!(gate_passes(&s, "demo:item").await?);
+        for (table, to) in [
+            ("demo_note", "demo_note_old"),
+            ("demo_item", "demo_item_old"),
+        ] {
+            s.owner(&format!("ALTER TABLE {table} RENAME TO {to}"))
+                .await?;
+            assert!(!gate_passes(&s, "demo:item").await?, "{table} renamed");
+            refused(start(&s, &[item], 7).await?, "ZN-H445");
+            s.owner(&format!("ALTER TABLE {to} RENAME TO {table}"))
+                .await?;
+        }
+        assert_eq!(count(&s, "zn_cascade").await?, 0, "nothing written");
+        assert!(edges_match_every_model(&s, "public").await? >= 8);
+        started(&s, &[item], 7).await?;
+        Ok(())
+    })?
 }
