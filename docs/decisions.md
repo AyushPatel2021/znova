@@ -75,7 +75,7 @@ First applications that prove the framework: Contacts + CRM, Sales + Invoicing, 
 | Layer | Choice |
 |---|---|
 | Core | Rust 1.100 (pinned in `rust-toolchain.toml`), axum, tokio-postgres with pipelining |
-| Module authoring | TypeScript `defineModule`, one file per model (`model()` / `extend()` sections; the lower-level `defineModel` path retired, owner 2026-12-29, #400), views as `.vue` files, compiled to `manifest.json` |
+| Module authoring | TypeScript `defineModule`, one file per model (`model()` / `extend()` sections; the old `defineModel` path is retired, owner 2026-12-29, #400, except the `logic/` folder, which stays), views as `.vue` files, compiled to `manifest.json` |
 | Module logic | TypeScript run by QuickJS-ng (rquickjs) behind a bridge trait we own; see section 2.1 |
 | Client | Vue 3.6 Vapor + TypeScript + Vite 8; views and components are `.vue` single files (large scripts and styles in sibling `.ts`/`.css`), zn-engine applies module patches to each view's template tree over the module set (4.4: one applier for `zn check`, the install, the start and the client; changed from zn-build 2026-12-26), and our Vite plugin compiles the merged tree with Vue |
 | System of record | PostgreSQL 18 (19 from 19.2) with pgvector, pg_textsearch, pg_trgm |
@@ -969,8 +969,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   edits, not the declaring module's own logic), never computed fields, system columns or `children`;
   `confirm` and AI dry runs roll the savepoint back and show the diff. Names are `snake_case`, unique per model (`ZN-E179`); roles must be visible (`ZN-E180`).
 - **Action arguments** (2026-11-22): an action may declare `params: [{ name, label, help, type,
-  required?, pii?, default? }]` in display order, written in the SDK as `params: { reason: f.text({ help,
-  pii, required }) }` with the field builders. An argument is a value of a field kind, never stored in a
+  required?, pii?, default? }]` in display order, written in the SDK as `params: { reason:
+  f.text("Reason").help("...").pii(false).required() }` with the field chains. An argument is a value of a field kind, never stored in a
   record (7.19 keeps copies of it, below): it
   is checked like a field (name, texts, `pii`, kind options, literal default) and may not be a `file`,
   `ref_many` or `children`, nor repeat a name (`ZN-E187`); a `money` argument's `currency` names a `ref`
@@ -1523,8 +1523,7 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   - *Shape.* In the manifest `{ "kind": "caller", "name", "filter", "message", "field"? }`
     (`Constraint::Caller { name, filter, message, field }`). `filter` is the condition language of rules.
     Its depends are the paths the filter reads: derived, never stored. In the SDK a `model()` check
-    `{ caller: (o, me) => o.company.isEmpty().or(o.company.in(me.companies)), message, field? }`; `defineModel`
-    gets no builder. The filter reads fields of the written row only (no other model, no `ref_many` or
+    `{ caller: (o, me) => o.company.isEmpty().or(o.company.in(me.companies)), message, field? }`. The filter reads fields of the written row only (no other model, no `ref_many` or
     `children`, no computed field; `ZN-E540`). It must name a `$ctx` key: `user`, `company` or `companies`
     (`tenant` is implicit in every statement and never a key). One that names none is refused (`ZN-E541`,
     lead, 2026-12-26), a filter of `today()` alone included: access belongs in a rule, and a message without
@@ -5934,9 +5933,10 @@ measured unless marked as a guess.
 - **The SDK's public entry** (2026-12-23, #271 review; `packages/sdk/src/index.ts`). Every name it exports is
   a contract with module authors, so it stays small: a name module code never makes a value of is exported as
   a type only (`Condition`, `Num`, and `FieldChain`, whose chains only `f` makes; `brands.test.ts` proves none of
-  them is a value). The lower-level forms, `defineModel`, `extendModel`, `check`, `unique`, `action`, `logic`,
-  `defineRole`, `defineSecurity`, `modelRef`, `allow` and `rule`, are retired (owner, 2026-12-29, #400; no
-  deprecation period, since no module or example used them): gone from the entry with the types only they took
+  them is a value). The old lower-level path is retired, except the `logic/` folder, which stays (owner,
+  2026-12-29, #400; no deprecation period, since no module or example used it). Its forms, `defineModel`,
+  `extendModel`, `check`, `unique`, `action`, `logic`, `defineRole`, `defineSecurity`, `modelRef`, `allow` and
+  `rule`, are gone from the entry with the types only they took
   (`ModelDef`, `ModelOptions`, `Capabilities`, `Constraint`, `OrderTerm`, `Access`, `Ops`, `Rule`, `RuleDef`,
   `Security`, `Action`, `ActionDef`, `EnumOptions`), with the options form of `f` (`f.string({ help, pii })`;
   `f` makes chains only) and with the `security.ts` module file, which the build refuses (`ZN-M047`) rather
@@ -6165,8 +6165,9 @@ measured unless marked as a guess.
   each starting from inspiration the owner provides.
 - **Clean views:** `.vue` single files; a large script or style moves to a sibling file. No `style=""`
   attributes, no `on*` attributes, no `v-html`; no `.tsx/.jsx/.svelte` (CLAUDE.md rule 3, guard).
-- **Module authoring** (owner, 2026-11-25; built with modules/base and spec/examples moved; the lower-level
-  `defineModel` path retired, owner 2026-12-29, #400, "The SDK's public entry"):
+- **Module authoring** (owner, 2026-11-25; built with modules/base and spec/examples moved; the old
+  `defineModel` path is retired except the `logic/` folder, which stays, owner 2026-12-29, #400, "The SDK's
+  public entry"):
   - One file per model: `model("<module>:<entity>", { label, help, fields, computes, checks, suggest,
     actions })`, fields on top, behaviour below in named sections; `extend("<module>:<entity>", {...})`
     from other modules (an override receives the original as `base`; a named logic or caller check can be switched off; a database
@@ -6230,7 +6231,7 @@ measured unless marked as a guess.
       engine through `zn test` and in Node.js through `pnpm test`, with `@znova/sdk/testing`
       (`checkOf`, `computeOf`, `defaultOf`, `ctxOf`) reaching a section by name and failing a read its
       `uses` does not declare (ZN-M052). `security.ts` is retired and refused (`ZN-M047`, #400); the `logic/`
-      folder still builds (the upgrade fixture's history versions use it). Schedules name an exported function
+      folder stays and still builds (the upgrade fixture's history versions use it). Schedules name an exported function
       of a model, lib or logic file.
     - The build bundles the model files as written and generates the glue: one exported batch function
       per section entry, named `<module>$<entity>$<section>$<name>` (`sales$order$check$within_credit`),
@@ -7195,7 +7196,8 @@ measured unless marked as a guess.
        counts (CR, LF, CRLF, U+2028, U+2029), so a lone CR or a U+2028 in a string moves its lines exactly as it
        moves the parser's (#913 follow-up: the table's lines and columns come from the parser, never from the
        build's count, so counting only LF could not move a declaration but would refuse such a file, `ZN-M205`).
-       A file without entries keeps `zn check`'s guess (`defineModel` files, which had none, are retired, #400). Rejected: capturing
+       `defineModel` files, which had no entries, are retired (#400); a file without entries, such as one of the
+       `logic/` folder that stays, keeps `zn check`'s guess. Rejected: capturing
        stacks while the definitions run in the sandbox (module code runs first and can change how stacks are made,
        the copy's folder would have to be stripped from every frame, and a field's chain call does not know its
        key).
@@ -18054,7 +18056,7 @@ server and the CLI, `ZN-E380`-`ZN-E389` for `zn check`, `ZN-J750`-`ZN-J759` for 
 
 **1. What a module declares.**
 
-- `trash: { days, min? }` on a model (SDK `model(..., { trash: { days: 30 } })`, the same key on `defineModel`):
+- `trash: { days, min? }` on a model (SDK `model(..., { trash: { days: 30 } })`):
   a delete of a record of that model moves it to the trash, where it stays `days` days before the purge deletes it
   for good. `min` is the least period a tenant may set (defaults to `days`); a tenant administrator sets a longer
   or shorter period, never below `min` nor above `ZN_TRASH_DAYS_MAX` (`PUT /api/v1/trash/settings/{model}`, `400

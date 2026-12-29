@@ -14,6 +14,8 @@ test("module layout and cross-module rules are enforced", async () => {
     const ext = `import { extend, f } from "@znova/sdk";\nexport const E = extend("contacts:contact", { fields: { x: f.int("X").help("x") } });\n`;
     const ref = `import { f, model } from "@znova/sdk";\nexport const M = model("crm:lead", { label: "L", help: "h", fields: { customer: f.ref("contacts:contact", "Customer").help("x") } });\n`;
     const param = `import { f, model } from "@znova/sdk";\nexport const M = model("crm:lead", { label: "L", help: "h", fields: { name: f.string("Name").help("x").pii(false) }, actions: { assign: { label: "Assign", help: "Assigns", ai: "never", params: { customer: f.ref("contacts:contact", "Customer").help("x") }, run() {} } } });\n`;
+    // A security.ts as modules wrote it before #400: it imports names the SDK no longer has, and the refusal comes first.
+    const SECURITY_TS = `import { allow, defineRole, defineSecurity, rule } from "@znova/sdk";\nimport { M } from "./models/lead.ts";\nexport const User = defineRole("crm:user", { label: "User", help: "Works leads" });\nexport default defineSecurity({ roles: [User], access: [allow(M, User, { read: true })], rules: [rule(M, { name: "hidden", ops: { read: true }, filter: { and: [] } as never })] });\n`;
     const cases: readonly [string, Record<string, string>, RegExp][] = [
       ["no-module", { "models/lead.ts": MODEL_TS("crm:lead", ["name"]) }, /has no module\.ts/],
       ["bad-default", { "module.ts": "export default 1;\n" }, /module\.ts has no default export of a module definition/],
@@ -24,7 +26,7 @@ test("module layout and cross-module rules are enforced", async () => {
       ["no-depends-ref", { "module.ts": MODULE_TS("crm"), "models/lead.ts": ref }, /target of crm:lead\.customer contacts:contact belongs to module contacts/],
       ["no-depends-param", { "module.ts": MODULE_TS("crm"), "models/lead.ts": param }, /target of argument customer of action crm:lead\.assign contacts:contact belongs to module contacts, which crm does not depend on/],
       // Retired with defineSecurity (#400): refused, never skipped, since a skipped restrict rule would widen access.
-      ["security-file", { "module.ts": MODULE_TS("crm"), "models/lead.ts": MODEL_TS("crm:lead", ["name"]), "security.ts": "export default 1;\n" }, /ZN-M047: module crm has a security\.ts, which the build no longer reads\n {2}fix: declare the roles in roles\.ts with defineRoles/],
+      ["security-file", { "module.ts": MODULE_TS("crm"), "models/lead.ts": MODEL_TS("crm:lead", ["name"]), "security.ts": SECURITY_TS }, /ZN-M047: module crm has a security\.ts, which the build no longer reads\n {2}fix: declare the roles in roles\.ts with defineRoles/],
     ];
     for (const [name, files, message] of cases) {
       await assert.rejects(() => build({ dir: writeModule(join(dir, name), files) }), message, name);

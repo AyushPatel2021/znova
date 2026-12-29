@@ -3,8 +3,8 @@
 //!
 //! The source file follows the module anatomy (`docs/structure.md` section 3): `/module` is
 //! `module.ts`; `/models/<i>` is `models/<entity>.ts`; `/extensions/<i>` is
-//! `models/<owner>_<entity>.ts`; `/roles` is `roles.ts` (else `security.ts`); `/access/<i>` and
-//! `/rules/<i>` are the `access` section of their model's file (else `security.ts`); `/principal` is the
+//! `models/<owner>_<entity>.ts`; `/roles` is `roles.ts`; `/access/<i>` and `/rules/<i>` are the
+//! `access` section of their model's file; `/principal` is the
 //! principal model's file; `/views/<i>` is `views/<name>.vue`, at the root attribute the pointer
 //! names as written (`group_by` is `group-by`, `lane_page` is `lane-page`), else the root's line;
 //! `/views/<i>/template/...` and `/view_patches/<i>/...` are `views/<name>.vue` at the deepest line
@@ -73,14 +73,9 @@ fn source(dir: &Path, manifest: &Value, segments: &[String]) -> Option<Place> {
         "access" | "rules" => {
             let model = item("model")?.as_str()?;
             let module = manifest.get("module")?.get("name")?.as_str()?;
-            match model_file(dir, module, model) {
-                Some(file) => {
-                    return section(dir, &file, top, item("name").and_then(Value::as_str));
-                }
-                None => "security.ts".to_owned(),
-            }
+            let file = model_file(dir, module, model)?;
+            return section(dir, &file, top, item("name").and_then(Value::as_str));
         }
-        "roles" => "security.ts".to_owned(),
         "principal" => {
             let model = manifest.get("principal")?.get("model")?.as_str()?;
             format!("models/{}.ts", entity(model)?)
@@ -147,17 +142,10 @@ fn line_in(text: &str, manifest: &Value, segments: &[String]) -> Option<u32> {
         Some((name, after)) => (find_name(&lines, name)?, *after),
         None if near => (find_key(&lines, "principal", 0, lines.len())?, 1),
         None => {
-            let opener = [
-                "defineModel(",
-                "extendModel(",
-                "defineModule(",
-                "defineSecurity(",
-                "model(",
-                "extend(",
-            ]
-            .iter()
-            .find_map(|o| lines.iter().position(|l| l.contains(o)))
-            .unwrap_or(0);
+            let opener = ["defineModule(", "model(", "extend("]
+                .iter()
+                .find_map(|o| lines.iter().position(|l| l.contains(o)))
+                .unwrap_or(0);
             (opener, if top == Some("module") { 1 } else { 2 })
         }
     };
