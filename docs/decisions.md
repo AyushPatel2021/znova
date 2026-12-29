@@ -1411,7 +1411,12 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       `checking` letting the next delete through; the phase one job per tenant and behind the install's lock;
       another release's job adopted and walked again, and a catalog neither release expects waiting; the route
       for its starter only in one statement, the same `404` for the rest, the job ahead named only to its
-      starter, a stale mark retrying); unit tests beside `edges.rs`, `route.rs` and `job.rs`.
+      starter, a stale mark retrying, a held tenant refused with nothing sent; a writer in flight before the
+      start holding the fence, the job holding no transaction between pages, then the re-walk joining the note
+      it moved in (frozen) and letting go the one it moved out (writable again), counted; a page running as
+      the application role; a canary title and note text in no log line at debug, route answer or error
+      through every step, the happy path asserted beside it); unit tests beside `edges.rs`, `route.rs` and
+      `job.rs`.
   - *Removing users* (part 3b step 3, 2026-12-28, lead under autopilot). A delete job's pages remove a page of
     principal records at a time, so the credentials go the same way: `zn_auth::credential::remove_users(tx,
     users)` deletes the credentials of every user given in one statement (`zn_sql::query::DeleteKeyed`,

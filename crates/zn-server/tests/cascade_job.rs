@@ -709,3 +709,345 @@ async fn held_tenant() -> Result {
     );
     Ok(())
 }
+
+// ── re-walks behind a writer in flight, the job's role, the log canary (rules 8 and 19) ──
+
+/// Writes `values` over note `id` of ACME as `USER`: the answer's status and body.
+async fn write_note(s: &Server, id: i64, values: &Json) -> Result<(StatusCode, Json)> {
+    let (status, read) = s.get(ACME, USER, "demo:note", id).await?;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    s.patch(
+        ACME,
+        USER,
+        "demo:note",
+        id,
+        &json!({ "version": read["record"]["version"], "values": values }),
+    )
+    .await
+}
+
+/// Runs `check`, a `DO` block raising when its condition does not hold yet, until it holds: one
+/// check a round trip, at most 100,000 (a hang guard; nothing is timed).
+async fn until_holds(watcher: &Admin, check: &str) -> Result {
+    for _ in 0..100_000 {
+        if watcher.script(check).await.is_ok() {
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+    }
+    Err(format!("never held: {check}").into())
+}
+
+/// A writer whose transaction took its id before the job started moves one note of the walked
+/// item to another item and one note of that item under it. The fence waits for it (a pass while
+/// it runs leaves the job fencing, holding no transaction between pages); once it commits, the
+/// re-walk joins the note that came in and lets the one that left go in an escapee page, then
+/// fences again (it found a joiner), walks a third time finding nothing new, and moves into
+/// `checking`. The joiner is frozen; the escapee is writable again.
+#[test]
+fn rewalk_joins_and_lets_go_what_a_writer_in_flight_moved() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (lamp, lamps) = item_with_notes(&s, "Lamp", 2).await?;
+        let (desk, desks) = item_with_notes(&s, "Desk", 1).await?;
+        let [leaves, stays] = lamps[..] else {
+            return Err("two notes".into());
+        };
+        let [comes] = desks[..] else {
+            return Err("one note".into());
+        };
+        let t = s.acme.0;
+        let writer = Admin::connect(s.db.owner_url()).await?;
+        writer
+            .script(&format!(
+                "SET application_name = 'zn_writer'; BEGIN; \
+                 SELECT set_config('zn.tenant_id', '{t}', true); \
+                 UPDATE demo_note SET item = {desk}, text = 'left' WHERE tenant_id = {t} AND id = {leaves}; \
+                 UPDATE demo_note SET item = {lamp}, text = 'came' WHERE tenant_id = {t} AND id = {comes};"
+            ))
+            .await?;
+        let id = started(&s, &[lamp], 7).await?;
+        let before = s.state.cascade_jobs().cascade_jobs();
+        let fencing = |r: Option<&JobRow>| {
+            r.is_some_and(|r| r.state == JobState::Fencing && r.cursor == Some(Cursor::Fence))
+        };
+        let first = drive(&s, &worker, id, fencing).await?.ok_or("gone")?;
+        // The first generation read the notes as they were before the writer.
+        let walked = vec![
+            ("demo_item".to_owned(), lamp, 0),
+            ("demo_note".to_owned(), leaves, 1),
+            ("demo_note".to_owned(), stays, 1),
+        ];
+        assert_eq!(work(&s, s.acme, id).await?, walked);
+        // The fence waits for the writer: another pass leaves it fencing, nothing walked again.
+        due(&s, first.queue_job.ok_or("queue job")?).await?;
+        worker.pass(s.acme).await?;
+        let waiting = live_row(&s, id).await?;
+        assert!(fencing(Some(&waiting)), "{waiting:?}");
+        assert!(!waiting.fenced);
+        assert_eq!(waiting.round, first.round);
+        assert_eq!(work(&s, s.acme, id).await?, walked);
+        // Between pages the job holds no transaction open: only the writer is idle in one.
+        let watcher = Admin::connect(s.db.owner_url()).await?;
+        watcher
+            .script(
+                "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() AND state LIKE 'idle in transaction%' \
+                 AND application_name <> 'zn_writer') THEN RAISE EXCEPTION 'a transaction is \
+                 held between pages'; END IF; \
+                 IF NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
+                 AND state LIKE 'idle in transaction%' AND application_name = 'zn_writer') \
+                 THEN RAISE EXCEPTION 'the writer is not in its transaction'; END IF; END $$",
+            )
+            .await?;
+        writer.script("COMMIT").await?;
+        drive(&s, &worker, id, in_state(JobState::Checking)).await?;
+        let members: Vec<(String, i64)> = work(&s, s.acme, id)
+            .await?
+            .into_iter()
+            .map(|(m, i, _)| (m, i))
+            .collect();
+        let mut want = vec![
+            ("demo_item".to_owned(), lamp),
+            ("demo_note".to_owned(), stays),
+            ("demo_note".to_owned(), comes),
+        ];
+        want.sort();
+        assert_eq!(members, want);
+        let after = s.state.cascade_jobs().cascade_jobs();
+        assert_eq!(
+            (
+                after.generations - before.generations,
+                after.joiners - before.joiners,
+                after.escapees - before.escapees,
+            ),
+            (3, 1, 1),
+            "{after:?}"
+        );
+        assert!(after.escape > before.escape, "{after:?}");
+        assert!(after.fence_wait > before.fence_wait, "{after:?}");
+        // The escapee is writable again; the joiner is frozen.
+        let (status, body) = write_note(&s, leaves, &json!({ "text": "moved" })).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = write_note(&s, comes, &json!({ "text": "moved" })).await?;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::CONFLICT, Some("ZN-H444")),
+            "{body}"
+        );
+        Ok(())
+    })?
+}
+
+/// The job runs as the framework on the job pool's role: a page waiting on a lock is a backend of
+/// the application role, neither a superuser nor a role that bypasses row-level security, and no
+/// other role waits for it.
+#[test]
+fn current_user_is_app_role() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (lamp, _) = item_with_notes(&s, "Lamp", 1).await?;
+        let id = started(&s, &[lamp], 7).await?;
+        let app = common::app_role()?.ident().as_str().to_owned();
+        let locker = Admin::connect(s.db.owner_url()).await?;
+        locker
+            .script(
+                "SET application_name = 'zn_locker'; BEGIN; \
+                 LOCK TABLE zn_cascade_work IN EXCLUSIVE MODE",
+            )
+            .await?;
+        let watcher = Admin::connect(s.db.owner_url()).await?;
+        let waiting = |cond: &str| {
+            format!(
+                "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_stat_activity w \
+                 JOIN pg_stat_activity b ON b.pid = ANY (pg_blocking_pids(w.pid)) \
+                 JOIN pg_roles r ON r.rolname = w.usename \
+                 WHERE w.datname = current_database() AND b.application_name = 'zn_locker' \
+                 AND {cond}) THEN RAISE EXCEPTION 'no such waiter'; END IF; END $$"
+            )
+        };
+        let (passed, checked) = tokio::join!(worker.pass(s.acme), async {
+            until_holds(&watcher, &waiting("TRUE")).await?;
+            watcher
+                .script(&waiting(&format!(
+                    "w.usename = '{app}' AND NOT r.rolsuper AND NOT r.rolbypassrls"
+                )))
+                .await?;
+            assert!(
+                watcher
+                    .script(&waiting(&format!("w.usename <> '{app}'")))
+                    .await
+                    .is_err(),
+                "a backend of another role waits on the lock"
+            );
+            locker.script("COMMIT").await?;
+            Result::Ok(())
+        });
+        checked?;
+        passed?;
+        // The page went on once the lock was let go.
+        drive(&s, &worker, id, in_state(JobState::Checking)).await?;
+        Ok(())
+    })?
+}
+
+/// The log lines of this test binary at debug, captured once: every test of the binary writes
+/// into them, and the canary test reads them.
+fn capture() -> &'static (zn_obs::queue::Memory, Option<zn_server::logging::Logs>) {
+    static LOGS: std::sync::OnceLock<(zn_obs::queue::Memory, Option<zn_server::logging::Logs>)> =
+        std::sync::OnceLock::new();
+    LOGS.get_or_init(|| {
+        let memory = zn_obs::queue::Memory::default();
+        let started = zn_server::logging::start(
+            Some("debug"),
+            tracing::Level::DEBUG,
+            zn_server::logging::Format::Json,
+            1 << 16,
+            64 << 20,
+            Box::new(memory.clone()),
+        );
+        assert!(started.is_ok(), "{started:?}");
+        (memory, started.ok())
+    })
+}
+
+/// Every line written so far, flushed first.
+fn log_text() -> String {
+    let (memory, logs) = capture();
+    if let Some(l) = logs {
+        assert!(
+            l.flush(Duration::from_secs(5)),
+            "the log queue did not drain"
+        );
+    }
+    memory.text()
+}
+
+/// No record value reaches the delete job's log lines (at debug), the jobs route's answers or the
+/// errors of the start, of a write the job refuses and of its pages (rule 19): an item titled
+/// with a canary, and a note holding it, go through the start refused at the cap, the walk, the
+/// fence, the move into `checking`, the route, a frozen write, another release's wait, the refused
+/// clean-up, the retention and the forgetting. The happy path is asserted beside it: the record
+/// holds the canary, and each step's line was written, so a run that never got there fails.
+#[test]
+fn canary_no_values_in_status_or_logs() -> Result {
+    capture();
+    zn_sql::block_on(async {
+        let canary = ["canary", "job", "3f9a1c"].join("-");
+        let (s, worker) = setup().await?;
+        let (item, _) = item_with_notes(&s, &canary, 1).await?;
+        s.create(
+            ACME,
+            USER,
+            "demo:note",
+            &json!({ "item": item, "text": canary }),
+        )
+        .await?;
+        let (other, _) = item_with_notes(&s, &format!("{canary}-2"), 0).await?;
+        // The cap is fixed before the first start reads it.
+        s.state.set_cascade_live_jobs(1);
+        let id = started(&s, &[item], 7).await?;
+        let mut said = Vec::new();
+        // A start refused at the live job cap: a code, no value.
+        let capped = start(&s, &[other], 7)
+            .await?
+            .err()
+            .ok_or("a start past the cap")?;
+        assert_eq!(capped.code, "ZN-H528");
+        said.push(format!("{} {capped:?}", capped.message));
+        let checking = drive(&s, &worker, id, in_state(JobState::Checking))
+            .await?
+            .ok_or("gone")?;
+        let queue = checking.queue_job.ok_or("queue job")?;
+        // The route's answer.
+        let (status, body, _) = read(&s, ACME, USER, &id.to_string()).await?;
+        assert_eq!(
+            (status, body["state"].as_str()),
+            (StatusCode::OK, Some("checking")),
+            "{body}"
+        );
+        said.push(body.to_string());
+        // A write of the frozen item: refused, naming no value.
+        let (status, record) = s.get(ACME, USER, "demo:item", item).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(record.to_string().contains(&canary), "the record holds it");
+        let (status, refused) = s
+            .patch(
+                ACME,
+                USER,
+                "demo:item",
+                item,
+                &json!({
+                    "version": record["record"]["version"],
+                    "values": { "title": format!("{canary}-3") }
+                }),
+            )
+            .await?;
+        assert_eq!(
+            (status, refused["code"].as_str()),
+            (StatusCode::CONFLICT, Some("ZN-H444")),
+            "{refused}"
+        );
+        said.push(refused.to_string());
+        // Another release's job while Postgres holds a key neither release expects: the warning.
+        let before = s.state.cascade_jobs().cascade_jobs();
+        set_job(&s, id, &format!("edges = '\\x{}'::bytea", "00".repeat(32))).await?;
+        s.owner(
+            "ALTER TABLE demo_note ADD CONSTRAINT demo_note__extra__fk \
+             FOREIGN KEY (tenant_id, item) REFERENCES demo_item (tenant_id, id) NOT VALID",
+        )
+        .await?;
+        due(&s, queue).await?;
+        worker.pass(s.acme).await?;
+        assert!(s.state.cascade_jobs().cascade_jobs().wrong_release > before.wrong_release);
+        s.owner("ALTER TABLE demo_note DROP CONSTRAINT demo_note__extra__fk")
+            .await?;
+        // Refused, cleared, kept, then forgotten.
+        set_job(&s, id, "state = 'refused', code = 'ZN-M091'").await?;
+        drive(&s, &worker, id, |r| {
+            r.is_some_and(|r| {
+                matches!(
+                    r.cursor,
+                    Some(Cursor::Refused {
+                        clean: Clean::Kept,
+                        ..
+                    })
+                )
+            })
+        })
+        .await?;
+        set_job(&s, id, "updated_at = now() - interval '9000 hours'").await?;
+        drive(&s, &worker, id, |r| r.is_none()).await?;
+        let log = log_text();
+        for answer in &said {
+            assert!(!answer.contains(&canary), "{answer}");
+        }
+        assert!(!log.contains(&canary), "a line holds the canary");
+        assert_eq!(zn_server::logging::dropped(), 0, "a line was dropped");
+        // The happy path: each step's line was written.
+        let lines: Vec<Json> = log
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        let said_of_job = |text: &str| {
+            lines
+                .iter()
+                .any(|l| l["job"] == id && l["msg"].as_str().is_some_and(|m| m.contains(text)))
+        };
+        assert!(said_of_job("other foreign keys"), "the wrong release");
+        assert!(said_of_job("a step this release does not run"), "checking");
+        assert!(
+            lines.iter().any(|l| l["msg"] == "job waits"
+                && l["kind"] == zn_sql::cascade::JOB_KIND
+                && l["job"] == queue),
+            "the queue job's waits"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l["msg"] == "request" && l["route"] == "GET /api/v1/jobs/{id}"),
+            "the route's request line"
+        );
+        Ok(())
+    })?
+}
