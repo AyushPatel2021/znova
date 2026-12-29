@@ -211,7 +211,7 @@ function isCompaniesValue(value: ValueJson): boolean {
 /** A field a window may span: one of the model itself, never a path through a reference. */
 type WindowField<F> = F extends LooseFields ? string : Named<F>;
 
-/** What `window` takes: the span's fields and the half-open range `[from, to)` as dates or instants. */
+/** What `within` takes: the span's fields and the half-open range `[from, to)` as dates or instants. */
 export interface WindowDef<F> {
   readonly start: WindowField<F>;
   readonly end?: WindowField<F>;
@@ -225,9 +225,10 @@ const FIELD = /^[a-z][a-z0-9_]*$/;
  * The records whose span from `start` to `end` (or the moment `start` when `end` is left out) meets the
  * half-open range `[from, to)`: a screen's read, such as a calendar's week. `from` and `to` are dates or
  * instants with their offset; the engine checks them against the fields' kinds. A declared filter (a rule,
- * a check, `immutable_when`, a schedule's filter) never takes one (`declaredAst`, ZN-F219).
+ * a check, `immutable_when`, a schedule's filter) never takes one (`declaredAst`, ZN-F219). Named `within`, not
+ * `window`, so an import of it never shadows the browser's global in client code; the node stays `window`.
  */
-export function window<F extends AnyFields>(def: NoInfer<WindowDef<F>>): Filter<F> {
+export function within<F extends AnyFields>(def: NoInfer<WindowDef<F>>): Filter<F> {
   const parts = def as WindowDef<LooseFields>;
   for (const [key, name] of [["start", parts.start], ["end", parts.end]] as const) {
     if (name !== undefined && (typeof name !== "string" || !FIELD.test(name))) {

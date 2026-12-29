@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { and, check, cond, ctx, date, defineModel, defineModule, defineSchedule, f, type Filter, type FilterJson, type LooseFields, not, or, rule, type SystemColumns, window } from "../src/index.ts";
+import { and, check, cond, ctx, date, defineModel, defineModule, defineSchedule, f, type Filter, type FilterJson, type LooseFields, not, or, rule, type SystemColumns, within } from "../src/index.ts";
 import { emitTemplate } from "../src/emit.ts";
 import { declaredAst } from "../src/filter.ts";
 import { type Model, SYSTEM_COLUMNS } from "../src/model.ts";
@@ -35,9 +35,9 @@ test("the builder writes exactly the shared filter vectors", () => {
     or(),
     not(cond("active", "=", false)),
     and(cond("state", "in", ["new", "won"]), or(cond("stage.name", "icontains", "proposal"), cond("fee", ">=", 1000)), not(cond("owner", "=", ctx("user")))),
-    window({ start: "starts_at", end: "ends_at", from: "2026-03-01T00:00:00+01:00", to: "2026-04-01T00:00:00+02:00" }),
-    window({ start: "due_on", from: "2026-03-01", to: "2026-03-08" }),
-    and(cond("state", "=", "open"), or(window({ start: "starts_at", end: "ends_at", from: "2026-03-01", to: "2026-03-02" }), not(window({ start: "due_on", from: "2026-01-01", to: "2027-01-01" })))),
+    within({ start: "starts_at", end: "ends_at", from: "2026-03-01T00:00:00+01:00", to: "2026-04-01T00:00:00+02:00" }),
+    within({ start: "due_on", from: "2026-03-01", to: "2026-03-08" }),
+    and(cond("state", "=", "open"), or(within({ start: "starts_at", end: "ends_at", from: "2026-03-01", to: "2026-03-02" }), not(within({ start: "due_on", from: "2026-01-01", to: "2027-01-01" })))),
   ];
   const vectors = readJson(join(SPEC, "vectors/filters.json")) as { valid: FilterJson[] };
   assert.deepEqual(
@@ -97,7 +97,7 @@ test("a typed filter on a system column writes the plain condition", () => {
 // ── The window node | docs/decisions.md 4.2 part 3, #603 ──
 
 test("a window spans fields of the model itself, never a path or the same field twice (ZN-F217)", () => {
-  const loose = window as unknown as (def: Record<string, unknown>) => Any;
+  const loose = within as unknown as (def: Record<string, unknown>) => Any;
   const cases: readonly [Record<string, unknown>, RegExp][] = [
     [{ start: "owner.since", from: "a", to: "b" }, /ZN-F217: the window's start "owner\.since" is not a field of the model itself/],
     [{ start: "due_on", end: "a.b", from: "a", to: "b" }, /ZN-F217: the window's end "a\.b" is not a field/],
@@ -118,7 +118,7 @@ test("a window in a declared filter is ZN-F219 at its pointer, at every site", (
   const fields = { due_on: f.date({ help: "Due", pii: false }), state: f.enum({ help: "Stage", values: { open: "Open", won: "Won" } }) };
   type F = typeof fields;
   const Lead = defineModel("crm:lead", { label: "Lead", help: "A lead", fields });
-  const span: Filter<F> = window({ start: "due_on", from: "2026-01-01", to: "2026-02-01" });
+  const span: Filter<F> = within({ start: "due_on", from: "2026-01-01", to: "2026-02-01" });
   const open: Filter<F> = cond("state", "=", "open");
   const Deal = defineModel("crm:deal", { label: "Deal", help: "A deal", fields }, { capabilities: { immutableWhen: or(open, not(span)) } });
   const module = defineModule({ name: "crm", version: "0.1.0", framework: "^0.1", label: "Crm", summary: "Test module", depends: [] });
