@@ -33,8 +33,11 @@ async function manifestOf(root: string): Promise<ManifestJson> {
 
 test("a definition is fixed when it is made: later changes fail the build and never reach the manifest", async () => {
   await withScratch(async (dir) => {
-    const files = (lead: string, note: string): Record<string, string> => ({ "module.ts": MODULE_TS("crm"), "roles.ts": ROLES, "models/lead.ts": lead, "models/note.ts": note });
-    const clean = await manifestOf(writeModule(join(dir, "clean"), files(LEAD, NOTE)));
+    const files = (lead: string, note: string, roles = ROLES): Record<string, string> => ({ "module.ts": MODULE_TS("crm"), "roles.ts": roles, "models/lead.ts": lead, "models/note.ts": note });
+    // A model file never imports another (ZN-M038, read whether or not the module has logic, #928): the
+    // attempts below fail as their definitions load, before that check; a build that passes imports none.
+    const plainNote = NOTE.replace('import { M } from "./lead.ts";\n', "");
+    const clean = await manifestOf(writeModule(join(dir, "clean"), files(LEAD, plainNote)));
     assert.deepEqual(clean.rules?.map((r) => r.filter), [{ or: [] }], "the rule as written: no row");
     assert.equal(clean.access?.length, 1);
 
@@ -43,9 +46,9 @@ test("a definition is fixed when it is made: later changes fail the build and ne
       ["a second model file empties the rules", LEAD, `${NOTE}(M.authored.rules as any).length = 0;\n`],
       ["a second model file adds a behaviour entry", LEAD, `${NOTE}(M.authored.entries as any).push({ kind: "compute", model: "crm:lead", field: "name", function: "x" });\n`],
       ["a second model file drops the access entry", LEAD, `${NOTE}(M.authored.access as any).pop();\n`],
-      ["a promise callback empties the rules", `${LEAD}Promise.resolve().then(() => { (M.authored.rules as any).length = 0; });\n`, NOTE],
-      ["a top-level await continuation rewrites the rule", `${LEAD}await Promise.resolve();\n(M.authored.rules[0] as any).filter = { and: [] };\n`, NOTE],
-      ["a top-level await continuation drops the access entry", `${LEAD}await Promise.resolve();\n(M.authored.access as any).pop();\n`, NOTE],
+      ["a promise callback empties the rules", `${LEAD}Promise.resolve().then(() => { (M.authored.rules as any).length = 0; });\n`, plainNote],
+      ["a top-level await continuation rewrites the rule", `${LEAD}await Promise.resolve();\n(M.authored.rules[0] as any).filter = { and: [] };\n`, plainNote],
+      ["a top-level await continuation drops the access entry", `${LEAD}await Promise.resolve();\n(M.authored.access as any).pop();\n`, plainNote],
     ];
     for (const [name, lead, note] of attempts) {
       const root = writeModule(join(dir, name.replaceAll(" ", "-")), files(lead, note));
@@ -53,9 +56,12 @@ test("a definition is fixed when it is made: later changes fail the build and ne
     }
 
     // A change whose error is swallowed does not reach the manifest either: it is built from what the
-    // definitions were when they were made.
-    const swallowed = `${NOTE}try { (M.authored.rules[0] as any).filter = { and: [] }; } catch {}\ntry { (M.authored.rules as any).length = 0; } catch {}\ntry { Object.defineProperty(M, "authored", { value: { entries: [], access: [], rules: [] } }); } catch {}\n`;
-    const after = await manifestOf(writeModule(join(dir, "swallowed"), files(LEAD, swallowed)));
+    // definitions were when they were made. roles.ts loads after the model files and is not bundled, so it
+    // may reach one; the same lines in a second model file fail the build on its import (ZN-M038).
+    const swallow = `try { (M.authored.rules[0] as any).filter = { and: [] }; } catch {}\ntry { (M.authored.rules as any).length = 0; } catch {}\ntry { Object.defineProperty(M, "authored", { value: { entries: [], access: [], rules: [] } }); } catch {}\n`;
+    await assert.rejects(() => build({ dir: writeModule(join(dir, "swallowed-note"), files(LEAD, `${NOTE}${swallow}`)) }), /ZN-M038: models\/note\.ts:2 imports "\.\/lead\.ts"/);
+    const roles = `import { M } from "./models/lead.ts";\n${swallow}${ROLES}`;
+    const after = await manifestOf(writeModule(join(dir, "swallowed"), files(LEAD, plainNote, roles)));
     assert.deepEqual(after.rules, clean.rules);
     assert.deepEqual(after.access, clean.access);
   });
