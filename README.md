@@ -21,11 +21,18 @@ Read `docs/decisions.md` and `docs/structure.md`. Working rules for contributors
 
 ## License
 
-The source is public, but znova is not open source. It is under the PolyForm Strict License 1.0.0 (see
-`LICENSE`). You can read the code and run it for noncommercial purposes. You cannot distribute it, change
-it, build new work from it, or use it commercially. If you want to do any of that, open an issue and ask.
+znova is a commercial platform with an open developer kit (details: `LICENSING.md`).
+
+- **Core** (everything without its own licence file): the znova Commercial License in `LICENSE`. The source
+  is public to read. Evaluation, meaning non-production use with test data and building and testing modules,
+  is allowed. Production use, redistribution and commercial deployment need a znova Cloud subscription or a
+  self-hosted commercial license: open an issue to ask.
+- **Developer SDK** (`packages/sdk`) and **module interfaces and example modules** (`spec`): Apache License
+  2.0. Build modules with them and license or sell your modules however you like.
+- Your business data and the modules you write yourself stay yours.
+- Third-party material keeps its own licence (`DEPENDENCIES.md`, `NOTICE` files).
 
 ## Contributing
 
-The license does not allow changes, so pull requests are not accepted for now. Bug reports and ideas are
-welcome as issues. Report security problems privately, see `SECURITY.md`.
+Pull requests are not accepted yet; a contributor agreement comes first. Bug reports and ideas are welcome
+as issues. Report security problems privately, see `SECURITY.md`.
