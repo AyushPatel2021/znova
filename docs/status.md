@@ -248,7 +248,8 @@ date. Reports are kept in the private notes; this table is the public log.
 
 Next review: read-only, due by 2027-01-02 (2026-12-29a was measured). Reviews run on a clock (owner, 2026-12-29):
 read-only every 3 to 4 days and measured once a week, alternating, plus an early area review only when a large
-feature lands in that area (decisions 9). It also re-checks the open items of the reviews before it.
+feature lands in that area (decisions 9), before new builders start. It also re-checks the open items of the
+reviews before it.
 
 ## Routines
 

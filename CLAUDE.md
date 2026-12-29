@@ -100,9 +100,10 @@ the hour.
   on `docs-sync` or a Sonnet agent. Reviews use the read-only `reviewer` agent.
 - **Whole-system reviews, on a schedule** (owner, 2026-12-14). Building without looking back piles up blind
   spots, so the lead reviews the whole system with several agents (one per area: SQL and engine, server and
-  auth, runtime and jobs, TypeScript SDK, CI, docs and security) on a clock (owner, 2026-12-29): a read-only
-  code review every 3 to 4 days and a measured review once a week, in turns, plus an early area review only when
-  a large feature lands in that area. There is no trigger by a count of merged PRs. Two kinds, in turns. A read-only code review
+  auth, runtime and jobs, TypeScript SDK, CI, docs and security) on a clock (owner, 2026-12-29), before new
+  builders start: a read-only code review every 3 to 4 days and a measured review once a week, plus an early
+  area review only when a large feature lands in that area. There is no trigger by a count of merged PRs. Two
+  kinds, in turns. A read-only code review
   (no builds) finds structure, design, security and drift from these rules and ranks what to fix. A measured
   review runs what the first one only guessed: the bench gate, statement counts, a large scratch database,
   clippy and tests over everything (drop the scratch database after). Reading alone never justifies a speed
