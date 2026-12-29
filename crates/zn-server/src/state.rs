@@ -99,6 +99,14 @@ struct Inner {
     /// The live delete jobs one tenant may hold ([`AppState::set_cascade_live_jobs`], #833 step
     /// 5b); the default until set.
     cascade_live_jobs: OnceLock<u32>,
+    /// The schema the planner creates module tables in, read by the role check at start
+    /// ([`AppState::set_cascade_schema`]); a delete job's edge gate names it.
+    cascade_schema: OnceLock<String>,
+    /// How a bulk job's run is paced ([`AppState::set_bulk_pace`], `ZN_BULK_RUN_S`,
+    /// `ZN_BULK_PAUSE_MS`).
+    bulk_pace: OnceLock<zn_jobs::Pace>,
+    /// What the delete jobs did, for the metrics.
+    cascade_jobs: crate::cascade::job::Counters,
 }
 
 impl AppState {
@@ -171,6 +179,9 @@ impl AppState {
                 relied_give_up: OnceLock::new(),
                 sequence_meter: SequenceMeter::default(),
                 cascade_live_jobs: OnceLock::new(),
+                cascade_schema: OnceLock::new(),
+                bulk_pace: OnceLock::new(),
+                cascade_jobs: crate::cascade::job::Counters::default(),
             }),
         }
     }
@@ -674,6 +685,41 @@ impl AppState {
             .inner
             .cascade_live_jobs
             .get_or_init(|| zn_sql::cascade::LIVE_JOBS)
+    }
+
+    /// Sets the schema the planner creates module tables in (`zn_sql::across::AcrossCheck`'s
+    /// `schema`, read once at start): a delete job's edge gate names it, never the search path. Only
+    /// the first call counts.
+    pub fn set_cascade_schema(&self, schema: String) {
+        if self.inner.cascade_schema.set(schema).is_err() {
+            tracing::warn!("the planner's schema was already fixed; the later one is ignored");
+        }
+    }
+
+    /// The schema the planner creates module tables in; `None` until the start read it.
+    #[must_use]
+    pub fn cascade_schema(&self) -> Option<&str> {
+        self.inner.cascade_schema.get().map(String::as_str)
+    }
+
+    /// Sets how a bulk job's run is paced (`ZN_BULK_RUN_S`, `ZN_BULK_PAUSE_MS`), read when the job
+    /// worker's handlers are built. Only the first call counts.
+    pub fn set_bulk_pace(&self, pace: zn_jobs::Pace) {
+        if self.inner.bulk_pace.set(pace).is_err() {
+            tracing::warn!("the bulk pace was already fixed; the later one is ignored");
+        }
+    }
+
+    /// How a bulk job's run is paced; the defaults until set.
+    #[must_use]
+    pub fn bulk_pace(&self) -> zn_jobs::Pace {
+        *self.inner.bulk_pace.get_or_init(zn_jobs::Pace::default)
+    }
+
+    /// What the delete jobs did since the start.
+    #[must_use]
+    pub fn cascade_jobs(&self) -> &crate::cascade::job::Counters {
+        &self.inner.cascade_jobs
     }
 }
 

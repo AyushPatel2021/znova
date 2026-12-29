@@ -27,8 +27,8 @@ const BROKEN = 'throw new Error("this file is being debugged");\n';
 
 /** `crm:lead` referring to `crm:note` when `ref` is set. */
 const LEAD = (ref: boolean): string =>
-  `import { defineModel, f } from "@znova/sdk";\nexport const M = defineModel("crm:lead", { label: "L", help: "h", fields: { name: f.string({ help: "x", pii: false })${
-    ref ? ', note: f.ref({ help: "Latest note", target: "crm:note" })' : ""
+  `import { f, model } from "@znova/sdk";\nexport const M = model("crm:lead", { label: "L", help: "h", fields: { name: f.string("Name").help("x").pii(false)${
+    ref ? ', note: f.ref("crm:note", "Note").help("Latest note")' : ""
   } } });\n`;
 
 test("defineModule checks the disabled entries and sorts them", () => {
@@ -103,8 +103,8 @@ test("enabled definitions may not refer to a disabled model", async () => {
       () => build({ dir: root }),
       /ZN-M042: enabled definitions of crm refer to what disabled files define:\n {2}- crm:lead\.note refers to crm:note[^]*take the file off disabled in module\.ts \(now: models\/note\.ts\)/,
     );
-    const argument = `import { action, defineModel, f } from "@znova/sdk";\nexport const M = defineModel("crm:lead", { label: "L", help: "h", fields: { name: f.string({ help: "x", pii: false }) } }, { actions: [action({ name: "attach", label: "Attach", help: "Attaches a note", function: "attach", ai: "never", records: "one", params: { note: f.ref({ help: "Note", target: "crm:note" }) } })] });\n`;
-    writeModule(root, { "models/lead.ts": argument, "logic/lead.ts": "export function attach() { return { ops: [] }; }\n" });
+    const argument = `import { f, model } from "@znova/sdk";\nexport const M = model("crm:lead", { label: "L", help: "h", fields: { name: f.string("Name").help("x").pii(false) }, actions: { attach: { label: "Attach", help: "Attaches a note", ai: "never", params: { note: f.ref("crm:note", "Note").help("Note") }, run() {} } } });\n`;
+    writeModule(root, { "models/lead.ts": argument });
     await assert.rejects(() => build({ dir: root }), /ZN-M042: [^]*argument note of action crm:lead\.attach refers to crm:note/);
   });
 });
@@ -142,10 +142,14 @@ test("a disabled extension keeps its lockfile scope, and nothing enabled may use
 
 test("a disabled logic file is not bundled; what enabled code needs from it must still exist", async () => {
   await withScratch(async (dir) => {
-    const compute = `import { defineModel, f } from "@znova/sdk";\nexport const M = defineModel("crm:lead", { label: "L", help: "h", fields: { score: f.int({ help: "x", compute: { function: "score", depends: [] } }) } });\n`;
+    // Since #400 only a schedule names a function of logic/.
+    const roles = `import { defineRoles } from "@znova/sdk";\nexport default defineRoles({ user: { label: "User", help: "Works leads" } });\n`;
+    const schedules = `import { defineSchedule } from "@znova/sdk";\nexport const s = defineSchedule({ name: "rescore", label: "Rescore", help: "Scores leads", cron: "0 2 * * *", function: "score", runAs: "crm:user" });\n`;
     const root = writeModule(join(dir, "crm"), {
       "module.ts": MODULE_OFF("crm", ["logic/scratch.ts"]),
-      "models/lead.ts": compute,
+      "models/lead.ts": MODEL_TS("crm:lead", ["name"]),
+      "roles.ts": roles,
+      "schedules.ts": schedules,
       "logic/lead.ts": "export function score(batch: { length: number }) {\n  return { cols: { score: new BigInt64Array(batch.length) } };\n}\n",
       "logic/scratch.ts": "enum Broken { A }\n",
     });
@@ -223,7 +227,7 @@ test("a disabled extension follows its owner's rename through the owner's stable
     });
     await build({ dir: crm });
     const extension = (target: string): string =>
-      `import { extendModel, f } from "@znova/sdk";\nexport const E = extendModel(${JSON.stringify(target)}, { fields: { note: f.string({ help: "x", pii: false }), memo: f.string({ help: "x", pii: false }) } });\n`;
+      `import { extend, f } from "@znova/sdk";\nexport const E = extend(${JSON.stringify(target)}, { fields: { note: f.string("Note").help("x").pii(false), memo: f.string("Memo").help("x").pii(false) } });\n`;
     const ext = writeModule(join(dir, "ext"), {
       "module.ts": MODULE_OFF("ext", [], ["crm"]),
       "models/crm_lead.ts": extension("crm:lead"),

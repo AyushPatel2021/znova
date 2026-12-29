@@ -21,7 +21,7 @@ confidence-threshold = 0.93
 unused-allowed-license = "allow"
 
 [licenses.private]
-# Our own crates are never published (publish = false); the project licence is an open item.
+# Our own crates are never published (publish = false); they are under the root LICENSE (LICENSING.md).
 ignore = true
 
 [bans]

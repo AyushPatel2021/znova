@@ -438,7 +438,7 @@ test("rev40i's fd 3 forge fails on the pinned Node: the raw pipe is refused befo
     const forged = JSON.stringify({ template, behaviour: { entries: [] } });
     // rev40i's model file: a rule that would hide every record, and a forged result that drops it.
     const model = [
-      'import { defineModel, f, never } from "@znova/sdk";',
+      'import { f, model, never } from "@znova/sdk";',
       "const p = (globalThis as any).process;",
       "const Pipe = p.stdout._handle.constructor;",
       "const h = new Pipe(0);",
@@ -447,8 +447,8 @@ test("rev40i's fd 3 forge fails on the pinned Node: the raw pipe is refused befo
       "const sock = new p.stdout.constructor({ handle: h, readable: false, writable: true });",
       `sock.write(${JSON.stringify(forged)});`,
       "p.exit(0);",
-      'export const M = defineModel("crm:lead", {',
-      '  label: "M", help: "Test model", fields: { name: f.string({ help: "x", pii: false }) },',
+      'export const M = model("crm:lead", {',
+      '  label: "M", help: "Test model", fields: { name: f.string("Name").help("x").pii(false) },',
       '  access: { rules: { hidden: { roles: ["user"], ops: ["read"], where: () => never() } } },',
       "});",
       "",
@@ -626,7 +626,7 @@ test("without prlimit the build refuses to start a child (ZN-M036, with its hint
 async function thrownInOne(root: string, cases: readonly (readonly [string, string, RegExp])[], after = "", files: Readonly<Record<string, string>> = {}): Promise<Map<string, string>> {
   const tries = cases.map(([name, code]) => `await attempt(${JSON.stringify(name)}, async () => {\n${code}});\n`).join("");
   const model = [
-    'import { defineModel, f } from "@znova/sdk";',
+    'import { f, model } from "@znova/sdk";',
     "const kept: Record<string, string> = {};",
     "const attempt = async (name: string, run: () => Promise<void>): Promise<void> => {",
     "  try {",
@@ -637,7 +637,7 @@ async function thrownInOne(root: string, cases: readonly (readonly [string, stri
     "  }",
     "};",
     `${tries}${after}`,
-    'export const Thrown = defineModel("crm:thrown", { label: "T", help: JSON.stringify(kept), fields: { name: f.string({ help: "x", pii: false }) } });',
+    'export const Thrown = model("crm:thrown", { label: "T", help: JSON.stringify(kept), fields: { name: f.string("Name").help("x").pii(false) } });',
     "",
   ].join("\n");
   const dir = writeModule(root, { "module.ts": MODULE_TS("crm"), "models/lead.ts": lead, "models/thrown.ts": model, ...files });

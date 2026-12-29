@@ -6,8 +6,16 @@ import { test } from "node:test";
 
 import { sha256 } from "../src/build.ts";
 import { sourceOf, splitImports } from "../src/bundle.ts";
-import { action, defineModel, f, type Fields, logic, type ModelOptions, unique } from "../src/index.ts";
+import { f, type Fields } from "../src/index.ts";
+import { chainDef, type FieldChain } from "../src/chain.ts";
+import type { ComputeOptions } from "../src/fields.ts";
+import { action, logic } from "../src/logic.ts";
+import { defineModel, type ModelOptions, unique } from "../src/model.ts";
 import { build, MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
+
+// `action`, `logic`, `defineModel` and `unique` are what `model()` builds on, internal since #400; they take manifest fields.
+const field = (chain: FieldChain, sources: { readonly compute?: ComputeOptions; readonly defaultFunction?: string } = {}): ReturnType<typeof chainDef> =>
+  chainDef("crm:lead", "field", chain, sources);
 
 test("logic definitions write their manifest form", () => {
   const confirm = action({ name: "confirm", label: "Confirm", help: "Confirms", function: "confirmOrders", ai: "confirm", records: "many", roles: ["sales:user"], reads: ["state"] });
@@ -21,8 +29,8 @@ test("logic definitions write their manifest form", () => {
     depends: ["total"],
     message: "Within credit",
   });
-  assert.deepEqual(f.date({ help: "Day", pii: false, defaultFunction: "today" }), { type: { kind: "date" }, help: "Day", pii: false, defaultFunction: "today" });
-  assert.equal(f.ref({ help: "Company", target: "base:company", defaultFunction: "myCompany" }).defaultFunction, "myCompany");
+  assert.deepEqual(field(f.date("Day").help("Day").pii(false), { defaultFunction: "today" }), { type: { kind: "date" }, label: "Day", help: "Day", pii: false, defaultFunction: "today" });
+  assert.equal(field(f.ref("base:company", "Company").help("Company"), { defaultFunction: "myCompany" }).defaultFunction, "myCompany");
 });
 
 test("logic definitions reject what the engine would refuse", () => {
@@ -39,25 +47,25 @@ test("logic definitions reject what the engine would refuse", () => {
     [() => logic("Bad", { function: "f", depends: ["a"] }, "m"), /not snake_case/],
     [() => logic("ok", { function: "1f", depends: ["a"] }, "m"), /is not a function name/],
     [() => logic("ok", { function: "f", depends: [] }, "m"), /logic constraint ok depends on no field/],
-    [() => f.date({ help: "x", pii: false, default: "2026-01-31", defaultFunction: "today" }), /both default and defaultFunction/],
-    [() => f.int({ help: "x", compute: { function: "count", depends: [] }, defaultFunction: "zero" }), /computed field cannot have defaultFunction/],
-    [() => f.int({ help: "x", defaultFunction: "zero()" }), /is not a function name/],
-    [() => f.refMany({ help: "x", target: "a:b", ...({ defaultFunction: "all" } as object) }), /cannot return a ref_many value/],
-    [() => f.children({ help: "x", target: "a:b", inverse: "c", compute: { function: "kids", depends: [] } }), /cannot return a children value/],
-    [() => f.int({ help: "x", compute: { function: "count total", depends: [] } }), /is not a function name/],
+    [() => field(f.date("Day").help("x").pii(false).default("2026-01-31"), { defaultFunction: "today" }), /both default and defaultFunction/],
+    [() => field(f.int("N").help("x"), { compute: { function: "count", depends: [] }, defaultFunction: "zero" }), /computed field cannot have defaultFunction/],
+    [() => field(f.int("N").help("x"), { defaultFunction: "zero()" }), /is not a function name/],
+    [() => field(f.refMany("a:b", "N").help("x"), { defaultFunction: "all" }), /cannot return a ref_many value/],
+    [() => field(f.children("a:b", "N").help("x").inverse("c"), { compute: { function: "kids", depends: [] } }), /cannot return a children value/],
+    [() => field(f.int("N").help("x"), { compute: { function: "count total", depends: [] } }), /is not a function name/],
   ];
   for (const [fn, message] of cases) assert.throws(fn, message);
 });
 
 const userFields = {
-  login: f.email({ help: "Login", pii: true, required: true }),
-  active: f.bool({ help: "Active" }),
-  roles: f.refMany({ help: "Roles", target: "base:role" }),
-  company: f.ref({ help: "Company", target: "base:company" }),
-  companies: f.refMany({ help: "Companies", target: "base:company" }),
-  other: f.refMany({ help: "Others", target: "base:other" }),
-  zone: f.string({ help: "Time zone", pii: false }),
-  token: f.string({ help: "Token", pii: false, secret: true }),
+  login: field(f.email("Login").help("Login").pii(true).required()),
+  active: field(f.bool("Active").help("Active")),
+  roles: field(f.refMany("base:role", "Roles").help("Roles")),
+  company: field(f.ref("base:company", "Company").help("Company")),
+  companies: field(f.refMany("base:company", "Companies").help("Companies")),
+  other: field(f.refMany("base:other", "Others").help("Others")),
+  zone: field(f.string("Time zone").help("Time zone").pii(false)),
+  token: field(f.string("Token").help("Token").pii(false).secret()),
 };
 const principal = { login: "login", active: "active", roles: "roles.key", company: "company", companies: "companies" } as const;
 
@@ -85,7 +93,7 @@ test("defineModel checks actions, logic constraints and the principal against it
     [{ constraints: [unique_login], principal: { ...principal, tz: "token" } }, /principal tz token of base:user cannot be secret/],
   ];
   for (const [options, message] of cases) assert.throws(() => model(options), message);
-  const optional = { ...userFields, login: f.email({ help: "Login", pii: true }) };
+  const optional = { ...userFields, login: field(f.email("Login").help("Login").pii(true)) };
   assert.throws(
     () => defineModel("base:user", { label: "User", help: "Signs in", fields: optional as Fields }, { constraints: [unique("login_unique", ["login"], "Once")], principal }),
     /principal login login of base:user must be required/,
@@ -169,15 +177,19 @@ test("bundle positions map back to the TypeScript source", () => {
   }
 });
 
-const MODEL_PLAIN = `import { defineModel, f } from "@znova/sdk";\nexport const M = defineModel("crm:lead", { label: "L", help: "h", fields: { score: f.int({ help: "x" }) } });\n`;
-const MODEL = (compute: string): string =>
-  `import { defineModel, f } from "@znova/sdk";\nexport const M = defineModel("crm:lead", { label: "L", help: "h", fields: { score: f.int({ help: "x", compute: { function: ${JSON.stringify(compute)}, depends: [] } }) } });\n`;
+const MODEL_PLAIN = `import { f, model } from "@znova/sdk";\nexport const M = model("crm:lead", { label: "L", help: "h", fields: { score: f.int("Score").help("x") } });\n`;
+const ROLES = `import { defineRoles } from "@znova/sdk";\nexport default defineRoles({ user: { label: "User", help: "Works leads" } });\n`;
+/** A schedule that names the logic function `name`: since #400 only a schedule names a function of logic/. */
+const SCHEDULE = (name: string): string =>
+  `import { defineSchedule } from "@znova/sdk";\nexport const s = defineSchedule({ name: "rescore", label: "Rescore", help: "Scores leads", cron: "0 2 * * *", function: ${JSON.stringify(name)}, runAs: "crm:user" });\n`;
 
 test("the build bundles logic/*.ts, records it and checks every function the manifest names", async () => {
   await withScratch(async (dir) => {
     const root = writeModule(join(dir, "crm"), {
       "module.ts": MODULE_TS("crm"),
-      "models/lead.ts": MODEL("score"),
+      "models/lead.ts": MODEL_PLAIN,
+      "roles.ts": ROLES,
+      "schedules.ts": SCHEDULE("score"),
       "logic/lead.ts": 'import type { Batch } from "@znova/sdk";\nimport { half } from "./math.ts";\n\nexport function score(batch: Batch) {\n  return { cols: { score: new BigInt64Array(batch.length).fill(half(2n)) } };\n}\nexport class Helper {}\nexport const LIMIT = 3;\n',
       "logic/math.ts": "export function half(n: bigint): bigint {\n  return n / 2n;\n}\n",
       "logic/lead.test.ts": "this is not even code",
@@ -196,12 +208,12 @@ test("the build bundles logic/*.ts, records it and checks every function the man
     });
     assert.equal(text.split("\n")[6], "export function score(batch       ) {");
 
-    writeFileSync(join(root, "models/lead.ts"), MODEL("rank"));
-    await assert.rejects(() => build({ dir: root }), /ZN-M039: the logic of crm does not export rank \(compute of crm:lead\.score\)[^]*exported now: half, score/);
+    writeFileSync(join(root, "schedules.ts"), SCHEDULE("rank"));
+    await assert.rejects(() => build({ dir: root }), /ZN-M039: the logic of crm does not export rank \(schedule rescore\)[^]*exported now: half, score/);
 
     rmSync(join(root, "logic"), { recursive: true, force: true });
     await assert.rejects(() => build({ dir: root }), /ZN-M039: crm names logic functions but has no logic\/\*\.ts files: rank/);
-    writeFileSync(join(root, "models/lead.ts"), MODEL_PLAIN);
+    rmSync(join(root, "schedules.ts"), { force: true });
     const plain = await build({ dir: root });
     assert.equal(plain.manifest.logic, undefined);
     assert.equal(existsSync(join(root, "dist/logic.js")), false, "a stale bundle is removed");
@@ -271,10 +283,10 @@ test("action arguments are field values the caller gives", () => {
   const cancel = action({
     ...ok,
     params: {
-      reason: f.text({ help: "Why", pii: false, required: true }),
-      notify_by: f.date({ label: "Notify by", help: "Last day to tell the customer", pii: false, default: "2026-01-31" }),
-      currency: f.ref({ help: "Currency", target: "base:currency" }),
-      fee: f.money({ help: "Fee", currency: "currency" }),
+      reason: field(f.text("Reason").help("Why").pii(false).required()),
+      notify_by: field(f.date("Notify by").help("Last day to tell the customer").pii(false).default("2026-01-31")),
+      currency: field(f.ref("base:currency", "Currency").help("Currency")),
+      fee: field(f.money("Fee").help("Fee")),
     },
   });
   assert.deepEqual(cancel.json.params, [
@@ -285,36 +297,36 @@ test("action arguments are field values the caller gives", () => {
   ]);
   assert.equal("params" in action(ok).json, false, "no params, no key");
   const cases: readonly [() => unknown, RegExp][] = [
-    [() => action({ ...ok, params: { Reason: f.text({ help: "Why", pii: false }) } }), /"Reason" is not snake_case/],
-    [() => action({ ...ok, params: { token: f.string({ help: "Token", pii: false, secret: true }) } }), /argument token of action cancel is secret/],
-    [() => action({ ...ok, params: { n: f.int({ help: "N", index: true, defaultFunction: "count" }) } }), /sets index, defaultFunction/],
-    [() => action({ ...ok, params: { n: f.int({ help: "N", compute: { function: "count", depends: [] } }) } }), /sets compute/],
+    [() => action({ ...ok, params: { Reason: field(f.text("Reason").help("Why").pii(false)) } }), /"Reason" is not snake_case/],
+    [() => action({ ...ok, params: { token: field(f.string("Token").help("Token").pii(false).secret()) } }), /argument token of action cancel is secret/],
+    [() => action({ ...ok, params: { n: field(f.int("N").help("N").index(), { defaultFunction: "count" }) } }), /sets index, defaultFunction/],
+    [() => action({ ...ok, params: { n: field(f.int("N").help("N"), { compute: { function: "count", depends: [] } }) } }), /sets compute/],
     // Refs #879: the keys that act on a stored value, as a definition built by hand carries them, are refused with a code.
-    [() => action({ ...ok, params: { n: f.int({ help: "N", readonly: true }) } }), /^DefinitionError: ZN-M047: argument n of action cancel sets readonly/],
-    [() => action({ ...ok, params: { code: { ...f.string({ help: "Code", pii: true }), sensitive: true } } }), /argument code of action cancel sets sensitive\n/],
-    [() => action({ ...ok, params: { code: { ...f.string({ help: "Code", pii: true }), sensitive: true, lookup: true } } }), /sets sensitive, lookup\n/],
-    [() => action({ ...ok, params: { note: { ...f.text({ help: "Note", pii: true }), erase: "" } } }), /argument note of action cancel sets erase\n/],
-    [() => action({ ...ok, params: { note: { ...f.text({ help: "Note", pii: true }), ai: true } } }), /argument note of action cancel sets ai\n/],
-    [() => action({ ...ok, params: { who: { ...f.ref({ help: "Who", target: "a:b" }), subject: "anonymise" } } }), /argument who of action cancel sets subject\n/],
+    [() => action({ ...ok, params: { n: field(f.int("N").help("N").readonly()) } }), /^DefinitionError: ZN-M047: argument n of action cancel sets readonly/],
+    [() => action({ ...ok, params: { code: { ...field(f.string("Code").help("Code").pii(true)), sensitive: true } } }), /argument code of action cancel sets sensitive\n/],
+    [() => action({ ...ok, params: { code: { ...field(f.string("Code").help("Code").pii(true)), sensitive: true, lookup: true } } }), /sets sensitive, lookup\n/],
+    [() => action({ ...ok, params: { note: { ...field(f.text("Note").help("Note").pii(true)), erase: "" } } }), /argument note of action cancel sets erase\n/],
+    [() => action({ ...ok, params: { note: { ...field(f.text("Note").help("Note").pii(true)), ai: true } } }), /argument note of action cancel sets ai\n/],
+    [() => action({ ...ok, params: { who: { ...field(f.ref("a:b", "Who").help("Who")), subject: "anonymise" } } }), /argument who of action cancel sets subject\n/],
     [
-      () => action({ ...ok, params: { code: { ...f.string({ help: "Code", pii: false }), sequence: { kind: "gapless", format: "N-{n}", reset: "never", scope: [], date: null, assign: "create", start: 1 } } } }),
+      () => action({ ...ok, params: { code: { ...field(f.string("Code").help("Code").pii(false)), sequence: { kind: "gapless", format: "N-{n}", reset: "never", scope: [], date: null, assign: "create", start: 1 } } } }),
       /argument code of action cancel sets sequence\n/,
     ],
-    [() => action({ ...ok, params: { scan: f.file({ help: "Scan", pii: false }) } }), /argument scan of action cancel is a file, which an action cannot take/],
-    [() => action({ ...ok, params: { tags: f.refMany({ help: "Tags", target: "a:b" }) } }), /is a ref_many/],
-    [() => action({ ...ok, params: { lines: f.children({ help: "Lines", target: "a:b", inverse: "c" }) } }), /is a children/],
-    [() => action({ ...ok, params: { fee: f.money({ help: "Fee", currency: "currency" }) } }), /takes its currency from currency, which is not a ref argument/],
-    [() => action({ ...ok, params: { fee: f.money({ help: "Fee", currency: "constructor" }) } }), /takes its currency from constructor, which is not a ref argument/],
-    [() => action({ ...ok, params: { who: f.ref({ help: "Who", target: "a:b", onDelete: "cascade" }) } }), /argument who of action cancel sets onDelete/],
-    [() => action({ ...ok, params: { note: f.text({ help: "Note", pii: false, untrusted: true }) } }), /ZN-M047: argument note of action cancel sets untrusted/],
-    // `untrusted: false` in the options is no flag (the builder drops it, as for a field); a definition built by
-    // hand, as plain JavaScript could hand it in, still carries it, and any value of the key is refused.
-    [() => action({ ...ok, params: { note: { ...f.text({ help: "Note", pii: false }), ...({ untrusted: false } as object) } } }), /ZN-M047: argument note of action cancel sets untrusted/],
+    [() => action({ ...ok, params: { scan: field(f.file("Scan").help("Scan").pii(false)) } }), /argument scan of action cancel is a file, which an action cannot take/],
+    [() => action({ ...ok, params: { tags: field(f.refMany("a:b", "Tags").help("Tags")) } }), /is a ref_many/],
+    [() => action({ ...ok, params: { lines: field(f.children("a:b", "Lines").help("Lines").inverse("c")) } }), /is a children/],
+    [() => action({ ...ok, params: { fee: field(f.money("Fee").help("Fee")) } }), /takes its currency from currency, which is not a ref argument/],
+    [() => action({ ...ok, params: { fee: field(f.money("Fee").help("Fee").currency("constructor")) } }), /takes its currency from constructor, which is not a ref argument/],
+    [() => action({ ...ok, params: { who: field(f.ref("a:b", "Who").help("Who").onDelete("cascade")) } }), /argument who of action cancel sets onDelete/],
+    [() => action({ ...ok, params: { note: field(f.text("Note").help("Note").pii(false).untrusted()) } }), /ZN-M047: argument note of action cancel sets untrusted/],
+    // A definition built by hand, as plain JavaScript could hand it in, may carry `untrusted: false`; any value of
+    // the key is refused.
+    [() => action({ ...ok, params: { note: { ...field(f.text("Note").help("Note").pii(false)), ...({ untrusted: false } as object) } } }), /ZN-M047: argument note of action cancel sets untrusted/],
     // The names a field may not take, as zn check refuses them for arguments too.
-    [() => action({ ...ok, params: { id: f.int({ help: "N" }) } }), /argument id of action cancel uses a system column name/],
-    [() => action({ ...ok, params: { ctid: f.int({ help: "N" }) } }), /argument ctid of action cancel uses a hidden column name Postgres/],
-    [() => action({ ...ok, params: { [`a${"b".repeat(63)}`]: f.int({ help: "N" }) } }), /is 64 bytes long/],
-    [() => action({ ...ok, params: { customer_id: f.ref({ help: "Who", target: "contacts:customer" }) } }), /argument customer_id of action cancel ends in _id or _ids\n {2}fix: name it by what it holds, e\.g\. customer$/],
+    [() => action({ ...ok, params: { id: field(f.int("N").help("N")) } }), /argument id of action cancel uses a system column name/],
+    [() => action({ ...ok, params: { ctid: field(f.int("N").help("N")) } }), /argument ctid of action cancel uses a hidden column name Postgres/],
+    [() => action({ ...ok, params: { [`a${"b".repeat(63)}`]: field(f.int("N").help("N")) } }), /is 64 bytes long/],
+    [() => action({ ...ok, params: { customer_id: field(f.ref("contacts:customer", "Who").help("Who")) } }), /argument customer_id of action cancel ends in _id or _ids\n {2}fix: name it by what it holds, e\.g\. customer$/],
   ];
   for (const [fn, message] of cases) assert.throws(fn, message);
 });

@@ -5,7 +5,7 @@ import { test } from "node:test";
 
 import { build, copyExample, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
-const EXT = `import { extendModel, f } from "@znova/sdk";\nexport const E = extendModel("contacts:contact", { fields: { credit: f.int({ help: "x" }) } });\n`;
+const EXT = `import { extend, f } from "@znova/sdk";\nexport const E = extend("contacts:contact", { fields: { credit: f.int("Credit").help("x") } });\n`;
 
 /** A contacts lockfile in which contacts:contact has stable id `id`. */
 function contactsLock(id: number): string {

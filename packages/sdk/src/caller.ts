@@ -7,7 +7,7 @@
 //   }
 //
 // The condition is recorded like a rule's (`condition.ts`) into the manifest constraint
-// `{ kind: "caller", name, filter, message, field? }`; `defineModel` has no builder for it. The SDK refuses at
+// `{ kind: "caller", name, filter, message, field? }`. The SDK refuses at
 // authoring what `zn check` refuses as ZN-E540 to ZN-E542: a path past the written row (ZN-M200), a condition
 // that never names the caller or names the tenant (ZN-M201), and a `field` that is not an editable field of the
 // model the condition names (ZN-M202).

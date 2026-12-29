@@ -34,6 +34,7 @@ znova/
   package.json  pnpm-workspace.yaml  pnpm-lock.yaml       ● TS workspace (tooling + packages)
   deny.toml  clippy.toml  .cargo/config.toml  .nvmrc  .npmrc ● cargo-deny, clippy, the 7-day cooldown, Node, pnpm
   CLAUDE.md  README.md  SECURITY.md  LICENSE  DEPENDENCIES.md  ● rules, readme, security policy, licence, dependency register
+  LICENSING.md  packages/sdk/LICENSE+NOTICE  spec/LICENSE+NOTICE ● which part is under which licence: core commercial, SDK and spec Apache-2.0
   justfile  mise.toml  mise.lock  lefthook.yml            ○ one entry point, pinned tools (not adopted yet)
   rustfmt.toml  typos.toml  stylelint.config.js             ○ with the client
   .oxlintrc.json                                          ● TypeScript lint rules (`pnpm lint`)
@@ -104,6 +105,12 @@ znova/
                                   clock; `writes/tests.rs`, `tests/write_allowance.rs`;
                                   the job worker (`jobs`: the framework sweep and module schedules, a
                                   page at a time as their role through `records::schedule`, `ZN_JOBS`);
+                                  the delete job (`cascade/`, decisions 2.2 "The delete job, part 1: the
+                                  server"): `edges.rs` what a job of each root model relies on (tables,
+                                  expected foreign keys, walk edges, digest), `start.rs` the start
+                                  (`503 ZN-H445`, `ZN-H528`), `job.rs` the bulk kind's handler and its
+                                  counts, `route.rs` `GET /api/v1/jobs/{id}` (`404 ZN-H518`);
+                                  `tests/cascade_job.rs`;
                                   no data caps on reads (decisions 3): pages cut to the answer
                                   budget (`records/page.rs`, the `ZN_*` read settings `Reads`),
                                   keyset cursors `next`/`after` and `more` (`records/cursor.rs`),
@@ -697,8 +704,8 @@ znova/
 
 Every module, first-party or external, has exactly this shape. Only the folders it needs exist.
 One file per model holds its fields and its behaviour in named sections (decisions 4 "Module authoring");
-tests sit beside what they test. `logic/` and `security.ts` still build, for modules not moved yet, and
-retire once none uses them.
+tests sit beside what they test. `security.ts` is retired and refused (#400); `logic/` still builds function
+files a schedule names (the upgrade fixture's history versions use it).
 
 ```
 modules/<name>/
@@ -1491,7 +1498,11 @@ slot back, cut at the lease's deadline;
 ZN-H516), ZN_BULK_PAUSE_MS 50 (0..60000;
 the pause between its pages, holding only
 its writer slot; 1000 or more gives the
-job back for the pause; ZN-H517);
+job back for the pause; ZN-H517; both
+read by the delete job's handler, the one
+bulk kind, registered in `jobs.rs` since
+#833 step 5b-2; no production start
+before 3c);
 the framework sweep, decisions 2.3 "The
 session sweep": ZN_JOBS_KEEP_DONE_H 168
 (24..8760; hours a done job is kept),
@@ -1527,8 +1538,11 @@ ZN-H519);
 the live delete jobs of one tenant,
 decisions 2.2 part 3b: ZN_CASCADE_LIVE_JOBS
 16 (1..1000; counted in the start's one
-statement, a start past it writes nothing,
-ZN-H528; out of range ZN-H529);
+statement, a start past it writes no job,
+ZN-H528; out of range ZN-H529; read by
+`zn_server::cascade::start` since #833
+step 5b-2; no production start before
+3c);
 reads, decisions 3 "No data caps":
 ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
 ZN_RELATED_PAGE_MAX 1000,
@@ -2188,11 +2202,13 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
     the shipped modules' check warnings); an entry whose file prints nothing in test code is stale.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
-  job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push
+  job-level `if` only, never workflow-level `paths:`, so the seven required checks always report. The required checks of
+  `main` are bound to GitHub Actions and include "upgrade test (RO2)" and "each member builds alone" (owner,
+  2026-12-29); strict and enforce_admins are off. A newer push
   cancels the older run of a pull request, never of `main`, where each commit is its own concurrency group, so
   every merge
   runs to the end and gets its verdict. `rust`, `members`, `perf` and `cargo-deny`
-  wait for `repo`. `members` ("each member builds alone", not a required check) runs beside `rust`: it restores the
+  wait for `repo`. `members` ("each member builds alone", a required check) runs beside `rust`: it restores the
   rust job's cargo cache, never saves it, and needs no Postgres or Node.
   Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only; before the
   cargo save (and on every run, so a pull request proves it) `cargo clean --workspace` drops the members' own
@@ -2368,8 +2384,7 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `check_repo.py` fails a Rust file outside `PATHS` that builds framework migration steps. Run it locally with two
   binaries and a checkout of the release before: `python3 tools/upgrade_gate.py gate --old-zn <bin> --new-zn <bin>
   --old-tree <dir> --work <dir> --pg-container znova-dev-postgres-1 --db-prefix zn_t_<name>` (drops and creates
-  `<prefix>_up` and `<prefix>_fresh`). Not a required check until the owner adds it: the merge flow watches it by
-  name.
+  `<prefix>_up` and `<prefix>_fresh`). It is a required check of `main` (owner, 2026-12-29).
 - `.githooks/pre-push` (routine RO6: pushing before clippy finished turned CI red twice): `cargo clippy
   --all-targets -- -D warnings` over the members the pushed commits change since they left `origin/main` (a
   file outside `crates/`, such as `docs/error-codes.md` or a spec example's `dist/`, counts for every member

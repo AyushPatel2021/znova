@@ -41,9 +41,10 @@ pub struct Start<'a> {
     /// The queue job's attempts.
     pub max_attempts: u32,
     /// The most live delete jobs the tenant may hold ([`super::LIVE`] states), this one included:
-    /// with that many live, no job is written. Counted in the start's own statement (at most
-    /// `live` entries of the live jobs' index, leaving out the dead jobs it refuses), so starts racing each other may pass it by the
-    /// number in flight: a fair-share bound, not an exact one.
+    /// with that many live, no job is written. Counted in the start's own statement over the live
+    /// jobs' index, leaving out the dead jobs it refuses: it passes over at most `live` plus the
+    /// lock cap of entries (those refused are read, then left out). Starts racing each other may
+    /// pass it by the number in flight: a fair-share bound, not an exact one.
     pub live: u32,
 }
 
@@ -61,11 +62,15 @@ pub enum Started {
 impl Tx {
     /// Starts a delete job of the transaction's tenant: one statement. Its id, or why no job was
     /// written ([`Started`]): the gate failed, or the tenant holds [`Start::live`] live jobs. A
-    /// failed gate answers [`Started::Gate`] whatever the count.
+    /// failed gate answers [`Started::Gate`] whatever the count. Every answer, [`Started::Gate`]
+    /// and [`Started::Full`] included, may have refused the tenant's dead jobs in the same
+    /// statement: the caller commits on each of them (and answers its refusal after), or those
+    /// refusals are lost and a cap filled with dead jobs stays full.
     ///
     /// # Errors
-    /// `ZN-S399` (nothing sent) without roots or with a `live` outside 1 to [`MAX_LIVE_JOBS`]; `ZN-S334` (nothing sent) with
-    /// more distinct roots than the lock cap; `ZN-S321`; `ZN-S322` for an answer of another shape.
+    /// `ZN-S399` (nothing sent) without roots or with a `live` outside 1 to [`MAX_LIVE_JOBS`];
+    /// `ZN-S334` (nothing sent) with more distinct roots than the lock cap; `ZN-S321`; `ZN-S322`
+    /// for an answer of another shape.
     pub async fn cascade_start(&self, start: &Start<'_>) -> Result<Started, DbError> {
         let roots: BTreeSet<i64> = start.roots.iter().copied().collect();
         let asked = u32::try_from(roots.len()).unwrap_or(u32::MAX);
@@ -188,8 +193,9 @@ fn start_statement(
 /// while they keep their records frozen.
 pub const LIVE_JOBS: u32 = 16;
 
-/// The largest `ZN_CASCADE_LIVE_JOBS`: the most entries the start's count and the phase move's read
-/// of older `fencing` jobs ever pass over for one tenant (rule 18).
+/// The largest `ZN_CASCADE_LIVE_JOBS` (rule 18): the start's count passes over at most this plus
+/// the lock cap of entries for one tenant (the dead jobs it refuses are read and left out), and
+/// the phase move's read of older `fencing` jobs at most the tenant's live jobs.
 pub const MAX_LIVE_JOBS: u32 = 1_000;
 
 // ── dead jobs refused at the start | #833 step 5b, review of #910 ──
