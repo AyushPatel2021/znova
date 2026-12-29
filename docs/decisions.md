@@ -40,7 +40,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.14 Automations: module triggers declared beside their method and no-code rules, events captured in the write without a read, commit or after-commit runs as the caller or a named role, loops and depth, the run log and dead letter.
   - 7.15 Webhooks: endpoints with a signing secret per endpoint rotated with an overlap, subscriptions as 7.14 rules, bodies built once as the rule's principal, deliveries as effect jobs through egress with their own retry schedule, the endpoint breaker and auto-disable, the time-partitioned log and replay; incoming webhooks out of scope.
   - 7.16 Signed modules and declared capabilities: the contents list of every module file, hybrid Ed25519 and ML-DSA-65 signatures through `zn-sign`, the trust file per installation with scopes, tiers, rotation and revocation, the verifying loader and dev trust, the `needs` declaration derived and checked, one check per boundary (type-level), the operator's approval by hash checked at every load and each tenant's consent to outward entries.
-  - 7.17 Sequences: gapless and fast numbering declared on a string field (format, reset period in the tenant's time zone, scope fields, assignment at create or at an enum value), counter rows per series drawn by one statement after every lock that can wait on a drawing write (foreign key parents taken first, the audit head as the one shared tail, a duplicate unique key accepted) or from per-process blocks, the unique index per scope kept whole through the trash, numbers that never change, raise-only administration, the hold after a restore.
+  - 7.17 Sequences: gapless and fast numbering declared on a string field (format, reset period in the tenant's time zone, scope fields, assignment at create or at an enum value), counter rows per series drawn by one statement after every lock that can wait on a drawing write (foreign key parents taken first, the audit head as the one shared tail, a duplicate unique key accepted) or from per-process blocks, the unique index per scope kept whole through the trash, numbers that never change, raise-only administration, no hold after a restore.
   - 7.18 Incoming webhooks: a module's inbound definition (one action of its own, a role of its own, a typed mapping, `writes`), endpoints with an unguessable address and a secret, a closed list of verifier shapes checked in constant time inside `zn-secret`, one refusal for every unproven call, the replay cache, accept in one statement with `202`, the run as a role-carrying job per endpoint, the log, the body route and replay, the `inhooks` need.
   - 7.19 AI runtime and MCP: an AI path as a channel of the caller, the generic tool catalog and its cache, proposals with a dry run in one wave and an apply only a signed-in person makes, request keys, the stateless MCP endpoint with keys of the `mcp` channel, the untrusted flag and the taint, providers through egress with sealed keys, the chat loop and its bounds, bulk proposals as paged jobs, copies and erasure, `zn mcp`.
   - 7.20 Money and languages: the currency capability and decimals as module data, money stored with at most its currency's decimals and refused past them, `scale: "currency"` in every formula evaluator with shared vectors, sums grouped or refused by currency, the decimals change job, the tenant locale, a user's and a recipient's language, label catalogs, formatting in the browser and in `zn-locale`.
@@ -70,12 +70,15 @@ migrations and AI access. "AI-native" means both:
 Delivered as multi-tenant SaaS and as a self-hosted install that runs on one 4 GB VM.
 First applications that prove the framework: Contacts + CRM, Sales + Invoicing, Accounting, Inventory.
 
+**Built structurally** (owner, 2026-12-29). Everything is built as a general mechanism in the contracts: no
+special casing of one model, field or screen, and no hard-coded names. Reviewers treat a violation as a must-fix.
+
 ## 2. Stack
 
 | Layer | Choice |
 |---|---|
 | Core | Rust 1.100 (pinned in `rust-toolchain.toml`), axum, tokio-postgres with pipelining |
-| Module authoring | TypeScript `defineModule`, one file per model (`model()` / `extend()` sections; `defineModel` + `logic/` still build, for modules not moved yet), views as `.vue` files, compiled to `manifest.json` |
+| Module authoring | TypeScript `defineModule`, one file per model (`model()` / `extend()` sections; the `logic/` folder build stays; the old `defineModel` path is retired, 4 "The `defineModel` path is retired"), views as `.vue` files, compiled to `manifest.json` |
 | Module logic | TypeScript run by QuickJS-ng (rquickjs) behind a bridge trait we own; see section 2.1 |
 | Client | Vue 3.6 Vapor + TypeScript + Vite 8; views and components are `.vue` single files (large scripts and styles in sibling `.ts`/`.css`), zn-engine applies module patches to each view's template tree over the module set (4.4: one applier for `zn check`, the install, the start and the client; changed from zn-build 2026-12-26), and our Vite plugin compiles the merged tree with Vue |
 | System of record | PostgreSQL 18 (19 from 19.2) with pgvector, pg_textsearch, pg_trgm |
@@ -654,6 +657,10 @@ Values in logic (contract, 2026-11-22). One table for every call that builds a b
   transiently loaded host that failed one build usually builds the next, and the wait stays bounded by
   the cap; failing at once would stop a whole tenant's move for one slow moment, and waiting without
   end would hide a build that always fails. Section 5 "Recompute pages" has the page side.
+
+**Sandbox hardening has a finish line** (owner, 2026-12-29). A threat list for the sandbox names each escape class
+with its proof test. What is open on it is closed, then hardening passes stop: after that a sandbox change needs a
+new threat on the list or a finding with a working exploit. The monthly security review stays.
 
 ### 2.2 Module logic contract (2026-11-22)
 
@@ -3777,6 +3784,9 @@ only wake a worker sooner.
 - Keys are `(tenant_id, int8 id)`. `tenant_id` leads every primary key, unique key and index (the one
   exception is section 7.1 "Cross-tenant functions"). Foreign keys are composite, so a cross-tenant link
   cannot be stored.
+- **Superseded for record ids** (owner, 2026-12-29; 7.1 "Record ids are the framework's"): the cell id ranges below.
+  One id counter per table, nothing per server or per cell, no blocks, and anything else for cells goes to the owner
+  first with measurements.
 - **Cells and id ranges (owner, 2026-12-05, Q1; planned: the `cells` brief).** A cell is one Postgres
   cluster (primary plus replicas) and the app instances that serve only it. Each cell's database records
   its cell number k (0 to 8191) once, and every identity sequence it holds (module tables, framework
@@ -5938,7 +5948,9 @@ measured unless marked as a guess.
   `defineRole`, `defineSecurity`, `modelRef`, `allow` and `rule`, are used by no module or example in the
   repository any more, only by SDK tests, yet they stay public, marked `@deprecated` with the section form
   that replaces each: (1) "Module authoring" above promises the build still builds `defineModel` + `logic/` for
-  modules not moved yet, and retiring that path changes what that section promises; (2) an internal entry would not shrink
+  modules not moved yet (the `defineModel` path is retired since and `logic/` stays, "The `defineModel` path is
+  retired" below), and retiring that path changes
+  what that section promises; (2) an internal entry would not shrink
   the surface, because module files reach the SDK only through what the sandbox's loader maps (`@znova/sdk`,
   `@znova/sdk/decimal`, `load.ts`), so an entry the tests' module files could import would be reachable by
   every module, and it would add a specifier to the loader, the parser's checks and the purity check. They go
@@ -6161,8 +6173,8 @@ measured unless marked as a guess.
   each starting from inspiration the owner provides.
 - **Clean views:** `.vue` single files; a large script or style moves to a sibling file. No `style=""`
   attributes, no `on*` attributes, no `v-html`; no `.tsx/.jsx/.svelte` (CLAUDE.md rule 3, guard).
-- **Module authoring** (owner, 2026-11-25; built with modules/base and spec/examples moved; the SDK
-  still builds `defineModel` + `logic/` for modules not moved yet):
+- **Module authoring** (owner, 2026-11-25; built with modules/base and spec/examples moved; the old `defineModel`
+  path is retired and the `logic/` folder build stays, "The `defineModel` path is retired" below):
   - One file per model: `model("<module>:<entity>", { label, help, fields, computes, checks, suggest,
     actions })`, fields on top, behaviour below in named sections; `extend("<module>:<entity>", {...})`
     from other modules (an override receives the original as `base`; a named logic or caller check can be switched off; a database
@@ -6214,7 +6226,9 @@ measured unless marked as a guess.
   - Round trips (owner, 2026-11-25, lead's recommendations): actions may declare `writes` (the fields
     they change), which keeps an action of any size to 2 round trips (`zn check` suggests it); record ids
     come from per-process id blocks, so ids are known before the insert and are not in creation order
-    across processes ("newest" sorts by `created_at`); a recompute fan-out above 10,000 rows runs as a job
+    across processes ("newest" sorts by `created_at`)
+    (the id blocks are superseded for record ids by 7.1, owner, 2026-12-29: no id is known before its insert); a
+    recompute fan-out above 10,000 rows runs as a job
     and marks the records stale until done; `formula` has one exact specification (decimal and rounding
     included) with shared test vectors that SQL, Rust and the browser must all pass.
   - As built (2026-11-26), the refinements:
@@ -7190,7 +7204,7 @@ measured unless marked as a guess.
        than write a shorter table. The build measures each line of the text it sent with the line breaks TypeScript
        counts (CR, LF, CRLF, U+2028, U+2029), so a lone CR or a U+2028 in a string moves its lines exactly as it
        moves the parser's (#913 follow-up: the table's lines and columns come from the parser, never from the
-       build's count, so counting only LF could not move a declaration but would refuse such a file, `ZN-M205`).
+       build's count, so counting only LF could not move a declaration but could only refuse such a file, `ZN-M205`).
        Legacy `defineModel` files get no entries; `zn check` keeps its guess for them. Rejected: capturing
        stacks while the definitions run in the sandbox (module code runs first and can change how stacks are made,
        the copy's folder would have to be stripped from every frame, and a field's chain call does not know its
@@ -7261,6 +7275,12 @@ measured unless marked as a guess.
   still ends), under a transaction lock per (tenant, model, field) so two concurrent re-parentings cannot
   each miss the other's edge; any depth, one statement per write set, inside the statement timeout.
   `base:company.parent` declares it once the form exists.
+
+**The `defineModel` path is retired** (owner, 2026-12-29), with no deprecation period, since nothing is published
+yet. The old `defineModel` path goes; the `logic/` folder build stays, because the upgrade fixture's old versions
+build with it and a schedule can name a function there. This replaces "the SDK still builds `defineModel`" under
+"Module authoring" and, for `defineModel`, the reasons the SDK's public entry keeps the lower-level forms (#400).
+Anything else old that nothing uses is deleted the same way, with the gates and documents kept in line.
 
 ### 4.1 Screen parts, load priority and client speed: design (2026-12-22, owner approved; built in its own pull requests)
 
@@ -7550,6 +7570,11 @@ insights read could later run on a replica under 12's rules, not now); circuit b
 calls keep the AI runtime's); saga and idempotency key (no new multi-step write; the delta write takes the
 existing `Idempotency-Key`); search index, object storage, Bloom filter, NoSQL, CAP, leader election (nothing here
 needs them); API gateway (the new route joins `zn-server` like every route).
+
+**Hover, staging and link counters** (owner, 2026-12-29). No read happens on hover anywhere. Staging a record
+starts on press (`pointerdown`) from the row data already held, with no read. A link counter's peek opens on click
+and shows the first few linked records plus "Search more", which opens the full list with its pager: never a hard
+cap.
 
 ### 4.2 View kinds: design (owner, 2026-12-24; built in its own pull requests)
 
@@ -9448,7 +9473,7 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
   every planned table, index, key and sequence name is checked against the installed ones.
 - **Planner shapes at scale (audit 3, 2026-12-05; planned).**
   - *Sequence ranges* (owner, Q1; `cells` brief): every identity sequence is created in its cell's range
-    (section 3 "Cells and id ranges").
+    (section 3 "Cells and id ranges"). Superseded for record ids by 7.1 (owner, 2026-12-29).
   - *`scale: "large"`* (owner, Q2; `partitions` brief): partitioning is opt-in. A model marked `scale:
     "large"` (stock moves, journal lines, order lines, messages) is created `PARTITION BY HASH
     (tenant_id)` with 16 partitions from its first migration; every other model stays one plain table.
@@ -9744,6 +9769,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     `=` condition of a rule every read of one of its roles carries: a first build gave every rule's and
     schedule's `=` condition one, and the measured write cost (above) narrowed it. `ZN-E376` stays reserved
     for what has no index yet: a list view's default filter or `order` once views are in the manifest (4.1).
+  - *Combined filter and sort indexes* (owner, 2026-12-29). The combined index of a filter and a sort is built only
+    for a list measured slow. It holds only the columns the measured query needs (no wide catch-all index), and each
+    one is justified by a measured plan and counted against its write cost.
   - *A view's grouping* (2026-12-27, #602; 4.2 part 3 "As built"): the plain terms a view's kind shows of its
     default grouping are declared paths (`Use::Grouping`, pointer `/views/<i>/group_by/<k>`), at most two: a
     board's columns and lanes (2), a timeline's rows (1), a grouped list's first two levels (2); a chart, a pivot
@@ -10880,9 +10908,8 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     still reports. The paths live in the tool (`tools/upgrade_gate.py paths`, which the `changes` step calls), and
     `check_repo` fails a Rust file outside them that builds framework migration steps (`DdlOp`, a migration list
     entry), so a new home for migrations cannot slip past the trigger. A failed or cancelled `changes` runs it
-    (fails safe, like `rust`). Until the owner adds `upgrade` to the required checks it is not one, so the merge
-    flow watches it by name: the build pull request names `upgrade` in CLAUDE.md's merge rule and in the
-    `merge-branch` skill, and nothing merges while it is red or pending.
+    (fails safe, like `rust`). It is a required check of `main` (owner, 2026-12-29), so nothing merges
+    while it is red or pending; a skipped run counts as passing.
   - *The workflow's shape.* The job keeps the public-repository rules `check_repo` enforces: `permissions: contents:
     read` only, every action (checkout, cache, upload and download artifact) pinned by SHA, no repository secret (the
     master key is generated in the job, the database is the job's own container), the workflow's existing `pull_request`
@@ -12754,6 +12781,17 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   Accepted for now: the counts are coarse, no row data or tenant id is exposed, and per-tenant ids would cost
   a counter row locked by every insert of a table (rule 17 and lock waits). Nothing may rely on ids being
   distinct across tenants, so the sequences stay free to change later; revisit with cells.
+- **Record ids are the framework's** (owner, 2026-12-29). Every table has one `id` that grows by one per record,
+  one counter per table shared by all tenants (nothing per server or per cell, no blocks). No path writes it
+  (create, write, import, bulk edit, API body): a body that sends one is refused (`ZN-H408`, a system column, on
+  create, `PATCH` and nested children; `ZN-H423` in write sets), and an id is never reused. Any later bulk, import
+  or MCP write path goes through the same check (`changes::read_at`, the write-set ops); the missing tests are
+  #917. Document numbers are separate per-tenant sequences (7.17) and never match the id. This supersedes, for record
+  ids, the planned
+  cell id ranges (section 3 "Cells and id ranges") and PV1a's in-memory id blocks (7.11) (owner, 2026-12-29): one id
+  counter per table, nothing per server or per cell, no blocks, and anything else for cells goes to the owner first
+  with measurements. The id columns are still `GENERATED BY DEFAULT AS IDENTITY`; `ALWAYS` (or a `CHECK`) waits for
+  #754.
 - **The control connection runs as the control role alone** (review 2026-12-19): a start, and every CLI
   command that opens the control connection, refuses `ZN_CONTROL_DATABASE_URL` unless it runs as
   `ZN_CONTROL_ROLE` itself, logged in as it, neither superuser nor `BYPASSRLS`, owning nothing and a member of
@@ -16790,7 +16828,8 @@ the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-c
   id, the model's stable id, the record's id, the field's stable key and the key version. The record's id is
   known before the insert: record ids come from per-process id blocks (section 4 "Round trips"), one statement
   per block and none per create, so binding it costs no round trip (rule 17). Today the write path still takes a
-  create's id from `RETURNING`, so the id blocks are built first, in their own pull request (PV1a, below). The
+  create's id from `RETURNING`, so the id blocks are built first, in their own pull request (PV1a, below). (The id
+  blocks are superseded for record ids by 7.1, owner, 2026-12-29; how the seal gets the id goes to the owner.) The
   attack the binding stops is copy and read: a database writer without the key (a leaked database credential, a
   tampered backup restored) copies a victim's sealed value into a record the attacker can read through the API,
   such as their own, and asks the server to read it; with the record's id bound, the open fails (`ZN-H691`)
@@ -17132,7 +17171,8 @@ contract (below).
   `ZN_RETENTION_PAGE` (1,000, 10 to 10,000), `ZN_RETENTION_RUN_S` (600, 10 to 86,400), `ZN_RETENTION_PAUSE_MS`
   (50, 0 to 60,000), `ZN_FIELD_KEY_CACHE` (10,000, 100 to 1,000,000), `ZN_FIELD_KEY_TTL_S` (60, 5 to 3,600),
   `ZN_FIELD_REKEY_PAGE` (1,000, 10 to 10,000), `ZN_ID_BLOCK` (1,000, 1 to 100,000; ids a process takes per block,
-  PV1a; its own code, `ZN-H696`). None caps data: each bounds a page, a run or memory, and the work
+  PV1a; its own code, `ZN-H696`; retired with PV1a, superseded for record ids by 7.1, owner, 2026-12-29). None caps
+  data: each bounds a page, a run or memory, and the work
   continues in the next one.
 - **Metrics** (rule 20; never a tenant or model label): `zn_privacy_requests_total{mode,result}`,
   `zn_privacy_records_total{action}` (anonymised, deleted, retained, blocked), `zn_privacy_page_seconds`,
@@ -17156,6 +17196,10 @@ any field (part 2). The upgrade test (routine) runs on each of these pull reques
 - PV0: the contract change alone: the manifest keys (`sensitive`, `lookup`, `erase`, `person`, `subject`,
   `retention`, `ai` on a personal field), the SDK types and builders, the registry and its erasure order, the
   `zn check` rules `ZN-E260`-`ZN-E269`. No storage, no route.
+- **PV1a is superseded** (owner, 2026-12-29; 7.1 "Record ids are the framework's"): no in-memory id blocks. One id
+  counter per table, nothing per server or per cell, no blocks, and anything else for cells goes to the owner first
+  with measurements. PV1 counted on knowing a record's id before its insert, so how it gets one goes to the owner
+  too, with measurements, before PV1 is built. The text below is kept as the superseded design.
 - PV1a: record ids from per-process id blocks (section 4 "Round trips"): a process takes `ZN_ID_BLOCK` ids of a
   model's sequence in one statement (`nextval` over `generate_series(1, ZN_ID_BLOCK)`; the id columns are already
   `GENERATED BY DEFAULT AS IDENTITY`, so an explicit id still inserts, and the application role already holds `USAGE`
@@ -18375,17 +18419,17 @@ restores nothing.
   with a receiver key drops the repeat (2.3), a mail may go twice.
 - **`zn maintain restored`** (the owner connection, which rule 19 allows `zn maintain`): bumps the restore epoch
   (section 3), so every consumer and client cache rebuilds; and moves every model's identity sequence forward by
-  `ZN_RESTORE_ID_GAP` ids within its cell's range (section 3 "Cells and id ranges"), so ids handed out after T, which
+  `ZN_RESTORE_ID_GAP` ids, so ids handed out after T, which
   mail, links and outside systems may hold, are not issued again for other records. Postgres restores each sequence to
   its value at T, so without the gap the next create would take an id an outside system already knows for a lost
-  record (a block of ids a process held, 7.11 PV1a, is dropped by the restart). The gap is a setting because the
+  record. The gap is a setting because the
   restore cannot know how many ids the lost timeline used: the guide says to set it above a model's creates between T
   and the failure, and the default is generous. It also ends every session through the session epoch (each
   credential's `auth_epoch` raised, 7.1 "zn-auth as built", in keyset pages per tenant), since a session a user or an
   administrator ended after T is live again in the restored rows. Then it replays the security revocation lines
-  (below) shipped after T. It also marks every numbered field of every tenant until an administrator confirms its
-  sequence (gapless draws refused, every series included, also one first drawn after T) and moves every fast
-  sequence counter forward (7.17 part 6, amended with 7.17, 2026-12-23). Audited (`restore.done`, the epoch, T and
+  (below) shipped after T. It neither holds a numbered field nor
+  moves a sequence counter: numbering continues from the restored data (7.17 part 6; owner, 2026-12-29). Audited
+  (`restore.done`, the epoch, T and
   the lines replayed).
 - **Security revocation lines.** After each run `zn maintain` writes one JSON line per security event since its
   last run and ships them off the host with the audit anchors, as the erasure lines are (7.11 "Backups"): an API
@@ -18416,7 +18460,7 @@ restores nothing.
   disk, not of data), `ZN_TRASH_PURGE_PAGE` (1,000, 10 to 10,000), `ZN_TRASH_PURGE_RUN_S` (600, 10 to 86,400),
   `ZN_TRASH_PURGE_PAUSE_MS` (50, 0 to 60,000), `ZN_TRASH_IDS` (1,000, 1 to 10,000: ids per restore or purge
   request), `ZN_TRASH_INLINE` (10,000, 100 to 1,000,000: rows a restore writes in the request before it becomes a
-  job), `ZN_RESTORE_ID_GAP` (10,000,000, 0 to 1,000,000,000; a cell's range per table is 2^40). None caps data:
+  job), `ZN_RESTORE_ID_GAP` (10,000,000, 0 to 1,000,000,000). None caps data:
   each bounds a page, a run or one request, and the work continues in the next one.
 - **Metrics** (rule 20; never a tenant or model label): `zn_trash_records_total{op}` (trashed, restored, purged),
   `zn_trash_batches_total{op}`, `zn_trash_restore_refused_total{reason}` (unique, parent, gone),
@@ -18625,8 +18669,10 @@ on the same events and run through the same job kinds and the same access path.
   recomputes, the constraints and `COMMIT`. So a write that fires a commit trigger takes the two-round-trip shape
   (`Db::open`, `Tx::send`, `Tx::finish`) that a write with logic already has, never a statement per record; a write
   that already had it pays no round trip more. A delete trigger reads before the delete in the first wave and its
-  ops and the delete go in the second. Creates run their commit triggers after the insert (ids come from id blocks,
-  7.11 PV1a), so the read sees defaults and computes. Trigger ops are applied in (model, id) order, like every lock
+  ops and the delete go in the second. Creates run their commit triggers after the insert, so the read sees defaults
+  and computes. (The id blocks of 7.11 PV1a are superseded for record ids by 7.1, owner, 2026-12-29: a new record's id
+  comes from its insert's `RETURNING`, so the trigger build settles the wave order and records any round trip it
+  adds.) Trigger ops are applied in (model, id) order, like every lock
   the write path takes (section 8 "Waves", *Locks*), so two writes firing triggers on overlapping rows queue rather
   than deadlock. A lock not granted within `ZN_DB_LOCK_TIMEOUT_MS` (`55P03`) answers `409 ZN-H454` with
   `Retry-After`, as any write does; a lost deadlock (`40P01`) and a serialization failure (`40001`) answer the same
@@ -20224,12 +20270,11 @@ time zone.
   and `UPDATE`, never `DELETE`: a series is never forgotten, so a counter can never restart under numbers already
   issued. `fillfactor 70`, so a hot row's updates stay HOT (no indexed column changes); SQ1 checks it with
   `pg_stat_user_tables`. A row is made by the first draw of its series. Rows grow with series (sequences times
-  scopes times periods), the admin list pages them by keyset (part 5). Restore marks live beside it in
-  `zn_sequence_hold` (part 6).
+  scopes times periods), the admin list pages them by keyset (part 5).
 - **One key builder.** The series key (the `scope` array and the `period` text) is built only in SQL, by one
   expression of `zn_sql::sequence` over typed values: the record's columns, or parameters bound with the scope
   fields' declared types. Every statement that names a series uses it: a gapless draw, a fast refill, the raise past
-  kept values, the administrator's raise and confirm, the hold probe. Rust never builds the `jsonb`, so a number, a
+  kept values, the administrator's raise. Rust never builds the `jsonb`, so a number, a
   text and an id always give the same key whichever path made the row; `spec/vectors/sequence.json` carries scope
   keys and period keys beside the formats.
 - **The draw comes after every lock that can wait on a drawing write.** A transaction that numbers records draws
@@ -20361,8 +20406,9 @@ time zone.
   the write path sends and composes.
 - **A fast draw comes from a block: 0 statements on a warm block.** Each process keeps, per (tenant, model, field,
   scope, period), a block of reserved numbers in memory and takes the next one while rendering the wave that
-  inserts, so the insert carries the number as a parameter and holds no counter lock at all (the same shape as 7.11
-  PV1a's id blocks). A key known before the transaction starts (a create's body after its defaults) that is cold or
+  inserts, so the insert carries the number as a parameter and holds no counter lock at all (the shape 7.11 PV1a's
+  superseded id blocks had). A key known before the transaction starts (a create's body after its defaults) that is
+  cold or
   exhausted is refilled on the write's own connection, before its `BEGIN`, by one autocommit statement, `next =
   next + n RETURNING`, `n` the larger of `ZN_SEQUENCE_BLOCK` (20; 1 to 1,000) and what the write needs, all cold
   keys of one write in one statement (1 statement and 1 round trip more). So a refill never holds a second
@@ -20374,7 +20420,7 @@ time zone.
   one key in one process are single-flight (concurrent creates wait for the one refill, bounded by the lane's
   connection wait). The cache holds at most `ZN_SEQUENCE_BLOCKS_CACHED` keys (4,096; 64 to 1,000,000), one tenant at
   most half of them (a fair share, rule 18), evicting the least recently used; an evicted block's numbers are
-  dropped (gaps, which `fast` allows), and a restart drops every block, as it drops id blocks. `zn check` refuses a
+  dropped (gaps, which `fast` allows), and a restart drops every block. `zn check` refuses a
   scope field with a compute for every sequence (`ZN-E433`, part 2), so the key of a warm block, picked before the
   statement runs, is the one the write stores. A block number can collide only with a value kept by an import or an
   explicit create after the block was reserved (part 4): on that `409 ZN-H416` from the numbered field's unique
@@ -20452,14 +20498,13 @@ time zone.
 **5. Administration: raise only, audited.**
 
 - **The right `sequence.manage`**, held by account-wide administrators only (7.9), like `automation.manage` and
-  `webhook.manage` (7.14, 7.15): it lets a person give explicit numbers (part 4), raise a counter and confirm a
-  sequence after a restore. A caller without it gets `403 ZN-H814`.
+  `webhook.manage` (7.14, 7.15): it lets a person give explicit numbers (part 4) and raise a counter. A caller without
+  it gets `403 ZN-H814`.
 - **Routes**, framework routes under `/api/v1/sequences`, each through the one access path and the tenant admission
   check (rule 19), each in `observe::ROUTES`: `GET /api/v1/sequences` lists the numbered fields the caller can see,
   with each one's declaration; `GET /api/v1/sequences/{model}/{field}/series` pages its series by keyset on `(scope,
   period)`, each with its `next` and `drawn_at` (a filter on scope values and period); `POST .../series/raise` with
-  `{scope, period, next, reason}` raises one series (made when absent); `POST
-  /api/v1/sequences/{model}/{field}/confirm` (part 6). The list shows each field's open restore mark. A sequence of a
+  `{scope, period, next, reason}` raises one series (made when absent). A sequence of a
   model the caller cannot read, of another tenant or not existing answers `404 ZN-H813`, the same body and statements.
 - **Raise only.** `next` must be above the counter's current value and within its maximum, and `reason` is 1 to 500
   characters (`422 ZN-H815`; the comparison is a verdict in the raise statement, `ZN-S352`, so a concurrent draw
@@ -20467,47 +20512,27 @@ time zone.
   the series (the trash included) could show a lower value is free, and a legal series must not reissue a number.
   A raise is how an administrator documents a gap, so its audit record carries the reason.
 - **Audit** (7.7, one `zn_audit_append` pipelined with the `COMMIT`): `sequence.raise` (model, field, scope, period,
-  from, to, reason), `sequence.confirm` (the field, the epoch, and each series raised with its from and to) and
+  from, to, reason) and
   `sequence.explicit` (model, field, the record ids and how many counters moved; one record per write, never one per
   row) when a create or an import page kept given numbers.
-- **AI** (rule 10). The two reading routes are `ai: auto`; raise and confirm are `ai: never` (a gap in a legal
-  series, or a decision after a restore, is a person's).
+- **AI** (rule 10). The two reading routes are `ai: auto`; raise is `ai: never` (a gap in a legal
+  series is a person's decision).
 
 **6. Held tenants, restores and the tenant purge.**
 
 - **Held and suspended tenants** (7.10) draw nothing, since no write of theirs is admitted; the admin routes answer
   like absence. A refill never runs for a refused tenant (it runs inside an admitted write).
-- **After a point-in-time restore** (7.13), Postgres brings every counter back to its value at T, with the records
-  of T: consistent with the data, but numbers drawn after T may already sit on documents outside the system (a sent
-  invoice). Worse, a series first drawn after T (a new company's, or the month that began after T) has no counter
-  row at all after the restore, so a hold on counter rows would miss it and its next draw would issue `start` again.
-  So the mark is per numbered field, not per series: `zn maintain restored`, in pages per tenant, writes one row of
-  `zn_sequence_hold (tenant_id, model, field, epoch, held_at, confirmed_at, confirmed_by)` (tenant-led primary key
-  `(tenant_id, model, field, epoch)`, FORCE RLS, the restore epoch of section 3; the application role may `SELECT`
-  and `UPDATE` the two confirm columns, never `INSERT` or `DELETE`, the rows being written by `zn maintain` on its
-  owner connection) for every numbered field of every tenant, and moves every existing `fast` counter forward by
-  `ZN_RESTORE_SEQUENCE_GAP` (1,000,000; 0 to 1,000,000,000), as it moves identity sequences by `ZN_RESTORE_ID_GAP`.
-  While a field's mark is unconfirmed: a draw from any series of a `gapless` field, existing or not yet made, is
-  refused (`409 ZN-H816`); a `fast` field keeps drawing, and a series of it made by a refill or a draw starts at
-  `start + ZN_RESTORE_SEQUENCE_GAP`, so a fast series first drawn after T does not reissue its first numbers either.
-  The probe reads the field's latest mark only: `ORDER BY epoch DESC LIMIT 1` on `(tenant_id, model, field)`, one
-  backward probe of the primary key, held when that row's `confirmed_at` is null (an older restore's mark never
-  matters once a newer one exists, and no partial index is needed), in the draw's own statement and in the refill
-  (0 statements more). The mark ends when an administrator confirms the sequence (`POST
-  /api/v1/sequences/{model}/{field}/confirm`, `ai: never`, audited), which sets `confirmed_at` and `confirmed_by` on
-  every unconfirmed row of the field, the latest included: with nothing, every series continues from its restored
-  counter; with a list of `{scope, period, next}`,
-  each one raised first like a raise (made when absent, so a series first drawn after T can be set past the last
-  number that left), in one transaction. Confirmation is per sequence, never per tenant at once, since each legal
-  series has its own last number. Reasons: silently reissuing a legal number for a different document is worse
-  than a short stop, and a fixed jump would put an unexplained gap into every legal series, while only a person
-  knows the last number that left. The guide says this, that an administrator confirms each sequence before people
-  work again, and that a gapless field with `assign: create` blocks every create of its model while held (a
-  quotation cannot even be saved), while one with `when` blocks only the step that draws (drafts are still saved
-  and edited): a reason to prefer `when` for legal series. The restore's output lists the held fields per tenant.
-- **Tenant purge and moves.** `zn_sequence_counter` and `zn_sequence_hold` are tenant tables, so 7.10's purge
-  deletes their rows with the rest (every tenant table is listed from the catalog), and a tenant move copies them
-  with the tenant's rows, so series and open marks continue on the new cell.
+- **After a point-in-time restore** (7.13; owner, 2026-12-29), there is no hold. Postgres brings every counter back
+  to its value at T together with the records of T, so numbering continues from the restored data, gapless and fast
+  alike, with no mark, no confirmation and no table of its own. `zn maintain restored` moves no sequence counter; it
+  still moves record id sequences by `ZN_RESTORE_ID_GAP` (7.13), since ids are never reused. Numbers drawn after T may
+  already sit on
+  documents outside the system (a sent invoice): the guide says so, an administrator may raise a counter (part 5),
+  and any legal check of those numbers is module work for an accounting module. Reason: the counter is one locked
+  row that comes back with the documents, and a hold would stop every create for a check the framework cannot make.
+- **Tenant purge and moves.** `zn_sequence_counter` is a tenant table, so 7.10's purge
+  deletes its rows with the rest (every tenant table is listed from the catalog), and a tenant move copies them
+  with the tenant's rows, so series continue on the new cell.
 
 **7. Budgets, limits, metrics, security, migrations.**
 
@@ -20523,11 +20548,11 @@ time zone.
   0, from a cold key known before `BEGIN` 1 statement and 1 round trip more whatever the number of keys, from a cold
   key known only inside the transaction the one draw statement (0 or 1 statement, 0 round trips); an import page 0
   or 1 statement more for gapless as above, at most 1 statement and 1 round trip more for fast; kept import values 0
-  more (the raise rides in the page's draw); the restore-mark probe 0 (in the draw and the refill). Routes: the list
-  and a series page 1 statement each; a raise and a confirm 1 round trip each (one wave with the audit append). The
+  more (the raise rides in the page's draw). Routes: the list
+  and a series page 1 statement each; a raise 1 round trip (one wave with the audit append). The
   build pull request may correct a count with its reason, as rule 17 allows.
 - **Limits** (rule 18; each a named setting whose range is checked at start, `ZN-H817`, with a test at the limit and
-  one past it): `ZN_SEQUENCE_BLOCK`, `ZN_SEQUENCE_BLOCKS_CACHED` with its tenant half and `ZN_RESTORE_SEQUENCE_GAP`
+  one past it): `ZN_SEQUENCE_BLOCK` and `ZN_SEQUENCE_BLOCKS_CACHED` with its tenant half
   above. Waits are the lanes' own `lock_timeout` and connection wait, never a new unbounded one. Declaration bounds
   live in the schema (a format of 64 characters, 4 scope fields, 8 `when` values, a width of 18), never per data. No
   data cap: every series numbers any count of records, the admin list pages, and a counter at its maximum (10^18 - 1,
@@ -20564,9 +20589,8 @@ time zone.
   update, in its version and change row; two tenants with the same scope values draw independent series from `start`;
   an import page that keeps `ORD-2612-0040` and draws two in that series gives 41 and 42 and leaves the counter at 43,
   and a kept number whose date parts name another period than its row's date is a dry-run row error (`ZN-H812`); after
-  a restore, a series first drawn after T (a company or month with no counter row at T) is refused like the others
-  until its sequence is confirmed, a confirm with `next` for it starts it there, and a fast series first made after
-  the restore starts at `start + ZN_RESTORE_SEQUENCE_GAP`; N parallel fast creates across two processes give N
+  a restore, every series, gapless or fast, continues from its restored counter; N parallel fast creates across two
+  processes give N
   distinct numbers, ascending per process; a counter raised while a process holds an older block still gives distinct
   numbers, and a block number that hits a value an import kept is retried once with a fresh block and succeeds; a fast
   refill with one writer connection in the pool completes (it runs on the write's own connection before `BEGIN`); a
@@ -20576,18 +20600,18 @@ time zone.
 - **Security tests** (rule 19), each route and path: a sequence of another tenant, of an unreadable model or
   unknown answers exactly like a missing one (`404 ZN-H813`, same body, same statements); a caller without
   `sequence.manage` is refused on the routes and on explicit values (`ZN-H814`, `ZN-H810`), and no AI path may
-  raise, confirm or give a number, the happy path asserted to succeed for an administrator; a held or suspended
+  raise or give a number, the happy path asserted to succeed for an administrator; a held or suspended
   tenant draws nothing and its routes answer like absence; a set number cannot be changed by update, action, revert
   or import, and a numbered record cannot change series; the block cache never hands one tenant's number to another
   (keys carry the tenant; a test with two tenants and one scope value). No secret passes through this design, so no
   canary is needed beyond the audit body holding no record value.
 - **Copies** (7.11 `REACH`). `zn_sequence_counter` holds scope values (record ids, enum keys, at most a scope
-  string) and counts, and `zn_sequence_hold` field names, epochs and a confirming user's id, never a personal value:
-  both join the list as `Excluded` with that reason; a `string` scope
+  string) and counts, never a personal value:
+  it joins the list as `Excluded` with that reason; a `string` scope
   field declared `personal` is refused (`ZN-E433`).
 - **Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval needed,
-  owner 2026-12-15): expand steps, R0: the new tenant-led table `zn_sequence_counter` with FORCE RLS (SQ1) and the new
-  tenant-led table `zn_sequence_hold` with FORCE RLS (SQ4). The unique index of each numbered field is a module plan
+  owner 2026-12-15): expand steps, R0: the new tenant-led table `zn_sequence_counter` with FORCE RLS (SQ1). The unique
+  index of each numbered field is a module plan
   step built concurrently (R0, a new index on a new column). Nothing contracts. The upgrade test (routine RO2) runs on
   each of these pull requests.
 
@@ -20903,7 +20927,8 @@ counts, the measured contention, the names of the functions and settings it adde
   answer into `Drawn`; `Tx::draw` still answers the records numbered. zn-server's `SequenceMeter` (in
   `records/sequence.rs`, read by the metrics source `Sequences`) counts `zn_sequence_draws_total{kind}` (`gapless`,
   `fast`) and `zn_sequence_refused_total{reason}`: `explicit` (`ZN-H810`), `immutable` (`ZN-H811`), `series`
-  (`ZN-H812`, the draw's three series rules included), `held` (`ZN-H816`, 0 until SQ4a answers it) and `exhausted`
+  (`ZN-H812`, the draw's three series rules included), `held` (`ZN-H816`, always 0: there is no hold after a restore,
+  7.17 part 6) and `exhausted`
   (`ZN-S351`), every label value always present, no tenant, model, field or series label. When: on the request
   routes `key::commit` keeps the draw's answer from its wave (`committed`, through `keep_at`) and counts it only once
   the wave carrying `COMMIT` returned, so a rolled-back or unknown commit counts nothing; an answer that does not
@@ -20911,7 +20936,7 @@ counts, the measured contention, the names of the functions and settings it adde
   for SQ2's spare. A schedule page counts its draw once `draw_now` sent it,
   before its job commits in zn-jobs (a job failing after its draw has counted numbers that rolled back: rare, and
   said in the help text). Refusals are counted by answer code at the sites that answer them (the update route's
-  parse, the update guard, the explicit check, the commit's draw, `draw_now`), so SQ4a's held answer and an SQ2
+  parse, the update guard, the explicit check, the commit's draw, `draw_now`), so an SQ2
   refill mapped through `draw_error` count with no new wiring; zn-install's shipped draws and refusals are not
   counted (no server process; its run report says them). Benches (rule 20): `zn-sql/sequence_draw` (the render of
   one confirm's draw), `zn-sql/sequence_draw_page` (a create of 1,000 records with a fast and a gapless field and 10
@@ -20987,9 +21012,8 @@ counts, the measured contention, the names of the functions and settings it adde
   `ZN_SEQUENCE_BLOCK`, `ZN_SEQUENCE_BLOCKS_CACHED`, `ZN-H817`, their tests. After SQ1.
 - SQ3: administration: the routes, `sequence.manage`, the raise with its verdict, the audit records, the AI flags,
   `ZN-H813`-`ZN-H815`. After SQ1.
-- SQ4: restores: `zn_sequence_hold` and its migration, `zn maintain restored` writing a mark per numbered field and
-  moving fast counters by `ZN_RESTORE_SEQUENCE_GAP`, the probe in the draw and the refill, the confirm route per
-  sequence, `ZN-H816`, the guide's lines. After SQ3 and 7.13's DP7.
+- SQ4: restores: the guide's lines on numbering after a restore. No hold and no counter move (owner, 2026-12-29).
+  After SQ3 and 7.13's DP7.
 
 **Section 12 concepts.** Apply: SQL transactions (a gapless number is drawn in the write's own transaction, after
 every lock that can wait on a drawing write, foreign key parents included, and commits or rolls back with it; the
@@ -21017,8 +21041,10 @@ records and the audit); a free-standing counter not bound to a field (`ctx.seque
 counter across a sandbox call; logic or a stored compute reading the number in the transaction that assigns it
 (only after-commit rules see it, 7.14's `after` phase: commit triggers and recomputes run before the draw, part 3);
 per-series high-water marks shipped off the host with the audit anchors (as the revocation lines of 7.13 are), so
-that confirming a sequence after a restore could prefill each series' `next` with the last number that left
-instead of asking an administrator for it (a follow-up once SQ4 is in use).
+that an accounting module could check the numbers that left after a restore point (module work, not core).
+
+**Record ids are not numbers** (owner, 2026-12-29). A sequence's number is never the record's id: ids follow 7.1
+"Record ids are the framework's", and numbers are per-tenant series.
 
 ### 7.18 Incoming webhooks: design (2026-12-23, lead under autopilot; built in its own pull requests)
 
@@ -25718,6 +25744,9 @@ if TP1's start cost asks for it; dynamic classes, loop filters and orders other 
 barcodes and charts (each a layout element with its own design); signed PDFs; scheduled reports (a schedule naming a
 report run later); a history of override versions beyond the audit record's hashes.
 
+**Confirmed by the owner** (2026-12-29): report layouts are written in our own template language, with Typst as the
+rendering engine. A Typst dependency is recorded in `DEPENDENCIES.md` when it lands.
+
 ### 7.25 Usage metering: design (2026-12-23, lead under autopilot; built in its own pull requests)
 
 An item of the owner's core additions (2026-12-20, item 5; issue #231): core counters per tenant for storage (rows,
@@ -26863,7 +26892,8 @@ and the install pool); monitoring (the run output and the statement meter, part 
 runs are one run's working set, not a cache); message queue (the job form waits for the frontend, part 7); pub/sub and
 stream processing (loads and generator runs write the change log like any write; its consumers are unchanged); load
 balancer, read replicas, sharding and consistent hashing (one CLI process writing one database; ids still come from each
-cell's range); circuit breaker, egress and object storage (no outbound call, no file); WebSockets, CDN, API gateway,
+table's one sequence, 7.1); circuit breaker, egress and object storage (no outbound call, no file); WebSockets, CDN,
+API gateway,
 search index, Bloom filter, NoSQL, saga and CAP (nothing here needs them).
 
 **Not now.** Demo records of a dependency's model (the owner model would have to opt in, as 5 "Shipped data" says);
@@ -27838,14 +27868,20 @@ measurement asks for one).
   (2026-12-24): Docker sometimes fails to bind the port ("failed programming external connectivity"), which
   turned a run red. The check that each member's library builds alone is its own job, `members`, beside `rust`
   (2026-12-24, measured review: it took 56 s on the rust job's critical path). It restores the rust job's cargo
-  cache and never saves it. It is not a required check until the owner adds it.
+  cache and never saves it. It is a required check of `main` (owner, 2026-12-29).
 - **Scheduled whole-system reviews, read-only and measured in turns** (owner, 2026-12-14). Agents building
   one feature at a time each see only their part, so problems between parts and slow drift from these rules
-  go unseen. A review of the whole system runs at least every two weeks and after every 15 merged PRs. Read-only
+  go unseen. Reviews run on a clock (owner, 2026-12-29): a read-only code review every 3 to 4 days and a measured
+  review once a week, alternating, plus an early review of one area only when a large feature lands in it. Read-only
   reviews are cheap and good at structure, security and rule drift, but they rank speed by reading, which is a
   guess; measured reviews turn guesses into numbers but cost compile time and database space and miss design
-  issues. So the two alternate, and a speed change needs numbers either way. The two numbers (two weeks, 15 PRs)
-  are defaults the owner can change. How it runs: CLAUDE.md, "Agents work as one team".
+  issues. So the two alternate, and a speed change needs numbers either way. The trigger on 15 merged pull
+  requests is dropped: at the merge rate it fired several times a day. P1 and P2 findings each get an issue; the
+  P3 findings of one review go into one batch issue with a checklist. How it runs: CLAUDE.md, "Agents work as one
+  team".
+- **Documents ride with their change** (owner, 2026-12-29). The status, status-detail and decisions lines that
+  describe a change are in that change's own pull request. A separate documents pull request is only for a review row
+  or a routine, and even those join the next pull request when one opens within the hour.
 - **Autopilot mode: the lead decides, the owner is asked only for genuine preferences** (owner, 2026-12-15).
   Reason: the owner is away while the lead works, and a question in the chat blocks it for hours. On 2026-12-15
   a permission prompt for a builder was declined by the autopilot's own dialog handler; the harness read it as
@@ -27926,7 +27962,7 @@ measurement asks for one).
     need's `result`. GitHub reports `skipped` for a skipped need, so a need passes when it is `success`, or when it is
     `skipped` and the `changes` job's output says docs-only; any other skipped need fails the check (for example a
     shard skipped because its own dependency failed). On a docs-only change every shard is skipped and the check is
-    green, so the five required checks still always report. The build PR adds two CI cases: a docs-only change
+    green, so every required check still reports. The build PR adds two CI cases: a docs-only change
     (every shard skipped, check green) and a failed dependency (a shard skipped, check red). Binaries move between jobs as an artifact through a pinned
     action, kept one day. *Limits*: each shard has its own `timeout-minutes` inside a job timeout that holds the
     checkout retry; the shard count stays far below the hosted runners' concurrency. *Measured*: the pull request's
@@ -27939,8 +27975,10 @@ measurement asks for one).
     does not run doctests (`cargo test --doc` stays). Recorded in section 10's table; adopted only through section
     10's rules (a release binary with its checksum pinned, as cargo-deny is, the 7-day cooldown, a row in
     `DEPENDENCIES.md`) when the shard measurements above ask for it.
-- **Lessons a script could catch** (RO6, #348; a draft list, 2026-12-28). A lesson that repeats becomes a gate
-  (CLAUDE.md "Routines"). These recorded lessons had no gate and a script could catch them. Each one that is
+- **Lessons a script could catch** (RO6, #348; a draft list, 2026-12-28). A repeated mistake becomes a gate only
+  when it did real damage (a broken or red main, a leaked secret, lost data or lost work, a wrong merge); otherwise
+  the lesson goes in the notes and memory, and the hook's shell parsing does not grow for agents' own command styles
+  (owner, 2026-12-29). These recorded lessons had no gate and a script could catch them. Each one that is
   built goes in `tools/guard.sh`, `tools/check_repo.py` or `tools/hooks/pre_bash.py` with a self-test, and moves
   to the RO6 row of `docs/status.md`. Lessons that need judgement (a design traced through the gates, a check of
   every caller of a refused route) stay with the reviews. All seven are built and moved out: a module's dist

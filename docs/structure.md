@@ -2180,11 +2180,13 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
     the shipped modules' check warnings); an entry whose file prints nothing in test code is stale.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
-  job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push
+  job-level `if` only, never workflow-level `paths:`, so the seven required checks always report. The required checks of
+  `main` are bound to GitHub Actions and include "upgrade test (RO2)" and "each member builds alone" (owner,
+  2026-12-29); strict and enforce_admins are off. A newer push
   cancels the older run of a pull request, never of `main`, where each commit is its own concurrency group, so
   every merge
   runs to the end and gets its verdict. `rust`, `members`, `perf` and `cargo-deny`
-  wait for `repo`. `members` ("each member builds alone", not a required check) runs beside `rust`: it restores the
+  wait for `repo`. `members` ("each member builds alone", a required check) runs beside `rust`: it restores the
   rust job's cargo cache, never saves it, and needs no Postgres or Node.
   Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only; before the
   cargo save (and on every run, so a pull request proves it) `cargo clean --workspace` drops the members' own
@@ -2360,8 +2362,7 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `check_repo.py` fails a Rust file outside `PATHS` that builds framework migration steps. Run it locally with two
   binaries and a checkout of the release before: `python3 tools/upgrade_gate.py gate --old-zn <bin> --new-zn <bin>
   --old-tree <dir> --work <dir> --pg-container znova-dev-postgres-1 --db-prefix zn_t_<name>` (drops and creates
-  `<prefix>_up` and `<prefix>_fresh`). Not a required check until the owner adds it: the merge flow watches it by
-  name.
+  `<prefix>_up` and `<prefix>_fresh`). It is a required check of `main` (owner, 2026-12-29).
 - `.githooks/pre-push` (routine RO6: pushing before clippy finished turned CI red twice): `cargo clippy
   --all-targets -- -D warnings` over the members the pushed commits change since they left `origin/main` (a
   file outside `crates/`, such as `docs/error-codes.md` or a spec example's `dist/`, counts for every member
