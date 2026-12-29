@@ -2634,28 +2634,33 @@ fn refit_rows(
 
 /// The writes an action's write set sends, for what is still to come after the op being written
 /// (#912): per model, the last op creating or deleting one of its rows and the last op writing
-/// each field. Built once per set; each question costs one look-up per trigger.
-#[derive(Debug, Default)]
-pub(crate) struct Coming {
-    last: HashMap<ModelRef, (Option<usize>, HashMap<String, usize>)>,
+/// each field. Built once per set; each question costs one look-up per trigger. Generic only so a
+/// unit test needs no registry.
+#[derive(Debug)]
+pub(crate) struct Coming<M = ModelRef> {
+    last: HashMap<M, (Option<usize>, HashMap<String, usize>)>,
     /// The first op still to come; `None` before the set's first write (nothing comes).
     from: Option<usize>,
 }
 
-impl Coming {
+impl<M> Default for Coming<M> {
+    fn default() -> Self {
+        Self {
+            last: HashMap::new(),
+            from: None,
+        }
+    }
+}
+
+impl<M: std::hash::Hash + Eq + Copy> Coming<M> {
     /// Op `op` creates or deletes rows of `model`.
-    pub fn rows(&mut self, op: usize, model: ModelRef) {
+    pub fn rows(&mut self, op: usize, model: M) {
         self.last.entry(model).or_default().0 = Some(op);
     }
 
     /// Op `op` writes `fields` of rows of `model`, and with them the columns every update sets
     /// (`version`, `updated_at`, `updated_by`), which computes may read too.
-    pub fn fields<'f>(
-        &mut self,
-        op: usize,
-        model: ModelRef,
-        fields: impl Iterator<Item = &'f String>,
-    ) {
+    pub fn fields<'f>(&mut self, op: usize, model: M, fields: impl Iterator<Item = &'f String>) {
         let (_, last) = self.last.entry(model).or_default();
         for f in fields {
             last.insert(f.clone(), op);
@@ -2667,7 +2672,7 @@ impl Coming {
 
     /// Whether an op from [`Coming::from`] on creates or deletes a row of `model` or writes one
     /// of `triggers` on it.
-    fn sets_off(&self, model: ModelRef, triggers: &BTreeSet<String>) -> bool {
+    fn sets_off(&self, model: M, triggers: &BTreeSet<String>) -> bool {
         let (Some(from), Some((rows, fields))) = (self.from, self.last.get(&model)) else {
             return false;
         };
@@ -3214,5 +3219,40 @@ mod tests {
         let other = id("demo_tag");
         assert!(super::reads_any(&term, &[&other]));
         assert!(super::reads_any(&Cond::Not(Box::new(term)), &[&own]));
+    }
+
+    /// What is still to come after an op: a create or delete of a model's rows sets off any watch
+    /// of it, an update only a watch of a field it writes (or of the columns every update sets),
+    /// and nothing before the first write or once the ops are past.
+    #[test]
+    fn what_comes_after_an_op_sets_off_only_the_watches_it_reaches() {
+        let mut coming: super::Coming<u8> = super::Coming::default();
+        let fields = |f: &[&str]| f.iter().map(|&f| f.to_owned()).collect::<Vec<_>>();
+        let triggers = |t: &[&str]| {
+            t.iter()
+                .map(|&t| t.to_owned())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        coming.fields(0, 1, fields(&["currency"]).iter());
+        coming.fields(1, 2, fields(&["price"]).iter());
+        coming.rows(2, 3);
+        // Nothing comes before the set's first write is placed.
+        assert!(!coming.sets_off(2, &triggers(&["price"])));
+        coming.from = Some(1);
+        assert!(coming.sets_off(2, &triggers(&["price", "quantity"])));
+        assert!(!coming.sets_off(2, &triggers(&["quantity"])));
+        assert!(coming.sets_off(2, &triggers(&["updated_at"])));
+        assert!(coming.sets_off(3, &triggers(&["anything"])));
+        assert!(
+            !coming.sets_off(1, &triggers(&["currency"])),
+            "op 0 is written"
+        );
+        assert!(
+            !coming.sets_off(4, &triggers(&["price"])),
+            "no op on model 4"
+        );
+        coming.from = Some(3);
+        assert!(!coming.sets_off(2, &triggers(&["price"])));
+        assert!(!coming.sets_off(3, &triggers(&["anything"])));
     }
 }

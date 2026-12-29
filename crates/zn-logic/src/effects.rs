@@ -520,7 +520,12 @@ impl<'a> Effects<'a> {
                     match self.recompute(model, group, &live).await {
                         Ok(changed) => {
                             pages.done();
-                            self.refits.written(model, &group.fields, &changed);
+                            let columns: Vec<&Ident> = group
+                                .fields
+                                .iter()
+                                .filter_map(|f| model.field(f).and_then(|f| f.column()))
+                                .collect();
+                            self.refits.written(m, &columns, &changed);
                             let fields = group.fields.iter().cloned().collect();
                             self.note(m, &changed, &Change::Fields(fields)).await?;
                         }
@@ -1504,27 +1509,24 @@ struct Pending {
     rows: BTreeMap<i64, (Option<Value>, BTreeSet<Ident>)>,
 }
 
-/// Every deferred re-fit of a write, by model and currency column.
-#[derive(Debug, Default)]
-struct Refits(BTreeMap<(ModelRef, Ident), Pending>);
+/// Every deferred re-fit of a write, by model and currency column (generic only so a unit test
+/// needs no registry).
+#[derive(Debug)]
+struct Refits<O = ModelRef>(BTreeMap<(O, Ident), Pending>);
 
-impl Refits {
+impl<O: Ord + Copy> Refits<O> {
     fn new() -> Self {
-        Self::default()
+        Self(BTreeMap::new())
     }
 
-    /// The recompute wrote `fields` of `model` on `ids`: their new values went through the fit, so
-    /// those columns of those rows have nothing left to re-fit.
-    fn written(&mut self, model: &Model, fields: &[String], ids: &[i64]) {
+    /// The recompute wrote `columns` of `model` on `ids`: their new values went through the fit,
+    /// so those columns of those rows have nothing left to re-fit.
+    fn written(&mut self, model: O, columns: &[&Ident], ids: &[i64]) {
         if self.0.is_empty() {
             return;
         }
-        let columns: Vec<&Ident> = fields
-            .iter()
-            .filter_map(|f| model.field(f).and_then(|f| f.column()))
-            .collect();
         for ((m, _), pending) in &mut self.0 {
-            if *m != model.handle() {
+            if *m != model {
                 continue;
             }
             for id in ids {
@@ -1534,6 +1536,57 @@ impl Refits {
             }
             pending.rows.retain(|_, (_, left)| !left.is_empty());
         }
+    }
+
+    /// [`Effects::refit`] on the waiting re-fits.
+    fn add(&mut self, model: O, currency: &Ident, rows: &[(i64, Option<Value>)], fits: &[Fit]) {
+        let key = (model, currency.clone());
+        if fits.is_empty() {
+            if let Some(pending) = self.0.get_mut(&key) {
+                for (id, value) in rows {
+                    if let Some((v, _)) = pending.rows.get_mut(id) {
+                        v.clone_from(value);
+                    }
+                }
+            }
+            return;
+        }
+        let pending = self.0.entry(key).or_default();
+        for fit in fits {
+            if !pending.fits.iter().any(|f| f.column == fit.column) {
+                pending.fits.push(fit.clone());
+            }
+        }
+        for (id, value) in rows {
+            let (v, left) = pending.rows.entry(*id).or_default();
+            v.clone_from(value);
+            left.extend(fits.iter().map(|f| f.column.clone()));
+        }
+    }
+
+    /// Takes every waiting re-fit: per model and currency column with a row left, the fits of the
+    /// columns some row still waits for, and each such row with its currency as one-value row.
+    fn take(&mut self) -> Vec<(O, Ident, Vec<Fit>, Vec<(i64, Vec<Option<Value>>)>)> {
+        let mut out = Vec::new();
+        for ((m, currency), pending) in std::mem::take(&mut self.0) {
+            if pending.rows.is_empty() {
+                continue;
+            }
+            let left: BTreeSet<&Ident> = pending.rows.values().flat_map(|(_, l)| l).collect();
+            let fits: Vec<Fit> = pending
+                .fits
+                .iter()
+                .filter(|f| left.contains(&f.column))
+                .cloned()
+                .collect();
+            let rows = pending
+                .rows
+                .into_iter()
+                .map(|(id, (value, _))| (id, vec![value]))
+                .collect();
+            out.push((m, currency, fits, rows));
+        }
+        out
     }
 }
 
@@ -1618,28 +1671,7 @@ impl Effects<'_> {
         rows: &[(i64, Option<Value>)],
         fits: &[Fit],
     ) {
-        let key = (model, currency.clone());
-        if fits.is_empty() {
-            if let Some(pending) = self.refits.0.get_mut(&key) {
-                for (id, value) in rows {
-                    if let Some((v, _)) = pending.rows.get_mut(id) {
-                        v.clone_from(value);
-                    }
-                }
-            }
-            return;
-        }
-        let pending = self.refits.0.entry(key).or_default();
-        for fit in fits {
-            if !pending.fits.iter().any(|f| f.column == fit.column) {
-                pending.fits.push(fit.clone());
-            }
-        }
-        for (id, value) in rows {
-            let (v, left) = pending.rows.entry(*id).or_default();
-            v.clone_from(value);
-            left.extend(fits.iter().map(|f| f.column.clone()));
-        }
+        self.refits.add(model, currency, rows, fits);
     }
 
     /// The re-fits no recompute settled: per model and currency column, one statement per settle
@@ -1647,23 +1679,8 @@ impl Effects<'_> {
     /// write left and re-fits its money columns to it (`zn_money_fit`, the same check the switch's
     /// own statement makes). Nothing is sent when no row waits.
     async fn refit_left(&mut self) -> Result<(), LogicFault> {
-        for ((m, currency), pending) in std::mem::take(&mut self.refits.0) {
-            if pending.rows.is_empty() {
-                continue;
-            }
+        for (m, currency, money, rows) in self.refits.take() {
             let model = model_of(self.registry, m)?;
-            let left: BTreeSet<&Ident> = pending.rows.values().flat_map(|(_, l)| l).collect();
-            let money: Vec<Fit> = pending
-                .fits
-                .iter()
-                .filter(|f| left.contains(&f.column))
-                .cloned()
-                .collect();
-            let rows: Vec<(i64, Vec<Option<Value>>)> = pending
-                .rows
-                .into_iter()
-                .map(|(id, (value, _))| (id, vec![value]))
-                .collect();
             let page = usize::try_from(self.page).unwrap_or(usize::MAX).max(1);
             for chunk in rows.chunks(page) {
                 self.tx
@@ -2159,5 +2176,101 @@ mod tests {
                 pages: 4
             }
         );
+    }
+
+    fn id(name: &str) -> Ident {
+        Ident::new(name).unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    fn fit(column: &str, at: u16) -> Fit {
+        Fit {
+            column: id(column),
+            currency: id("currency"),
+            table: zn_sql::query::CurrencyTable {
+                table: id("base_currency"),
+                decimals: id("decimals"),
+            },
+            at,
+        }
+    }
+
+    /// `(model, currency, fitted columns, rows)` of what [`Refits::take`] answers.
+    type Taken = (u8, String, Vec<String>, Vec<(i64, Vec<Option<Value>>)>);
+
+    fn taken(refits: &mut Refits<u8>) -> Vec<Taken> {
+        refits
+            .take()
+            .into_iter()
+            .map(|(m, c, fits, rows)| {
+                let fits = fits.iter().map(|f| f.column.as_str().to_owned()).collect();
+                (m, c.as_str().to_owned(), fits, rows)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_refit_a_recompute_writes_is_settled_and_the_rest_waits_for_the_end() {
+        let mut refits: Refits<u8> = Refits::new();
+        let currency = id("currency");
+        let (total, fee) = (fit("total", 3), fit("fee", 4));
+        let yen = Some(Value::Int(7));
+        // Rows 1 and 2 wait for `total` and `fee`, row 3 of another model for `total`.
+        refits.add(
+            1,
+            &currency,
+            &[(1, yen.clone()), (2, yen.clone())],
+            &[total.clone(), fee.clone()],
+        );
+        refits.add(2, &currency, &[(3, yen.clone())], &[total.clone()]);
+        // A later switch with nothing deferred moves a waiting row's currency, adds no row.
+        refits.add(
+            1,
+            &currency,
+            &[(2, Some(Value::Int(8))), (9, yen.clone())],
+            &[],
+        );
+        // The recompute wrote `total` of rows 1 and 3 on model 1 (3 is not waiting there), and
+        // `fee` of row 1: row 1 has nothing left, row 2 still waits for both.
+        refits.written(1, &[&total.column], &[1, 3]);
+        refits.written(1, &[&fee.column], &[1]);
+        assert_eq!(
+            taken(&mut refits),
+            [
+                (
+                    1,
+                    "currency".into(),
+                    vec!["total".into(), "fee".into()],
+                    vec![(2, vec![Some(Value::Int(8))])]
+                ),
+                (
+                    2,
+                    "currency".into(),
+                    vec!["total".into()],
+                    vec![(3, vec![yen.clone()])]
+                ),
+            ]
+        );
+        assert_eq!(taken(&mut refits), [], "taken once");
+        // A model whose every row a recompute settled sends nothing, and only the columns some row
+        // still waits for are re-fitted.
+        refits.add(1, &currency, &[(1, yen.clone())], &[total.clone()]);
+        refits.add(1, &currency, &[(2, yen.clone())], &[fee.clone()]);
+        refits.written(1, &[&total.column], &[1]);
+        assert_eq!(
+            taken(&mut refits),
+            [(
+                1,
+                "currency".into(),
+                vec!["fee".into()],
+                vec![(2, vec![yen.clone()])]
+            )]
+        );
+        refits.add(1, &currency, &[(1, yen.clone())], &[total.clone()]);
+        refits.written(1, &[&total.column], &[1]);
+        assert_eq!(taken(&mut refits), []);
+        // Nothing waiting: a write changes nothing, a move adds nothing.
+        refits.written(1, &[&total.column], &[1]);
+        refits.add(1, &currency, &[(1, yen)], &[]);
+        assert_eq!(taken(&mut refits), []);
     }
 }

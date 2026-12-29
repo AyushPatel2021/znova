@@ -22772,8 +22772,9 @@ statement meters); none raises a route's budget.
   keeps only the key's hash (`zn_tenant_sync.sync_sha256`), and a run deletes it before it moves the tenant, so
   telling a tenant that already ran the step from one that did not needs a new column or table (a framework
   migration), which a step due to be removed (#876) does not justify while no tenant holds real data. Its cost, per
-  data-half run, per tenant and per model holding money: one statement and three round trips per page of
-  `ZN_INSTALL_PAGE_ROWS` rows (the opening with its bounds, the page, the commit), each page reading and locking its
+  data-half run, per tenant and per model holding money: one page statement per page of `ZN_INSTALL_PAGE_ROWS` rows,
+  in its own transaction of four statements in three round trips (the opening with its lock wait and statement
+  bound, the page, the commit; the budget test asserts both counts), each page reading and locking its
   rows (`FOR NO KEY UPDATE`) for that page's transaction only; nothing for a registry without money. A data half runs
   only when the tenant's sync key moves (a framework upgrade, a module or shipped-data change), so a steady
   installation pays nothing. A busy row: its page waits the page lock wait (`ZN_INSTALL_PAGE_LOCK_MS`) and is tried
