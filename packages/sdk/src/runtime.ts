@@ -123,3 +123,21 @@ export function always(): { readonly and: readonly never[] } {
 export function never(): { readonly or: readonly never[] } {
   return NEVER;
 }
+
+// ── Entries resolved once | #950 ──
+
+/**
+ * The entry `name` of `section` in the model file of `id`, holding the function `call` (`get`, `test`, `batch`,
+ * `run`). The glue resolves each entry once, at the bundle's top level (`glue.ts`), so a file that keeps a
+ * definition other than the one the build recorded fails the bundle's one evaluation (ZN-M040 at build, a load
+ * error at run time) instead of the first record that reaches the entry.
+ */
+export function entry(id: string, section: string, name: string, call: string): Readonly<Record<string, unknown>> {
+  const kept: Readonly<Record<string, unknown>> = definition(id);
+  const list = hasOwn(kept, section) ? kept[section] : undefined;
+  const found = typeof list === "object" && list !== null && hasOwn(list, name) ? (list as Readonly<Record<string, unknown>>)[name] : undefined;
+  if (typeof found !== "object" || found === null || !hasOwn(found, call) || typeof (found as Readonly<Record<string, unknown>>)[call] !== "function") {
+    throw new ErrorOf(`the model file of ${id} keeps no ${section}.${name} with a function ${call}, though the build recorded one: a definition must come out the same each time its file runs`);
+  }
+  return found as Readonly<Record<string, unknown>>;
+}

@@ -4,10 +4,14 @@
 // what it reads, resolved against the compiled manifests the module can see.
 //
 //   const __znS = __znRecords.frozenJson("[{\"lines\":{\"k\":\"children\",\"s\":{\"amount\":{\"k\":\"decimal\"}}}},{\"k\":\"money\"}]");
+//   const __znE0 = __znRuntime.entry("sales:order", "computes", "total", "get");
 //   export function sales$order$compute$total(batch, params) {
-//     const e = __znRuntime.definition("sales:order").computes.total;
-//     return __znRecords.compute((r) => e.get(r), "total", __znS[1], __znS[0], batch);
+//     return __znRecords.compute((r) => __znE0.get(r), "total", __znS[1], __znS[0], batch);
 //   }
+//
+// Each entry is resolved once, at the bundle's top level, after every model file ran (#950): a file that keeps
+// a definition other than the one the build recorded fails the bundle's one evaluation, which the build makes
+// with the same lines (`glueStandIn`, ZN-M040), never the first record that reaches the entry at run time.
 //
 // The text is built here from checked data only (names matched against the grammars, everything else
 // through JSON.stringify), so module code never shapes what the glue does. Module code shares the
@@ -132,18 +136,18 @@ export function glue(manifest: ManifestJson, behaviour: BehaviourJson, visible: 
     return data.length - 1;
   };
   const fns: string[] = [];
-  for (const entry of behaviour.entries) {
+  for (const [index, entry] of behaviour.entries.entries()) {
     const fn = functionName(entry);
     const model = JSON.stringify(entry.model);
     const name = JSON.stringify(entry.name);
     const what = `${SECTION[entry.kind]}.${entry.name} of ${entry.model}`;
-    const def = `__znRuntime.definition(${model})[${JSON.stringify(SECTION[entry.kind])}][${name}]`;
+    const e = entryName(index);
     switch (entry.kind) {
       case "compute": {
         const out = at(colOf(field(visible, entry.model, entry.name, what)));
         const shape = shapeOf(visible, entry.model, entry.uses, what);
         const [s, a] = [at(shape), at(absentFrom(visible, entry.model, shape))];
-        fns.push(`export function ${fn}(batch) {\n  const e = ${def};\n  return __znRecords.compute((r) => e.get(r), ${name}, __znS[${out}], __znS[${s}], batch, __znS[${a}]);\n}`);
+        fns.push(`export function ${fn}(batch) {\n  return __znRecords.compute((r) => ${e}.get(r), ${name}, __znS[${out}], __znS[${s}], batch, __znS[${a}]);\n}`);
         break;
       }
       case "formula": {
@@ -159,7 +163,7 @@ export function glue(manifest: ManifestJson, behaviour: BehaviourJson, visible: 
       }
       case "default": {
         const out = at(colOf(field(visible, entry.model, entry.name, what)));
-        fns.push(`export function ${fn}(batch, params) {\n  const e = ${def};\n  return __znRecords.defaults((c) => e.get(c), ${name}, __znS[${out}], batch, params);\n}`);
+        fns.push(`export function ${fn}(batch, params) {\n  return __znRecords.defaults((c) => ${e}.get(c), ${name}, __znS[${out}], batch, params);\n}`);
         break;
       }
       case "check": {
@@ -167,39 +171,40 @@ export function glue(manifest: ManifestJson, behaviour: BehaviourJson, visible: 
         const [s, a] = [at(shape), at(absentFrom(visible, entry.model, shape))];
         const text = JSON.stringify(message(manifest, entry.model, entry.name));
         const pointer = entry.field === undefined ? "undefined" : JSON.stringify(entry.field);
-        const call = entry.batch ? `__znRecords.checkBatch((rs, c) => e.batch(rs, c)` : `__znRecords.check((r, c) => e.test(r, c)`;
-        fns.push(`export function ${fn}(batch, params) {\n  const e = ${def};\n  return ${call}, ${text}, ${pointer}, __znS[${s}], batch, params, __znS[${a}]);\n}`);
+        const call = entry.batch ? `__znRecords.checkBatch((rs, c) => ${e}.batch(rs, c)` : `__znRecords.check((r, c) => ${e}.test(r, c)`;
+        fns.push(`export function ${fn}(batch, params) {\n  return ${call}, ${text}, ${pointer}, __znS[${s}], batch, params, __znS[${a}]);\n}`);
         break;
       }
       case "action": {
         const reads = at(shapeOf(visible, entry.model, entry.uses, what));
         const fields = at(writable(visible, entry.model));
-        const run = entry.batch ? "(rs, c) => e.batch(rs, c)" : "(r, c) => e.run(r, c)";
+        const run = entry.batch ? `(rs, c) => ${e}.batch(rs, c)` : `(r, c) => ${e}.run(r, c)`;
         const writes = entry.writes === undefined ? (entry.sends === undefined ? "" : ", undefined") : `, __znS[${at(entry.writes)}]`;
         const sends = entry.sends === undefined ? "" : `, __znS[${at(entry.sends)}]`;
-        fns.push(`export function ${fn}(batch, params) {\n  const e = ${def};\n  return __znRecords.action(${run}, ${String(entry.batch)}, ${model}, __znS[${reads}], __znS[${fields}], batch, params${writes}${sends});\n}`);
+        fns.push(`export function ${fn}(batch, params) {\n  return __znRecords.action(${run}, ${String(entry.batch)}, ${model}, __znS[${reads}], __znS[${fields}], batch, params${writes}${sends});\n}`);
         break;
       }
       case "suggest": {
         const shape = shapeOf(visible, entry.model, entry.uses, what);
         const [s, a] = [at(shape), at(absentFrom(visible, entry.model, shape))];
-        fns.push(`export function ${fn}(batch) {\n  const e = ${def};\n  return __znRecords.suggest((r) => e.get(r), __znS[${s}], batch, __znS[${a}]);\n}`);
+        fns.push(`export function ${fn}(batch) {\n  return __znRecords.suggest((r) => ${e}.get(r), __znS[${s}], batch, __znS[${a}]);\n}`);
         break;
       }
     }
   }
-  return `const __znS = __znRecords.frozenJson(${JSON.stringify(JSON.stringify(data))});\n${fns.join("\n")}\n`;
+  return `const __znS = __znRecords.frozenJson(${JSON.stringify(JSON.stringify(data))});\n${resolved(behaviour.entries)}${fns.join("\n")}\n`;
 }
 
 
 /**
  * The glue's exported names with empty bodies that name the same holders, so the evaluated bundle has
- * the real glue's exports and preludes; `glue.ts` writes the bodies in the parent.
+ * the real glue's exports and preludes; `glue.ts` writes the bodies in the parent. Its entries are resolved
+ * with the real glue's lines, so the build's one evaluation of the bundle refuses what a run would (#950).
  */
 export function glueStandIn(entries: readonly EntryJson[]): string {
   if (entries.length === 0) return "";
   const fns = entries.map((e) => `export function ${functionName(e)}() { return ${e.kind === "formula" ? "__znDecimal" : "__znRecords"}; }`);
-  return `const __znS = [];\n${fns.join("\n")}\n`;
+  return `const __znS = [];\n${resolved(entries)}${fns.join("\n")}\n`;
 }
 
 /** The fields of `model` the module sees that `shape` leaves out: reading one in a record throws ZN-M052. */
@@ -276,4 +281,37 @@ export function withCurrencyDepends(manifest: ManifestJson, depends: readonly Ma
 export function hasCurrencyCuts(manifest: ManifestJson): boolean {
   const cuts = (fields: readonly FieldJson[]): boolean => fields.some((f) => f.compute?.formula !== undefined && hasCurrencyCut(f.compute.formula));
   return (manifest.models ?? []).some((m) => cuts(m.fields)) || (manifest.extensions ?? []).some((e) => cuts(e.fields));
+}
+
+// ── Entries resolved once | #950 ──
+
+/** The function of each entry kind the glue calls: a check's and an action's depend on `batch`. */
+function callOf(entry: EntryJson): string | undefined {
+  switch (entry.kind) {
+    case "formula":
+      return undefined;
+    case "check":
+      return entry.batch ? "batch" : "test";
+    case "action":
+      return entry.batch ? "batch" : "run";
+    default:
+      return "get";
+  }
+}
+
+/** The bundle binding of the entry at `index` of the behaviour; module code names nothing starting with `__zn` (ZN-M135). */
+function entryName(index: number): string {
+  return `__znE${String(index)}`;
+}
+
+/** One top-level line per entry the glue calls into (a formula calls none), resolving it once (`runtime.ts` `entry`). */
+function resolved(entries: readonly EntryJson[]): string {
+  let out = "";
+  for (const [index, entry] of entries.entries()) {
+    const call = callOf(entry);
+    if (call === undefined) continue;
+    const args = [entry.model, SECTION[entry.kind], entry.name, call].map((a) => JSON.stringify(a)).join(", ");
+    out += `const ${entryName(index)} = __znRuntime.entry(${args});\n`;
+  }
+  return out;
 }

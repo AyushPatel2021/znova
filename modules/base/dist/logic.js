@@ -544,7 +544,25 @@ const NEVER = harden({ or: []            });
        function never()                                    {
   return NEVER;
 }
-return __znHardener()({ BUNDLED, always, definition, extend, f, me, model, never, today });
+
+
+
+
+
+
+
+
+
+       function entry(id        , section        , name        , call        )                                    {
+  const kept                                    = definition(id);
+  const list = hasOwn(kept, section) ? kept[section] : undefined;
+  const found = typeof list === "object" && list !== null && hasOwn(list, name) ? (list                                     )[name] : undefined;
+  if (typeof found !== "object" || found === null || !hasOwn(found, call) || typeof (found                                     )[call] !== "function") {
+    throw new ErrorOf(`the model file of ${id} keeps no ${section}.${name} with a function ${call}, though the build recorded one: a definition must come out the same each time its file runs`);
+  }
+  return found                                     ;
+}
+return __znHardener()({ BUNDLED, always, definition, entry, extend, f, me, model, never, today });
 })();
 const { f, model } = __znRuntime;
 const __znRecords = (() => {
@@ -2808,55 +2826,55 @@ export const UserPreference = model("base:user_preference", {
   },
 });
 const __znS = __znRecords.frozenJson("[{\"color\":{\"k\":\"string\"}},[\"accent\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"],{\"accent\":{\"k\":\"string\"}},[\"color\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"],{\"code\":{\"k\":\"string\"}},[\"currency\",\"name\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"code\",\"name\",\"symbol\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"direction\",\"name\"],{\"k\":\"ref\"},{\"base\":{\"k\":\"bool\"},\"category\":{\"k\":\"ref\",\"a\":[\"name\"]},\"factor\":{\"k\":\"decimal\"}},[\"active\",\"base_of\",\"decimals\",\"name\",\"symbol\"],{\"factor\":{\"k\":\"decimal\"}},[\"active\",\"base\",\"base_of\",\"category\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"base\",\"base_of\",\"category\",\"factor\",\"name\",\"symbol\"],{\"company\":{\"k\":\"ref\",\"a\":[\"accent\",\"color\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"]},\"companies\":{\"k\":\"ref_many\",\"a\":[\"accent\",\"color\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"]}},[\"active\",\"login\",\"name\",\"roles\",\"tz\"],{\"login\":{\"k\":\"string\"}},[\"active\",\"companies\",\"company\",\"name\",\"roles\",\"tz\"],{\"k\":\"ref\"},{\"panes\":{\"k\":\"json\"}},[\"dock\",\"language\",\"user\",\"widgets\",\"windows\"]]");
+const __znE0 = __znRuntime.entry("base:company", "checks", "color_format", "test");
+const __znE1 = __znRuntime.entry("base:company", "checks", "accent_format", "test");
+const __znE2 = __znRuntime.entry("base:country", "checks", "code_format", "test");
+const __znE3 = __znRuntime.entry("base:currency", "checks", "code_format", "test");
+const __znE4 = __znRuntime.entry("base:currency", "checks", "decimals_range", "test");
+const __znE5 = __znRuntime.entry("base:language", "checks", "code_format", "test");
+const __znE6 = __znRuntime.entry("base:unit", "computes", "base_of", "get");
+const __znE7 = __znRuntime.entry("base:unit", "checks", "factor_positive", "test");
+const __znE8 = __znRuntime.entry("base:unit", "checks", "decimals_range", "test");
+const __znE9 = __znRuntime.entry("base:user", "checks", "company_allowed", "test");
+const __znE10 = __znRuntime.entry("base:user", "checks", "login_sign_in_form", "test");
+const __znE11 = __znRuntime.entry("base:user_preference", "defaults", "user", "get");
+const __znE12 = __znRuntime.entry("base:user_preference", "checks", "panes_layout", "test");
 export function base$company$check$color_format(batch, params) {
-  const e = __znRuntime.definition("base:company")["checks"]["color_format"];
-  return __znRecords.check((r, c) => e.test(r, c), "The brand colour is a hex colour such as #1f4e79", "color", __znS[0], batch, params, __znS[1]);
+  return __znRecords.check((r, c) => __znE0.test(r, c), "The brand colour is a hex colour such as #1f4e79", "color", __znS[0], batch, params, __znS[1]);
 }
 export function base$company$check$accent_format(batch, params) {
-  const e = __znRuntime.definition("base:company")["checks"]["accent_format"];
-  return __znRecords.check((r, c) => e.test(r, c), "The accent colour is a hex colour such as #c55a11", "accent", __znS[2], batch, params, __znS[3]);
+  return __znRecords.check((r, c) => __znE1.test(r, c), "The accent colour is a hex colour such as #c55a11", "accent", __znS[2], batch, params, __znS[3]);
 }
 export function base$country$check$code_format(batch, params) {
-  const e = __znRuntime.definition("base:country")["checks"]["code_format"];
-  return __znRecords.check((r, c) => e.test(r, c), "The ISO code is two capital letters", "code", __znS[4], batch, params, __znS[5]);
+  return __znRecords.check((r, c) => __znE2.test(r, c), "The ISO code is two capital letters", "code", __znS[4], batch, params, __znS[5]);
 }
 export function base$currency$check$code_format(batch, params) {
-  const e = __znRuntime.definition("base:currency")["checks"]["code_format"];
-  return __znRecords.check((r, c) => e.test(r, c), "The ISO code is three capital letters", "code", __znS[6], batch, params, __znS[7]);
+  return __znRecords.check((r, c) => __znE3.test(r, c), "The ISO code is three capital letters", "code", __znS[6], batch, params, __znS[7]);
 }
 export function base$currency$check$decimals_range(batch, params) {
-  const e = __znRuntime.definition("base:currency")["checks"]["decimals_range"];
-  return __znRecords.check((r, c) => e.test(r, c), "Decimals are from 0 to 6", "decimals", __znS[8], batch, params, __znS[9]);
+  return __znRecords.check((r, c) => __znE4.test(r, c), "Decimals are from 0 to 6", "decimals", __znS[8], batch, params, __znS[9]);
 }
 export function base$language$check$code_format(batch, params) {
-  const e = __znRuntime.definition("base:language")["checks"]["code_format"];
-  return __znRecords.check((r, c) => e.test(r, c), "The code is a BCP 47 language tag", "code", __znS[10], batch, params, __znS[11]);
+  return __znRecords.check((r, c) => __znE5.test(r, c), "The code is a BCP 47 language tag", "code", __znS[10], batch, params, __znS[11]);
 }
 export function base$unit$compute$base_of(batch) {
-  const e = __znRuntime.definition("base:unit")["computes"]["base_of"];
-  return __znRecords.compute((r) => e.get(r), "base_of", __znS[12], __znS[13], batch, __znS[14]);
+  return __znRecords.compute((r) => __znE6.get(r), "base_of", __znS[12], __znS[13], batch, __znS[14]);
 }
 export function base$unit$check$factor_positive(batch, params) {
-  const e = __znRuntime.definition("base:unit")["checks"]["factor_positive"];
-  return __znRecords.check((r, c) => e.test(r, c), "The factor is above zero", "factor", __znS[15], batch, params, __znS[16]);
+  return __znRecords.check((r, c) => __znE7.test(r, c), "The factor is above zero", "factor", __znS[15], batch, params, __znS[16]);
 }
 export function base$unit$check$decimals_range(batch, params) {
-  const e = __znRuntime.definition("base:unit")["checks"]["decimals_range"];
-  return __znRecords.check((r, c) => e.test(r, c), "Decimals are from 0 to 6", "decimals", __znS[17], batch, params, __znS[18]);
+  return __znRecords.check((r, c) => __znE8.test(r, c), "Decimals are from 0 to 6", "decimals", __znS[17], batch, params, __znS[18]);
 }
 export function base$user$check$company_allowed(batch, params) {
-  const e = __znRuntime.definition("base:user")["checks"]["company_allowed"];
-  return __znRecords.check((r, c) => e.test(r, c), "The user's company is one of their companies", "company", __znS[19], batch, params, __znS[20]);
+  return __znRecords.check((r, c) => __znE9.test(r, c), "The user's company is one of their companies", "company", __znS[19], batch, params, __znS[20]);
 }
 export function base$user$check$login_sign_in_form(batch, params) {
-  const e = __znRuntime.definition("base:user")["checks"]["login_sign_in_form"];
-  return __znRecords.check((r, c) => e.test(r, c), "The login is lower case, without spaces at either end", "login", __znS[21], batch, params, __znS[22]);
+  return __znRecords.check((r, c) => __znE10.test(r, c), "The login is lower case, without spaces at either end", "login", __znS[21], batch, params, __znS[22]);
 }
 export function base$user_preference$default$user(batch, params) {
-  const e = __znRuntime.definition("base:user_preference")["defaults"]["user"];
-  return __znRecords.defaults((c) => e.get(c), "user", __znS[23], batch, params);
+  return __znRecords.defaults((c) => __znE11.get(c), "user", __znS[23], batch, params);
 }
 export function base$user_preference$check$panes_layout(batch, params) {
-  const e = __znRuntime.definition("base:user_preference")["checks"]["panes_layout"];
-  return __znRecords.check((r, c) => e.test(r, c), "The layouts keep the layout store contract", "panes", __znS[24], batch, params, __znS[25]);
+  return __znRecords.check((r, c) => __znE12.test(r, c), "The layouts keep the layout store contract", "panes", __znS[24], batch, params, __znS[25]);
 }

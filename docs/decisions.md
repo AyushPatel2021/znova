@@ -6377,6 +6377,16 @@ measured unless marked as a guess.
       that runs the per-record function over the batch (`records.ts`, row classes from the field shapes,
       no Proxy). The glue is typed by the module's own template and its dependencies' built manifests,
       so a module builds after the modules it depends on.
+    - Each entry is resolved once, at the bundle's top level (2026-12-30, #950). The glue opens with one line per
+      entry it calls, `const __znE<n> = __znRuntime.entry(<model>, <section>, <name>, <function>)`, run after every
+      model file; `entry` refuses a model, section or entry the file did not keep, or one without the function
+      (`get`, `test`, `batch` or `run`, own properties only). The build's one evaluation of the bundle (the
+      sandbox's, with `glueStandIn`) holds the same lines, so a file that keeps a definition other than the one
+      the build recorded (a definition built from a value that differs where it runs) fails the build with
+      ZN-M040 and a fix saying so, and at run time the module fails as it loads, never on the first record that
+      reaches the entry. Before, each batch function looked its entry up when it was called. Cost: one lookup
+      per entry per load instead of one per call. The glue's text changed, so modules/base (0.6.2) and the sales
+      example (0.2.4) were raised.
     - No model file is left out of the bundle (2026-12-29, #928). Every `models/*.ts` file is a `model()` or
       `extend()` file (`load.ts` refuses any other since `defineModel` went, #926), so the bundle takes every
       one that is not disabled; the old text test that skipped a file not importing `model` or `extend` by
