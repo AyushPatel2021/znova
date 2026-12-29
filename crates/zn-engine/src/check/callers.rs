@@ -132,6 +132,13 @@ impl Walk<'_, '_> {
                 self.reads(&c.path, &format!("{at}/0"));
                 self.value(&c.value, &format!("{at}/2"));
             }
+            // A window reads its start and end; a caller check refuses it anyway (`ZN-F219`).
+            Filter::Window(w) => {
+                self.reads(&w.start, &format!("{at}/window/start"));
+                if let Some(end) = &w.end {
+                    self.reads(end, &format!("{at}/window/end"));
+                }
+            }
         }
     }
 
@@ -300,6 +307,8 @@ fn person_key(filter: &Filter) -> Option<&'static str> {
         Filter::And(items) | Filter::Or(items) => items.iter().find_map(person_key),
         Filter::Not(inner) => person_key(inner),
         Filter::Cond(c) => key(&c.value),
+        // Its bounds are plain strings: no person in them.
+        Filter::Window(_) => None,
     }
 }
 

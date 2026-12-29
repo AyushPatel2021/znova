@@ -590,6 +590,24 @@ impl Checks<'_, '_> {
                     fix,
                 );
             }
+            // A window compares its start and end with ranges: never on a sensitive field (#603).
+            Filter::Window(w) => {
+                let ends = [("start", Some(&w.start)), ("end", w.end.as_ref())];
+                for (key, path) in ends {
+                    let Some(path) = path else { continue };
+                    if self.field(path, viewer).is_some_and(|f| f.sensitive) {
+                        self.push(
+                            code::SEALED_PLACE,
+                            viewer,
+                            format!("{at}/window/{key}"),
+                            format!(
+                                "{path:?} is sensitive, so a window on it cannot be compared in SQL"
+                            ),
+                            "give the window a start and end that are not sensitive",
+                        );
+                    }
+                }
+            }
         }
     }
 

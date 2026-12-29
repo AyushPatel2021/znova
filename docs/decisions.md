@@ -7221,6 +7221,60 @@ measured unless marked as a guess.
         action `ship` has `when: payment = authorized and amount_total = payment_amount`, so an order
         changed after the authorisation needs a new one; capturing later is a plain fire-after-commit
         call that reads `payment_amount`. No lock is held at any point between the click and the answer.
+   - Source positions (C1 PR 1, as built, #260; 2026-12-29, lead under autopilot). Errors of `zn check`, the
+     install and (on a dev database) the API name the module file, line and column of the declaration they are
+     about. Decided:
+     - Where (D1): a side file `dist/sources.json` written beside the manifest, never inside it. The manifest is
+       the install's identity (`manifest_sha256` feeds the sync key, `fit` and the release state compare
+       manifests, the upgrade test compares its SHA-256), so a line moved in a file the bundle does not hold
+       (`module.ts`, `roles.ts`) must never make a new release, move every tenant or force a version bump. RO6
+       and RO2 check 3 look only at `dist/manifest.json` and `dist/logic.js`, so adding the file raised no module
+       version. Rejected: inline `source` objects; a section of the manifest left out of its hash (every reader
+       would have to strip it, and one that forgot would break the identity silently).
+     - Key (D2): the manifest JSON pointer of the declaring node; a reader looks a pointer up by its longest prefix
+       with an entry, so `/models/0/fields/3/pii` lands on the field's key. A field added shifts pointers, which
+       only moves lines inside the side file.
+     - Format 1 (D3, `spec/sources.schema.json`, byte copy in `packages/sdk/schema/`): `{"format": 1, "files":
+       [...], "at": {"<pointer>": [file index, line, column]}}`; `files` module-relative, sorted by code unit,
+       each matching `^(module\.ts|roles\.ts|(models|lib)/[a-z][a-z0-9_]*(\.server)?\.ts)$`; line and column
+       1-based, the column in UTF-16 code units; entries in manifest document order, one per line, two-space
+       indent, a final newline, so a rebuild is byte-identical and a diff shows one line per moved declaration.
+       The build checks the text against the schema with its own validator (`json-schema.ts`).
+     - How (D4): from the syntax tree the module check's parser already holds (`shadow-parse.ts` calls
+       `positions.ts` for each file without a finding), so no module code runs, no process starts and the answer
+       counts toward the parser's existing output bound (`SHADOW_OUTPUT_BYTES`). Recorded: each call of
+       `defineModule`, `defineRoles`, `model` or `extend` imported from `@znova/sdk` (plain, aliased or through a
+       namespace import; a local function of the same name records nothing), at its first argument, then every
+       property key of the sections object, recursively through object literals, at the first character of the
+       key's token (comments skipped). A spread or a computed key records nothing below it; a `model` whose id is
+       not a string literal records nothing. The build checks the parser's answer (`shadow.ts` `readPositions`: a
+       malformed one is `ZN-M036` with the fix of a build bug, never the slow parser's "retry") and joins key paths
+       to pointers with one section table (`sources.ts` `SECTIONS`; `checks` are a model's constraints or an
+       extension's `disable`, `computes` and `defaults` the field's `compute` and `default_function`, `access.can`
+       and `access.rules` the top-level access entries and rules, `principal` the top-level principal).
+       `defineModule` counts only in `module.ts`, `defineRoles` in `roles.ts`, `model` and `extend` in `models/`.
+       Sections without positions are listed with their reason in `NO_SOURCE` (schedules, mails, mailboxes,
+       reports, views and view patches, whose lines stay inline per decisions 4.4, partials, logic); a coverage
+       test over every example, module and upgrade fixture version fails on a named node without an entry, and on a
+       manifest section in neither table. A position in a file the parser did not read, past that file's end or
+       past its line's end, or a table its schema refuses, is `ZN-M205`: a bug of the build, which stops rather
+       than write a shorter table. The build measures each line of the text it sent with the line breaks TypeScript
+       counts (CR, LF, CRLF, U+2028, U+2029), so a lone CR or a U+2028 in a string moves its lines exactly as it
+       moves the parser's (#913 follow-up: the table's lines and columns come from the parser, never from the
+       build's count, so counting only LF could not move a declaration but would refuse such a file, `ZN-M205`).
+       Legacy `defineModel` files get no entries; `zn check` keeps its guess for them. Rejected: capturing
+       stacks while the definitions run in the sandbox (module code runs first and can change how stacks are made,
+       the copy's folder would have to be stripped from every frame, and a field's chain call does not know its
+       key).
+     - Build cache: the stamp covers the new output (`STAMP_FORMAT` 3, `outputs.sources`), so a reused module
+       whose `dist/sources.json` was edited or removed is built again.
+     - Measured on the nine committed dists (five examples, `modules/base`, three upgrade fixture versions):
+       24,478 bytes in all (`modules/base` 8,811, the sales example 4,295), about 29% of their 85,340 bytes of
+       manifests: every property key is recorded, not only the named nodes the design estimated (8.4 KB).
+     - Next: PR 2 reads it in Rust (`zn check` prints `path:line:col`, install errors append the place; a bad
+       file is the warning `ZN-E546` and places fall back; the reader's byte bound is `ZN_MODULE_FILE_BYTES_MAX`,
+       D7), PR 3 the server after DV0 and DV2 (a `source` key in API bodies on a dev database only, in log lines
+       on every database, D8). View lines stay inline in the manifest for now (D9).
 
 - **Vocabulary for core business entities is our own.** People and organisations are `contacts:contact`
   (never the reference platform's word for them); sales vocabulary uses generic terms (lead, stage, quote, order, invoice) without
@@ -7745,6 +7799,37 @@ lists what the backend has and what is missing, each piece to get its own issue.
     Rejected: a flat page of (column, lane) pairs in key order, which is part 3's read unchanged but lays lanes out
     one after the other, so a lane with many columns hides every lane below it and no head has a count; and lanes
     each with their own column page, whose columns no longer line up.
+- **The window filter: its contract** (VK4 PR 0, #603; lead, 2026-12-27). The timeline's and calendar's window is a
+  filter node of its own, `{"window": {"start": path, "end"?: path, "from": string, "to": string}}`: the records
+  whose span from `start` to `end` (the moment `start` when `end` is left out) meets the half-open range `[from,
+  to)`. It is one node under the filter size limit (`ZN-F214`), takes no list value and needs no new setting; the
+  body limit bounds its strings. As built in PR 0, nothing compiles yet:
+  - The node (`zn_engine::filter::Window`, boxed so `Filter` keeps its size), its schema (`$defs.window`, the last
+    `oneOf` item of `spec/filter-ast.schema.json` and its SDK copy) and vectors. A missing or unknown key, a part
+    that is not a string and a malformed path are the parser's `ZN-F200` at the part's pointer (L3).
+  - A window in a declared filter (a record rule, a check, a caller check, an action's `when`, `immutable_when`
+    or a schedule's filter; a view's default filter once one exists) is `ZN-F219` at its pointer plus `/window`,
+    from `zn check` and from the SDK (`declaredAst`). A schedule's filter compiles under the roles reader, so its
+    check maps the refusal to `ZN-F219` itself: one finding per site. The manifest schema is untouched (L1): it
+    takes the filter schema by `$ref`, so a manifest window is schema-valid and refused by the check and the SDK,
+    with no second contract and no dist moved.
+  - Every window a caller sends answers `ZN-F217` at its pointer until PR 1 compiles it (L2, as `ZN-E518` did
+    before its feature): the refusal names no field, so an unreadable start answers like an unknown one, and an
+    unreadable model still answers as missing (`ZN-H405`) first. PR 1 lifts it and raises `ZN-F217` for a start or
+    end that is not a stored date or datetime of the model itself, kinds that differ and an end equal to its
+    start, and `ZN-F218` (reserved now) for a `from` not before its `to`. The SDK's `within()` refuses a dotted
+    path and an end equal to its start (`ZN-F217`) now. The SDK names its builder `within`, never `window`, so an
+    import of it never shadows the browser's global in client code; the node in the JSON stays `window`.
+  - The walkers read a window's `start` and `end`: caller dependencies, caller checks (no person key), the
+    sealed-field check (a sensitive start or end is refused like a condition on it), the erasure check (holds:
+    maybe), the SDK's paths and disabled references; the schedule company check and the declared paths see none.
+  - The index name and the install state (L4): `ObjectKind::WindowIndex`, `<table>__[<group>__]<start>__<end>__wx`
+    (5 *Names*), and `PathColumnName.span` (`{end, unit: seconds | days}`, the column being the start), left out
+    when absent so an older state reads and writes byte for byte the same. PR 0 reads a span back as `ZN-M079`;
+    PR 1 adds the span class, its renderer and planner arms.
+  - Reason: the contract lands alone first because `Filter` gains a variant every builder's match meets; the
+    refusals keep each path's answer stable until the compile lands. Zero statements (rule 17; `roundtrips.rs`
+    untouched).
 
 **4. Calendar.**
 
@@ -9642,7 +9727,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     digit: two different keys never share a name, a field named `desc` included. A name too long is
     cut and ends in a 32-bit hash of the whole name (`zn_engine::physical`); a cut name that meets
     another's after hashing is refused like any name another relation holds (`ZN-M007`), never
-    silently shared.
+    silently shared. A window filter's index (4.2 part 3, #603, built in PR 1) is
+    `<table>__[<group>__]<start>__<end>__wx` (`ObjectKind::WindowIndex`): the timeline's grouping
+    column when it has one, then the span's start and end.
   - *Direction*: the compiler orders every term `NULLS LAST` and ends with `id`, ascending unless
     every term is descending, so a descending term reads `column DESC NULLS LAST`. No ascending index
     serves that (a backward scan gives `NULLS FIRST`, which is a top-N sort of every row), not the

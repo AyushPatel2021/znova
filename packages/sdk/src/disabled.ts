@@ -156,6 +156,7 @@ function filterPaths(filter: FilterJson): string[] {
   if ("and" in filter) return filter.and.flatMap(filterPaths);
   if ("or" in filter) return filter.or.flatMap(filterPaths);
   if ("not" in filter) return filterPaths(filter.not);
+  if ("window" in filter) return filter.window.end === undefined ? [filter.window.start] : [filter.window.start, filter.window.end];
   return [filter[0]];
 }
 

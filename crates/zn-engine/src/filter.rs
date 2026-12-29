@@ -2,7 +2,8 @@
 //! AI queries. JSON grammar (`spec/filter-ast.schema.json`):
 //!
 //! ```text
-//! filter    = {"and": [filter, ...]} | {"or": [filter, ...]} | {"not": filter} | condition
+//! filter    = {"and": [filter, ...]} | {"or": [filter, ...]} | {"not": filter} | window | condition
+//! window    = {"window": {"start": path, "end"?: path, "from": string, "to": string}}
 //! condition = [path, op, value]
 //! path      = "field" | "ref_field.field" ...      (dotted through references)
 //! op        = "=" "!=" "<" "<=" ">" ">=" "in" "not_in" "contains" "icontains" "starts_with"
@@ -10,7 +11,9 @@
 //! ```
 //!
 //! `{"and": []}` is true and `{"or": []}` is false. `["f", "=", null]` tests for no value and
-//! `["f", "!=", null]` for a value. Placeholders are data, never code.
+//! `["f", "!=", null]` for a value. Placeholders are data, never code. A window holds the records
+//! whose span (`start` to `end`, or `start` alone) meets the half-open range `[from, to)`
+//! (docs/decisions.md 4.2 part 3, #603).
 
 use std::fmt;
 
@@ -23,6 +26,19 @@ pub enum Filter {
     Or(Vec<Filter>),
     Not(Box<Filter>),
     Cond(Condition),
+    /// A record's span meets a range (boxed, so `Filter` keeps its size).
+    Window(Box<Window>),
+}
+
+/// `{"window": {"start", "end"?, "from", "to"}}`: the records whose span, from `start` to `end`
+/// (or `start` alone when `end` is absent), meets the half-open range `[from, to)`. The parts are
+/// plain strings here; the compiler checks the fields and the bounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Window {
+    pub start: String,
+    pub end: Option<String>,
+    pub from: String,
+    pub to: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -180,6 +196,7 @@ impl Filter {
                 Json::String(c.op.as_str().to_owned()),
                 c.value.to_json(),
             ]),
+            Filter::Window(w) => obj("window", w.to_json()),
         }
     }
 }
@@ -197,7 +214,7 @@ fn parse_filter(json: &Json, at: &str) -> Result<Filter, FilterError> {
             let (Some(key), None) = (keys.next(), keys.next()) else {
                 return Err(err(
                     at,
-                    "a group must have exactly one key: \"and\", \"or\" or \"not\"",
+                    "a group must have exactly one key: \"and\", \"or\", \"not\" or \"window\"",
                 ));
             };
             let inner = &map[key];
@@ -219,9 +236,10 @@ fn parse_filter(json: &Json, at: &str) -> Result<Filter, FilterError> {
                     })
                 }
                 "not" => Ok(Filter::Not(Box::new(parse_filter(inner, &here)?))),
+                "window" => Ok(Filter::Window(Box::new(parse_window(inner, &here)?))),
                 other => Err(err(
                     at,
-                    format!("unknown group {other:?}; use \"and\", \"or\" or \"not\""),
+                    format!("unknown group {other:?}; use \"and\", \"or\", \"not\" or \"window\""),
                 )),
             }
         }
@@ -355,6 +373,72 @@ impl FilterValue {
     }
 }
 
+// ── the window node | docs/decisions.md 4.2 part 3, #603 ──
+
+/// The keys a window takes, in their JSON order.
+const WINDOW_KEYS: [&str; 4] = ["start", "end", "from", "to"];
+
+/// `{"start", "end"?, "from", "to"}` at `at` (the `/window` pointer): an object of strings only,
+/// `start` and `end` paths, no other key.
+fn parse_window(json: &Json, at: &str) -> Result<Window, FilterError> {
+    let Json::Object(map) = json else {
+        return Err(err(
+            at,
+            "a window is {\"start\", \"end\"?, \"from\", \"to\"}",
+        ));
+    };
+    if let Some(other) = map.keys().find(|k| !WINDOW_KEYS.contains(&k.as_str())) {
+        return Err(err(
+            at,
+            format!("unknown window key {other:?}; a window takes start, end, from and to"),
+        ));
+    }
+    let part = |key: &str| -> Result<Option<String>, FilterError> {
+        match map.get(key) {
+            None => Ok(None),
+            Some(Json::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(err(
+                &format!("{at}/{key}"),
+                format!("{key:?} must be a string"),
+            )),
+        }
+    };
+    let required = |key: &str| -> Result<String, FilterError> {
+        part(key)?.ok_or_else(|| err(at, format!("a window needs {key:?}")))
+    };
+    let path = |key: &str, p: String| -> Result<String, FilterError> {
+        if p.is_empty() || p.split('.').any(str::is_empty) {
+            return Err(err(&format!("{at}/{key}"), format!("malformed path {p:?}")));
+        }
+        Ok(p)
+    };
+    let start = path("start", required("start")?)?;
+    let end = part("end")?.map(|e| path("end", e)).transpose()?;
+    let from = required("from")?;
+    let to = required("to")?;
+    Ok(Window {
+        start,
+        end,
+        from,
+        to,
+    })
+}
+
+impl Window {
+    /// The JSON form inside `{"window": ...}`, `end` left out when absent.
+    #[must_use]
+    pub fn to_json(&self) -> Json {
+        let mut map = Map::new();
+        map.insert("start".to_owned(), Json::String(self.start.clone()));
+        if let Some(end) = &self.end {
+            map.insert("end".to_owned(), Json::String(end.clone()));
+        }
+        map.insert("from".to_owned(), Json::String(self.from.clone()));
+        map.insert("to".to_owned(), Json::String(self.to.clone()));
+        Json::Object(map)
+    }
+}
+
 impl Serialize for Filter {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.to_json().serialize(serializer)
@@ -397,6 +481,31 @@ mod tests {
             (json!({"not": ["a..b", "=", 1]}), "/not/0"),
             (json!(["a", "=", {"$ctx": "root"}]), "/2"),
             (json!("a = 1"), "/"),
+            (
+                json!({"window": {"start": "s", "from": "2026-01-01"}}),
+                "/window",
+            ),
+            (
+                json!({"window": {"start": "s", "from": "a", "to": "b", "at": "c"}}),
+                "/window",
+            ),
+            (
+                json!({"and": [{"window": {"start": "a..b", "from": "a", "to": "b"}}]}),
+                "/and/0/window/start",
+            ),
+            (
+                json!({"window": {"start": "s", "end": "", "from": "a", "to": "b"}}),
+                "/window/end",
+            ),
+            (
+                json!({"window": {"start": "s", "from": 1, "to": "b"}}),
+                "/window/from",
+            ),
+            (json!({"window": ["s", "a", "b"]}), "/window"),
+            (
+                json!({"window": {"start": "s", "from": "a", "to": "b"}, "and": []}),
+                "/",
+            ),
         ];
         for (src, pointer) in cases {
             let e = Filter::from_json(&src).expect_err("must fail");
@@ -410,5 +519,45 @@ mod tests {
                 "{src}: {e}"
             );
         }
+    }
+
+    #[test]
+    fn a_window_round_trips_with_and_without_its_end() {
+        for src in [
+            json!({"window": {"start": "starts_on", "from": "2026-01-01", "to": "2026-02-01"}}),
+            json!({"not": {"window": {
+                "start": "starts_at", "end": "ends_at",
+                "from": "2026-01-01T00:00:00Z", "to": "2026-01-08T00:00:00Z"
+            }}}),
+        ] {
+            let parsed = Filter::from_json(&src).expect("valid window");
+            assert_eq!(parsed.to_json(), src);
+        }
+        let parsed = Filter::from_json(&json!({"window": {
+            "to": "b", "end": "e", "from": "a", "start": "s"
+        }}))
+        .expect("any key order");
+        assert_eq!(
+            parsed,
+            Filter::Window(Box::new(Window {
+                start: "s".into(),
+                end: Some("e".into()),
+                from: "a".into(),
+                to: "b".into(),
+            }))
+        );
+    }
+
+    #[test]
+    fn a_boxed_window_keeps_the_filter_its_size() {
+        // The filter as it was before the window: a boxed window adds no width to every node.
+        #[allow(dead_code, reason = "only its size is read")]
+        enum Before {
+            And(Vec<Filter>),
+            Or(Vec<Filter>),
+            Not(Box<Filter>),
+            Cond(Condition),
+        }
+        assert_eq!(std::mem::size_of::<Filter>(), std::mem::size_of::<Before>());
     }
 }

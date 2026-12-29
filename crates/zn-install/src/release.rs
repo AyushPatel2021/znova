@@ -78,6 +78,28 @@ pub struct PathColumnName {
     /// The column is kept `DESC NULLS LAST` (a descending term of a default order).
     #[serde(default, skip_serializing_if = "is_false")]
     pub desc: bool,
+    /// The column is a window's span from `column` to `span.end` (docs/decisions.md 4.2 part 3,
+    /// #603): the shape a window index records, built from #603 PR 1. Absent on every other column,
+    /// so a state recorded before it reads and writes back byte for byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<SpanName>,
+}
+
+/// The end of a window's span and the unit its range counts in (#603).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanName {
+    /// The end column; the span's start is the column it rides on.
+    pub end: String,
+    pub unit: SpanUnit,
+}
+
+/// What a span's range counts in: a `datetime` span in seconds, a `date` span in days.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpanUnit {
+    Seconds,
+    Days,
 }
 
 #[allow(
@@ -98,6 +120,7 @@ impl From<&PathIndex> for PathIndexName {
                 .map(|c| PathColumnName {
                     column: c.column.as_str().to_owned(),
                     desc: c.desc,
+                    span: None,
                 })
                 .collect(),
         }
@@ -168,7 +191,8 @@ impl State {
     /// existed (see [`State::path_indexes`]).
     ///
     /// # Errors
-    /// `ZN-M079` when a recorded column is not a valid identifier, or an index has none.
+    /// `ZN-M079` when a recorded column is not a valid identifier, or an index has none, or a
+    /// column records a window's span, which this release does not build (#603 PR 1 does).
     pub fn held_path_indexes(&self) -> Result<BTreeSet<PathIndex>, InstallError> {
         self.path_indexes
             .iter()
@@ -184,6 +208,12 @@ impl State {
                     .columns
                     .iter()
                     .map(|c| {
+                        if c.span.is_some() {
+                            return Err(InstallError::Record(format!(
+                                "{:?} records a window's span, which a later release builds",
+                                c.column
+                            )));
+                        }
                         Ident::new(&c.column)
                             .map(|column| PathColumn {
                                 column,
@@ -436,6 +466,7 @@ mod tests {
         let bad = held(vec![PathColumnName {
             column: "Bad Name".into(),
             desc: false,
+            span: None,
         }]);
         assert_eq!(
             bad.held_path_indexes().err().map(|e| e.code()),
@@ -523,5 +554,58 @@ mod tests {
         // Recorded twice, still one.
         let again = moved.next(&[], &Retired::default(), &[add("photo__file")]);
         assert_eq!(again.columns, moved.columns);
+    }
+
+    #[test]
+    fn a_span_round_trips_is_left_out_when_absent_and_reads_back_as_m079() {
+        let plain = r#"{"column":"starts_on"}"#;
+        let column: PathColumnName = serde_json::from_str(plain).expect("plain column");
+        assert_eq!(column.span, None);
+        assert_eq!(serde_json::to_string(&column).ok().as_deref(), Some(plain));
+        let spanned = r#"{"column":"starts_on","span":{"end":"ends_on","unit":"days"}}"#;
+        let column: PathColumnName = serde_json::from_str(spanned).expect("span column");
+        assert_eq!(
+            column.span,
+            Some(SpanName {
+                end: "ends_on".into(),
+                unit: SpanUnit::Days,
+            })
+        );
+        assert_eq!(
+            serde_json::to_string(&column).ok().as_deref(),
+            Some(spanned)
+        );
+        for bad in [
+            r#"{"column":"s","span":{"end":"e","unit":"hours"}}"#,
+            r#"{"column":"s","span":{"end":"e","unit":"days","at":1}}"#,
+            r#"{"column":"s","span":{"unit":"seconds"}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<PathColumnName>(bad).is_err(),
+                "{bad}"
+            );
+        }
+        let state = State {
+            path_indexes: Some(vec![PathIndexName {
+                model: ModelId {
+                    module: "demo".into(),
+                    model: 1,
+                },
+                columns: vec![
+                    column,
+                    serde_json::from_str(r#"{"column":"id"}"#).expect("id"),
+                ],
+            }]),
+            ..State::default()
+        };
+        let back = state
+            .to_json()
+            .map_err(|e| e.to_string())
+            .and_then(|j| State::from_json(j).map_err(|e| e.to_string()));
+        assert_eq!(back.as_ref(), Ok(&state));
+        assert_eq!(
+            state.held_path_indexes().err().map(|e| e.code()),
+            Some("ZN-M079")
+        );
     }
 }

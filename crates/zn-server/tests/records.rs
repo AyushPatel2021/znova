@@ -1293,3 +1293,41 @@ fn an_instant_outside_the_utc_years_1_to_9999_is_refused_before_anything_is_sent
         Ok(())
     })?
 }
+
+// ── the window filter from a caller | docs/decisions.md 4.2 part 3, #603 PR 0 ──
+
+/// Until PR 1 compiles it, a caller's window answers `400 ZN-F217` at its pointer on every route
+/// that takes a filter, whatever field it names; a model the caller cannot read still answers as
+/// missing (`ZN-H405`), so the window never tells an unreadable model from a readable one.
+#[test]
+fn a_callers_window_is_f217_on_every_filter_route_and_an_unreadable_model_is_missing() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let span = |start: &str| json!({"window": {"start": start, "from": "2026-01-01", "to": "2026-02-01"}});
+        for (filter, pointer) in [
+            (span("due"), "/filter/window"),
+            (span("nothing"), "/filter/window"),
+            (
+                json!({"and": [["weight", "=", 1], span("due")]}),
+                "/filter/and/1/window",
+            ),
+        ] {
+            for (status, body) in each_filter_route(&s, &filter).await? {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{filter}: {body}");
+                assert_eq!(body["code"], json!("ZN-F217"), "{filter}: {body}");
+                assert_eq!(body["pointer"], json!(pointer), "{filter}: {body}");
+            }
+        }
+        for model in ["demo:vault", "demo:nothing"] {
+            let answer = s
+                .post(ACME, USER, model, "search", &json!({"filter": span("due")}))
+                .await?;
+            assert_eq!(
+                err(&answer),
+                (StatusCode::NOT_FOUND, "ZN-H405", None),
+                "{model}"
+            );
+        }
+        Ok(())
+    })?
+}

@@ -25,7 +25,8 @@
 // both bounds multiplied by the number of folders, since starting the compiler costs more than reading a
 // folder (measured: six folders 3.7 s one by one, 0.7 s together). Only the names and sizes of every
 // folder's files are listed up front; a folder's files are read when its batch is sent, so the parent holds
-// one batch of sources at a time.
+// one batch of sources at a time. The parser also answers the source positions of each clean file's declarations
+// (`positions.ts`), checked here (`readPositions`) and handed to the build with the rest (`sources.ts`).
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -35,7 +36,8 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { type FileHint, type HintList, MAX_HINTS, readHint } from "./arithmetic.ts";
-import { type Code, CODES, DefinitionError } from "./errors.ts";
+import { BUILD_BUG_FIX, type Code, CODES, DefinitionError } from "./errors.ts";
+import { NO_POSITIONS, type Position, type SourcePositions } from "./positions.ts";
 import { prlimitArgs, prlimitPath } from "./prlimit.ts";
 import type { PurityCode } from "./purity.ts";
 import { CHECK_ADDRESS_MB, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS } from "./settings.ts";
@@ -133,10 +135,13 @@ function codeOf(shadow: Shadow): Code {
   return shadow.reserved === true ? CODES.reservedName : shadow.global === true ? CODES.runtimeGlobal : CODES.recordedCall;
 }
 
-/** `where` names the module folders of a batch (`" of a, b"`), empty for one folder alone. */
-function parserFailed(why: string, stderr: string, where = "", stage?: string): DefinitionError {
+/**
+ * `where` names the module folders of a batch (`" of a, b"`), empty for one folder alone; `fix` is a slow or
+ * failed parser's unless the answer itself is wrong ({@link BUILD_BUG_FIX}).
+ */
+function parserFailed(why: string, stderr: string, where = "", stage?: string, fix = "retry; split very large files, or raise ZN_BUILD_CHECK_MS or ZN_BUILD_CHECK_REQUEST_MS on a slow machine"): DefinitionError {
   const tail = stderr.trim() === "" ? "" : `:\n${stderr.trim()}`;
-  return new DefinitionError(`the check of today, always and never${where} ${why}${stageOf(stage)}${tail}`, "retry; split very large files, or raise ZN_BUILD_CHECK_MS or ZN_BUILD_CHECK_REQUEST_MS on a slow machine", CODES.evaluation);
+  return new DefinitionError(`the check of today, always and never${where} ${why}${stageOf(stage)}${tail}`, fix, CODES.evaluation);
 }
 
 /**
@@ -156,15 +161,16 @@ export async function findShadowedBuilders(
   return (await readSources(sources, bounds)).found;
 }
 
-/** What the parser read of the files: the ZN-M092 finding of each and, for the clean files, their ZN-M111 hints. */
+/** What the parser read of the files: the ZN-M092 finding of each and, for the clean files, their ZN-M111 hints and the source positions of their declarations. */
 export interface Read {
   readonly found: Map<string, Shadow | undefined>;
   readonly hints: HintList;
+  readonly positions: SourcePositions;
 }
 
 /** {@link findShadowedBuilders}, with the arithmetic hints of the same parse. */
 export async function readSources(sources: ReadonlyMap<string, string>, bounds: { readonly timeoutMs?: number; readonly requestMs?: number; readonly addressMb?: number; readonly parser?: string; readonly compiler?: string } = {}): Promise<Read> {
-  if (sources.size === 0) return { found: new Map(), hints: { hints: [], more: 0 } };
+  if (sources.size === 0) return { found: new Map(), hints: { hints: [], more: 0 }, positions: NO_POSITIONS };
   const { parsed, stderr } = await ask({ files: [...sources] }, bounds, 1, sourceBytes([sources]));
   return readAnswer(parsed, sources, stderr);
 }
@@ -320,12 +326,12 @@ async function askOnce(
 
 /** One folder's answer: a finding (or none) for each of `sources`, and the hints of the clean files; `where` names the folder in a batch. */
 function readAnswer(raw: unknown, sources: ReadonlyMap<string, string>, stderr: string, where = ""): Read {
-  const parsed = (typeof raw === "object" && raw !== null ? raw : {}) as { readonly found?: unknown; readonly hints?: unknown; readonly more?: unknown };
+  const parsed = (typeof raw === "object" && raw !== null ? raw : {}) as { readonly found?: unknown; readonly hints?: unknown; readonly more?: unknown; readonly positions?: unknown };
   if (!Array.isArray(parsed.found)) throw parserFailed("answered without findings", stderr, where);
   const found = new Map<string, Shadow | undefined>();
   for (const entry of parsed.found as readonly (readonly [string, Shadow | null])[]) found.set(entry[0], entry[1] ?? undefined);
   for (const name of sources.keys()) if (!found.has(name)) throw parserFailed(`did not read ${name}`, stderr, where);
-  return { found, hints: hintsOf(parsed.hints, parsed.more, found) };
+  return { found, hints: hintsOf(parsed.hints, parsed.more, found), positions: readPositions(parsed.positions, sources, found, stderr, where) };
 }
 
 /** What the check settled about the files of a module folder, for the sandbox (`hooks.ts`). */
@@ -336,9 +342,10 @@ export interface CheckedFiles {
   readonly unreadable: ReadonlyMap<string, { readonly reason: string; readonly fix: string }>;
 }
 
-/** {@link CheckedFiles} and the ZN-M111 hints of the clean files (`arithmetic.ts`), which change nothing. */
+/** {@link CheckedFiles} and the ZN-M111 hints of the clean files (`arithmetic.ts`), which change nothing, and the source positions of their declarations (`sources.ts`). */
 export interface ModuleFiles extends CheckedFiles {
   readonly hints: HintList;
+  readonly positions: SourcePositions;
 }
 
 /**
@@ -418,7 +425,7 @@ export interface FolderSize {
  */
 export async function readFolders(folders: readonly ReadonlyMap<string, string>[], bounds: FolderBounds = {}, shown: readonly string[] = folders.map((_, i) => `folder ${String(i + 1)}`)): Promise<Read[]> {
   const sizes = folders.map((sources): FolderSize => ({ files: sources.size, bytes: sourceBytes([sources]) }));
-  const reads: Read[] = folders.map(() => ({ found: new Map(), hints: { hints: [], more: 0 } }));
+  const reads: Read[] = folders.map(() => ({ found: new Map(), hints: { hints: [], more: 0 }, positions: NO_POSITIONS }));
   await readBatches(sizes, (i) => folders[i] ?? new Map(), bounds, shown, (i, read) => {
     reads[i] = read;
   });
@@ -444,7 +451,7 @@ async function readBatches(
     const sources = batch.map((i) => load(i));
     const where = many ? ` of ${batch.map((i) => shown[i] ?? "").join(", ")}` : "";
     if (sources.every((files) => files.size === 0)) {
-      for (const i of batch) done(i, { found: new Map(), hints: { hints: [], more: 0 } });
+      for (const i of batch) done(i, { found: new Map(), hints: { hints: [], more: 0 }, positions: NO_POSITIONS });
       continue;
     }
     const { parsed, stderr } = await ask({ groups: sources.map((files) => [...files]) }, bounds, batch.length, sourceBytes(sources), where);
@@ -513,11 +520,11 @@ export async function checkFolders(dirs: readonly string[], bounds: FolderBounds
           unreadable.set(name, { reason: `${name}:${shadow.line} ${shadow.what}`, fix: shadow.fix });
         } else if (shadow !== undefined) throw new DefinitionError(`${where}${name}:${shadow.line} ${shadow.what}`, shadow.fix, codeOf(shadow));
       }
-      results[i] = { hashes, unreadable, hints: read.hints };
+      results[i] = { hashes, unreadable, hints: read.hints, positions: read.positions };
     },
   );
   // A folder without files is in no batch: nothing to hash, nothing unreadable.
-  return results.map((result) => result ?? { hashes: new Map(), unreadable: new Map(), hints: { hints: [], more: 0 } });
+  return results.map((result) => result ?? { hashes: new Map(), unreadable: new Map(), hints: { hints: [], more: 0 }, positions: NO_POSITIONS });
 }
 
 /** A folder's files as its batch reads them: the text sent to the parser and, per file, its hash or why it is not UTF-8. */
@@ -647,4 +654,66 @@ export function sourceBytes(folders: readonly ReadonlyMap<string, string>[]): nu
   let bytes = 0;
   for (const files of folders) for (const text of files.values()) bytes += encoder.encode(text).length;
   return bytes;
+}
+
+// ── Source positions (C1, `positions.ts`) ──
+
+/**
+ * The parser's `positions` for one folder, checked entry by entry: each entry `[name, positions]` names a file it
+ * was sent and read clean, once; each position has a key path of strings (at least one) and a line and column
+ * that are positive safe integers. The parser is our own process, so a malformed answer is a bug of ours and
+ * fails the build (ZN-M036, with {@link BUILD_BUG_FIX}), never a silently shorter `dist/sources.json`; an answer
+ * without `positions` (an older parser, a test's stand-in) has none. Each file sent gets the length of each of its
+ * lines, counted from the text sent with the line breaks TypeScript counts ({@link lineLengths}).
+ */
+export function readPositions(raw: unknown, sources: ReadonlyMap<string, string>, found: ReadonlyMap<string, Shadow | undefined>, stderr = "", where = ""): SourcePositions {
+  const lines = new Map<string, readonly number[]>();
+  for (const [name, text] of sources) lines.set(name, lineLengths(text));
+  if (raw === undefined) return { lines, found: [] };
+  const bad = (why: string): DefinitionError => parserFailed(`answered malformed source positions (${why})`, stderr, where, undefined, BUILD_BUG_FIX);
+  if (!Array.isArray(raw)) throw bad("not a list");
+  const files: (readonly [string, readonly Position[]])[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw as readonly unknown[]) {
+    if (!Array.isArray(entry) || entry.length !== 2) throw bad("an entry is not [file, positions]");
+    const [file, list] = entry as readonly unknown[];
+    if (typeof file !== "string" || !sources.has(file)) throw bad(`${JSON.stringify(file)} is not a file it was sent`);
+    if (found.get(file) !== undefined) throw bad(`${file} has a finding`);
+    if (seen.has(file)) throw bad(`${file} is listed twice`);
+    seen.add(file);
+    if (!Array.isArray(list)) throw bad(`the positions of ${file} are not a list`);
+    const positions: Position[] = [];
+    for (const item of list as readonly unknown[]) {
+      const position = positionOf(item);
+      if (position === undefined) throw bad(`a position of ${file} is malformed`);
+      positions.push(position);
+    }
+    files.push([file, positions]);
+  }
+  return { lines, found: files };
+}
+
+/** `raw` as a position, or `undefined` when it is not one. */
+function positionOf(raw: unknown): Position | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const { path, line, column } = raw as { readonly path?: unknown; readonly line?: unknown; readonly column?: unknown };
+  const positive = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
+  if (!Array.isArray(path) || path.length === 0 || !path.every((segment) => typeof segment === "string") || !positive(line) || !positive(column)) return undefined;
+  return { path: [...(path as readonly string[])], line, column };
+}
+
+/**
+ * The length of each line of `text` in UTF-16 code units, without its line break. The breaks are the ones the
+ * parser (TypeScript) counts lines by: CR, LF, CRLF, U+2028 and U+2029, so a lone CR or a U+2028 in a string
+ * moves the build's lines exactly as it moves the parser's.
+ */
+function lineLengths(text: string): number[] {
+  const lengths: number[] = [];
+  let start = 0;
+  for (const found of text.matchAll(/\r\n?|[\n\u2028\u2029]/g)) {
+    lengths.push(found.index - start);
+    start = found.index + found[0].length;
+  }
+  lengths.push(text.length - start);
+  return lengths;
 }

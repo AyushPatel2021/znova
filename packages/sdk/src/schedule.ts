@@ -16,7 +16,7 @@ import { DefinitionError, requireFunction, requireModelId, requireSnake, require
 import { isCondition } from "./condition.ts";
 import { isSealed, plainCopy, sealed } from "./snapshot.ts";
 import type { AnyFields } from "./fields.ts";
-import type { Filter, Path } from "./filter.ts";
+import { declaredAst, type Filter, type Path } from "./filter.ts";
 import type { ScheduleJson } from "./manifest.ts";
 import type { ModelRef, Role } from "./security.ts";
 
@@ -118,7 +118,7 @@ export function defineSchedule<F extends AnyFields>(input: ScheduleDef<F>): Sche
       function: def.function,
       run_as: runAs,
       ...(def.model !== undefined ? { model: def.model.id } : {}),
-      ...(def.filter !== undefined ? { filter: def.filter.ast } : {}),
+      ...(def.filter !== undefined ? { filter: declaredAst(def.filter, `the filter of schedule ${def.name}`) } : {}),
       ...(reads.length > 0 ? { reads } : {}),
     },
   }, `schedule ${def.name}`);
