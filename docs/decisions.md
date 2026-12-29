@@ -28003,9 +28003,9 @@ measurement asks for one).
     draws and refusals (`zn_sequence_draws_total{kind}`, `zn_sequence_refused_total{reason}`; 7.17 part
     7), the job
     worker's job and effect slots, the tenant cache and holds, the log queue, the process, the per-channel
-    statement counters, the build. Known gaps (sources written, nothing to
-    read yet): `EgressShares` (`Egress::stats`: shares, failed names, breakers) waits for the server's
-    first `Egress`, which pushes it beside `metrics::sources`.
+    statement counters, the build, and the server's egress client (`EgressShares`, `Egress::stats`:
+    shares, failed names, breakers, stored secrets' opens and refusals), pushed by `metrics::sources`
+    from `AppState::egress`, which the start sets from `ZN_EGRESS_*` before it serves (#943).
   - JSON logs (`ZN_LOG_FORMAT=json`) through the line queue (`ZN_LOG_QUEUE`, `ZN_LOG_QUEUE_BYTES`), a
     second rule-11 line redacting any field named like a password, token, secret, authorization,
     cookie, credential or key, in any case; the text format applies the same rule (`text_fields`).

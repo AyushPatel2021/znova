@@ -1414,7 +1414,8 @@ the one outbound HTTP client, decisions 7.2
 "Shared bounds" (all ZN-H430 naming the
 variable with ZN-G819 out of range; an unset
 share takes its default capped by the setting
-it sits under): ZN_EGRESS_RESOLVER_SLOTS 32
+it sits under, and the resolve hold is raised
+to the resolve timeout): ZN_EGRESS_RESOLVER_SLOTS 32
 (1..1024), ZN_EGRESS_RESOLVER_PER_TENANT 8
 (1..resolver slots), ZN_EGRESS_RESOLVER_WAIT_MS
 100 (1..10000), ZN_EGRESS_RESOLVE_TIMEOUT_MS

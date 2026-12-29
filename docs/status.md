@@ -221,7 +221,7 @@ declares `targets` (`target` in the SDK), checked against the table `zn_engine::
 moved. Next: PR 2 (the answer's `open`, `ZN-L630`-`ZN-L633`) and PR 3 (the `action-button` `target`, `ZN-E566`).
 The server's outbound client (EG1, #943; decisions 7.2 "Shared bounds"): the start builds one `zn_egress::Egress`
 from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; out of range `ZN-H430` with `ZN-G819`,
-root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; AI1b (#437) calls it.
+root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).
 
 ## Tooling, private research, release checklist
 
