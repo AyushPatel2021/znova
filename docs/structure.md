@@ -439,7 +439,14 @@ znova/
                                   values' re-cut page (`Fit`, `RecutPage`, `Tx::recut`) in
                                   `render/money.rs` (unit tests in `render/tests/money.rs`), live
                                   in `tests/money.rs` and the vectors in `tests/formula.rs`, the
-                                  cut's render bench `benches/currency_cut.rs`
+                                  cut's render bench `benches/currency_cut.rs`;
+                                  `bulk` (decisions 7.26 part 6, DD3: `Bulk`, `BulkModel`,
+                                  `Parent`, `RunsInto`, `IdRun`, `MAX_PAGE_BYTES`,
+                                  `Tx::bulk_insert`; unit tests in `bulk/tests.rs`) and
+                                  `render/bulk.rs` (one page's tree in one statement, a `MERGE`
+                                  over `unnest` per model, unit tests in `render/tests/bulk.rs`),
+                                  live in `tests/bulk.rs`, the render bench `benches/bulk_insert.rs`
+                                  and the measurement `examples/bulk_measure.rs`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;
                                   `path_index.rs`: the `(tenant_id, column, id)` index of every declared
                                   filter nothing else covers, `(tenant_id, column, <default order>, id)` for

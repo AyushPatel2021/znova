@@ -71,6 +71,19 @@ pub enum RenderError {
     /// its octets, a walk page of no rows, a next place or adoption cursor that is no walk, an
     /// escapee page without its cursor, a start without roots).
     Cascade(&'static str),
+    /// `ZN-S318`: a bulk insert's model out of shape ([`crate::bulk::Bulk`]; `why` says how: a
+    /// parent that is not an earlier model, a position outside the parent's rows, positions not one
+    /// per row, the parent column also written, a model of another tenant, `returning` given, a
+    /// runs sink naming a column twice).
+    BulkParent {
+        model: usize,
+        row: usize,
+        why: &'static str,
+    },
+    /// `ZN-S319`: a bulk insert page's parameters take more bytes of its `Bind` message than
+    /// Postgres reads in one message ([`crate::bulk::MAX_PAGE_BYTES`]), refused before anything is
+    /// sent: the bytes they take and the most.
+    PageTooLarge { bytes: usize, max: usize },
 }
 
 impl RenderError {
@@ -97,6 +110,8 @@ impl RenderError {
             Self::NoDecimals => "ZN-S360",
             Self::Overlay(_) => "ZN-S398",
             Self::Cascade(_) => "ZN-S399",
+            Self::BulkParent { .. } => "ZN-S318",
+            Self::PageTooLarge { .. } => "ZN-S319",
         }
     }
 }
@@ -142,6 +157,14 @@ impl fmt::Display for RenderError {
             ),
             Self::Overlay(why) => write!(f, "a delete job's overlay or term is malformed: {why}"),
             Self::Cascade(why) => write!(f, "a delete job's statement is malformed: {why}"),
+            Self::BulkParent { model, row, why } => {
+                write!(f, "bulk insert model {model}, row {row}: {why}")
+            }
+            Self::PageTooLarge { bytes, max } => write!(
+                f,
+                "a bulk insert page's parameters take {bytes} bytes, above the {max} one message \
+                 carries: send fewer rows per page"
+            ),
         }
     }
 }
