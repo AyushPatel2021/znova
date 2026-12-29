@@ -2040,7 +2040,8 @@ fn unindexed_group_cases() -> Vec<Case> {
             json!({ "group_by": ["terms"],
                     "records": { "fields": ["number", "customer"], "limit": 5 } }),
         ),
-        // The same in an order no index holds: the large groups by their laterals (#881).
+        // The same in an order no index holds: the large groups past an eighth of the page by
+        // their laterals, the rest by the scan (#881, #891).
         post(
             "group orders by an unindexed field with records in an unindexed order",
             GROUP,
