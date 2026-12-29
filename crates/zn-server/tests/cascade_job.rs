@@ -1245,3 +1245,49 @@ fn expected_edges_after_a_renamed_table() -> Result {
         Ok(())
     })?
 }
+
+/// A caller with no user (a schedule run as its role, a tool's operator) reads no job: the same
+/// `404 ZN-H518` as a missing id, before any statement, even for a job that exists.
+#[test]
+fn jobs_route_no_user_404_sends_nothing() -> Result {
+    zn_sql::block_on(async {
+        let (s, _worker) = setup().await?;
+        let (item, _) = item_with_notes(&s, "Lamp", 0).await?;
+        let id = started(&s, &[item], 7).await?;
+        let principal = zn_auth::Principal {
+            tenant: s.acme,
+            user: 7,
+            roles: vec!["demo:user".to_owned()],
+            company: 1,
+            companies: vec![1],
+            tz: zn_auth::UTC.to_owned(),
+        };
+        let mut caller = zn_server::caller::Caller::new(
+            s.state.registry(),
+            principal,
+            std::time::SystemTime::now(),
+            None,
+        )
+        .ok_or("a caller")?;
+        caller.user = None;
+        let (answer, sent) = measure(zn_server::cascade::route::read(
+            axum::extract::State(s.state.clone()),
+            caller,
+            axum::extract::Path(id.to_string()),
+        ))
+        .await;
+        Budget {
+            statements: 0,
+            round_trips: 0,
+        }
+        .check("a caller with no user", sent)?;
+        let Err(e) = answer else {
+            return Err("a caller with no user read the job".into());
+        };
+        assert_eq!(
+            (e.status, e.code),
+            (StatusCode::NOT_FOUND, zn_server::cascade::route::NO_JOB)
+        );
+        Ok(())
+    })?
+}

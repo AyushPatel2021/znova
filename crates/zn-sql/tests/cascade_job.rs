@@ -14,7 +14,8 @@
 //!    whose queue job is live (parked and running past its lease included) and not for a dead one;
 //!    it refuses dead and purged jobs, waits out a purge in flight, and a dead or purged job it does
 //!    not refuse (past the lock cap, or held) keeps the phase;
-//! 7. an adoption takes the job once for two workers; the jobs route reads the starter's job only;
+//! 7. an adoption takes the job once for two workers, and takes no advisory key (from zero edges,
+//!    beside the install's edge lock); the jobs route reads the starter's job only;
 //!    the clean-up pages remove work rows, then values, a lock cap at a time;
 //! 8. every statement leads with the tenant; the across role check reads the current schema; the
 //!    migration's index and check are in place, and the check counts octets as the cursor does.
@@ -2307,5 +2308,60 @@ async fn edges_match_refuses_a_renamed_leaf() -> Result {
         .batch_execute("DROP VIEW zt_leaf; ALTER TABLE zt_leaf_old RENAME TO zt_leaf")
         .await?;
     assert!(check().await?, "renamed back");
+    Ok(())
+}
+
+/// An adoption of a job whose edges are all zero (a job no release's digest names) takes no
+/// advisory key: its gate rides in its one statement, so it goes on while the install holds the
+/// edge lock exclusive, and the page's transaction holds no advisory lock after it.
+#[tokio::test]
+async fn adoption_from_zero_edges_takes_no_key() -> Result {
+    let (t, owner, db) = migrated(100).await?;
+    owner
+        .batch_execute("INSERT INTO zt_project VALUES (1, 1);")
+        .await?;
+    let job = start(&db, 1, "zt_project", &[1]).await?;
+    owner
+        .batch_execute(&format!(
+            "UPDATE zn_cascade SET edges = decode(repeat('00', 32), 'hex') WHERE id = {job};"
+        ))
+        .await?;
+    let install = connect(t.owner_url()).await?;
+    install
+        .batch_execute(&format!(
+            "SELECT pg_advisory_lock({})",
+            zn_sql::cascade::EDGE_LOCK
+        ))
+        .await?;
+    let tables = strings(&["zt_project", "zt_task"]);
+    let expected = strings(&EXPECTED);
+    let reach = Reach {
+        schema: "public",
+        tables: &tables,
+        expected: &expected,
+    };
+    let tx = db.begin(TenantId(1)).await?;
+    let (adopted, sent) = measure(tx.cascade_adopt(
+        job,
+        &[0; 32],
+        &[9; 32],
+        &reach,
+        &Cursor::start(),
+        &Cursor::Recount,
+    ))
+    .await;
+    one("an adoption", sent)?;
+    assert_eq!(adopted?, Some(JobState::Walking));
+    let keys = int(
+        &owner,
+        &format!(
+            "SELECT count(*) FROM pg_locks AS l JOIN pg_stat_activity AS a ON a.pid = l.pid \
+             WHERE l.locktype = 'advisory' AND a.usename = '{}'",
+            app_name()
+        ),
+    )
+    .await?;
+    assert_eq!(keys, 0, "the page holds no advisory key");
+    tx.commit().await?;
     Ok(())
 }
