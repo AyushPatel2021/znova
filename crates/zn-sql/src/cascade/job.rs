@@ -130,6 +130,9 @@ pub struct Walked {
     pub at: Option<After>,
     /// Whether the job row took the new cursor (false when the job left `walking` and `fencing`).
     pub written: bool,
+    /// Sources read, at most the page asked: with `hits`, what the page counts against its rows
+    /// left, so a level of childless sources ends the page too (#935).
+    pub sources: u32,
 }
 
 /// The page's children of one walk edge, `<table>` and `<column>` the edge's: the sources (the
@@ -138,7 +141,9 @@ pub struct Walked {
 /// inserted as a work row of round `$8`, or stamped again from an older generation (round below
 /// `$12`; never a root, round 0), its `xmax = 0` telling an insert; then the job's cursor (`$9`
 /// patched with the keyset, or `$10` once the edge ended, both with the joined and found counts
-/// from `$13` and `$14`) and its last round.
+/// from `$13` and `$14`) and its last round. It answers the children read, the rows written and
+/// joined, whether the edge ended, the keyset, whether the job took the cursor, and last the
+/// sources read.
 const WALK: &str = "WITH src AS (SELECT w.id FROM zn_cascade_work AS w \
      WHERE w.tenant_id = $1::int8 AND w.job = $2::int8 AND w.round = $4::int8 AND w.model = $3::text \
      AND ($15::int8 IS NULL OR w.id >= $15::int8) ORDER BY w.id LIMIT $7::int8), \
@@ -158,7 +163,7 @@ const WALK: &str = "WITH src AS (SELECT w.id FROM zn_cascade_work AS w \
      p AS (SELECT k.hits < $7::int8 AND k.srcs < $7::int8 AS ended, \
      CASE WHEN k.hits = $7::int8 THEN k.ls ELSE k.top END AS src, \
      CASE WHEN k.hits = $7::int8 THEN k.lc ELSE 9223372036854775807 END AS child, \
-     n.stamped, n.joined, k.hits FROM k, n), \
+     n.stamped, n.joined, k.hits, k.srcs FROM k, n), \
      cur AS (UPDATE zn_cascade AS j SET cursor = jsonb_set(jsonb_set(CASE WHEN p.ended \
      THEN $10::jsonb ELSE jsonb_set(jsonb_set($9::jsonb, '{src}', to_jsonb(p.src)), '{child}', \
      to_jsonb(p.child)) END, '{joined}', to_jsonb($13::int8 + p.joined)), '{found}', \
@@ -167,7 +172,8 @@ const WALK: &str = "WITH src AS (SELECT w.id FROM zn_cascade_work AS w \
      state = 'walking', updated_at = now() FROM p \
      WHERE j.tenant_id = $1::int8 AND j.id = $2::int8 AND j.state IN ('walking', 'fencing') \
      RETURNING 1) \
-     SELECT p.hits, p.stamped, p.joined, p.ended, p.src, p.child, (SELECT count(*) FROM cur) FROM p";
+     SELECT p.hits, p.stamped, p.joined, p.ended, p.src, p.child, (SELECT count(*) FROM cur), \
+     p.srcs FROM p";
 
 /// A re-walk's escapee page: the first `$4` of the job's rows a generation starting at round `$3`
 /// did not reach (`0 < round < $3`, over the round index) go, and the cursor (`$5`) counts them
@@ -273,7 +279,9 @@ impl Tx {
     /// One statement of the walk ([`WALK`]): the children of the sources at `walk`'s level and
     /// keyset along `edge`, at most `left` (and at most the lock cap), stamped round
     /// `walk.s0 + walk.level`; the job's cursor patched with the new keyset, or set to `next` (with
-    /// the counts carried) once the edge has nothing left at this level.
+    /// the counts carried) once the edge has nothing left at this level. It answers the sources it
+    /// read too ([`Walked::sources`]): the caller counts the larger of them and the children
+    /// against its page, so a page of childless sources ends as a page of children does.
     ///
     /// # Errors
     /// `ZN-S399` (nothing sent) when `next` is no walk or `left` is 0; `ZN-S334` (nothing sent)
@@ -311,6 +319,7 @@ impl Tx {
             ended,
             at,
             written: count(6)? == 1,
+            sources: count(7)?,
         })
     }
 

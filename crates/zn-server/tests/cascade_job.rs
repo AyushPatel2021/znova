@@ -1361,3 +1361,247 @@ fn the_live_job_cap_follows_its_setting() -> Result {
         Ok(())
     })?
 }
+
+// ── the first generation and the page bound | #933, #935 ──
+
+/// Starts a delete job of the `model` records `ids` in ACME for user `starter`, committed: its id.
+async fn start_of(s: &Server, model: &str, ids: &[i64], starter: i64) -> Result<i64> {
+    let root = s.state.registry().model(model).ok_or("model")?.handle();
+    let tx = s.db.db().begin(s.acme).await?;
+    match zn_server::cascade::start::start(&s.state, &tx, root, ids, Some(starter)).await {
+        Ok(Answer::Started(id)) => {
+            tx.commit().await?;
+            Ok(id)
+        }
+        Ok(Answer::Refused(e)) | Err(e) => {
+            tx.rollback().await?;
+            Err(format!("{} {}", e.code, e.message).into())
+        }
+    }
+}
+
+/// An item with no notes: its first walk stamps nothing, so the job's round stays 0. Its first
+/// fence passes, the next generation walks from round 1, and as the last fence passed that
+/// generation ends the job's walk (it no longer fences again for ever, #933).
+#[test]
+fn a_childless_root_reaches_checking() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (item, _) = item_with_notes(&s, "Bare", 0).await?;
+        let id = started(&s, &[item], 7).await?;
+        let before = s.state.cascade_jobs().cascade_jobs();
+        let checking = drive(&s, &worker, id, in_state(JobState::Checking))
+            .await?
+            .ok_or("gone")?;
+        assert_eq!(checking.cursor, Some(Cursor::Zero));
+        assert_eq!(
+            work(&s, s.acme, id).await?,
+            [("demo_item".to_owned(), item, 0)]
+        );
+        let after = s.state.cascade_jobs().cascade_jobs();
+        assert!(after.generations >= before.generations + 2, "{after:?}");
+        Ok(())
+    })?
+}
+
+/// A root model no reference walks from: its walk has no edges, so every generation ends at once
+/// and the job still reaches `checking` once its fence passed (#933).
+#[test]
+fn a_model_without_edges_reaches_checking() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (_, notes) = item_with_notes(&s, "Lamp", 1).await?;
+        let [note] = notes[..] else {
+            return Err("one note".into());
+        };
+        let handle = s
+            .state
+            .registry()
+            .model("demo:note")
+            .ok_or("demo:note")?
+            .handle();
+        let relied = relied(s.state.registry(), s.state.plan(), handle).ok_or("relied")?;
+        assert!(relied.edges().is_empty(), "demo:note has no walk edges");
+        let id = start_of(&s, "demo:note", &[note], 7).await?;
+        let checking = drive(&s, &worker, id, in_state(JobState::Checking))
+            .await?
+            .ok_or("gone")?;
+        assert_eq!(checking.cursor, Some(Cursor::Zero));
+        assert_eq!(
+            work(&s, s.acme, id).await?,
+            [("demo_note".to_owned(), note, 0)]
+        );
+        Ok(())
+    })?
+}
+
+/// A job adopted while its fence has not passed walks again from its roots and, as that fence is
+/// still open, fences again (a writer that began before the first walk may still add a child the
+/// walk did not see): it stays `fencing` while the writer runs, and reaches `checking` once the
+/// writer commits (#933).
+#[test]
+fn an_adopted_job_fences_again_when_its_fence_had_not_passed() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (lamp, _) = item_with_notes(&s, "Lamp", 2).await?;
+        let (_, desks) = item_with_notes(&s, "Desk", 1).await?;
+        let [other] = desks[..] else {
+            return Err("one note".into());
+        };
+        let t = s.acme.0;
+        let writer = Admin::connect(s.db.owner_url()).await?;
+        writer
+            .script(&format!(
+                "BEGIN; SELECT set_config('zn.tenant_id', '{t}', true); \
+                 UPDATE demo_note SET text = 'held' WHERE tenant_id = {t} AND id = {other};"
+            ))
+            .await?;
+        let id = started(&s, &[lamp], 7).await?;
+        let fencing = |r: Option<&JobRow>| {
+            r.is_some_and(|r| r.state == JobState::Fencing && r.cursor == Some(Cursor::Fence))
+        };
+        let first = drive(&s, &worker, id, fencing).await?.ok_or("gone")?;
+        assert!(!first.fenced, "the writer holds the fence");
+        let zeros = format!("'\\x{}'::bytea", "00".repeat(32));
+        set_job(&s, id, &format!("edges = {zeros}")).await?;
+        let queue = first.queue_job.ok_or("queue job")?;
+        let mut adopted = None;
+        for _ in 0..20 {
+            due(&s, queue).await?;
+            worker.pass(s.acme).await?;
+            let now = live_row(&s, id).await?;
+            assert!(
+                !matches!(now.cursor, Some(Cursor::Await)) && now.state != JobState::Checking,
+                "it left its fence while the writer runs: {now:?}"
+            );
+            if now.edges != [0; 32] && fencing(Some(&now)) && now.fence_xid != first.fence_xid {
+                adopted = Some(now);
+                break;
+            }
+        }
+        let adopted = adopted.ok_or("it never fenced again")?;
+        assert!(adopted.round > first.round, "walked again: {adopted:?}");
+        // While the writer runs it stays at its fence.
+        due(&s, queue).await?;
+        worker.pass(s.acme).await?;
+        assert!(fencing(Some(&live_row(&s, id).await?)));
+        writer.script("COMMIT").await?;
+        drive(&s, &worker, id, in_state(JobState::Checking)).await?;
+        Ok(())
+    })?
+}
+
+/// A job `fencing` with an escapee cursor (a passed fence's page with no edges, cut after the lock
+/// cap of escapees) resumes its escapee pages, then moves into `checking` (#933).
+#[test]
+fn a_fencing_job_resumes_its_escapee_pages() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (item, notes) = item_with_notes(&s, "Lamp", 1).await?;
+        let (_, others) = item_with_notes(&s, "Desk", 1).await?;
+        let ([note], [escapee]) = (&notes[..], &others[..]) else {
+            return Err("one note each".into());
+        };
+        let id = started(&s, &[item], 7).await?;
+        drive(&s, &worker, id, in_state(JobState::Checking)).await?;
+        // A row of the first generation (round 1) the re-walk from round 2 did not reach.
+        let escape = Cursor::Escape {
+            s0: 2,
+            joined: 0,
+            escapees: 0,
+        }
+        .encode()?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "SELECT set_config('zn.tenant_id', '{t}', false); \
+             INSERT INTO zn_cascade_work (tenant_id, model, id, job, round) \
+             VALUES ({t}, 'demo_note', {escapee}, {id}, 1);"
+        ))
+        .await?;
+        set_job(
+            &s,
+            id,
+            &format!("state = 'fencing', cursor = '{escape}'::jsonb"),
+        )
+        .await?;
+        drive(&s, &worker, id, in_state(JobState::Checking)).await?;
+        let mut want = vec![
+            ("demo_item".to_owned(), item, 0),
+            ("demo_note".to_owned(), *note, 2),
+        ];
+        want.sort();
+        assert_eq!(work(&s, s.acme, id).await?, want);
+        Ok(())
+    })?
+}
+
+/// A walk page counts the sources it read against its rows, so childless sources end it as
+/// children do: behind an item whose notes nearly fill the page, three lock caps of childless
+/// items cost one walk statement a page, never one per childless source (#935, rule 17).
+#[test]
+fn a_walk_page_counts_childless_sources_against_its_cap() -> Result {
+    zn_sql::block_on(async {
+        let (s, _worker) = setup().await?;
+        let mut pool = zn_sql::DbConfig::jobs(s.db.app_url(), 2);
+        pool.lock_cap = 4;
+        let db = zn_sql::Db::connect(&pool).await?;
+        let handler =
+            zn_server::cascade::job::Delete::new(s.state.clone(), Duration::from_hours(1));
+        let (first, notes) = item_with_notes(&s, "Lamp", 3).await?;
+        let mut roots = vec![first];
+        for n in 0..12 {
+            roots.push(item_with_notes(&s, &format!("Bare {n}"), 0).await?.0);
+        }
+        let id = started(&s, &roots, 7).await?;
+        // The statements of each walk page, in order.
+        let mut pages: Vec<u32> = Vec::new();
+        for _ in 0..100 {
+            let before = live_row(&s, id).await?;
+            if before.state == JobState::Checking {
+                break;
+            }
+            let walking = before.state == JobState::Walking
+                || (before.cursor == Some(Cursor::Fence) && before.fenced);
+            let tx = db.begin(s.acme).await?;
+            let (step, sent) = measure(handler.page_for(s.acme, id, &tx)).await;
+            match step {
+                Ok(step) => {
+                    tx.commit().await?;
+                    if matches!(step, zn_jobs::Step::Wait(_)) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+                Err(e) => {
+                    tx.rollback().await?;
+                    return Err(format!("{e:?}").into());
+                }
+            }
+            assert!(sent.statements <= 3, "a page sent {sent}");
+            if walking {
+                pages.push(sent.statements);
+                if sent.statements == 2 {
+                    Budget {
+                        statements: 2,
+                        round_trips: 2,
+                    }
+                    .check("a walk page", sent)?;
+                }
+            }
+        }
+        assert_eq!(live_row(&s, id).await?.state, JobState::Checking);
+        // Generation 1: four pages of sources, the empty level 1, its end (the fence). Generation
+        // 2: the passed fence's page, three more of sources, level 1, then the escapee page with
+        // the move.
+        let mut want = vec![2; 11];
+        want.push(3);
+        assert_eq!(pages, want);
+        let mut rows: Vec<(String, i64, i64)> = roots
+            .iter()
+            .map(|r| ("demo_item".to_owned(), *r, 0))
+            .collect();
+        rows.extend(notes.iter().map(|n| ("demo_note".to_owned(), *n, 2)));
+        rows.sort();
+        assert_eq!(work(&s, s.acme, id).await?, rows);
+        Ok(())
+    })?
+}
