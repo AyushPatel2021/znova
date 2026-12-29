@@ -417,8 +417,8 @@ pub fn int(i: i64) -> Value {
 /// cross-tenant listings that read them, the held tenants' listing (`zn_held_tenants`, read by
 /// every run; `sql-0004-held-tenants`), and the audit log (every run makes its partitions and each
 /// tenant's head; `sql-0008-audit-log`), the counter table, the delete jobs' listing
-/// (`sql-0012-cascade-tenants`), and the tenant table with the listing of the tenants behind a
-/// release (`sql-0020-behind-tenants`).
+/// (`sql-0012-cascade-tenants`), the tenant table with the listing of the tenants behind a
+/// release (`sql-0020-behind-tenants`), and the money functions (`sql-0018-money`).
 pub fn listings() -> Result<Vec<zn_sql::ddl::FrameworkMigration>> {
     let app = app_role()?;
     let across = std::env::var("ZN_TEST_PG_ACROSS")
@@ -445,6 +445,8 @@ pub fn listings() -> Result<Vec<zn_sql::ddl::FrameworkMigration>> {
         ops: zn_sql::control::tenant_tables(None)?,
     });
     out.extend(zn_sql::across::behind_migrations(&app, &across)?);
+    // The money functions every write of a money field calls (docs/decisions.md 7.20 part 4).
+    out.extend(zn_sql::money::framework_migrations(&app)?);
     Ok(out)
 }
 

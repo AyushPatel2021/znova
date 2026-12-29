@@ -20,7 +20,7 @@ use zn_runtime::{IdRef, Labels, LogicCode, LogicError, WriteOp, WriteSet};
 use zn_sql::Ident;
 use zn_sql::query::{Col, Cond, Value};
 
-use super::apply::{Ran, RunRow, Writer, fault, reads_any};
+use super::apply::{Coming, Ran, RunRow, Writer, fault, reads_any};
 use super::callers::{self, Judged, Written};
 use super::changes::{Changes, Links};
 use super::fields::SYSTEM;
@@ -105,6 +105,7 @@ pub async fn apply<'s>(
     let mut run: Option<Run<'s>> = None;
     let mut pending = ScopeChecks::default();
     let checks = &mut pending;
+    w.coming(coming(state.registry(), set));
     for (i, op) in set.ops.iter().enumerate() {
         let ctx = Op {
             o,
@@ -595,6 +596,9 @@ impl<'s> Run<'s> {
             let ids = self.items.iter().map(|i| i.id);
             check_before_delete(w, model, &first.scope, ids, checks).await?;
         }
+        if let Some(last) = self.items.last() {
+            w.coming_from(last.op + 1);
+        }
         let ran = if self.items.len() < 2 {
             None
         } else {
@@ -623,6 +627,7 @@ impl<'s> Run<'s> {
                 Write::Delete => None,
             };
             if !together {
+                w.coming_from(op + 1);
                 write_one(w, model, &scope, id, write).await?;
             }
             if let Some(fires) = fires {
@@ -955,6 +960,30 @@ fn reads_stored<'c>(
             reads
         }
     }
+}
+
+// ── What a write set still sends after an op | docs/decisions.md 7.20 part 4, #912 ──
+
+/// The writes of `set` by op, for [`Writer::coming_from`]: an op naming a model that is not
+/// installed, or sending mail, writes nothing (the first stops the set).
+fn coming(registry: &Registry, set: &WriteSet) -> Coming {
+    let mut coming = Coming::default();
+    for (i, op) in set.ops.iter().enumerate() {
+        match op {
+            WriteOp::Create { model, .. } | WriteOp::Delete { model, .. } => {
+                if let Some(m) = registry.model(model) {
+                    coming.rows(i, m.handle());
+                }
+            }
+            WriteOp::Update { model, values, .. } => {
+                if let Some(m) = registry.model(model) {
+                    coming.fields(i, m.handle(), values.keys());
+                }
+            }
+            WriteOp::SendMail { .. } => {}
+        }
+    }
+    coming
 }
 
 #[cfg(test)]

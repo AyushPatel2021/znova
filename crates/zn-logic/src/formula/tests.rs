@@ -522,29 +522,10 @@ fn every_currency_vector_gives_the_same_digits() {
     );
 }
 
-/// A value stored at exactly `d` decimals (decisions 7.20 part 4): padded, its trailing zeros past
-/// `d` dropped, refused for a non-zero digit past `d`. A test helper over [`Dec::round`] (no
-/// production caller yet).
+/// A value stored at exactly `d` decimals ([`crate::money::fit`], whose own tests run the `fit`
+/// vectors).
 fn fit(value: &Dec, d: u16) -> Option<Dec> {
-    let cut = value.round(d, Rounding::Down).unwrap();
-    (cut.compare(value) == std::cmp::Ordering::Equal).then_some(cut)
-}
-
-#[test]
-fn every_fit_vector_gives_the_same_digits() {
-    let v = vectors();
-    let cases = v["fit"].as_array().unwrap();
-    assert!(cases.len() >= 80, "the vector file holds the fit cases");
-    let mut wrong = Vec::new();
-    for case in cases {
-        let value = dec(&case["value"]).unwrap();
-        let d = u16::try_from(case["decimals"].as_u64().unwrap()).unwrap();
-        let got = fit(&value, d).map_or_else(|| json!("refused"), |v| json!(v.to_string()));
-        if got != case["expect"] {
-            wrong.push(format!("{case}: got {got}"));
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    crate::money::fit(value, i64::from(d)).ok()
 }
 
 #[test]
@@ -765,5 +746,119 @@ fn the_currency_decimals_range_is_the_sql_functions_range() {
     assert_eq!(
         MAX_CURRENCY_DECIMALS,
         u16::from(zn_sql::money::MAX_DECIMALS)
+    );
+}
+
+// ── A delta of children's money (O8) ──
+
+fn charge(owner: Option<&str>, amount: Option<&str>, currency: Option<&str>) -> Rec {
+    Rec::from_case(&json!({"row": {"order": owner, "charge": amount, "currency": currency}}))
+}
+
+type Shape = Option<Vec<(i64, String, Option<i64>)>>;
+
+fn money_deltas(f: &Formula, old: Option<&Rec>, new: Option<&Rec>) -> Result<Shape, Fault> {
+    Ok(delta_money(
+        f,
+        Relation::Children { inverse: "order" },
+        "currency",
+        old,
+        new,
+    )?
+    .map(|d| {
+        d.owners
+            .iter()
+            .zip(&d.deltas)
+            .zip(&d.currencies)
+            .map(|((o, v), c)| (*o, v.to_string(), *c))
+            .collect()
+    }))
+}
+
+#[test]
+fn a_money_delta_names_every_touched_owner_with_its_currency() {
+    let cut = parse(
+        json!({"op": "round", "args": [{"op": "sum", "path": "lines",
+        "of": {"field": "charge"}}], "scale": "currency"}),
+    );
+    let a = charge(Some("7"), Some("1.500"), Some("3"));
+    let d = |o: i64, v: &str, c: Option<i64>| (o, v.to_owned(), c);
+    assert_eq!(
+        money_deltas(&cut, None, Some(&a)),
+        Ok(Some(vec![d(7, "1.500", Some(3))])),
+        "create"
+    );
+    // No change still names the owner and its currency (the `Adjust` checks a zero delta too).
+    assert_eq!(
+        money_deltas(&cut, Some(&a), Some(&a)),
+        Ok(Some(vec![d(7, "0.000", Some(3))])),
+        "a zero delta is kept"
+    );
+    // An empty amount counts as nothing, its currency still counts.
+    let empty = charge(Some("8"), None, Some("9"));
+    assert_eq!(
+        money_deltas(&cut, None, Some(&empty)),
+        Ok(Some(vec![d(8, "0", Some(9))]))
+    );
+    // Moved to another owner: one change on each, in owner order.
+    let moved = charge(Some("2"), Some("1.500"), Some("3"));
+    assert_eq!(
+        money_deltas(&cut, Some(&a), Some(&moved)),
+        Ok(Some(vec![d(2, "1.500", Some(3)), d(7, "-1.500", Some(3))]))
+    );
+    // A null currency never mixes; two currencies for one owner do.
+    let none = charge(Some("7"), Some("2"), None);
+    assert_eq!(
+        money_deltas(&cut, Some(&a), Some(&none)),
+        Ok(Some(vec![d(7, "0.500", Some(3))]))
+    );
+    let other = charge(Some("7"), Some("1.500"), Some("4"));
+    assert_eq!(
+        money_deltas(&cut, Some(&a), Some(&other)),
+        Err(Fault::Mixed {
+            path: "lines".to_owned()
+        })
+    );
+}
+
+#[test]
+fn a_money_delta_follows_only_a_cut_sum_over_children() {
+    let a = charge(Some("7"), Some("1.5"), Some("3"));
+    let digits = parse(
+        json!({"op": "round", "args": [{"op": "sum", "path": "lines",
+        "of": {"field": "charge"}}], "scale": 2}),
+    );
+    assert_eq!(
+        money_deltas(&digits, None, Some(&a)),
+        Ok(Some(vec![(7, "1.50".to_owned(), Some(3))]))
+    );
+    let past = charge(Some("7"), Some("1.555"), Some("3"));
+    assert_eq!(money_deltas(&digits, None, Some(&past)), Ok(None));
+    for other in [
+        json!({"op": "sum", "path": "lines", "of": {"field": "charge"}}),
+        json!({"op": "round", "args": [{"op": "sum", "path": "customer.orders", "of": {"field": "charge"}}], "scale": "currency"}),
+        json!({"op": "round", "args": [{"op": "sum", "path": "lines",
+            "of": {"op": "round", "args": [{"field": "charge"}], "scale": "currency"}}], "scale": "currency"}),
+        json!({"op": "round", "args": [{"op": "sum", "path": "lines",
+            "of": {"op": "sum", "path": "parts", "of": {"field": "charge"}}}], "scale": "currency"}),
+    ] {
+        assert_eq!(
+            money_deltas(&parse(other.clone()), None, Some(&a)),
+            Ok(None),
+            "{other}"
+        );
+    }
+    let cut = parse(
+        json!({"op": "round", "args": [{"op": "sum", "path": "lines",
+        "of": {"field": "charge"}}], "scale": "currency"}),
+    );
+    assert_eq!(
+        delta_money(&cut, Relation::Links, "currency", None, Some(&a)).unwrap(),
+        None
+    );
+    let odd = charge(Some("7"), Some("1"), Some("3.5"));
+    assert_eq!(
+        money_deltas(&cut, None, Some(&odd)).unwrap_err().code(),
+        "ZN-E230"
     );
 }
