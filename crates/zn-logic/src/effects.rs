@@ -1679,13 +1679,18 @@ impl Effects<'_> {
     }
 
     /// The re-fits no recompute settled: per model and currency column, one statement per settle
-    /// page ([`Effects::recompute_page`] rows) sets each waiting row's currency to the value the
-    /// write left and re-fits its money columns to it (`zn_money_fit`, the same check the switch's
-    /// own statement makes). Nothing is sent when no row waits.
+    /// page ([`Effects::recompute_page`] rows) re-fits each waiting row's money columns to its
+    /// currency (`zn_money_fit`, the same check the switch's own statement makes). It touches only
+    /// rows whose stored currency is still the one the write left ([`still_at`]), so it sets that
+    /// column to what it holds: a row whose currency moved since (a recompute writing it, which
+    /// re-fits its money in that write, or a `set_null` emptying it) is never moved back. Nothing
+    /// is sent when no row waits.
     async fn refit_left(&mut self) -> Result<(), LogicFault> {
+        let page = usize::try_from(self.page)
+            .unwrap_or(usize::MAX)
+            .clamp(1, zn_sql::render::MAX_ROW_IN_ROWS);
         for (m, currency, money, rows) in self.refits.take() {
             let model = model_of(self.registry, m)?;
-            let page = usize::try_from(self.page).unwrap_or(usize::MAX).max(1);
             for chunk in rows.chunks(page) {
                 self.tx
                     .update(&Update {
@@ -1697,7 +1702,7 @@ impl Effects<'_> {
                         columns: vec![currency.clone()],
                         computed: Vec::new(),
                         rows: chunk.to_vec(),
-                        filter: Cond::True,
+                        filter: still_at(&currency, chunk)?,
                         old: Vec::new(),
                         money: money.clone(),
                     })
@@ -1707,6 +1712,46 @@ impl Effects<'_> {
         }
         Ok(())
     }
+}
+
+/// The rows of `rows` (each its id and its currency as a one-value row) whose stored `currency`
+/// column still holds that value: `(id, currency)` among the pairs, or the id among those left
+/// without a currency and the column null.
+fn still_at(currency: &Ident, rows: &[(i64, Vec<Option<Value>>)]) -> Result<Cond, LogicFault> {
+    let id = col(&ident("id")?)?;
+    let at = col(currency)?;
+    let mut pairs = Vec::new();
+    let mut empty = Vec::new();
+    for (row, value) in rows {
+        match value.first().cloned().flatten() {
+            Some(v) => pairs.push(vec![Value::Int(*row), v]),
+            None => empty.push(Value::Int(*row)),
+        }
+    }
+    let mut any = Vec::new();
+    if !pairs.is_empty() {
+        any.push(Cond::RowIn {
+            cols: vec![id.clone(), at.clone()],
+            rows: pairs,
+        });
+    }
+    if !empty.is_empty() {
+        any.push(Cond::And(vec![
+            Cond::In {
+                col: id,
+                values: empty,
+                negated: false,
+            },
+            Cond::IsNull {
+                col: at,
+                negated: false,
+            },
+        ]));
+    }
+    Ok(match any.len() {
+        1 => any.remove(0),
+        _ => Cond::Or(any),
+    })
 }
 
 #[cfg(test)]
@@ -2296,5 +2341,43 @@ mod tests {
         refits.written(1, &[&total.column], &[1]);
         refits.add(1, &currency, &[(1, yen)], &[]);
         assert_eq!(taken(&mut refits), []);
+    }
+
+    #[test]
+    fn a_left_refit_touches_only_rows_still_at_the_currency_the_write_left() {
+        let currency = id("currency");
+        let at = |c: &str| Col {
+            alias: id(ROOT_ALIAS),
+            column: id(c),
+        };
+        let yen = Value::Int(7);
+        let pairs = Cond::RowIn {
+            cols: vec![at("id"), at("currency")],
+            rows: vec![vec![Value::Int(1), yen.clone()]],
+        };
+        let empty = Cond::And(vec![
+            Cond::In {
+                col: at("id"),
+                values: vec![Value::Int(2)],
+                negated: false,
+            },
+            Cond::IsNull {
+                col: at("currency"),
+                negated: false,
+            },
+        ]);
+        let one = |r: i64, v: Option<Value>| (r, vec![v]);
+        assert_eq!(
+            still_at(&currency, &[one(1, Some(yen.clone()))]).ok(),
+            Some(pairs.clone())
+        );
+        assert_eq!(
+            still_at(&currency, &[one(2, None)]).ok(),
+            Some(empty.clone())
+        );
+        assert_eq!(
+            still_at(&currency, &[one(1, Some(yen)), one(2, None)]).ok(),
+            Some(Cond::Or(vec![pairs, empty]))
+        );
     }
 }

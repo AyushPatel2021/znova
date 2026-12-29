@@ -23012,10 +23012,16 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   writer leaves its re-fit out of the switch's statement (`money::fits_deferring`) and hands it to the settle
   (`Effects::refit`). A recompute that writes the field fits the new value in its own write; a row no recompute
   wrote is re-fitted after the recomputes, before the logic constraints, by one update per model and currency
-  column per settle page that sets the currency again to the value the write left and re-fits to it (the
-  switch's own statement shape, through `zn_money_fit`). Cost: nothing when nothing may recompute the field (the
-  re-fit stays in the switch's statement) or when the recompute writes it; one statement per page only for rows
-  whose recompute left the value as it was, or that the over-approximation picked and nothing recomputed. `at` is the field's
+  column per settle page that re-fits it to its currency through `zn_money_fit` (the switch's own statement
+  shape). It touches only rows whose stored currency is still the one the write left (`(id, currency)` among the
+  pairs, or the id and a null currency), so it sets that column to what it already holds: a row whose currency
+  moved since (a recompute writing it, which re-fits its money in that write, or a `set_null` emptying it) is never
+  moved back. Cost: nothing when nothing may recompute the field (the re-fit stays in the switch's statement) or
+  when the recompute writes it; one statement in its own round trip per page only for rows whose recompute left
+  the value as it was, or that the over-approximation picked and nothing recomputed. Measured (zn-server
+  `tests/money.rs`, the PATCH switch): a switch whose recompute writes the fee sends exactly what the same PATCH
+  naming the currency the record keeps sends; a switch whose fee recomputes to the value it held sends exactly one
+  statement and one round trip more than the same-rate PATCH plus what naming the currency costs. `at` is the field's
   index, which `fitted` reads back into a refused write's pointer. It refuses an update that names the currency
   model's decimals (`ZN-H873`, 409, any value, before the write statement), and `decimals_outside` finds a write of
   decimals outside 0 to 18 (`ZN-H872`, 422, before the write statement). `Registry::currency_table` is the one

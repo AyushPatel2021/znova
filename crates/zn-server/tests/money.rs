@@ -12,6 +12,7 @@ use axum::http::StatusCode;
 use common::shop::{ALICE, CURRENCY, MIA, Patch, RICH, order, shop_patched};
 use common::{ACME, Result, Server, USER, err};
 use serde_json::{Value as Json, json};
+use zn_testkit::measure;
 
 /// A unit (the demo fixture's currency model) of `decimals` (`None`: its default, 2).
 async fn unit(s: &Server, code: &str, decimals: Option<i64>) -> Result<i64> {
@@ -603,12 +604,18 @@ fn a_patch_switch_judges_the_same_record_formula_it_recomputes() -> Result {
             .await?;
         let jpy = currency_id(&s, "JPY").await?;
         let id = one_order(&s, "F1", "17").await?;
-        let patch = async |values: Json| {
-            let version = read_order(&s, id).await?["version"]
+        // A PATCH of order `at` with `values` at its current version, and the statements it sent.
+        let measured = async |at: i64, values: Json| {
+            let version = read_order(&s, at).await?["version"]
                 .as_i64()
                 .ok_or("no version")?;
             let body = json!({"version": version, "values": values});
-            s.patch(ACME, ALICE, "sales:order", id, &body).await
+            let (answer, sent) = measure(s.patch(ACME, ALICE, "sales:order", at, &body)).await;
+            Result::Ok((answer?, sent))
+        };
+        let patch = async |values: Json| {
+            let (answer, _) = measured(id, values).await?;
+            Result::Ok(answer)
         };
         let (status, body) = patch(json!({"deposit": "3", "rate": "1.5"})).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -636,12 +643,47 @@ fn a_patch_switch_judges_the_same_record_formula_it_recomputes() -> Result {
             assert_eq!(kept["fee"], json!("4.50"), "{values}: {kept}");
             assert_eq!(kept["currency"], json!(CURRENCY), "{values}: {kept}");
         }
-        // A rate whose fee fits the yen passes: the fee is judged as recomputed, 6.
-        let (status, body) = patch(json!({"currency": jpy, "rate": "2"})).await?;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        // Orders like F1 before its switch (F2 and F5 with the fee 4.50, F3 and F4 with the fee 6
+        // that fits the yen), for the statement counts below.
+        let mut like = Vec::new();
+        for (number, rate) in [("F2", "1.5"), ("F3", "2"), ("F4", "2"), ("F5", "1.5")] {
+            let other = one_order(&s, number, "17").await?;
+            let ((status, body), _) =
+                measured(other, json!({"deposit": "3", "rate": rate})).await?;
+            assert_eq!(status, StatusCode::OK, "{number}: {body}");
+            like.push(other);
+        }
+        let [f2, f3, f4, f5] = like[..] else {
+            return Err("four orders".into());
+        };
+        let ok = |(answer, sent): ((StatusCode, Json), zn_sql::meter::Counts)| {
+            assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+            (answer.1, (sent.statements, sent.round_trips))
+        };
+        // A rate whose fee fits the yen passes: the fee is judged as recomputed, 6, by the
+        // recompute's own write. The switch sends exactly what the same PATCH sends naming the
+        // currency the order keeps.
+        let (body, switched) = ok(measured(id, json!({"currency": jpy, "rate": "2"})).await?);
         assert_eq!(body["record"]["fee"], json!("6"), "{body}");
         assert_eq!(body["record"]["deposit"], json!("3"), "{body}");
         assert_eq!(body["record"]["currency"], json!(jpy), "{body}");
+        let (_, named) = ok(measured(f2, json!({"currency": CURRENCY, "rate": "2"})).await?);
+        assert_eq!(switched, named);
+        // What naming a currency costs by itself, measured: the same rate change without it.
+        let (_, alone) = ok(measured(f5, json!({"rate": "2"})).await?);
+        let currency = (named.0 - alone.0, named.1 - alone.1);
+        // The same rate with the switch: the fee recomputes to the 6 it held, which no write fits,
+        // so the re-fit after the recomputes costs exactly one statement, in its own round trip,
+        // more than the same-rate PATCH plus what naming the currency costs.
+        let (body, refitted) = ok(measured(f3, json!({"currency": jpy, "rate": "2"})).await?);
+        assert_eq!(body["record"]["fee"], json!("6"), "{body}");
+        assert_eq!(body["record"]["currency"], json!(jpy), "{body}");
+        let (_, kept) = ok(measured(f4, json!({"rate": "2"})).await?);
+        assert_eq!(
+            refitted,
+            (kept.0 + currency.0 + 1, kept.1 + currency.1 + 1),
+            "kept {kept:?}, naming the currency {currency:?}"
+        );
         Ok(())
     })?
 }
