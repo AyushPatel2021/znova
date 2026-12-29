@@ -7129,19 +7129,23 @@ measured unless marked as a guess.
        property key of the sections object, recursively through object literals, at the first character of the
        key's token (comments skipped). A spread or a computed key records nothing below it; a `model` whose id is
        not a string literal records nothing. The build checks the parser's answer (`shadow.ts` `readPositions`: a
-       malformed one is `ZN-M036`) and joins key paths to pointers with one section table (`sources.ts`
-       `SECTIONS`; `checks` are a model's constraints or an extension's `disable`, `computes` and `defaults` the
-       field's `compute` and `default_function`, `access.can` and `access.rules` the top-level access entries
-       and rules, `principal` the top-level principal). `defineModule` counts only in `module.ts`, `defineRoles`
-       in `roles.ts`, `model` and `extend` in `models/`. Sections without positions are listed with their
-       reason in `NO_SOURCE` (schedules, mails, mailboxes, reports, views and view patches, whose lines stay
-       inline per decisions 4.4, partials, logic); a coverage test over every example, module and upgrade
-       fixture version fails on a named node without an entry, and on a manifest section in neither table. A
-       position in a file the parser did not read, or past that file's end, or a table its schema refuses, is
-       `ZN-M205`: a bug of the build, which stops rather than write a shorter table. Legacy `defineModel` files
-       get no entries; `zn check` keeps its guess for them. Rejected: capturing stacks while the definitions run
-       in the sandbox (module code runs first and can change how stacks are made, the copy's folder would have
-       to be stripped from every frame, and a field's chain call does not know its key).
+       malformed one is `ZN-M036` with the fix of a build bug, never the slow parser's "retry") and joins key paths
+       to pointers with one section table (`sources.ts` `SECTIONS`; `checks` are a model's constraints or an
+       extension's `disable`, `computes` and `defaults` the field's `compute` and `default_function`, `access.can`
+       and `access.rules` the top-level access entries and rules, `principal` the top-level principal).
+       `defineModule` counts only in `module.ts`, `defineRoles` in `roles.ts`, `model` and `extend` in `models/`.
+       Sections without positions are listed with their reason in `NO_SOURCE` (schedules, mails, mailboxes,
+       reports, views and view patches, whose lines stay inline per decisions 4.4, partials, logic); a coverage
+       test over every example, module and upgrade fixture version fails on a named node without an entry, and on a
+       manifest section in neither table. A position in a file the parser did not read, past that file's end or
+       past its line's end, or a table its schema refuses, is `ZN-M205`: a bug of the build, which stops rather
+       than write a shorter table. The build measures each line of the text it sent with the line breaks TypeScript
+       counts (CR, LF, CRLF, U+2028, U+2029), so a lone CR or a U+2028 in a string moves its lines exactly as it
+       moves the parser's (#913 follow-up: counting only LF refused such a file or placed its declarations a line
+       off). Legacy `defineModel` files get no entries; `zn check` keeps its guess for them. Rejected: capturing
+       stacks while the definitions run in the sandbox (module code runs first and can change how stacks are made,
+       the copy's folder would have to be stripped from every frame, and a field's chain call does not know its
+       key).
      - Build cache: the stamp covers the new output (`STAMP_FORMAT` 3, `outputs.sources`), so a reused module
        whose `dist/sources.json` was edited or removed is built again.
      - Measured on the nine committed dists (five examples, `modules/base`, three upgrade fixture versions):

@@ -23,10 +23,10 @@
 //
 // Which definer may declare what: `defineModule` in `module.ts`, `defineRoles` in `roles.ts`, `model` and
 // `extend` in `models/`. A position in another file declares nothing the manifest holds and is left out. A
-// position in a file the parser did not read, or past that file's end, is a bug of ours: the build is refused
-// with ZN-M205, never given a silently shorter table.
+// position in a file the parser did not read, past that file's end or past its line's end, is a bug of ours: the
+// build is refused with ZN-M205, never given a silently shorter table.
 
-import { CODES, DefinitionError } from "./errors.ts";
+import { BUILD_BUG_FIX, CODES, DefinitionError } from "./errors.ts";
 import { SchemaSet } from "./json-schema.ts";
 import type { ManifestJson } from "./manifest.ts";
 import type { Position, SourcePositions } from "./positions.ts";
@@ -86,8 +86,8 @@ const DEFINER_FILES: ReadonlyMap<string, RegExp> = new Map([
  * node it declares (positions that declare no node are left out; of two for one node, the first in file order,
  * then source order, is kept), in manifest document order.
  *
- * @throws {DefinitionError} ZN-M205 when a position names a file the parser did not read or a line past that
- * file's end.
+ * @throws {DefinitionError} ZN-M205 when a position names a file the parser did not read, a line past that
+ * file's end or a column past that line's end.
  */
 export function sourcesOf(manifest: ManifestJson, positions: SourcePositions): SourceTable {
   const placed = new Map<string, readonly [string, Position]>();
@@ -96,7 +96,9 @@ export function sourcesOf(manifest: ManifestJson, positions: SourcePositions): S
     const lines = positions.lines.get(file);
     if (lines === undefined) throw misplaced(`names ${file}, which the check of the module files did not read`);
     for (const position of list) {
-      if (position.line > lines) throw misplaced(`puts ${position.path.join(".")} at line ${String(position.line)} of ${file}, which has ${String(lines)} lines`);
+      const width = lines[position.line - 1];
+      if (width === undefined) throw misplaced(`puts ${position.path.join(".")} at line ${String(position.line)} of ${file}, which has ${String(lines.length)} lines`);
+      if (position.column > width) throw misplaced(`puts ${position.path.join(".")} at column ${String(position.column)} of line ${String(position.line)} of ${file}, which is ${String(width)} UTF-16 code units long`);
       const kind = position.path[0] ?? "";
       if (!SOURCE_FILE.test(file) || DEFINER_FILES.get(kind)?.test(file) !== true) continue;
       const pointer = pointerOf(manifest, position.path);
@@ -134,7 +136,7 @@ export function checkSources(text: string): void {
 const schemas = new SchemaSet(SCHEMAS);
 
 function misplaced(what: string): DefinitionError {
-  return new DefinitionError(`the source table the build would write to ${SOURCES_FILE} ${what}`, "this is a bug of the build, not of the module: report it with the module folder", CODES.sourcePosition);
+  return new DefinitionError(`the source table the build would write to ${SOURCES_FILE} ${what}`, BUILD_BUG_FIX, CODES.sourcePosition);
 }
 
 // ── Key paths to manifest pointers ──
