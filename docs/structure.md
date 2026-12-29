@@ -34,6 +34,7 @@ znova/
   package.json  pnpm-workspace.yaml  pnpm-lock.yaml       ● TS workspace (tooling + packages)
   deny.toml  clippy.toml  .cargo/config.toml  .nvmrc  .npmrc ● cargo-deny, clippy, the 7-day cooldown, Node, pnpm
   CLAUDE.md  README.md  SECURITY.md  LICENSE  DEPENDENCIES.md  ● rules, readme, security policy, licence, dependency register
+  LICENSING.md  packages/sdk/LICENSE+NOTICE  spec/LICENSE+NOTICE ● which part is under which licence: core commercial, SDK and spec Apache-2.0
   justfile  mise.toml  mise.lock  lefthook.yml            ○ one entry point, pinned tools (not adopted yet)
   rustfmt.toml  typos.toml  stylelint.config.js             ○ with the client
   .oxlintrc.json                                          ● TypeScript lint rules (`pnpm lint`)
