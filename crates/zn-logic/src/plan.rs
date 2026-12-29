@@ -159,6 +159,7 @@ impl Plan {
     #[must_use]
     pub fn new(registry: &Registry) -> Self {
         let mut plan = Self::default();
+        // Owner by owner in registry order: `add` relies on it (an owner's watches end each list).
         for model in registry.models() {
             let computes = ordered(grouped(model, |f| {
                 f.compute
@@ -264,6 +265,12 @@ impl Plan {
     /// build stays linear however many owners watch `at` (#929).
     fn add(&mut self, at: ModelRef, owner: ModelRef, target: Target, hops: &[Hop], trigger: &str) {
         let list = self.watches.entry(at).or_default();
+        // Exact only while each owner adds in its own turn: a later owner's watch before this one
+        // would hide this owner's earlier watches from the search and duplicate them.
+        debug_assert!(
+            list.last().is_none_or(|w| w.owner <= owner),
+            "watches are added owner by owner, in registry order"
+        );
         if let Some(w) = list
             .iter_mut()
             .rev()

@@ -23594,9 +23594,10 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   it (`sum(lines.amount)`, `fee + fee`) waits when the same write may still recompute it (`Effects::may_recompute`:
   its group due for the row, a group whose change reaches it due for any row, or a later op of the write set
   setting off a watch of those groups; the plan alone, no statement, through `Plan::upstream`, linear in what it
-  reaches, #929; a group due later in the settle's current round counts too, #940), and is otherwise re-fitted in the statement on its final value, answering `ZN-H870`
-  when it does not fit, never kept mixed. The writer hands what waits to the settle after its statement succeeded
-  (`Effects::refit_update`). The settle's own write of a group computing a currency defers the same way, what is
+  reaches, #929; a group due later in the settle's current round counts too, #940), and is otherwise re-fitted in
+  the statement on its final value, answering `ZN-H870` when it does not fit, never kept mixed. The writer hands
+  what waits to the settle after its statement succeeded (`Effects::refit_update`). The settle's own write of a
+  group computing a currency defers the same way, what is
   still to come being that write's own other fields, whose watches set off once it is done (review of #951); a shipped update always defers (install-time: nothing knows what the load's later
   records write), and its settle's refusal holds the tenant (`ZN-M160`); the install recompute, whose pages commit
   alone, leaves a waiting amount out of its statement when its group is scheduled after this pass in the run (or

@@ -631,14 +631,42 @@ fn with_path_indexes_the_added_watch() {
         [user, order],
         "registry model order"
     );
-    // Added to a built plan, a path already watched merges into the watches there.
-    let built = Plan::new(&reg);
-    let before = built.watchers(order, Target::Constraint(1)).len();
-    let more = built.clone().with_path(&reg, order, "salesperson");
-    assert_eq!(more.watchers(order, Target::Constraint(1)).len(), before);
-    assert_eq!(more.watchers(order, Target::Constraint(0)).len(), 2);
-    let again = more.clone().with_path(&reg, order, "salesperson.id");
-    assert_eq!(again.watchers(order, Target::Constraint(0)).len(), 2);
+    // Added to a built plan, a path merges into the watches the same owner just added: the watch
+    // on the order itself gains the second path's trigger, and the index holds the merged watch.
+    let more = Plan::new(&reg)
+        .with_path(&reg, order, "salesperson")
+        .with_path(&reg, order, "customer");
+    let own: Vec<&Watch> = more
+        .watches(order)
+        .iter()
+        .filter(|w| w.target == Target::Constraint(0) && w.hops.is_empty())
+        .collect();
+    assert_eq!(own.len(), 1, "{own:?}");
+    assert_eq!(
+        own[0].triggers,
+        BTreeSet::from(["customer".to_owned(), "salesperson".to_owned()])
+    );
+    let contact = handle(&reg, "contacts:contact");
+    assert_eq!(
+        more.watchers(order, Target::Constraint(0))
+            .iter()
+            .map(|w| w.at)
+            .collect::<Vec<_>>(),
+        [user, contact, order],
+        "registry model order"
+    );
+}
+
+/// The tail search of the watch build is exact only owner by owner: a watch of an earlier owner
+/// after a later owner's on the same model is refused (in debug builds, where tests run).
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "owner by owner")]
+fn a_watch_added_out_of_owner_order_is_refused() {
+    let reg = registry();
+    let contact = handle(&reg, "contacts:contact");
+    // The order's credit check already watches the contact; the contact comes before the order.
+    let _ = Plan::new(&reg).with_path(&reg, contact, "credit_limit");
 }
 
 #[test]
