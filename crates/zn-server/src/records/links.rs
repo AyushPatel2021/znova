@@ -119,3 +119,50 @@ pub async fn check(state: &AppState, caller: &Caller, refs: &[&Refs<'_>]) -> Res
     }
     Ok(())
 }
+
+/// The decimals of currency `id` when the caller may read it, through [`readable`]'s one statement
+/// with the decimals column as one more column (docs/decisions.md 7.20 part 4, an action's money
+/// argument): `None` when the record is missing or unreadable, so the caller answers exactly as for
+/// any reference out of reach and no decimals are seen; `Some(None)` for a readable row whose
+/// decimals are empty.
+///
+/// # Errors
+/// Database errors; internal when the registry declares no currency.
+pub async fn readable_decimals(
+    state: &AppState,
+    caller: &Caller,
+    id: i64,
+) -> Result<Option<Option<i64>>, ApiError> {
+    let reg = state.registry();
+    let Some(currency) = reg.currency() else {
+        return Err(ApiError::internal(
+            "a money argument without the currency capability",
+        ));
+    };
+    let Some(m) = reg.get(currency.model) else {
+        return Err(ApiError::internal("model handle from another registry"));
+    };
+    let decimals = m
+        .field(&currency.decimals)
+        .and_then(Field::column)
+        .ok_or_else(|| ApiError::internal("the currency's decimals field has no column"))?;
+    let Some(scope) = related_scope(state, caller, currency.model, Operation::Read)? else {
+        return Ok(None);
+    };
+    let rows = state
+        .db()
+        .select(&Select {
+            tenant: caller.tenant(),
+            from: root(m)?,
+            columns: vec![sys("id")?, super::col(decimals)?],
+            filter: Cond::And(vec![scope.rows, id_in(sys("id")?, &[id])]),
+            order: vec![],
+            limit: None,
+            offset: None,
+        })
+        .await?;
+    Ok(rows
+        .iter()
+        .find(|r| int(r.first()) == Some(id))
+        .map(|r| int(r.get(1))))
+}
