@@ -318,12 +318,17 @@ pub struct Paging {
 }
 
 /// Recomputes `due` for the job's tenant; returns how many rows changed and adds its pages to
-/// `paging`.
+/// `paging`. `later` holds the groups this run schedules after it ([`pass_fits`]).
 ///
 /// # Errors
 /// `ZN-M080` database, `ZN-M081` logic, `ZN-M083` a value that does not fit, `ZN-M079` a group the
 /// plan does not hold or whose module has no logic.
-pub(crate) async fn run(job: &Job<'_>, due: Due, paging: &mut Paging) -> Result<u64, InstallError> {
+pub(crate) async fn run(
+    job: &Job<'_>,
+    due: Due,
+    later: &[Due],
+    paging: &mut Paging,
+) -> Result<u64, InstallError> {
     let (Some(model), Some(group)) = (job.registry.get(due.model), due.group(job.plan)) else {
         return Err(InstallError::Record(
             "a recompute the installed plan does not hold".into(),
@@ -372,6 +377,7 @@ pub(crate) async fn run(job: &Job<'_>, due: Due, paging: &mut Paging) -> Result<
         columns: &columns,
         tree: &tree,
         step: &step,
+        later,
         refs: job.frozen_refs
             && fields
                 .iter()
@@ -527,6 +533,8 @@ struct Pass<'a> {
     tree: &'a load::Tree,
     /// The step key of the cursor.
     step: &'a str,
+    /// The groups this run schedules after this pass ([`pass_fits`]).
+    later: &'a [Due],
     /// Whether the page's writes check the references they newly set ([`Job::frozen_refs`] and a
     /// reference among the group's fields).
     refs: bool,
@@ -1159,23 +1167,7 @@ async fn write_changed(
     let most = write_rows(p.columns.len(), checked);
     let per = job.write_rows.map_or(most, |n| n.get().min(most));
     // Every computed amount is fitted to its currency in the writing statement (7.20 part 4).
-    let money = zn_engine::money::fits(
-        job.registry,
-        model,
-        p.columns,
-        zn_engine::money::Write::Update,
-    )
-    .map_err(|e| InstallError::Value {
-        model: model.id.clone(),
-        field: match &e {
-            zn_engine::money::Refusal::Decimals { field } => field.clone(),
-            zn_engine::money::Refusal::Internal(_) => String::new(),
-        },
-        message: format!(
-            "{}: the amounts cannot be fitted to their currency",
-            e.code()
-        ),
-    })?;
+    let money = pass_fits(job.registry, job.plan, model, p.columns, p.later)?;
     while !to_write.is_empty() {
         let rest = to_write.split_off(to_write.len().min(per));
         let (filter, checked) = if p.refs {
@@ -1206,4 +1198,51 @@ async fn write_changed(
         to_write = rest;
     }
     Ok(None)
+}
+
+// ── A currency the pass writes: re-fits a later pass recomputes (docs/decisions.md 7.20, #940) ──
+
+/// The money fits of a pass's writes of `columns` of `model`, given the groups this run schedules
+/// `later`. A computed amount the pass leaves out while it writes its currency is left out of the
+/// statement when its own group runs later in this run, or its depends reach that currency
+/// ([`zn_engine::money::fits_deferring`]): each page commits alone, so nothing can wait in memory.
+/// The later pass writes a changed value through the fit (refused as `ZN-M160`); a value it leaves
+/// unchanged is counted by the stored-values step right after the recomputes (`ZN-H870`, kept until
+/// next written, 7.20 part 15). Any other amount is fitted in the statement, on its final value.
+///
+/// # Errors
+/// `ZN-H873` or `ZN-F299` as [`zn_engine::money::fits_deferring`] refuses them.
+fn pass_fits(
+    registry: &Registry,
+    plan: &Plan,
+    model: &Model,
+    columns: &[Ident],
+    later: &[Due],
+) -> Result<Vec<zn_sql::query::Fit>, InstallError> {
+    let scheduled = |f: &RegistryField| {
+        later.iter().any(|d| {
+            d.model == model.handle()
+                && d.group(plan)
+                    .is_some_and(|g| g.fields.iter().any(|n| *n == f.name))
+        })
+    };
+    zn_engine::money::fits_deferring(
+        registry,
+        model,
+        columns,
+        zn_engine::money::Write::Update,
+        scheduled,
+    )
+    .map(|(now, _)| now)
+    .map_err(|e| InstallError::Value {
+        model: model.id.clone(),
+        field: match &e {
+            zn_engine::money::Refusal::Decimals { field } => field.clone(),
+            zn_engine::money::Refusal::Internal(_) => String::new(),
+        },
+        message: format!(
+            "{}: the amounts cannot be fitted to their currency",
+            e.code()
+        ),
+    })
 }

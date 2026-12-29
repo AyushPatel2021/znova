@@ -19,7 +19,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use zn_engine::manifest::FieldKind;
-use zn_engine::money::{Refusal, Write};
+use zn_engine::money::Refusal;
 use zn_engine::registry::{Field, Model, Registry};
 use zn_sql::query::{Fit, Recut, RecutPage, TenantId};
 use zn_sql::{Db, Opening};
@@ -136,7 +136,7 @@ fn stored(reg: &Registry, model: &Model) -> Result<Vec<Fit>, InstallError> {
     if columns.is_empty() {
         return Ok(Vec::new());
     }
-    zn_engine::money::fits(reg, model, &columns, Write::Insert).map_err(|e| InstallError::Value {
+    zn_engine::money::fits(reg, model, &columns).map_err(|e| InstallError::Value {
         model: model.id.clone(),
         field: match &e {
             Refusal::Decimals { field } => field.clone(),

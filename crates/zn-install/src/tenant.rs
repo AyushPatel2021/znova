@@ -174,8 +174,9 @@ pub(crate) async fn sync(
         clock: &c.clock,
         frozen_refs: !held,
     };
-    for &call in &scheduled {
-        report.recomputed += recompute::run(&job, call, paging).await?;
+    for (i, &call) in scheduled.iter().enumerate() {
+        let later = scheduled.get(i + 1..).unwrap_or_default();
+        report.recomputed += recompute::run(&job, call, later, paging).await?;
     }
     report.paging = *paging;
     // Money stored before the fit check, once the recomputes wrote theirs (7.20 part 15).
