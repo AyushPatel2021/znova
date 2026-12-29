@@ -84,9 +84,10 @@ ZN_BUILD_CHECK_REQUEST_MS milliseconds for each answer of the TypeScript compile
 that does not answer in time is stopped and the batch tried once more. Both that time and the wait for
 the syntax trees grow by ZN_BUILD_CHECK_FILE_MS milliseconds per source file (default 20, 0 to 60000)
 and ZN_BUILD_CHECK_MB_MS milliseconds per MB of source (default 15000, 0 to 3600000). A parser may
-answer ZN_BUILD_CHECK_ANSWER_BYTES bytes per folder (default 4194304, 0 to 1073741824) plus 1024 per
-file and 32 per byte of the folder's file names and source, so no folder is refused for its size. A
-parser and its compiler may use ZN_BUILD_CHECK_MEMORY_MB MiB of memory each (default 5120, 1024 to
+answer ZN_BUILD_CHECK_ANSWER_BYTES bytes per folder (default 4194304, 0 to 1073741824; 0 leaves the
+folder's share alone) plus 1024 per file and 32 per byte of the folder's file names and source, so the
+bound grows with the folder, up to V8's longest string for one answer (about 512 MiB; batches are cut
+to 256 MiB of bounds, and a longer answer is ZN-M036). A parser and its compiler may use ZN_BUILD_CHECK_MEMORY_MB MiB of memory each (default 5120, 1024 to
 132096; the host needs about twice it free): a batch needs 1 GiB and 128 bytes more per byte of its
 source, batches are cut to fit under it, and a folder that needs more on its own, or a parser that runs
 out of it, is ZN-M036. A value out of range is ZN-M122.

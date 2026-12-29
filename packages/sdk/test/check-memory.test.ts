@@ -75,7 +75,7 @@ test("one module of 5,000 one-line files passes the check at its default bounds"
   });
 });
 
-test("one module of 500 models of 30 fields and 30 checks (63,000 declared keys) builds, its source positions in the dist", async () => {
+test("one module of 500 models of 30 fields and 30 checks (63,000 declared keys) builds on its share of the answer bound alone, its source positions in the dist", async () => {
   await withScratch(async (dir) => {
     const files: Record<string, string> = {
       "module.ts": `import { defineModule } from "@znova/sdk";\n\nexport default defineModule({ name: "keys", version: "0.1.0", framework: "^0.1", label: "keys", summary: "A generated module", depends: [] });\n`,
@@ -88,8 +88,9 @@ test("one module of 500 models of 30 fields and 30 checks (63,000 declared keys)
     }
     const root = writeModule(join(dir, "keys"), files);
     // The positions in the plain form of before would not fit the old fixed cap; in the compact form they take a
-    // fraction of it.
-    const [read] = await readFolders([new Map(Object.entries(files))]);
+    // fraction of it. Read, and built below, at a base of 0: the folder's share alone, so the bound that holds them
+    // is the one that grows with the folder (the compact form alone would fit the old 4 MiB too).
+    const [read] = await readFolders([new Map(Object.entries(files))], { answerBytes: 0 });
     const found = read?.positions.found ?? [];
     const count = found.reduce((all, [, positions]) => all + positions.length, 0);
     assert.ok(count > 45_000, String(count));
@@ -97,8 +98,8 @@ test("one module of 500 models of 30 fields and 30 checks (63,000 declared keys)
     const compact = new TextEncoder().encode(JSON.stringify(compactPositions(found))).length;
     assert.ok(plain > SHADOW_OUTPUT_BYTES, `the plain form: ${String(plain)} bytes`);
     assert.ok(compact * 2 < plain, `the compact form: ${String(compact)} bytes against ${String(plain)}`);
-    // The build at its defaults writes the positions to the dist: over 45,000 pointers, every field of every model.
-    await build({ dir: root });
+    // The build writes the positions to the dist: over 45,000 pointers, every field of every model.
+    await build({ dir: root, checkAnswerBytes: 0 });
     const { at } = JSON.parse(readFileSync(join(root, "dist/sources.json"), "utf8")) as { readonly at: Record<string, unknown> };
     const pointers = Object.keys(at);
     assert.ok(pointers.length > 45_000, String(pointers.length));

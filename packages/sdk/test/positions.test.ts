@@ -8,7 +8,7 @@ import { test } from "node:test";
 
 import { BUILD_BUG_FIX, DefinitionError } from "../src/errors.ts";
 import { compactPositions, type Position } from "../src/positions.ts";
-import { readPositions, readSources } from "../src/shadow.ts";
+import { answerBytes, MAX_SHADOW_DEPTH, pathBudget, readPositions, readSources } from "../src/shadow.ts";
 
 /** The positions the parser answers for one file `text` named `name`. */
 async function positionsIn(name: string, text: string): Promise<readonly Position[]> {
@@ -148,6 +148,8 @@ test("the parser's positions are checked: a malformed answer fails the build (ZN
     ["line 0", table([["module.ts", [[0, 0, 1]]]])],
     ["a fractional column", table([["module.ts", [[0, 1, 1.5]]]])],
     ["a column past the safe integers", table([["module.ts", [[0, 1, 2 ** 53]]]])],
+    ["a parent and segment twice", table([], [[-1, "module"], [-1, "module"]])],
+    ["a chain deeper than the parser walks", table([["module.ts", [[MAX_SHADOW_DEPTH, 1, 1]]]], chain(MAX_SHADOW_DEPTH + 1))],
   ];
   for (const [what, raw] of refused) {
     assert.throws(() => readPositions(raw, sources, clean), /ZN-M036: .*answered malformed source positions/, what);
@@ -159,7 +161,26 @@ test("the parser's positions are checked: a malformed answer fails the build (ZN
     ["models/a.ts", undefined],
   ]);
   assert.throws(() => readPositions(table([["module.ts", [[0, 1, 1]]]]), sources, found), /module\.ts has a finding/);
+  // A chain as deep as the walk is read, and each path is built once and only when used, its segments counted: a
+  // position on every link of it takes 1 + 2 + ... + 1000 = 500,500 segments, read at exactly that budget and refused
+  // one below, coded as a bug of the build, never a heap gone.
+  const deep = table([["module.ts", Array.from({ length: MAX_SHADOW_DEPTH }, (_, i) => [i, 1, 1])]], chain(MAX_SHADOW_DEPTH));
+  const read = readPositions(deep, sources, clean, "", "", 500_500).found[0]?.[1] ?? [];
+  assert.equal(read.length, MAX_SHADOW_DEPTH);
+  assert.equal(read.at(-1)?.path.length, MAX_SHADOW_DEPTH);
+  assert.deepEqual(read[2]?.path, ["", "", ""]);
+  assert.throws(() => readPositions(deep, sources, clean, "", "", 500_499), (err: unknown) => err instanceof DefinitionError && err.code === "ZN-M036" && /more than 500499 segments/.test(err.message));
+  // A position named twice builds its path once.
+  const twice = table([["module.ts", [[MAX_SHADOW_DEPTH - 1, 1, 1], [MAX_SHADOW_DEPTH - 1, 2, 1]]]], chain(MAX_SHADOW_DEPTH));
+  assert.equal(readPositions(twice, sources, clean, "", "", MAX_SHADOW_DEPTH).found[0]?.[1].length, 2);
+  // The default budget is a third of the folder's answer bound.
+  assert.equal(pathBudget(answerBytes(sources)), Math.floor(answerBytes(sources) / 3));
 });
+
+/** A path table of one chain `depth` long: each entry the child of the one before it, all with an empty segment. */
+function chain(depth: number): unknown[] {
+  return Array.from({ length: depth }, (_, i) => [i - 1, ""]);
+}
 
 test("a file the compute check refuses has no positions, and its clean neighbours keep theirs", async () => {
   const item = [

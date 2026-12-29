@@ -6853,15 +6853,30 @@ measured unless marked as a guess.
       by `zn build`) plus `ANSWER_PER_FILE` (1024) per file plus `ANSWER_PER_BYTE` (32) per UTF-8 byte of file
       names and source (a position takes one path entry and three numbers, about 30 bytes for the densest keys,
       12 a source byte; a name goes at most three times, escaped at most six times as long); a batch's cap is
-      the sum of its folders'. That module's bound is 80 MB, its answer about 2 MB. Over the bound is still
-      ZN-M036 ("answered more than N bytes"), now naming the setting. Rejected: raising the fixed 4 MB (it would
-      still not grow with the folder); positions in a second answer or a file (a second channel to bound and
-      clean up, for what the compact form already fits); a per-file part alone (one large file holds any number
-      of keys). Tests: the compact form round-trips and every malformed table is refused; a sized fixture runs
-      exactly at the bound and one byte over is refused; a real build at a base of 0 still writes its positions,
-      its bound being its files and source alone; the setting at its bounds and past them; the 500-model module
-      builds at the defaults and writes 48,006 pointers, every field of every model among them
-      (`check-memory.test.ts`).
+      the sum of its folders'; 0 leaves a folder its share alone. That module's bound is 80 MB, its answer about
+      2 MB. Over the bound is still ZN-M036 ("answered more than N bytes"), now naming the setting. The bound
+      stops at what one answer can be read in: the parent decodes it into one string, so no answer passes V8's
+      longest string (`ANSWER_CEILING_BYTES`, `node:buffer` `constants.MAX_STRING_LENGTH`, 2^29 - 24, about
+      512 MiB); a longer one is ZN-M036 naming that ceiling, and batches are cut so their folders' bounds add up
+      to at most `BATCH_ANSWER_BYTES` (256 MiB, half of it; from the listing, `folderAnswerBytes`, an upper bound
+      of what is read), so a folder is never refused for the folders it was put with; one whose own bound is
+      above it goes alone. So data is not capped in practice (an answer runs about one byte per source byte, and
+      the copy limit's most is 1 GiB of source), but a folder whose answer passes 512 MiB would be refused, and
+      that is the one ceiling left. The parent builds the key paths of the compact table only when a position
+      names one, each once, and counts their segments against a third of the folder's bound (`pathBudget`: the
+      plain form spent at least three bytes on a segment), refusing past it; an entry deeper than
+      `MAX_SHADOW_DEPTH` or repeating a parent and segment is refused, so a table of long chains (about 420,000
+      entries inside 4 MiB would expand to about 9e10 segments) cannot exhaust the parent's heap. Rejected:
+      raising the fixed 4 MB (it would still not grow with the folder); positions in a second answer or a file (a
+      second channel to bound and clean up, for what the compact form already fits); a per-file part alone (one
+      large file holds any number of keys); resolving every table entry up front (memory grows with the square of
+      the table). Tests: the compact form round-trips and every malformed table is refused, a chain deeper than
+      the walk, a repeated entry and paths past the budget among them; a sized fixture runs exactly at the bound
+      and one byte over is refused; a real build at a base of 0 still writes its positions, its bound being its
+      files and source alone; the setting at its bounds and past them; the batch cut keeps every batch's bounds
+      within 256 MiB and sends a folder above it alone; the 500-model module, whose compact positions would fit
+      the old fixed 4 MiB too, builds at a base of 0 and writes 48,006 pointers, every field of every model among
+      them (`check-memory.test.ts`).
       Every file the definitions load is a `.ts` ES module of the folder (ZN-M094): a `.cts`, `.mts`,
       `.js`, `.json` or test file is refused at `resolve`, and a `.ts` file that would run as CommonJS
       (no import or export) at `load`, since CommonJS reaches every built-in module through
