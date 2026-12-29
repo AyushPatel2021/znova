@@ -1,0 +1,10 @@
+znova SDK (@znova/sdk)
+Copyright 2026 Ayush Patel
+
+This directory is licensed under the Apache License, Version 2.0 (LICENSE in
+this directory). The rest of the znova repository is not: see LICENSING.md at
+the repository root.
+
+The SDK's dependencies are installed separately, not copied into this
+directory, and keep their own licenses: typescript (Apache-2.0) and
+@vue/compiler-dom (MIT).

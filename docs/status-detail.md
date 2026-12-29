@@ -2250,7 +2250,7 @@ toolkit with a status per concept; the reviewer agent checks rules 17-21.
   free; the self-hosted VM runner `znova-vm` is retired and `ZN_RUNNER` is gone from `ci.yml`.
 - The public repository starts at the same `main` as the private one, so commit hashes are unchanged. Pull
   requests #1 to #67 mentioned in this file live in the private archive `znova-private`; numbers start again
-  at #1 here. Licence: PolyForm Strict 1.0.0 (source available, not open source; decisions 9).
+  at #1 here. Licence then: PolyForm Strict 1.0.0; since 2026-12-29 the core is commercial and the SDK and `spec` Apache-2.0 (decisions 9, `LICENSING.md`).
 - Personal `.claude/settings.local.json` turns off unrelated plugins and skills (SEO, video, marketing
   design, the minimal-code mode, other-domain skills), and enables typescript-lsp, rust-analyzer-lsp, security-guidance and
   context7 for this project only.
@@ -2266,6 +2266,6 @@ this one. It is committed and pushed whenever a report or handoff changes.
 ## Release checklist (later)
 
 - Done 2026-12-14 with the move to a public repository: branch protection on `main` (the five CI checks
-  required, no force push, linear history), the licence (PolyForm Strict 1.0.0), private vulnerability
+  required, no force push, linear history), the licence (PolyForm Strict 1.0.0 then; decisions 9 for today's), private vulnerability
   reporting, secret scanning with push protection, and approval before workflows run for outside contributors.
 - Crates stay unpublished (`publish = false`); decide per crate when a release is planned.

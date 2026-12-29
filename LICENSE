@@ -1,61 +1,134 @@
-Required Notice: Copyright (c) 2026 Ayush Patel (https://github.com/AyushPatel2021/znova)
+znova Commercial License
 
-# PolyForm Strict License 1.0.0
+Copyright (c) 2026 Ayush Patel. All rights reserved.
 
-<https://polyformproject.org/licenses/strict/1.0.0>
+This license covers the znova core: every file in this repository, and every
+build of it, except the parts listed in section 1(b) and 1(c). The map of what is
+under which license is in LICENSING.md.
 
-## Acceptance
+By downloading, copying, installing or using the Software, You accept this
+license. If You do not accept it, do not use the Software.
 
-In order to get any license under these terms, you must agree to them as both strict obligations and conditions to all your licenses.
+1. Definitions and scope
 
-## Copyright License
+  (a) "Licensor" means Ayush Patel, the copyright holder of the Software.
+      "You" means the person or organization using the Software under this
+      license.
 
-The licensor grants you a copyright license for the software to do everything you might do with the software that would otherwise infringe the licensor's copyright in it for any permitted purpose, other than distributing the software or making changes or new works based on the software.
+  (b) Parts under an open source license. Each directory that holds its own
+      LICENSE file is under that license, not this one. Today these are:
+        packages/sdk   (the developer SDK: Apache License 2.0)
+        spec           (module interfaces, example modules, shared test
+                        vectors: Apache License 2.0)
 
-## Patent License
+  (c) Third-party material. Material owned by others (named in NOTICE files and
+      in DEPENDENCIES.md) is under its own license. Nothing in this license
+      limits the rights its own license gives you.
 
-The licensor grants you a patent license for the software that covers patent claims the licensor can license, or becomes able to license, that you would infringe by using the software.
+  (d) "Software" means everything this license covers: the source code, object
+      code, builds, documentation and data of the znova core.
 
-## Noncommercial Purposes
+  (e) "Production Use" means any use other than Evaluation, including using
+      the Software to run a business, to process real transactions or real
+      personal data, or to serve users who are not evaluating it for you.
 
-Any noncommercial purpose is a permitted purpose.
+  (f) "Evaluation" means internal, non-production use to assess the Software,
+      to learn it, or to develop and test modules that run on it, using test
+      data only.
 
-## Personal Uses
+2. Reservation of rights
 
-Personal use for research, experiment, and testing for the benefit of public knowledge, personal study, private entertainment, hobby projects, amateur pursuits, or religious observance, without any anticipated commercial application, is use for a permitted purpose.
+  The Software is owned by the Licensor and protected by copyright law. All
+  rights not expressly granted in this license are reserved. Publishing the
+  source code where anyone can read it does not grant any license beyond this
+  one.
 
-## Noncommercial Organizations
+3. Evaluation license
 
-Use by any charitable organization, educational institution, public research organization, public safety or health organization, environmental protection organization, or government institution is use for a permitted purpose regardless of the source of funding or obligations resulting from the funding.
+  Subject to this license, the Licensor grants You a non-exclusive,
+  non-transferable, non-sublicensable, royalty-free license to download,
+  install, run and modify the Software for Evaluation only. You may let your
+  own employees and contractors use it for that Evaluation on your behalf.
+  The Evaluation license has no time limit. Every Production Use, of any size,
+  needs a commercial license under section 5.
 
-## Fair Use
+4. What needs a commercial license
 
-You may have "fair use" rights for the software under the law. These terms do not limit them.
+  Without a separate written agreement with the Licensor, You may not:
 
-## No Other Rights
+  (a) put the Software, or any work based on it, into Production Use;
+  (b) copy, publish, distribute, sublicense, sell, rent or lend the Software
+      or any modified version of it to anyone;
+  (c) deploy the Software commercially, including offering it, or any part of
+      it, to others as a hosted or managed service;
+  (d) remove or change any copyright, license or other notice in the Software.
 
-These terms do not allow you to sublicense or transfer any of your licenses to anyone else, or prevent the licensor from granting licenses to anyone else.  These terms do not imply any other licenses.
+5. Commercial licenses
 
-## Patent Defense
+  Production Use, redistribution and commercial deployment are available under
+  a separate written agreement with the Licensor, either:
 
-If you make any written claim that the software infringes or contributes to infringement of any patent, your patent license for the software granted under these terms ends immediately. If your company makes such a claim, your patent license ends immediately for work on behalf of your company.
+  (a) a znova Cloud subscription, where the Licensor runs the Software for
+      You; or
+  (b) a self-hosted commercial license, where You run the Software on your
+      own systems.
 
-## Violations
+  Where such an agreement applies, its terms prevail over this license.
 
-The first time you are notified in writing that you have violated any of these terms, or done anything with the software not covered by your licenses, your licenses can nonetheless continue if you come into full compliance with these terms, and take practical steps to correct past violations, within 32 days of receiving notice.  Otherwise, all your licenses end immediately.
+6. Your data and your modules
 
-## No Liability
+  (a) You keep all rights in the data You put into or produce with the
+      Software. This license gives the Licensor no rights in that data.
 
-***As far as the law allows, the software comes as is, without any warranty or condition, and the licensor will not be liable to you for any damages arising out of these terms or the use or nature of the software, under any kind of legal claim.***
+  (b) Modules You develop independently, for example with the SDK in
+      packages/sdk, belong to You, provided they do not copy code covered by
+      this license. You may license and sell them on your own terms. Running
+      them in Production Use still needs a commercial license for the
+      Software they run on.
 
-## Definitions
+7. Feedback
 
-The **licensor** is the individual or entity offering these terms, and the **software** is the software the licensor makes available under these terms.
+  If You send the Licensor suggestions or bug reports, the Licensor may use
+  them without any obligation to You.
 
-**You** refers to the individual or entity agreeing to these terms.
+8. Termination
 
-**Your company** is any legal entity, sole proprietorship, or other kind of organization that you work for, plus all organizations that have control over, are under the control of, or are under common control with that organization.  **Control** means ownership of substantially all the assets of an entity, or the power to direct its management and policies by vote, contract, or otherwise.  Control can be direct or indirect.
+  This license ends automatically if You break any of its terms. The Licensor
+  may also end the Evaluation license by notice to You. When it ends, You must
+  stop using the Software and delete your copies of it. Sections 2, 6, 8, 9,
+  10, 12 and 13 survive the end of this license.
 
-**Your licenses** are all the licenses granted to you for the software under these terms.
+9. No warranty
 
-**Use** means anything you do with the software requiring one of your licenses.
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT.
+
+10. Limitation of liability
+
+  TO THE EXTENT THE LAW ALLOWS, THE LICENSOR IS NOT LIABLE TO YOU FOR ANY
+  DAMAGES ARISING FROM THIS LICENSE OR THE USE OF THE SOFTWARE, WHETHER IN
+  CONTRACT, TORT OR OTHERWISE, INCLUDING DIRECT, INDIRECT, SPECIAL, INCIDENTAL
+  OR CONSEQUENTIAL DAMAGES, OR LOSS OF DATA OR PROFITS.
+
+11. Trademarks
+
+  This license grants no right to use the name "znova" or any logo of the
+  Licensor, except to describe the origin of the Software truthfully.
+
+12. Governing law
+
+  This license is governed by the laws of India. The courts of India have
+  exclusive jurisdiction over any dispute arising from it.
+
+13. Whole license and severability
+
+  This license is the whole agreement between You and the Licensor about the
+  Software, unless a written commercial agreement under section 5 replaces
+  it. If a court finds any part of it unenforceable, that part is limited as
+  little as needed and the rest stays in force.
+
+14. Contact
+
+  To ask for a commercial license, open an issue on the repository's GitHub
+  page.
