@@ -1509,6 +1509,10 @@ struct Pending {
     rows: BTreeMap<i64, (Option<Value>, BTreeSet<Ident>)>,
 }
 
+/// One update [`Effects::refit_left`] sends: the model, its currency column, the fits and the
+/// rows (each its id and its currency as a one-value row).
+type Left<O> = (O, Ident, Vec<Fit>, Vec<(i64, Vec<Option<Value>>)>);
+
 /// Every deferred re-fit of a write, by model and currency column (generic only so a unit test
 /// needs no registry).
 #[derive(Debug)]
@@ -1566,7 +1570,7 @@ impl<O: Ord + Copy> Refits<O> {
 
     /// Takes every waiting re-fit: per model and currency column with a row left, the fits of the
     /// columns some row still waits for, and each such row with its currency as one-value row.
-    fn take(&mut self) -> Vec<(O, Ident, Vec<Fit>, Vec<(i64, Vec<Option<Value>>)>)> {
+    fn take(&mut self) -> Vec<Left<O>> {
         let mut out = Vec::new();
         for ((m, currency), pending) in std::mem::take(&mut self.0) {
             if pending.rows.is_empty() {
@@ -2221,7 +2225,12 @@ mod tests {
             &[(1, yen.clone()), (2, yen.clone())],
             &[total.clone(), fee.clone()],
         );
-        refits.add(2, &currency, &[(3, yen.clone())], &[total.clone()]);
+        refits.add(
+            2,
+            &currency,
+            &[(3, yen.clone())],
+            std::slice::from_ref(&total),
+        );
         // A later switch with nothing deferred moves a waiting row's currency, adds no row.
         refits.add(
             1,
@@ -2253,8 +2262,18 @@ mod tests {
         assert_eq!(taken(&mut refits), [], "taken once");
         // A model whose every row a recompute settled sends nothing, and only the columns some row
         // still waits for are re-fitted.
-        refits.add(1, &currency, &[(1, yen.clone())], &[total.clone()]);
-        refits.add(1, &currency, &[(2, yen.clone())], &[fee.clone()]);
+        refits.add(
+            1,
+            &currency,
+            &[(1, yen.clone())],
+            std::slice::from_ref(&total),
+        );
+        refits.add(
+            1,
+            &currency,
+            &[(2, yen.clone())],
+            std::slice::from_ref(&fee),
+        );
         refits.written(1, &[&total.column], &[1]);
         assert_eq!(
             taken(&mut refits),
@@ -2265,7 +2284,12 @@ mod tests {
                 vec![(2, vec![yen.clone()])]
             )]
         );
-        refits.add(1, &currency, &[(1, yen.clone())], &[total.clone()]);
+        refits.add(
+            1,
+            &currency,
+            &[(1, yen.clone())],
+            std::slice::from_ref(&total),
+        );
         refits.written(1, &[&total.column], &[1]);
         assert_eq!(taken(&mut refits), []);
         // Nothing waiting: a write changes nothing, a move adds nothing.

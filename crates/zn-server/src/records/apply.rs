@@ -430,9 +430,7 @@ impl<'a> Writer<'a> {
         // a `when` value makes it due and fills its null series date (docs/decisions.md 7.17).
         let (guards, due, fills) = sequence::update(model, &columns, &values)?;
         let series_guarded = !guards.is_empty();
-        let row = std::slice::from_ref(&values);
-        let (money, deferred) = self.money(model, &columns, row, MoneyWrite::Update, &[id])?;
-        let refits = refit_rows(model, &columns, &[(id, values.as_slice())], &deferred);
+        let (money, refits) = self.update_money(model, &columns, &values, id)?;
         let mut filter = vec![self.guarded(model, scope, id), same_version];
         filter.extend(guards);
         let held = self.meter.reserve(1);
@@ -2702,6 +2700,27 @@ impl Writer<'_> {
             .may_recompute(model.handle(), &field.name, ids, |m, triggers| {
                 self.coming.sets_off(m, triggers)
             })
+    }
+
+    /// The money of an update of record `id` writing `values` in `columns`: the fits of its
+    /// statement ([`money_checked`]) and what it hands the settle once it succeeded
+    /// ([`refit_rows`]).
+    fn update_money(
+        &self,
+        model: &Model,
+        columns: &[Ident],
+        values: &[Option<Value>],
+        id: i64,
+    ) -> Result<(Vec<Fit>, Vec<Refit>), ApiError> {
+        let reg = self.state.registry();
+        let rows = std::iter::once(values);
+        let later = |f: &Field| self.later(model, f, &[id]);
+        let (money, deferred) =
+            money_checked(reg, model, columns, rows, MoneyWrite::Update, later)?;
+        Ok((
+            money,
+            refit_rows(model, columns, &[(id, values)], &deferred),
+        ))
     }
 
     /// Hands the settle what an update wrote to its currency columns, after its statement
