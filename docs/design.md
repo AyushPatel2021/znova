@@ -18,7 +18,7 @@ backend milestone (`status.md`).
   Any list, record or view can stay open in its own tab, with an overview of open tabs to jump between them.
 - **Records:** a record screen is a main view plus parts beside it (timeline, assistant, related lists, insights,
   preview) that the user opens, docks, resizes or folds to a strip on an edge. Link counters in the header show a
-  count of linked records and preview the latest few on hover. Previous and next walk the list the record was
+  count of linked records and, on click, a peek of the first few with "Search more". Previous and next walk the list the record was
   opened from.
 - **Lists:** inline editing with the same field kit as forms, a filter panel (filters, group by, saved views), a
   custom filter dialog with nested groups (each matching all or any), and group by on dates by year, quarter,
@@ -57,8 +57,8 @@ Needed by the prototype, not decided yet (each gets its design in `decisions.md`
   their owner; a shared view is read-only for others.
 - **Filters as data:** the custom filter's nested groups and its rules per field type (between, is in, is set,
   contains) map onto the query model's filter; date group by intervals map onto the read's grouping.
-- **Link counters:** a capped count per linked model in the record's read, and the latest few linked records on
-  demand, through the one access path.
+- **Link counters:** a capped count per linked model in the record's read, and the first few linked records on
+  click with "Search more" to the full paged list (never a hard cap), through the one access path. No read on hover.
 - **Record pager:** previous and next in the order of the list the record came from, as keyset reads, never by
   loading the whole list.
 - **Key bindings:** module defaults per action, a user's own bindings stored in their preferences, conflicts

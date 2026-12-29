@@ -86,9 +86,9 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   follow the same rule.
 - **Every branch lands through a pull request:** push the branch, open a PR, the `reviewer` agent finds
   no must-fix, CI is green, then it is squash-merged into `main`, one at a time. Nothing merges on a red
-  or pending check; a broken `main` is fixed before anything else. The check "upgrade test (RO2)" (job id `upgrade`)
-  is not yet a required check: when it runs, watch it by name too and merge nothing while it is red or pending.
-  Nor is "each member builds alone" (job id `members`): it must be green or skipped before a merge.
+  or pending check; a broken `main` is fixed before anything else. The required checks of `main` include
+  "upgrade test (RO2)" (job id `upgrade`) and "each member builds alone" (job id `members`) (owner, 2026-12-29); a
+  skipped job counts as passing.
   Use the `merge-branch` and `run-builders` skills.
 - One compiling Rust builder at a time with a TypeScript builder beside it; on the VM up to two Rust builders
   (owner, 2026-12-22; `docs/status.md`), so a batch fits in memory and finishes inside one usage window. Design-heavy work runs
@@ -242,7 +242,7 @@ detail" (read the matching bullet before changing a gate or when one fails).
   test prints (`eprint!`/`eprintln!` in Rust test code, a console or stream write in a `*.test.ts`) outside
   `TEST_OUTPUT_ALLOWED`.
 - CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny` for markdown and
-  `docs/` only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the five
+  `docs/` only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the
   required checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory
   that does not apply is tolerated only through `audit.ignore` with a reason and a DEPENDENCIES.md line).
 - Modules (CI): every module builds with `zn-build --frozen` and matches its committed `dist/`; `zn check` and
@@ -251,7 +251,7 @@ detail" (read the matching bullet before changing a gate or when one fails).
   `check_repo.py`'s whitespace check (decisions 9).
 - `cargo deny check` (CI): licences, bans, wrappers, feature bans, the build-script allowlist, sources, advisories; CI also runs fmt, clippy with
   warnings as errors and tests against Postgres 18 (two groups of test binaries and clippy at once,
-  `docs/structure.md` section 8), and, in its own job (`members`, not a required check), checks each member's
+  `docs/structure.md` section 8), and, in its own job (`members`, a required check), checks each member's
   library alone.
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify` (and every
   shortened form git accepts), force, mirror and deleting pushes, another config file for git, `git
@@ -278,7 +278,7 @@ detail" (read the matching bullet before changing a gate or when one fails).
   install, and a framework table this release adds holds seeded rows or is in `UNSEEDED` (check 6), whose entry
   fails as stale once the seed fills its table. A value or row a migration changes on purpose goes in
   `VALUE_CHANGES` or `ROW_DROPS` with its migration and reason. `check_repo.py` fails a Rust file outside the paths
-  that builds framework migration steps. Not a required check yet: the merge flow watches it by name.
+  that builds framework migration steps. A required check of `main`.
 - Tenants already up to date (CI, `cargo test -p zn-install`): every `.rs` file of `crates/zn-install/src` is in
   `zn_install::sync::SOURCES` or in `sync/tests.rs` `OUTSIDE` with a reason; a change in another crate that changes
   what the data half writes raises `SYNC_VERSION` (decisions 5).

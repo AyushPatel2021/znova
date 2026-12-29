@@ -1289,9 +1289,8 @@ a finished item moves to `docs/status-history.md`.
       date parts name, and moves the counter past kept and drawn numbers; changes of kind, scope, reset, date or
       assign, and adding or removing `sequence` on an installed field, are refused by the plan.
     - Administration: `sequence.manage` for account-wide administrators, raise only with a reason, audited, `ai:
-      never`; after a point-in-time restore every numbered field is marked (`zn_sequence_hold`): gapless draws wait
-      for an administrator's confirm per sequence (series first drawn after T included), fast counters jump by
-      `ZN_RESTORE_SEQUENCE_GAP` (1,000,000) and new fast series start past it.
+      never`; after a point-in-time restore there is no hold: numbering continues from the restored data and existing
+      fast counters jump by `ZN_RESTORE_SEQUENCE_GAP` (1,000,000) (owner, 2026-12-29).
     - Codes `ZN-E430`-`ZN-E439`, `ZN-H810`-`ZN-H818`, `ZN-S350`-`ZN-S353` (reserved).
     - Build: SQ0 the manifest contract and vectors; SQ1 gapless numbering with the tenant's today, the concurrency
       tests and the contention measurement; SQ2 fast numbering; SQ3 administration; SQ4 restores (after DP7). Issues:
