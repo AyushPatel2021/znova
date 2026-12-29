@@ -777,3 +777,6 @@ mod failing;
 
 // Appended: money (docs/decisions.md 7.20).
 mod money;
+
+// Appended: bulk inserts (docs/decisions.md 7.26 part 6).
+mod bulk;

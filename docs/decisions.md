@@ -7111,6 +7111,55 @@ measured unless marked as a guess.
         action `ship` has `when: payment = authorized and amount_total = payment_amount`, so an order
         changed after the authorisation needs a new one; capturing later is a plain fire-after-commit
         call that reads `payment_amount`. No lock is held at any point between the click and the answer.
+   - Source positions (C1 PR 1, as built, #260; 2026-12-29, lead under autopilot). Errors of `zn check`, the
+     install and (on a dev database) the API name the module file, line and column of the declaration they are
+     about. Decided:
+     - Where (D1): a side file `dist/sources.json` written beside the manifest, never inside it. The manifest is
+       the install's identity (`manifest_sha256` feeds the sync key, `fit` and the release state compare
+       manifests, the upgrade test compares its SHA-256), so a line moved in a file the bundle does not hold
+       (`module.ts`, `roles.ts`) must never make a new release, move every tenant or force a version bump. RO6
+       and RO2 check 3 look only at `dist/manifest.json` and `dist/logic.js`, so adding the file raised no module
+       version. Rejected: inline `source` objects; a section of the manifest left out of its hash (every reader
+       would have to strip it, and one that forgot would break the identity silently).
+     - Key (D2): the manifest JSON pointer of the declaring node; a reader looks a pointer up by its longest prefix
+       with an entry, so `/models/0/fields/3/pii` lands on the field's key. A field added shifts pointers, which
+       only moves lines inside the side file.
+     - Format 1 (D3, `spec/sources.schema.json`, byte copy in `packages/sdk/schema/`): `{"format": 1, "files":
+       [...], "at": {"<pointer>": [file index, line, column]}}`; `files` module-relative, sorted by code unit,
+       each matching `^(module\.ts|roles\.ts|(models|lib)/[a-z][a-z0-9_]*(\.server)?\.ts)$`; line and column
+       1-based, the column in UTF-16 code units; entries in manifest document order, one per line, two-space
+       indent, a final newline, so a rebuild is byte-identical and a diff shows one line per moved declaration.
+       The build checks the text against the schema with its own validator (`json-schema.ts`).
+     - How (D4): from the syntax tree the module check's parser already holds (`shadow-parse.ts` calls
+       `positions.ts` for each file without a finding), so no module code runs, no process starts and the answer
+       counts toward the parser's existing output bound (`SHADOW_OUTPUT_BYTES`). Recorded: each call of
+       `defineModule`, `defineRoles`, `model` or `extend` imported from `@znova/sdk` (plain, aliased or through a
+       namespace import; a local function of the same name records nothing), at its first argument, then every
+       property key of the sections object, recursively through object literals, at the first character of the
+       key's token (comments skipped). A spread or a computed key records nothing below it; a `model` whose id is
+       not a string literal records nothing. The build checks the parser's answer (`shadow.ts` `readPositions`: a
+       malformed one is `ZN-M036`) and joins key paths to pointers with one section table (`sources.ts`
+       `SECTIONS`; `checks` are a model's constraints or an extension's `disable`, `computes` and `defaults` the
+       field's `compute` and `default_function`, `access.can` and `access.rules` the top-level access entries
+       and rules, `principal` the top-level principal). `defineModule` counts only in `module.ts`, `defineRoles`
+       in `roles.ts`, `model` and `extend` in `models/`. Sections without positions are listed with their
+       reason in `NO_SOURCE` (schedules, mails, mailboxes, reports, views and view patches, whose lines stay
+       inline per decisions 4.4, partials, logic); a coverage test over every example, module and upgrade
+       fixture version fails on a named node without an entry, and on a manifest section in neither table. A
+       position in a file the parser did not read, or past that file's end, or a table its schema refuses, is
+       `ZN-M205`: a bug of the build, which stops rather than write a shorter table. Legacy `defineModel` files
+       get no entries; `zn check` keeps its guess for them. Rejected: capturing stacks while the definitions run
+       in the sandbox (module code runs first and can change how stacks are made, the copy's folder would have
+       to be stripped from every frame, and a field's chain call does not know its key).
+     - Build cache: the stamp covers the new output (`STAMP_FORMAT` 3, `outputs.sources`), so a reused module
+       whose `dist/sources.json` was edited or removed is built again.
+     - Measured on the nine committed dists (five examples, `modules/base`, three upgrade fixture versions):
+       24,478 bytes in all (`modules/base` 8,811, the sales example 4,295), about 29% of their 85,340 bytes of
+       manifests: every property key is recorded, not only the named nodes the design estimated (8.4 KB).
+     - Next: PR 2 reads it in Rust (`zn check` prints `path:line:col`, install errors append the place; a bad
+       file is the warning `ZN-E546` and places fall back; the reader's byte bound is `ZN_MODULE_FILE_BYTES_MAX`,
+       D7), PR 3 the server after DV0 and DV2 (a `source` key in API bodies on a dev database only, in log lines
+       on every database, D8). View lines stay inline in the manifest for now (D9).
 
 - **Vocabulary for core business entities is our own.** People and organisations are `contacts:contact`
   (never the reference platform's word for them); sales vocabulary uses generic terms (lead, stage, quote, order, invoice) without
@@ -26555,6 +26604,64 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   not at all, and costs no statement more. Its size follows the pages, not the rows: one row per model, page and
   worker while ids are consecutive, which a single insert of one session gives in practice, at most one per row in
   the worst interleaving.
+- **As built (DD3, #524, 2026-12-28).** `zn_sql::bulk`: a `Bulk` is one page, a tree of `BulkModel`s, parents first;
+  each holds its rows as an `Insert` (row-major, the write path's own input) with a declared `Kind` per column (B3:
+  `param::Kind` is public, so an all-NULL column keeps its type and the text depends only on the shape), the write
+  path's fills and guards, an optional `Parent { model, column, positions }` (an earlier model, 1-based, one per row)
+  and an optional `RunsInto { table, keys, first_item }`. `Tx::bulk_insert` sends the whole page as **one statement
+  whatever the rows and models** (B2): per model a data-modifying CTE `MERGE INTO t USING (SELECT ... FROM unnest(<one
+  typed array per column, flags and positions>) WITH ORDINALITY ...) AS "zn$rows" ON FALSE WHEN NOT MATCHED THEN
+  INSERT ... RETURNING "zn$rows"."zn$n", t."id"` (B1: `INSERT ... RETURNING` cannot name the source's ordinal; MERGE
+  can, inside `WITH`, on Postgres 17 and later), a child joining its parent's CTE on the position and ordered by its
+  own ordinal so its ids stay one run; per model a gaps-and-islands CTE turning `(ordinal, id)` into id runs; with
+  `RunsInto` an `INSERT` writing the same runs into the caller's tenant table offset by `first_item`; and the runs
+  answered (B4: they grow with pages, not rows; `IdRun::id_of` maps an ordinal to its id; the answer is checked to
+  cover every row of every model once, `ZN-S322` otherwise). Arrays are text array literals with a typed cast, every
+  non-NULL element quoted; the source alias and column names stay those of `render::insert_with`, so money fits,
+  same-row formulas, series date fills (a `bool[]` flag per column) and cascade guards render as there. Refusals,
+  all before sending: `ZN-S318` (a parent that is not an earlier model, a position outside its parent's rows,
+  positions not one per row, the parent column also written, another tenant, `returning` given, a runs sink column
+  that is not a name), `ZN-S319` (a page's parameters above what one message carries, `MAX_PAGE_BYTES`: Postgres
+  reads no message above 1 GiB less two bytes and drops the connection, so one running total over every array of
+  every model and each scalar, counted as the text form it is sent in with each length word and format code, is
+  checked whatever each array's size; a hard limit mirrored like `MAX_PARAMS`), and the write path's `ZN-S302`, `ZN-S303`, `ZN-S305`, `ZN-S306` (columns times models,
+  never rows) and `ZN-S308`. No setting (B6): the page and its timeout are the caller's (DD5). Proved against
+  Postgres 18 in `crates/zn-sql/tests/bulk.rs` (parity with `insert_guarded`, children by position, row-level
+  security on every row, tenant isolation, a refused row rolling back the page, ids with gaps, one statement at 1,
+  100 and 50,000 rows); the render is under the bench gate (`zn-sql/bulk_insert`).
+  Measured by `crates/zn-sql/examples/bulk_measure.rs` (as `zn_app`, forced row-level security, a money fit on the
+  heads, 10-column heads with three indexes and 6-column lines under a composite foreign key; median of 7 after 2
+  warm-ups, rows per second, one page's transaction; a shared 2-core machine, so read ratios, not absolutes):
+
+  | rows (heads, or heads plus 4 lines each) | A bulk MERGE | A' INSERT ... SELECT, no ids | B today's VALUES, split | C COPY to a temporary table |
+  |---|---|---|---|---|
+  | 1 head | 306 | 370 | 368 | |
+  | 100 heads | 15,609 | 19,251 | 13,084 | |
+  | 1,000 heads | 35,498 | 38,548 | 19,315 | |
+  | 10,000 heads | 34,055 to 39,363 | 38,051 to 44,309 | 18,395 to 18,749 | 43,725 to 49,776 |
+  | 50,000 heads | 28,433 to 34,141 | 31,641 to 34,848 | 16,688 to 17,915 | 40,707 to 43,029 |
+  | 50,000 (10,000 heads) | 39,800 to 40,550 | | 26,223 to 27,498 | 48,398 to 49,106 |
+  | 250,000 (50,000 heads) | 47,659 to 47,782 | | 28,050 to 31,934 | 45,510 to 48,890 |
+
+  A full sweep of every size, taken while the machine ran other work (load 2.5 to 6), read otherwise in places: B
+  ahead of A at 250,000 rows (27,033 against 23,151 rows per second), the two level at 500 heads, and 50,000 heads at
+  about half the rates above. Those counter-rows are set aside for that load, and the table keeps the runs taken on a
+  quieter machine.
+  A sends 4 statements in 3 round trips (`BEGIN` with the tenant, the page, `COMMIT`) at every size; B needs one
+  statement more per 65,535 parameters (30 statements at 250,000 rows); C took 6 round trips as `psql` sent it (8 with
+  lines). C (without the money fit and with its CSV made beforehand, both in its favour) is 1.2 to 1.3 times A at
+  10,000 heads, 1.19 to 1.51 times at 50,000 heads, 1.21 to 1.22 times at 50,000 rows as 10,000 heads with lines,
+  and 0.95 to 1.03 times at 250,000, not the 1.5 times at both sizes the keep rule asks (B5): **A is kept,
+  nothing of `COPY` is built and the application role gets no `TEMPORARY` privilege.** A beats B from about 100 rows
+  (1.2 times there, 1.5 to 2 times from 1,000) by round trips and the client's work per parameter: the server's own
+  time is the same to 1.4 times higher for A (its arrays, the runs and the children's join). The record API and
+  imports keep the VALUES form here (B7); moving imports to the array form is a separate measured item (#893, P3). For
+  DD5 (B8): the numbered draw, the change log and history need the page's ids, which the next statement of the same
+  pipelined transaction reads from the runs table the bulk statement wrote; DD5 designs that form. Also for DD5: a
+  statistics snapshot of an empty `bulk_head` (auto-analyze on a table emptied per run) flipped the foreign key check
+  of the lines to a scan, over 120 s at 50,000 rows, so DD5 analyzes after the first page or commits per page, and
+  tests at size. The plan is one text per shape, planned on each call (`query_typed`, an unnamed statement); a
+  prepared statement cache added later keeps this statement on custom plans.
 - **Picks without holding targets.** A `pick` of a target this run generates draws the target's item index and maps it
   to an id through those runs: held in memory as the run writes them, and read back in keyset pages after a resume or
   an extend, within `ZN_GENERATE_PICK_BYTES`; past that bound the statement looks each picked item up in

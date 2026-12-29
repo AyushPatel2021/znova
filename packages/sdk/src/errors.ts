@@ -128,6 +128,8 @@ export const CODES = {
   ctxCompanies: "ZN-M174",
   /** A formula cuts to the currency, but its money field's currency reference does not reach the model that declares the currency capability among the module and its dependencies (decisions 7.20 part 5). */
   currencyRef: "ZN-E473",
+  /** The source table the build would write to `dist/sources.json` names a file the check did not read, a line past a file's end, or does not match its schema: a bug of the build (C1, decisions 4 "Source positions"). */
+  sourcePosition: "ZN-M205",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];

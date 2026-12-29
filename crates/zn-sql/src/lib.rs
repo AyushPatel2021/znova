@@ -80,3 +80,5 @@ pub mod task;
 pub mod cascade;
 // Appended: money checked and cut to its currency's decimals in SQL (docs/decisions.md 7.20).
 pub mod money;
+// Appended: bulk inserts of one page, one statement at any size (docs/decisions.md 7.26 part 6).
+pub mod bulk;

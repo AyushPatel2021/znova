@@ -442,10 +442,10 @@ test("zn-build prints unchanged for a reused module, builds everything with --re
       // Only the lines naming a manifest written or left unchanged.
       return (out.match(/(?:wrote|unchanged) \S*dist\/manifest\.json[^\n]*\n/g) ?? []).join("");
     };
-    assert.match(await lines([one]), /^wrote .*one\/dist\/manifest\.json, .*one\/schema\.lock\.json\n$/);
-    assert.match(await lines([one]), /^wrote .*one\/dist\/manifest\.json\n$/);
-    assert.match(await lines([one, "--frozen"]), /^unchanged .*one\/dist\/manifest\.json\n$/);
-    assert.match(await lines([one, "--frozen", "--rebuild"]), /^wrote .*one\/dist\/manifest\.json\n$/);
+    assert.match(await lines([one]), /^wrote .*one\/dist\/manifest\.json, .*one\/dist\/sources\.json, .*one\/schema\.lock\.json\n$/);
+    assert.match(await lines([one]), /^wrote .*one\/dist\/manifest\.json, .*one\/dist\/sources\.json\n$/);
+    assert.match(await lines([one, "--frozen"]), /^unchanged .*one\/dist\/manifest\.json, .*one\/dist\/sources\.json\n$/);
+    assert.match(await lines([one, "--frozen", "--rebuild"]), /^wrote .*one\/dist\/manifest\.json, .*one\/dist\/sources\.json\n$/);
     assert.match(await lines([one], { ZN_BUILD_CACHE: "off" }), /^wrote /);
     // A cache folder that cannot be made: the module is built, with a warning.
     const file = join(dir, "file");
@@ -502,7 +502,7 @@ test("the typescript package is a tool by its manifest and its real path; a miss
 /** A stamp of `dir` that reads back (`readStamp`), with made-up hashes. */
 function stampOf(dir: string): Stamp {
   const hex = "a".repeat(64);
-  return { format: STAMP_FORMAT, dir, own: hex, deps: hex, name: "one", depends: [], reads: [], readManifests: false, outputs: { manifest: hex, logic: null, generators: null, lock: hex }, notes: [], warnings: [] };
+  return { format: STAMP_FORMAT, dir, own: hex, deps: hex, name: "one", depends: [], reads: [], readManifests: false, outputs: { manifest: hex, logic: null, generators: null, lock: hex, sources: null }, notes: [], warnings: [] };
 }
 
 test("a stamp folder without CACHEDIR.TAG is not pruned; writing a stamp tags it whenever the tag is missing", async () => {
@@ -558,7 +558,7 @@ test("a stamp folder replaced by a link after the cache was checked gets no stam
     writeStamp(cache, stampOf(one), warn);
     assert.deepEqual(readdirSync(elsewhere), [], "nothing written through the link, not even the tag");
     assert.equal(warnings.length, 1);
-    assert.match(warnings[0] ?? "", /the build cache folder .*v2 is not a folder \(a link is not followed\); no stamp is written there/);
+    assert.match(warnings[0] ?? "", /the build cache folder .*v\d+ is not a folder \(a link is not followed\); no stamp is written there/);
     warnings.length = 0;
     rmSync(stampFolder(cache), { force: true });
     // A stamp file named through a link: a miss, never read through it.

@@ -107,7 +107,15 @@ a finished item moves to `docs/status-history.md`.
 ## Next 11: C1: source file and line in the manifest
 
 11. **C1: source file and line in the manifest**, so check, install and API errors say `models/order.ts:42`. A
-    contract change, made alone, after R2 and T1.
+    contract change, made alone, after R2 and T1. Designed in three pull requests (decisions 4
+    "Source positions"). PR 1 (TypeScript): zn-build writes `dist/sources.json` beside the manifest (the
+    contract: format 1, `spec/sources.schema.json`), from the syntax tree of the module check's parser
+    (`packages/sdk/src/positions.ts`, `sources.ts`), `ZN-M205`; no manifest or bundle changed, so no module
+    version was raised. PR 2 (Rust): `zn_engine::sources` parses it (bounded by `ZN_MODULE_FILE_BYTES_MAX`, a bad
+    file the warning `ZN-E546`), `zn check` prints `path:line:col` from it before its guess (`check/locate.rs`),
+    and the install errors `ZN-M077`, `ZN-M081`, `ZN-M083`, `ZN-M089`, `ZN-M090` and `ZN-M130` append the place.
+    PR 3 (server, after DV0 and DV2): `source` in API bodies on a dev database only, in log lines everywhere.
+    Codes: `ZN-M206`-`ZN-M209` and `ZN-E546`-`ZN-E549` reserved.
 
 ## Next 12: Second and third groups by lane
 
@@ -1633,7 +1641,8 @@ a finished item moves to `docs/status-history.md`.
       (the later job form); migrations: the control column and its writer, the host change trigger,
       `zn_generate_run` and its id runs `zn_generate_ids`.
     - Build: DD0 the mark and the demo checks; DD1 demo pages and `zn tenant demo load` (on #476, merged); DD2 `zn tenant demo remove`;
-      DD3 the bulk insert in `zn-sql` with its measurement; DD4 recipes in the SDK, `zn-build` and `zn check` (the SDK half first: `generator`, `extendGenerator`, `recipe` typed by the field's kind,
+      DD3 the bulk insert in `zn-sql` with its measurement (`zn_sql::bulk`: one statement per page tree, its id runs
+      returned and optionally written, proved against Postgres 18 in `tests/bulk.rs`, measured by `examples/bulk_measure.rs`, the bench `zn-sql/bulk_insert`, decisions 7.26 part 6 "As built (DD3)"; `COPY` measured and not taken; many-row writes on the bulk form where measured faster: #893); DD4 recipes in the SDK, `zn-build` and `zn check` (the SDK half first: `generator`, `extendGenerator`, `recipe` typed by the field's kind,
       the fake catalogue, the counter-based generator and `spec/vectors/generate.json` from `tools/generate_vectors.py`;
       then `zn-build`'s `dist/generators.json`, the codes `ZN-E505` and `ZN-E509` in the SDK and recipes for the spec
       examples; left for the Rust half: `zn check`'s `ZN-E505`-`ZN-E509` against the registry and the Rust value
