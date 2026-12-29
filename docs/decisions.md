@@ -756,7 +756,12 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   so they are all there), so it is linear in the registry, not quadratic in the watches of a model
   every owner watches; a map from (watched model, owner, target, hops) to the watch was measured
   first and cost more than the scan it saved (`zn-logic/plan_build` at 2,000 models: 129.7M
-  instructions against 91.5M for the scan), the end of the list costs nothing to keep (#929). A write notes its
+  instructions against 91.5M for the scan), the end of the list costs nothing to keep (#929).
+  Measured at 2,000 models of 30 fields (valgrind, CI): one walk of a probe 951,247 instructions with
+  the scan, 2,561 through the index (`zn-logic/watch_reach`); a plan build 91.5M before, 103.7M with
+  the index and `Plan::referring` built (`zn-logic/plan_build`): once per registry snapshot, the
+  index is worth its 13 % there, and the quadratic search it drops grows a hundredfold at 20,000
+  models where the index grows tenfold (by reading, not measured at that size). A write notes its
   changes before (rows it is about to move or delete) and after; recomputes run to a fixed point
   (at most 256 rounds, else `logic.contract`), then logic constraints, all before commit. A
   recompute writes only the computed columns and leaves `version`, `updated_at` and `updated_by`
