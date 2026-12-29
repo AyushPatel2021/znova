@@ -2,9 +2,11 @@
 //! advisory lock, the `zn_migration` ledger, and applying entries.
 //!
 //! An entry whose ops all run in a transaction commits with its record. An entry holding a concurrent
-//! index runs op by op and records itself last, so a failure part way leaves earlier ops applied; the
-//! retry therefore skips every op that is already in place and drops an index a failed concurrent
-//! build left `INVALID` before building it again. An op that cannot run in a transaction waits for
+//! index or an id flip (`DdlOp::IdentityAlways`, each table its own unit under the DDL `lock_timeout`
+//! and its retries: [`DdlOp::own_unit`]) runs op by op and records itself last, so a failure part way
+//! leaves earlier ops applied; the retry therefore skips every op that is already in place (a flip
+//! again changes nothing) and drops an index a failed concurrent build left `INVALID` before building
+//! it again. An op that cannot run in a transaction waits for
 //! its locks up to the concurrent lock wait ([`ConcurrentLock`], `ZN_INSTALL_CONCURRENT_LOCK_MS`)
 //! instead of the DDL `lock_timeout`, which is put back after it.
 

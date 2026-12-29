@@ -1171,3 +1171,28 @@ fn each_ids_mode_makes_new_tables_and_flips_installed_ones_as_it_says() {
         ids_plan(&[], &target, &Retired::default(), Ids::Held)
     );
 }
+
+#[test]
+fn an_installed_model_whose_file_is_disabled_is_flipped_too() {
+    let item = || model("demo:item", 1, &json!([text("name", 1)]), &json!({}));
+    let tag = model("demo:tag", 2, &json!([text("label", 1)]), &json!({}));
+    let installed = demo(&json!([item(), tag]));
+    let mut target = demo(&json!([item()]));
+    target[0].module.disabled = vec!["models/tag.ts".to_owned()];
+    let plan = ids_plan(
+        &installed,
+        &target,
+        &Retired::default(),
+        zn_schema::Ids::Adopt,
+    );
+    assert!(plan.has_disabled(), "{:?}", plan.warnings);
+    let flipped: Vec<&str> = common::in_stage(&plan, Stage::IdsAlways)
+        .into_iter()
+        .map(|s| s.subject.as_str())
+        .collect();
+    assert_eq!(
+        flipped,
+        ["demo:item", "demo:tag"],
+        "kept as installed, so flipped with the others while the release records the flag"
+    );
+}

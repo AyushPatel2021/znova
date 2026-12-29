@@ -9967,6 +9967,9 @@ election (nothing stored).
   (and each partition of a partitioned one, which it follows) to commit, idempotent, R0. It queues behind open
   readers like any DDL, so each table is its own step under the DDL `lock_timeout` with the retries (a list entry
   holding it applies op by op, `DdlOp::own_unit`, record last), never many tables in one transaction.
+  A sequence whose `last_value` is already above 2^53-1 before the flip (ids given from outside) makes `SET
+  MAXVALUE` fail (`ZN-S321`) and the run stop with the earlier tables flipped: the operator moves the counter below
+  the bound (`setval`, after checking no id above it is still needed) and runs again.
   - *Framework tables:* `sql-0021-ids-always` (`zn_sql::ids`), appended last to `zn_server::migrate::lists`, flips a
     frozen list of the 13 framework identity tables; `zn_job` and `zn_cascade` stay `ByDefault` until
     `sql-0022-ids-always-jobs` (#754 PR B), a contract in the framework sense (jobs-0009 precedent): the release
@@ -10249,6 +10252,10 @@ election (nothing stored).
     `plan_toward`), never refused (`ZN-M086`); the next run adds them. Known cost: an older framework
     reads a newer state as unknown (`deny_unknown_fields`) and refuses it, so a rolling deploy across
     this change must not restart old instances after the new one has recorded a release.
+    Since the upgrade test (RO2, #542) that cost fails its check 3 (the release before serves the upgraded
+    database), so a new per-release flag is never a field added to the state: it is a column of
+    `zn_schema_release` with a constant default, which the older framework does not select (`numbered_indexes`,
+    7.17 part 4; `ids_always`, "Ids generated always", #754).
   - *Measured*. Reads (the lead's measured system review of 2026-12-16: one tenant of about 400,000
     sales orders and 2 million order lines, debug build, two cores; the examples' sales order list,
     sorted `ordered_at desc, number`, before and after the index `(tenant_id, ordered_at DESC NULLS

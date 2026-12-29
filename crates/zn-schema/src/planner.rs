@@ -388,21 +388,21 @@ impl Ids {
 }
 
 impl Planner<'_> {
-    /// Under [`Ids::Adopt`], one [`DdlOp::IdentityAlways`] step per installed model of the target
-    /// (in stable key order): its table's id made generated always, bounded at 2^53-1. Metadata
-    /// only, R0, idempotent. A retired model's table and link tables get none: nothing writes a row
-    /// there (a link table has no id).
+    /// Under [`Ids::Adopt`], one [`DdlOp::IdentityAlways`] step per installed model (in stable key
+    /// order): its table's id made generated always, bounded at 2^53-1. Metadata only, R0,
+    /// idempotent. Every installed model but one an earlier release retired: also one whose file is
+    /// disabled (kept as installed, so once enabled again it writes rows under a release that says
+    /// its ids are always) and one this plan retires (harmless, its table stays). A model retired
+    /// before and link tables get none: nothing writes a row there (a link table has no id).
     fn ids_always(&mut self) {
         if self.ids != Ids::Adopt {
             return;
         }
         let installed: Vec<(Ident, String)> = self
-            .new
+            .old
             .models
             .iter()
-            .filter(|(key, _)| {
-                self.old.models.contains_key(*key) && !self.retired.models.contains(*key)
-            })
+            .filter(|(key, _)| !self.retired.models.contains(*key))
             .filter_map(|(key, entry)| {
                 let table = self.tables.get(key)?;
                 Some((table.clone(), entry.model.id.clone()))
