@@ -485,3 +485,163 @@ fn a_currency_switch_refits_a_formula_total_without_a_cut() -> Result {
         Ok(())
     })?
 }
+
+// ── a switch the same write recomputes after (#912) ──
+
+/// The order `id` as Alice reads it.
+async fn read_order(s: &Server, id: i64) -> Result<Json> {
+    let (status, body) = s.get(ACME, ALICE, "sales:order", id).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(body["record"].clone())
+}
+
+/// Runs `run_ops` as Mia on order `id` with `ops`.
+async fn run_ops(s: &Server, id: i64, ops: &Json) -> Result<(StatusCode, Json)> {
+    let body = json!({"ids": [id], "args": {"ops": ops.to_string()}});
+    s.post(ACME, MIA, "sales:order", "actions/run_ops", &body)
+        .await
+}
+
+#[test]
+fn a_switch_judges_the_total_its_write_set_recomputes_not_the_stale_one() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(1_000, DEPOSIT).await?;
+        s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'JPY', 0)")
+            .await?;
+        let jpy = currency_id(&s, "JPY").await?;
+        // An order of one line at `from` whose write set sets the line to `to` and the currency to
+        // the yen, in either order; the order's id with the answer.
+        let switch = async |number: &str, from: &str, to: &str, line_first: bool| {
+            let id = one_order(&s, number, from).await?;
+            let find = json!({"filter": ["order", "=", id], "fields": ["price"]});
+            let (status, found) = s
+                .post(ACME, ALICE, "sales:order_line", "search", &find)
+                .await?;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            let line = found["records"][0]["id"].as_i64().ok_or("no line")?;
+            let price = json!({"op": "update", "model": "sales:order_line",
+                               "id": line.to_string(), "values": {"price": to}});
+            let currency = json!({"op": "update", "model": "sales:order", "id": id.to_string(),
+                                  "values": {"currency": jpy}});
+            let ops = if line_first {
+                json!([price, currency])
+            } else {
+                json!([currency, price])
+            };
+            Result::Ok((id, run_ops(&s, id, &ops).await?))
+        };
+        // The stale total 10.50 never fits the yen, the recomputed 17 does: the switch passes in
+        // either order and the total follows the yen down to no decimals.
+        for (number, line_first) in [("R1", true), ("R2", false)] {
+            let (id, (status, body)) = switch(number, "10.5", "17", line_first).await?;
+            assert_eq!(status, StatusCode::OK, "{number}: {body}");
+            let order = read_order(&s, id).await?;
+            assert_eq!(order["total"], json!("17"), "{number}: {order}");
+            assert_eq!(order["currency"], json!(jpy), "{number}: {order}");
+        }
+        // A recomputed total with cents is refused at the total by the recompute's own write, and
+        // so is a total the write set leaves at 10.50 (its line set to the price it had): judged
+        // once the recomputes are done. Nothing changes either way.
+        for (number, to) in [("R3", "12.5"), ("R4", "10.5")] {
+            for line_first in [true, false] {
+                let number = format!("{number}{}", u8::from(line_first));
+                let (id, refused) = switch(&number, "10.5", to, line_first).await?;
+                assert_eq!(
+                    err(&refused),
+                    (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "ZN-H870",
+                        Some("/values/total")
+                    ),
+                    "{number}: {}",
+                    refused.1
+                );
+                let kept = read_order(&s, id).await?;
+                assert_eq!(kept["total"], json!("10.50"), "{number}: {kept}");
+                assert_eq!(kept["currency"], json!(CURRENCY), "{number}: {kept}");
+            }
+        }
+        Ok(())
+    })?
+}
+
+/// [`DEPOSIT`] with the order's `rate` (a decimal) and `fee`, money in the order's currency
+/// computed as `deposit * rate` cut to two decimals: a same-record formula without a cut to the
+/// currency (`sales$order$compute$fee` in the test logic).
+const FEE: Patch<'static> = &|sales| {
+    DEPOSIT(sales)?;
+    let order = sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
+        .ok_or("no sales:order")?;
+    let fields = order["fields"].as_array_mut().ok_or("no fields")?;
+    fields.push(json!({
+        "name": "rate", "stable_id": 91, "label": "Rate", "help": "Times the deposit",
+        "type": { "kind": "decimal", "precision": 16, "scale": 2 },
+    }));
+    fields.push(json!({
+        "name": "fee", "stable_id": 92, "label": "Fee", "help": "The deposit times the rate",
+        "type": { "kind": "money", "currency": "currency" }, "readonly": true,
+        "compute": {
+            "function": "sales$order$compute$fee", "depends": ["deposit", "rate"], "store": true,
+            "formula": { "op": "mul", "args": [{ "field": "deposit" }, { "field": "rate" }], "scale": 2 },
+        },
+    }));
+    let exports = sales["logic"]["exports"]
+        .as_array_mut()
+        .ok_or("no exports")?;
+    exports.push(json!("sales$order$compute$fee"));
+    exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    Ok(())
+};
+
+#[test]
+fn a_patch_switch_judges_the_same_record_formula_it_recomputes() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(1_000, FEE).await?;
+        s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'JPY', 0)")
+            .await?;
+        let jpy = currency_id(&s, "JPY").await?;
+        let id = one_order(&s, "F1", "17").await?;
+        let patch = async |values: Json| {
+            let version = read_order(&s, id).await?["version"]
+                .as_i64()
+                .ok_or("no version")?;
+            let body = json!({"version": version, "values": values});
+            s.patch(ACME, ALICE, "sales:order", id, &body).await
+        };
+        let (status, body) = patch(json!({"deposit": "3", "rate": "1.5"})).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["record"]["fee"], json!("4.50"), "{body}");
+        // The stale fee 4.50 never fits the yen: a switch alone is refused at the fee, in its own
+        // statement; with the rate it had, the fee recomputes to the same 4.50, refused once the
+        // recomputes are done; with a rate giving 7.50, refused by the recompute's write.
+        for values in [
+            json!({"currency": jpy}),
+            json!({"currency": jpy, "rate": "1.5"}),
+            json!({"currency": jpy, "rate": "2.5"}),
+        ] {
+            let refused = patch(values.clone()).await?;
+            assert_eq!(
+                err(&refused),
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "ZN-H870",
+                    Some("/values/fee")
+                ),
+                "{values}: {}",
+                refused.1
+            );
+            let kept = read_order(&s, id).await?;
+            assert_eq!(kept["fee"], json!("4.50"), "{values}: {kept}");
+            assert_eq!(kept["currency"], json!(CURRENCY), "{values}: {kept}");
+        }
+        // A rate whose fee fits the yen passes: the fee is judged as recomputed, 6.
+        let (status, body) = patch(json!({"currency": jpy, "rate": "2"})).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["record"]["fee"], json!("6"), "{body}");
+        assert_eq!(body["record"]["deposit"], json!("3"), "{body}");
+        assert_eq!(body["record"]["currency"], json!(jpy), "{body}");
+        Ok(())
+    })?
+}

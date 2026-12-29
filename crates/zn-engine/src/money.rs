@@ -10,8 +10,10 @@
 //!   compute past `ZN-E473`): the same transaction recomputes it and writes it through the fit
 //!   (O5), and re-fitting its stale value first would refuse a switch the recompute makes right. A
 //!   computed one whose `depends` do not reach it (a formula without a cut, `sum(lines.amount)`)
-//!   is never recomputed by the switch, so it is re-fitted like a stored one and nothing mixed is
-//!   kept.
+//!   is not recomputed by the switch itself, so it is re-fitted like a stored one and nothing mixed
+//!   is kept. Its stale value is the final one only when nothing else in the write recomputes it:
+//!   the writer defers each such re-fit the same write may still recompute ([`fits_deferring`]),
+//!   so the fit judges the value the settle leaves, never the one the switch found (#912).
 //! - An update naming the currency model's declared decimals field is refused here, before the
 //!   write statement (`ZN-H873`): decimals change through their own route, which re-cuts what they
 //!   hold.
@@ -67,6 +69,24 @@ pub fn fits(
     written: &[Ident],
     write: Write,
 ) -> Result<Vec<Fit>, Refusal> {
+    fits_deferring(reg, model, written, write, |_| false).map(|(fits, _)| fits)
+}
+
+/// [`fits`], with the re-fits `defer` picks taken out of the statement: an update writing a
+/// currency column re-fits each computed money field whose `depends` miss that currency as stored,
+/// and asks `defer` first, for that field alone. Answers the fits of the statement, then the
+/// deferred ones, which the caller checks once the write's recomputes are done, against the value
+/// they leave (#912).
+///
+/// # Errors
+/// As [`fits`].
+pub fn fits_deferring(
+    reg: &Registry,
+    model: &Model,
+    written: &[Ident],
+    write: Write,
+    defer: impl Fn(&Field) -> bool,
+) -> Result<(Vec<Fit>, Vec<Fit>), Refusal> {
     if write == Write::Update
         && let Some(currency) = reg.currency()
         && currency.model == model.handle()
@@ -78,6 +98,7 @@ pub fn fits(
         });
     }
     let mut out = Vec::new();
+    let mut deferred = Vec::new();
     let mut table: Option<CurrencyTable> = None;
     for (i, field) in model.fields().iter().enumerate() {
         let FieldKind::Money { currency } = &field.kind else {
@@ -92,9 +113,11 @@ pub fn fits(
                 field.name
             )));
         };
+        let refitted = !written.contains(column)
+            && write == Write::Update
+            && written.contains(currency_column);
         let fitted = written.contains(column)
-            || (write == Write::Update
-                && written.contains(currency_column)
+            || (refitted
                 && !field
                     .compute
                     .as_ref()
@@ -102,6 +125,7 @@ pub fn fits(
         if !fitted {
             continue;
         }
+        let later = refitted && field.compute.is_some() && defer(field);
         let at = u16::try_from(i)
             .map_err(|_| Refusal::Internal(format!("{:?} has too many fields", model.id)))?;
         if table.is_none() {
@@ -112,14 +136,19 @@ pub fn fits(
         let Some(table) = table.clone() else {
             continue;
         };
-        out.push(Fit {
+        let fit = Fit {
             column: column.clone(),
             currency: currency_column.clone(),
             table,
             at,
-        });
+        };
+        if later {
+            deferred.push(fit);
+        } else {
+            out.push(fit);
+        }
     }
-    Ok(out)
+    Ok((out, deferred))
 }
 
 /// The field a fit's `at` names (a refused write's pointer), when it is one.

@@ -23004,7 +23004,17 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   re-fit), except a computed one whose `depends` reach that currency (`money::follows_currency`: a cut formula, a
   `get` compute past `ZN-E473`), which the switch recomputes and writes through the fit; a formula without a cut
   (`sum(lines.amount)`, `fee + fee`) is never recomputed by a switch, so it is re-fitted like a stored amount and
-  answers `ZN-H870` when it does not fit the new currency, never kept mixed (review of #912). `at` is the field's
+  answers `ZN-H870` when it does not fit the new currency, never kept mixed (review of #912). That re-fit judges the
+  value the write leaves, never the stale one the switch found (review of #912): when the same write may still
+  recompute the field (`Effects::may_recompute`: its group due for the row, a group whose change reaches it due for
+  any row, or a later op of the write set setting off a watch of those groups; the plan alone, no statement), the
+  writer leaves its re-fit out of the switch's statement (`money::fits_deferring`) and hands it to the settle
+  (`Effects::refit`). A recompute that writes the field fits the new value in its own write; a row no recompute
+  wrote is re-fitted after the recomputes, before the logic constraints, by one update per model and currency
+  column per settle page that sets the currency again to the value the write left and re-fits to it (the
+  switch's own statement shape, through `zn_money_fit`). Cost: nothing when nothing may recompute the field (the
+  re-fit stays in the switch's statement) or when the recompute writes it; one statement per page only for rows
+  whose recompute left the value as it was, or that the over-approximation picked and nothing recomputed. `at` is the field's
   index, which `fitted` reads back into a refused write's pointer. It refuses an update that names the currency
   model's decimals (`ZN-H873`, 409, any value, before the write statement), and `decimals_outside` finds a write of
   decimals outside 0 to 18 (`ZN-H872`, 422, before the write statement). `Registry::currency_table` is the one
@@ -23027,11 +23037,15 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   recompute page; amounts with only zeros past their decimals are re-cut without a version change, the others
   counted per field and logged (`ZN-H870`); a stopped step starts over and re-cuts nothing twice; no statement
   without money. Rule 17: no route's budget changes (the fit is inside the writing statement, the argument's
-  decimals inside the readable statement it already sends); the step costs one statement per page per model.
+  decimals inside the readable statement it already sends); the step costs one page statement per page per model,
+  each page its own transaction: four statements in three round trips (the opening with its lock wait and statement
+  bound, the page, the commit), on every data-half run until #876 removes it.
   Tests: zn-engine `fits` and `decimals_outside`, the compiled cut and mix; zn-logic `fit` against every vector and
   the money delta property test; zn-server `tests/money.rs` (the record API, a currency switch, the decimals bound
   and route, raised decimals, an action's argument, an unreadable currency argument, a write set, a stored
-  compute); zn-install `tests/money.rs` (shipped amounts and decimals, the step over 10,000 rows in two tenants,
+  compute, a switch whose write set recomputes the total in either op order and a PATCH switch with the inputs of
+  a same-record formula, each passing on the recomputed value and refused on a stale or recomputed one that does
+  not fit); zn-install `tests/money.rs` (shipped amounts and decimals, the step over 10,000 rows in two tenants,
   resumed after a stop, nothing sent without money).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:

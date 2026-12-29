@@ -209,3 +209,51 @@ fn cut_total() -> Registry {
     assert_eq!(errors, [], "the cut fixture is clean");
     reg
 }
+
+#[test]
+fn a_deferred_refit_leaves_the_statement_for_the_settle() {
+    let reg = registry(true);
+    let record = reg.model("calc:record").unwrap();
+    let asked = std::cell::RefCell::new(Vec::new());
+    let update = |names: &[&str], defer: bool| {
+        let (now, later) =
+            fits_deferring(&reg, record, &columns(record, names), Write::Update, |f| {
+                asked.borrow_mut().push(f.name.clone());
+                defer
+            })
+            .unwrap();
+        (shape(record, &now), shape(record, &later))
+    };
+    // A switch the write may still recompute `total` for leaves its re-fit to the settle (#912);
+    // the stored `fee` is re-fitted in the statement whatever comes, and `defer` is asked only for
+    // the computed field.
+    assert_eq!(update(&["currency"], true), (vec![fee()], vec![total()]));
+    assert_eq!(*asked.borrow(), ["total"]);
+    assert_eq!(update(&["currency"], false), (vec![fee(), total()], vec![]));
+    // A written value is fitted in the statement, never deferred, and an insert defers nothing.
+    asked.borrow_mut().clear();
+    assert_eq!(
+        update(&["total", "currency"], true),
+        (vec![fee(), total()], vec![])
+    );
+    assert_eq!(update(&["fee"], true), (vec![fee()], vec![]));
+    let written = columns(record, &["currency", "fee"]);
+    let (now, later) = fits_deferring(&reg, record, &written, Write::Insert, |_| true).unwrap();
+    assert_eq!((shape(record, &now), later), (vec![fee()], vec![]));
+    assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+}
+
+#[test]
+fn a_cut_formula_is_never_asked_to_defer() {
+    let reg = cut_total();
+    let record = reg.model("calc:record").unwrap();
+    let written = columns(record, &["currency"]);
+    let asked = std::cell::RefCell::new(Vec::new());
+    let (now, later) = fits_deferring(&reg, record, &written, Write::Update, |f| {
+        asked.borrow_mut().push(f.name.clone());
+        true
+    })
+    .unwrap();
+    assert_eq!((shape(record, &now), later), (vec![fee()], vec![]));
+    assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+}

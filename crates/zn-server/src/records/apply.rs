@@ -16,7 +16,7 @@
 //! of one model ([`Writer::update_run`], [`Writer::delete_run`]) in two statements whatever its
 //! number, falling back to one op at a time wherever that could answer otherwise.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
@@ -30,8 +30,8 @@ use zn_engine::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
 use zn_logic::plan::Watch;
 use zn_logic::{Broken, Change, Create, Effects, LogicFault, NewRow, prepare};
 use zn_sql::query::{
-    Agg, Aggregate, CmpOp, Cond, Delete, DeleteLinks, Dir, Insert, InsertLinks, KeepLinks, OrderBy,
-    RowLock, Select, TableRef, Update, Value,
+    Agg, Aggregate, CmpOp, Cond, Delete, DeleteLinks, Dir, Fit, Insert, InsertLinks, KeepLinks,
+    OrderBy, RowLock, Select, TableRef, Update, Value,
 };
 use zn_sql::{Ident, Tx};
 
@@ -225,6 +225,10 @@ pub(crate) struct Writer<'a> {
     /// or changed by an update, a link added), checked together with its scopes: none may be one a
     /// delete job is deleting ([`Writer::check_scopes`], docs/decisions.md 2.2).
     targets: Mutex<Targets>,
+    /// The writes this write still sends before its settle (an action's later ops,
+    /// [`Writer::coming`]): whether a currency switch's re-fit of a computed amount waits for the
+    /// recomputes (docs/decisions.md 7.20 part 4, #912).
+    coming: Coming,
 }
 
 /// A row this write created, with its values as sent, where the request gave it.
@@ -264,6 +268,7 @@ impl<'a> Writer<'a> {
             touched: BTreeSet::new(),
             meter,
             targets: Mutex::new(BTreeMap::new()),
+            coming: Coming::default(),
         }
     }
 
@@ -332,7 +337,7 @@ impl<'a> Writer<'a> {
             &drafts,
             &columns,
         );
-        let money = self.money(model, &columns, &values, MoneyWrite::Insert)?;
+        let (money, _) = self.money(model, &columns, &values, MoneyWrite::Insert, &[])?;
         let insert = Insert {
             tenant: self.caller.tenant(),
             table: model.table.clone(),
@@ -426,7 +431,8 @@ impl<'a> Writer<'a> {
         let (guards, due, fills) = sequence::update(model, &columns, &values)?;
         let series_guarded = !guards.is_empty();
         let row = std::slice::from_ref(&values);
-        let money = self.money(model, &columns, row, MoneyWrite::Update)?;
+        let (money, deferred) = self.money(model, &columns, row, MoneyWrite::Update, &[id])?;
+        let refits = refit_rows(model, &columns, &[(id, values.as_slice())], &deferred);
         let mut filter = vec![self.guarded(model, scope, id), same_version];
         filter.extend(guards);
         let held = self.meter.reserve(1);
@@ -461,6 +467,7 @@ impl<'a> Writer<'a> {
         for n in due {
             self.numbering.add(&model.table, n, &[id], Vec::new());
         }
+        self.refit(model, refits);
         self.unguard(model, id);
         if let Some((_, now)) = active {
             self.audits.active(&model.id, id, was.active, now);
@@ -1293,7 +1300,7 @@ impl Writer<'_> {
         let Some(first) = rows.first() else {
             return Ok(0);
         };
-        let q = self.run_update(model, filter, std::slice::from_ref(first), |_| Some(0))?;
+        let (q, _) = self.run_update(model, filter, std::slice::from_ref(first), |_| Some(0))?;
         zn_sql::render::update_rows_max(&q)
             .map_err(|e| ApiError::internal(&format!("a run's update: {e}")))
     }
@@ -1306,7 +1313,7 @@ impl Writer<'_> {
         filter: Cond,
         rows: &[RunRow<'_, '_>],
         version: impl Fn(i64) -> Option<i64>,
-    ) -> Result<Update, ApiError> {
+    ) -> Result<(Update, Vec<Fit>), ApiError> {
         let Some((_, first)) = rows.first() else {
             return Err(ApiError::internal("a run without rows"));
         };
@@ -1331,14 +1338,16 @@ impl Writer<'_> {
             ]);
             values.push((*id, row));
         }
-        let money = money_checked(
+        let ids: Vec<i64> = values.iter().map(|(id, _)| *id).collect();
+        let (money, deferred) = money_checked(
             self.state.registry(),
             model,
             &columns,
             values.iter().map(|(_, row)| row.as_slice()),
             MoneyWrite::Update,
+            |f| self.later(model, f, &ids),
         )?;
-        Ok(Update {
+        let update = Update {
             tenant: self.caller.tenant(),
             from: root(model)?,
             columns,
@@ -1347,7 +1356,8 @@ impl Writer<'_> {
             filter,
             old: Vec::new(),
             money,
-        })
+        };
+        Ok((update, deferred))
     }
 
     /// Writes the run `rows` of `model` inside `filter` ([`Writer::update_run_rows`]), or says why
@@ -1379,7 +1389,11 @@ impl Writer<'_> {
             .note(model.handle(), &ids, &names)
             .await
             .map_err(fault)?;
-        let q = self.run_update(model, filter, rows, |id| versions.get(&id).map(|(v, _)| *v))?;
+        let (q, deferred) =
+            self.run_update(model, filter, rows, |id| versions.get(&id).map(|(v, _)| *v))?;
+        let written: Vec<(i64, &[Option<Value>])> =
+            q.rows.iter().map(|(id, r)| (*id, r.as_slice())).collect();
+        let refits = refit_rows(model, &q.columns, &written, &deferred);
         let numbered = sequence::numbered(model)?;
         let fills = numbering::update_fills(numbered.iter().map(|(_, n)| n), &q.columns);
         let held = self.meter.reserve(ids.len());
@@ -1401,6 +1415,7 @@ impl Writer<'_> {
             self.numbering.add(&model.table, n, &due, Vec::new());
         }
         self.effects.keep();
+        self.refit(model, refits);
         for (id, changes) in rows {
             self.unguard(model, *id);
             let old = versions.get(id).map_or(&[][..], |(_, old)| old.as_slice());
@@ -2485,16 +2500,21 @@ fn money_checked<'r>(
     columns: &[Ident],
     rows: impl Iterator<Item = &'r [Option<Value>]>,
     write: MoneyWrite,
-) -> Result<Vec<zn_sql::query::Fit>, ApiError> {
-    let fits = zn_engine::money::fits(reg, model, columns, write).map_err(|r| match r {
-        zn_engine::money::Refusal::Decimals { field } => ApiError::new(
-            StatusCode::CONFLICT,
-            code::DECIMALS_NAMED,
-            format!("{field:?} of a currency changes through its own route, not a record write"),
-        )
-        .at(format!("/values/{}", super::body::escape(&field))),
-        zn_engine::money::Refusal::Internal(why) => ApiError::internal(&why),
-    })?;
+    defer: impl Fn(&Field) -> bool,
+) -> Result<(Vec<Fit>, Vec<Fit>), ApiError> {
+    let fits = zn_engine::money::fits_deferring(reg, model, columns, write, defer).map_err(
+        |r| match r {
+            zn_engine::money::Refusal::Decimals { field } => ApiError::new(
+                StatusCode::CONFLICT,
+                code::DECIMALS_NAMED,
+                format!(
+                    "{field:?} of a currency changes through its own route, not a record write"
+                ),
+            )
+            .at(format!("/values/{}", super::body::escape(&field))),
+            zn_engine::money::Refusal::Internal(why) => ApiError::internal(&why),
+        },
+    )?;
     for row in rows {
         if let Some(field) = zn_engine::money::decimals_outside(reg, model, columns, row) {
             return Err(ApiError::new(
@@ -2513,16 +2533,21 @@ fn money_checked<'r>(
 }
 
 impl Writer<'_> {
-    /// [`money_checked`] over `rows` as the write sends them.
+    /// [`money_checked`] over `rows` (of the records `ids`, for an update) as the write sends them:
+    /// the fits of the statement, then the re-fits left for the settle ([`Writer::later`]).
     fn money(
         &self,
         model: &Model,
         columns: &[Ident],
         rows: &[Vec<Option<Value>>],
         write: MoneyWrite,
-    ) -> Result<Vec<zn_sql::query::Fit>, ApiError> {
+        ids: &[i64],
+    ) -> Result<(Vec<Fit>, Vec<Fit>), ApiError> {
         let rows = rows.iter().map(Vec::as_slice);
-        money_checked(self.state.registry(), model, columns, rows, write)
+        let reg = self.state.registry();
+        money_checked(reg, model, columns, rows, write, |f| {
+            self.later(model, f, ids)
+        })
     }
 }
 
@@ -2561,6 +2586,126 @@ fn insert_rows(
         })
         .collect();
     Ok((columns, values))
+}
+
+// ── A currency switch's re-fit after the recomputes (docs/decisions.md 7.20 part 4, #912) ──
+
+/// What an update of `columns` of `model` hands the settle per currency column it writes: the
+/// column, each of `rows` with the value it gives that column, and the re-fits of `deferred` to
+/// that currency. A currency column with no deferred re-fit is still listed, so a row already
+/// waiting is re-fitted to its latest currency ([`zn_logic::Effects::refit`]).
+type Refit = (Ident, Vec<(i64, Option<Value>)>, Vec<Fit>);
+
+/// The [`Refit`]s of an update of `columns` of `model` writing `rows`, given its `deferred`
+/// re-fits; none for a model without money.
+fn refit_rows(
+    model: &Model,
+    columns: &[Ident],
+    rows: &[(i64, &[Option<Value>])],
+    deferred: &[Fit],
+) -> Vec<Refit> {
+    let mut out: Vec<Refit> = Vec::new();
+    for field in model.fields() {
+        let FieldKind::Money { currency } = &field.kind else {
+            continue;
+        };
+        let Some(column) = model.field(currency).and_then(Field::column) else {
+            continue;
+        };
+        let Some(at) = columns.iter().position(|c| c == column) else {
+            continue;
+        };
+        if out.iter().any(|(c, ..)| c == column) {
+            continue;
+        }
+        let values = rows
+            .iter()
+            .map(|(id, row)| (*id, row.get(at).cloned().flatten()))
+            .collect();
+        let fits = deferred
+            .iter()
+            .filter(|f| f.currency == *column)
+            .cloned()
+            .collect();
+        out.push((column.clone(), values, fits));
+    }
+    out
+}
+
+/// The writes an action's write set sends, for what is still to come after the op being written
+/// (#912): per model, the last op creating or deleting one of its rows and the last op writing
+/// each field. Built once per set; each question costs one look-up per trigger.
+#[derive(Debug, Default)]
+pub(crate) struct Coming {
+    last: HashMap<ModelRef, (Option<usize>, HashMap<String, usize>)>,
+    /// The first op still to come; `None` before the set's first write (nothing comes).
+    from: Option<usize>,
+}
+
+impl Coming {
+    /// Op `op` creates or deletes rows of `model`.
+    pub fn rows(&mut self, op: usize, model: ModelRef) {
+        self.last.entry(model).or_default().0 = Some(op);
+    }
+
+    /// Op `op` writes `fields` of rows of `model`, and with them the columns every update sets
+    /// (`version`, `updated_at`, `updated_by`), which computes may read too.
+    pub fn fields<'f>(
+        &mut self,
+        op: usize,
+        model: ModelRef,
+        fields: impl Iterator<Item = &'f String>,
+    ) {
+        let (_, last) = self.last.entry(model).or_default();
+        for f in fields {
+            last.insert(f.clone(), op);
+        }
+        for f in ["version", "updated_at", "updated_by"] {
+            last.insert(f.to_owned(), op);
+        }
+    }
+
+    /// Whether an op from [`Coming::from`] on creates or deletes a row of `model` or writes one
+    /// of `triggers` on it.
+    fn sets_off(&self, model: ModelRef, triggers: &BTreeSet<String>) -> bool {
+        let (Some(from), Some((rows, fields))) = (self.from, self.last.get(&model)) else {
+            return false;
+        };
+        rows.is_some_and(|op| op >= from)
+            || triggers
+                .iter()
+                .any(|t| fields.get(t).is_some_and(|op| *op >= from))
+    }
+}
+
+impl Writer<'_> {
+    /// Sets the writes an action's write set sends ([`Coming`]); nothing comes yet.
+    pub fn coming(&mut self, coming: Coming) {
+        self.coming = coming;
+    }
+
+    /// The ops from `op` on are still to come.
+    pub fn coming_from(&mut self, op: usize) {
+        self.coming.from = Some(op);
+    }
+
+    /// Whether the re-fit of the computed money `field` of `model` that a currency switch of the
+    /// records `ids` makes waits for the settle: this write may still recompute it
+    /// ([`zn_logic::Effects::may_recompute`]), so its stored value may not be its final one.
+    fn later(&self, model: &Model, field: &Field, ids: &[i64]) -> bool {
+        self.effects
+            .may_recompute(model.handle(), &field.name, ids, |m, triggers| {
+                self.coming.sets_off(m, triggers)
+            })
+    }
+
+    /// Hands the settle what an update wrote to its currency columns, after its statement
+    /// succeeded ([`refit_rows`]).
+    fn refit(&mut self, model: &Model, refits: Vec<Refit>) {
+        for (currency, rows, fits) in refits {
+            self.effects.refit(model.handle(), &currency, &rows, &fits);
+        }
+    }
 }
 
 #[cfg(test)]

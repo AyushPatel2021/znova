@@ -44,6 +44,8 @@
 //! - the action function `takeDeposit`, which writes its `amount` argument to the `deposit` of each
 //!   of its orders, and the text the logic saw to their `terms`, for the money tests that add that
 //!   field and action (`tests/money.rs`).
+//! - the compute `sales$order$compute$fee`, the formula `deposit * rate` cut to two decimals, for
+//!   the money test that adds those fields (`tests/money.rs`, #912).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -202,6 +204,9 @@ export function crewOf(batch) {
 }
 export function takeDeposit(batch, params) {
   return { ops: Array.from(batch.cols.id, (id) => ({ op: "update", model: "sales:order", id: String(id), values: { deposit: params.args.amount, terms: `Deposit ${params.args.amount}` } })) };
+}
+export function sales$order$compute$fee(batch) {
+  return __znRecords.formula({ op: "mul", args: [{ field: "deposit" }, { field: "rate" }], scale: 2 }, "fee", { k: "money" }, { deposit: { k: "money" }, rate: { k: "decimal" } }, batch, __znDecimal);
 }
 "#;
 

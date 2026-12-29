@@ -17,7 +17,8 @@ use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Model, ModelRef, Registry, Storage};
 use zn_runtime::{Call, Expect, LogicCode, LogicError, Output};
 use zn_sql::query::{
-    CascadeTerm, Col, Cond, NotRelied, Reach, ReachEdge, Reliance, Select, TableRef, Update, Value,
+    CascadeTerm, Col, Cond, Fit, NotRelied, Reach, ReachEdge, Reliance, Select, TableRef, Update,
+    Value,
 };
 use zn_sql::{Ident, Tx};
 
@@ -89,6 +90,8 @@ pub struct Effects<'a> {
     halvings: u64,
     /// Whether this write meets the delete jobs of its tenant ([`Effects::meets_jobs`]).
     jobs: bool,
+    /// Money re-fits a currency switch left for after the recomputes ([`Effects::refit`]).
+    refits: Refits,
 }
 
 pub(crate) fn ident(s: &str) -> Result<Ident, LogicFault> {
@@ -205,6 +208,7 @@ impl<'a> Effects<'a> {
             halving: Halving::Request,
             halvings: 0,
             jobs: false,
+            refits: Refits::new(),
         }
     }
 
@@ -471,10 +475,11 @@ impl<'a> Effects<'a> {
         Ok(first_ids(&rows).into_iter().collect())
     }
 
-    /// Runs every due recompute until nothing changes, then every due logic constraint; returns the
-    /// rows that break one. Each group's due ids go in pages of [`Effects::recompute_page`] ids, every
-    /// page of a group before the next group; a page over a size limit is tried again at half its
-    /// ids ([`Effects::halving`]), so no number of due rows is refused for its size alone
+    /// Runs every due recompute until nothing changes, then the money re-fits no recompute settled
+    /// ([`Effects::refit`]), then every due logic constraint; returns the rows that break one. Each
+    /// group's due ids go in pages of [`Effects::recompute_page`] ids, every page of a group before
+    /// the next group; a page over a size limit is tried again at half its ids
+    /// ([`Effects::halving`]), so no number of due rows is refused for its size alone
     /// (docs/decisions.md 2.2 "Settle pages").
     ///
     /// # Errors
@@ -515,6 +520,7 @@ impl<'a> Effects<'a> {
                     match self.recompute(model, group, &live).await {
                         Ok(changed) => {
                             pages.done();
+                            self.refits.written(model, &group.fields, &changed);
                             let fields = group.fields.iter().cloned().collect();
                             self.note(m, &changed, &Change::Fields(fields)).await?;
                         }
@@ -523,6 +529,7 @@ impl<'a> Effects<'a> {
                 }
             }
         }
+        self.refit_left().await?;
         let mut broken = Vec::new();
         for ((m, c), ids) in std::mem::take(&mut self.dues.constraints) {
             let model = model_of(self.registry, m)?;
@@ -1484,6 +1491,200 @@ fn money_fault(model: &Model, error: zn_sql::DbError) -> LogicFault {
             error,
         },
         _ => LogicFault::db(format!("writing {}", model.id))(error),
+    }
+}
+
+// ── A currency switch's re-fits after the recomputes (docs/decisions.md 7.20 part 4, #912) ──
+
+/// The re-fits of one currency column of one model waiting for the settle: per row, its currency
+/// as the write left it and the money columns still to fit.
+#[derive(Debug, Default)]
+struct Pending {
+    fits: Vec<Fit>,
+    rows: BTreeMap<i64, (Option<Value>, BTreeSet<Ident>)>,
+}
+
+/// Every deferred re-fit of a write, by model and currency column.
+#[derive(Debug, Default)]
+struct Refits(BTreeMap<(ModelRef, Ident), Pending>);
+
+impl Refits {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// The recompute wrote `fields` of `model` on `ids`: their new values went through the fit, so
+    /// those columns of those rows have nothing left to re-fit.
+    fn written(&mut self, model: &Model, fields: &[String], ids: &[i64]) {
+        if self.0.is_empty() {
+            return;
+        }
+        let columns: Vec<&Ident> = fields
+            .iter()
+            .filter_map(|f| model.field(f).and_then(|f| f.column()))
+            .collect();
+        for ((m, _), pending) in &mut self.0 {
+            if *m != model.handle() {
+                continue;
+            }
+            for id in ids {
+                if let Some((_, left)) = pending.rows.get_mut(id) {
+                    left.retain(|c| !columns.contains(&c));
+                }
+            }
+            pending.rows.retain(|_, (_, left)| !left.is_empty());
+        }
+    }
+}
+
+impl Effects<'_> {
+    /// Whether this write may still recompute `field` of `model` on one of `ids` before its settle
+    /// ends: its group is due for one of them, a group whose change reaches it (through any number
+    /// of watches) is due for any row, or a write still to come sets off a watch of those groups:
+    /// `coming(model, triggers)` answers whether one writes a row of `model` (creates or deletes
+    /// one, or writes one of `triggers`). `false` means the stored value is the final one, so a
+    /// re-fit can judge it at once. Reads the plan alone, no statement: each group reached once,
+    /// each time over the plan's watches.
+    #[must_use]
+    pub fn may_recompute(
+        &self,
+        model: ModelRef,
+        field: &str,
+        ids: &[i64],
+        coming: impl Fn(ModelRef, &BTreeSet<String>) -> bool,
+    ) -> bool {
+        let Some(group) = self
+            .plan
+            .computes(model)
+            .iter()
+            .position(|g| g.fields.iter().any(|f| f == field))
+        else {
+            return false;
+        };
+        let start = (model, group);
+        if self
+            .dues
+            .computes
+            .get(&start)
+            .is_some_and(|due| ids.iter().any(|id| due.contains(id)))
+        {
+            return true;
+        }
+        let mut reached = BTreeSet::from([start]);
+        let mut feeds_itself = false;
+        let mut todo = vec![start];
+        let mut watches: Vec<(ModelRef, &Watch)> = Vec::new();
+        while let Some((owner, g)) = todo.pop() {
+            for watched in self.registry.models() {
+                let at = watched.handle();
+                for watch in self.plan.watches(at) {
+                    if watch.owner != owner || watch.target != Target::Compute(g) {
+                        continue;
+                    }
+                    watches.push((at, watch));
+                    for (i, up) in self.plan.computes(at).iter().enumerate() {
+                        if !up.fields.iter().any(|f| watch.triggers.contains(f)) {
+                            continue;
+                        }
+                        if (at, i) == start {
+                            feeds_itself = true;
+                        } else if reached.insert((at, i)) {
+                            todo.push((at, i));
+                        }
+                    }
+                }
+            }
+        }
+        let due = |key: &(ModelRef, usize)| {
+            (*key != start || feeds_itself)
+                && self.dues.computes.get(key).is_some_and(|d| !d.is_empty())
+        };
+        reached.iter().any(due)
+            || watches
+                .iter()
+                .any(|(at, watch)| coming(*at, &watch.triggers))
+    }
+
+    /// Defers the re-fits `fits` of `model` on the rows `rows` (each with the value the write gave
+    /// their currency column `currency`) to the end of the settle's recomputes: a row whose
+    /// column a recompute writes is fitted by that write, and every row left is re-fitted there in
+    /// one statement per model and currency column, against its final stored value. A later
+    /// switch of a waiting row's currency (`fits` empty) only moves the currency it is re-fitted
+    /// to.
+    pub fn refit(
+        &mut self,
+        model: ModelRef,
+        currency: &Ident,
+        rows: &[(i64, Option<Value>)],
+        fits: &[Fit],
+    ) {
+        let key = (model, currency.clone());
+        if fits.is_empty() {
+            if let Some(pending) = self.refits.0.get_mut(&key) {
+                for (id, value) in rows {
+                    if let Some((v, _)) = pending.rows.get_mut(id) {
+                        v.clone_from(value);
+                    }
+                }
+            }
+            return;
+        }
+        let pending = self.refits.0.entry(key).or_default();
+        for fit in fits {
+            if !pending.fits.iter().any(|f| f.column == fit.column) {
+                pending.fits.push(fit.clone());
+            }
+        }
+        for (id, value) in rows {
+            let (v, left) = pending.rows.entry(*id).or_default();
+            v.clone_from(value);
+            left.extend(fits.iter().map(|f| f.column.clone()));
+        }
+    }
+
+    /// The re-fits no recompute settled: per model and currency column, one statement per settle
+    /// page ([`Effects::recompute_page`] rows) sets each waiting row's currency to the value the
+    /// write left and re-fits its money columns to it (`zn_money_fit`, the same check the switch's
+    /// own statement makes). Nothing is sent when no row waits.
+    async fn refit_left(&mut self) -> Result<(), LogicFault> {
+        for ((m, currency), pending) in std::mem::take(&mut self.refits.0) {
+            if pending.rows.is_empty() {
+                continue;
+            }
+            let model = model_of(self.registry, m)?;
+            let left: BTreeSet<&Ident> = pending.rows.values().flat_map(|(_, l)| l).collect();
+            let money: Vec<Fit> = pending
+                .fits
+                .iter()
+                .filter(|f| left.contains(&f.column))
+                .cloned()
+                .collect();
+            let rows: Vec<(i64, Vec<Option<Value>>)> = pending
+                .rows
+                .into_iter()
+                .map(|(id, (value, _))| (id, vec![value]))
+                .collect();
+            let page = usize::try_from(self.page).unwrap_or(usize::MAX).max(1);
+            for chunk in rows.chunks(page) {
+                self.tx
+                    .update(&Update {
+                        tenant: self.tx.tenant(),
+                        from: TableRef {
+                            table: model.table.clone(),
+                            alias: ident(ROOT_ALIAS)?,
+                        },
+                        columns: vec![currency.clone()],
+                        computed: Vec::new(),
+                        rows: chunk.to_vec(),
+                        filter: Cond::True,
+                        old: Vec::new(),
+                        money: money.clone(),
+                    })
+                    .await
+                    .map_err(|e| money_fault(model, e))?;
+            }
+        }
+        Ok(())
     }
 }
 
