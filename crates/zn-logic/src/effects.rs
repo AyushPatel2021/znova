@@ -1692,20 +1692,9 @@ impl Effects<'_> {
         for (m, currency, money, rows) in self.refits.take() {
             let model = model_of(self.registry, m)?;
             for chunk in rows.chunks(page) {
+                let update = left_update(self.tx.tenant(), &model.table, &currency, &money, chunk)?;
                 self.tx
-                    .update(&Update {
-                        tenant: self.tx.tenant(),
-                        from: TableRef {
-                            table: model.table.clone(),
-                            alias: ident(ROOT_ALIAS)?,
-                        },
-                        columns: vec![currency.clone()],
-                        computed: Vec::new(),
-                        rows: chunk.to_vec(),
-                        filter: still_at(&currency, chunk)?,
-                        old: Vec::new(),
-                        money: money.clone(),
-                    })
+                    .update(&update)
                     .await
                     .map_err(|e| money_fault(model, e))?;
             }
@@ -1751,6 +1740,31 @@ fn still_at(currency: &Ident, rows: &[(i64, Vec<Option<Value>>)]) -> Result<Cond
     Ok(match any.len() {
         1 => any.remove(0),
         _ => Cond::Or(any),
+    })
+}
+
+/// The statement that re-fits one page of left rows of `table` ([`Effects::refit_left`]): sets
+/// `currency` to the value each row's write left, only where the stored column still holds it
+/// ([`still_at`]), and re-fits the `money` columns to it.
+fn left_update(
+    tenant: zn_sql::query::TenantId,
+    table: &Ident,
+    currency: &Ident,
+    money: &[Fit],
+    rows: &[(i64, Vec<Option<Value>>)],
+) -> Result<Update, LogicFault> {
+    Ok(Update {
+        tenant,
+        from: TableRef {
+            table: table.clone(),
+            alias: ident(ROOT_ALIAS)?,
+        },
+        columns: vec![currency.clone()],
+        computed: Vec::new(),
+        rows: rows.to_vec(),
+        filter: still_at(currency, rows)?,
+        old: Vec::new(),
+        money: money.to_vec(),
     })
 }
 
@@ -2379,5 +2393,71 @@ mod tests {
             still_at(&currency, &[one(1, Some(yen)), one(2, None)]).ok(),
             Some(Cond::Or(vec![pairs, empty]))
         );
+    }
+
+    /// Against Postgres as `zn_app` with row-level security forced: a left page sent with rows at
+    /// the currency their write left (7, and none) and rows whose stored currency moved since (to 9,
+    /// and from none to 5) touches only the first two; the moved ones keep what they hold now.
+    #[tokio::test]
+    async fn a_left_refit_page_never_moves_a_currency_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let p = zn_sql::TENANT_POLICY_EXPR;
+        let t = zn_testkit::TestDb::new(
+            "logic_left_refit",
+            &format!(
+                "CREATE TABLE left_refit (tenant_id bigint NOT NULL, id bigint NOT NULL,
+                   currency bigint, PRIMARY KEY (tenant_id, id));
+                 INSERT INTO left_refit VALUES (1, 1, 7), (1, 2, 9), (1, 3, NULL), (1, 4, 5);
+                 ALTER TABLE left_refit ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE left_refit FORCE ROW LEVEL SECURITY;
+                 CREATE POLICY tenant ON left_refit USING ({p}) WITH CHECK ({p});"
+            ),
+        )
+        .await?;
+        let tenant = zn_sql::query::TenantId(1);
+        let currency = id("currency");
+        let at = |c: &str| Col {
+            alias: id(ROOT_ALIAS),
+            column: id(c),
+        };
+        let seven = Some(Value::Int(7));
+        let rows = [
+            (1, vec![seven.clone()]),
+            (2, vec![seven]),
+            (3, vec![None]),
+            (4, vec![None]),
+        ];
+        let tx = t.db().begin(tenant).await?;
+        let update = left_update(tenant, &id("left_refit"), &currency, &[], &rows)?;
+        assert_eq!(tx.update(&update).await?, 2, "rows 1 and 3 only");
+        let stored = tx
+            .select(&Select {
+                tenant,
+                from: TableRef {
+                    table: id("left_refit"),
+                    alias: id(ROOT_ALIAS),
+                },
+                columns: vec![at("id"), at("currency")],
+                filter: Cond::True,
+                order: vec![zn_sql::query::OrderBy {
+                    col: at("id"),
+                    dir: zn_sql::query::Dir::Asc,
+                    nulls_first: false,
+                }],
+                limit: Some(10),
+                offset: None,
+            })
+            .await?;
+        tx.commit().await?;
+        assert_eq!(
+            stored,
+            [
+                vec![Some(Value::Int(1)), Some(Value::Int(7))],
+                vec![Some(Value::Int(2)), Some(Value::Int(9))],
+                vec![Some(Value::Int(3)), None],
+                vec![Some(Value::Int(4)), Some(Value::Int(5))],
+            ]
+        );
+        Ok(())
     }
 }
