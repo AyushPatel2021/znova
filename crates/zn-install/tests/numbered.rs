@@ -357,6 +357,7 @@ async fn a_release_an_older_framework_left_expanding_is_finished_without_them() 
         path_indexes: Some(&state.held_path_indexes()?),
         older_files: false,
         numbered_held: true,
+        ids: state.ids(),
     })?;
     let recorded = state.next(&target, &retired, &older.catalog);
     let sha = zn_install::plan_sha256(&older);

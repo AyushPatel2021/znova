@@ -1862,6 +1862,7 @@ fn newer_schema(app_role: &AppRole, control_role: &AppRole) -> Result<String> {
             column: Ident::new("n")?,
             sequence: Ident::new("zn_t_newer__n__seq")?,
             start: 1,
+            generated: zn_sql::ddl::Generated::Always,
         }));
     table.control_role = Some(control_role.clone());
     // A definer this binary names, rendered, then given a name it does not know.

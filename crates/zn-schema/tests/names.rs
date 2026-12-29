@@ -43,7 +43,7 @@ fn tables_name_their_primary_key_and_sequence_and_link_tables_their_key() {
     ));
     assert!(has(
         &plan,
-        "(SEQUENCE NAME \"demo_item__id__seq\" START WITH 1)"
+        "(SEQUENCE NAME \"demo_item__id__seq\" START WITH 1 MAXVALUE 9007199254740991)"
     ));
     assert!(has(
         &plan,
