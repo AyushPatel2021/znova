@@ -11,6 +11,7 @@ import { chainDef, type FieldChain } from "../src/chain.ts";
 import type { ComputeOptions } from "../src/fields.ts";
 import { action, logic } from "../src/logic.ts";
 import { defineModel, type ModelOptions, unique } from "../src/model.ts";
+import * as bundled from "../src/runtime.ts";
 import { build, MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 // `action`, `logic`, `defineModel` and `unique` are what `model()` builds on, internal since #400; they take manifest fields.
@@ -415,4 +416,100 @@ test("a refused import says its form: a phase word counts only before a binding"
       line,
     );
   }
+});
+
+// ── Entries resolved once | #950 ──
+
+/** `crm:item` with a check `positive` in `checks`; `inBundle` is true only where the file runs in the bundle. */
+const ITEM_950 = (checks: string): string =>
+  `import { f, model } from "@znova/sdk";\n// The SDK's f has no zzz; the bundle's stand-in answers every name.\nconst inBundle = typeof (f as unknown as Record<string, unknown>)["zzz"] === "function";\nexport const Item = model("crm:item", {\n  label: "Item",\n  help: "A thing sold",\n  fields: { price: f.int("Price").help("Price of one") },\n  checks: ${checks},\n});\n`;
+const POSITIVE_950 = '{ positive: { uses: (i) => [i.price], test: (i) => (i.price ?? 0) > 0, message: "The price is positive" } }';
+
+test("the glue resolves every entry once at the top level: a definition kept other than recorded fails the build", async () => {
+  await withScratch(async (dir) => {
+    const same = writeModule(join(dir, "same"), { "module.ts": MODULE_TS("crm"), "models/item.ts": ITEM_950(POSITIVE_950) });
+    await build({ dir: same });
+    const text = readFileSync(join(same, "dist/logic.js"), "utf8");
+    assert.match(text, /^const __znE0 = __znRuntime\.entry\("crm:item", "checks", "positive", "test"\);$/m);
+    assert.match(text, /return __znRecords\.check\(\(r, c\) => __znE0\.test\(r, c\), "The price is positive"/);
+    assert.equal(text.includes("__znRuntime.definition("), false, "no batch function looks its entry up when it runs");
+
+    // Recorded with the check, kept without it: before, this built green and failed on the first record.
+    const cases: readonly [string, string, RegExp][] = [
+      ["dropped", `inBundle ? {} : ${POSITIVE_950}`, /keeps no checks\.positive with a function test, though the build recorded one/],
+      ["no-function", `inBundle ? { positive: { uses: (i) => [i.price], message: "The price is positive" } } : ${POSITIVE_950}`, /keeps no checks\.positive with a function test/],
+    ];
+    for (const [name, checks, message] of cases) {
+      const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), "models/item.ts": ITEM_950(checks) });
+      await assert.rejects(
+        () => build({ dir: root }),
+        (error: unknown) => {
+          const text = error instanceof Error ? error.message : "";
+          assert.match(text, /^ZN-M040: the top-level code of the logic threw at @znova\/sdk\/runtime:\d+:\d+: Error: the model file of crm:item /, name);
+          assert.match(text, message, name);
+          assert.match(text, /fix: build each definition from literals and the SDK's builders only/, name);
+          return true;
+        },
+      );
+      assert.equal(existsSync(join(root, "dist/logic.js")), false, `${name}: no bundle is written`);
+    }
+  });
+});
+
+/** `crm:item` with `sections` and `top` before it; `inBundle` is true only where the file runs in the bundle. */
+const ITEM_950_ALL = (sections: string, top = ""): string =>
+  `import { f, model } from "@znova/sdk";\nconst inBundle = typeof (f as unknown as Record<string, unknown>)["zzz"] === "function";\n${top}export const Item = model("crm:item", {\n  label: "Item",\n  help: "A thing sold",\n  fields: { price: f.int("Price").help("Price of one"), title: f.string("Title").help("Its title").pii(false), total: f.int("Total").help("Shifted").computed() },\n  computes: { total: { uses: (i) => [i.price], get: (i) => (i.price ?? 0) + 1 } },\n${sections}});\n`;
+const BUMP_950 = 'label: "Bump", help: "Sets the price", ai: "confirm", uses: (i) => [i.price], writes: ["price"]';
+
+test("every call kind of the glue fails the build when recorded but not kept; a throw outside the glue keeps its fix", async () => {
+  await withScratch(async (dir) => {
+    const GLUE_FIX = /fix: build each definition from literals and the SDK's builders only/;
+    const OLD_FIX = /fix: logic files declare functions; keep top-level code to constants/;
+    const cases: readonly [string, Record<string, string>, RegExp, RegExp][] = [
+      ["action-run", { "models/item.ts": ITEM_950_ALL(`  actions: inBundle ? {} : { bump: { ${BUMP_950}, run: (i) => { i.price = 1; } } },\n`) }, /keeps no actions\.bump with a function run, though the build recorded one/, GLUE_FIX],
+      ["action-batch", { "models/item.ts": ITEM_950_ALL(`  actions: inBundle ? {} : { bump: { ${BUMP_950}, batch(rs) { for (const r of rs) r.price = 1; } } },\n`) }, /keeps no actions\.bump with a function batch/, GLUE_FIX],
+      ["default-get", { "models/item.ts": ITEM_950_ALL("  defaults: inBundle ? {} : { price: { get: (c) => 1 } },\n") }, /keeps no defaults\.price with a function get/, GLUE_FIX],
+      ["suggest-get", { "models/item.ts": ITEM_950_ALL("  suggest: inBundle ? {} : { title: { uses: (i) => [i.price], get: (i) => ({ title: String(i.price) }) } },\n") }, /keeps no suggest\.title with a function get/, GLUE_FIX],
+      // A throw that never reaches the glue keeps the fix it had: a model file's top level, a logic file's.
+      ["model-throws", { "models/item.ts": ITEM_950_ALL("", 'if (inBundle) throw new RangeError("only in the bundle");\n') }, /threw at models\/item\.ts:3:\d+: RangeError: only in the bundle/, OLD_FIX],
+      ["logic-throws", { "models/item.ts": ITEM_950_ALL(""), "logic/a.ts": "export function a() { return 1; }\nthrow new RangeError('no');\n" }, /threw at logic\/a\.ts:2:\d+: RangeError: no/, OLD_FIX],
+    ];
+    for (const [name, files, message, fix] of cases) {
+      const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), ...files });
+      await assert.rejects(
+        () => build({ dir: root }),
+        (error: unknown) => {
+          const text = error instanceof Error ? error.message : "";
+          assert.match(text, /^ZN-M040: the top-level code of the logic threw at /, name);
+          assert.match(text, message, name);
+          assert.match(text, fix, name);
+          return true;
+        },
+      );
+    }
+    // A compute's get cannot differ: the purity check reads only a function written in the entry, before any module code runs.
+    const compute = writeModule(join(dir, "compute-get"), {
+      "module.ts": MODULE_TS("crm"),
+      "models/item.ts": ITEM_950_ALL("").replace("get: (i) => (i.price ?? 0) + 1", "get: inBundle ? undefined : (i) => (i.price ?? 0) + 1"),
+    });
+    await assert.rejects(() => build({ dir: compute }), /ZN-M171: models\/item\.ts:\d+ has get of compute total that is not a function written in the entry/);
+  });
+});
+
+test("runtime entry() answers the kept entry, and refuses a missing model, section, entry or function", () => {
+  const run = (): number => 1;
+  bundled.model("t950:item", { checks: { ok: { test: run }, bad: { test: 1 }, odd: 3 }, computes: { total: { get: run } } });
+  assert.equal(bundled.entry("t950:item", "checks", "ok", "test")["test"], run);
+  assert.equal(bundled.entry("t950:item", "computes", "total", "get")["get"], run);
+  const refused: readonly [string, string, string, string, RegExp][] = [
+    ["t950:none", "checks", "ok", "test", /the bundle has no model file for t950:none/],
+    ["t950:item", "actions", "ok", "run", /keeps no actions\.ok with a function run/],
+    ["t950:item", "checks", "gone", "test", /keeps no checks\.gone with a function test/],
+    ["t950:item", "checks", "bad", "test", /keeps no checks\.bad with a function test/],
+    ["t950:item", "checks", "odd", "test", /keeps no checks\.odd with a function test/],
+    ["t950:item", "checks", "ok", "batch", /keeps no checks\.ok with a function batch/],
+    // Only own properties count: nothing a prototype holds answers for an entry.
+    ["t950:item", "checks", "toString", "call", /keeps no checks\.toString with a function call/],
+  ];
+  for (const [id, section, name, call, message] of refused) assert.throws(() => bundled.entry(id, section, name, call), message, `${id} ${section}.${name}.${call}`);
 });
