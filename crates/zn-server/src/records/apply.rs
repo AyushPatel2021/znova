@@ -3472,9 +3472,9 @@ mod tests {
                 let answer = super::run_deletes(r, &plan, m);
                 assert_eq!(answer, scan_deletes(r, m), "{}", m.id);
                 if answer.is_some() {
-                    some += 1
+                    some += 1;
                 } else {
-                    none += 1
+                    none += 1;
                 }
             }
         }
