@@ -242,7 +242,7 @@ detail" (read the matching bullet before changing a gate or when one fails).
   test prints (`eprint!`/`eprintln!` in Rust test code, a console or stream write in a `*.test.ts`) outside
   `TEST_OUTPUT_ALLOWED`.
 - CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny` for markdown and
-  `docs/` only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the
+  `docs/` only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the seven
   required checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory
   that does not apply is tolerated only through `audit.ignore` with a reason and a DEPENDENCIES.md line).
 - Modules (CI): every module builds with `zn-build --frozen` and matches its committed `dist/`; `zn check` and

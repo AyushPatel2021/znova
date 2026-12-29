@@ -12,7 +12,7 @@ a finished item moves to `docs/status-history.md`.
 4. **CI-1, CI-2, CI-3** (merged, #7; with the daily advisory scan, routine RO1, in the same pull request). CI-1: a Rust build
    cache for the `rust` and `perf` jobs, keyed on the lockfile and toolchain, saved on `main` only. CI-2: lighter
    debug info, no incremental builds and only the needed toolchain components in CI. CI-3: a changes job so
-   docs-only changes skip the slow jobs (a job-level `if`, so the five required checks still report), a failing
+   docs-only changes skip the slow jobs (a job-level `if`, so the required checks still report), a failing
    cheap job stops the slow ones, a pnpm cache. **Merged** (#7, branch `ci/cache-skip-schedule`): the
    `changes` job skips `rust`, `perf` and `cargo-deny` on a change of only markdown or `docs/` (not
    `docs/error-codes.md`, which two crates compile in); caches are restored on every run and saved on `main`
@@ -1289,8 +1289,8 @@ a finished item moves to `docs/status-history.md`.
       date parts name, and moves the counter past kept and drawn numbers; changes of kind, scope, reset, date or
       assign, and adding or removing `sequence` on an installed field, are refused by the plan.
     - Administration: `sequence.manage` for account-wide administrators, raise only with a reason, audited, `ai:
-      never`; after a point-in-time restore there is no hold: numbering continues from the restored data and existing
-      fast counters jump by `ZN_RESTORE_SEQUENCE_GAP` (1,000,000) (owner, 2026-12-29).
+      never`; after a point-in-time restore there is no hold and no counter move: numbering continues from the restored
+      data (owner, 2026-12-29).
     - Codes `ZN-E430`-`ZN-E439`, `ZN-H810`-`ZN-H818`, `ZN-S350`-`ZN-S353` (reserved).
     - Build: SQ0 the manifest contract and vectors; SQ1 gapless numbering with the tenant's today, the concurrency
       tests and the contention measurement; SQ2 fast numbering; SQ3 administration; SQ4 restores (after DP7). Issues:

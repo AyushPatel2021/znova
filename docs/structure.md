@@ -2180,7 +2180,7 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
     the shipped modules' check warnings); an entry whose file prints nothing in test code is stale.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
-  job-level `if` only, never workflow-level `paths:`, so the required checks always report. The required checks of
+  job-level `if` only, never workflow-level `paths:`, so the seven required checks always report. The required checks of
   `main` are bound to GitHub Actions and include "upgrade test (RO2)" and "each member builds alone" (owner,
   2026-12-29); strict and enforce_admins are off. A newer push
   cancels the older run of a pull request, never of `main`, where each commit is its own concurrency group, so
