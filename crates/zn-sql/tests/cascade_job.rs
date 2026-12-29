@@ -1820,6 +1820,7 @@ async fn phase_move_refuses_dead_jobs_before_no_return() -> Result {
             moved: PhaseMove::Moved,
             refused: 3,
             requeued: 3,
+            resumed: 0,
         }
     );
     let refused = Cursor::Refused {
@@ -1865,6 +1866,7 @@ async fn phase_move_refuses_dead_jobs_before_no_return() -> Result {
             moved: PhaseMove::Behind(deleting),
             refused: 0,
             requeued: 0,
+            resumed: 0,
         }
     );
     // A dead job another transaction holds is skipped and still holds the phase: only a job
@@ -1882,6 +1884,7 @@ async fn phase_move_refuses_dead_jobs_before_no_return() -> Result {
             moved: PhaseMove::Behind(held),
             refused: 0,
             requeued: 0,
+            resumed: 0,
         },
         "a dead job not refused here still holds the phase"
     );
@@ -1892,6 +1895,7 @@ async fn phase_move_refuses_dead_jobs_before_no_return() -> Result {
             moved: PhaseMove::Moved,
             refused: 1,
             requeued: 1,
+            resumed: 0,
         },
         "refused once nothing holds it"
     );
@@ -1912,6 +1916,7 @@ async fn phase_move_a_dead_job_past_the_lock_cap_holds_the_phase() -> Result {
             moved: PhaseMove::Behind(checking),
             refused: 1,
             requeued: 1,
+            resumed: 0,
         }
     );
     let state = int(
@@ -1950,6 +1955,7 @@ async fn phase_move_refuses_a_purged_queue_row_and_enqueues_anew() -> Result {
             moved: PhaseMove::Moved,
             refused: 1,
             requeued: 1,
+            resumed: 0,
         }
     );
     purged_enqueued(&owner, lost, old).await
@@ -2196,6 +2202,7 @@ async fn phase_move_waits_out_a_purge_in_flight_and_enqueues_anew() -> Result {
             moved: PhaseMove::Moved,
             refused: 1,
             requeued: 1,
+            resumed: 0,
         }
     );
     purged_enqueued(&owner, lost, old).await
@@ -2218,6 +2225,7 @@ async fn phase_move_a_purged_job_past_the_cap_or_held_holds_the_phase() -> Resul
             moved: PhaseMove::Behind(checking),
             refused: 1,
             requeued: 1,
+            resumed: 0,
         },
         "a purged job past the lock cap"
     );
@@ -2244,6 +2252,7 @@ async fn phase_move_a_purged_job_past_the_cap_or_held_holds_the_phase() -> Resul
             moved: PhaseMove::Behind(held),
             refused: 0,
             requeued: 0,
+            resumed: 0,
         },
         "a purged job another transaction holds"
     );
@@ -2254,6 +2263,7 @@ async fn phase_move_a_purged_job_past_the_cap_or_held_holds_the_phase() -> Resul
             moved: PhaseMove::Moved,
             refused: 1,
             requeued: 1,
+            resumed: 0,
         },
         "refused and enqueued anew once nothing holds it"
     );

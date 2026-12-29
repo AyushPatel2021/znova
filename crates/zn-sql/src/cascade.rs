@@ -704,7 +704,7 @@ pub use cursor::{
     After, Clean, Cursor, CursorError, MAX_CURSOR_OCTETS, Refusal, Walk, printed_octets,
 };
 pub use edges::Reach;
-pub use job::{JobRow, JobState, PhaseMove, Phased, WalkEdge, Walked};
+pub use job::{JobRow, JobState, PhaseMove, Phased, Revisited, WalkEdge, Walked};
 pub use route::{Ahead, JobStatus};
 pub use start::{LIVE_JOBS, MAX_LIVE_JOBS, Start, Started};
 

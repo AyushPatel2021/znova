@@ -361,8 +361,9 @@ pub(super) struct Counters {
     prepared: AtomicU64,
     /// Audit records committed, by [`Kind`] (its place in [`KINDS`]).
     audits: [AtomicU64; KINDS.len()],
-    /// Delete jobs refused for a dead queue job, committed ([`Db::cascade_refusals`]).
-    dead_refused: AtomicU64,
+    /// Delete jobs refused for a dead queue job, their queue jobs requeued, and refused or
+    /// finished jobs' dead queue jobs resumed, committed ([`Db::cascade_refusals`]).
+    dead: [AtomicU64; 3],
 }
 
 impl Counters {
@@ -965,7 +966,7 @@ impl Db {
             _share: share,
             cursors: AtomicU32::new(0),
             parked: AtomicU64::new(0),
-            dead_refused: AtomicU64::new(0),
+            dead: Default::default(),
         };
         let judged = tx.run(Some(&begin), &wave.items, &statements, end).await;
         if let Some(g) = judged.stale.filter(|_| !judged.gone) {
@@ -1110,38 +1111,53 @@ impl Fixed {
 /// The delete jobs a pool's transactions refused and committed ([`Db::cascade_refusals`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CascadeStats {
-    /// Refused at a phase move or a start because their queue job was dead (or purged) before
-    /// their point of no return ([`Tx::cascade_phase`], [`Tx::cascade_start`]).
+    /// Refused at a phase move, a start or the sweep's revisit because their queue job was dead
+    /// (or purged) before their point of no return ([`Tx::cascade_phase`], [`Tx::cascade_start`],
+    /// [`Tx::cascade_revisit`]).
     pub dead: u64,
+    /// Of those refused, the queue jobs made `ready` again or enqueued anew.
+    pub requeued: u64,
+    /// Refused or finished jobs' dead queue jobs made `ready` again, so their clean-up resumes
+    /// (#934).
+    pub resumed: u64,
 }
 
 impl Tx {
-    /// Keeps `n` delete jobs refused for a dead queue job until the transaction ends: counted when
-    /// its `COMMIT` succeeds, forgotten when it rolls back or fails, like its audit records.
-    pub(crate) fn keep_dead_refusals(&self, n: u64) {
-        self.dead_refused.fetch_add(n, Ordering::Relaxed);
+    /// Keeps `refused` delete jobs refused for a dead queue job, `requeued` of their queue jobs
+    /// made ready again, and `resumed` dead queue jobs of refused or finished jobs until the
+    /// transaction ends: counted when its `COMMIT` succeeds, forgotten when it rolls back or fails,
+    /// like its audit records.
+    pub(crate) fn keep_dead(&self, refused: u64, requeued: u64, resumed: u64) {
+        for (c, n) in self.dead.iter().zip([refused, requeued, resumed]) {
+            c.fetch_add(n, Ordering::Relaxed);
+        }
     }
 
-    /// Counts the refusals kept by [`Tx::keep_dead_refusals`] when `committed`, else forgets them.
-    /// A refusal made inside a savepoint that was later rolled back still counts on `COMMIT`, like
-    /// the audit counters: the count follows the transaction, not its savepoints.
+    /// Counts what [`Tx::keep_dead`] kept when `committed`, else forgets it. A refusal made inside
+    /// a savepoint that was later rolled back still counts on `COMMIT`, like the audit counters:
+    /// the count follows the transaction, not its savepoints.
     fn settle_refusals(&self, committed: bool) {
-        let n = self.dead_refused.swap(0, Ordering::Relaxed);
-        if committed {
-            self.lane.waves.dead_refused.fetch_add(n, Ordering::Relaxed);
+        for (mine, pool) in self.dead.iter().zip(&self.lane.waves.dead) {
+            let n = mine.swap(0, Ordering::Relaxed);
+            if committed {
+                pool.fetch_add(n, Ordering::Relaxed);
+            }
         }
     }
 }
 
 impl Db {
-    /// The delete jobs this pool's transactions refused for a dead queue job, once committed:
-    /// `zn_cascade_refused_total{reason="dead"}` (docs/decisions.md 2.2). Counted where the
-    /// refusal is written, so no caller of the phase move can forget it, and a rolled-back one
-    /// never counts.
+    /// The delete jobs this pool's transactions refused for a dead queue job, and the queue jobs
+    /// they requeued or resumed, once committed: `zn_cascade_refused_total{reason="dead"}` and
+    /// `zn_cascade_requeued_total{reason}` (docs/decisions.md 2.2). Counted where the refusal is
+    /// written, so no caller can forget it, and a rolled-back one never counts.
     #[must_use]
     pub fn cascade_refusals(&self) -> CascadeStats {
+        let n = |i: usize| self.inner.write.waves.dead[i].load(Ordering::Relaxed);
         CascadeStats {
-            dead: self.inner.write.waves.dead_refused.load(Ordering::Relaxed),
+            dead: n(0),
+            requeued: n(1),
+            resumed: n(2),
         }
     }
 }

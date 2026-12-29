@@ -45,9 +45,10 @@ pub struct Tx {
     /// The walk parked to be closed with the next declare (`Tx::park`): `0` none, `n + 1` cursor
     /// `n`.
     pub(super) parked: AtomicU64,
-    /// Delete jobs its phase moves refused for a dead queue job, counted when it commits
-    /// (`Tx::keep_dead_refusals`).
-    pub(super) dead_refused: AtomicU64,
+    /// Delete jobs its statements refused for a dead queue job, their queue jobs requeued, and
+    /// the refused or finished jobs' dead queue jobs resumed, counted when it commits
+    /// (`Tx::keep_dead`).
+    pub(super) dead: [AtomicU64; 3],
 }
 
 pub(super) async fn begin(
@@ -105,7 +106,7 @@ async fn open(lane: Arc<Leased>, tenant: TenantId, begin: String) -> Result<Tx, 
         _share: share,
         cursors: AtomicU32::new(0),
         parked: AtomicU64::new(0),
-        dead_refused: AtomicU64::new(0),
+        dead: Default::default(),
     })
 }
 

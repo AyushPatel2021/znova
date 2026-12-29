@@ -27,9 +27,9 @@ use zn_auth::{AuthConfig, PrincipalSource};
 use zn_engine::registry::Registry;
 use zn_jobs::{
     Acting, Admit, Callers, Due, DuePage, DueTenant, Failure, Handler, Handlers, Job, Loading,
-    NewJob, Resume, RunAs, Running, SWEEP_FAILURES, SWEEP_JOBS, SWEEP_KEYS, SWEEP_KIND,
-    SWEEP_SESSIONS, Schedule, SweepConfig, Swept, Worker, digest, enqueue, enqueue_caller,
-    sweep_parts,
+    NewJob, Resume, RunAs, Running, SWEEP_CASCADE, SWEEP_FAILURES, SWEEP_JOBS, SWEEP_KEYS,
+    SWEEP_KIND, SWEEP_SESSIONS, Schedule, SweepConfig, Swept, Worker, digest, enqueue,
+    enqueue_caller, sweep_parts,
 };
 use zn_sql::query::TenantId;
 use zn_sql::{DbError, Tx};
@@ -142,8 +142,9 @@ async fn stopped(mut stop: watch::Receiver<bool>) {
 
 /// `zn.sweep`: one page of each part (`zn_jobs::sweep_parts`): spent sessions and failed sign-ins,
 /// finished jobs past their retention (`page` rows each, `ZN_JOBS_SWEEP_PAGE`, and the keep periods
-/// `ZN_JOBS_KEEP_DONE_H` and `ZN_JOBS_KEEP_DEAD_H`), and `key_batch` (`ZN_IDEMPOTENCY_SWEEP_BATCH`)
-/// expired request keys. The parts whose page came back full get one follow-up job, keyed by this
+/// `ZN_JOBS_KEEP_DONE_H` and `ZN_JOBS_KEEP_DEAD_H`), `key_batch` (`ZN_IDEMPOTENCY_SWEEP_BATCH`)
+/// expired request keys, and one revisit of the tenant's dead delete jobs (`Tx::cascade_revisit`,
+/// at most the lock cap each of refused jobs and resumed queue jobs; #934). The parts whose page came back full get one follow-up job, keyed by this
 /// job's id and committed with it (`zn_jobs::Swept::follow_up`), so each page commits in its own
 /// short transaction and a backlog drains job by job under the tenant's fair share instead of one
 /// long transaction. A row not yet swept is inert: an expired session or key signs nobody in, a
@@ -188,6 +189,13 @@ impl Handler for Sweep {
                             .map_err(|e| retry(&e))?;
                         (n, n >= u64::from(self.key_batch))
                     }
+                    SWEEP_CASCADE => {
+                        let r = tx
+                            .cascade_revisit(zn_jobs::MAX_ATTEMPTS)
+                            .await
+                            .map_err(|e| retry(&e))?;
+                        (r.refused + r.requeued + r.resumed, r.full)
+                    }
                     _ => continue,
                 };
                 swept.page(part, deleted, full);
@@ -199,6 +207,7 @@ impl Handler for Sweep {
                 failures = swept.deleted(SWEEP_FAILURES),
                 jobs = swept.deleted(SWEEP_JOBS),
                 keys = swept.deleted(SWEEP_KEYS),
+                cascade = swept.deleted(SWEEP_CASCADE),
                 more,
                 "swept"
             );

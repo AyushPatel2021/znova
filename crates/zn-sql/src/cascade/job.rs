@@ -401,8 +401,9 @@ impl Tx {
             moved,
             refused: count(2)?,
             requeued: count(3)?,
+            resumed: count(4)?,
         };
-        self.keep_dead_refusals(phased.refused);
+        self.keep_dead(phased.refused, phased.requeued, phased.resumed);
         Ok(phased)
     }
 
@@ -721,6 +722,9 @@ pub struct Phased {
     /// Of their queue jobs, those made `ready` again or enqueued anew for a purged one (all of
     /// them, unless one was requeued meanwhile).
     pub requeued: u64,
+    /// Refused or finished jobs' dead queue jobs made `ready` again, so their clean-up resumes
+    /// (#934).
+    pub resumed: u64,
 }
 
 /// Where [`dead_refusal`]'s parts read their values: parameter numbers, and the attempt limit's
@@ -752,7 +756,13 @@ pub(super) struct Refusal<'a> {
 /// it, since an update of the missing row would match nothing and leave the job refused with no
 /// clean-up. Lost is read from `dq`, never from `d`'s snapshot: a purge committing while the
 /// statement runs would read as present there, and `rq` would then update nothing (rv910d).
-/// Counted by the caller as `count(r)` and `count(rq) + count(ri)`.
+/// Then `e` locks the tenant's dead delete-job queue rows (over `zn_job__dead_kind__ix`, in id
+/// order, at most the lock cap, `SKIP LOCKED` so it never waits) whose job is `refused` or `done`
+/// and still points at them, and `eq` makes them `ready` again with their attempts restarted, so a
+/// refused job's clean-up (from its cursor) and a finished one's retention resume (#934). Those
+/// jobs are disjoint from `d`'s and their rows are not written, so the lock order (job rows, then
+/// queue rows) holds. Counted by the caller as `count(r)`, `count(rq) + count(ri)` and
+/// `count(eq)`.
 pub(super) fn dead_refusal(p: &Refusal<'_>) -> String {
     format!(
         "d AS MATERIALIZED (SELECT o.id, o.queue_job FROM zn_cascade AS o \
@@ -774,7 +784,15 @@ pub(super) fn dead_refusal(p: &Refusal<'_>) -> String {
          ri AS (INSERT INTO \"zn_job\" (\"id\", {columns}) \
          SELECT nq.q, $1::int8, ${kind}::text, jsonb_build_object('job', nq.id), NULL::int8, \
          NULL::text, {attempts}, now(), 'cascade:' || nq.id::text FROM nq \
-         WHERE nq.q IS NOT NULL RETURNING 1)",
+         WHERE nq.q IS NOT NULL RETURNING 1), \
+         e AS MATERIALIZED (SELECT o.id, g.id AS queue_job FROM zn_job AS g \
+         JOIN zn_cascade AS o ON o.tenant_id = g.tenant_id AND o.id = (g.payload->>'job')::int8 \
+         WHERE g.tenant_id = $1::int8 AND g.kind = ${kind}::text AND g.state = 'dead' \
+         AND o.queue_job = g.id AND o.state IN ('refused', 'done') \
+         ORDER BY g.id LIMIT ${cap}::int8 FOR UPDATE OF g SKIP LOCKED), \
+         eq AS (UPDATE zn_job AS g SET state = 'ready', attempts = 0, run_at = now(), \
+         finished_at = NULL FROM e WHERE g.tenant_id = $1::int8 AND g.id = e.queue_job \
+         AND g.state = 'dead' RETURNING 1)",
         before = quoted(&super::BEFORE_NO_RETURN),
         skip = p.skip,
         cap = p.cap,
@@ -850,10 +868,87 @@ fn phase_sql() -> String {
          WHERE c.tenant_id = $1::int8 AND c.id = $2::int8 AND c.state = 'fencing' \
          RETURNING c.ahead) \
          SELECT (SELECT count(*) FROM m), (SELECT m.ahead FROM m), (SELECT count(*) FROM r), \
-         (SELECT count(*) FROM rq) + (SELECT count(*) FROM ri)",
+         (SELECT count(*) FROM rq) + (SELECT count(*) FROM ri), (SELECT count(*) FROM eq)",
         holds = in_phase("o", "q", "o.id IN (SELECT d.id FROM d)"),
         older = fencing_before("o", "q", "me"),
     )
+}
+
+// ── the sweep's revisit of dead delete jobs (docs/decisions.md 2.2, #934) ──
+
+/// What one revisit did ([`Tx::cascade_revisit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Revisited {
+    /// The tenant's jobs refused for a dead queue job before their point of no return.
+    pub refused: u64,
+    /// Of their queue jobs, those made `ready` again or enqueued anew.
+    pub requeued: u64,
+    /// Refused or finished jobs' dead queue jobs made `ready` again.
+    pub resumed: u64,
+    /// Whether a part read the lock cap of rows, so more may be left.
+    pub full: bool,
+}
+
+impl Tx {
+    /// The hourly sweep's part `cascade`: the dead refusal of the phase move and the start
+    /// ([`dead_refusal`]), alone, so a dead job no later start or phase move of its tenant visits
+    /// is refused and its queue job made ready, and a refused or finished job's dead queue job
+    /// resumes its clean-up. A purged one's new queue row takes `max_attempts`. One statement;
+    /// idempotent (a second revisit finds nothing the first changed).
+    ///
+    /// # Errors
+    /// As [`Tx::cascade_job`].
+    pub async fn cascade_revisit(&self, max_attempts: u32) -> Result<Revisited, DbError> {
+        let refused = Cursor::Refused {
+            refusal: None,
+            clean: super::cursor::Clean::Work,
+        };
+        let st = cursor(&refused).map(|gone| {
+            let dead = dead_refusal(&Refusal {
+                skip: "",
+                cap: 2,
+                gone: 3,
+                kind: 4,
+                attempts: "$5::int8",
+            });
+            Statement {
+                sql: format!(
+                    "WITH {dead} SELECT (SELECT count(*) FROM r), \
+                     (SELECT count(*) FROM rq) + (SELECT count(*) FROM ri), \
+                     (SELECT count(*) FROM eq), \
+                     (SELECT count(*) FROM d) >= $2::int8 OR (SELECT count(*) FROM e) >= $2::int8"
+                ),
+                params: vec![
+                    int(self.tenant().0),
+                    int(i64::from(self.lock_cap())),
+                    gone,
+                    Some(Value::Text(super::JOB_KIND.to_owned())),
+                    int(i64::from(max_attempts)),
+                ],
+            }
+        });
+        let rows = self.rows(self.tenant(), st).await?;
+        let Some(
+            [
+                Some(Value::Int(r)),
+                Some(Value::Int(q)),
+                Some(Value::Int(e)),
+                Some(Value::Bool(full)),
+            ],
+        ) = rows.first().map(Vec::as_slice)
+        else {
+            return Err(shape("a revisit"));
+        };
+        let n = |v: i64| u64::try_from(v).map_err(|_| shape("a revisit"));
+        let revisited = Revisited {
+            refused: n(*r)?,
+            requeued: n(*q)?,
+            resumed: n(*e)?,
+            full: *full,
+        };
+        self.keep_dead(revisited.refused, revisited.requeued, revisited.resumed);
+        Ok(revisited)
+    }
 }
 
 #[cfg(test)]
