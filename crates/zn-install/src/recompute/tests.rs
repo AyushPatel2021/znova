@@ -781,3 +781,41 @@ fn a_page_write_checking_references_reserves_their_binds() -> Result<(), Box<dyn
     assert!(write_rows(6, 1) < crate::PageRows::MAX as usize);
     Ok(())
 }
+
+#[test]
+fn a_pass_writing_a_currency_leaves_out_a_re_fit_a_later_pass_recomputes() {
+    let registry = examples();
+    let plan = Plan::new(&registry);
+    let order = registry
+        .model("sales:order")
+        .unwrap_or_else(|| panic!("no order"));
+    let column = |name: &str| {
+        order
+            .field(name)
+            .and_then(RegistryField::column)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {name}"))
+    };
+    let fitted = |later: &[Due]| -> Vec<String> {
+        pass_fits(&registry, &plan, order, &[column("currency")], later)
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .iter()
+            .map(|f| f.column.as_str().to_owned())
+            .collect()
+    };
+    // The line amounts are due, so the order total runs after the line pass: a pass writing the
+    // order's currency before it leaves the total's re-fit out, for that later pass (#940); the
+    // total is `sum(lines.amount)` rounded, its depends miss the currency.
+    let schedule = schedule(&registry, &plan, &due(&[("sales:order_line", "amount")]));
+    assert_eq!(schedule.len(), 2, "{schedule:?}");
+    assert_eq!(fitted(&schedule[1..]), Vec::<String>::new());
+    // With no later pass recomputing it, its stored value is final: re-fitted in the statement.
+    assert_eq!(fitted(&[]), ["total"]);
+    // A later pass of another model's group does not count.
+    assert_eq!(fitted(&schedule[..1]), ["total"]);
+    // A write of the amount itself is fitted in its statement whatever comes later.
+    let written = [column("currency"), column("total")];
+    let fits = pass_fits(&registry, &plan, order, &written, &schedule[1..])
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(fits.len(), 1, "{fits:?}");
+}

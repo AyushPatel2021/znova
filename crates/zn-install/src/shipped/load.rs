@@ -541,7 +541,7 @@ impl<'a> Load<'a> {
             .collect();
         let keys: Vec<String> = created.iter().map(|(r, _)| r.key.clone()).collect();
         let sent = values.iter().map(Vec::as_slice);
-        let money = shipped_money(self.c.registry, model, &columns, sent, Write::Insert)?;
+        let (money, _) = shipped_money(self.c.registry, model, &columns, sent, Write::Insert)?;
         let step = format!("creating the shipped {} records", model.id);
         let inserted = self
             .tx
@@ -854,7 +854,7 @@ impl<'a> Load<'a> {
             .map_err(limited(self.module))?;
         let (cols, vals) = written_row(&writes, version)?;
         let keys = vec![record.key.clone()];
-        let money = shipped_money(
+        let (money, deferred) = shipped_money(
             self.c.registry,
             model,
             &cols,
@@ -863,22 +863,29 @@ impl<'a> Load<'a> {
         )?;
         let step = format!("updating the shipped {} records", model.id);
         let fills = note_updated(&mut self.numbering, model, id, (&cols, &vals))?;
+        let update = Update {
+            tenant: self.tx.tenant(),
+            from: root(model)?,
+            columns: cols,
+            computed: Vec::new(),
+            rows: vec![(id, vals)],
+            filter: Cond::True,
+            old: Vec::new(),
+            money,
+        };
         self.tx
-            .update_filling(
-                &Update {
-                    tenant: self.tx.tenant(),
-                    from: root(model)?,
-                    columns: cols,
-                    computed: Vec::new(),
-                    rows: vec![(id, vals)],
-                    filter: Cond::True,
-                    old: Vec::new(),
-                    money,
-                },
-                &fills,
-            )
+            .update_filling(&update, &fills)
             .await
             .map_err(refused(model, keys.clone(), &step))?;
+        // A currency switch's computed re-fits wait for the load's settle (#940): its
+        // `refit_left` judges each value the recomputes leave, refused as `ZN-M160`.
+        let written: Vec<(i64, &[Option<Value>])> = update
+            .rows
+            .iter()
+            .map(|(id, r)| (*id, r.as_slice()))
+            .collect();
+        self.effects
+            .refit_update(model, &update.columns, &written, &deferred);
         for (field, now, next) in &links {
             self.link(model, field, id, now, next, &keys).await?;
         }
@@ -1277,16 +1284,19 @@ impl Load<'_> {
 
 // ── Shipped money | docs/decisions.md 7.20 part 4 ──
 
-/// The money fits of a shipped write of `columns` (`rows` in their order): refused before any
-/// statement when a currency's decimals fall outside 0 to 18 (`ZN-H872`), like any shipped value
-/// that breaks its checks.
+/// The money fits of a shipped write of `columns` (`rows` in their order), then the re-fits that
+/// wait for the load's settle: refused before any statement when a currency's decimals fall
+/// outside 0 to 18 (`ZN-H872`), like any shipped value that breaks its checks. An update always
+/// defers a computed amount's re-fit on a currency switch (#940): the load is install-time, and
+/// nothing knows what its later records write, so the settle judges the value its recomputes
+/// leave.
 fn shipped_money<'r>(
     reg: &zn_engine::registry::Registry,
     model: &Model,
     columns: &[Ident],
     rows: impl IntoIterator<Item = &'r [Option<Value>]>,
     write: Write,
-) -> Result<Vec<zn_sql::query::Fit>, InstallError> {
+) -> Result<(Vec<zn_sql::query::Fit>, Vec<zn_sql::query::Fit>), InstallError> {
     if let Some(field) = rows
         .into_iter()
         .find_map(|row| zn_engine::money::decimals_outside(reg, model, columns, row))
@@ -1296,7 +1306,11 @@ fn shipped_money<'r>(
             model.id, field.name
         )]));
     }
-    zn_engine::money::fits(reg, model, columns, write).map_err(|e| InstallError::Value {
+    let fits = match write {
+        Write::Insert => zn_engine::money::fits(reg, model, columns).map(|f| (f, Vec::new())),
+        Write::Update => zn_engine::money::fits_deferring(reg, model, columns, write, |_| true),
+    };
+    fits.map_err(|e| InstallError::Value {
         model: model.id.clone(),
         field: String::new(),
         message: format!(

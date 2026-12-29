@@ -3,7 +3,8 @@
 //! the plan-time folding their raise helper avoids, the fit of written money in every insert and
 //! update form and in a write run, the re-fit of a currency switch, the currency check of sums and
 //! of `Adjust`, two tenants with the same currency ids and other decimals, also on a connection
-//! that row-level security does not filter, and the pages that re-cut money stored before the fit.
+//! that row-level security does not filter, and the pages that re-cut money stored before the fit
+//! (which lock only the rows they re-cut and re-test them as committed, #939).
 
 #![allow(clippy::unwrap_used, clippy::unnecessary_wraps)]
 
@@ -17,8 +18,8 @@ use fixture::{col, currencies, id, money_functions, table};
 use tokio_postgres::Client;
 use zn_sql::money::MoneyState;
 use zn_sql::query::{
-    Adjust, AdjustMix, Cond, Expr, Fit, Insert, Mix, Money, Recompute, RecutPage, Rounding, Rows,
-    Scale, Select, Stored, Sum, TenantId, Update, Value,
+    Adjust, AdjustMix, Cond, Expr, Fit, Insert, Mix, Money, Recompute, Recut, RecutPage, Rounding,
+    Rows, Scale, Select, Stored, Sum, TenantId, Update, Value,
 };
 use zn_sql::{Db, DbConfig, DbError, End, Item, Opening, Tx, Wave};
 use zn_testkit::TestDb;
@@ -1266,5 +1267,136 @@ async fn pages_recut_trailing_zeros_and_count_what_does_not_fit() -> Result {
         [vec![d("1.50"), d("1.50")]]
     );
     two.rollback().await?;
+    Ok(())
+}
+
+/// Two rows of tenant 1 in currency 7 (3 decimals), committed by the owner: `charge` 2 (fits, no
+/// re-cut) and 1.500000 (a re-cut to 1.500); their ids.
+async fn held_pair(t: &TestDb) -> Result<(i64, i64)> {
+    let owner = client(t.owner_url()).await?;
+    let ids: Vec<i64> = owner
+        .query(
+            "INSERT INTO money_line (tenant_id, currency, charge) VALUES (1, 7, 2), (1, 7, 1.500000) \
+             RETURNING id",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let [fits, recut] = ids[..] else {
+        return Err("two rows".into());
+    };
+    Ok((fits, recut))
+}
+
+/// An owner connection that opened a transaction updating row `id` to `charge` and left it open;
+/// its backend pid.
+async fn holder(t: &TestDb, id: i64, charge: &str) -> Result<(Client, i32)> {
+    let c = client(t.owner_url()).await?;
+    c.batch_execute(&format!(
+        "BEGIN; UPDATE money_line SET charge = {charge} WHERE tenant_id = 1 AND id = {id}"
+    ))
+    .await?;
+    let pid: i32 = c.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+    Ok((c, pid))
+}
+
+/// The `charge` of row `id` as text, read by the owner.
+async fn charge_of(t: &TestDb, id: i64) -> Result<Option<String>> {
+    let owner = client(t.owner_url()).await?;
+    let row = owner
+        .query_one(
+            "SELECT charge::text FROM money_line WHERE tenant_id = 1 AND id = $1",
+            &[&id],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+/// A page of tenant 1 opened with a lock wait of 1 ms: any row lock it waits for fails it (`55P03`).
+async fn impatient_page(t: &TestDb) -> std::result::Result<Recut, DbError> {
+    let opening = Opening {
+        lock: Some(std::time::Duration::from_millis(1)),
+        ..Opening::default()
+    };
+    let tx = t.db().begin_with(TenantId(1), opening).await?;
+    let done = tx.recut(&page(1, 0, 100)).await?;
+    tx.commit().await?;
+    Ok(done)
+}
+
+#[tokio::test]
+async fn a_recut_page_passes_a_held_row_it_need_not_recut() -> Result {
+    let t = migrated().await?;
+    let (fits, recut) = held_pair(&t).await?;
+    // Another transaction holds the row that fits: the page reads without a lock and its update
+    // touches only the row it re-cuts, so it never waits (#939).
+    let (hold, _) = holder(&t, fits, "3").await?;
+    let done = impatient_page(&t).await?;
+    assert_eq!((done.rows, done.recut), (2, 1), "{done:?}");
+    hold.batch_execute("ROLLBACK").await?;
+    assert_eq!(charge_of(&t, fits).await?.as_deref(), Some("2"));
+    assert_eq!(charge_of(&t, recut).await?.as_deref(), Some("1.500"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_recut_page_waits_for_a_held_row_it_recuts() -> Result {
+    let t = migrated().await?;
+    let (_, recut) = held_pair(&t).await?;
+    // The row to re-cut is held: the update takes its lock, so the page waits, and past its lock
+    // wait it fails like any busy page, tried again by the step.
+    let (hold, _) = holder(&t, recut, "1.500000").await?;
+    let e = impatient_page(&t)
+        .await
+        .err()
+        .ok_or("the page waited for nothing")?;
+    assert_eq!(e.sqlstate(), Some("55P03"), "{e}");
+    hold.batch_execute("ROLLBACK").await?;
+    assert_eq!(charge_of(&t, recut).await?.as_deref(), Some("1.500000"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_recut_page_rechecks_a_row_changed_while_it_waits() -> Result {
+    let t = migrated().await?;
+    let (_, recut) = held_pair(&t).await?;
+    // The holder sets the row to re-cut to 2, which needs none, and commits only once the page
+    // waits for it: the page read 1.500000, and its update re-tests the row as committed, so it
+    // never writes a cut of the value it read over the 2 (a lost update).
+    let (hold, pid) = holder(&t, recut, "2").await?;
+    let db = t.db().clone();
+    let paging = tokio::spawn(async move {
+        let tx = db.begin(TenantId(1)).await?;
+        let done = tx.recut(&page(1, 0, 100)).await?;
+        tx.commit().await?;
+        std::result::Result::<Recut, DbError>::Ok(done)
+    });
+    let watch = client(t.owner_url()).await?;
+    let started = std::time::Instant::now();
+    loop {
+        let waiting: i64 = watch
+            .query_one(
+                &format!(
+                    "SELECT count(*) FROM pg_stat_activity WHERE {pid} = ANY (pg_blocking_pids(pid))"
+                ),
+                &[],
+            )
+            .await?
+            .get(0);
+        if waiting == 1 {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the page never waited"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    hold.batch_execute("COMMIT").await?;
+    let done = paging.await??;
+    assert_eq!((done.rows, done.recut), (2, 0), "{done:?}");
+    assert_eq!(charge_of(&t, recut).await?.as_deref(), Some("2"));
     Ok(())
 }

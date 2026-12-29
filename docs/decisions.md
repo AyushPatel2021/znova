@@ -22960,7 +22960,8 @@ shipped with modules; screens format in the browser, documents and mail on the s
 - **A currency change on the row** re-fits every money field that names the changed `ref`, in the same `UPDATE`,
   also fields the write leaves out (`amount = zn_money_fit(amount, <new d>)`), so the invariant holds after every
   write: a USD amount of 10.50 refuses a switch to JPY (`ZN-H870` naming the field) until the amount changes, in the
-  same write or before.
+  same write or before. A computed amount the write may still recompute is re-fitted after the recomputes instead,
+  on the value they leave, written or not (As built, MO2b, #937).
 - **Every write path the same:** the record API, action write sets, `get` compute results (2.1 "Returned values are
   checked like an API write"), formula results (they fit by construction, part 5), imports (a row error, 3.1),
   shipped data, automation updates (7.14) and restores of an earlier version (7.13: a restored value with more
@@ -23321,13 +23322,18 @@ statement meters); none raises a route's budget.
   migration), which a step due to be removed (#876) does not justify while no tenant holds real data. Its cost, per
   data-half run, per tenant and per model holding money: one page statement per page of `ZN_INSTALL_PAGE_ROWS` rows,
   in its own transaction of four statements in three round trips (the opening with its lock wait and statement
-  bound, the page, the commit; the budget test asserts both counts), each page reading and locking its
-  rows (`FOR NO KEY UPDATE`) for that page's transaction only; nothing for a registry without money. A data half runs
+  bound, the page, the commit; the budget test asserts both counts), each page reading its rows
+  without a lock; nothing for a registry without money. Only the rows a page re-cuts are locked, by its `UPDATE`,
+  which re-tests each on its current version and cuts that version's value (#939): READ COMMITTED re-checks an
+  `UPDATE`'s conditions on a row another transaction changed once it commits, so a concurrent write is never
+  overwritten with a cut of the value the page read, and a deleted row is skipped. A data half runs
   only when the tenant's sync key moves (a framework upgrade, a module or shipped-data change), so a steady
-  installation pays nothing. A busy row: its page waits the page lock wait (`ZN_INSTALL_PAGE_LOCK_MS`) and is tried
-  again like a recompute page; past the retries the tenant's data half stops for that run with `ZN-M080`, the pages
-  before it stay committed, the tenant gets no sync row, and the next run starts the step over and re-cuts nothing
-  twice. Removing the step (#876) ends both.
+  installation pays nothing. A busy row that needs no re-cut never blocks the page. A busy row that needs one: its
+  page waits the page lock wait (`ZN_INSTALL_PAGE_LOCK_MS`) and is tried again like a recompute page; past the
+  retries the tenant's data half stops for that run with `ZN-M080`, the pages before it stay committed, the tenant
+  gets no sync row, and the next run starts the step over and re-cuts nothing twice. Removing the step (#876) ends
+  both. It also counts the computed amounts an install recompute pass left out of its statement on a currency it
+  wrote and the later pass left unchanged (MO2b, #940).
 
 **16. Section 12 concepts.** Apply: caching (catalogs per registry and language, bounded in bytes, single flight;
 the tenant locale and the user's language with the principal cache and its TTL; deliberately no currency cache: the
@@ -23514,7 +23520,8 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   another currency, whose digits could differ. The decimals
   come from one writer, `money::decimals` (`tenant_id = $1` and the row's tenant, the currency's key), which MO4
   extends. The stored-values step's statement is `RecutPage` (`render::recut_page`, `Tx::recut`): one statement per
-  page that reads the rows after a key in id order and locks them (`FOR NO KEY UPDATE`), re-cuts in the same
+  page that reads the rows after a key in id order without a lock (its `UPDATE` locks only the rows it re-cuts,
+  re-tested on their committed value, #939; part 15), re-cuts in the same
   statement the money whose digits past its decimals are zeros, setting only those columns, and answers the last id,
   the rows, the rows re-cut and per field the values kept that do not fit; MO2b pages it per tenant and model.
   Rule 17: no statement more anywhere; the fit, the re-fit and the mix are inside the writing statement. Tests: every
@@ -23547,25 +23554,39 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
 - MO2b, money on the write paths (#430). Compile: `zn_engine::compile::formula` wraps a money target's formula that
   cuts to the currency in one `Expr::Money` on the record's currency column (an inlined formula in its own) and
   gives a sum whose term reads money its `Sum.mix`, spending the nodes zn-sql charges, so `ZN-E271` and `ZN-S311`
-  agree. Writes: `zn_engine::money::fits(registry, model, written, write)` answers the `Fit`s of a write of those
-  columns: every money column it writes, and on an update each money column whose currency column it writes (the
-  re-fit), except a computed one whose `depends` reach that currency (`money::follows_currency`: a cut formula, a
-  `get` compute past `ZN-E473`), which the switch recomputes and writes through the fit; a formula without a cut
-  (`sum(lines.amount)`, `fee + fee`) is never recomputed by a switch, so it is re-fitted like a stored amount and
-  answers `ZN-H870` when it does not fit the new currency, never kept mixed (review of #912). That re-fit judges the
-  value the write leaves, never the stale one the switch found (review of #912): when the same write may still
-  recompute the field (`Effects::may_recompute`: its group due for the row, a group whose change reaches it due for
-  any row, or a later op of the write set setting off a watch of those groups; the plan alone, no statement), the
-  writer leaves its re-fit out of the switch's statement (`money::fits_deferring`) and hands it to the settle
-  (`Effects::refit`). A recompute that writes the field fits the new value in its own write; a row no recompute
+  agree. Writes: `zn_engine::money::fits_deferring(registry, model, written, write, defer)` answers the `Fit`s of a
+  write of those columns: every money column it writes, and on an update each money column whose currency column it
+  writes (the re-fit), then the re-fits that wait for the recomputes; `money::fits(registry, model, written)` is the
+  insert-only form, so no update path can drop the waiting list (#940). A stored amount is re-fitted in the
+  switch's statement. A computed one's re-fit judges the value the write leaves, never the stale one the switch
+  found (review of #912, #937): one whose `depends` reach that currency (`money::follows_currency`: a cut formula, a
+  `get` compute past `ZN-E473`) always waits, since the switch itself sets its recompute off and a recompute that
+  answers the same value writes nothing (`10.50` would stay under a currency of 0 digits); one whose `depends` miss
+  it (`sum(lines.amount)`, `fee + fee`) waits when the same write may still recompute it (`Effects::may_recompute`:
+  its group due for the row, a group whose change reaches it due for any row, or a later op of the write set
+  setting off a watch of those groups; the plan alone, no statement; a group due later in the settle's current
+  round counts too, #940), and is otherwise re-fitted in the statement on its final value, answering `ZN-H870`
+  when it does not fit, never kept mixed. The writer hands what waits to the settle after its statement succeeded
+  (`Effects::refit_update`). The settle's own write of a group computing a currency defers the same way, what is
+  still to come being that write's own other fields, whose watches set off once it is done (review of #951); a shipped update always defers (install-time: nothing knows what the load's later
+  records write), and its settle's refusal holds the tenant (`ZN-M160`); the install recompute, whose pages commit
+  alone, leaves a waiting amount out of its statement when its group is scheduled after this pass in the run (or
+  follows the currency): the later pass writes a changed value through the fit, and one it leaves unchanged is
+  counted and logged by the stored-values step right after (`ZN-H870`, kept until next written, part 15), since
+  telling a row whose currency this run moved from a value stored before the fit check needs a per-row record the
+  step's removal (#876) makes moot; that pass must refuse such an amount once the step goes. A recompute that
+  writes the field fits the new value in its own write; a row no recompute
   wrote is re-fitted after the recomputes, before the logic constraints, by one update per model and currency
   column per settle page that re-fits it to its currency through `zn_money_fit` (the switch's own statement
   shape). It touches only rows whose stored currency is still the one the write left (`(id, currency)` among the
   pairs, or the id and a null currency), so it sets that column to what it already holds: a row whose currency
   moved since (a recompute writing it, which re-fits its money in that write, or a `set_null` emptying it) is never
-  moved back. Cost: nothing when nothing may recompute the field (the re-fit stays in the switch's statement) or
-  when the recompute writes it; one statement in its own round trip per page only for rows whose recompute left
-  the value as it was, or that the over-approximation picked and nothing recomputed. Measured (zn-server
+  moved back. Cost: nothing for a stored amount or a computed one nothing may recompute (the re-fit stays in the
+  switch's statement) or when the recompute writes it; one statement in its own round trip per page per model and
+  currency column only for rows whose recompute left the value as it was (a follows-currency amount recomputed to
+  the same number is one: one statement more than before #937, which skipped the check), or that the
+  over-approximation picked and nothing recomputed. A switch whose follows-currency amount recomputes to the same
+  value sends exactly what the same switch whose amount changes sends. Measured (zn-server
   `tests/money.rs`, the PATCH switch): a switch whose recompute writes the fee sends exactly what the same PATCH
   naming the currency the record keeps sends; a switch whose fee recomputes to the value it held sends exactly one
   statement and one round trip more than the same-rate PATCH plus what naming the currency costs. `at` is the field's
