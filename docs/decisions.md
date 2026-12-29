@@ -78,7 +78,7 @@ special casing of one model, field or screen, and no hard-coded names. Reviewers
 | Layer | Choice |
 |---|---|
 | Core | Rust 1.100 (pinned in `rust-toolchain.toml`), axum, tokio-postgres with pipelining |
-| Module authoring | TypeScript `defineModule`, one file per model (`model()` / `extend()` sections; `defineModel` + `logic/` are retired, 4 "The `defineModel` path is retired"), views as `.vue` files, compiled to `manifest.json` |
+| Module authoring | TypeScript `defineModule`, one file per model (`model()` / `extend()` sections; the `logic/` folder build stays; the old `defineModel` path is retired, 4 "The `defineModel` path is retired"), views as `.vue` files, compiled to `manifest.json` |
 | Module logic | TypeScript run by QuickJS-ng (rquickjs) behind a bridge trait we own; see section 2.1 |
 | Client | Vue 3.6 Vapor + TypeScript + Vite 8; views and components are `.vue` single files (large scripts and styles in sibling `.ts`/`.css`), zn-engine applies module patches to each view's template tree over the module set (4.4: one applier for `zn check`, the install, the start and the client; changed from zn-build 2026-12-26), and our Vite plugin compiles the merged tree with Vue |
 | System of record | PostgreSQL 18 (19 from 19.2) with pgvector, pg_textsearch, pg_trgm |
@@ -5948,7 +5948,8 @@ measured unless marked as a guess.
   `defineRole`, `defineSecurity`, `modelRef`, `allow` and `rule`, are used by no module or example in the
   repository any more, only by SDK tests, yet they stay public, marked `@deprecated` with the section form
   that replaces each: (1) "Module authoring" above promises the build still builds `defineModel` + `logic/` for
-  modules not moved yet (retired since, "The `defineModel` path is retired" below), and retiring that path changes
+  modules not moved yet (the `defineModel` path is retired since and `logic/` stays, "The `defineModel` path is
+  retired" below), and retiring that path changes
   what that section promises; (2) an internal entry would not shrink
   the surface, because module files reach the SDK only through what the sandbox's loader maps (`@znova/sdk`,
   `@znova/sdk/decimal`, `load.ts`), so an entry the tests' module files could import would be reachable by
@@ -6173,8 +6174,8 @@ measured unless marked as a guess.
 - **Clean views:** `.vue` single files; a large script or style moves to a sibling file. No `style=""`
   attributes, no `on*` attributes, no `v-html`; no `.tsx/.jsx/.svelte` (CLAUDE.md rule 3, guard).
 - **Module authoring** (owner, 2026-11-25; built with modules/base and spec/examples moved; the SDK
-  still builds `defineModel` + `logic/` for modules not moved yet; that path is retired, "The `defineModel` path is
-  retired" below):
+  still builds `defineModel` + `logic/` for modules not moved yet; the old `defineModel` path is retired and the
+  `logic/` folder build stays, "The `defineModel` path is retired" below):
   - One file per model: `model("<module>:<entity>", { label, help, fields, computes, checks, suggest,
     actions })`, fields on top, behaviour below in named sections; `extend("<module>:<entity>", {...})`
     from other modules (an override receives the original as `base`; a named logic or caller check can be switched off; a database
@@ -7277,9 +7278,10 @@ measured unless marked as a guess.
   `base:company.parent` declares it once the form exists.
 
 **The `defineModel` path is retired** (owner, 2026-12-29), with no deprecation period, since nothing is published
-yet. This replaces "the SDK still builds `defineModel` + `logic/`" under "Module authoring" and the reasons the
-SDK's public entry keeps the lower-level forms (#400). Anything else old that nothing uses is deleted the same way,
-with the gates and documents kept in line.
+yet. The old `defineModel` path goes; the `logic/` folder build stays, because the upgrade fixture's old versions
+build with it and a schedule can name a function there. This replaces "the SDK still builds `defineModel`" under
+"Module authoring" and, for `defineModel`, the reasons the SDK's public entry keeps the lower-level forms (#400).
+Anything else old that nothing uses is deleted the same way, with the gates and documents kept in line.
 
 ### 4.1 Screen parts, load priority and client speed: design (2026-12-22, owner approved; built in its own pull requests)
 
