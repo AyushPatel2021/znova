@@ -124,7 +124,8 @@ pub async fn check(state: &AppState, caller: &Caller, refs: &[&Refs<'_>]) -> Res
 /// with the decimals column as one more column (docs/decisions.md 7.20 part 4, an action's money
 /// argument): `None` when the record is missing or unreadable, so the caller answers exactly as for
 /// any reference out of reach and no decimals are seen; `Some(None)` for a readable row whose
-/// decimals are empty.
+/// decimals are empty. It reads the declared decimals column, equal to the effective decimals until
+/// the decimals change (#432), which must read them through `zn_sql::money::decimals`.
 ///
 /// # Errors
 /// Database errors; internal when the registry declares no currency.

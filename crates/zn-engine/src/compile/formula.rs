@@ -1,7 +1,8 @@
 //! Formula computes to the query model (docs/decisions.md 4 "Module authoring"; contracts-next 1.5):
 //! a field's [`Formula`] becomes a `zn_sql::query::Expr` on the row at an alias, compiled once per
-//! installed registry (formulas have no `$ctx`), so the write path computes it in the statement that
-//! writes its inputs, or in a `Recompute` after the child writes.
+//! installed registry (formulas have no `$ctx`) for the SQL formula path: computing it in the
+//! statement that writes its inputs, or in a `Recompute` after the child writes. No production write
+//! reads that path yet; the settle computes formulas in the logic bundle (#938).
 //!
 //! - A field of the row is a column read as its declared type ([`Stored`] from the field kind:
 //!   `decimal(p,s)` is `Fixed`, `int`, `money` and the integer system columns `Exact`).

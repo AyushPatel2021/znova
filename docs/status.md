@@ -162,11 +162,13 @@ currency checks of `Recompute` and `Adjust` (`Mix`, `AdjustMix`), proven by the 
 exact SQL of each form and by hand on Postgres (`crates/zn-sql/tests/money.rs`), with the page that re-cuts money
 stored before the fit (`Tx::recut`) and a bench of the cut's render (`zn-sql/currency_cut`). MO2b (the wiring): the
 formula compiler renders the currency cut and the mix check (`zn_engine::compile::formula`), and every write path asks
-`zn_engine::money::fits` which money its statement fits (`ZN-H873` for a currency's decimals named by an update,
+`zn_engine::money::fits_deferring` which money its statement fits (`ZN-H873` for a currency's decimals named by an update,
 `ZN-H872` for decimals outside 0 to 18); an action's money argument is fitted in Rust (`zn_logic::money::fit`) to the
 decimals its currency argument's readable statement reads, and shipped data keeps a currency's own decimals
 (`ZN-H877`, logged). The data half re-cuts money stored before the fit check on every data-half run
-(`zn_install::money`, in `SOURCES`, `SYNC_VERSION` raised), to be removed once every installation ran it. Next: MO2c.
+(`zn_install::money`, in `SOURCES`, `SYNC_VERSION` raised), to be removed once every installation ran it. A switch
+re-fits computed amounts after the recomputes, and the stored-values step locks only the rows it re-cuts (#937,
+#939). Next: MO2c.
 The SQL formula path (formulas in the write statement, `Recompute`, `Adjust` and their mix checks) is built but not
 wired: the bundle computes formulas and sums in the settle (#938).
 

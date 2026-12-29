@@ -463,13 +463,7 @@ impl<'a> Writer<'a> {
         for n in due {
             self.numbering.add(&model.table, n, &[id], Vec::new());
         }
-        let written: Vec<(i64, &[Option<Value>])> = update
-            .rows
-            .iter()
-            .map(|(id, r)| (*id, r.as_slice()))
-            .collect();
-        self.effects
-            .refit_update(model, &update.columns, &written, &deferred);
+        self.refit(model, &update, &deferred);
         self.unguard(model, id);
         if let Some((_, now)) = active {
             self.audits.active(&model.id, id, was.active, now);
@@ -1414,10 +1408,7 @@ impl Writer<'_> {
             self.numbering.add(&model.table, n, &due, Vec::new());
         }
         self.effects.keep();
-        let written: Vec<(i64, &[Option<Value>])> =
-            q.rows.iter().map(|(id, r)| (*id, r.as_slice())).collect();
-        self.effects
-            .refit_update(model, &q.columns, &written, &deferred);
+        self.refit(model, &q, &deferred);
         for (id, changes) in rows {
             self.unguard(model, *id);
             let old = versions.get(id).map_or(&[][..], |(_, old)| old.as_slice());
@@ -2680,6 +2671,18 @@ impl Writer<'_> {
         let rows = std::iter::once(values);
         let later = |f: &Field| self.later(model, f, &[id]);
         money_checked(reg, model, columns, rows, MoneyWrite::Update, later)
+    }
+
+    /// Hands the settle the `deferred` re-fits of `update` and the currencies it wrote, after its
+    /// statement succeeded ([`zn_logic::Effects::refit_update`]).
+    fn refit(&mut self, model: &Model, update: &Update, deferred: &[Fit]) {
+        let written: Vec<(i64, &[Option<Value>])> = update
+            .rows
+            .iter()
+            .map(|(id, r)| (*id, r.as_slice()))
+            .collect();
+        self.effects
+            .refit_update(model, &update.columns, &written, deferred);
     }
 }
 
