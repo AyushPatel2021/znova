@@ -6743,7 +6743,7 @@ measured unless marked as a guess.
       two-file folder whose builds take about 1 s; that file takes 9 to 15 s over its 11 builds in the other
       runs). So: every request to the compiler has a deadline inside the parser, `ZN_BUILD_CHECK_REQUEST_MS`
       (`SHADOW_REQUEST_MS`, 10 s, 100 ms to 1 h; the request for a batch's syntax trees, which also starts
-      the compiler, gets it once per folder), and a lost connection the client does report (a failed write,
+      the compiler, gets it once per folder, and the batch's size allowance on top, #930 below), and a lost connection the client does report (a failed write,
       also thrown where nothing awaits it) ends the wait at once; either way the parser says which request
       it was and exits with `COMPILER_STALLED` (75), and the build tries the batch once more with a new
       parser and compiler (`CHECK_TRIES` = 2, each try with the whole time bound). A second stall is ZN-M036
@@ -6772,31 +6772,109 @@ measured unless marked as a guess.
       answering costs one more try and the result is the same as a clean run; the time bound's error names
       the last stage; each setting at its bounds and one past them.
       The parser starts under `prlimit` like the sandbox children (`prlimit.ts` `prlimitArgs`): a core limit of
-      0, soft and hard, and an address space of `PARSER_ADDRESS_SPACE_BYTES` (2 GiB, the sandbox's) plus
-      `PARSER_ADDRESS_SPACE_PER_BYTE` (256) per byte of the source it reads (`parserAddressSpace`); a parser that runs out
-      of memory under it fails as `ZN-M036` naming its address space, and is not tried again. Measured with the
-      pinned Node and TypeScript: on `modules/base` (340 KB) the parser peaks at 111 MB resident and its
-      compiler at 21 MB, but the compiler reserves about 1.2 GiB of address space from the start, so the pair
-      stops at 1 GiB and passes at 1.25 GiB; 2 GiB leaves 60 % over that. A batch at the 32 MB bound (54 files)
-      peaks at 1.5 GB resident in the parser and 1.9 to 2.5 GB in the compiler (3.2 to 3.7 GiB of address
-      space); V8 sizes its heap from the address space (about a quarter, by these runs), so a fixed limit stops it (at 4 and at 6 GiB)
-      and 8 GiB passes; at 256 per byte it gets 10 GiB. So the limit grows with the batch, as the batch's time
-      and output bounds do. It counts the UTF-8 bytes of the files' text, not the bytes of the JSON request,
-      whose escapes count some characters up to six times. Its growth has a top, the operator setting
-      `ZN_BUILD_CHECK_ADDRESS_MB` (rule 18: a limit is a setting): a folder over the batch bound goes alone, so
-      with a raised `ZN_BUILD_COPY_BYTES` the space would otherwise grow without end. Batches are cut to fit under
-      the ceiling as well as under `ZN_BUILD_CHECK_BATCH_BYTES` (each holds at most the source the ceiling admits,
-      `ceilingBytes`), so it never refuses a batch those bounds let through and could split: only a module folder
-      that needs more on its own is refused, as `ZN-M036` before its parser starts, the fix naming the setting
-      (splitting its files changes nothing, the count is the folder's total). Its default, 10240 MiB, is what a
-      batch of 32 MB of source needs (the default copy limit of one folder and the default batch bound), so the
-      defaults never refuse what they let through; 2048 (no source at all) to 264192 (a folder at the copy
-      limit's most, 1 GiB). Tests: the parser reads its own limits (the core limit 0 and the address space for
-      requests a megabyte of two-byte characters apart, and for source the JSON escapes six times, counted in
-      source bytes); a folder at the ceiling runs under exactly it and one byte over is refused without a parser,
-      also when it is over the batch bound too; two folders that fit only apart go to two parsers, each at or
-      under the ceiling; the defaults agree; and every spawn of `shadow.ts` is `prlimit` with `prlimitArgs`
-      (mutation-checked).
+      0, soft and hard, and a memory limit, the kernel's data limit (`--data`, `RLIMIT_DATA`) of
+      `ZN_BUILD_CHECK_MEMORY_MB`, which its compiler inherits, so each of the two may use that much; the address
+      space is that and `PARSER_RESERVE_BYTES` (16 GiB) more. A parser or compiler that runs out of it fails as
+      `ZN-M036` naming the setting (V8's and Go's own words on the parser's stderr, which the compiler shares,
+      matched exactly, `OUT_OF_MEMORY`: "JavaScript heap out of memory", "Fatal JavaScript out of memory", "Fatal
+      process out of memory", "Array buffer allocation failed", a line starting "fatal error: out of memory",
+      "fatal error: runtime: out of memory" or "runtime: out of memory: cannot allocate", so a module's text quoted
+      in an error is never read as one) and is not tried again, also when the compiler was the one that died. The
+      error keeps the first 4 KB of that stderr and its last 12 KB (V8 and Go print why they died last), counting
+      what it left out between. (2026-12-29, #920) It was an address space limit of 2 GiB plus 256 bytes per byte
+      of source, capped by an address space setting, and that refused ordinary modules: the check of one
+      module of 250 models of 30 fields (545 KB) stopped at 2184 MiB with a heap of 15 MB, and so did a build of
+      16 modules of 14 models, while 500 models passed. The address space is not memory: V8 and Go reserve far
+      more than they use and size what they reserve from the limit, so whether a source fit was chance, and no
+      setting helped (the setting only capped the growth, and the printed fix named `ZN_BUILD_CHECK_MS`).
+      Measured with the pinned Node and TypeScript on the 2-processor VM, with nothing limiting the address
+      space: a parser of a few files uses about 340 MiB of data and its compiler 45 MiB; 250 models: 416 MiB and
+      82 MiB, 157 MB resident, 9.4 GiB of address space; 500 models: 456 and 111 MiB; the 16 x 14 batch: 405 and
+      74 MiB; a batch of 32 MB: 2050 MiB in the parser (1.7 GB resident, 11 GiB of address space) and 1529 MiB in
+      the compiler. The data limit counts the private writable memory a process maps, never what it only
+      reserves, and V8 left alone sizes its heap at about half of it, but never past about 2 GiB (#930, below): the
+      32 MB batch stops at 2 GiB of data (V8's own heap out of memory, at a 1 GB heap) and passes at 3 GiB, and
+      250 models pass at 512 MiB. So a batch needs
+      `PARSER_MEMORY_BYTES` (1 GiB) plus `PARSER_MEMORY_PER_BYTE` (128) per byte of its source (`parserMemory`;
+      5 GiB at 32 MB, 1.7 times what passed), counted in the UTF-8 bytes of the files' text, not the bytes of
+      the JSON request, whose escapes count some characters up to six times. The limit itself is the setting
+      (rule 18: a limit is a setting that works), never a figure grown from the source under a ceiling, so
+      raising it always helps and the fix can say so: batches are cut to fit what they need under it (each holds
+      at most the source it admits, `ceilingBytes`, as well as `ZN_BUILD_CHECK_BATCH_BYTES`), so it never refuses
+      a batch those bounds let through and could split; only a module folder that needs more on its own is
+      refused, as `ZN-M036` before its parser starts, the fix naming the setting (splitting its files changes
+      nothing, the count is the folder's total). Its default, 5120 MiB, is what a batch of 32 MB of source needs
+      (the default copy limit of one folder and the default batch bound), so the defaults never refuse what they
+      let through; 1024 (no source at all) to 132096 (a folder at the copy limit's most, 1 GiB). After the change
+      the generated modules build at the default (one module of 250 models: 12 s, 500 models: 21 s, the 16 x 14
+      batch: 35 s, on the loaded VM). The address space stays, 16 GiB over the memory, as a second bound should a
+      kernel not enforce the data limit (a boot option can turn it off), and is far above the 11 GiB measured.
+      Rejected: a larger address space alone (it bounds no memory, and V8 still sizes from it); a cgroup memory
+      limit (it needs a delegated cgroup or a systemd user session, missing in CI and containers); V8's heap flag
+      alone (it bounds the parser's heap, not its compiler, not memory outside the heap); a limit grown from the
+      source under a ceiling (raising the ceiling would not help a parser that ran out below it). Tests: the
+      parser and its compiler read their own limits (data, address space, core); a parser and a compiler that
+      map memory until refused stop at it (the data the kernel counts never over it, and the buffer refused
+      would have crossed it) and fail once, coded, with the fix; a
+      folder at the limit (in one-byte, two-byte and JSON-escaped characters) runs under exactly it and one byte
+      over is refused without a parser; two folders that fit only apart go to two parsers; a build passes the
+      setting; the defaults agree; the setting at its bounds and past them; one module of 250 and one of 500
+      models of 30 fields, 16 modules of 14 models and one module of 5,000 one-line files pass the check at
+      all its default bounds, any refusal failing the test (`check-memory.test.ts`); and every spawn of
+      `shadow.ts` is `prlimit` with `prlimitArgs`.
+      (2026-12-29, #930, the review of #920) Three gaps the first fix left. (1) V8's heap did not follow the
+      setting: under a data limit of 1100 MiB V8 took a heap of 598 MiB, but under 5120 and under 16384 MiB both
+      2144 MiB, so a source needing more heap, raised for, got a fix naming a setting that did nothing. The parser
+      now starts with `--max-old-space-size` at `PARSER_HEAP_SHARE` (half) of the setting (`parserHeapMb`; V8's
+      heap limit is that plus its young space, 96 MiB measured: 2656 MiB at 5120, 8288 MiB at 16384), the share V8
+      takes by itself below the cap; the other half holds Node, code, buffers and the young space. The compiler
+      gets `GOMEMLIMIT` at `COMPILER_MEMORY_SHARE` (85 %) of it, a soft limit that makes its collector work harder
+      before the data limit stops it. Since each of the two may use the setting, the host needs about twice it
+      free (in `zn-build`'s help). Measured on the VM at load 9, the densest source we could write (nested
+      arrays of one-digit numbers, about 1.7 bytes per syntax node), 32 MB in 54 files at the default 5120 MiB:
+      the parser peaked at 3611 MiB of data, the compiler at 2920 MiB, both under it, so 128 bytes per byte holds
+      (the parser took 81 per byte above its 1 GiB). (2) The syntax trees took a time that grew with the square
+      of the files: the parser opened every file as an editor opens one (`openFiles`), and the compiler placed
+      each opened file in a project, one by one (measured at load 9 with one-line files: 250 files 3.8 s, 500
+      12.8 s, 1000 44 s; 20,000 never finished in 4 min), so 500 models missed the 10 s deadline under load. The
+      parser now asks for one program of all its sources (`createPrograms`, its root files, `SYNTAX_OPTIONS`:
+      `allowJs`, `noResolve`, `noLib`, no type packages), whose trees come in one pass (1000 files 0.3 s, 20,000
+      files 3.7 s, 500 models 0.5 s, at load 9), and reads each file from it: two requests per file, the
+      per-file project request gone. The same parse: the tests over every finding pass unchanged. `noResolve` and
+      `noLib` make it a third line beside the two file systems, each still tested alone with resolution on
+      (`shadow-host.test.ts`). (3) Both time bounds grew only with the batch's folders, so a folder of many files,
+      or of large ones, was stopped for its size: at load 9 a parser took 8 s for 500 models, 19 s for 2000, 62 s
+      for 20,000 one-line files and 152 s for the dense 32 MB (most of it reading the large trees in Node), past
+      30 s. Each batch now gets a size allowance on top of both its time bound and its request for the syntax
+      trees (`sizeMs`): `ZN_BUILD_CHECK_FILE_MS` per file (20 ms, 0 to 60 s; a one-line file took 2.7 ms, a
+      model 7 to 13 ms) and `ZN_BUILD_CHECK_MB_MS` per MB of source (15 s, 0 to 1 h; the dense source took
+      4.7 s per MB), both operator settings passed through by `zn build`. At the defaults the dense 32 MB gets
+      511 s, 20,000 one-line files about 440 s, 500 models 56 s. Rejected: a per-file part alone (the dense 32 MB is 54
+      files) or a per-byte part alone (20,000 one-line files are half a MB); raising the 10 s and 30 s (they would
+      still not grow with the folder); one request for every file's syntax errors (its answer carries source
+      lines per error and grows with the batch, where one file's does not). Tests: V8's heap limit read in the
+      parser under 1100, 5120 and 16384 MiB; the request deadline and the time bound each equal to their
+      formula over a batch's folders, files and bytes (a silent compiler, a hanging parser, a build); the
+      allowance and both settings at their bounds and past them; the out-of-memory words, V8's and Go's, and
+      text that only says "out of memory"; the kept start and end of stderr.
+      (2026-12-29, the review of #930) Every deadline the check computes from its settings goes through one cut,
+      `timerMs`, to Node's longest timer, `TIMER_MAX_MS` = 2^31 - 1 ms (about 24.8 days): the time bound
+      (`batchDeadlineMs`), the wait for the syntax trees (`treesDeadlineMs`) and each request about one file
+      (`fileDeadlineMs`), and the parser cuts every wait again where it sets its timer. Node fires a longer timer
+      after 1 ms, with a warning, and the settings' ranges allow longer ones (`ZN_BUILD_CHECK_FILE_MS` at 60 s for
+      35,800 files, `ZN_BUILD_CHECK_MB_MS` at 1 h for one 1 GiB folder), so a raised setting failed the check at once.
+      Each request about one file (its syntax tree, its syntax errors) now also waits `ZN_BUILD_CHECK_MB_MS` per MB
+      of that file (sent to the parser as `mbMs`), so a large file is not stopped at the 10 s of a request (the
+      dense source took about 2.8 s per 600 KB file at load 9). The out-of-memory words are read on every line of
+      stderr as it comes, before the kept start and end are cut, since Go prints its words and then every
+      goroutine's stack, longer than the kept end. A compiler that made no program (its client builds the list
+      with `?.`) is the clear error "the TypeScript parser did not read the sources". The test of one module of
+      one-line files runs 5,000 of them, not 20,000 (98 s at load 8.4): the old path took 44 s for 1,000, so a
+      regression still fails. Tests: both size formulas at their most and every setting at its most cut to the
+      timers' most, one below kept, each formula as written below it; a check whose every deadline is past the
+      timers' most passes (unclamped it fails at once); the compiler's `GOMEMLIMIT` read in a stand-in, 85 % of
+      the limit in bytes; a parser that prints the out-of-memory words between a full kept start and a long dump
+      fails as out of memory with its fix.
       Every file the definitions load is a `.ts` ES module of the folder (ZN-M094): a `.cts`, `.mts`,
       `.js`, `.json` or test file is refused at `resolve`, and a `.ts` file that would run as CommonJS
       (no import or export) at `load`, since CommonJS reaches every built-in module through
@@ -6970,6 +7048,10 @@ measured unless marked as a guess.
     formula and the record's currency gives the digits (7.20 "As built"). The formula compiler emits it (MO2b): a
     money target whose formula cuts to the currency is wrapped in one `Expr::Money` on the record's currency, an
     inlined formula in its own, and a sum whose term reads children's money carries the mix check (`Sum.mix`).
+    **Built, not wired (2026-12-29, #938).** No production code runs this SQL path, nor the delta recompute below:
+    nothing outside tests reads `Plan::formulas`, every write sends `computed` empty, and `Recompute` and `Adjust`
+    run only in tests and benches. Until it is wired, the bundle computes formulas and sums in the settle: each
+    child write recomputes the whole sum, and a mixed sum answers `422 ZN-H423` (`ZN-H871` in its message).
   - Formula rounding modes and the shared vectors (2026-12-06, C1b part 1): `mul` with a `scale`, `div` and `round` take an optional `mode` (the six names of
     `@znova/sdk/decimal` `Rounding`), written into the manifest only when it is not `half_up`, so every
     manifest without one keeps its bytes and each formula has one form; the schema refuses it on `add`, `sub` and an exact `mul`, and an explicit `half_up` anywhere. SDK:
@@ -7024,7 +7106,7 @@ measured unless marked as a guess.
     no statement (metered). `zn_logic::decimal` (`Dec`, `Big`: base-10^9 limbs, schoolbook multiply,
     Knuth division, the six cuts) and `zn_logic::formula::eval` give the digits of the SQL rendering
     and the bundle on every vector (`formula/tests.rs`, and `zn-sql/tests/formula.rs` renders and runs
-    every vector on Postgres 18 as `zn_app`); used by the write path when a formula feeds logic (C4c).
+    every vector on Postgres 18 as `zn_app`); meant for the write path when a formula feeds logic (C4c; not wired yet, #938).
     Deviations from contracts-next 1.5-1.6, accepted by the lead (2026-12-11): `Dec`'s scale is `u16`
     up to 16,383 and its range Postgres `numeric`'s (131,072 integer digits), not `u8`, because a
     `money` input may hold any scale and the evaluator must give what SQL gives; `eval` answers
@@ -7073,7 +7155,7 @@ measured unless marked as a guess.
     random child creates, updates of amount, rate and owner, and deletes over 20 owners in two tenants
     with the same ids, as `zn_app` with row-level security forced; after every step each owner's
     adjusted sum equals a full recompute to the last digit. Wiring into the write path is C4c's
-    (contracts-next 4.4): nothing in zn-server calls `Adjust` yet; the delta then runs in the same
+    (contracts-next 4.4): nothing in zn-server calls `Adjust` yet (still so on 2026-12-29, #938); the delta then runs in the same
     transaction as the child write (rule 21, SQL transactions). Known limit, hot owners: one row
     receiving most child writes serialises them on its row lock. The alternative, recorded for when a
     benchmark shows it: an append-only balance model (each child write appends its delta as a row)
@@ -22708,7 +22790,9 @@ shipped with modules; screens format in the browser, documents and mail on the s
   `UPDATE ... FROM`. Into a `decimal` target (a count of amounts, a ratio) the terms share one currency:
   `count(DISTINCT term currency) > 1` raises `ZNM02`; such a sum takes the full `Recompute`, never the delta path
   (a delta cannot see the other children's currencies). Zero statements more. A `sum` of a `decimal` term has no
-  check. The delta path stays open for `sum(lines.amount).round("currency")`: a term in the owner's currency holds
+  check. Both statement checks here are built but not wired (2026-12-29, #938): today the bundle refuses a mixed
+  sum, `422 ZN-H423` with `ZN-H871` in its message, and recomputes the whole sum on each child write. The delta
+  path stays open for `sum(lines.amount).round("currency")`: a term in the owner's currency holds
   at most its decimals, so the cut changes nothing, which the currency check guarantees.
 - **SQL rendering of a currency cut.** `half_up` is `round(x, d)` and `down` `trunc(x, d)`, both taking an integer
   expression. The other four modes and `div` take `10^d` from `zn_pow10(d int)`, created by a framework migration:
@@ -22935,6 +23019,7 @@ statement meters); none raises a route's budget.
 - A write: zero more. The fit check, the cut and a currency change's re-fit are in the write statement; the decimals
   subquery probes the currency's key and the running change's partial unique index.
 - A formula, a `Recompute`, an `Adjust`: zero more (the `Related` hop and the currency comparison are inside them).
+  These are the SQL formula path, not wired yet (2026-12-29, #938; part 5): the settle computes in the bundle.
 - An aggregate: zero more (one group column). An action's money argument: zero more (inside the `ref` argument's
   check).
 - Languages: zero per request (principal cache); the principal reader stays one statement on a miss (one join

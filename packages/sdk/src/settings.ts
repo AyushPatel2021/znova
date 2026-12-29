@@ -47,14 +47,30 @@ export const CHECK_MS: WholeSetting = { name: "ZN_BUILD_CHECK_MS", fallback: 30_
  */
 export const CHECK_REQUEST_MS: WholeSetting = { name: "ZN_BUILD_CHECK_REQUEST_MS", fallback: 10_000, min: 100, max: 3_600_000 };
 /**
- * Most address space the parser may be given, in MiB (`shadow.ts` `parserAddressSpace`: 2 GiB and 256 bytes
- * per byte of the batch's source): batches are cut to fit under it, and a folder that needs more on its own is
- * refused (ZN-M036) before its parser starts.
- * Default 10240, what a batch of 32 MB of source needs (the default copy limit of one folder and batch
- * size), so the defaults never refuse what they let through; 2048 (the parser with no source) to 264192
- * (a folder at the copy limit's most, 1 GiB).
+ * How much time each source file adds to the parser's bounds, in milliseconds (`shadow.ts` `sizeMs`, #920): to its
+ * time bound (`ZN_BUILD_CHECK_MS` per folder) and to its deadline for the batch's syntax trees
+ * (`ZN_BUILD_CHECK_REQUEST_MS` per folder), so a folder of many files is never stopped for their count. Default
+ * 20 ms, about seven times what a one-line file took on a machine at load 9 (decisions 4 "The check's own bounds");
+ * 0 to 60 s.
  */
-export const CHECK_ADDRESS_MB: WholeSetting = { name: "ZN_BUILD_CHECK_ADDRESS_MB", fallback: 10_240, min: 2048, max: 264_192 };
+export const CHECK_FILE_MS: WholeSetting = { name: "ZN_BUILD_CHECK_FILE_MS", fallback: 20, min: 0, max: 60_000 };
+/**
+ * How much time each MB (1,048,576 bytes) of source adds to the same two bounds, in milliseconds (`shadow.ts`
+ * `sizeMs`, #920), so a folder of large files is never stopped for their size. Default 15 s, about three times what
+ * a MB of the densest source took on a machine at load 9; 0 to 1 h.
+ */
+export const CHECK_MB_MS: WholeSetting = { name: "ZN_BUILD_CHECK_MB_MS", fallback: 15_000, min: 0, max: 3_600_000 };
+/**
+ * Most memory each of the parser's two processes (the parser and the TypeScript compiler it starts) may use, in
+ * MiB (`shadow.ts`: the kernel's data limit, `prlimit --data`, which counts the writable memory a process maps,
+ * never the address space it only reserves): batches are cut to fit under it (`shadow.ts` `parserMemory`: 1 GiB
+ * and 128 bytes per byte of the batch's source), and a folder that needs more on its own is refused (ZN-M036)
+ * before its parser starts; a parser that runs out of it is ZN-M036 naming this setting.
+ * Default 5120, what a batch of 32 MB of source needs (the default copy limit of one folder and batch size),
+ * so the defaults never refuse what they let through; 1024 (the parser with no source) to 132096 (a folder at
+ * the copy limit's most, 1 GiB).
+ */
+export const CHECK_MEMORY_MB: WholeSetting = { name: "ZN_BUILD_CHECK_MEMORY_MB", fallback: 5120, min: 1024, max: 132_096 };
 /**
  * Most bytes of one module folder's definitions the private copy takes (`copy.ts`); `data/` and `demo/`
  * at the top of the folder (shipped records, read by install from the folder itself) are not copied and
