@@ -12,7 +12,7 @@ mod common;
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
-use common::jobs::{job, quick, worker_of};
+use common::jobs::{job, job as job_state, quick, worker_of};
 use common::{ACME, BETA, OTHER, Result, Server, USER};
 use serde_json::{Value as Json, json};
 use zn_jobs::Worker;
@@ -1581,7 +1581,9 @@ fn a_walk_page_counts_childless_sources_against_its_cap() -> Result {
         let id = started(&s, &roots, 7).await?;
         // The statements of each walk page, in order.
         let mut pages: Vec<u32> = Vec::new();
-        for _ in 0..100 {
+        // A hang guard, never a clock bound: a fence waits for every older transaction of the
+        // cluster, so its polls may take many pages beside parallel tests.
+        for _ in 0..2_000 {
             let before = live_row(&s, id).await?;
             if before.state == JobState::Checking {
                 break;
@@ -1593,7 +1595,9 @@ fn a_walk_page_counts_childless_sources_against_its_cap() -> Result {
             match step {
                 Ok(step) => {
                     tx.commit().await?;
-                    if matches!(step, zn_jobs::Step::Wait(_)) {
+                    if matches!(step, zn_jobs::Step::Wait(_))
+                        || before.cursor == Some(Cursor::Fence)
+                    {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 }
@@ -1628,6 +1632,138 @@ fn a_walk_page_counts_childless_sources_against_its_cap() -> Result {
         rows.extend(notes.iter().map(|n| ("demo_note".to_owned(), *n, 2)));
         rows.sort();
         assert_eq!(work(&s, s.acme, id).await?, rows);
+        Ok(())
+    })?
+}
+
+// ── the hourly sweep revisits dead delete jobs | #934 ──
+
+/// Buries queue job `q` of ACME (five failed leases, or given up).
+async fn bury(s: &Server, q: i64) -> Result {
+    let t = s.acme.0;
+    s.owner(&format!(
+        "SELECT set_config('zn.tenant_id', '{t}', false); \
+         UPDATE zn_job SET state = 'dead', attempts = 5 WHERE tenant_id = {t} AND id = {q};"
+    ))
+    .await
+}
+
+/// Enqueues a sweep of ACME naming its delete-job part (this fixture holds no session tables; the
+/// scheduled run's parts are counted in `tests/jobs.rs`) and runs one pass.
+async fn sweep(s: &Server, worker: &Worker) -> Result {
+    let job = zn_jobs::NewJob::new(
+        zn_jobs::SWEEP_KIND,
+        json!({ zn_jobs::PARTS_KEY: [zn_jobs::SWEEP_CASCADE] }),
+        zn_jobs::RunAs::Framework,
+    );
+    let id = common::jobs::add(s, &job).await?;
+    worker.pass(s.acme).await?;
+    let (state, error) = job_state(s, id).await?;
+    assert_eq!(state, "done", "the sweep ran: {error:?}");
+    Ok(())
+}
+
+/// Item `id` of ACME takes a write.
+async fn writable(s: &Server, id: i64) -> Result {
+    let (status, read) = s.get(ACME, USER, "demo:item", id).await?;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    let (status, body) = s
+        .patch(
+            ACME,
+            USER,
+            "demo:item",
+            id,
+            &json!({ "version": read["record"]["version"], "values": { "title": "Lit" } }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(())
+}
+
+fn kept(r: Option<&JobRow>) -> bool {
+    r.is_some_and(|r| {
+        matches!(
+            r.cursor,
+            Some(Cursor::Refused {
+                clean: Clean::Kept,
+                ..
+            })
+        )
+    })
+}
+
+/// A job the install's breaker refused whose queue job then died: no start or phase move of the
+/// tenant would look at it again, so its records stayed frozen. The hourly sweep makes its queue
+/// job ready again, and its clean-up runs to its end.
+#[test]
+fn the_sweep_requeues_a_refused_jobs_dead_queue_job() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (item, _) = item_with_notes(&s, "Lamp", 1).await?;
+        let id = started(&s, &[item], 7).await?;
+        let checking = drive(&s, &worker, id, in_state(JobState::Checking))
+            .await?
+            .ok_or("gone")?;
+        set_job(&s, id, "state = 'refused', code = 'ZN-M096'").await?;
+        let queue = checking.queue_job.ok_or("queue job")?;
+        bury(&s, queue).await?;
+        let before = worker.db().cascade_refusals();
+        sweep(&s, &worker).await?;
+        assert_ne!(job(&s, queue).await?.0, "dead");
+        let after = worker.db().cascade_refusals();
+        assert_eq!(
+            (after.resumed - before.resumed, after.dead - before.dead),
+            (1, 0)
+        );
+        drive(&s, &worker, id, kept).await?;
+        assert_eq!(work(&s, s.acme, id).await?, []);
+        writable(&s, item).await
+    })?
+}
+
+/// A job in `checking` whose queue job died, with no later start or phase move in its tenant:
+/// the sweep refuses it and makes its queue job ready, so its clean-up lets its records go.
+#[test]
+fn the_sweep_refuses_a_dead_job_in_checking() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (item, _) = item_with_notes(&s, "Lamp", 1).await?;
+        let id = started(&s, &[item], 7).await?;
+        let checking = drive(&s, &worker, id, in_state(JobState::Checking))
+            .await?
+            .ok_or("gone")?;
+        let queue = checking.queue_job.ok_or("queue job")?;
+        bury(&s, queue).await?;
+        let before = worker.db().cascade_refusals();
+        sweep(&s, &worker).await?;
+        assert_eq!(live_row(&s, id).await?.state, JobState::Refused);
+        assert_ne!(job(&s, queue).await?.0, "dead");
+        let after = worker.db().cascade_refusals();
+        assert_eq!(
+            (after.dead - before.dead, after.requeued - before.requeued),
+            (1, 1)
+        );
+        drive(&s, &worker, id, kept).await?;
+        writable(&s, item).await
+    })?
+}
+
+/// A job past its point of no return keeps its dead queue job: an operator's requeue resumes it.
+#[test]
+fn the_sweep_leaves_a_blocked_job_with_a_dead_queue_job() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (item, _) = item_with_notes(&s, "Lamp", 1).await?;
+        let id = started(&s, &[item], 7).await?;
+        let checking = drive(&s, &worker, id, in_state(JobState::Checking))
+            .await?
+            .ok_or("gone")?;
+        set_job(&s, id, "state = 'blocked'").await?;
+        let queue = checking.queue_job.ok_or("queue job")?;
+        bury(&s, queue).await?;
+        sweep(&s, &worker).await?;
+        assert_eq!(live_row(&s, id).await?.state, JobState::Blocked);
+        assert_eq!(job(&s, queue).await?.0, "dead");
         Ok(())
     })?
 }

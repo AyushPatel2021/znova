@@ -1383,4 +1383,17 @@ fn cascade_refusals_scraped(text: &str) {
             .all(|l| l.starts_with("zn_cascade_refused_total{reason=\"dead\"} ")),
         "{lines:?}"
     );
+    // The queue jobs made ready again (#934): two series, present before any, labelled by reason.
+    let want = [
+        "zn_cascade_requeued_total{reason=\"refused\"}",
+        "zn_cascade_requeued_total{reason=\"cleanup\"}",
+    ];
+    for series in want {
+        assert!(text.contains(&format!("\n{series} ")), "{series}: {text}");
+    }
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("zn_cascade_requeued_total"))
+        .collect();
+    assert_eq!(lines.len(), want.len(), "{lines:?}");
 }
