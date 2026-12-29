@@ -1105,5 +1105,5 @@ fn an_action_an_extension_adds_runs_in_the_extending_modules_bundle() -> Result 
             .await?;
         assert_eq!(err(&refused).0, StatusCode::NOT_FOUND, "{}", refused.1);
         Ok(())
-    })
+    })?
 }
