@@ -7102,6 +7102,55 @@ measured unless marked as a guess.
         action `ship` has `when: payment = authorized and amount_total = payment_amount`, so an order
         changed after the authorisation needs a new one; capturing later is a plain fire-after-commit
         call that reads `payment_amount`. No lock is held at any point between the click and the answer.
+   - Source positions (C1 PR 1, as built, #260; 2026-12-29, lead under autopilot). Errors of `zn check`, the
+     install and (on a dev database) the API name the module file, line and column of the declaration they are
+     about. Decided:
+     - Where (D1): a side file `dist/sources.json` written beside the manifest, never inside it. The manifest is
+       the install's identity (`manifest_sha256` feeds the sync key, `fit` and the release state compare
+       manifests, the upgrade test compares its SHA-256), so a line moved in a file the bundle does not hold
+       (`module.ts`, `roles.ts`) must never make a new release, move every tenant or force a version bump. RO6
+       and RO2 check 3 look only at `dist/manifest.json` and `dist/logic.js`, so adding the file raised no module
+       version. Rejected: inline `source` objects; a section of the manifest left out of its hash (every reader
+       would have to strip it, and one that forgot would break the identity silently).
+     - Key (D2): the manifest JSON pointer of the declaring node; a reader looks a pointer up by its longest prefix
+       with an entry, so `/models/0/fields/3/pii` lands on the field's key. A field added shifts pointers, which
+       only moves lines inside the side file.
+     - Format 1 (D3, `spec/sources.schema.json`, byte copy in `packages/sdk/schema/`): `{"format": 1, "files":
+       [...], "at": {"<pointer>": [file index, line, column]}}`; `files` module-relative, sorted by code unit,
+       each matching `^(module\.ts|roles\.ts|(models|lib)/[a-z][a-z0-9_]*(\.server)?\.ts)$`; line and column
+       1-based, the column in UTF-16 code units; entries in manifest document order, one per line, two-space
+       indent, a final newline, so a rebuild is byte-identical and a diff shows one line per moved declaration.
+       The build checks the text against the schema with its own validator (`json-schema.ts`).
+     - How (D4): from the syntax tree the module check's parser already holds (`shadow-parse.ts` calls
+       `positions.ts` for each file without a finding), so no module code runs, no process starts and the answer
+       counts toward the parser's existing output bound (`SHADOW_OUTPUT_BYTES`). Recorded: each call of
+       `defineModule`, `defineRoles`, `model` or `extend` imported from `@znova/sdk` (plain, aliased or through a
+       namespace import; a local function of the same name records nothing), at its first argument, then every
+       property key of the sections object, recursively through object literals, at the first character of the
+       key's token (comments skipped). A spread or a computed key records nothing below it; a `model` whose id is
+       not a string literal records nothing. The build checks the parser's answer (`shadow.ts` `readPositions`: a
+       malformed one is `ZN-M036`) and joins key paths to pointers with one section table (`sources.ts`
+       `SECTIONS`; `checks` are a model's constraints or an extension's `disable`, `computes` and `defaults` the
+       field's `compute` and `default_function`, `access.can` and `access.rules` the top-level access entries
+       and rules, `principal` the top-level principal). `defineModule` counts only in `module.ts`, `defineRoles`
+       in `roles.ts`, `model` and `extend` in `models/`. Sections without positions are listed with their
+       reason in `NO_SOURCE` (schedules, mails, mailboxes, reports, views and view patches, whose lines stay
+       inline per decisions 4.4, partials, logic); a coverage test over every example, module and upgrade
+       fixture version fails on a named node without an entry, and on a manifest section in neither table. A
+       position in a file the parser did not read, or past that file's end, or a table its schema refuses, is
+       `ZN-M205`: a bug of the build, which stops rather than write a shorter table. Legacy `defineModel` files
+       get no entries; `zn check` keeps its guess for them. Rejected: capturing stacks while the definitions run
+       in the sandbox (module code runs first and can change how stacks are made, the copy's folder would have
+       to be stripped from every frame, and a field's chain call does not know its key).
+     - Build cache: the stamp covers the new output (`STAMP_FORMAT` 3, `outputs.sources`), so a reused module
+       whose `dist/sources.json` was edited or removed is built again.
+     - Measured on the nine committed dists (five examples, `modules/base`, three upgrade fixture versions):
+       24,478 bytes in all (`modules/base` 8,811, the sales example 4,295), about 29% of their 85,340 bytes of
+       manifests: every property key is recorded, not only the named nodes the design estimated (8.4 KB).
+     - Next: PR 2 reads it in Rust (`zn check` prints `path:line:col`, install errors append the place; a bad
+       file is the warning `ZN-E546` and places fall back; the reader's byte bound is `ZN_MODULE_FILE_BYTES_MAX`,
+       D7), PR 3 the server after DV0 and DV2 (a `source` key in API bodies on a dev database only, in log lines
+       on every database, D8). View lines stay inline in the manifest for now (D9).
 
 - **Vocabulary for core business entities is our own.** People and organisations are `contacts:contact`
   (never the reference platform's word for them); sales vocabulary uses generic terms (lead, stage, quote, order, invoice) without

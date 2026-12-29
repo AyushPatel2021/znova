@@ -9,7 +9,8 @@
     "./decimal": "./src/decimal.ts",
     "./testing": "./src/testing.ts",
     "./api": "./src/api.ts",
-    "./manifest.schema.json": "./schema/manifest.schema.json"
+    "./manifest.schema.json": "./schema/manifest.schema.json",
+    "./sources.schema.json": "./schema/sources.schema.json"
   },
   "bin": {
     "zn-build": "./src/cli/zn-build.ts"

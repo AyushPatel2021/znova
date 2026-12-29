@@ -1,14 +1,16 @@
 // The parsing half of the ZN-M092 check (`shadow.ts`): a child process of the build, started once per
 // build, so the build can bound it (time, output) and stop it with the TypeScript compiler it starts.
 // Reads `{"files": [[name, text], ...]}` on stdin and writes `{"found": [[name, shadow or null], ...],
-// "hints": [[name, arithmetic hints], ...], "more": n}` on stdout, then exits. A build of many module
-// folders sends `{"groups": [[[name, text], ...], ...]}`, one group per folder, and gets
-// `{"groups": [{found, hints, more}, ...]}` in the same order: one compiler reads them all, which costs
+// "hints": [[name, arithmetic hints], ...], "more": n, "positions": [[name, positions], ...]}` on stdout, then
+// exits. A build of many module folders sends `{"groups": [[[name, text], ...], ...]}`, one group per folder, and
+// gets `{"groups": [{found, hints, more, positions}, ...]}` in the same order: one compiler reads them all, which costs
 // about one compiler start instead of one per folder. The hints (ZN-M111, `arithmetic.ts`) are read from
 // the same syntax tree of each file that has no finding, at most MAX_HINTS per folder (`more` counts the
 // rest), so the answer stays small whatever the files hold. The compute check (ZN-M051, ZN-M170 to
 // ZN-M173, `purity.ts`) reads the same trees once every file of a folder is parsed: the walk below notes
-// what it needs on its way, and its first refusal is the finding of the file it names.
+// what it needs on its way, and its first refusal is the finding of the file it names. The source positions of
+// the declarations (C1, `positions.ts`) are read from the same tree of each file that has no finding, so they
+// count toward the same output bound; the build joins them to the manifest (`sources.ts`).
 //
 // Each file is first stripped of its types by Node's own `stripTypeScriptTypes` in strip mode (types
 // become spaces, so offsets and lines stay), exactly as Node does when it loads the file: the check
@@ -85,6 +87,7 @@ import {
 import { API } from "typescript/async";
 
 import { type ArithmeticHint, arithmeticHints, MAX_HINTS } from "./arithmetic.ts";
+import { type Position, positionsOf } from "./positions.ts";
 import { type Facts, factsOf, findImpureComputes, isAssigned, note, type ParsedFile, PURITY_CODES, UNPARSED_BUNDLED } from "./purity.ts";
 import { COMPILER_STALLED, MAX_SHADOW_DEPTH, SHADOW_CLOSE_MS, type Shadow, STAGE_MARK } from "./shadow.ts";
 import { CHECK_REQUEST_MS } from "./settings.ts";
@@ -123,6 +126,8 @@ interface Answer {
   readonly found: [string, Shadow | null][];
   readonly hints: [string, ArithmeticHint[]][];
   more: number;
+  /** The source positions of the declarations of each file without a finding that has any (`positions.ts`). */
+  readonly positions: [string, Position[]][];
 }
 
 /**
@@ -147,7 +152,7 @@ function computeFindings(parsed: readonly Map<string, ParsedFile | undefined>[],
 
 /** Each group's files' findings (a group is one module folder), all read by one compiler; each compiler request answered within `requestMs`. */
 async function check(groups: readonly (readonly (readonly [string, string])[])[], requestMs: number, compiler: string | undefined): Promise<Answer[]> {
-  const answers: Answer[] = groups.map(() => ({ found: [], hints: [], more: 0 }));
+  const answers: Answer[] = groups.map(() => ({ found: [], hints: [], more: 0, positions: [] }));
   // Each folder's files as parsed, in order (`undefined`: did not strip or parse), for the compute check.
   const parsed: Map<string, ParsedFile | undefined>[] = groups.map(() => new Map());
   // Each folder's files Node could not strip of their types (the bundle refuses those itself, ZN-M040).
@@ -206,6 +211,8 @@ async function check(groups: readonly (readonly (readonly [string, string])[])[]
         listed[group] = (listed[group] ?? 0) + found.hints.length;
         answer.more += found.more;
         if (found.hints.length > 0) answer.hints.push([name, found.hints]);
+        const positions = positionsOf(file, MAX_SHADOW_DEPTH);
+        if (positions.length > 0) answer.positions.push([name, positions]);
       }
       read += 1;
       mark(`read ${which}`);
@@ -455,7 +462,7 @@ const requestMs = typeof request.requestMs === "number" && Number.isSafeInteger(
 const compiler = typeof request.compiler === "string" ? request.compiler : undefined;
 const folders = request.groups?.length ?? 1;
 mark(`read the request (${String(folders)} ${folders === 1 ? "folder" : "folders"})`);
-const answer = request.groups === undefined ? ((await check([request.files ?? []], requestMs, compiler))[0] ?? { found: [], hints: [], more: 0 }) : { groups: await check(request.groups, requestMs, compiler) };
+const answer = request.groups === undefined ? ((await check([request.files ?? []], requestMs, compiler))[0] ?? { found: [], hints: [], more: 0, positions: [] }) : { groups: await check(request.groups, requestMs, compiler) };
 // The compile cache's entries (`compile-cache.ts`, on when the parent set NODE_COMPILE_CACHE) are written
 // now: the parent stops this process group as soon as it has the answer, so nothing is written at exit.
 // Its Node version folder is touched too, so pruning (`compile-cache.ts` `prune`) never removes one in use.

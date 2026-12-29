@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 
 import type { HintList } from "./arithmetic.ts";
 import type { Violation } from "./logic-types.ts";
+import type { SourcePositions } from "./positions.ts";
 import { type Bundle, bundleLogic } from "./bundle.ts";
 import { copyDefinitions, removeCopy } from "./copy.ts";
 import { disabledNames, disabledOf } from "./disabled.ts";
@@ -522,7 +523,7 @@ export async function reportsOf(dirs: readonly string[], limits: DefinitionLimit
       const copy = copies[i];
       const files = checked[i];
       if (copy === undefined || files === undefined) throw new DefinitionError(`the check of ${dir} gave no result`, undefined, CODES.evaluation);
-      return { ...(await run(prlimit, copy, dir, files, limits, caps, signal)), copy, hints: files.hints };
+      return { ...(await run(prlimit, copy, dir, files, limits, caps, signal)), copy, hints: files.hints, positions: files.positions };
     });
   } catch (error) {
     // The probe or the parser may still run: the parser is killed, and a failure of the probe is kept
@@ -575,6 +576,8 @@ export async function inTurn<T>(count: number, limit: number, task: (index: numb
 export interface Reported extends SandboxResult {
   readonly copy: string;
   readonly hints: HintList;
+  /** The source positions of the declarations, read by the check of the module files (`positions.ts`); the build joins them to the manifest (`sources.ts`). */
+  readonly positions: SourcePositions;
 }
 
 /** The second half of {@link evaluateInSandbox}: the logic bundle rebuilt from the copy the sandbox evaluated, with the glue of what it reported. */
