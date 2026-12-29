@@ -748,7 +748,12 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
 - **On the write path, as built** (2026-11-22): each `depends` path of a stored compute or logic
   constraint is watched at every model it passes through (`zn_logic::plan`): a change to the field
   the path reads next there, or past a `children` hop to the child's inverse reference (new, moved and
-  deleted children), makes the owner rows reached by walking the path back due. A write notes its
+  deleted children), makes the owner rows reached by walking the path back due. The plan also indexes
+  each watch under the owner and target it makes due, with the groups whose writes set it off
+  (`Plan::watchers`, built once in `Plan::new`, linear in the watches' triggers), and `Plan::upstream`
+  walks it in the size of what it reaches, never the registry; the watch build slots watches by
+  (watched model, owner, target, hops), so it is linear in the `depends` paths, not quadratic in the
+  watches of a model every owner watches (#929). A write notes its
   changes before (rows it is about to move or delete) and after; recomputes run to a fixed point
   (at most 256 rounds, else `logic.contract`), then logic constraints, all before commit. A
   recompute writes only the computed columns and leaves `version`, `updated_at` and `updated_by`
@@ -3723,7 +3728,13 @@ only wake a worker sooner.
     included: a record's walk would read another record of the run, so which records are due could
     depend on the op order); and for deletes a reference of the model to a model its deletes reach (a
     self reference), a cascade leading back to it (a cycle), or a restricting reference among the
-    models its deletes reach (an earlier delete would change or refuse a later row).
+    models its deletes reach (an earlier delete would change or refuse a later row). `run_deletes`
+    reads only the fields pointing at the models it reaches (`Plan::referring`, every `ref` and
+    `ref_many` field by the model it points at, built with the plan) and the links of those models,
+    so its cost per delete run is the size of what it reaches, never the registry (#942). Its answer
+    is not cached per model at registry build: that is a transitive walk from every model, which is
+    not linear in the registry (a long cascade chain makes it quadratic), while the walk per run is
+    as cheap as its answer.
   - **The same records due.** With one step on the model, each record's walk back reads only its own
     row, which only its own op changes, so noting all records before and after makes due exactly what
     noting each before and after its op makes due. For deletes, walking all before any is deleted
@@ -23442,7 +23453,8 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   answers `ZN-H870` when it does not fit the new currency, never kept mixed (review of #912). That re-fit judges the
   value the write leaves, never the stale one the switch found (review of #912): when the same write may still
   recompute the field (`Effects::may_recompute`: its group due for the row, a group whose change reaches it due for
-  any row, or a later op of the write set setting off a watch of those groups; the plan alone, no statement), the
+  any row, or a later op of the write set setting off a watch of those groups; the plan alone, no statement,
+  through `Plan::upstream`, linear in what it reaches, #929), the
   writer leaves its re-fit out of the switch's statement (`money::fits_deferring`) and hands it to the settle
   (`Effects::refit`). A recompute that writes the field fits the new value in its own write; a row no recompute
   wrote is re-fitted after the recomputes, before the logic constraints, by one update per model and currency

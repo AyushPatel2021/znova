@@ -501,7 +501,9 @@ znova/
                                   and `zn-install`: batch loading (`Loader`: trusted, or cut to the
                                   caller's reads, within the logic input limit while it reads), values between the database, columns and logic JSON, the
                                   runtime holder (bundles compiled once, loaded per tenant), call
-                                  grouping and watches (`plan`), function defaults and computes before
+                                  grouping and watches (`plan`; the reverse watch index,
+                                  `Plan::watchers` and `Plan::upstream`, and the fields pointing at
+                                  each model, `Plan::referring`, #929, #942), function defaults and computes before
                                   an insert (`prepare`), recomputes and logic constraints after a write
                                   (`effects`); stored formulas compiled once per plan
                                   (`Plan::formulas`, not read by the write path yet, #938); `decimal` (own exact decimal, `Dec`, `Big`) and
@@ -512,7 +514,10 @@ znova/
                                   money with its currencies), `money` (`fit`: an action's money
                                   argument fitted to its currency), tested on every group of
                                   `spec/vectors/formula.json`; the bench `benches/currency_cut.rs`
-                                  (one record's cut to the currency); `tests/delta.rs` proves the delta
+                                  (one record's cut to the currency), and `benches/watch_reach.rs`
+                                  (`Plan::upstream`) and `benches/plan_build.rs` (`Plan::new`) on the
+                                  scale registry of 2,000 models of `benches/common/scale.rs`, which
+                                  the plan's tests include too; `tests/delta.rs` proves the delta
                                   equals a full recompute over 1,000 random child writes, with
                                   currencies too; `hide` (the hiding terms an outside write's loads
                                   ride while a delete job deletes, `Loader::hidden`,

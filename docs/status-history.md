@@ -728,5 +728,7 @@ The plan indexes each watch under the owner and target it makes due, with the gr
 money field) walks only what can reach the group (`Plan::upstream`) instead of every watch of the registry for each
 group reached. The watch build finds the watch to merge into through a map, so it is linear in the `depends` paths
 instead of quadratic in the watches of a model every owner watches. Benches `zn-logic/watch_reach` and
-`zn-logic/plan_build` on a registry of 2,000 models of 30 fields. Decisions 2.2 "On the write path, as built"
-(#929).
+`zn-logic/plan_build` on a registry of 2,000 models of 30 fields. A delete run's check of the tables it changes
+(`run_deletes`) reads the fields pointing at the models it reaches from the plan (`Plan::referring`) instead of
+every field of the registry per model reached. Decisions 2.2 "On the write path, as built" and 2.3 "Writes in
+runs" (#929, #942).
