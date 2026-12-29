@@ -2522,4 +2522,95 @@ mod tests {
         );
         Ok(())
     }
+
+    /// With a money column to fit (#940): the left page re-fits a row's amount to the currency it
+    /// keeps through `zn_money_fit` (17.00 in a currency of 0 digits is stored as 17) and refuses
+    /// one that does not fit (10.50: `ZNM01` at the fit's field), leaving it as it was.
+    #[tokio::test]
+    async fn a_left_refit_page_fits_the_money_to_the_currency_it_keeps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let p = zn_sql::TENANT_POLICY_EXPR;
+        let t = zn_testkit::TestDb::new(
+            "logic_left_fit",
+            &format!(
+                "CREATE TABLE base_currency (tenant_id bigint NOT NULL, id bigint NOT NULL,
+                   decimals bigint, PRIMARY KEY (tenant_id, id));
+                 INSERT INTO base_currency VALUES (1, 7, 0);
+                 CREATE TABLE left_fit (tenant_id bigint NOT NULL, id bigint NOT NULL,
+                   currency bigint, amount numeric, PRIMARY KEY (tenant_id, id));
+                 INSERT INTO left_fit VALUES (1, 1, 7, 17.00), (1, 2, 7, 10.50);
+                 ALTER TABLE base_currency ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE base_currency FORCE ROW LEVEL SECURITY;
+                 CREATE POLICY tenant ON base_currency USING ({p}) WITH CHECK ({p});
+                 ALTER TABLE left_fit ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE left_fit FORCE ROW LEVEL SECURITY;
+                 CREATE POLICY tenant ON left_fit USING ({p}) WITH CHECK ({p});"
+            ),
+        )
+        .await?;
+        let m = zn_sql::control::Migrator::connect(t.owner_url(), 2000).await?;
+        m.lock().await?;
+        m.ensure_ledger().await?;
+        let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
+        for entry in zn_sql::money::framework_migrations(&zn_sql::ddl::AppRole::new(id(&app))?)? {
+            m.apply(&entry).await?;
+        }
+        m.unlock().await?;
+        let tenant = zn_sql::query::TenantId(1);
+        let table = id("left_fit");
+        let currency = id("currency");
+        let money = [fit("amount", 3)];
+        let row = |i: i64| [(i, vec![Some(Value::Int(7))])];
+        let tx = t.db().begin(tenant).await?;
+        let update = left_update(tenant, &table, &currency, &money, &row(1))?;
+        assert_eq!(tx.update(&update).await?, 1);
+        let refused = left_update(tenant, &table, &currency, &money, &row(2))?;
+        let e = tx.update(&refused).await.err().ok_or("10.50 fitted")?;
+        assert!(
+            matches!(
+                e,
+                zn_sql::DbError::Money {
+                    state: zn_sql::money::MoneyState::Fit,
+                    at: Some(3),
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        tx.rollback().await?;
+        let tx = t.db().begin(tenant).await?;
+        tx.update(&update).await?;
+        let at = |c: &str| Col {
+            alias: id(ROOT_ALIAS),
+            column: id(c),
+        };
+        let stored = tx
+            .select(&Select {
+                tenant,
+                from: TableRef {
+                    table,
+                    alias: id(ROOT_ALIAS),
+                },
+                columns: vec![at("id"), at("amount")],
+                filter: Cond::True,
+                order: vec![zn_sql::query::OrderBy {
+                    col: at("id"),
+                    dir: zn_sql::query::Dir::Asc,
+                    nulls_first: false,
+                }],
+                limit: Some(10),
+                offset: None,
+            })
+            .await?;
+        tx.commit().await?;
+        let decimal = |d: &str| Some(Value::Decimal(d.to_owned()));
+        assert_eq!(
+            stored,
+            [
+                vec![Some(Value::Int(1)), decimal("17")],
+                vec![Some(Value::Int(2)), decimal("10.50")],
+            ]
+        );
+        Ok(())
+    }
 }

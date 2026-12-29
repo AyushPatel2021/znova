@@ -1191,7 +1191,8 @@ pub struct Fit {
 
 /// One page of a model's stored money checked against its currencies' decimals (decisions 7.20,
 /// "Stored values from before the fit check"): the rows of `table` after the id `after`, at most
-/// `rows` of them in id order, locked as they are read. A value whose digits past its decimals are
+/// `rows` of them in id order, read without a lock: only the rows it re-cuts are locked, by its
+/// update, each re-tested on its committed value (#939). A value whose digits past its decimals are
 /// all zeros is re-cut to them (`1.500` at 2 decimals becomes `1.50`, no value changes, so neither
 /// `version` nor `updated_at` moves); any other value that does not fit is counted and kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
