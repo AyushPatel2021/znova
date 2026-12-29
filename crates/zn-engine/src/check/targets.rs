@@ -7,8 +7,9 @@
 use super::{Finding, code};
 use crate::targets::{self, Targets};
 
-/// The checked set of `declared` (`None`: left out, so `["current"]`), written by `module` at
-/// `at` (the pointer of the declaration's `targets` key). Each refusal is a finding; a refused
+/// The checked set of `declared` (`None`: left out, so `["current"]`), written by `module` in the
+/// declaration at `at` (its pointer; findings point at its `targets` key, built only for a finding,
+/// so a declaration without targets allocates nothing). Each refusal is a finding; a refused
 /// declaration answers the default, which nothing uses since an error finding stops the load.
 pub(crate) fn declared(
     module: &str,
@@ -21,7 +22,13 @@ pub(crate) fn declared(
     };
     if names.is_empty() {
         findings.push(
-            Finding::error(code::TARGETS_SET, module, at, "targets is empty").fix(format!(
+            Finding::error(
+                code::TARGETS_SET,
+                module,
+                format!("{at}/targets"),
+                "targets is empty",
+            )
+            .fix(format!(
                 "name one target or several, the default first ({}), or leave targets out for current",
                 targets::names()
             )),
@@ -36,7 +43,7 @@ pub(crate) fn declared(
                 Finding::error(
                     code::TARGET_NAME,
                     module,
-                    format!("{at}/{j}"),
+                    format!("{at}/targets/{j}"),
                     format!("{name:?} is not a target"),
                 )
                 .fix(format!("use one of {}", targets::names())),
@@ -49,7 +56,7 @@ pub(crate) fn declared(
                 Finding::error(
                     code::TARGETS_SET,
                     module,
-                    format!("{at}/{j}"),
+                    format!("{at}/targets/{j}"),
                     format!("targets names {name:?} twice"),
                 )
                 .fix("name each target once, the default first"),
@@ -78,7 +85,7 @@ mod tests {
         let t = declared(
             "sales",
             owned.as_deref(),
-            "/models/0/actions/0/targets",
+            "/models/0/actions/0",
             &mut findings,
         );
         (t.iter().collect(), findings)

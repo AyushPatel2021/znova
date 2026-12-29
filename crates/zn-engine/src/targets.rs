@@ -78,14 +78,15 @@ pub fn names() -> String {
 /// A declared set of targets, checked: never empty, no name twice, every name from [`TARGETS`]. The
 /// first is the default, every one is allowed, and the order is the client's fallback order. Built only
 /// by `check::targets` (and [`Targets::default`] for a declaration left out), so no unchecked list exists
-/// past the check.
+/// past the check. A declaration left out borrows a static one-name set, so the registry load
+/// allocates nothing for an action that declares no targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Targets(Vec<&'static str>);
+pub struct Targets(std::borrow::Cow<'static, [&'static str]>);
 
 impl Targets {
     /// The checked names, in declared order; `names` is never empty (the check's contract).
     pub(crate) fn checked(names: Vec<&'static str>) -> Self {
-        Self(names)
+        Self(std::borrow::Cow::Owned(names))
     }
 
     /// The target that applies when neither the answer nor the trigger picks one.
@@ -109,7 +110,7 @@ impl Targets {
 impl Default for Targets {
     /// A declaration left out: `["current"]`.
     fn default() -> Self {
-        Self(vec![DEFAULT_TARGET])
+        Self(std::borrow::Cow::Borrowed(&[DEFAULT_TARGET]))
     }
 }
 

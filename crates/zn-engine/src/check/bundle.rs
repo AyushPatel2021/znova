@@ -52,7 +52,11 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
         for (j, field) in ext.fields.iter().enumerate() {
             b.field(field, &format!("/extensions/{e}/fields/{j}"));
         }
-        b.actions(&ext.actions, &format!("/extensions/{e}"));
+        if !ext.actions.is_empty() {
+            // Only an extension that adds actions builds a pointer: a load allocates nothing more
+            // for the extensions that add fields alone (the views_merge bench's heap blocks).
+            b.actions(&ext.actions, &format!("/extensions/{e}"));
+        }
     }
     for (i, schedule) in m.schedules.iter().enumerate() {
         b.function(

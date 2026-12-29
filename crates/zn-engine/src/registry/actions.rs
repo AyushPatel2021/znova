@@ -31,7 +31,9 @@ impl Builder<'_> {
                 .map(|(k, action)| self.action(module, action, &format!("{base}/actions/{k}")))
                 .collect();
             if let Some(slot) = self.reg.models.get_mut(owner.0) {
-                slot.actions.extend(actions);
+                // Install order builds the owner before every module that sees its model, so its
+                // actions come first, into an empty list: moved in, never copied.
+                slot.actions = actions;
             }
         }
         for (e, ext) in m.extensions.iter().enumerate() {
@@ -97,12 +99,8 @@ impl Builder<'_> {
                 roles.push(r);
             }
         }
-        let targets = crate::check::targets::declared(
-            module,
-            action.targets.as_deref(),
-            &format!("{at}/targets"),
-            self.findings,
-        );
+        let targets =
+            crate::check::targets::declared(module, action.targets.as_deref(), at, self.findings);
         Action {
             name: action.name.clone(),
             label: action.label.clone(),
