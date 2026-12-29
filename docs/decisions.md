@@ -663,12 +663,12 @@ Values in logic (contract, 2026-11-22). One table for every call that builds a b
 (this section) and the build's definitions and data sandboxes (section 4), are held to one threat list,
 `docs/sandbox-threats.md`: every escape or abuse class, its defence, the test that proves it, and its state (closed,
 open with its issue, or out of scope with the reason). Hardening passes end once every class is closed or out of
-scope (#925). From then on a change to either sandbox's defences needs one of: a new threat class, added to the list
-in the same PR with the test that proves its defence; a finding with a working exploit on the pinned toolchain (the
-`.nvmrc` Node, the locked rquickjs), whose proof becomes the test; a new surface (a host function such as
-`host.read`, a global or intrinsic, a Node or engine upgrade that changes what is reachable, a new grant or flag),
-which adds or reopens its class in the same PR; or a fix forced by a security advisory (the same-day bump above).
-Reviews read sandbox code against the list: a suspicion without one of these is a note, not a hardening item. The
+scope (#925). From then on a change to either sandbox's defences needs one of two things. A new threat: a class
+added to the list in the same PR with the test that proves its defence; a new surface (a host function such as
+`host.read`, a global or intrinsic, a Node or engine upgrade that changes what is reachable, a new grant or flag)
+counts as one, and adds or reopens its class in the same PR. Or a finding with a working exploit on the pinned
+toolchain (the `.nvmrc` Node, the locked rquickjs), whose proof becomes the test; a security advisory that applies
+counts as one (the same-day bump above). Reviews read sandbox code against the list: a suspicion without one of these is a note, not a hardening item. The
 monthly security review stays. The public list names classes and tests only; exploit detail stays out of the
 repository. Reason: building without a finish line kept reopening the same boundary review after review; a list
 with a proof per class makes "is this already covered" a lookup, and a new item has to bring its own evidence.

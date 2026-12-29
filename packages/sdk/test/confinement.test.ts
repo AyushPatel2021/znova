@@ -126,6 +126,8 @@ p.stdout.write(JSON.stringify(out));
     child.stdout.on("data", (chunk) => {
       out += chunk;
     });
+    // Drained, never shown, so a chatty child cannot fill the pipe and hang the test.
+    child.stderr.on("data", () => undefined);
     child.stdin.end("");
     await new Promise<void>((resolve) => child.on("close", () => resolve()));
     assert.deepEqual(JSON.parse(out), {
@@ -184,13 +186,19 @@ await import("./native.mjs").catch((e) => p.stdout.write(\`not compiled \${e?.na
     child.stdout.on("data", (chunk) => {
       out += chunk;
     });
-    // Drained, never shown: the abort's own report.
-    child.stderr.on("data", () => undefined);
+    // Drained, never shown: the abort's own report, of which the first 4 KB are kept to name its cause.
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      if (stderr.length < 4096) stderr = (stderr + chunk).slice(0, 4096);
+    });
     child.stdin.end("");
     const [code, signal] = await new Promise<[number | null, string | null]>((resolve) => child.on("close", (c, s) => resolve([c, s])));
     // The control: the child ran and imported a file before the change; the change ended it.
     assert.equal(out, "ordinary\nchanging\n");
     assert.equal(code, null);
+    // Any signal (its name differs by architecture), but from V8's frozen flags, not another limit.
     assert.notEqual(signal, null, "the process ended by a signal");
+    assert.ok(stderr.includes("Check failed: !IsFrozen()."), "V8 ended the process because its flags are frozen");
   });
 });
