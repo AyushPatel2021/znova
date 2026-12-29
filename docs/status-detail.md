@@ -1633,7 +1633,8 @@ a finished item moves to `docs/status-history.md`.
       (the later job form); migrations: the control column and its writer, the host change trigger,
       `zn_generate_run` and its id runs `zn_generate_ids`.
     - Build: DD0 the mark and the demo checks; DD1 demo pages and `zn tenant demo load` (on #476, merged); DD2 `zn tenant demo remove`;
-      DD3 the bulk insert in `zn-sql` with its measurement; DD4 recipes in the SDK, `zn-build` and `zn check` (the SDK half first: `generator`, `extendGenerator`, `recipe` typed by the field's kind,
+      DD3 the bulk insert in `zn-sql` with its measurement (`zn_sql::bulk`: one statement per page tree, its id runs
+      returned and optionally written, proved against Postgres 18 in `tests/bulk.rs`, measured by `examples/bulk_measure.rs`, the bench `zn-sql/bulk_insert`, decisions 7.26 part 6 "As built (DD3)"; `COPY` measured and not taken; many-row writes on the bulk form where measured faster: #893); DD4 recipes in the SDK, `zn-build` and `zn check` (the SDK half first: `generator`, `extendGenerator`, `recipe` typed by the field's kind,
       the fake catalogue, the counter-based generator and `spec/vectors/generate.json` from `tools/generate_vectors.py`;
       then `zn-build`'s `dist/generators.json`, the codes `ZN-E505` and `ZN-E509` in the SDK and recipes for the spec
       examples; left for the Rust half: `zn check`'s `ZN-E505`-`ZN-E509` against the registry and the Rust value

@@ -1318,7 +1318,14 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       handler's clean-up, not a second writer of it, keeps one path. The refusals count in
       `zn_cascade_refused_total{reason="dead"}` (`Db::cascade_refusals`), kept by the transaction and counted
       once its `COMMIT` succeeds (by `Tx::commit` or a wave ending in `COMMIT`), as the audit records are, so no
-      caller of the phase move can forget it and a rolled-back one never counts.
+      caller of the phase move can forget it and a rolled-back one never counts. A refusal inside a savepoint
+      that is rolled back still counts on `COMMIT`, like the audit counters. From #910's review: a dead job this
+      statement does not refuse (another transaction holds it, or past the lock cap) still holds the phase until
+      a move refuses it, so a job never enters beside one that may still be cleared; a queue row purged past
+      `ZN_JOBS_KEEP_DEAD_H` reads as dead (a left join, `q.id IS NULL`), and since an update of the missing row
+      would match nothing and leave the job refused with no clean-up for good, the same statement enqueues a new
+      queue row as the start does (`cascade:<id>`, the moving job's attempt limit) and points the job at it. The
+      refusal is one set of parts (`cascade::job::dead_refusal`) sent by both the phase move and the start.
     - *Live delete jobs per tenant* (`ZN_CASCADE_LIVE_JOBS`, 16, 1 to 1,000, else `ZN-H529`; `Start::live`).
       The start's one statement counts the tenant's live jobs over `zn_cascade__live__ix` (at most the cap of
       entries) beside its edge gate; at the cap it writes nothing (`Started::Full`, the server's `503 ZN-H528`
@@ -1326,16 +1333,20 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       the `fencing` jobs: the setting also bounds each tenant's work in flight (rule 18 fair share), and with it
       the phase move's read of older `fencing` jobs and the start's count pass over at most 1,000 entries.
       Starts racing each other may pass it by the number in flight: a fair-share bound, not an exact one, so no
-      lock is taken for it.
+      lock is taken for it. The start's statement first refuses the tenant's dead jobs as the phase move does and
+      leaves what it refuses out of the count (#910's review): a cap filled with dead jobs, whose phase move
+      never runs once every start answers full, would otherwise hold the tenant's deletes for good.
     - *Deep chains.* A page ends at each level, so a chain of depth d takes at least d pages per generation
       and at least 2d for a job (the first generation and the one after the fence): depth 1,000 is 2,000 pages
       or more. Left as is: each page stays bounded; #877's B0 bench measures it before anything changes.
-    - *Budgets* (rule 17): the start stays one statement (the count rides in its gate), the phase move one (the
-      refusal and the requeue are parts of it). No server route sends either yet, so no route's count moves.
+    - *Budgets* (rule 17): the start stays one statement (the count and the dead refusal ride in it), the phase
+      move one (the refusal, the requeue and a purged row's new queue row are parts of it). No server route sends either yet, so no route's count moves.
     - *Tests:* `tests/cascade_job.rs` (a dead job in each state before the point of no return refused and its queue
       job ready again, another tenant's untouched, one past it keeping the phase, one another transaction holds
-      skipped and refused by the next move; the refusals counted on commit by either path and never on a rollback;
-      the cap reached, freed by refused and done jobs, never taken by another tenant's, a failed gate first, a cap
+      skipped yet still holding the phase until the next move refuses it, one past the lock cap holding it too, a
+      purged queue row refused and enqueued anew keyed `cascade:<id>`; the refusals counted on commit by either path and never on a rollback;
+      the cap reached, freed by refused and done jobs and by the start refusing dead and purged ones itself, never
+      taken by another tenant's, a failed gate first, a cap
       of 0 or past 1,000 refused unsent; another user's job ahead named by nothing); the setting at 1, 1,000 and
       one past each edge in `config.rs`; the series in `tests/observe.rs`.
   - *The delete job, part 1: the server (part 3b step 5b, 2026-12-29, lead under autopilot, #833;
@@ -26591,6 +26602,64 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   not at all, and costs no statement more. Its size follows the pages, not the rows: one row per model, page and
   worker while ids are consecutive, which a single insert of one session gives in practice, at most one per row in
   the worst interleaving.
+- **As built (DD3, #524, 2026-12-28).** `zn_sql::bulk`: a `Bulk` is one page, a tree of `BulkModel`s, parents first;
+  each holds its rows as an `Insert` (row-major, the write path's own input) with a declared `Kind` per column (B3:
+  `param::Kind` is public, so an all-NULL column keeps its type and the text depends only on the shape), the write
+  path's fills and guards, an optional `Parent { model, column, positions }` (an earlier model, 1-based, one per row)
+  and an optional `RunsInto { table, keys, first_item }`. `Tx::bulk_insert` sends the whole page as **one statement
+  whatever the rows and models** (B2): per model a data-modifying CTE `MERGE INTO t USING (SELECT ... FROM unnest(<one
+  typed array per column, flags and positions>) WITH ORDINALITY ...) AS "zn$rows" ON FALSE WHEN NOT MATCHED THEN
+  INSERT ... RETURNING "zn$rows"."zn$n", t."id"` (B1: `INSERT ... RETURNING` cannot name the source's ordinal; MERGE
+  can, inside `WITH`, on Postgres 17 and later), a child joining its parent's CTE on the position and ordered by its
+  own ordinal so its ids stay one run; per model a gaps-and-islands CTE turning `(ordinal, id)` into id runs; with
+  `RunsInto` an `INSERT` writing the same runs into the caller's tenant table offset by `first_item`; and the runs
+  answered (B4: they grow with pages, not rows; `IdRun::id_of` maps an ordinal to its id; the answer is checked to
+  cover every row of every model once, `ZN-S322` otherwise). Arrays are text array literals with a typed cast, every
+  non-NULL element quoted; the source alias and column names stay those of `render::insert_with`, so money fits,
+  same-row formulas, series date fills (a `bool[]` flag per column) and cascade guards render as there. Refusals,
+  all before sending: `ZN-S318` (a parent that is not an earlier model, a position outside its parent's rows,
+  positions not one per row, the parent column also written, another tenant, `returning` given, a runs sink column
+  that is not a name), `ZN-S319` (a page's parameters above what one message carries, `MAX_PAGE_BYTES`: Postgres
+  reads no message above 1 GiB less two bytes and drops the connection, so one running total over every array of
+  every model and each scalar, counted as the text form it is sent in with each length word and format code, is
+  checked whatever each array's size; a hard limit mirrored like `MAX_PARAMS`), and the write path's `ZN-S302`, `ZN-S303`, `ZN-S305`, `ZN-S306` (columns times models,
+  never rows) and `ZN-S308`. No setting (B6): the page and its timeout are the caller's (DD5). Proved against
+  Postgres 18 in `crates/zn-sql/tests/bulk.rs` (parity with `insert_guarded`, children by position, row-level
+  security on every row, tenant isolation, a refused row rolling back the page, ids with gaps, one statement at 1,
+  100 and 50,000 rows); the render is under the bench gate (`zn-sql/bulk_insert`).
+  Measured by `crates/zn-sql/examples/bulk_measure.rs` (as `zn_app`, forced row-level security, a money fit on the
+  heads, 10-column heads with three indexes and 6-column lines under a composite foreign key; median of 7 after 2
+  warm-ups, rows per second, one page's transaction; a shared 2-core machine, so read ratios, not absolutes):
+
+  | rows (heads, or heads plus 4 lines each) | A bulk MERGE | A' INSERT ... SELECT, no ids | B today's VALUES, split | C COPY to a temporary table |
+  |---|---|---|---|---|
+  | 1 head | 306 | 370 | 368 | |
+  | 100 heads | 15,609 | 19,251 | 13,084 | |
+  | 1,000 heads | 35,498 | 38,548 | 19,315 | |
+  | 10,000 heads | 34,055 to 39,363 | 38,051 to 44,309 | 18,395 to 18,749 | 43,725 to 49,776 |
+  | 50,000 heads | 28,433 to 34,141 | 31,641 to 34,848 | 16,688 to 17,915 | 40,707 to 43,029 |
+  | 50,000 (10,000 heads) | 39,800 to 40,550 | | 26,223 to 27,498 | 48,398 to 49,106 |
+  | 250,000 (50,000 heads) | 47,659 to 47,782 | | 28,050 to 31,934 | 45,510 to 48,890 |
+
+  A full sweep of every size, taken while the machine ran other work (load 2.5 to 6), read otherwise in places: B
+  ahead of A at 250,000 rows (27,033 against 23,151 rows per second), the two level at 500 heads, and 50,000 heads at
+  about half the rates above. Those counter-rows are set aside for that load, and the table keeps the runs taken on a
+  quieter machine.
+  A sends 4 statements in 3 round trips (`BEGIN` with the tenant, the page, `COMMIT`) at every size; B needs one
+  statement more per 65,535 parameters (30 statements at 250,000 rows); C took 6 round trips as `psql` sent it (8 with
+  lines). C (without the money fit and with its CSV made beforehand, both in its favour) is 1.2 to 1.3 times A at
+  10,000 heads, 1.19 to 1.51 times at 50,000 heads, 1.21 to 1.22 times at 50,000 rows as 10,000 heads with lines,
+  and 0.95 to 1.03 times at 250,000, not the 1.5 times at both sizes the keep rule asks (B5): **A is kept,
+  nothing of `COPY` is built and the application role gets no `TEMPORARY` privilege.** A beats B from about 100 rows
+  (1.2 times there, 1.5 to 2 times from 1,000) by round trips and the client's work per parameter: the server's own
+  time is the same to 1.4 times higher for A (its arrays, the runs and the children's join). The record API and
+  imports keep the VALUES form here (B7); moving imports to the array form is a separate measured item (#893, P3). For
+  DD5 (B8): the numbered draw, the change log and history need the page's ids, which the next statement of the same
+  pipelined transaction reads from the runs table the bulk statement wrote; DD5 designs that form. Also for DD5: a
+  statistics snapshot of an empty `bulk_head` (auto-analyze on a table emptied per run) flipped the foreign key check
+  of the lines to a scan, over 120 s at 50,000 rows, so DD5 analyzes after the first page or commits per page, and
+  tests at size. The plan is one text per shape, planned on each call (`query_typed`, an unnamed statement); a
+  prepared statement cache added later keeps this statement on custom plans.
 - **Picks without holding targets.** A `pick` of a target this run generates draws the target's item index and maps it
   to an id through those runs: held in memory as the run writes them, and read back in keyset pages after a resume or
   an extend, within `ZN_GENERATE_PICK_BYTES`; past that bound the statement looks each picked item up in
