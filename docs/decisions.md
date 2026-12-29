@@ -1253,12 +1253,16 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       `zn_sql::cascade::JOB_KIND`, `zn.cascade.delete`, run as the framework, payload `{"job": <id>}`, keyed
       `cascade:<id>`, the queue's own column list `zn_sql::queue::ENQUEUE_COLUMNS`), the job's `queue_job` that
       queue row's id. A failing gate writes nothing and answers no job. The caller sends `Tx::edge_guard` before
-      it: +2 statements, 0 round trips on the request (5b pins it).
+      it, pipelined with it: +2 statements in one round trip on the request (step 5b pins it).
     - *The edge gate* (`Reach`, `Tx::cascade_edges_match`, `cascade/edges.rs`): every foreign key into the tables
       a job may delete from, whoever owns it and in whatever schema, as `"<name>:<confdeltype>"` sorted by bytes
       (`COLLATE "C"`), equal to the release's list. The tables are found in the planner's schema by name
       (`pg_namespace`, `pg_class`), never through the search path, so a same-named table elsewhere is never
-      read; a missing table drops its keys, so the lists differ. The schema is read once at the server's start by
+      read; a missing table drops its keys, so the lists differ, and every table must be there as a table of that
+      schema besides (#833 step 5b-2): a leaf no key points into, renamed or dropped outside the planner, would
+      pass the key list alone and fail the walk by its name later, with its records frozen until the job died. A
+      renamed model keeps its table (section 5), so the planner never moves one. The schema is read once at the
+      server's start by
       the role check (`Db::across_check`, which `Db::across_role` now calls; its one statement reads
       `current_schema()` beside the role's rights, no statement more).
     - *A page's statements* (`cascade/job.rs`): the job read every page starts with (`FOR NO KEY UPDATE`, which
@@ -1332,13 +1336,21 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       `ZN_JOBS_KEEP_DEAD_H` reads as dead (a left join, `q.id IS NULL`), and since an update of the missing row
       would match nothing and leave the job refused with no clean-up for good, the same statement enqueues a new
       queue row as the start does (`cascade:<id>`, the moving job's attempt limit) and points the job at it. The
-      refusal is one set of parts (`cascade::job::dead_refusal`) sent by both the phase move and the start.
+      refusal is one set of parts (`cascade::job::dead_refusal`) sent by both the phase move and the start. From
+      rv910d (5b-2): whether a queue row is gone is read from a part that locks the refused jobs' queue rows
+      (`FOR UPDATE`, no `SKIP LOCKED`), never from the statement's snapshot: a purge committing while the
+      statement runs left the row visible there, the requeue then updated nothing and the job stayed refused with
+      no clean-up. The lock waits a purge in flight out (under the transaction's lock timeout) and a row deleted
+      meanwhile is not returned, so the job is enqueued anew. Only a purge or an operator's requeue touches a dead
+      queue row, and neither locks a delete job's row, so the order (job rows, then queue rows) never deadlocks.
     - *Live delete jobs per tenant* (`ZN_CASCADE_LIVE_JOBS`, 16, 1 to 1,000, else `ZN-H529`; `Start::live`).
-      The start's one statement counts the tenant's live jobs over `zn_cascade__live__ix` (at most the cap of
-      entries) beside its edge gate; at the cap it writes nothing (`Started::Full`, the server's `503 ZN-H528`
-      with `Retry-After: 1`; a failed gate answers as such whatever the count). Chosen over a partial index of
+      The start's one statement counts the tenant's live jobs over `zn_cascade__live__ix` (at most the cap plus
+      the lock cap of entries: the dead jobs it refuses are read, then left out) beside its edge gate; at the cap
+      it writes no job (`Started::Full`, the server's `503 ZN-H528` with `Retry-After: 1`; a failed gate answers
+      as such whatever the count). Chosen over a partial index of
       the `fencing` jobs: the setting also bounds each tenant's work in flight (rule 18 fair share), and with it
-      the phase move's read of older `fencing` jobs and the start's count pass over at most 1,000 entries.
+      the phase move's read of older `fencing` jobs passes over at most the tenant's live jobs, and the start's
+      count over at most 1,000 plus the lock cap of entries.
       Starts racing each other may pass it by the number in flight: a fair-share bound, not an exact one, so no
       lock is taken for it. The start's statement first refuses the tenant's dead jobs as the phase move does and
       leaves what it refuses out of the count (#910's review): a cap filled with dead jobs, whose phase move
@@ -1351,11 +1363,89 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     - *Tests:* `tests/cascade_job.rs` (a dead job in each state before the point of no return refused and its queue
       job ready again, another tenant's untouched, one past it keeping the phase, one another transaction holds
       skipped yet still holding the phase until the next move refuses it, one past the lock cap holding it too, a
-      purged queue row refused and enqueued anew keyed `cascade:<id>`; the refusals counted on commit by either path and never on a rollback;
+      purged queue row refused and enqueued anew keyed `cascade:<id>`, also when the purge commits while the move
+      waits for it, a purged job past the lock cap or held keeping the phase too; the refusals counted on commit
+      by either path and never on a rollback;
       the cap reached, freed by refused and done jobs and by the start refusing dead and purged ones itself, never
       taken by another tenant's, a failed gate first, a cap
       of 0 or past 1,000 refused unsent; another user's job ahead named by nothing); the setting at 1, 1,000 and
       one past each edge in `config.rs`; the series in `tests/observe.rs`.
+  - *The delete job, part 1: the server (part 3b step 5b, 2026-12-29, lead under autopilot, #833;
+    `crates/zn-server/src/cascade/`).* Inert in production until 3c's request switch starts jobs; tests start
+    them.
+    - *What a job relies on* (`edges.rs`, D12): per root model, from the registry the server serves and never
+      from zn-install (an edit there moves the tenants' sync key): the tables (the root's, every model a chain
+      of `cascade` references leads to, the link tables of their `ref_many` fields), every foreign key into
+      them as `"<name>:<confdeltype>"` named by `zn_engine::physical::object_name` exactly as zn-schema names
+      them, the walk edges (each `cascade` reference into a reached model, in the order the walk reaches its
+      source), and SHA-256 of the edges and the keys (the job's `edges`). Linear in models and fields, no
+      statement; the handler builds it once per root table. Pinned to `pg_constraint` over every model of the
+      demo and shop fixtures.
+    - *The schema* (D11): the across role check's one statement already reads `current_schema()`
+      (`Db::across_check`); `startup::check_across_role` returns it, `checked_pool` hands it on with the pool
+      (`CheckedPool`), and the start stores it in the state (`AppState::cascade_schema`). No statement more.
+    - *The start* (`start.rs`, called by tests now and by the record delete in 3c): the edge guard and the gated
+      insert pipelined (`tokio::join!`, the guard first, so after its verdict the insert only fails with the
+      transaction): +2 statements in one round trip inside the caller's transaction. The guard's verdict and a
+      failed gate answer `503 ZN-H445`, the live job cap `503 ZN-H528`, both with `Retry-After: 1` and no job
+      written. The guard's verdict is an `Err` (the transaction failed: the caller rolls back); a failed gate and
+      the cap are `Ok(Answer::Refused(error))`, which the caller COMMITS before it answers the error (rv910d):
+      the start's statement refuses the tenant's dead jobs on every answer, and rolled back those refusals would
+      be lost, so a cap filled with dead jobs would answer full for good. Every access decision is the caller's,
+      before it calls the start (D5).
+    - *The handler* (`job.rs`, `zn_server::cascade::job::Delete`): the bulk kind `zn.cascade.delete`, registered
+      with `Handlers::with_bulk` at `ZN_BULK_RUN_S` and `ZN_BULK_PAUSE_MS` (`AppState::bulk_pace`) and the
+      server's admission check (`with_admission`, the due listing's: a held or suspended tenant writes no page
+      more). Every page reads the job first (one statement), then one step: edges another release wrote are
+      adopted (+1 statement; Postgres holding other keys than this release expects waits 5 to 10 s, counted, and
+      logged once a job); `walking` walks one statement per walk edge until the page stamped the lock cap of
+      rows or its level ended (a page ends at each level); a level whose level before stamped nothing ends the
+      generation: the first fences, a later one lets its escapees go in pages, then fences again when it found
+      new members, else waits for the phase move; a fence not passed polls at the runner's pause for its first
+      second, then waits as long as it has waited (to 60 s, jittered; the job holds no transaction while it
+      waits); once passed, the next generation walks from the roots in the same page; the phase move sends
+      `Tx::phase_entry`, then `Tx::cascade_phase` (the install holding the tenant's phase rolls the page back
+      and waits 5 to 10 s; a job ahead waits as long; both counted); `checking`, `deleting` and `blocked` wait
+      60 s at a time, jittered (D13: steps 6 and 7 are not built); a refused (or done) job clears its work rows,
+      then its values, in pages of the lock cap, is kept `ZN_JOBS_KEEP_DONE_H` after its last change (waits of at
+      most `zn_jobs::MAX_LATER`, chained), then its row goes and its queue job is done. A database failure is
+      judged as a plain job page's (`jobs::failure`). Statements per page: 1 job read plus the step's (a walk
+      page 1 + e, e the edges it reaches, usually 1; a fence poll 1; a phase move 3; a clean-up page 2, or 3
+      when rows were left after a forget); per record 0.
+    - *The jobs route* (`route.rs`, section 3): `GET /api/v1/jobs/{id}`, class `read`, one statement outside a
+      transaction (`Db::cascade_status`: the tenant set in the statement, the read fenced after it, on the range
+      lane under the tenant's share; the transaction form, `Tx::cascade_status`, would cost a `BEGIN` and a
+      `COMMIT`). Answer: `{"kind": "delete", "state", "done", "code"?, "waiting"?}`, `done` the rows deleted
+      so far; `waiting` while the job waits behind another of the tenant: `{"job", "state", "code"?}` when the
+      caller started that one too, else `{"detail": "behind another delete job of this tenant"}`, and
+      `{"retrying": true}` for a mark the next move retries. A missing id, another user's job, another tenant's
+      id, a malformed id and a caller with no user answer the same `404 ZN-H518` (the first three after the same
+      one statement, the last two before any). No record value is ever in the answer. `ai: never` until 3c.
+    - *Metrics* (section 8, `metrics::CascadeJobs`): `zn_cascade_pages_total{step}` (walk, escape, fence, phase,
+      clean), `zn_cascade_generations_total`, `zn_cascade_joiners_total`, `zn_cascade_escapees_total`,
+      `zn_cascade_fence_wait_seconds_total` (summed; a counter, as the series registry has no histogram for
+      it), `zn_cascade_adoptions_total`, `zn_cascade_wrong_release_total`,
+      `zn_cascade_phase_waits_total{reason}` (install, ahead), `zn_cascade_jobs_total{outcome="refused_cleared"}`.
+      Counted as pages run (a page rolled back included); no tenant label.
+    - *Budgets* (rule 17): the route 1 statement (`tests/roundtrips.rs`, a missing job; a malformed id 0); the
+      start 2 statements in one round trip (`tests/cascade_job.rs`).
+    - *Tests:* `tests/cascade_job.rs` (a job walked over its reach to `checking` with the notes restamped by the
+      second generation; the start refused while the install holds the edge lock and behind a foreign key the
+      planner never made, writing nothing; the live job cap; what every model relies on equal to
+      `pg_constraint`, and not after a table it reaches was renamed (a leaf included: the start refused, nothing
+      written) until it is renamed back; a start refused by the cap or the gate committing the dead jobs it
+      refused; each setting the job reads changing what it does (`ZN_BULK_PAUSE_MS` at 1 s: one page a pass,
+      the job not due again before the pause; `ZN_CASCADE_LIVE_JOBS` at 1 and at 2); a breaker-refused job cleared, its records writable, kept, then forgotten, and one whose worker
+      stopped part way through its clean-up taken over by a new worker once the lease ran out; a dead job in
+      `checking` letting the next delete through; the phase one job per tenant and behind the install's lock;
+      another release's job adopted and walked again, and a catalog neither release expects waiting; the route
+      for its starter only in one statement, the same `404` for the rest, the job ahead named only to its
+      starter, a stale mark retrying, a held tenant refused with nothing sent; a writer in flight before the
+      start holding the fence, the job holding no transaction between pages, then the re-walk joining the note
+      it moved in (frozen) and letting go the one it moved out (writable again), counted; a page running as
+      the application role; a canary title and note text in no log line at debug, route answer or error
+      through every step, the happy path asserted beside it); unit tests beside `edges.rs`, `route.rs` and
+      `job.rs`.
   - *Removing users* (part 3b step 3, 2026-12-28, lead under autopilot). A delete job's pages remove a page of
     principal records at a time, so the credentials go the same way: `zn_auth::credential::remove_users(tx,
     users)` deletes the credentials of every user given in one statement (`zn_sql::query::DeleteKeyed`,
@@ -4955,6 +5045,9 @@ only wake a worker sooner.
   - The 7.13 trash answer (`200 {"trash"}`) joins the same set of answers when part DP4 builds it.
   - The client types are `@znova/sdk/api`'s `JobId`, `JobStarted`, `StartedJob` and `ActionAnswer.jobs`; the jobs
     route's own answer gets its types when that route is built, read from what it sends.
+  - The jobs route (`GET /api/v1/jobs/{id}`, built in part 3b step 5b; 2.2 "The delete job, part 1: the server")
+    answers its starter `200 {"kind": "delete", "state", "done", "code"?, "waiting"?}` in one statement, and
+    everyone else the same `404 ZN-H518`; its SDK types come with 3c, which first sends callers there.
 
 ### 3.1 Import and export: design (2026-12-21, lead under autopilot; built in its own pull requests)
 
@@ -27799,6 +27892,8 @@ measurement asks for one).
   caller's scope keeps zn-runtime free of both and gives the request line its per-tenant figure for free.
   The worker's own registry exists because its label values exist only once the worker is built (the
   process registry is fixed before it). The depth is read on a timer because a scrape sends no statement.
+  Delete jobs add their own series (`zn_cascade_*`, `metrics::CascadeJobs`; 2.2 "The delete job, part 1: the
+  server").
 - **Client delivery: compressed app files and fingerprinted names, cached forever** (2026-12-22, the owner's speed
   item 5; designed, built with the client, decisions 4.1). Every file the client build writes, except its one entry
   page, carries a hash of its content in its name (Vite's default `[name]-[hash]`), and the build also writes each

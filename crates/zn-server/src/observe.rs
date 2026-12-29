@@ -98,6 +98,7 @@ pub const ROUTES: &[&str] = &[
     "POST /api/v1/files",
     "POST /api/v1/audit/search",
     "POST /api/v1/audit/count",
+    "GET /api/v1/jobs/{id}",
     UNMATCHED,
 ];
 

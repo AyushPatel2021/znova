@@ -72,6 +72,9 @@ pub mod files;
 // Appended: writes per principal (docs/decisions.md 8 "Writes per principal").
 pub mod writes;
 
+// Appended: the delete job (docs/decisions.md 2.2 "Deletes too big for one request", #833).
+pub mod cascade;
+
 use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -138,6 +141,13 @@ pub fn app_with(
                     .route_layer(from_fn(route_span))
                     .route_layer(from_fn(observe::principal))
                     .route_layer(from_fn_with_state(state.clone(), writes::layer)),
+            )
+            // The jobs route: a read, so no write layer.
+            .merge(
+                cascade::route::routes()
+                    .route_layer(from_fn(route_span))
+                    .route_layer(from_fn(observe::principal))
+                    .route_layer(from_fn_with_state(state.clone(), inflight::layer)),
             )
             .with_state(state.clone()),
     )
@@ -450,8 +460,8 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
                 reason: "ZN-H500: is required with ZN_MIGRATE_ON_START=on".to_owned(),
             }));
         };
-        let (control, db, installed) = Box::pin(migrated(&config, owner, &lists)).await?;
-        return Box::pin(run(config, control, db, installed, None, token, key)).await;
+        let (control, pool, installed) = Box::pin(migrated(&config, owner, &lists)).await?;
+        return Box::pin(run(config, control, pool, installed, None, token, key)).await;
     }
     if owner.is_some() {
         // A server never gets owner rights by forgetting a setting (decisions 5).
@@ -491,15 +501,15 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
             None => return Ok(()),
         },
     };
-    let db = Box::pin(checked_pool(
+    let pool = Box::pin(checked_pool(
         &config,
         &control,
         &ledger.writers,
         served.newer,
     ))
     .await?;
-    let installed = Box::pin(startup::attach(&control, &db, modules, served)).await?;
-    Box::pin(run(config, control, db, installed, listener, token, key)).await
+    let installed = Box::pin(startup::attach(&control, &pool.db, modules, served)).await?;
+    Box::pin(run(config, control, pool, installed, listener, token, key)).await
 }
 
 /// A start whose schema does not fit yet (`first`): binds the API listener and serves the waiting
@@ -551,7 +561,7 @@ async fn migrated(
     config: &Config,
     owner: config::OwnerUrl,
     lists: &[Vec<zn_sql::ddl::FrameworkMigration>],
-) -> Result<(Control, Db, startup::Installed), StartError> {
+) -> Result<(Control, CheckedPool, startup::Installed), StartError> {
     let (alone, applied) = migrate::run_alone(
         owner.as_str(),
         lists,
@@ -566,7 +576,7 @@ async fn migrated(
     // cross-tenant functions and marked objects are then tolerated, as a start without migrating
     // does.
     let (control, ledger) = control_connection(config, &migrate::ids(lists)).await?;
-    let db = Box::pin(checked_pool(
+    let pool = Box::pin(checked_pool(
         config,
         &control,
         &ledger.writers,
@@ -582,7 +592,7 @@ async fn migrated(
     let installed = startup::install(config, &owner, &control, &install_db).await?;
     drop(install_db);
     drop(owner);
-    Ok((control, db, installed))
+    Ok((control, pool, installed))
 }
 
 /// The control connection as the control role, named like every connection of a server, checked
@@ -649,7 +659,7 @@ pub async fn checked_pool(
     control: &Control,
     writers: &[String],
     newer: bool,
-) -> Result<Db, StartError> {
+) -> Result<CheckedPool, StartError> {
     check_isolation(control, &config.app_role, newer).await?;
     let requests = config.request_pool();
     requests
@@ -661,7 +671,7 @@ pub async fn checked_pool(
         .map_err(StartError::Db)?;
     let db = Db::connect(&requests).await.map_err(StartError::Db)?;
     // The statements go out together: the role checks cost no round trip of their own.
-    tokio::try_join!(
+    let ((), schema, ()) = tokio::try_join!(
         startup::check_pool(&db, &config.app_role),
         startup::check_across_role(&db, &config.across_role, &config.audit_role, newer),
         startup::check_audit_role(
@@ -672,7 +682,7 @@ pub async fn checked_pool(
             newer
         ),
     )?;
-    Ok(db)
+    Ok(CheckedPool { db, schema })
 }
 
 /// The rest of a start once the modules are known: logic compiled, the state, the job worker, then
@@ -680,12 +690,13 @@ pub async fn checked_pool(
 async fn run(
     config: Config,
     control: Control,
-    db: Db,
+    pool: CheckedPool,
     installed: startup::Installed,
     listener: Option<listener::Listener>,
     token: Option<metrics::Token>,
     key: Option<zn_secret::MasterKey>,
 ) -> Result<(), StartError> {
+    let CheckedPool { db, schema } = pool;
     let (registry, runtime) =
         compile_logic(config.logic, installed.registry, installed.bundles).await?;
     let state = AppState::with_logic(
@@ -705,6 +716,8 @@ async fn run(
     state.set_recompute_page(config.recompute_page);
     state.set_relied_give_up(config.jobs_relied_give_up);
     state.set_cascade_live_jobs(config.cascade_live_jobs);
+    state.set_bulk_pace(config.bulk_pace);
+    state.set_cascade_schema(schema);
     state.set_in_flight(
         inflight::InFlight::new(config.listeners.in_flight()).map_err(|e| {
             StartError::Config(config::ConfigError {
@@ -1175,4 +1188,14 @@ mod tests {
             assert!(text.contains(&function), "{function}: {text}");
         }
     }
+}
+
+// ── The checked request pool (#833 step 5b) ──
+
+/// The request pool [`checked_pool`] checked, and the schema its across role check read (where the
+/// planner creates module tables; a delete job's edge gate names it).
+#[derive(Clone)]
+pub struct CheckedPool {
+    pub db: Db,
+    pub schema: String,
 }

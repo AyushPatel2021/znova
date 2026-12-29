@@ -104,6 +104,12 @@ znova/
                                   clock; `writes/tests.rs`, `tests/write_allowance.rs`;
                                   the job worker (`jobs`: the framework sweep and module schedules, a
                                   page at a time as their role through `records::schedule`, `ZN_JOBS`);
+                                  the delete job (`cascade/`, decisions 2.2 "The delete job, part 1: the
+                                  server"): `edges.rs` what a job of each root model relies on (tables,
+                                  expected foreign keys, walk edges, digest), `start.rs` the start
+                                  (`503 ZN-H445`, `ZN-H528`), `job.rs` the bulk kind's handler and its
+                                  counts, `route.rs` `GET /api/v1/jobs/{id}` (`404 ZN-H518`);
+                                  `tests/cascade_job.rs`;
                                   no data caps on reads (decisions 3): pages cut to the answer
                                   budget (`records/page.rs`, the `ZN_*` read settings `Reads`),
                                   keyset cursors `next`/`after` and `more` (`records/cursor.rs`),
@@ -1489,7 +1495,11 @@ slot back, cut at the lease's deadline;
 ZN-H516), ZN_BULK_PAUSE_MS 50 (0..60000;
 the pause between its pages, holding only
 its writer slot; 1000 or more gives the
-job back for the pause; ZN-H517);
+job back for the pause; ZN-H517; both
+read by the delete job's handler, the one
+bulk kind, registered in `jobs.rs` since
+#833 step 5b-2; no production start
+before 3c);
 the framework sweep, decisions 2.3 "The
 session sweep": ZN_JOBS_KEEP_DONE_H 168
 (24..8760; hours a done job is kept),
@@ -1525,8 +1535,11 @@ ZN-H519);
 the live delete jobs of one tenant,
 decisions 2.2 part 3b: ZN_CASCADE_LIVE_JOBS
 16 (1..1000; counted in the start's one
-statement, a start past it writes nothing,
-ZN-H528; out of range ZN-H529);
+statement, a start past it writes no job,
+ZN-H528; out of range ZN-H529; read by
+`zn_server::cascade::start` since #833
+step 5b-2; no production start before
+3c);
 reads, decisions 3 "No data caps":
 ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
 ZN_RELATED_PAGE_MAX 1000,

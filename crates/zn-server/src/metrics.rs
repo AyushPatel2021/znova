@@ -83,6 +83,11 @@
 //!   move refused because their queue job was dead before their point of no return
 //!   (`zn_cascade_refused_total{reason="dead"}`; docs/decisions.md 2.2, #833 step 5b). Counted in
 //!   zn-sql once the refusal's `COMMIT` succeeded, so no caller of the phase move can forget it.
+//! - [`CascadeJobs`]: what the delete job's handler did (`AppState::cascade_jobs`, a
+//!   `crate::cascade::job::Counters`): its pages per step, generations, joiners, escapees, the
+//!   fences' waits, adoptions, pages of a release without the job's foreign keys, phase waits per
+//!   reason and refused jobs cleared (`zn_cascade_*`; docs/decisions.md 2.2 "The delete job, part
+//!   1", #833 step 5b). Pages are counted as they run, a page rolled back included.
 //!
 //! `tools/check_repo.py` fails when a `pub fn <name>(&self) -> <...>Stats` outside tests is not
 //! read here (its type named, its `Stats` type and `.<name>(` in code, not in comments), or a file
@@ -115,6 +120,7 @@ use zn_obs::{Collect, Family, Source};
 use zn_sql::db::{AggregateStats, AnswerStats, CascadeStats};
 use zn_sql::{AuditWriteStats, Db, LaneStat, LaneStats, WaveStats};
 
+use crate::cascade::job::CascadeJobStats;
 use crate::config::ConfigError;
 use crate::health::ReadyStats;
 use crate::holds::HoldStats;
@@ -1212,6 +1218,7 @@ pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dy
     }));
     out.push(Box::new(Sequences(state.clone())));
     out.push(Box::new(CascadeRefusals { dbs }));
+    out.push(Box::new(CascadeJobs(state.clone())));
     out
 }
 
@@ -1775,6 +1782,99 @@ impl Source for CascadeRefusals {
             })
             .sum();
         out.counter(CASCADE_REFUSED, &[("reason", "dead")], dead as f64);
+    }
+}
+
+// ── The delete job's handler (docs/decisions.md 2.2 "The delete job, part 1", #833 step 5b) ──
+
+const CASCADE_PAGES: Family = Family {
+    name: "zn_cascade_pages_total",
+    help: "Delete job pages run, per step: walk, escape (a re-walk's escapee pages), fence (its \
+           starts and polls), phase (moves into checking), clean (a refused job's clean-up).",
+};
+
+const CASCADE_GENERATIONS: Family = Family {
+    name: "zn_cascade_generations_total",
+    help: "Delete job walk generations ended.",
+};
+
+const CASCADE_JOINERS: Family = Family {
+    name: "zn_cascade_joiners_total",
+    help: "Rows a delete job's re-walk found new (each fences the job again).",
+};
+
+const CASCADE_ESCAPEES: Family = Family {
+    name: "zn_cascade_escapees_total",
+    help: "Rows a delete job's re-walk let go (moved out of its reach before the fence).",
+};
+
+const CASCADE_FENCE_WAIT: Family = Family {
+    name: "zn_cascade_fence_wait_seconds_total",
+    help: "Seconds from a delete job fence's start to its pass, summed (divide by the generations \
+           for a mean).",
+};
+
+const CASCADE_ADOPTIONS: Family = Family {
+    name: "zn_cascade_adoptions_total",
+    help: "Delete jobs this release adopted from a release with other walk edges or foreign keys.",
+};
+
+const CASCADE_WRONG_RELEASE: Family = Family {
+    name: "zn_cascade_wrong_release_total",
+    help: "Delete job pages that waited because Postgres holds other foreign keys than this \
+           release expects (a rollout or an upgrade in progress).",
+};
+
+const CASCADE_PHASE_WAITS: Family = Family {
+    name: "zn_cascade_phase_waits_total",
+    help: "Delete job moves into checking that waited, per reason: install (the install held the \
+           tenant's phase) or ahead (another delete job of the tenant held it).",
+};
+
+const CASCADE_JOBS: Family = Family {
+    name: "zn_cascade_jobs_total",
+    help: "Delete jobs ended, per outcome: refused_cleared (a refused job's rows cleared and its \
+           row deleted after its retention).",
+};
+
+/// The delete job handler's counts.
+pub struct CascadeJobs(pub AppState);
+
+impl Source for CascadeJobs {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        let s: CascadeJobStats = self.0.cascade_jobs().cascade_jobs();
+        for (step, n) in [
+            ("walk", s.walk),
+            ("escape", s.escape),
+            ("fence", s.fence),
+            ("phase", s.phase),
+            ("clean", s.clean),
+        ] {
+            out.counter(CASCADE_PAGES, &[("step", step)], n as f64);
+        }
+        out.counter(CASCADE_GENERATIONS, &[], s.generations as f64);
+        out.counter(CASCADE_JOINERS, &[], s.joiners as f64);
+        out.counter(CASCADE_ESCAPEES, &[], s.escapees as f64);
+        out.counter(CASCADE_FENCE_WAIT, &[], s.fence_wait);
+        out.counter(CASCADE_ADOPTIONS, &[], s.adoptions as f64);
+        out.counter(CASCADE_WRONG_RELEASE, &[], s.wrong_release as f64);
+        out.counter(
+            CASCADE_PHASE_WAITS,
+            &[("reason", "install")],
+            s.install_waits as f64,
+        );
+        out.counter(
+            CASCADE_PHASE_WAITS,
+            &[("reason", "ahead")],
+            s.ahead_waits as f64,
+        );
+        out.counter(
+            CASCADE_JOBS,
+            &[("outcome", "refused_cleared")],
+            s.refused_cleared as f64,
+        );
     }
 }
 

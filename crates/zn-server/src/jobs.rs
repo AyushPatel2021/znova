@@ -68,6 +68,7 @@ pub fn schedules(registry: &Registry) -> Result<Vec<Schedule>, StartError> {
 /// kinds need ([`with_callers`]) and, under a ready master key, the keyed digest effect kinds need.
 #[must_use]
 pub fn handlers(state: &AppState, auth: AuthConfig, sweep: SweepConfig) -> Handlers {
+    let keep_done = sweep.keep_done;
     let sweep = Sweep {
         auth,
         key_batch: state.idempotency().sweep_batch,
@@ -84,6 +85,16 @@ pub fn handlers(state: &AppState, auth: AuthConfig, sweep: SweepConfig) -> Handl
             },
         );
     }
+    // The delete job (#833 step 5b): pages committed one by one, the tenant's admission asked
+    // again before each, as the due listing asks it.
+    let admission = state.clone();
+    handlers = handlers
+        .with_bulk(
+            zn_sql::cascade::JOB_KIND,
+            crate::cascade::job::Delete::new(state.clone(), keep_done),
+            state.bulk_pace(),
+        )
+        .with_admission(move |tenant| admitted(&admission, tenant));
     effect_keyed(with_callers(state, handlers), &state.keys())
 }
 
@@ -216,7 +227,7 @@ impl Handler for ModuleSchedule {
 /// it, the database or the logic engine out of reach or out of time, a database fault); anything the
 /// schedule itself got wrong is not (its logic threw or broke the write-set rules, a value, a
 /// constraint or the role's scope refused it).
-fn failure(e: &ApiError) -> Failure {
+pub(crate) fn failure(e: &ApiError) -> Failure {
     use crate::error::code as c;
     let message = match (e.code, e.extra.as_deref()) {
         // The run log names the check and the op, since a job has no body to point into.

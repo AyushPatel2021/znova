@@ -232,6 +232,9 @@ pub async fn install(
 /// The writers of `audit_role` are no other definers here: [`check_audit_role`] judges them
 /// (docs/decisions.md 7.7 "Writer definers").
 ///
+/// The same statement reads the connection's current schema, where the planner creates module
+/// tables: a delete job's edge gate names it, never the search path (#833 step 5b).
+///
 /// # Errors
 /// `ZN-H497` naming the role and the first problem, or the database error of the check.
 pub async fn check_across_role(
@@ -239,13 +242,13 @@ pub async fn check_across_role(
     across_role: &AppRole,
     audit_role: &AppRole,
     newer: bool,
-) -> Result<(), StartError> {
-    let why = match db
-        .across_role(across_role.ident(), audit_role.ident(), newer)
+) -> Result<String, StartError> {
+    let check = db
+        .across_check(across_role.ident(), audit_role.ident(), newer)
         .await
-        .map_err(StartError::Db)?
-    {
-        AcrossRole::Fit => return Ok(()),
+        .map_err(StartError::Db)?;
+    let why = match check.role {
+        AcrossRole::Fit => return Ok(check.schema),
         AcrossRole::Newer(functions) => {
             let count = functions.len();
             for function in &functions {
@@ -256,7 +259,7 @@ pub async fn check_across_role(
                      does not know"
                 );
             }
-            return Ok(());
+            return Ok(check.schema);
         }
         AcrossRole::Missing => {
             "it does not exist; create it NOLOGIN as dev/initdb/01-roles.sql does".to_owned()

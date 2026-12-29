@@ -47,6 +47,7 @@ const READY: &str = "GET /health/ready";
 const UPLOAD: &str = "POST /files";
 const AUDIT_SEARCH: &str = "POST /audit/search";
 const AUDIT_COUNT: &str = "POST /audit/count";
+const JOB: &str = "GET /jobs/{id}";
 
 /// One measured call.
 struct Case {
@@ -756,7 +757,8 @@ fn every_route_has_a_budget() -> Result {
         .chain(health_cases())
         .chain(signed_cases("cookie"))
         .chain(upload_cases())
-        .chain(audit_cases());
+        .chain(audit_cases())
+        .chain(jobs_cases());
     let cases: Vec<Case> = cases.collect();
     if let Some(c) = cases.iter().find(|c| !exercises(c)) {
         let (what, route) = (c.what, c.route);
@@ -769,6 +771,7 @@ fn every_route_has_a_budget() -> Result {
     let auth = listed.len() - records;
     listed.extend(declared(include_str!("../src/lib.rs"), ""));
     listed.extend(declared(include_str!("../src/files.rs"), ""));
+    listed.extend(declared(include_str!("../src/cascade/route.rs"), ""));
     if records < 10 || auth < 3 || listed.len() < records + auth + 2 {
         return Err(format!("the route declarations were not found: {listed:?}").into());
     }
@@ -900,6 +903,11 @@ const CELLS: &[(&str, Cells, &str)] = &[
          + count, capped and more, the page also cut where its bytes pass ZN_ANSWER_BYTES",
     ),
     (AUDIT_COUNT, Cells::At(2), "the count and capped"),
+    (
+        JOB,
+        Cells::At(7),
+        "one job: its kind, state, count and code, and the job ahead's id, state and code",
+    ),
 ];
 
 /// Whether `case` sends what its `route` names: the same method, and a path (under `/api/v1` unless
@@ -2043,4 +2051,42 @@ fn unindexed_group_cases() -> Vec<Case> {
                                  "order": [{ "field": "quoted_on" }], "limit": 5 } }),
         ),
     ]
+}
+
+// ── The jobs route (docs/decisions.md 2.2 "The delete job, part 1", #833 step 5b) ──
+
+/// A job read: one statement outside a transaction whether the job is the caller's, another
+/// user's or missing (`tests/cascade_job.rs` measures each); a malformed id sends nothing.
+fn jobs_cases() -> Vec<Case> {
+    let case = |what, budget, path: &str| Case {
+        what,
+        route: JOB,
+        budget,
+        method: Method::GET,
+        path: api(path),
+        user: ALICE.to_owned(),
+        body: None,
+        want: StatusCode::NOT_FOUND,
+    };
+    vec![
+        case("a missing job", budget(1, 1), "/jobs/987654321"),
+        case("a malformed job id", budget(0, 0), "/jobs/0"),
+    ]
+}
+
+#[test]
+fn the_jobs_route_stays_within_its_budget() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        // The queue, whose rows the read joins for the job ahead.
+        zn_server::migrate::run(
+            s.db.owner_url(),
+            &[zn_jobs::framework_migrations(&common::app_role()?)?],
+        )
+        .await?;
+        // The warm-up: fills the host and time-zone caches.
+        s.get(ACME, ALICE, "contacts:contact", 1).await?;
+        run(&s, &jobs_cases(), false).await?;
+        Ok(())
+    })?
 }
