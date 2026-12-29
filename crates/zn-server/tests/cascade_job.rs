@@ -1291,3 +1291,70 @@ fn jobs_route_no_user_404_sends_nothing() -> Result {
         Ok(())
     })?
 }
+
+// ── the settings the delete job reads (review mr-srv29a) ──
+
+/// [`setup`] with the bulk pace `pace`, set before the worker reads it.
+async fn setup_paced(pace: zn_jobs::Pace) -> Result<(Server, Worker)> {
+    let s = Server::new().await?;
+    s.state.set_bulk_pace(pace);
+    let worker = worker_of(&s, quick()).await?;
+    zn_server::migrate::run(s.db.owner_url(), &[zn_sql::cascade::walk_migrations()?]).await?;
+    s.state.set_cascade_schema("public".to_owned());
+    Ok((s, worker))
+}
+
+/// Pages the delete jobs of `s` ran, every step.
+fn pages(s: &Server) -> u64 {
+    let c = s.state.cascade_jobs().cascade_jobs();
+    c.walk + c.escape + c.fence + c.phase + c.clean
+}
+
+/// `ZN_BULK_PAUSE_MS` (`AppState::bulk_pace`) paces the delete job: at the default 50 ms one pass
+/// runs page after page; at 1,000 ms or more each page gives the job back for the pause, so a
+/// pass runs one page and the job is not due again at once.
+#[test]
+fn the_bulk_pace_setting_paces_the_delete_job() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let (item, _) = item_with_notes(&s, "Lamp", 2).await?;
+        started(&s, &[item], 7).await?;
+        worker.pass(s.acme).await?;
+        assert!(pages(&s) >= 2, "the default pace: {}", pages(&s));
+        let slow = zn_jobs::Pace::new(zn_jobs::Pace::default().run(), Duration::from_secs(1));
+        let (s, worker) = setup_paced(slow).await?;
+        let (item, _) = item_with_notes(&s, "Lamp", 2).await?;
+        let id = started(&s, &[item], 7).await?;
+        worker.pass(s.acme).await?;
+        assert_eq!(
+            pages(&s),
+            1,
+            "a pause of 1 s gives the job back after each page"
+        );
+        let queue = live_row(&s, id).await?.queue_job.ok_or("queue job")?;
+        assert_eq!(job(&s, queue).await?.0, "ready");
+        worker.pass(s.acme).await?;
+        assert_eq!(pages(&s), 1, "not due again before the pause ends");
+        Ok(())
+    })?
+}
+
+/// `ZN_CASCADE_LIVE_JOBS` (`AppState::cascade_live_jobs`) is the number the start counts to: at 2,
+/// two jobs start and the third answers `503 ZN-H528` (at 1, the second does:
+/// `the_live_job_cap_refuses_with_h528`).
+#[test]
+fn the_live_job_cap_follows_its_setting() -> Result {
+    zn_sql::block_on(async {
+        let (s, _worker) = setup().await?;
+        s.state.set_cascade_live_jobs(2);
+        let mut items = Vec::new();
+        for title in ["Lamp", "Desk", "Shelf"] {
+            items.push(item_with_notes(&s, title, 0).await?.0);
+        }
+        started(&s, &items[..1], 7).await?;
+        started(&s, &items[1..2], 7).await?;
+        refused(start(&s, &items[2..], 7).await?, "ZN-H528");
+        assert_eq!(count(&s, "zn_cascade").await?, 2);
+        Ok(())
+    })?
+}

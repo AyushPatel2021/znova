@@ -1489,7 +1489,10 @@ slot back, cut at the lease's deadline;
 ZN-H516), ZN_BULK_PAUSE_MS 50 (0..60000;
 the pause between its pages, holding only
 its writer slot; 1000 or more gives the
-job back for the pause; ZN-H517);
+job back for the pause; ZN-H517; both
+read by the delete job's handler, the one
+bulk kind, registered in `jobs.rs` since
+#833 step 5b-2);
 the framework sweep, decisions 2.3 "The
 session sweep": ZN_JOBS_KEEP_DONE_H 168
 (24..8760; hours a done job is kept),
@@ -1525,8 +1528,11 @@ ZN-H519);
 the live delete jobs of one tenant,
 decisions 2.2 part 3b: ZN_CASCADE_LIVE_JOBS
 16 (1..1000; counted in the start's one
-statement, a start past it writes nothing,
-ZN-H528; out of range ZN-H529);
+statement, a start past it writes no job,
+ZN-H528; out of range ZN-H529; read by
+`zn_server::cascade::start` since #833
+step 5b-2, which no request calls before
+3c's request switch);
 reads, decisions 3 "No data caps":
 ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
 ZN_RELATED_PAGE_MAX 1000,
