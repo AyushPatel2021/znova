@@ -2019,6 +2019,11 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    suspended tenants keep it (next firing, `missed`); four paths still leave rows overdue: a tenant at
    its share is never ticked; a failed tick; a cron with no next firing, or a schedule the worker does
    not know; more than `scan` rows due at once.
+   Ids generated always (#754, decisions 7.1 "Record ids are the framework's" and 5 "Ids generated always"):
+   PR A made every identity column `GENERATED ALWAYS` bounded at 2^53-1, the framework tables by
+   `sql-0021-ids-always` and every installed model table by the next plan (the release column `ids_always`, `install-0010-ids`), all
+   but `zn_job` and `zn_cascade` (proofs: zn-sql, zn-install and zn-server `tests/ids.rs`); PR B
+   (`sql-0022-ids-always-jobs`) flips those two once PR A is the release before.
 
 ## Background 11: Data is never capped (rule 18)
 

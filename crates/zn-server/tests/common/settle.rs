@@ -153,7 +153,7 @@ pub async fn order_with_lines(
     let a = s.acme.0;
     s.owner(&format!(
         "INSERT INTO sales_order (tenant_id, id, number, customer, currency, salesperson, state,
-           total, terms) VALUES ({a}, {id}, 'S{id}', {customer}, 1, 1, 'draft', 0, '{terms}');
+           total, terms) OVERRIDING SYSTEM VALUE VALUES ({a}, {id}, 'S{id}', {customer}, 1, 1, 'draft', 0, '{terms}');
          INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount,
            echo) SELECT {a}, {id}, '{description}', 1, 0, 0, '{terms}'
            FROM generate_series(1, {lines});"

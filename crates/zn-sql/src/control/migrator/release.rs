@@ -16,8 +16,8 @@
 use super::{Migrator, stmt};
 use crate::db::{execute, run};
 use crate::ddl::{
-    self, Check, ColumnType, CreateControlTable, DdlOp, DefaultExpr, Identity, NamedCheck,
-    PrimaryKey, SqlText, TableColumn,
+    self, Check, ColumnType, CreateControlTable, DdlOp, DefaultExpr, Generated, Identity,
+    NamedCheck, PrimaryKey, SqlText, TableColumn,
 };
 use crate::error::DbError;
 use crate::ident::{Ident, IdentError};
@@ -30,11 +30,12 @@ pub const FLAG_TABLE: &str = "zn_flag";
 /// The flag of a dev database.
 pub const DEV: &str = "dev";
 
-const LATEST: &str = "SELECT \"id\", \"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\" \
+const LATEST: &str = "SELECT \"id\", \"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\", \
+     \"ids_always\" \
      FROM \"zn_schema_release\" ORDER BY \"id\" DESC LIMIT $1::int8";
 const INSERT: &str = "INSERT INTO \"zn_schema_release\" \
-     (\"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\") \
-     VALUES ($1::text, $2::text, $3::jsonb, true) RETURNING \"id\"";
+     (\"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\", \"ids_always\") \
+     VALUES ($1::text, $2::text, $3::jsonb, true, true) RETURNING \"id\"";
 const SET_PHASE: &str =
     "UPDATE \"zn_schema_release\" SET \"phase\" = $2::text WHERE \"id\" = $1::int8";
 const HAS_FLAG: &str = "SELECT EXISTS (SELECT 1 FROM \"zn_flag\" WHERE \"name\" = $1::text)";
@@ -87,6 +88,11 @@ pub struct Release {
     /// inserts leave). A column, not a key of `state`, so an older framework still reads the state
     /// (`install-0008-numbered`).
     pub numbered_indexes: bool,
+    /// Recorded by a framework whose module tables' ids are generated always (docs/decisions.md 5
+    /// "Ids generated always", #754): `true` for every release this crate records, `false` for one
+    /// an older framework recorded (the column's default). A column, not a key of `state`, so the
+    /// release before still reads the state (`install-0010-ids`).
+    pub ids_always: bool,
 }
 
 /// The ops creating `zn_schema_release` and `zn_flag`, owner only. The install executor's framework
@@ -120,6 +126,7 @@ pub fn release_tables() -> Result<Vec<DdlOp>, IdentError> {
                 column: id("id")?,
                 sequence: id("zn_schema_release__id__seq")?,
                 start: 1,
+                generated: Generated::Always,
             }),
             column("phase", ColumnType::Text, None)?,
             column("plan_sha256", ColumnType::Text, None)?,
@@ -248,8 +255,11 @@ impl Migrator {
     }
 }
 
-/// A release of its row's `id`, `phase`, `plan_sha256`, `state` and `numbered_indexes` (also read
-/// beside the relaxed mark, `relaxed.rs`).
+/// The columns of a release row, as [`release_of`] reads them.
+pub(super) const RELEASE_COLUMNS: usize = 6;
+
+/// A release of its row's `id`, `phase`, `plan_sha256`, `state`, `numbered_indexes` and
+/// `ids_always` (also read beside the relaxed mark, `relaxed.rs`).
 pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
     match row {
         [
@@ -258,6 +268,7 @@ pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
             Some(Value::Text(sha)),
             Some(Value::Json(state)),
             Some(Value::Bool(numbered)),
+            Some(Value::Bool(ids)),
         ] => Ok(Release {
             id: *id,
             phase: ReleasePhase::parse(phase)
@@ -265,6 +276,7 @@ pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
             plan_sha256: sha.clone(),
             state: state.clone(),
             numbered_indexes: *numbered,
+            ids_always: *ids,
         }),
         _ => Err(DbError::Decode(
             "a release row has another shape".to_owned(),
@@ -288,7 +300,7 @@ impl Migrator {
     ) -> Result<(Vec<Release>, bool, bool), DbError> {
         let sql = format!(
             "SELECT \"r\".\"id\", \"r\".\"phase\", \"r\".\"plan_sha256\", \"r\".\"state\", \
-             \"r\".\"numbered_indexes\", {}, {} \
+             \"r\".\"numbered_indexes\", \"r\".\"ids_always\", {}, {} \
              FROM (SELECT 1) AS \"one\" LEFT JOIN LATERAL ({LATEST}) AS \"r\" ON true \
              ORDER BY \"r\".\"id\" DESC",
             super::instances::holds_lock(2),
@@ -304,7 +316,7 @@ impl Migrator {
         let mut releases = Vec::with_capacity(rows.len());
         for row in rows {
             let Some((release, [Some(Value::Bool(h)), Some(Value::Bool(d))])) =
-                row.split_at_checked(5)
+                row.split_at_checked(RELEASE_COLUMNS)
             else {
                 return Err(DbError::Decode(
                     "a release row beside the lock has another shape".to_owned(),
@@ -411,6 +423,30 @@ pub fn release_sync_column() -> Result<Vec<DdlOp>, IdentError> {
             ty: ColumnType::Text,
             not_null: false,
             default: None,
+        },
+    }])
+}
+
+// ── which framework's ids a release made | docs/decisions.md 5 "Ids generated always", #754 ──
+
+/// The column [`Release::ids_always`] reads.
+pub const IDS_COLUMN: &str = "ids_always";
+
+/// The op adding [`IDS_COLUMN`] to `zn_schema_release`: `boolean NOT NULL DEFAULT false`, a constant
+/// default, so the add is metadata only (no rewrite) and every release recorded before it reads as
+/// one whose module ids were made by default. The install executor's framework migration list
+/// holds it (`install-0010-ids`).
+///
+/// # Errors
+/// Never in practice: the names are fixed and valid.
+pub fn release_ids_column() -> Result<Vec<DdlOp>, IdentError> {
+    Ok(vec![DdlOp::AddColumn {
+        table: Ident::new(RELEASE_TABLE)?,
+        column: ddl::Column {
+            name: Ident::new(IDS_COLUMN)?,
+            ty: ColumnType::Boolean,
+            not_null: true,
+            default: Some(DefaultExpr::Value(ddl::Literal::Bool(false))),
         },
     }])
 }

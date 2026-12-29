@@ -2,7 +2,9 @@
 //! data-modifying parts, every write hanging on one gate, the release's expected foreign keys
 //! ([`super::Reach`]). Behind a passing gate it draws both ids (`nextval` of the job's and the
 //! queue's identity sequences, never `currval`, whose value a pooled session may hold from an older
-//! job), inserts the job `walking` at its first cursor, its roots' work rows at round 0 and its
+//! job), inserts the job `walking` at its first cursor (both ids from the tables' own counters,
+//! inserted `OVERRIDING SYSTEM VALUE`: the only framework writer of an id, docs/decisions.md 7.1
+//! "Record ids are the framework's"), its roots' work rows at round 0 and its
 //! queue job (kind [`super::JOB_KIND`], run as the framework, keyed `cascade:<id>`, payload
 //! `{"job": <id>}`) with the queue's own column list ([`crate::queue::ENQUEUE_COLUMNS`]). Behind a
 //! failing one it starts no job. A second gate bounds the tenant's live delete jobs
@@ -175,12 +177,12 @@ fn start_statement(
          n AS MATERIALIZED (SELECT nextval('\"zn_cascade__id__seq\"'::regclass) AS j, \
          nextval('\"zn_job__id__seq\"'::regclass) AS q FROM g WHERE g.ok AND g.room), \
          j AS (INSERT INTO zn_cascade (tenant_id, id, model, starter, state, edges, cursor, queue_job) \
-         SELECT $1::int8, n.j, $2::text, $3::int8, 'walking', decode($4::text, 'hex'), $5::jsonb, n.q \
+         OVERRIDING SYSTEM VALUE SELECT $1::int8, n.j, $2::text, $3::int8, 'walking', decode($4::text, 'hex'), $5::jsonb, n.q \
          FROM n RETURNING id), \
          w AS (INSERT INTO zn_cascade_work (tenant_id, model, id, job, round) \
          SELECT $1::int8, $2::text, r.id, n.j, 0 FROM n \
          CROSS JOIN (SELECT jsonb_array_elements_text($6::jsonb)::int8 AS id) AS r RETURNING 1), \
-         q AS (INSERT INTO \"zn_job\" (\"id\", {columns}) \
+         q AS (INSERT INTO \"zn_job\" (\"id\", {columns}) OVERRIDING SYSTEM VALUE \
          SELECT n.q, $1::int8, $7::text, jsonb_build_object('job', n.j), NULL::int8, NULL::text, \
          $8::int8, now(), 'cascade:' || n.j::text FROM n RETURNING 1) \
          SELECT (SELECT j.id FROM j), (SELECT count(*) FROM w), (SELECT count(*) FROM q), \

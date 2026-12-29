@@ -1085,9 +1085,9 @@ fn h446_schedule_page_waits() -> Result {
 async fn product_lines(s: &Server) -> Result {
     let a = s.acme.0;
     s.owner(&format!(
-        "INSERT INTO sales_product (tenant_id, id, name) VALUES ({a}, 1, 'P1');
+        "INSERT INTO sales_product (tenant_id, id, name) OVERRIDING SYSTEM VALUE VALUES ({a}, 1, 'P1');
          INSERT INTO sales_order (tenant_id, id, number, customer, currency, salesperson, state,
-           total, terms) VALUES ({a}, 1, 'S1', 1, 1, 1, 'draft', 15, 'old');
+           total, terms) OVERRIDING SYSTEM VALUE VALUES ({a}, 1, 'S1', 1, 1, 1, 'draft', 15, 'old');
          INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount,
            echo, product)
            VALUES ({a}, 1, 'A', 1, 5, 5, 'old', 1), ({a}, 1, 'B', 1, 10, 10, 'old', NULL);"
@@ -1537,7 +1537,7 @@ async fn crewed() -> Result<Server> {
     let a = s.acme.0;
     s.owner(&format!(
         "SELECT set_config('zn.tenant_id', '{a}', false);
-         INSERT INTO contacts_contact (tenant_id, id, name, owner, parent)
+         INSERT INTO contacts_contact (tenant_id, id, name, owner, parent) OVERRIDING SYSTEM VALUE
            VALUES ({a}, 101, 'First', 1, 1), ({a}, 102, 'Second', 1, 1);"
     ))
     .await?;

@@ -47,6 +47,7 @@ fn ops(app: &AppRole) -> Vec<DdlOp> {
                     column: id("id"),
                     sequence: id("zn_probe__id__seq"),
                     start: 1,
+                    generated: zn_sql::ddl::Generated::Always,
                 }),
                 plain("name", ColumnType::Text, false),
             ],

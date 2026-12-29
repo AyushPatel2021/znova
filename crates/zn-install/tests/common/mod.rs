@@ -472,7 +472,7 @@ pub async fn register(owner: &zn_sql::admin::Admin, tenants: &[TenantId]) -> Res
         .collect();
     owner
         .script(&format!(
-            "INSERT INTO zn_tenant (id, name) VALUES {} ON CONFLICT (id) DO NOTHING; \
+            "INSERT INTO zn_tenant (id, name) OVERRIDING SYSTEM VALUE VALUES {} ON CONFLICT (id) DO NOTHING; \
              SELECT setval(pg_get_serial_sequence('zn_tenant', 'id'), \
              (SELECT max(id) FROM zn_tenant))",
             values.join(", ")

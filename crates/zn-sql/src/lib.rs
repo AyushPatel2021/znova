@@ -82,3 +82,5 @@ pub mod cascade;
 pub mod money;
 // Appended: bulk inserts of one page, one statement at any size (docs/decisions.md 7.26 part 6).
 pub mod bulk;
+// Appended: framework ids generated always (docs/decisions.md 7.1 "Record ids are the framework's").
+pub mod ids;

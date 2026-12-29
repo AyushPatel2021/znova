@@ -271,7 +271,7 @@ fn a_hidden_set_null_hop_without_an_own_column_read_keeps_its_row() -> Result {
         // Head office 101 with branch 102 (`parent`, set null); a job deletes the head office.
         s.owner(&format!(
             "SELECT set_config('zn.tenant_id', '{a}', false);
-             INSERT INTO contacts_contact (tenant_id, id, name, owner)
+             INSERT INTO contacts_contact (tenant_id, id, name, owner) OVERRIDING SYSTEM VALUE
                VALUES ({a}, 101, 'Head', 1), ({a}, 102, 'Branch', 1);
              UPDATE contacts_contact SET parent = 101 WHERE tenant_id = {a} AND id = 102;"
         ))
@@ -378,8 +378,8 @@ fn a_hiding_load_at_the_widest_model_stays_in_its_statements() -> Result {
         s.owner(&format!(
             "SELECT set_config('zn.tenant_id', '{a}', false);
              INSERT INTO sales_order (tenant_id, id, number, customer, currency, salesperson, state,
-               total) VALUES ({a}, 1, 'S1', 1, 1, 1, 'draft', 0), ({a}, 2, 'S2', 1, 1, 1, 'draft', 0);
-             INSERT INTO sales_wide (tenant_id, id, name, {}) VALUES {}, {};",
+               total) OVERRIDING SYSTEM VALUE VALUES ({a}, 1, 'S1', 1, 1, 1, 'draft', 0), ({a}, 2, 'S2', 1, 1, 1, 'draft', 0);
+             INSERT INTO sales_wide (tenant_id, id, name, {}) OVERRIDING SYSTEM VALUE VALUES {}, {};",
             refs.join(", "),
             row(1, 1),
             row(2, 2)

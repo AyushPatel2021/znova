@@ -234,7 +234,7 @@ detail" (read the matching bullet before changing a gate or when one fails).
   passed, and every `spec/*.schema.json` has a byte-identical copy in `packages/sdk/schema/`, which holds nothing else
   (the schemas the SDK ships, #340). Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`,
   `UNRAISED_ALLOWED`, `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`, `CLOCK_BOUND_ALLOWED`, `PASSWORD_ALLOWED`,
-  `DECIMAL_CONTEXT_ALLOWED`, `VUE_IMPORT_ALLOWED`, `TEST_OUTPUT_ALLOWED`)
+  `DECIMAL_CONTEXT_ALLOWED`, `VUE_IMPORT_ALLOWED`, `TEST_OUTPUT_ALLOWED`, `OVERRIDING_ALLOWED`)
   entry needs its reason, and a stale entry fails. Also: build scripts only from an allowlist (a workspace crate with
   one in `BUILD_SCRIPT_ALLOWED` and in `deny.toml`'s `[bans.build] allow-build-scripts`, whose every name is in
   `Cargo.lock`), rule 5 (no non-test framework code under `crates/` or `packages/sdk/src` reads or imports a path into
@@ -242,6 +242,9 @@ detail" (read the matching bullet before changing a gate or when one fails).
   one `pnpm test` runs, and every module lib file, logic file and model file with functions has its test beside it.
   Vue (`vue`, `vue/*`, `@vue/*`) is imported only by the files of `VUE_IMPORT_ALLOWED` (today the view parser's
   wrapper, `packages/sdk/src/view-parse.ts`; decisions 4.2 part 11.1).
+  Outside tests, `OVERRIDING SYSTEM VALUE` only in the files of `OVERRIDING_ALLOWED` (zn-sql's two cascade files),
+  and `OVERRIDING USER VALUE` or a `COPY ... FROM` STDIN, PROGRAM or file nowhere: every identity is generated always
+  (#754).
   No `*.test.ts` assigns to a `write`, `_write` or `_writev` member or redefines or mocks `stdout` or `stderr`: it
   would swallow the test runner's own reports (#756); CI also fails a test file whose JUnit report holds another
   count of top-level tests than it declares (`tools/test_timings.py --counts`; a `// tests: N` line states it).

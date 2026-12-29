@@ -539,7 +539,7 @@ fn the_schema_check_counts_unsynced_tenants_up_to_its_cap() -> Result {
         // Fill up to exactly the cap with tenants that never finished a run.
         let add = |from: i64, to: i64| {
             format!(
-                "INSERT INTO zn_tenant (id, name) SELECT g, 'unsynced ' || g \
+                "INSERT INTO zn_tenant (id, name) OVERRIDING SYSTEM VALUE SELECT g, 'unsynced ' || g \
                  FROM generate_series({from}, {to}) AS g"
             )
         };
@@ -1862,6 +1862,7 @@ fn newer_schema(app_role: &AppRole, control_role: &AppRole) -> Result<String> {
             column: Ident::new("n")?,
             sequence: Ident::new("zn_t_newer__n__seq")?,
             start: 1,
+            generated: zn_sql::ddl::Generated::Always,
         }));
     table.control_role = Some(control_role.clone());
     // A definer this binary names, rendered, then given a name it does not know.

@@ -162,6 +162,7 @@ pub async fn install_all(owner: &Admin, manifests: &[Manifest]) -> Result {
         path_indexes: Some(&std::collections::BTreeSet::new()),
         older_files: false,
         numbered_held: true,
+        ids: zn_schema::Ids::Held,
     })?;
     owner
         .script(&set_lock_timeout(plan.lock_timeout_ms))
