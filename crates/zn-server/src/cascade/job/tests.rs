@@ -6,8 +6,8 @@ use zn_sql::Ident;
 use zn_sql::cascade::{After, Walk, WalkEdge, Walked};
 
 use super::{
-    BEHIND_WAIT, Counters, FENCE_FAST, LONGEST_WAIT, behind_wait, fence_poll, longest_wait,
-    walk_from, walk_next, walked_to,
+    BEHIND_WAIT, Counters, FENCE_FAST, LONGEST_WAIT, behind_wait, fence_poll, left_after,
+    longest_wait, walk_from, walk_next, walked_to,
 };
 
 fn ident(name: &str) -> Ident {
@@ -98,6 +98,7 @@ fn walked(ended: bool, keyset: Option<After>) -> Walked {
         ended,
         at: keyset,
         written: true,
+        sources: 3,
     }
 }
 
@@ -168,4 +169,41 @@ fn the_counts_read_back_as_stats() {
         (3, 2, 1, 0)
     );
     assert!((s.fence_wait - 1.5).abs() < 1e-9);
+}
+
+#[test]
+fn a_statement_that_did_not_end_its_edge_ends_the_page() {
+    // It read `left` children...
+    let full_children = Walked {
+        hits: 4,
+        sources: 2,
+        ..walked(false, Some(After { src: 2, child: 9 }))
+    };
+    assert_eq!(left_after(4, &full_children), 0);
+    // ...or `left` sources, of which only some had children.
+    let full_sources = Walked {
+        hits: 1,
+        sources: 4,
+        ..walked(
+            false,
+            Some(After {
+                src: 4,
+                child: i64::MAX,
+            }),
+        )
+    };
+    assert_eq!(left_after(4, &full_sources), 0);
+    // One that ended its edge leaves the page what the larger of both left.
+    let ended = Walked {
+        hits: 1,
+        sources: 3,
+        ..walked(true, None)
+    };
+    assert_eq!(left_after(10, &ended), 7);
+    let ended = Walked {
+        hits: 5,
+        sources: 2,
+        ..walked(true, None)
+    };
+    assert_eq!(left_after(10, &ended), 5);
 }

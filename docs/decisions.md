@@ -1285,7 +1285,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       return a new generation, past it the recount cursor); the walk's page per edge (the sources of one level of
       one model from the round index, each source's children by the foreign key's index, `LIMIT` the rows left in
       the page, the rows inserted at their round or a joiner's round moved up, never a root's, the cursor patched
-      in place in the same statement); the re-walk's escapee page (the job's rows of an older round of the
+      in place in the same statement; it answers the sources it read beside the children, so the handler counts
+      both against its page, #935); the re-walk's escapee page (the job's rows of an older round of the
       generation, deleted in pages over the round index, the cursor's count patched); the fence's start
       (`fence_xid` the page transaction's own id, only from `walking`: every transaction that held an id
       before it holds a smaller one; not the snapshot's `xmax`, the last completed id plus one, which a running
@@ -1356,6 +1357,56 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       no clean-up. The lock waits a purge in flight out (under the transaction's lock timeout) and a row deleted
       meanwhile is not returned, so the job is enqueued anew. Only a purge or an operator's requeue touches a dead
       queue row, and neither locks a delete job's row, so the order (job rows, then queue rows) never deadlocks.
+    - *Dead queue jobs of refused and finished jobs, and the sweep* (2026-12-29 area review, #934 and #936, lead
+      under autopilot). Only a later start or phase move of the same tenant looked at a dead queue job again, and
+      only before the point of no return: a dead job in `checking` held the install's data half and the H446
+      gate until then, and a refused job whose queue job died during its clean-up (or a breaker-refused one
+      whose queue job was dead) kept its work rows, so its records stayed frozen for good. The hourly sweep gains
+      a fifth part, `cascade` (`zn_jobs::SWEEP_CASCADE`, last; `Tx::cascade_revisit`, one statement): the dead
+      refusal's parts (`dead_refusal`, as the phase move and the start send them), then the revival of ended
+      jobs' dead queue jobs. `e` locks the tenant's dead delete-job queue rows (over `zn_job__dead_kind__ix
+      (tenant_id, kind, id) WHERE state = 'dead'`, in id order, at most the lock cap, `FOR UPDATE OF g SKIP
+      LOCKED`, so it never waits) not yet marked abandoned whose job (the payload's `job`, read only when it is
+      a whole number, so a malformed payload is never cast) is `refused` or `done` (`ENDED`) and still points
+      at them; `eq` makes `ready` those under the cap with their attempts restarted, and `ea` marks the others
+      abandoned. A revival is bounded with a backoff (rv948, rule 18): one revived `n` times (the payload's
+      `revivals`, counted by `eq`; no cursor or column change, no migration) is revived again only once it has
+      been dead for the sweep's period (`zn_jobs::SWEEP_PERIOD`, an hour) times 2^n, and at most
+      `ZN_CASCADE_REVIVALS` times (3, 0 to 10, else `ZN-H530`; also `ZN-H530` at start when the last backoff,
+      the period times 2^(cap - 1), is not below `ZN_JOBS_KEEP_DEAD_H`, since the purge would delete the row
+      before that revival: at the 24 h minimum retention the cap is at most 5); past the cap it stays dead with `"abandoned":
+      true`, counted once (`zn_cascade_requeued_total{reason="abandoned"}`), and ages out with the dead
+      retention like any dead row. The operator's path is the existing `zn jobs requeue --id N` (or `--kind
+      zn.cascade.delete`), which needs no change; the sweep never revives that row again. The revivals never
+      read as full: the revisit is hourly and idempotent, so only the refusal (`d` at the lock cap) chains a
+      follow-up, and a full page of revivals waits for the next hour instead of chaining sweeps at worker speed.
+      The revivals live only in the sweep: the phase move and the start send the dead refusal alone, so a
+      revival's backoff is counted in sweep periods and never runs at request speed. The jobs `e` reads are
+      disjoint from `d`'s and their rows are not written, so the lock order holds; a refused job keeps its
+      cursor and code, so its clean-up resumes where it stood. Bound: the tenant's dead delete-job queue rows, a
+      dead-letter list purged after `ZN_JOBS_KEEP_DEAD_H`. No index or migration. The part runs per tenant from
+      each tenant's own schedule, under its fair share, never O(tenants) per request and no new cross-tenant
+      function (7.1 unchanged). Not the install's breaker (it runs only during installs, and an
+      edit in `zn-install/src` moves every tenant's sync key) and not the jobs poll (a dead job is never due,
+      and the due listing must not grow a per-tenant probe). Accepted: a refused or done job whose queue row
+      was purged is not found from the queue side (the hourly part requeues a dead row long before its purge,
+      24 h at least, and nothing in production runs delete jobs yet); a dead job in `checking` may hold the
+      install's data half for up to about an hour (or until the next start or phase move of its tenant), so a
+      deploy in that window may answer `ZN-M096` once. Jobs past the point of no return keep their dead queue
+      row (an operator's requeue resumes them). The counts: `keep_dead([refused, requeued, resumed,
+      abandoned])`, settled on `COMMIT` as before, read as `zn_cascade_requeued_total{reason}`. From the same review (#936): a held queue
+      row resumes, so `LIVE_QUEUE` holds `held` too (every queue state but `done` and `dead`, tied by a unit test
+      to `zn_sql::queue::STATES`); the breaker's `REFUSE` and the adoption clear `ahead` as the dead refusal does
+      (the breaker's change is no target data, so `SYNC_VERSION` stays: a re-run of a tenant's data half could not
+      change a job refused before, and a job refused later gets the new write anyway); the phase holder rule is
+      one copy (`cascade::job::in_phase` and `fencing_before`, with `PAST`), read by the phase move and the jobs
+      route, and the route reads a dead holder as refused by the next move, so it keeps answering `{"retrying":
+      true}`: the waiter's next move, 5 to 10 s later, refuses that holder and goes on (the move waits behind a
+      dead holder only while another transaction locks it or past the lock cap, which ends with that transaction
+      or the next move); the start's live count is another rule (live jobs, not the phase) and keeps its own
+      filter; `a` is materialized and `nq` carries every `d` row (a new queue id drawn only for a lost one) over
+      one join instead of an anti-join per row: the review of 2026-12-29a measured 605-794 ms down to 91-129 ms at
+      999 purged rows and 51-71 ms down to 20-36 ms at 999 older `fencing` jobs.
     - *Live delete jobs per tenant* (`ZN_CASCADE_LIVE_JOBS`, 16, 1 to 1,000, else `ZN-H529`; `Start::live`).
       The start's one statement counts the tenant's live jobs over `zn_cascade__live__ix` (at most the cap plus
       the lock cap of entries: the dead jobs it refuses are read, then left out) beside its edge gate; at the cap
@@ -1411,10 +1462,11 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       server's admission check (`with_admission`, the due listing's: a held or suspended tenant writes no page
       more). Every page reads the job first (one statement), then one step: edges another release wrote are
       adopted (+1 statement; Postgres holding other keys than this release expects waits 5 to 10 s, counted, and
-      logged once a job); `walking` walks one statement per walk edge until the page stamped the lock cap of
-      rows or its level ended (a page ends at each level); a level whose level before stamped nothing ends the
-      generation: the first fences, a later one lets its escapees go in pages, then fences again when it found
-      new members, else waits for the phase move; a fence not passed polls at the runner's pause for its first
+      logged once a job); `walking` walks one statement per walk edge until the page read the lock cap of
+      sources or children or its level ended (a page ends at each level); a level whose level before stamped
+      nothing ends the generation: while the job's last fence has not passed it is a first generation and
+      fences, after a passed fence it lets its escapees go in pages, then fences again when it found new
+      members, else waits for the phase move; a fence not passed polls at the runner's pause for its first
       second, then waits as long as it has waited (to 60 s, jittered; the job holds no transaction while it
       waits); once passed, the next generation walks from the roots in the same page; the phase move sends
       `Tx::phase_entry`, then `Tx::cascade_phase` (the install holding the tenant's phase rolls the page back
@@ -1422,9 +1474,33 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       60 s at a time, jittered (D13: steps 6 and 7 are not built); a refused (or done) job clears its work rows,
       then its values, in pages of the lock cap, is kept `ZN_JOBS_KEEP_DONE_H` after its last change (waits of at
       most `zn_jobs::MAX_LATER`, chained), then its row goes and its queue job is done. A database failure is
-      judged as a plain job page's (`jobs::failure`). Statements per page: 1 job read plus the step's (a walk
-      page 1 + e, e the edges it reaches, usually 1; a fence poll 1; a phase move 3; a clean-up page 2, or 3
-      when rows were left after a forget); per record 0.
+      judged as a plain job page's (`jobs::failure`). Statements per page, the job read included (e the walk
+      edges the root model reaches, usually 1): a walk page 1 + e; a generation's end 2 (the fence) or 3 (an
+      escapee page, then the move or the fence again); a fence poll 1; a passed fence's page 1 + e (3 with no
+      edges: the escapee page and the move); a phase move 3; a clean-up page 2, or 3 after a forget found rows
+      left; per record 0.
+    - *The first generation and the page bound* (2026-12-29 area review, #933 and #935, lead under autopilot).
+      The first generation was read as `s0 <= 1`, but a job's `round` rises only when its walk stamps a row, so a
+      job whose first walk stamps nothing (a childless root, a root model with no walk edges) walked from round 1
+      after every passed fence and fenced again for ever (with no edges FENCE matched nothing, a hot no-op every
+      page). Now a generation is a first one while the job's last fence has not passed: `!row.fenced`, the job
+      read's `coalesce(pg_snapshot_xmin(...) >= fence_xid, false)`, false with no fence yet or while one is
+      open, and true for good once it passed. It also covers an adoption that sets `walking` while the fence is
+      still open: the re-walk ends with that fence open and fences again (a writer that began before the walk may
+      still add a child), where the old rule moved it to `checking`. Chosen over a cursor flag (the strict
+      cursor decoder would change the contract of every stored cursor, and the row already says it), over
+      `fence_xid IS NULL` (wrong for the adoption) and over `walk_from(max(round, 1) + 1)` (the same as before for
+      the adoption); no migration, no cursor change. A `None` from FENCE and an escape move that changes nothing
+      are `Failure::Never` with the job's id (unreachable now: the page holds the row and every caller is in a
+      walking page; never again a silent no-op). A job `fencing` with an escapee cursor (a passed fence's page
+      with no edges, cut after the lock cap of escapees) resumes its escapee pages. The page bound: `left` went
+      down only by the children found, so childless sources cost nothing and once an earlier edge left 1 row the
+      page sent one statement per childless source (100k sources, 100k statements in one transaction holding the
+      job row and an xid). The walk returns its sources too and the page takes `left - max(children, sources)`:
+      a statement that did not end its edge read `left` of one or the other, so it ends the page, and every
+      other statement ends its edge, so a walk page sends at most e statements plus the job read and reads at
+      most the lock cap each of sources and children. Chosen over "end the page after a statement whose edge
+      did not end", which still lets each of the e statements read a full cap of sources.
     - *The jobs route* (`route.rs`, section 3): `GET /api/v1/jobs/{id}`, class `read`, one statement outside a
       transaction (`Db::cascade_status`: the tenant set in the statement, the read fenced after it, on the range
       lane under the tenant's share; the transaction form, `Tx::cascade_status`, would cost a `BEGIN` and a
@@ -1439,7 +1515,13 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       `zn_cascade_fence_wait_seconds_total` (summed; a counter, as the series registry has no histogram for
       it), `zn_cascade_adoptions_total`, `zn_cascade_wrong_release_total`,
       `zn_cascade_phase_waits_total{reason}` (install, ahead), `zn_cascade_jobs_total{outcome="refused_cleared"}`.
-      Counted as pages run (a page rolled back included); no tenant label.
+      Counted as pages run (a page rolled back included); no tenant label. Reason `install` counts every busy
+      phase key of the tenant: the install's data half, or another delete job's phase move of the same tenant at
+      that moment (both raise the same verdict; telling them apart would cost a statement, #936).
+      `zn_cascade_requeued_total{reason}` (`metrics::CascadeRefusals`, beside the refusals, every pool summed,
+      counted on commit): `refused`, the queue jobs of jobs refused for a dead queue job, made ready or enqueued
+      anew; `cleanup`, a refused or finished job's dead queue job the sweep made ready again; `abandoned`, one
+      past `ZN_CASCADE_REVIVALS` revivals left dead, counted once (#934).
     - *Budgets* (rule 17): the route 1 statement (`tests/roundtrips.rs`, a missing job; a malformed id 0); the
       start 2 statements in one round trip (`tests/cascade_job.rs`).
     - *Tests:* `tests/cascade_job.rs` (a job walked over its reach to `checking` with the notes restamped by the
@@ -1457,8 +1539,14 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       start holding the fence, the job holding no transaction between pages, then the re-walk joining the note
       it moved in (frozen) and letting go the one it moved out (writable again), counted; a page running as
       the application role; a canary title and note text in no log line at debug, route answer or error
-      through every step, the happy path asserted beside it); unit tests beside `edges.rs`, `route.rs` and
-      `job.rs`.
+      through every step, the happy path asserted beside it; a childless root and a root model with no walk
+      edges reaching `checking`; a job adopted while its fence is open fencing again until the writer commits; a
+      `fencing` job resuming its escapee pages; one walk statement a page behind three lock caps of childless
+      sources, every walk page `{statements: 2, round_trips: 2}`, killed by counting children alone; the dead
+      job in `checking` buried after the second start, refused by its phase move, its records writable again;
+      the sweep resuming a breaker-refused job's dead queue job to its clean-up's end, refusing a dead job in
+      `checking`, and leaving a `blocked` one; a fence start on a job no longer `walking` failing `Never`; the edge
+      and contract locks released and awaited before the next start or move, never only dropped, #946); unit tests beside `edges.rs`, `route.rs` and `job.rs`.
   - *Removing users* (part 3b step 3, 2026-12-28, lead under autopilot). A delete job's pages remove a page of
     principal records at a time, so the credentials go the same way: `zn_auth::credential::remove_users(tx,
     users)` deletes the credentials of every user given in one statement (`zn_sql::query::DeleteKeyed`,
@@ -2605,11 +2693,17 @@ only wake a worker sooner.
   so the other parts wait for the chain to end; their rows are inert meanwhile. The sessions and failures
   parts have no index for their filter yet and read the tenant's primary key range on each page (#578).
   A follow-up of the earlier form (`{"keys": true}`) still queued after an upgrade runs the keys
-  part alone; part names a release does not know are skipped. Statements of one sweep job (rule 17,
+  part alone; part names a release does not know are skipped. A fifth part, `cascade` (2026-12-29, #934;
+  2.2 "Dead queue jobs of refused and finished jobs, and the sweep"), revisits the tenant's delete jobs whose
+  queue job is dead in one statement (`Tx::cascade_revisit`, at most the lock cap each of refused jobs and
+  resumed queue jobs, the revivals under a doubling backoff and `ZN_CASCADE_REVIVALS`; full only when the refusal
+  read the cap, so revivals never chain follow-ups), after the purge part: a dead row is revisited hourly,
+  long before `ZN_JOBS_KEEP_DEAD_H` (24 h at least) purges it. Statements of one sweep job (rule 17,
   `crates/zn-server/tests/jobs.rs`): sessions and failures a select and, when it found rows, a delete each,
-  the purge one, the keys one, the follow-up one when a page was full: 4 with nothing to sweep, 7 with
-  every page full. A whole job, opening and completion included, is 8 statements in 6 round trips with
-  nothing to sweep, 11 in 9 with the sessions, failures and jobs full, and 9 in 7 for that follow-up. The settings are checked by the server at start (`ZN-H430`) and by the worker
+  the purge one, the keys one, the revisit one, the follow-up one when a page was full: 5 with nothing to
+  sweep, 8 with every page but the keys' and the revisit's full. A whole job, opening and completion included,
+  is 9 statements in 7 round trips with nothing to sweep, 12 in 10 with the sessions, failures and jobs full,
+  and 9 in 7 for that follow-up (it names only the full parts); the revisit's one statement is the rise. The settings are checked by the server at start (`ZN-H430`) and by the worker
   (`ZN-J721`), each tested at its limits and one past them.
 - **Role runs in the server** (2026-11-24): a schedule job is refused (`dead`) unless it runs as its
   schedule's declared role; the server builds its caller with `Caller::role` on `Ctx::role_run` (no
@@ -11725,8 +11819,9 @@ election (nothing stored).
   `sql-0019-role-rights` for the framework right grants (#822). `sql-0020-behind-tenants` is taken by #849, and
   `sql-0021-id-range` and `sql-0022-id-range-validate` are held for #754 (identity column checks).
   `sql-0023-cascade-walk` is taken by #833 step 5a, `sql-0024` is held for SQ3's period index (#454),
-  `sql-0025-usage` for the usage tables (UM0, #510) and `sql-0014` and `sql-0015` stay held for #749, so the next
-  free one is `sql-0026`. A pull request
+  `sql-0025-usage` for the usage tables (UM0, #510) and `sql-0014` and `sql-0015` stay held for #749,
+  `sql-0026-words` is held for SE1b (#906) and `sql-0027-ai-provider` for AI1b (#437), so the next free one is
+  `sql-0028`. A pull request
   that needs a zn-sql id before those land takes the next free one after the highest reserved here, and a
   reservation is removed in the change that builds it. Grep `sql-00` in `crates/` and this file before choosing
   one. The same goes for zn-install ids (`install-00`): `install-0009-release-sync` is taken by #849 (section 5

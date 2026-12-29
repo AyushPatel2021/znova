@@ -7,10 +7,11 @@
 //!   path only. No row (Postgres holds other keys than this release expects): the job waits, the
 //!   wait counted (`zn_cascade_wrong_release_total`) and logged once a job.
 //! - `walking`: the walk, level by level from the roots, one statement per walk edge, until the
-//!   page stamped the lock cap of rows or the level ended (a page ends at each level). A level
-//!   whose level before stamped nothing ends the generation: the first one starts the fence; a
-//!   later one first lets its escapees go in pages (`Tx::cascade_escape`), then fences again when
-//!   it found new members, else waits for the move into `checking`.
+//!   page read the lock cap of sources or children or the level ended (a page ends at each level).
+//!   A level whose level before stamped nothing ends the generation: while the job's last fence
+//!   has not passed (none yet, or one an adoption cut short) it starts the fence; after a passed
+//!   one it first lets its escapees go in pages (`Tx::cascade_escape`), then fences again when it
+//!   found new members, else waits for the move into `checking`.
 //! - `fencing`: while the fence has not passed, the next page after the runner's pause for the
 //!   fence's first second, then waits as long as the fence has (to 60 s, jittered); once it
 //!   passed, the next generation walks from the roots in the same page. With the cursor `await`,
@@ -31,6 +32,7 @@ use std::time::Duration;
 
 use zn_jobs::{BulkHandler, Failure, Job, Paging, Step};
 use zn_sql::cascade::{Clean, Cursor, JobRow, JobState, PhaseMove, Walk, WalkEdge, Walked};
+use zn_sql::query::TenantId;
 use zn_sql::{DbError, Tx};
 
 use super::edges::{Relied, relied_by_table};
@@ -179,6 +181,25 @@ impl Delete {
             .get("job")
             .and_then(serde_json::Value::as_i64)
             .ok_or_else(|| Failure::Never("a delete job's payload names no job".to_owned()))?;
+        self.page_for(job.tenant, id, tx).await
+    }
+}
+
+impl BulkHandler for Delete {
+    fn page<'a>(&'a self, job: &'a Job, tx: &'a Tx) -> Paging<'a> {
+        Box::pin(self.run(job, tx))
+    }
+}
+
+impl Delete {
+    /// One page of delete job `id` of `tenant` on `tx` (the transaction of `tenant`): the job
+    /// read, then the step its state and cursor ask for. The queue job's page after its payload
+    /// is read, and the seam a test measures one page through.
+    ///
+    /// # Errors
+    /// As a page of the handler: [`Failure::Never`] for an impossible state, a retried failure for
+    /// a database one.
+    pub async fn page_for(&self, tenant: TenantId, id: i64, tx: &Tx) -> Result<Step, Failure> {
         let Some(row) = tx.cascade_job(id).await.map_err(|e| failed(&e))? else {
             // Its row went (its retention ended in a page whose completion was lost): done.
             return Ok(Step::Done);
@@ -186,7 +207,7 @@ impl Delete {
         let page = Page {
             handler: self,
             tx,
-            tenant: job.tenant.0,
+            tenant: tenant.0,
             id,
         };
         if matches!(row.state, JobState::Refused | JobState::Done) {
@@ -202,12 +223,6 @@ impl Delete {
             return page.adopt(&row, &relied).await;
         }
         page.live(&row, &relied).await
-    }
-}
-
-impl BulkHandler for Delete {
-    fn page<'a>(&'a self, job: &'a Job, tx: &'a Tx) -> Paging<'a> {
-        Box::pin(self.run(job, tx))
     }
 }
 
@@ -227,10 +242,11 @@ impl Page<'_> {
     /// The step of a live job whose edges are this release's.
     async fn live(&self, row: &JobRow, relied: &Relied) -> Result<Step, Failure> {
         match (row.state, &row.cursor) {
-            (JobState::Walking, None) => self.walk(walk_from(1), relied).await,
-            (JobState::Walking, Some(Cursor::Walk(at))) => self.walk(*at, relied).await,
+            (JobState::Walking, None) => self.walk(walk_from(1), relied, row.fenced).await,
+            (JobState::Walking, Some(Cursor::Walk(at))) => self.walk(*at, relied, row.fenced).await,
+            // A passed fence's page with no edges lets its escapees go while still `fencing`.
             (
-                JobState::Walking,
+                JobState::Walking | JobState::Fencing,
                 Some(Cursor::Escape {
                     s0,
                     joined,
@@ -264,15 +280,16 @@ impl Page<'_> {
         }
     }
 
-    /// Walk pages from `at` (see the module text).
-    async fn walk(&self, mut at: Walk, relied: &Relied) -> Result<Step, Failure> {
+    /// Walk pages from `at` (see the module text); `fenced` whether the job's last fence passed
+    /// (`JobRow::fenced`).
+    async fn walk(&self, mut at: Walk, relied: &Relied, fenced: bool) -> Result<Step, Failure> {
         let edges = relied.edges();
         let mut left = self.tx.lock_cap();
         add(&self.counters().walk, 1);
         loop {
             let level_start = at.edge == 0 && at.after.is_none();
             if edges.is_empty() || (level_start && at.level > 0 && at.found == 0) {
-                return self.generation_end(&at).await;
+                return self.generation_end(&at, fenced).await;
             }
             if level_start {
                 at.found = 0;
@@ -283,7 +300,7 @@ impl Page<'_> {
                 .cascade_walk(self.id, edge, &at, left, &Cursor::Walk(next))
                 .await
                 .map_err(|e| failed(&e))?;
-            left = left.saturating_sub(walked.hits);
+            left = left_after(left, &walked);
             let level = at.level;
             at = walked_to(at, next, &walked);
             if !walked.written || left == 0 || at.level > level {
@@ -292,10 +309,12 @@ impl Page<'_> {
         }
     }
 
-    /// A generation ended at `at`: the first one fences; a later one lets its escapees go first.
-    async fn generation_end(&self, at: &Walk) -> Result<Step, Failure> {
+    /// A generation ended at `at`. While the job's last fence has not passed (`fenced` false: none
+    /// started yet, or one an adoption cut short is still open) it is a first generation and
+    /// fences; after a passed fence it lets its escapees go first (docs/decisions.md 2.2, #933).
+    async fn generation_end(&self, at: &Walk, fenced: bool) -> Result<Step, Failure> {
         add(&self.counters().generations, 1);
-        if at.s0 <= 1 {
+        if !fenced {
             return self.fence_start().await;
         }
         add(
@@ -328,7 +347,8 @@ impl Page<'_> {
         if joined > 0 {
             return self.fence_start().await;
         }
-        self.tx
+        let moved = self
+            .tx
             .cascade_move(
                 self.id,
                 &[JobState::Walking, JobState::Fencing],
@@ -337,15 +357,32 @@ impl Page<'_> {
             )
             .await
             .map_err(|e| failed(&e))?;
+        // Unreachable, so untested: the page holds the job row (`FOR NO KEY UPDATE`) and only
+        // reaches here from `walking` or `fencing`, the states the move takes it from.
+        if !moved {
+            return Err(Failure::Never(format!(
+                "a delete job {} could not wait for its phase: it is no longer walking or fencing",
+                self.id
+            )));
+        }
         Ok(Step::More)
     }
 
+    /// The fence's start. Never a silent no-op: the page holds the job row, and every caller is in
+    /// a walking page, so a job that is no longer `walking` is an impossible state.
     async fn fence_start(&self) -> Result<Step, Failure> {
         add(&self.counters().fence, 1);
-        self.tx
+        let started = self
+            .tx
             .cascade_fence(self.id, &Cursor::Fence)
             .await
             .map_err(|e| failed(&e))?;
+        if started.is_none() {
+            return Err(Failure::Never(format!(
+                "a delete job {} could not start its fence: it is no longer walking",
+                self.id
+            )));
+        }
         Ok(Step::More)
     }
 
@@ -358,7 +395,7 @@ impl Page<'_> {
                 u64::try_from(row.idle.as_micros()).unwrap_or(u64::MAX),
             );
             return self
-                .walk(walk_from(row.round.saturating_add(1)), relied)
+                .walk(walk_from(row.round.saturating_add(1)), relied, true)
                 .await;
         }
         Ok(fence_poll(row.idle))
@@ -593,6 +630,14 @@ fn failed(e: &DbError) -> Failure {
 
 fn failed_api(e: &ApiError) -> Failure {
     crate::jobs::failure(e)
+}
+
+/// The page's rows left after `walked`: a walk statement reads at most `left` sources and at most
+/// `left` children, so taking the larger of both ends the page after a statement that did not end
+/// its edge (it read `left` of one or the other), and a page sends at most one statement per walk
+/// edge (#935).
+fn left_after(left: u32, walked: &Walked) -> u32 {
+    left.saturating_sub(walked.hits.max(walked.sources))
 }
 
 #[cfg(test)]

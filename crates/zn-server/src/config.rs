@@ -394,6 +394,11 @@ pub struct Config {
     /// hold; a start past it writes nothing (`ZN-H528`, [`zn_sql::cascade::Start::live`];
     /// docs/decisions.md 2.2, #833 step 5b).
     pub cascade_live_jobs: u32,
+    /// `ZN_CASCADE_REVIVALS` (3, 0 to 10, else `ZN-H530`): how many times the hourly sweep makes an
+    /// ended delete job's dead queue job ready again, each after a backoff that doubles, before it
+    /// leaves it dead for an operator ([`zn_sql::cascade::Revive::cap`]; docs/decisions.md 2.2,
+    /// #934).
+    pub cascade_revivals: u32,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -544,6 +549,7 @@ impl fmt::Debug for Config {
             .field("bulk_pace", &self.bulk_pace)
             .field("jobs_relied_give_up", &self.jobs_relied_give_up)
             .field("cascade_live_jobs", &self.cascade_live_jobs)
+            .field("cascade_revivals", &self.cascade_revivals)
             .finish()
     }
 }
@@ -689,9 +695,11 @@ impl Config {
             bulk_pace: bulk_pace(&get)?,
             jobs_relied_give_up: jobs_relied_give_up(&get)?,
             cascade_live_jobs: cascade_live_jobs(&get)?,
+            cascade_revivals: cascade_revivals(&get)?,
         };
         config.relax_fits()?;
         config.blocking_fits()?;
+        revivals_fit(&config)?;
         aggregate_fits(&config).map(|()| config)
     }
 
@@ -2793,6 +2801,46 @@ fn cascade_live_jobs(get: &impl Fn(&str) -> Option<String>) -> Result<u32, Confi
     )
     .map_err(|e| err(e.var, format!("ZN-H529: {}", e.reason)))?;
     u32::try_from(n).map_err(|_| err("ZN_CASCADE_LIVE_JOBS", "ZN-H529: too large"))
+}
+
+// ── the revivals of an ended delete job's dead queue job | #934 ──
+
+/// `ZN_CASCADE_REVIVALS`: 0 to [`zn_sql::cascade::MAX_REVIVALS`], [`zn_sql::cascade::REVIVALS`]
+/// when unset, else `ZN-H530`.
+fn cascade_revivals(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
+    let n = number(
+        get,
+        "ZN_CASCADE_REVIVALS",
+        u64::from(zn_sql::cascade::REVIVALS),
+        0,
+        u64::from(zn_sql::cascade::MAX_REVIVALS),
+    )
+    .map_err(|e| err(e.var, format!("ZN-H530: {}", e.reason)))?;
+    u32::try_from(n).map_err(|_| err("ZN_CASCADE_REVIVALS", "ZN-H530: too large"))
+}
+
+/// `ZN-H530` when the backoff before the last revival (the sweep's period times 2^(cap - 1)) is at
+/// least the dead retention (`ZN_JOBS_KEEP_DEAD_H`): the purge would delete the row before that
+/// revival could come. A cap of 0 revives nothing and always fits.
+fn revivals_fit(config: &Config) -> Result<(), ConfigError> {
+    let Some(last) = config.cascade_revivals.checked_sub(1) else {
+        return Ok(());
+    };
+    let backoff = zn_jobs::SWEEP_PERIOD.saturating_mul(1u32 << last);
+    let keep = config.jobs_sweep.keep_dead;
+    if backoff < keep {
+        return Ok(());
+    }
+    Err(err(
+        "ZN_CASCADE_REVIVALS",
+        format!(
+            "ZN-H530: {} revivals wait {} h before the last one, not less than ZN_JOBS_KEEP_DEAD_H \
+             ({} h): the purge would delete the dead row first",
+            config.cascade_revivals,
+            backoff.as_secs() / 3600,
+            keep.as_secs() / 3600
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -5993,5 +6041,54 @@ mod tests {
                 "{value}: {refused:?}"
             );
         }
+    }
+
+    // ── the revivals of an ended delete job's dead queue job | #934 ──
+
+    #[test]
+    fn the_revivals_are_a_setting_checked_at_its_limits() {
+        let revivals = |v: &str| {
+            with(&[("ZN_CASCADE_REVIVALS", v)])
+                .map(|c| c.cascade_revivals)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(with(&[]).map(|c| c.cascade_revivals), Ok(3));
+        assert_eq!(revivals("0"), Ok(0));
+        assert_eq!(revivals("10"), Ok(10));
+        for value in ["11", "1.5", "x", "-1"] {
+            let refused = revivals(value);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_CASCADE_REVIVALS: ZN-H530")),
+                "{value}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_revivals_must_come_before_the_dead_retention_purges_the_row() {
+        let fits = |revivals: &str, keep: &str| {
+            with(&[
+                ("ZN_CASCADE_REVIVALS", revivals),
+                ("ZN_JOBS_KEEP_DEAD_H", keep),
+            ])
+            .map(|c| c.cascade_revivals)
+            .map_err(|e| e.to_string())
+        };
+        // Six revivals wait 32 h before the last: just under a retention of 33 h fits, at 32 h not.
+        assert_eq!(fits("6", "33"), Ok(6));
+        let at = fits("6", "32");
+        assert!(
+            at.as_ref()
+                .is_err_and(|e| e.starts_with("ZN-H430: ZN_CASCADE_REVIVALS: ZN-H530: 6 revivals")),
+            "{at:?}"
+        );
+        // At the shortest retention (24 h) five fit (16 h) and six do not; none always fits.
+        assert_eq!(fits("5", "24"), Ok(5));
+        assert!(fits("6", "24").is_err());
+        assert_eq!(fits("0", "24"), Ok(0));
+        // The defaults fit: three revivals (4 h) inside 30 days.
+        assert_eq!(with(&[]).map(|c| c.cascade_revivals), Ok(3));
     }
 }

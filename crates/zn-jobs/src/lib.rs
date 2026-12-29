@@ -61,8 +61,8 @@ pub use schedule::{
 pub use serve::{DUE_PAGE, Due, DuePage, DueTenant, Resume};
 pub use sweep::{
     KEEP_DEAD, KEEP_DONE, LEGACY_KEYS_ONLY, MAX_KEEP, MAX_SWEEP_PAGE, MIN_KEEP, MIN_SWEEP_PAGE,
-    PARTS_KEY, SWEEP_FAILURES, SWEEP_JOBS, SWEEP_KEYS, SWEEP_PAGE, SWEEP_PARTS, SWEEP_SESSIONS,
-    SweepConfig, Swept, follow_up_key, purge_page, sweep_parts,
+    PARTS_KEY, SWEEP_CASCADE, SWEEP_FAILURES, SWEEP_JOBS, SWEEP_KEYS, SWEEP_PAGE, SWEEP_PARTS,
+    SWEEP_SESSIONS, SweepConfig, Swept, follow_up_key, purge_page, sweep_parts,
 };
 pub use worker::{
     Admit, BURY_PAGE, Config, DEFAULT_EFFECTS, MAX_EFFECTS, MAX_VISIT, Outcome, Pass, Tenants,
@@ -95,6 +95,9 @@ pub const SWEEP_KIND: &str = "zn.sweep";
 /// The framework sweep's schedule: hourly, at minute 17 (away from the top of the hour).
 pub const SWEEP_SCHEDULE: &str = "zn:sweep";
 const SWEEP_CRON: &str = "17 * * * *";
+/// The sweep's period, as its cron fires (hourly): the unit of the delete jobs' revival backoff
+/// (`zn_sql::cascade::Revive::period`).
+pub const SWEEP_PERIOD: std::time::Duration = std::time::Duration::from_hours(1);
 
 /// The migrations that create the queue tables, granting DML to `app_role`; the server's runner
 /// applies them after zn-install's.
@@ -155,6 +158,17 @@ pub fn sweep_schedule() -> Result<Schedule, JobsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sweep_period_is_the_gap_between_two_firings_of_its_cron() {
+        let cron = Cron::parse(SWEEP_CRON).unwrap_or_else(|e| panic!("{e}"));
+        let first = cron.next_after(0).unwrap_or_else(|| panic!("it fires"));
+        let second = cron
+            .next_after(first)
+            .unwrap_or_else(|| panic!("it fires again"));
+        let gap = u64::try_from(second - first).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(std::time::Duration::from_secs(gap), SWEEP_PERIOD);
+    }
 
     #[test]
     fn the_migration_and_the_sweep_schedule_build() {
