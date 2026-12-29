@@ -1076,7 +1076,9 @@ mod bucket;
 
 // ── The grouped records read (docs/decisions.md 4.2 part 3, #602) ──
 mod grouped;
-pub use grouped::{GATED_NULL_TERMS, grouped_read, guarded_grouped_read, scoped_grouped_read};
+pub use grouped::{
+    GATED_NULL_TERMS, LATERAL_SHARE, grouped_read, guarded_grouped_read, scoped_grouped_read,
+};
 
 // ── Money: the write check in inserts and updates (docs/decisions.md 7.20 part 4) ──
 mod money;

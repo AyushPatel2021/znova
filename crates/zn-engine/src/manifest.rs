@@ -185,6 +185,10 @@ pub struct ModelExtension {
     /// Logic or caller checks of the target this module switches off, by name, sorted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disable: Vec<String>,
+    /// Actions this module adds to the target (decisions 2.2 "Actions"): run by this module's bundle
+    /// and judged in its perspective; a name is unique on the model across modules (`ZN-E179`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Action>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

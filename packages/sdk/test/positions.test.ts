@@ -7,8 +7,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { BUILD_BUG_FIX, DefinitionError } from "../src/errors.ts";
-import type { Position } from "../src/positions.ts";
-import { readPositions, readSources } from "../src/shadow.ts";
+import { compactPositions, type Position } from "../src/positions.ts";
+import { answerBytes, MAX_SHADOW_DEPTH, pathBudget, readPositions, readSources } from "../src/shadow.ts";
 
 /** The positions the parser answers for one file `text` named `name`. */
 async function positionsIn(name: string, text: string): Promise<readonly Position[]> {
@@ -126,18 +126,30 @@ test("the parser's positions are checked: a malformed answer fails the build (ZN
     ["models/a.ts", [1]],
   ]);
   const good = { path: ["module"], line: 1, column: 1 };
-  assert.deepEqual(readPositions([["module.ts", [good]]], sources, clean).found, [["module.ts", [good]]]);
+  // The compact form (#921): a table of [parent, segment] and [path, line, column] per position.
+  const paths = [[-1, "module"]];
+  const table = (files: unknown, table: unknown = paths): unknown => ({ paths: table, files });
+  assert.deepEqual(readPositions(table([["module.ts", [[0, 1, 1]]]]), sources, clean).found, [["module.ts", [good]]]);
   const refused: readonly (readonly [string, unknown])[] = [
-    ["not a list", { "module.ts": [good] }],
-    ["an entry is not a pair", [["module.ts"]]],
-    ["a file it was not sent", [["roles.ts", [good]]]],
-    ["a file listed twice", [["module.ts", [good]], ["module.ts", [good]]]],
-    ["positions not a list", [["module.ts", good]]],
-    ["an empty path", [["module.ts", [{ ...good, path: [] }]]]],
-    ["a path that is not strings", [["module.ts", [{ ...good, path: ["module", 1] }]]]],
-    ["line 0", [["module.ts", [{ ...good, line: 0 }]]]],
-    ["a fractional column", [["module.ts", [{ ...good, column: 1.5 }]]]],
-    ["a column past the safe integers", [["module.ts", [{ ...good, column: 2 ** 53 }]]]],
+    ["the plain form of before", [["module.ts", [good]]]],
+    ["no files", { paths }],
+    ["files not a list", table({ "module.ts": [[0, 1, 1]] })],
+    ["an entry is not a pair", table([["module.ts"]])],
+    ["a file it was not sent", table([["roles.ts", [[0, 1, 1]]]])],
+    ["a file listed twice", table([["module.ts", [[0, 1, 1]]], ["module.ts", [[0, 1, 1]]]])],
+    ["positions not a list", table([["module.ts", [0, 1, 1]]])],
+    ["a position that is not a triple", table([["module.ts", [[0, 1]]]])],
+    ["a path past the table", table([["module.ts", [[1, 1, 1]]]])],
+    ["a negative path", table([["module.ts", [[-1, 1, 1]]]])],
+    ["a path entry that is not a pair", table([], [[-1]])],
+    ["a parent not before its child", table([], [[0, "module"]])],
+    ["a parent below -1", table([], [[-2, "module"]])],
+    ["a segment that is not text", table([], [[-1, 1]])],
+    ["line 0", table([["module.ts", [[0, 0, 1]]]])],
+    ["a fractional column", table([["module.ts", [[0, 1, 1.5]]]])],
+    ["a column past the safe integers", table([["module.ts", [[0, 1, 2 ** 53]]]])],
+    ["a parent and segment twice", table([], [[-1, "module"], [-1, "module"]])],
+    ["a chain deeper than the parser walks", table([["module.ts", [[MAX_SHADOW_DEPTH, 1, 1]]]], chain(MAX_SHADOW_DEPTH + 1))],
   ];
   for (const [what, raw] of refused) {
     assert.throws(() => readPositions(raw, sources, clean), /ZN-M036: .*answered malformed source positions/, what);
@@ -148,8 +160,27 @@ test("the parser's positions are checked: a malformed answer fails the build (ZN
     ["module.ts", { at: 0, line: 1, what: "names __znX", fix: "rename it" }],
     ["models/a.ts", undefined],
   ]);
-  assert.throws(() => readPositions([["module.ts", [good]]], sources, found), /module\.ts has a finding/);
+  assert.throws(() => readPositions(table([["module.ts", [[0, 1, 1]]]]), sources, found), /module\.ts has a finding/);
+  // A chain as deep as the walk is read, and each path is built once and only when used, its segments counted: a
+  // position on every link of it takes 1 + 2 + ... + 1000 = 500,500 segments, read at exactly that budget and refused
+  // one below, coded as a bug of the build, never a heap gone.
+  const deep = table([["module.ts", Array.from({ length: MAX_SHADOW_DEPTH }, (_, i) => [i, 1, 1])]], chain(MAX_SHADOW_DEPTH));
+  const read = readPositions(deep, sources, clean, "", "", 500_500).found[0]?.[1] ?? [];
+  assert.equal(read.length, MAX_SHADOW_DEPTH);
+  assert.equal(read.at(-1)?.path.length, MAX_SHADOW_DEPTH);
+  assert.deepEqual(read[2]?.path, ["", "", ""]);
+  assert.throws(() => readPositions(deep, sources, clean, "", "", 500_499), (err: unknown) => err instanceof DefinitionError && err.code === "ZN-M036" && /more than 500499 segments/.test(err.message));
+  // A position named twice builds its path once.
+  const twice = table([["module.ts", [[MAX_SHADOW_DEPTH - 1, 1, 1], [MAX_SHADOW_DEPTH - 1, 2, 1]]]], chain(MAX_SHADOW_DEPTH));
+  assert.equal(readPositions(twice, sources, clean, "", "", MAX_SHADOW_DEPTH).found[0]?.[1].length, 2);
+  // The default budget is a third of the folder's answer bound.
+  assert.equal(pathBudget(answerBytes(sources)), Math.floor(answerBytes(sources) / 3));
 });
+
+/** A path table of one chain `depth` long: each entry the child of the one before it, all with an empty segment. */
+function chain(depth: number): unknown[] {
+  return Array.from({ length: depth }, (_, i) => [i - 1, ""]);
+}
 
 test("a file the compute check refuses has no positions, and its clean neighbours keep theirs", async () => {
   const item = [
@@ -212,4 +243,37 @@ test("the build splits lines where the parser does: CR, LF, CRLF, U+2028 and U+2
     const key = p.path.at(-1) === "module" ? "{" : (p.path.at(-1) ?? "");
     assert.ok(lines[p.line - 1]?.slice(p.column - 1).startsWith(key), `${p.path.join(".")} points at ${key}`);
   }
+});
+
+test("the compact positions name each key path once and read back to the same positions", () => {
+  const files: (readonly [string, readonly Position[]])[] = [
+    [
+      "models/a.ts",
+      [
+        { path: ["model", "crm:a"], line: 3, column: 22 },
+        { path: ["model", "crm:a", "fields"], line: 4, column: 3 },
+        { path: ["model", "crm:a", "fields", "name"], line: 5, column: 5 },
+      ],
+    ],
+    ["models/b.ts", [{ path: ["model", "crm:a", "fields", "name"], line: 9, column: 1 }, { path: ["model", "crm:b"], line: 2, column: 1 }]],
+  ];
+  const compact = compactPositions(files);
+  assert.deepEqual(compact.paths, [
+    [-1, "model"],
+    [0, "crm:a"],
+    [1, "fields"],
+    [2, "name"],
+    [0, "crm:b"],
+  ]);
+  assert.deepEqual(compact.files, [
+    ["models/a.ts", [[1, 3, 22], [2, 4, 3], [3, 5, 5]]],
+    ["models/b.ts", [[3, 9, 1], [4, 2, 1]]],
+  ]);
+  const sources = new Map([
+    ["models/a.ts", "\n".repeat(9)],
+    ["models/b.ts", "\n".repeat(9)],
+  ]);
+  const clean = new Map<string, undefined>([...sources.keys()].map((name) => [name, undefined]));
+  assert.deepEqual(readPositions(JSON.parse(JSON.stringify(compact)), sources, clean).found, files);
+  assert.deepEqual(compactPositions([]), { paths: [], files: [] });
 });

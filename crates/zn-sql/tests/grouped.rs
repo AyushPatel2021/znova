@@ -8,7 +8,9 @@
 //! only before its instant; an unindexed grouping split by group count (the small groups by one
 //! partitioned scan, the large ones by gated laterals) answers what the laterals answer at every
 //! split, reads the small groups' records once behind the tenant gate, skips the scan when no
-//! group is small, sends a group of exactly the split by the scan alone, in one statement (#841).
+//! group is small, sends a group of exactly the split by the scan alone, in one statement (#841);
+//! with no index for the records' order a large group takes its lateral only past an eighth of the
+//! page, so a page runs fewer than eight laterals whatever its groups (#891).
 mod common;
 
 use std::error::Error;
@@ -808,9 +810,10 @@ const ALL_SCANNED: KeyPath = KeyPath::Scan {
     walk: Walk::Laterals,
 };
 
-/// The splits the answers are compared at: every group by its lateral, the pages mixed (the 3
-/// `won` cards, or every group of the fixture, by the scan, the larger groups of the 15,000 by
-/// their laterals), and every group by the scan.
+/// The splits the answers are compared at: every group large (by its lateral past an eighth of the
+/// page, #891, by the scan below it), the pages mixed (the 3 `won` cards, or every group of the
+/// fixture, by the scan, the larger groups of the 15,000 by their laterals when they hold more than
+/// an eighth of the page, by the scan otherwise), and every group by the scan.
 const SPLITS: [KeyPath; 4] = [
     KeyPath::Scan {
         rows: 0,
@@ -1032,12 +1035,15 @@ async fn the_scan_reads_the_records_once_not_once_per_group() -> Result {
             .ok_or_else(|| format!("{methods}: no gate above the records\n{shown}"))?;
         assert!(gate.contains("set_config"), "{methods}: {gate}\n{shown}");
     }
-    // The window check fails on a regression to the laterals: at 0 every group goes by its lateral
-    // and the window, still in the plan, numbers nothing.
+    // The window check fails on a regression to the laterals: at 0 on a page of 5 groups, each
+    // about a fifth of the page and so past the share (#891), every group goes by its lateral and
+    // the window, still in the plan, numbers nothing.
+    let mut five = q.clone();
+    five.groups.limit = Some(5);
     let none = analyzed(
         &t,
         &scoped_grouped_read(&along(
-            &q,
+            &five,
             KeyPath::Scan {
                 rows: 0,
                 walk: Walk::Laterals,
@@ -1616,5 +1622,240 @@ ANALYZE card;
         .nth(3)
         .ok_or("no f3")?;
     assert_eq!((f3.1, f3.2), (Some(Value::Int(250)), names("f", 750..755)));
+    Ok(())
+}
+
+// ── A lateral only past an eighth of the page | #891 ──
+
+/// Layouts of the share in tenants 11 to 16, each `kind` a group spread along the sequence, `state`
+/// the same but null for one group (the null group on the laterals' side in 11 and 13, on the
+/// scan's in 12), no index for the records' order (`seq, id`) nor one leading with either key:
+/// - 11: few huge, 5 groups of 100;
+/// - 12: many medium, 20 groups of 30;
+/// - 13: a mix, 2 groups of 100 (each over an eighth of 370) beside 8 of 20 and 5 of 2;
+/// - 14: exactly at the share, 8 groups of 10 (`10 x 8 = 80`, the page's total);
+/// - 15: one past it, as 14 with one more card in `s0` (`11 x 8 = 88 > 81`, the others `80 <= 81`);
+/// - 16: 80 groups of 5.
+const SHARES: &str = r"
+INSERT INTO card (tenant_id, state, kind, seq, name)
+  SELECT 11, CASE WHEN g % 5 = 0 THEN NULL ELSE 'h' || (g % 5) END, 'h' || (g % 5), g, 'a' || g
+  FROM generate_series(0, 499) g;
+INSERT INTO card (tenant_id, state, kind, seq, name)
+  SELECT 12, CASE WHEN g % 20 = 0 THEN NULL ELSE 'm' || lpad((g % 20)::text, 2, '0') END,
+    'm' || lpad((g % 20)::text, 2, '0'), g, 'b' || g
+  FROM generate_series(0, 599) g;
+INSERT INTO card (tenant_id, state, kind, seq, name)
+  SELECT 13, CASE WHEN g % 2 = 0 THEN NULL ELSE 'x' || (g % 2) END, 'x' || (g % 2), g, 'c' || g
+  FROM generate_series(0, 199) g;
+INSERT INTO card (tenant_id, state, kind, seq, name)
+  SELECT 13, 'y' || (g % 8), 'y' || (g % 8), g, 'd' || g FROM generate_series(0, 159) g;
+INSERT INTO card (tenant_id, state, kind, seq, name)
+  SELECT 13, 'z' || (g % 5), 'z' || (g % 5), g, 'e' || g FROM generate_series(0, 9) g;
+INSERT INTO card (tenant_id, state, kind, seq, name)
+  SELECT t, 's' || (g % 8), 's' || (g % 8), g, 'f' || g
+  FROM generate_series(0, 79) g CROSS JOIN (VALUES (14), (15)) AS v(t);
+INSERT INTO card (tenant_id, state, kind, seq, name) VALUES (15, 's0', 's0', 80, 'f80');
+INSERT INTO card (tenant_id, state, kind, seq, name)
+  SELECT 16, 'q' || lpad((g % 80)::text, 2, '0'), 'q' || lpad((g % 80)::text, 2, '0'), g, 'g' || g
+  FROM generate_series(0, 399) g;
+ANALYZE card;
+";
+
+/// Groups of more than this many records are large in the share tests (every group of the
+/// layouts but 13's five of 2).
+const SHARE_ROWS: u32 = 3;
+
+/// The share tests' split: groups over [`SHARE_ROWS`] are large, read along the laterals.
+const SHARE_SPLIT: KeyPath = KeyPath::Scan {
+    rows: SHARE_ROWS,
+    walk: Walk::Laterals,
+};
+
+/// [`cards`] of tenant `t`, a page of 100 groups of `cap` records.
+fn shares_of(t: i64, keys: &[(&str, bool)], cap: u32) -> GroupedRead {
+    let mut q = cards(keys, 100, cap);
+    q.groups.tenant = TenantId(t);
+    q
+}
+
+/// The reads of one share tenant: a required and a nullable key (the null group last), a filter
+/// that drops each group's first cards, and no grouping.
+fn share_variants(t: i64) -> Vec<(String, GroupedRead)> {
+    vec![
+        (format!("{t}: kind"), shares_of(t, &[("kind", false)], 2)),
+        (format!("{t}: state"), shares_of(t, &[("state", true)], 3)),
+        (format!("{t}: no grouping"), shares_of(t, &[], 2)),
+        (
+            format!("{t}: heads dropped"),
+            filtered(shares_of(t, &[("kind", false)], 2), |a| Cond::Cmp {
+                col: col(a, "seq"),
+                op: CmpOp::Ge,
+                value: Value::Int(20),
+            }),
+        ),
+    ]
+}
+
+/// Every share layout at splits of 0, [`SHARE_ROWS`] and every group by the scan answers what the
+/// laterals answer: the same groups, counts, measures, records in order and `more`. A group of the
+/// share's two sides takes exactly one: dropping the share from the scan side's condition leaves
+/// the groups between `rows` and the share with no records, and `<` there leaves a group of
+/// exactly the share with none.
+#[tokio::test]
+async fn the_share_answers_exactly_what_the_laterals_answer() -> Result {
+    let t = TestDb::new("sql", &format!("{}{SHARES}", schema())).await?;
+    for tenant in 11..=16 {
+        for (what, q) in share_variants(tenant) {
+            let laterals = t.db().grouped(&along(&q, KeyPath::Index)).await?;
+            assert!(!laterals.groups.is_empty(), "{what}");
+            for split in [
+                KeyPath::Scan {
+                    rows: 0,
+                    walk: Walk::Laterals,
+                },
+                SHARE_SPLIT,
+                ALL_SCANNED,
+            ] {
+                let found = t.db().grouped(&along(&q, split)).await?;
+                assert_eq!(found.groups, laterals.groups, "{what}, {split:?}");
+                assert_eq!(found.cut, laterals.cut, "{what}, {split:?}");
+            }
+        }
+    }
+    // The answers themselves, not two equal mistakes: the mix lists every group's first two by
+    // sequence, the two large ones read by their laterals and the rest by the scan.
+    let mix = t
+        .db()
+        .grouped(&along(&shares_of(13, &[("kind", false)], 2), SHARE_SPLIT))
+        .await?;
+    let groups = shown(&mix);
+    assert_eq!(groups.len(), 15);
+    assert_eq!(
+        groups.first(),
+        Some(&(
+            vec![text("x0")],
+            Some(Value::Int(100)),
+            vec!["c0".to_owned(), "c2".to_owned()],
+            true
+        ))
+    );
+    assert_eq!(
+        groups.get(2),
+        Some(&(
+            vec![text("y0")],
+            Some(Value::Int(20)),
+            vec!["d0".to_owned(), "d8".to_owned()],
+            true
+        ))
+    );
+    assert!(groups.iter().all(|g| g.2.len() == 2), "{groups:?}");
+    Ok(())
+}
+
+/// The loops of every read of the records' table inside a lateral branch (those whose nearest gate
+/// above holds the large-group condition): one loop per group that passed the gate.
+fn lateral_loops(lines: &[String]) -> u64 {
+    record_scans(lines)
+        .into_iter()
+        .filter(|&(at, _)| {
+            lines[..at]
+                .iter()
+                .rev()
+                .find(|l| l.contains("One-Time Filter:"))
+                .is_some_and(|gate| gate.contains("\"zn$p\".c1 > "))
+        })
+        .map(|(_, loops)| loops)
+        .sum()
+}
+
+/// The #891 proof, by loops and rows, never by time: a group reads its lateral only when it holds
+/// more than `rows` records and more than an eighth of the page. Few huge groups run exactly their
+/// five laterals and the scan numbers nothing; many medium groups and a page of 80 run none
+/// (fewer than `LATERAL_SHARE` in any page) and the scan numbers them all; the mix runs exactly its
+/// two large groups' laterals; a group of exactly an eighth runs none and one past it exactly one;
+/// one statement each.
+#[tokio::test]
+async fn a_lateral_runs_only_for_a_group_past_an_eighth_of_the_page() -> Result {
+    let t = TestDb::new("sql", &format!("{}{SHARES}", schema())).await?;
+    for (tenant, laterals, scanned) in [
+        (11, 5, false),
+        (12, 0, true),
+        (13, 2, true),
+        (14, 0, true),
+        (15, 1, true),
+        (16, 0, true),
+    ] {
+        let q = along(&shares_of(tenant, &[("kind", false)], 2), SHARE_SPLIT);
+        let lines = analyzed(&t, &scoped_grouped_read(&q)?, "RESET ALL").await?;
+        let plan = lines.join("\n");
+        assert_eq!(lateral_loops(&lines), laterals, "{tenant}\n{plan}");
+        assert!(
+            lateral_loops(&lines) < u64::from(zn_sql::render::LATERAL_SHARE),
+            "{tenant}\n{plan}"
+        );
+        assert_eq!(window_ran(&lines), scanned, "{tenant}\n{plan}");
+        // The share is read once per condition, never per group.
+        let shares: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("CTE Scan on \"zn$p\" \"zn$q"))
+            .collect();
+        assert!(
+            shares.iter().any(|l| l.contains("loops=1)"))
+                && shares
+                    .iter()
+                    .all(|l| l.contains("loops=1)") || l.contains("never executed")),
+            "{tenant}\n{plan}"
+        );
+        let (found, sent) = zn_sql::meter::measure(t.db().grouped(&q)).await;
+        assert!(!found?.groups.is_empty(), "{tenant}");
+        assert_eq!(
+            (sent.statements, sent.round_trips),
+            (1, 1),
+            "{tenant}: {sent}"
+        );
+    }
+    // The null group of the few huge (`h0`, 100 cards) is past the share too: its null branch
+    // reads it while the others take their `=` branch.
+    let q = along(&shares_of(11, &[("state", true)], 2), SHARE_SPLIT);
+    let lines = analyzed(&t, &scoped_grouped_read(&q)?, "RESET ALL").await?;
+    assert_eq!(lateral_loops(&lines), 5, "{}", lines.join("\n"));
+    Ok(())
+}
+
+/// A grouped page whose groups are all large and whose records' order no index holds is answered
+/// whole in one statement, never refused for its size: 80 groups of 5 cards, every group above the
+/// split, each with its first two cards and `more`.
+#[tokio::test]
+async fn a_page_of_large_groups_in_an_unindexed_order_answers_whole_in_one_statement() -> Result {
+    let t = TestDb::new("sql", &format!("{}{SHARES}", schema())).await?;
+    for rows in [0, SHARE_ROWS] {
+        let q = along(
+            &shares_of(16, &[("kind", false)], 2),
+            KeyPath::Scan {
+                rows,
+                walk: Walk::Laterals,
+            },
+        );
+        t.db().grouped(&q).await?;
+        let (found, sent) = zn_sql::meter::measure(t.db().grouped(&q)).await;
+        let groups = shown(&found?);
+        assert_eq!(
+            (sent.statements, sent.round_trips),
+            (1, 1),
+            "{rows}: {sent}"
+        );
+        assert_eq!(groups.len(), 80, "{rows}");
+        assert!(
+            groups
+                .iter()
+                .all(|g| g.1 == Some(Value::Int(5)) && g.2.len() == 2 && g.3),
+            "{rows}: {groups:?}"
+        );
+        assert_eq!(
+            groups.first().map(|g| g.2.clone()),
+            Some(vec!["g0".to_owned(), "g80".to_owned()]),
+            "{rows}"
+        );
+    }
     Ok(())
 }

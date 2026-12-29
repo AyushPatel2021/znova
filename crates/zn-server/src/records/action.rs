@@ -316,7 +316,9 @@ async fn execute(
     };
     let mut params = w.params().clone();
     params["args"] = args;
-    let module = model.origin.module.as_str();
+    // The declaring module's bundle runs it and its writes are judged as that module sees them: the
+    // model's owner, or the module whose extension adds the action (decisions 2.2 "Actions").
+    let module = action.origin.module.as_str();
     let call = Call::new(&action.function, batch, Expect::WriteSet).params(params);
     let Output::WriteSet(set) = state
         .runtime()

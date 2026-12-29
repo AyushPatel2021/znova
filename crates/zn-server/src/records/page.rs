@@ -35,8 +35,10 @@ pub const KEYSET_SPLIT_BRANCHES: usize = 9;
 /// branches each and one for `id`.
 pub const MAX_KEYSET_SPLIT_BRANCHES: usize = 61;
 /// `ZN_GROUP_SCAN_ROWS` by default: a group of a grouping no index leads with is read by the page's
-/// one partitioned scan while its count is at most this, by a lateral of its own above it
-/// (`zn_sql::query::KeyPath::Scan`; docs/decisions.md section 5, *A view's grouping*).
+/// one partitioned scan while its count is at most this; above it, walked along the records' order
+/// when an index holds it whole (#881), else by a lateral of its own, but only past an eighth of the
+/// page's records (#891, the scan takes the rest) (`zn_sql::query::KeyPath::Scan`;
+/// docs/decisions.md section 5, *A view's grouping*).
 pub const GROUP_SCAN_ROWS: u32 = 2000;
 /// The largest `ZN_GROUP_SCAN_ROWS`.
 pub const MAX_GROUP_SCAN_ROWS: u32 = 1_000_000;
@@ -74,9 +76,12 @@ pub struct Reads {
     /// rows. 1 to [`MAX_KEYSET_SPLIT_BRANCHES`].
     pub keyset_split_branches: usize,
     /// `ZN_GROUP_SCAN_ROWS`: the largest group count of an unindexed grouping read by the page's one
-    /// partitioned scan, which sorts at most this many rows a group; a larger group is read by its
-    /// own lateral, which stops at the cap. A choice of plan, never a bound on rows: every group gets
-    /// its records either way. 0 (every group by its lateral) to [`MAX_GROUP_SCAN_ROWS`].
+    /// partitioned scan; a larger group is walked along the records' order when an index holds it
+    /// whole (#881), else read by its own lateral, which stops at the cap, but only when it also
+    /// holds more than an eighth of the page's records (#891: the scan takes the rest, sorting at
+    /// most the page's rows). A choice of plan, never a bound on rows: every group gets its records
+    /// either way. 0 (every group walked first, or with no index for the order by its lateral only
+    /// past that eighth) to [`MAX_GROUP_SCAN_ROWS`].
     pub group_scan_rows: u32,
 }
 

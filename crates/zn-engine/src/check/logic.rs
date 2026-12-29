@@ -40,12 +40,14 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
             }
         }
         for action in &model.actions {
+            // An action an extension adds reads as its declaring module sees the model.
+            let declarer = action.origin.module.as_str();
             let at = format!("{}/reads", action.origin.pointer);
             if action.records == Records::NoRecords && !action.reads.is_empty() {
                 findings.push(
                     Finding::error(
                         code::COMPUTE_DEPENDS,
-                        owner,
+                        declarer,
                         at,
                         format!(
                             "action {:?} runs on no records, so it reads no fields",
@@ -56,7 +58,7 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
                 );
                 continue;
             }
-            paths(reg, model, owner, &action.reads, &at, true, findings);
+            paths(reg, model, declarer, &action.reads, &at, true, findings);
         }
         for field in model.fields() {
             if let Some(compute) = &field.compute {

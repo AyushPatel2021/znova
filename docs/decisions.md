@@ -12,7 +12,7 @@ then read only that part. The index names headings, never line numbers, which mo
 - 1. What znova is: the product in short: AI-native both ways (authorable by agents, acting for users).
 - 2. Stack: the layer choices and the logic engine.
   - 2.1 Module logic engine: QuickJS runtime, tiers, call shape, deadlines, frozen realm, runtime cache, formulas, limits.
-  - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify; deletes too big for one request (the delete jobs' tables, the checks for records being deleted), caller checks (a write-time test against the caller's context).
+  - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify; deletes too big for one request (the delete jobs' tables, the checks for records being deleted), caller checks (a write-time test against the caller's context), actions an extension adds, where an action's screen opens.
   - 2.3 Jobs and schedules: `zn-jobs`, leases, effect jobs, fairness, external calls in a business flow, writes in runs.
 - 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys, the answer of a delete that starts a job.
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
@@ -21,6 +21,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, board lanes on a second term, a calendar coloured by the grouping, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, the read each kind needs, and each kind's own state and the screen's last pick in the user's layout, and the VK1 build contract (views' root declarations in the manifest, the view types registry, what a model offers, `ZN-E517`-`ZN-E519`).
   - 4.3 Client paths: `/<app>/<screen>[/<id>|/new]`, the entry page for every extensionless `GET` outside the server's roots (the same bytes for every path, no record read), path segments declared by apps and screens in `apps.ts` (grammar, defaults, unique, former segments, kept across a model rename), the kind a screen path opens (the user's last, else the screen's first), the screen a reference opens under (the current app, else the model's home), the id segment (a positive safe integer), the build plan.
   - 4.4 The views pipeline: each view's template tree in the manifest (`template`, nodes with lines), module patches (`view_patches`: add, swap, remove, set, move, wrap) merged by zn-engine in module order with stand-ins, slots and each module's perspective, conflicts refused whatever the order, ids, the element and URL policy shared by the build and `zn check`, the components registry, the bounds, `ZN-E530`-`ZN-E539`, the build plan; the client compile left to the frontend phase.
+  - 4.5 Where an opened screen appears: the six targets (`current`, `new`, `main`, `pane`, `fullscreen`, `inline`) in one table shared by zn-engine and the SDK, an ordered set declared by an action (the first the default, the rest allowed and the fallback order, `current` when left out), narrowing by a view's `action-button` and by the answer's `open`, never widening, the answer's `open` checked in process (`zn check` `ZN-E564`-`ZN-E566`, the SDK's mirror `ZN-M221`-`ZN-M223`, run time `ZN-L630`-`ZN-L633`), the client's order and fallbacks, the build plan.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
@@ -974,7 +975,7 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   of the action's module and of the modules it lists in `depends` (rule 5), else `logic.contract`; an op
   may set a `readonly` field only when the action's module declared that field (readonly limits direct
   edits, not the declaring module's own logic), never computed fields, system columns or `children`;
-  `confirm` and AI dry runs roll the savepoint back and show the diff. Names are `snake_case`, unique per model (`ZN-E179`); roles must be visible (`ZN-E180`).
+  `confirm` and AI dry runs roll the savepoint back and show the diff. Names are `snake_case`, unique per model across modules (`ZN-E179`; an extension may add actions, "Actions an extension adds" below); roles must be visible (`ZN-E180`).
 - **Action arguments** (2026-11-22): an action may declare `params: [{ name, label, help, type,
   required?, pii?, default? }]` in display order, written in the SDK as `params: { reason:
   f.text("Reason").help("...").pii(false).required() }` with the field chains. An argument is a value of a field kind, never stored in a
@@ -1848,6 +1849,39 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     record answering like a missing one, a held or suspended tenant refused before any check, and the written
     values never in the answer. Toolkit as the contract says; no data is capped (rule 18): the rows of a call
     are bound as two arrays, as many as it writes.
+- **Actions an extension adds** (lead under autopilot, 2026-12-29; #919 PR 1). `extend()` takes `actions`
+  like `model()`, and the manifest's `extensions[]` gains `actions` (the same shape as a model's). Such an
+  action is the extending module's: its bundle exports and runs the function (the registry's
+  `action.origin.module`, which the action route now runs in place of the model's owner), and its `reads`,
+  `when`, ops and their visibility are judged as that module sees the model, as for every other thing an
+  extension adds. A model's actions are its owner's, then those its dependents' extensions add, in module
+  order; a name is unique on the model across modules (`ZN-E179`, at the later module's action). In the SDK
+  an extension's action names roles and mails by id (`"sales:user"`, like its `access`), and its `writes`
+  are judged by `zn check` alone (the target's fields are in its owner's manifest). An extension that holds
+  only actions, or only switches checks off, is not empty (`ZN-E153` now asks for fields, actions or
+  `disable`). Reason: "open the related record" and other actions across two modules belong to the module
+  that sees both (a bridge such as `sales_invoicing`); the owner cannot see the other model and must not
+  depend on it.
+- **Where an action's screen opens** (owner, 2026-12-29; 4.5; the declaration built in #919 PR 1, the
+  answer's `open` in PR 2). An action may declare `targets`, an ordered set of the target names of 4.5
+  (`target` in the SDK: one name or a list), the first its default; left out it is `["current"]`. It bounds
+  every screen the action opens: its argument form, when it has `params`, and the screen its answer names.
+  The function's result may carry `open: { model?, id? | filter?, view?, target? }` beside `ops` and
+  `messages`: one screen, a record (an id or a `{ tmp }` label of this write set) or the model's list under
+  a filter. The host checks it in process before applying the write set, each refusal a module contract
+  breach answered through `ZN-H423` (500): a target outside the declared set is `ZN-L630`
+  (`logic.open_target`); an `open` from a call that has no screen (a schedule, an automation, an inbound
+  hook) is `ZN-L631` (`logic.open_no_screen`); one that does not resolve (a model or view the module does
+  not see, a malformed id, an unknown label, an id with a filter, a filter the engine refuses) is `ZN-L632`
+  (`logic.open_unresolved`); the SDK glue refuses a second `ctx.open`, an undeclared target or a record with
+  a filter inside the engine with `ZN-L633` (`logic.open_call`). Nothing is written. A filter in `open`
+  meets the caller-filter caps at the answer and the read check of rule 9 when the list opens; `open` is
+  stored with a keyed answer like any answer body, inside `ZN_IDEMPOTENCY_ANSWER_BYTES`. A dry run checks it
+  and returns none; a keyed replay returns it. The host never reads the record it names (rule 9). No
+  statement is added. Until PR 2 the write set's reader refuses an `open` key as it refuses every unknown
+  key (`logic.contract`), and the manifest schema's action text names no `open`. Reason: the client must
+  never guess where a screen goes, and a declared set lets the answer choose by result without the client
+  trusting it beyond what the module wrote at build time.
 
 ### 2.3 Jobs and schedules (2026-11-22)
 
@@ -6767,8 +6801,8 @@ measured unless marked as a guess.
       hashed and sent when the batch starts and dropped once it is answered, so the parent holds one
       batch of sources at a time, never every folder's. A batch is stopped at `ZN_BUILD_CHECK_MS`
       (`SHADOW_TIMEOUT_MS`, 30 s) times its folders, answered for as soon as it exits, its stderr kept to
-      `SHADOW_STDERR_BYTES` = 16 KB, its answer capped at `SHADOW_OUTPUT_BYTES` = 4 MB times its folders and
-      each folder's part at 4 MB; time is pooled within a batch. It waits at most `SHADOW_CLOSE_MS` = 2 s for
+      `SHADOW_STDERR_BYTES` = 16 KB, its answer capped at the sum of its folders' answer bounds and each
+      folder's part at its own (`answerBytes`, #921 below); time is pooled within a batch. It waits at most `SHADOW_CLOSE_MS` = 2 s for
       the compiler to close, and the build kills the group anyway. The startup probe (below) runs beside the copies and this
       check, and both finish before any sandbox starts. A file Node could not load as it is (not UTF-8, types Node does
       not strip such as an `enum`, a syntax error) is not refused by the check, since a logic file the
@@ -6910,7 +6944,9 @@ measured unless marked as a guess.
       of that file (sent to the parser as `mbMs`), so a large file is not stopped at the 10 s of a request (the
       dense source took about 2.8 s per 600 KB file at load 9). The out-of-memory words are read on every line of
       stderr as it comes, before the kept start and end are cut, since Go prints its words and then every
-      goroutine's stack, longer than the kept end. A compiler that made no program (its client builds the list
+      goroutine's stack, longer than the kept end; a line too long to wait for is read in pieces, and the last 64
+      characters of a piece are read again with the next, so words split between two pieces are found too (#921).
+      A compiler that made no program (its client builds the list
       with `?.`) is the clear error "the TypeScript parser did not read the sources". The test of one module of
       one-line files runs 5,000 of them, not 20,000 (98 s at load 8.4): the old path took 44 s for 1,000, so a
       regression still fails. Tests: both size formulas at their most and every setting at its most cut to the
@@ -6918,6 +6954,45 @@ measured unless marked as a guess.
       timers' most passes (unclamped it fails at once); the compiler's `GOMEMLIMIT` read in a stand-in, 85 % of
       the limit in bytes; a parser that prints the out-of-memory words between a full kept start and a long dump
       fails as out of memory with its fix.
+      (2026-12-29, #921) The parser's answer had a fixed cap of 4 MB per folder, and the source positions of the
+      definitions (`dist/sources.json`) count toward it, so a module with many declared keys was refused for its
+      size, against rule 18: one module of 500 models of 30 fields and 30 unique checks (63,007 positions from
+      2.36 MB of source) answered 5.09 MB of positions alone. Two changes. (1) The positions travel compact
+      (`positions.ts` `CompactPositions`): a table of JSON-pointer paths, each entry its parent's index and its
+      own segment, so a shared prefix is sent once, and per file a list of `[path, line, column]`; the parent
+      checks every index points back and every number is whole, and rebuilds the same pointers, so the dist
+      bytes do not change. The same module's positions take 1.99 MB. (2) The cap grows with what produces the
+      answer: per folder `ZN_BUILD_CHECK_ANSWER_BYTES` (4 MiB, 0 to 1 GiB, `ZN-M122` out of range; passed through
+      by `zn build`) plus `ANSWER_PER_FILE` (1024) per file plus `ANSWER_PER_BYTE` (32) per UTF-8 byte of file
+      names and source (a position takes one path entry and three numbers, about 30 bytes for the densest keys,
+      12 a source byte; a name goes at most three times, escaped at most six times as long); a batch's cap is
+      the sum of its folders'; 0 leaves a folder its share alone. That module's bound is 80 MB, its answer about
+      2 MB. Over the bound is still ZN-M036 ("answered more than N bytes"), now naming the setting. The bound
+      stops at what one answer can be read in: the parent decodes it into one string, so no answer passes V8's
+      longest string (`ANSWER_CEILING_BYTES`, `node:buffer` `constants.MAX_STRING_LENGTH`, 2^29 - 24, about
+      512 MiB); a longer one is ZN-M036 naming that ceiling, and batches are cut so their folders' bounds add up
+      to at most `BATCH_ANSWER_BYTES` (256 MiB, half of it; from the listing, `folderAnswerBytes`, an upper bound
+      of what is read), so a folder is never refused for the folders it was put with; one whose own bound is
+      above it goes alone. So data is not capped in practice (an answer runs about one byte per source byte, and
+      the copy limit's most is 1 GiB of source), but a folder whose answer passes 512 MiB would be refused, and
+      that is the one ceiling left. The parent builds the key paths of the compact table only when a position
+      names one, each once, and counts their segments against a third of the folder's bound cut to the answer
+      ceiling (`pathBudget`: the plain form spent at least three bytes on a segment, so a plain answer within the
+      same cap never held more; at most about 179 million), refusing past it; not a third of the answer's own
+      length, which is shorter than the plain form by the depth of its shared paths and would refuse a sound answer
+      of deeply nested keys; an entry deeper than
+      `MAX_SHADOW_DEPTH` or repeating a parent and segment is refused, so a table of long chains (about 420,000
+      entries inside 4 MiB would expand to about 9e10 segments) cannot exhaust the parent's heap. Rejected:
+      raising the fixed 4 MB (it would still not grow with the folder); positions in a second answer or a file (a
+      second channel to bound and clean up, for what the compact form already fits); a per-file part alone (one
+      large file holds any number of keys); resolving every table entry up front (memory grows with the square of
+      the table). Tests: the compact form round-trips and every malformed table is refused, a chain deeper than
+      the walk, a repeated entry and paths past the budget among them; a sized fixture runs exactly at the bound
+      and one byte over is refused; a real build at a base of 0 still writes its positions, its bound being its
+      files and source alone; the setting at its bounds and past them; the batch cut keeps every batch's bounds
+      within 256 MiB and sends a folder above it alone; the 500-model module, whose compact positions would fit
+      the old fixed 4 MiB too, builds at a base of 0 and writes 48,006 pointers, every field of every model among
+      them (`check-memory.test.ts`).
       Every file the definitions load is a `.ts` ES module of the folder (ZN-M094): a `.cts`, `.mts`,
       `.js`, `.json` or test file is refused at `resolve`, and a `.ts` file that would run as CommonJS
       (no import or export) at `load`, since CommonJS reaches every built-in module through
@@ -9579,6 +9654,87 @@ fair share (no route); read replicas, load balancer, sharding, API gateway (no r
 queue, pub/sub, stream processing, WebSockets (nothing asynchronous); circuit breaker (no outbound call); search
 index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (no new store).
 
+### 4.5 Where an opened screen appears: design (owner, 2026-12-29; built in its own pull requests)
+
+An action, a button, a link counter, a menu entry or a server action's answer that opens a screen says where, so
+the client never guesses (owner, 2026-12-29). Builds on 2.2 "Actions", 4 "Registries", 4.3 (addresses, part 6) and
+4.4 part 7 (components), and re-decides none of them. Built structurally (owner, 2026-12-29): names come from the
+table, never a fixed enum or a special case for one action or model.
+
+**1. The targets.** `current`: in the screen in front, adding a crumb. `new`: a dialog over the screen (a wizard,
+a quick create, "Search more"); closing it returns to the screen. `main`: a new root, replacing the crumb trail.
+`pane`: a docked pane beside the main one. `fullscreen`: the screen alone, the shell stepped away. `inline`: inside
+the calling view, in place. One table, `crates/zn-engine/src/targets.rs` (`TARGETS`, each entry a name, a version
+and whether it needs a calling view), mirrored by `packages/sdk/src/targets.ts` (`TARGET_NAMES`, no imports, so
+the client reads the same file) and kept equal by a zn-engine test that reads the SDK file. Owned names, not a
+closed enum: a later target joins as an entry (a module's with the client build and the `client` need, 11.2's
+naming); until then any other name is `ZN-E564` (SDK `ZN-M221`). The manifest schema lists the six as the
+authoring aid; `zn check` judges by the table, so a new target changes the table, the mirror and the schema in one
+pull request.
+
+**2. The declaration.** An ordered set, `targets` in the manifest (`target` in the SDK: one name, or a list whose
+first is the default): the first is the default, every name is allowed, and the order is the fallback order (part
+4). Left out it means `["current"]`, and the SDK never writes that, so manifests without targets mean what they
+meant and no dist or module version moves. Never empty and never repeating (`ZN-E565`, SDK `ZN-M222`, which also
+takes a `target` that is neither a name nor a list of names). The manifest key is optional (`Option` in Rust, as
+`writes` is), so an explicit `[]` is read as written and refused, never taken for "left out" or "every target".
+The check is one function (`check/targets.rs`) run while the registry is built, so the registry load at install
+and start refuses what `zn check` refuses, and the registry holds the checked set (`Targets`: `default_target`,
+`allows`, `iter` in declared order), never an unchecked list. A model action declares it now, an action an
+extension adds too (2.2); every later trigger that opens a screen (a menu entry, a link counter, a command, a
+navigation-only button) declares the same key with the same grammar and the same check, never a second
+spelling. Reason for a set over one value: the answer and the trigger may choose by result and by place, and
+the set is what the module promised at build time.
+
+**3. Narrowing, never widening.** An `action-button` may pick one declared target (`target="pane"`, plain text;
+`ZN-E566` (SDK `ZN-M223`) for an undeclared or bound one, judged like `ZN-E532` against the module that wrote
+it). The answer may name one (`open.target`, `ZN-L630` otherwise, 2.2). The client may map a user's gesture to a
+declared target only. Placement is never access: the opened screen reads through the one access path (rule 9),
+and a missing or unreadable record shows the one notice and the model's list whatever the target.
+
+**4. Which target the client uses, and fallbacks.** The answer's `open.target`, else the trigger's pick, else the
+declared first. An action with `params` opens its argument form at that target before the call; the answer's
+screen opens at its own. Where a target cannot show (`inline` with no calling view; `pane` and `fullscreen` on the
+phone's one column), the client takes the next declared target it can show, then `current`. Address (4.3):
+`current` and `fullscreen` push the screen's address, `current` adding a crumb; `main` pushes it and replaces the
+trail; `new`, `pane` and `inline` leave the address as it is (layout, like open parts). The screen: `open.view`
+when given, else 4.3 part 6. Client-built openings that are not actions (a picker's "Search more", quick create)
+use the same table.
+
+**5. What the client receives.** The screen index (4.1 part 3) carries each action its views name with its
+targets; the view tree carries an `action-button`'s `target`; the action answer carries `open` (`model`, `id` or
+`filter` or neither, `view`, and `target` only when the logic named one). The AI catalog lists no targets (a tool
+has no screen); MCP and chat pass `open` through as data.
+
+**6. Budgets and limits.** No statement added: the declaration is registry data, the answer's check runs in
+process before the write set is applied, the opened screen's read is the one the client sends anyway (a test pins
+the action route's count with and without `open`). No new setting: at most six names; one `open` per answer
+inside the logic result memory bound; its filter inside the caller-filter caps, refused with a code, never cut.
+
+**7. Codes.** Reserved: `ZN-E564`-`ZN-E569`, `ZN-M221`-`ZN-M224`, `ZN-L630`-`ZN-L634`. `zn check`: `ZN-E564` an
+unknown target name, `ZN-E565` targets empty or repeated, `ZN-E566` an `action-button`'s target undeclared or
+bound. The SDK mirrors them at build time: `ZN-M221`, `ZN-M222` (also a `target` of the wrong shape), `ZN-M223`
+(its own module's actions). Run time, each with its `logic.*` name: `ZN-L630` `logic.open_target` (an answer's
+target outside the declared set), `ZN-L631` `logic.open_no_screen` (an `open` from a schedule, an automation or an
+inbound hook), `ZN-L632` `logic.open_unresolved` (an `open` that does not resolve), `ZN-L633` `logic.open_call`
+(the glue's refusal of `ctx.open`). The rest are spare.
+
+**8. Build order.** PR 1, alone (#919): `extend()` taking actions (2.2), the table, the manifest key and schema
+(with its SDK copy), `zn check` and the registry, the SDK's `target`, `ZN-E564`, `ZN-E565` and their mirrors
+`ZN-M221`, `ZN-M222`, this text. PR 2: the answer: zn-runtime's `open` shape, zn-server's check
+(`ZN-L630`-`ZN-L632`) for actions and every other write-set caller, dry runs and request keys, the glue's
+`ctx.open` and `ZN-L633`, the action's targets passed to its glue entry, the schema's action text naming `open`, a
+spec example using it. PR 3, beside PR 2: the `action-button` `target` prop, `ZN-E566` and `ZN-M223`. With the
+client: part 4. Each later trigger's design adds `targets` with part 2's check.
+
+**Section 12 concepts.** Apply: caching (registry and screen index, nothing per request); SQL transactions (a
+refused `open` rolls back the action's transaction); idempotency key (a replay returns the same `open`); API
+gateway (the existing action route); monitoring (the route's existing counts). Do not apply: database index (no
+new read path), read replicas, sharding, consistent hashing and load balancer (no state or placement), message
+queue, pub/sub, stream processing, WebSockets and saga (nothing asynchronous), rate limiting and circuit breaker
+(no new endpoint or outbound call), search index, object storage, Bloom filter, NoSQL, CAP, replication and leader
+election (nothing stored).
+
 ## 5. Migrations and upgrades
 
 - Declarative by default: the planner diffs the installed manifest against the new one and emits ordered,
@@ -10069,7 +10225,8 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     read by the lateral above, every branch gated on `count > rows` (checked once per group before it reads). A
     group takes exactly one side; when no group is small, the semi join's inner side is empty and the hash join
     ends after the one outer row it fetches first, so the scan side costs nothing. `rows` is `ZN_GROUP_SCAN_ROWS`
-    (default 2,000, 0 to 1,000,000; 0 reads every group by its lateral (or by its walk, #881); out of range
+    (default 2,000, 0 to 1,000,000; 0 reads every group by its lateral (or by its walk, #881; with no index for
+    the order only past an eighth of the page, #891); out of range
     `ZN-H733` inside
     `ZN-H430`), bound once for both sides. The `ref` keys' laterals stay behind the gate (#848), and so do both
     sides. On the scan side a nullable key compares as `ARRAY[k]` (array equality takes two nulls as equal and
@@ -10147,8 +10304,7 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     19, and fixes neither ad hoc groupings nor the first reads; a grouping used often belongs in the view's
     declared `group_by`, which the planner indexes); the seek alone (one early row per group puts it back at the
     start, 7.5 to 8.8 s); every group by the scan (2.3 to 2.7 s where the laterals take 0.3 to 0.4 s). A records
-    order no index holds whole keeps the laterals (9.3 s for 80 spread large groups, where the scan alone takes
-    2.6 s but loses on few huge groups): its own issue, #891. Proved in `crates/zn-sql/tests/grouped.rs`: over
+    order no index holds whole keeps the laterals, bounded by the share below (#891). Proved in `crates/zn-sql/tests/grouped.rs`: over
     four layouts (the key following the order, an early row per group, spread, few huge with many tiny), a
     nullable first order term both ways, a twin order, the null key group, a filter dropping each group's head,
     a clustered filter and the fixture's own reads, at splits 0, 3, 100 and every group, from the seek and
@@ -10157,6 +10313,58 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     index condition and reads at most `cap + 1` rows while the scan side fetches at most one, and on the
     early-row page each walk reads at most its count and the scan numbers exactly the short groups' rows; a
     group of exactly the split is not walked; one statement.
+    *A lateral only past an eighth of the page* (2026-12-29, #891). Where no index holds the records' order
+    (`Walk::Laterals`), a large group's lateral is one read of the filter and a top-N of `cap + 1`, so a page of
+    p large groups cost p reads: 37 month groups of 27,000 on 1M orders ordered by `total` answered `503
+    ZN-H453` at 8.0 s over HTTP (the 2026-12-29a review). Now a group of more than `rows` records takes its
+    lateral only when it also holds more than an eighth of the page's records (`count * 8 > the sum of the
+    page's counts`, `zn_sql::render::LATERAL_SHARE`); every other group of the page goes to the partitioned scan
+    (`count <= rows OR count * 8 <= sum`, the gate's complement, so a group takes exactly one side). The sum is an
+    uncorrelated scalar subquery over `"zn$p"` (alias `"zn$q"`) in both conditions: Postgres runs it once as an
+    init plan per condition and checks the laterals' one in each branch's one-time filter, so a lateral not
+    taken reads nothing. No new parameter (8 is a literal), no contract change (`KeyPath`, `Walk` and `Seek`
+    keep their shape), no new setting: 8 picks a plan, caps no data and bounds no input, and the bound holds for
+    any value of at least 2. The bound: the group page reads the filter once; fewer than 8 large groups are read
+    by a lateral each, one read of the tenant through the filter and a top-N; every other group by the one scan
+    side, one more read and a sort of at most the page's rows (at most the filter). So a page costs at most 9
+    reads and one sort of the filter, never groups x rows. With no grouping the one group holds the whole page,
+    so past `rows` it keeps its lateral. `ZN_GROUP_SCAN_ROWS` 0 no longer sends every group to its lateral on
+    this path, only those past the share. Why 8 (the design's measurements, 1M and 200k rows, an order on a
+    text field): all laterals and all sorted tie at 10 equal groups covering the filter; the marginal group,
+    beside a scan side that runs anyway, crosses between a tenth and a seventh of the page (groups of 10.1% lost
+    1.0 to 1.2 s on their laterals, groups of 15% won 0.4 s); 8 keeps the 15% and 20% wins, and its worst case,
+    groups just over an eighth, costs 0.3 s over the scan side (3.66 against 3.36 s). Every layout measured
+    there was under 5 s, against main over it on 80 spread groups of 12,500 (14 to 17 s), 20 and 40 equal
+    groups (5.4 and 9.9 s) and 5 x 150,000 beside 75 x 3,333 (25.2 s), with md5-identical answers on every
+    layout, both filters, the nullable key and shares 6, 8 and 10. Measured again on this build's statement
+    (scratch database, 1M orders of one tenant beside 1k of another, eight record columns, ordered by
+    `numeric` `total` then id with no index for it, FORCE RLS as the application role, `jit` off, typed
+    parameters, page 80, `cap` 20, `rows` 2,000, best of 3, the VM at load 4 to 7 on 2 cores): 37 groups of
+    27,000, main 7.14 s (17.6 s in `EXPLAIN ANALYZE`, 37 laterals of a 1M-row scan each), now 3.30 s (no
+    lateral, one sort spilling 88 MB); 80 spread groups of 12,500, main 12.91 s (28.4 s in `EXPLAIN`, 80
+    laterals), now 2.80 s; 5 groups of 200,000, main 1.47 s, now 1.34 s (the same 5 laterals, the scan side
+    empty); every group by the scan alone 3.31, 2.85 and 3.17 s. Answers md5-identical in every form.
+    Rejected (the design): one form for the whole page, every large group by its lateral or every one sorted
+    (a page mixing huge and medium groups loses either way: 25.2 s or 3.3 to 4.0 s against 3.05 s per group);
+    the scan for every group (few huge groups go from 1.9 to 3.4 s, #881's rejected form); an incremental sort
+    (needs input presorted on the keys, which no index gives here); a top-N aggregate per group (a framework
+    function, slower per row than the sort); an index on demand (runtime DDL outside the planner; a sort used
+    often belongs in the view's declared order, which the planner indexes, and then the walk applies). Measured
+    and not adopted: a narrow window, numbering only the keys, the order terms and the id and fetching the kept
+    rows by primary key (a `LATERAL ... LIMIT 1` per kept row; a plain join was hashed over the whole table,
+    3.55 s). At `cap` 20 it was faster (37 groups 2.74 against 3.30 s, the sort spilling 32 MB instead of 88;
+    80 spread 2.35 against 2.80 s; with two record columns 2.75 to 2.85 against 2.86 to 2.89 s), but each kept
+    row is a random heap probe, so at `cap` 1,000 (80,000 kept rows) it was slower (2 columns 3.20 to 3.24
+    against 2.35 to 2.69 s, 8 columns 3.48 against 3.12 s): it does not win on every page, and the worst case is
+    the one the bound is for. Risk accepted: a selective unindexed caller filter still sends a group holding a
+    fifth of the filter to its lateral, which reads every row the filter crosses (1.1 to 1.4 s against 0.6 s
+    sorted at 1M); never slower than main (the same plan) and at most 7 reads. Rule 17: one statement
+    (`crates/zn-server/tests/roundtrips.rs` "group orders by an unindexed field with records in an unindexed
+    order" stays at 1). Proved in `crates/zn-sql/tests/grouped.rs` by loops, never time: few huge groups run
+    exactly their 5 laterals and the scan numbers nothing; many medium groups and a page of 80 large groups run
+    none and the scan numbers them; a mix runs exactly its 2 groups past the share; 8 equal groups (exactly an
+    eighth each) run none and one card more in one group runs exactly that one; the share's init plans run once;
+    every share layout at splits 0, 3 and every group answers what the laterals answer.
     Should a page pass the statement bound (a 10M row filter is about ten times these times, the aggregate
     alone near the bound), the read is refused with `ZN-H453` like any aggregate under the lane limits, never
     cut silently, and a narrower filter is answered (rule 18). The caller's scope and filter stay in the `WHERE`

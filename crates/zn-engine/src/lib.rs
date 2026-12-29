@@ -18,3 +18,5 @@ pub mod view_components;
 pub mod views;
 // Appended: the write check of money (docs/decisions.md 7.20 part 4).
 pub mod money;
+// Appended: where an opened screen appears (docs/decisions.md 4.5).
+pub mod targets;

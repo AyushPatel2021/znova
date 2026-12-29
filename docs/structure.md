@@ -258,7 +258,12 @@ znova/
                                   `registry/principal.rs` (`ZN-E478`), `check/money.rs` (`ZN-E470`,
                                   `E472`-`E474`, `E479`; `E471` in `check/formula.rs`), `money.rs`
                                   (`fits`: the money a write fits, `ZN-H872`, `ZN-H873`; unit tests
-                                  in `money/tests.rs`), `tests/money.rs`
+                                  in `money/tests.rs`), `tests/money.rs`,
+                                  action targets (decisions 4.5): `targets.rs` (the table `TARGETS`
+                                  and the checked set `Targets`; its test reads the SDK's mirror
+                                  `targets.ts`), `check/targets.rs` (`ZN-E564`, `E565`, run while the
+                                  registry is built), `tests/targets.rs` (with the actions an extension
+                                  adds, `registry/actions.rs`)
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -667,7 +672,9 @@ znova/
                                   view-limits.ts; decisions 4.2 part 11; the element policy both sides
                                   read, view-policy.json, and the template and patch types in
                                   manifest.ts, decisions 4.4), and
-                                  mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts),
+                                  mailboxes (mailbox.ts), the action targets (targets.ts, `TARGET_NAMES`
+                                  and `Target`, no imports so the client reads it too; zn-engine's
+                                  `targets.rs` is the contract, decisions 4.5), the typed registry (`zn-types`, registry.ts),
                                   the source positions of the declarations (positions.ts, read in the
                                   check's parser child; joined to the manifest and written to
                                   dist/sources.json by sources.ts, decisions 4 "Source positions");
@@ -1167,7 +1174,7 @@ next to `zn` (above its binary, or in the repository it was built in; never one 
 on the Node.js pinned in the `.nvmrc` above it (`ZN_NODE`, else `node` on PATH at that version, else
 `$NVM_DIR`'s, `~/.nvm` by default), passing it only `PATH`, `HOME`, `NVM_DIR`, `ZN_NODE`, `ZN_LOG`,
 `ZN_MODULE_PATH`, `TMPDIR`, `XDG_CACHE_HOME`, `ZN_BUILD_DEFINITION_DEPTH`, `ZN_BUILD_DEFINITION_NODES`,
-`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`, `ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CACHE`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS`, `ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`, `ZN_BUILD_DATA_ROWS`, `ZN_BUILD_DATA_BYTES`, `ZN_BUILD_CHECK_MEMORY_MB`, `ZN_BUILD_CHECK_FILE_MS` and `ZN_BUILD_CHECK_MB_MS` (as
+`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`, `ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CACHE`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS`, `ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`, `ZN_BUILD_DATA_ROWS`, `ZN_BUILD_DATA_BYTES`, `ZN_BUILD_CHECK_MEMORY_MB`, `ZN_BUILD_CHECK_FILE_MS`, `ZN_BUILD_CHECK_MB_MS` and `ZN_BUILD_CHECK_ANSWER_BYTES` (as
 `zn help build` lists them); `zn check` runs no Node.js. `zn check` points each finding at the source file and line
 (`check/locate.rs`: the model, security or principal file, a view's `views/<name>.vue` at its root attribute, a
 template or patch pointer's `views/<name>.vue` at the deepest line the manifest records, else the line in
@@ -1216,12 +1223,12 @@ the sandbox only reads, pruned after 30 idle days: decisions 4
 "The compile cache"), never in the
 repository, and CI sets it `off`, so CI always builds; a cache folder another user could write to is not
 used; `zn build` passes `ZN_BUILD_CACHE`, `ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`,
-`ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS`, `ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`, `ZN_BUILD_DATA_ROWS`, `ZN_BUILD_DATA_BYTES`, `ZN_BUILD_CHECK_MEMORY_MB`, `ZN_BUILD_CHECK_FILE_MS`, `ZN_BUILD_CHECK_MB_MS` and `XDG_CACHE_HOME` through to it; the private copy leaves out `node_modules`, `dist`, `.git` and the top-level `data/` and `demo/` (shipped records, read by install from the folder, never copied, hashed or capped); `--rebuild` builds everything; a cache problem is the warning
+`ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS`, `ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`, `ZN_BUILD_DATA_ROWS`, `ZN_BUILD_DATA_BYTES`, `ZN_BUILD_CHECK_MEMORY_MB`, `ZN_BUILD_CHECK_FILE_MS`, `ZN_BUILD_CHECK_MB_MS`, `ZN_BUILD_CHECK_ANSWER_BYTES` and `XDG_CACHE_HOME` through to it; the private copy leaves out `node_modules`, `dist`, `.git` and the top-level `data/` and `demo/` (shipped records, read by install from the folder, never copied, hashed or capped); `--rebuild` builds everything; a cache problem is the warning
 `ZN-M123`, a setting out of range `ZN-M122`. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:lead=crm:deal` a model's,
 `--retire` drops softly, `--frozen` fails instead of changing the lockfile (CI). Definitions run from a
 private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux): before it starts,
 every `.ts` file of the copy but tests is stripped by Node and read with TypeScript's own parser, in a
-bounded child process (`shadow-parse.ts`, under `prlimit` with a core limit of 0 and a memory limit (the kernel's data limit) of `ZN_BUILD_CHECK_MEMORY_MB` for it and its compiler each, with an address space 16 GiB above it, V8's heap at half of it and the compiler's `GOMEMLIMIT` at 85 % of it (batches are cut to fit under it at 1 GiB plus 128 bytes per byte of their source; a folder that needs more on its own, or a parser that runs out of it, is `ZN-M036`), `prlimit.ts`, one per batch of at most 16 folders and 32 MB of source, `ZN_BUILD_CHECK_BATCH_FOLDERS` and `ZN_BUILD_CHECK_BATCH_BYTES`, so the compiler starts once per batch; `ZN_BUILD_CHECK_MS` (30 s) and 4 MB of answer per folder in the batch, `ZN_BUILD_CHECK_REQUEST_MS` (10 s) per compiler request (the batch's syntax trees, asked as one program of its sources: per folder), both with the batch's size allowance on top (`ZN_BUILD_CHECK_FILE_MS`, 20 ms per file, and `ZN_BUILD_CHECK_MB_MS`, 15 s per MB of source), one more try with a new compiler when it stops or stalls, its last stage mark named in every error: decisions 4 "The check's own bounds"; a batch's files are read only when it is sent; its compiler reads the sources and nothing else, from a full request file system and a host file system serving only them, `shadow-host.ts`), for a `today`, `always` or `never` that is not the SDK's
+bounded child process (`shadow-parse.ts`, under `prlimit` with a core limit of 0 and a memory limit (the kernel's data limit) of `ZN_BUILD_CHECK_MEMORY_MB` for it and its compiler each, with an address space 16 GiB above it, V8's heap at half of it and the compiler's `GOMEMLIMIT` at 85 % of it (batches are cut to fit under it at 1 GiB plus 128 bytes per byte of their source; a folder that needs more on its own, or a parser that runs out of it, is `ZN-M036`), `prlimit.ts`, one per batch of at most 16 folders and 32 MB of source, `ZN_BUILD_CHECK_BATCH_FOLDERS` and `ZN_BUILD_CHECK_BATCH_BYTES`, so the compiler starts once per batch; `ZN_BUILD_CHECK_MS` (30 s) and an answer bound per folder in the batch (`ZN_BUILD_CHECK_ANSWER_BYTES`, 4 MiB, 0 for the folder's share alone, plus 1 KB per file and 32 bytes per byte of its file names and source; batches cut to 256 MiB of bounds, one answer at most V8's longest string; the source positions travel as a compact table of paths, each path built once and only when used, within a third of the bound in segments), `ZN_BUILD_CHECK_REQUEST_MS` (10 s) per compiler request (the batch's syntax trees, asked as one program of its sources: per folder), both with the batch's size allowance on top (`ZN_BUILD_CHECK_FILE_MS`, 20 ms per file, and `ZN_BUILD_CHECK_MB_MS`, 15 s per MB of source), and each request about one file (its syntax tree, its syntax errors) with `ZN_BUILD_CHECK_MB_MS` per MB of that file on top, every deadline cut to Node's longest timer (2^31 - 1 ms), one more try with a new compiler when it stops or stalls, its last stage mark named in every error: decisions 4 "The check's own bounds"; a batch's files are read only when it is sent; its compiler reads the sources and nothing else, from a full request file system and a host file system serving only them, `shadow-host.ts`), for a `today`, `always` or `never` that is not the SDK's
 (`packages/sdk/src/shadow.ts`, ZN-M092), for a name starting with `__zn` (ZN-M135) and for a binding of a
 global of the logic runtime, or an assignment of one by name (ZN-M136, the list `packages/sdk/src/runtime-globals.json`, held
 equal to `zn_runtime::GLOBALS` by `crates/zn-runtime/tests/conformance`; the same parse reads every compute
@@ -1289,7 +1296,16 @@ ZN_BUILD_CHECK_FILE_MS 20 (what each source
 file of a parser batch adds to its time and to
 its wait for the syntax trees, 0..60000),
 ZN_BUILD_CHECK_MB_MS 15000 (what each MB of
-source adds to both, 0..3600000),
+source adds to the batch's time, to its wait
+for the syntax trees and, per MB of that
+file, to each file's request, 0..3600000),
+ZN_BUILD_CHECK_ANSWER_BYTES 4194304 (the base
+of the parser's answer per folder, which adds
+1024 per file and 32 per byte of its file
+names and source, 0..1073741824; 0 leaves the
+folder's share alone; one answer at most V8's
+longest string, about 512 MiB, and a batch's
+bounds at most 256 MiB),
 ZN_BUILD_CHECK_MEMORY_MB 5120 (the memory the
 parser and its compiler may use, each, the
 kernel's data limit, 1024..132096; a batch
@@ -1577,10 +1593,14 @@ group of a grouping no index leads with is
 read by the page's one partitioned scan while
 its count is at most this; above it, walked
 along the records' order when an index holds
-it whole (#881), else by its own lateral; 0
-walks (or reads by its lateral) every group
-first; out of range ZN-H733 inside ZN-H430;
-decisions 5 *A view's grouping*);
+it whole (#881), else by its own lateral, but
+only when it also holds more than an eighth
+of the page's records (#891, the scan takes
+the rest); 0 walks every group first, and
+with no index for the order sends a group to
+its lateral only past that eighth; out of
+range ZN-H733 inside ZN-H430; decisions 5 *A
+view's grouping*);
 writes, decisions 8 "Waves":
 ZN_LOCK_CAP 10000 (1 to 1000000; also cuts
 a write set's runs, decisions 2.3

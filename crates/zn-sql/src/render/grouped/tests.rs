@@ -459,19 +459,33 @@ fn an_unindexed_key_reads_small_groups_by_one_scan_and_large_ones_by_gated_later
             r#""g1"."state" AS "k0" FROM (SELECT "g1".*, row_number() OVER (PARTITION BY "g1"."state" "#,
             r#"ORDER BY "g1"."name" ASC NULLS LAST, "g1"."id" ASC NULLS LAST) AS "zn$n" "#,
             r#"FROM "sales_order" AS "g1" WHERE "g1"."tenant_id" = $1::int8 "#,
-            r#"AND ("g1"."state") IN (SELECT "zn$p"."c0" FROM "zn$p" WHERE "zn$p"."c1" <= $4::int8)) "#,
+            r#"AND ("g1"."state") IN (SELECT "zn$p"."c0" FROM "zn$p" WHERE ("zn$p"."c1" <= $4::int8 "#,
+            // ... and the large groups holding at most an eighth of the page (#891).
+            r#"OR "zn$p"."c1" * 8 <= (SELECT sum("zn$q"."c1") FROM "zn$p" AS "zn$q")))) "#,
             r#"AS "g1" WHERE "g1"."zn$n" <= $3::int8) AS "zn$x" GROUP BY "zn$x"."k0") AS "zn$r" "#,
             r#"ON "zn$r"."k0" = "zn$p"."c0" "#,
-            // The large groups: a lateral each, gated on the group's count.
+            // The large groups holding more than an eighth of the page: a lateral each, gated on
+            // the group's count and its share (#891).
             r#"LEFT JOIN LATERAL (SELECT array_agg(ROW("zn$x"."c0", "zn$x"."c1") "#,
             r#"ORDER BY "zn$x"."o0" ASC NULLS LAST, "zn$x"."o1" ASC NULLS LAST) AS "a" FROM (("#,
             r#"SELECT "g1"."id" AS "c0", "g1"."name" AS "c1", "g1"."name" AS "o0", "g1"."id" AS "o1" "#,
             r#"FROM (SELECT "g1".* FROM "sales_order" AS "g1" WHERE "g1"."tenant_id" = $1::int8 "#,
-            r#"AND "zn$p"."c1" > $4::int8 AND "g1"."state" = "zn$p"."c0" "#,
+            r#"AND "zn$p"."c1" > $4::int8 "#,
+            r#"AND "zn$p"."c1" * 8 > (SELECT sum("zn$q"."c1") FROM "zn$p" AS "zn$q") "#,
+            r#"AND "g1"."state" = "zn$p"."c0" "#,
             r#"ORDER BY "g1"."state" ASC NULLS LAST, "g1"."name" ASC NULLS LAST, "#,
             r#""g1"."id" ASC NULLS LAST LIMIT $3::int8) AS "g1")) AS "zn$x") AS "zn$l" ON true"#,
             r#") AS "zn$g" ORDER BY "zn$g"."c0" ASC NULLS LAST"#,
         )
+    );
+    // The share is the renderer's literal, never a parameter: the page's total is read from
+    // `"zn$p"` in both conditions, which are each other's complement.
+    assert_eq!(LATERAL_SHARE, 8);
+    assert_eq!(
+        st.sql.matches(r#"FROM "zn$p" AS "zn$q""#).count(),
+        2,
+        "{}",
+        st.sql
     );
     // The laterals' values (tenant, page, cap + 1), then the split's count, bound once for both
     // sides.
@@ -485,8 +499,8 @@ fn an_unindexed_key_reads_small_groups_by_one_scan_and_large_ones_by_gated_later
         ]
     );
     assert_eq!(st.sql.matches("$4::int8").count(), 2, "{}", st.sql);
-    // 0: no group is small, so every group goes by its lateral (the scan side's inner set is
-    // empty); the text is the same.
+    // 0: no group is small, so every group goes by its lateral when it holds more than an eighth
+    // of the page, by the scan otherwise; the text is the same.
     let mut q = scanned(&[("state", false)]);
     q.records.path = KeyPath::Scan {
         rows: 0,
@@ -527,7 +541,8 @@ fn a_nullable_key_of_the_scan_compares_as_an_array_in_one_scan_at_any_count() {
     assert!(
         s.contains(concat!(
             r#"AND (ARRAY["g1"."state"], "g1"."kind") IN "#,
-            r#"(SELECT ARRAY["zn$p"."c0"], "zn$p"."c1" FROM "zn$p" WHERE "zn$p"."c2" <= $4::int8)"#
+            r#"(SELECT ARRAY["zn$p"."c0"], "zn$p"."c1" FROM "zn$p" WHERE ("zn$p"."c2" <= $4::int8 "#,
+            r#"OR "zn$p"."c2" * 8 <= (SELECT sum("zn$q"."c2") FROM "zn$p" AS "zn$q")))"#
         )),
         "{s}"
     );
@@ -538,17 +553,20 @@ fn a_nullable_key_of_the_scan_compares_as_an_array_in_one_scan_at_any_count() {
         )),
         "{s}"
     );
-    // The large groups' laterals keep their gated branches, each behind the count's gate.
+    // The large groups' laterals keep their gated branches, each behind the count's gate and the
+    // share's.
     assert!(
         s.contains(concat!(
-            r#"AND "zn$p"."c2" > $4::int8 AND "zn$p"."c0" IS NOT NULL AND "g1"."state" = "zn$p"."c0" "#,
+            r#"AND "zn$p"."c2" > $4::int8 AND "zn$p"."c2" * 8 > (SELECT sum("zn$q"."c2") FROM "zn$p" AS "zn$q") "#,
+            r#"AND "zn$p"."c0" IS NOT NULL AND "g1"."state" = "zn$p"."c0" "#,
             r#"AND "g1"."kind" = "zn$p"."c1" ORDER BY"#
         )),
         "{s}"
     );
     assert!(
         s.contains(concat!(
-            r#"AND "zn$p"."c2" > $4::int8 AND "zn$p"."c0" IS NULL AND "g1"."state" IS NULL "#,
+            r#"AND "zn$p"."c2" > $4::int8 AND "zn$p"."c2" * 8 > (SELECT sum("zn$q"."c2") FROM "zn$p" AS "zn$q") "#,
+            r#"AND "zn$p"."c0" IS NULL AND "g1"."state" IS NULL "#,
             r#"AND "g1"."kind" = "zn$p"."c1" ORDER BY"#
         )),
         "{s}"
@@ -565,6 +583,14 @@ fn a_nullable_key_of_the_scan_compares_as_an_array_in_one_scan_at_any_count() {
     assert_eq!(s.matches(r#"FROM "sales_order" AS "g1""#).count(), 2, "{s}");
     assert!(!s.contains(" UNION ALL "), "{s}");
     assert_eq!(s.matches(" IS NOT DISTINCT FROM ").count(), 3, "{s}");
+    // The null-safe branch holds the share's gate too.
+    assert!(
+        s.contains(concat!(
+            r#"AND "zn$p"."c4" > $4::int8 AND "zn$p"."c4" * 8 > (SELECT sum("zn$q"."c4") FROM "zn$p" AS "zn$q") "#,
+            r#"AND "g1"."a" IS NOT DISTINCT FROM "zn$p"."c0""#
+        )),
+        "{s}"
+    );
     assert!(
         s.contains(r#"(ARRAY["g1"."a"], ARRAY["g1"."b"], ARRAY["g1"."c"], "g1"."d") IN"#),
         "{s}"
@@ -590,11 +616,22 @@ fn a_scan_without_a_grouping_numbers_the_one_group_without_a_partition() {
     );
     // The one group is read by the scan when it is small, by the lateral when it is not.
     assert!(
-        s.contains(r#"AND EXISTS (SELECT FROM "zn$p" WHERE "zn$p"."c0" <= $4::int8)) AS "g1""#),
+        s.contains(concat!(
+            r#"AND EXISTS (SELECT FROM "zn$p" WHERE ("zn$p"."c0" <= $4::int8 "#,
+            r#"OR "zn$p"."c0" * 8 <= (SELECT sum("zn$q"."c0") FROM "zn$p" AS "zn$q")))) AS "g1""#
+        )),
         "{s}"
     );
     assert!(s.contains(r#"AS "zn$r" ON true LEFT JOIN LATERAL"#), "{s}");
-    assert!(s.contains(r#"AND "zn$p"."c0" > $4::int8 ORDER BY"#), "{s}");
+    // The one group holds the whole page, so past `rows` it always passes the share: one read and
+    // a top-N, never a sort of the filter.
+    assert!(
+        s.contains(concat!(
+            r#"AND "zn$p"."c0" > $4::int8 "#,
+            r#"AND "zn$p"."c0" * 8 > (SELECT sum("zn$q"."c0") FROM "zn$p" AS "zn$q") ORDER BY"#
+        )),
+        "{s}"
+    );
     assert!(
         s.ends_with(r#"AS "zn$l" ON true) AS "zn$g""#),
         "no outer order: {s}"
@@ -673,7 +710,8 @@ fn the_scoped_scan_guards_both_tables_binds_each_value_once_and_keeps_the_key_re
     assert!(
         st.sql.contains(concat!(
             r#"FROM "sales_order" AS "g1" WHERE "zn$t"."t" IS NOT NULL AND "g1"."tenant_id" = $1::int8 "#,
-            r#"AND "g1"."amount" > $4::int8 AND "zn$p"."c1" > $6::int8 AND"#
+            r#"AND "g1"."amount" > $4::int8 AND "zn$p"."c1" > $6::int8 "#,
+            r#"AND "zn$p"."c1" * 8 > (SELECT sum("zn$q"."c1") FROM "zn$p" AS "zn$q") AND"#
         )),
         "{}",
         st.sql
@@ -729,7 +767,7 @@ fn the_scan_joins_refs_and_files_once_after_the_cut() {
     );
     // The joins come after the numbered rows and before the cut, so only kept rows join.
     let joins = s.find(r#"LEFT JOIN "contacts_contact" AS "r1""#).unwrap();
-    let numbered = s.find(r#"<= $4::int8)) AS "g1""#).unwrap();
+    let numbered = s.find(r#"AS "zn$q")))) AS "g1""#).unwrap();
     let cut = s.find(r#"WHERE "g1"."zn$n" <= $3::int8"#).unwrap();
     assert!(numbered < joins && joins < cut, "{s}");
     assert!(
