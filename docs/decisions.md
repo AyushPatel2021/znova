@@ -1284,13 +1284,23 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     - *Fan-out* (D4): a source with F children in one inner model reads F index entries per page while it is the
       walk's source (the foreign key's index is `(tenant_id, column)`, not ordered by id), F^2 / cap over its
       pages; accepted and tested at 3 x cap + 1. An index ordered by id is built only if 3c's bench measures it slow.
+      Many wide sources do not multiply it (#897, measured): the walk's sources keep their order into an incremental
+      sort under the page's limit, so a page of 50 sources of cap children each reads the children of the two
+      sources it needs (2 x cap rows), never a lateral per source (50 x cap).
     - *Tests:* `cascade/cursor/tests.rs`, `cascade/job/tests.rs` and `tests/cascade_job.rs` as `zn_app` (the gate
       equal and every difference, in its schema only; the start's rows in one statement and nothing behind a
       failing gate; walk pages at most the cap resuming from the cursor at 3 x cap + 1; a diamond once and a cycle
       ending; levels read by the round index at depth 1,000; joiners and escapees in pages, roots kept; the fence
       passing only after an older transaction ends; the phase move one per tenant, oldest first, waiting only for
       live older jobs; one adoption for two workers; the route for its starter only in one statement; the
-      clean-up in pages; every statement led by `tenant_id`; the role check's schema).
+      clean-up in pages; every statement led by `tenant_id`; the role check's schema). The plan proofs EXPLAIN the
+      statements as the code sends them, never a copy (#897): `zn_sql::meter::capture` (test builds only, with the
+      `meter` feature) returns every rendered statement a future sent with its parameters, and
+      `job_statements_tenant_led` binds them as the client does, with sequential scans off: every statement reads
+      our tables by an index whose condition leads with the tenant as the statement's own value or a join from a
+      row led by it, never by the row policy's setting alone (the start inserts and reads only the catalog).
+      `a_walk_over_wide_sources_reads_about_its_page` reads the walk's rows by EXPLAIN ANALYZE of the statement
+      as sent.
   - *Removing users* (part 3b step 3, 2026-12-28, lead under autopilot). A delete job's pages remove a page of
     principal records at a time, so the credentials go the same way: `zn_auth::credential::remove_users(tx,
     users)` deletes the credentials of every user given in one statement (`zn_sql::query::DeleteKeyed`,
@@ -3662,6 +3672,30 @@ only wake a worker sooner.
   - `Step::Done`: the existing completion (`complete_held`) with the last page.
   - A failure rolls the page back and releases the job as a plain job's failure would; a timeout at the lease's
     deadline the same (`ZN-J705`). A cut at shutdown drops the page in flight only: every page before it stays.
+  - Hardening (#898, 2026-12-28, lead under autopilot): (1) a run that committed a page before a retryable
+    failure or the end of its lease gives its attempt back (`zn_sql::queue::Release::Progressed`: a retry with
+    the error and the attempt's backoff, attempts less one), so only runs that fail before any progress spend
+    attempts and a long job that keeps moving is never buried for the failures of its life; a `Never` failure
+    still buries. Chosen over counting consecutive failures, which needs a column more for the same effect.
+    The bound on retries: a handler resumes at the page that failed, so when that page fails again the next
+    run fails before any progress and spends its attempt; a page that keeps failing is buried after
+    `max_attempts` runs past the last committed page.
+    (2) The runner reads the worker's stopping flag: once the shutdown began, a page that goes on gives the job
+    back with its own `COMMIT` (`Later{0}`, `ready` at once for the next worker, no attempt spent, no
+    `ZN-J705`), and a run halted before a page (in a pause, or before its first) gives it back in one write.
+    (3) A slice spent waits the pause when it is longer than `MIN_LATER`, not `MIN_LATER`. (4) No page starts
+    that, as long as the run's longest page so far (from asking for its connection to its answer), would end
+    after the slice; the slice never passes the lease's deadline, so a run gives the job back instead of
+    being cut at the lease's end. (5) The pace is two settings read at start, `ZN_BULK_RUN_S` (30, 1 to 290,
+    below the default lease of 300 s less its 5 s margin; `ZN-H516`) and `ZN_BULK_PAUSE_MS` (50, 0 to 60,000;
+    `ZN-H517`), and `Worker::new` refuses a bulk kind whose pace is outside them (`ZN-J713`). (6) Admission is
+    asked again before every page, as an import's is between pages (3.1): the host registers its admission
+    check with `Handlers::with_admission` (a bulk kind without one is refused, `ZN-J713`; the server's is the
+    check that feeds its due listing, held and suspended tenants and a stale view refused), and a tenant no
+    longer admitted for the kind writes no page more: the page in flight gives the job back with its `COMMIT`,
+    otherwise one write does, `ready` again after `MIN_LATER` (a held tenant's listing leases it again once
+    released, a suspended one's parks it), no attempt spent. Every halt is in memory (no statement more); a
+    halt between pages costs the one write. Each counts in `zn_job_bulk_yields_total`.
   - Round trips (rule 17): a page costs the handler's statements and one guard statement, no round trip more
     than its `COMMIT` (a page is what a plain job costs, 5 statements in 3 round trips with one write). Limits
     (rule 18): the slice, the pause, the lease and the tenant's writer share bound a run; a run of any size keeps
@@ -3672,7 +3706,19 @@ only wake a worker sooner.
     no row lock, probed inside it; a wait keeps its page, due on the database's clock; a wait past the longest
     buries with the page rolled back; a stolen lease rolls its page back and runs no other; a held tenant never
     leases one; a cut at shutdown keeps the committed pages; the statements of a three-page job pinned with
-    `zn_testkit::Budget`) and the unit tests of the runner's next move.
+    `zn_testkit::Budget`; and for #898: a failure after a committed page retried with the attempt given back
+    even on the last attempt, a failure before any page buried on it, and a page failing again where its run
+    resumed spending the attempt (two runs, the second buried); a stopping worker giving the job back
+    with the page's commit (under `serve`, and with the visit's statements pinned: no statement more than a
+    page that goes on) and from its pause (the visit pinned at one write more), no page after, each stop
+    landing where the test puts it (the
+    test-only `Worker::stop_leasing`, called from the admission check), never raced against a timer; a slice spent keeping a 5 s pause; no third page
+    started in a 3 s lease after two of a second; admission refused during a page and before the first, then
+    the job going on once admitted; every due time checked exactly against the page's own transaction time,
+    which the test table records, so a late check on a loaded runner cannot fail it) and the unit tests of
+    the runner's next move, of the pace at its edges
+    (and the longest slice below the default lease's deadline), of the registration checks, and of the two
+    settings at their edges in zn-server's configuration.
 - **Codes:** `ZN-J7xx` (docs/error-codes.md).
 
 ## 3. Data

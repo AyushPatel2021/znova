@@ -765,6 +765,14 @@ const LATER: &str = "UPDATE \"zn_job\" SET \"state\" = 'ready', \
      \"run_at\" = now() + make_interval(secs => $4::float8), \
      \"attempts\" = greatest(\"attempts\" - 1, 0), \"lease_until\" = NULL, \"lease_token\" = NULL ";
 
+/// A failed run that committed work first ([`Release::Progressed`], #898): as [`RETRY`], `ready`
+/// again `$4` seconds from now with `$5` as its error, and its lease's attempt given back as
+/// [`LATER`] gives it, guarded like [`complete`].
+const PROGRESSED: &str = "UPDATE \"zn_job\" SET \"state\" = 'ready', \
+     \"run_at\" = now() + make_interval(secs => $4::float8), \
+     \"attempts\" = greatest(\"attempts\" - 1, 0), \"lease_until\" = NULL, \
+     \"lease_token\" = NULL, \"last_error\" = $5::text ";
+
 /// Puts the job back, due `delay` after the transaction's now, without counting the attempt its lease
 /// took (an effect job waiting for a rate limit, an open breaker or deferred units, a plain job
 /// waiting for a spent shared budget); `false` as for [`complete`]. The caller bounds `delay`.
@@ -861,6 +869,10 @@ pub enum Release<'a> {
     Bury { error: &'a str },
     /// `ready` again `delay` after now, the attempt given back ([`later`]).
     Later { delay: std::time::Duration },
+    /// `ready` again `delay_secs` from now, with `error`, as [`Release::Retry`], the attempt given
+    /// back: a run that committed work before it failed (a bulk job's later page, #898), so only
+    /// runs that fail before any progress spend attempts.
+    Progressed { delay_secs: u32, error: &'a str },
 }
 
 fn lease_statement(tenant: TenantId, ask: &Ask<'_>) -> Statement {
@@ -1009,6 +1021,10 @@ fn release_statement(tenant: TenantId, id: i64, token: &str, how: &Release<'_>) 
         Release::Later { delay } => {
             values.push(Value::Float(delay.as_secs_f64()));
             LATER
+        }
+        Release::Progressed { delay_secs, error } => {
+            values.extend([int(i64::from(*delay_secs)), text(error)]);
+            PROGRESSED
         }
     };
     statement(format!("{set}{HELD}"), bound(values))
@@ -1287,6 +1303,20 @@ mod tests {
         });
         assert_eq!(later.sql, format!("{LATER}{HELD}"));
         assert_eq!(later.params, with(vec![Value::Float(2.0)]));
+        let progressed = st(&Release::Progressed {
+            delay_secs: 4,
+            error: "ZN-J703: page 3",
+        });
+        assert_eq!(progressed.sql, format!("{PROGRESSED}{HELD}"));
+        assert!(
+            progressed
+                .sql
+                .contains("\"attempts\" = greatest(\"attempts\" - 1, 0)")
+        );
+        assert_eq!(
+            progressed.params,
+            with(vec![int(4), text("ZN-J703: page 3")])
+        );
         let item = release_item(TenantId(2), 5, "tok", &Release::Complete);
         assert!(!item.rows);
         assert_eq!(item.statement, complete);
