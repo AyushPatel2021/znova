@@ -975,6 +975,8 @@ fn the_refits_left_go_in_pages_and_one_unfit_row_refuses_the_whole_write() -> Re
     zn_sql::block_on(async {
         let s = shop_patched(1_000, FLAT).await?;
         s.state.set_recompute_page(2);
+        // A late set only warns: the pages below are of two ids only if it took.
+        assert_eq!(s.state.recompute_page(), 2);
         s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'JPY', 0)")
             .await?;
         let jpy = currency_id(&s, "JPY").await?;
@@ -1076,6 +1078,100 @@ fn three_decimals_fit_and_a_switch_to_two_refits_them() -> Result {
         let (status, body) = set(json!({"currency": two})).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["record"]["deposit"], json!("1.23"), "{body}");
+        Ok(())
+    })?
+}
+
+/// [`DEPOSIT`] with a line `currency` and `rate` computed together by `lineRate` (its order's
+/// currency; 2 when its order's terms are `double`, else 1), and `fee`, money in that currency
+/// computed as price times rate rounded to two digits, no cut to the currency
+/// (`sales$order_line$compute$fee`): a settle group writing a currency and an input of an amount
+/// whose depends miss it (#940).
+const RATE: Patch<'static> = &|sales| {
+    DEPOSIT(sales)?;
+    let line = sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order_line"))
+        .ok_or("no sales:order_line")?;
+    let fields = line["fields"].as_array_mut().ok_or("no fields")?;
+    let both = json!({ "function": "lineRate", "depends": ["order.currency", "order.terms"],
+                       "store": true });
+    fields.push(json!({
+        "name": "currency", "stable_id": 90, "label": "Currency", "help": "The order's currency",
+        "type": { "kind": "ref", "target": "base:currency" }, "readonly": true, "required": true,
+        "compute": both,
+    }));
+    fields.push(json!({
+        "name": "rate", "stable_id": 91, "label": "Rate", "help": "By the order's terms",
+        "type": { "kind": "decimal", "precision": 16, "scale": 2 }, "readonly": true,
+        "compute": both,
+    }));
+    fields.push(json!({
+        "name": "fee", "stable_id": 92, "label": "Fee", "help": "The price times the rate",
+        "type": { "kind": "money", "currency": "currency" }, "readonly": true,
+        "compute": {
+            "function": "sales$order_line$compute$fee", "depends": ["price", "rate"], "store": true,
+            "formula": { "op": "mul", "args": [{ "field": "price" }, { "field": "rate" }], "scale": 2 },
+        },
+    }));
+    let exports = sales["logic"]["exports"]
+        .as_array_mut()
+        .ok_or("no exports")?;
+    exports.extend([json!("lineRate"), json!("sales$order_line$compute$fee")]);
+    exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    Ok(())
+};
+
+#[test]
+fn a_settle_group_writing_a_currency_and_an_input_defers_the_amount_it_feeds() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(1_000, RATE).await?;
+        s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'JPY', 0)")
+            .await?;
+        let jpy = currency_id(&s, "JPY").await?;
+        // An order of `quantity` units at `price` (a whole total either way); the switch to the
+        // yen doubles the rate in the same group write as the line currency. The fee's group
+        // watches the rate, so that write sets it off: the fee is judged as recomputed, never on
+        // the stale value the currency's write found.
+        for (number, quantity, price, fee) in
+            [("G1", "2", "5.5", Some("11")), ("G2", "4", "5.25", None)]
+        {
+            let body = json!({ "values": order(number, RICH, &[("Pens", quantity, price)]) });
+            let (status, created) = s.post(ACME, ALICE, "sales:order", "records", &body).await?;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            let id = created["record"]["id"].as_i64().ok_or("no id")?;
+            let find = json!({"filter": ["order", "=", id], "fields": ["currency", "rate", "fee"]});
+            let line = async || {
+                let (status, found) = s
+                    .post(ACME, ALICE, "sales:order_line", "search", &find)
+                    .await?;
+                assert_eq!(status, StatusCode::OK, "{found}");
+                Result::Ok(found["records"][0].clone())
+            };
+            let before = line().await?;
+            assert_eq!(before["rate"], json!("1.00"), "{before}");
+            let (answer, _) =
+                patch_counted(&s, id, json!({"currency": jpy, "terms": "double"})).await?;
+            let after = line().await?;
+            if let Some(fee) = fee {
+                assert_eq!(answer.0, StatusCode::OK, "{number}: {}", answer.1);
+                assert_eq!(after["fee"], json!(fee), "{number}: {after}");
+                assert_eq!(after["currency"], json!(jpy), "{number}: {after}");
+            } else {
+                // A recomputed 10.50 is refused by the fee's own write: nothing changes.
+                assert_eq!(
+                    err(&answer),
+                    (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "ZN-H870",
+                        Some("/values/fee")
+                    ),
+                    "{number}: {}",
+                    answer.1
+                );
+                assert_eq!(after, before, "{number}");
+            }
+        }
         Ok(())
     })?
 }

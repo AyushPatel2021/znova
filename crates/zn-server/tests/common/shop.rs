@@ -50,6 +50,9 @@
 //!   line computes `lineCurrency` (its order's currency), `lineFlat` (10.5 when its description is
 //!   `cents`, else 17) and `sales$order_line$compute$copy` (its price rounded to two digits), for
 //!   the money tests that add those fields (`tests/money.rs`, #937, #940).
+//! - `lineRate` (a line's currency and rate, its order's currency and 2 when its order's terms are
+//!   `double`, else 1) and `sales$order_line$compute$fee` (price times rate to two digits), for the
+//!   money test that adds those fields (`tests/money.rs`, #940).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -223,6 +226,15 @@ export function lineCurrency(batch) {
 const __lineFlatS = __znRecords.frozenJson("{\"currency\":{\"k\":\"ref\"},\"description\":{\"k\":\"text\"}}");
 export function lineFlat(batch) {
   return __znRecords.compute((r) => r.description === "cents" ? "10.5" : "17", "line_flat", { k: "money" }, __lineFlatS, batch);
+}
+const __lineRateS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"currency\":{\"k\":\"ref\"},\"terms\":{\"k\":\"text\"}}}}");
+export function lineRate(batch) {
+  const currency = __znRecords.compute((r) => r.order === null ? null : r.order.currency, "currency", { k: "ref" }, __lineRateS, batch);
+  const rate = __znRecords.compute((r) => r.order !== null && r.order.terms === "double" ? "2" : "1", "rate", { k: "decimal" }, __lineRateS, batch);
+  return { cols: { ...currency.cols, ...rate.cols }, valid: { ...currency.valid, ...rate.valid } };
+}
+export function sales$order_line$compute$fee(batch) {
+  return __znRecords.formula({ op: "mul", args: [{ field: "price" }, { field: "rate" }], scale: 2 }, "fee", { k: "money" }, { price: { k: "decimal" }, rate: { k: "decimal" } }, batch, __znDecimal);
 }
 export function sales$order_line$compute$copy(batch) {
   return __znRecords.formula({ op: "round", args: [{ field: "price" }], scale: 2 }, "copy", { k: "money" }, { price: { k: "decimal" } }, batch, __znDecimal);

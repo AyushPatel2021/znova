@@ -266,3 +266,115 @@ async fn the_stored_values_step_sends_nothing_without_money() -> Result {
     assert_eq!(sent.statements, 0, "{sent}");
     Ok(())
 }
+
+// ── a shipped currency switch re-fits computed money after the settle's recomputes (#940) ──
+
+/// The bundle of [`fee_till`]: `feeOf`, a charge's fee, 10.5 when its note is `cents`, else 17.
+const FEE: &str = r#"export function feeOf(batch) {
+  const note = batch.cols["note"], fee = [];
+  for (let i = 0; i < batch.length; i += 1) fee.push(note[i] === "cents" ? "10.5" : "17");
+  return { cols: { fee } };
+}
+"#;
+
+/// [`till`] with a charge's `note` and `fee`, money in its currency computed by `feeOf` from its
+/// currency and note: its depends reach the currency, so a switch always recomputes it.
+fn fee_till() -> Json {
+    let mut module = till();
+    let fields = module["models"][1]["fields"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("no fields"));
+    fields.push(
+        json!({"name": "note", "stable_id": 3, "label": "Note", "help": "Which fee",
+                       "type": {"kind": "text"}, "pii": false}),
+    );
+    fields.push(
+        json!({"name": "fee", "stable_id": 4, "label": "Fee", "help": "By the note",
+                       "type": {"kind": "money", "currency": "currency"}, "readonly": true,
+                       "compute": {"function": "feeOf", "depends": ["currency", "note"],
+                                   "store": true}}),
+    );
+    module["logic"] = json!({"file": "dist/logic.js",
+                             "sha256": zn_install::bundle::sha256_hex(FEE.as_bytes()),
+                             "exports": ["feeOf"],
+                             "files": [{"path": "logic/charge.ts", "line": 1}]});
+    module
+}
+
+/// Writes [`fee_till`] shipping EUR (2 decimals) and JPY (none), and charges `c1` (note `whole`,
+/// fee 17) and `c2` (note `cents`, fee 10.5) in the currencies `currencies` names; loads it.
+fn fee_path(path: &common::ModulePath, currencies: [&str; 2]) -> Result<Vec<Module>> {
+    let dir = path.write(&fee_till(), Some(FEE), Some(&empty_lock()))?;
+    write(
+        &dir,
+        "currency",
+        &json!([{"key": "eur", "values": {"code": "EUR", "decimals": 2}},
+                {"key": "jpy", "values": {"code": "JPY", "decimals": 0}}]),
+    )?;
+    let charge = |key: &str, currency: &str, note: &str| {
+        json!({"key": key, "values": {"currency": {"$key": format!("till.{currency}")},
+                                      "amount": "1", "note": note}})
+    };
+    write(
+        &dir,
+        "charge",
+        &json!([
+            charge("c1", currencies[0], "whole"),
+            charge("c2", currencies[1], "cents")
+        ]),
+    )?;
+    path.load()
+}
+
+#[tokio::test]
+async fn a_shipped_currency_switch_refits_computed_money_after_the_recomputes() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let outcome = executor
+        .run(
+            &fee_path(&path, ["eur", "eur"])?,
+            &[T1],
+            &Options::default(),
+        )
+        .await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    let charges = table(&outcome, "till:charge")?;
+    assert_eq!(
+        column(t.db(), T1, &charges, "fee").await?,
+        ["17.00", "10.50"]
+    );
+    let eur = column(t.db(), T1, &charges, "currency").await?[0].clone();
+    // c1 moves to the yen: the update leaves its fee out of the statement, the settle recomputes
+    // it to the 17 it holds, writing nothing, and the re-fit after the recomputes stores it as 17.
+    let outcome = executor
+        .run(
+            &fee_path(&path, ["jpy", "eur"])?,
+            &[T1],
+            &Options::default(),
+        )
+        .await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    assert_eq!(column(t.db(), T1, &charges, "fee").await?, ["17", "10.50"]);
+    let moved = column(t.db(), T1, &charges, "currency").await?;
+    assert_ne!(moved[0], eur, "c1 is in the yen");
+    // c2 too: its fee stays 10.50, which the yen never fits, so the re-fit refuses it and holds
+    // the tenant (`ZN-M160`); nothing of the run is written.
+    let outcome = executor
+        .run(
+            &fee_path(&path, ["jpy", "jpy"])?,
+            &[T1],
+            &Options::default(),
+        )
+        .await?;
+    let [held] = outcome.held.as_slice() else {
+        return Err(format!("expected one hold, got {:?}", outcome.held).into());
+    };
+    assert_eq!(
+        (held.tenant, held.code.as_str()),
+        (T1, "ZN-M160"),
+        "{held:?}"
+    );
+    assert_eq!(column(t.db(), T1, &charges, "fee").await?, ["17", "10.50"]);
+    assert_eq!(column(t.db(), T1, &charges, "currency").await?, moved);
+    Ok(())
+}

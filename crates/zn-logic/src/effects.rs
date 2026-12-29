@@ -580,7 +580,7 @@ impl<'a> Effects<'a> {
         if rows.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
-        self.write(model, columns, rows, &current)
+        self.write(model, group, columns, rows, &current)
             .await
             .map_err(PageFault::Written)
     }
@@ -642,11 +642,13 @@ impl<'a> Effects<'a> {
         Ok((columns, rows, current))
     }
 
-    /// Writes `rows` (values in `columns` order) over their stored values `current`; returns the
-    /// rows written and, for a currency column the group writes, their [`Refit`]s.
+    /// Writes `rows` (values in `columns` order, the fields of `group`) over their stored values
+    /// `current`; returns the rows written and, for a currency column the group writes, their
+    /// [`Refit`]s.
     async fn write(
         &self,
         model: &Model,
+        group: &Group,
         columns: Vec<Ident>,
         rows: Vec<(i64, Vec<Option<Value>>)>,
         current: &HashMap<i64, Vec<Option<Value>>>,
@@ -656,13 +658,18 @@ impl<'a> Effects<'a> {
         // Computed money goes through the fit in the same statement (docs/decisions.md 7.20 part 4).
         // A group writing a currency defers each amount it leaves out that this settle may still
         // recompute, so its re-fit judges the value the recompute leaves (#940). The settle runs
-        // after every op of the write, so nothing is still to come.
+        // after every op of the write, so what is still to come is this write itself: the other
+        // fields of the group, which set off their watches once it is done (noted after it).
+        let at = model.handle();
+        let sets_off = |m: ModelRef, triggers: &BTreeSet<String>| {
+            m == at && group.fields.iter().any(|f| triggers.contains(f))
+        };
         let (money, deferred) = zn_engine::money::fits_deferring(
             self.registry,
             model,
             &columns,
             zn_engine::money::Write::Update,
-            |f| self.may_recompute(model.handle(), &f.name, &changed, |_, _| false),
+            |f| self.may_recompute(at, &f.name, &changed, sets_off),
         )
         .map_err(|r| LogicFault::Value {
             model: model.id.clone(),
