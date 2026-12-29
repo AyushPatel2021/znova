@@ -15,6 +15,7 @@
 // only emit, build, watch and tracing reach them. The parser asks for syntax trees and syntactic diagnostics only,
 // never for any of those, and the next TypeScript upgrade must check this again, as it must check the callbacks.
 
+import type { RawCompilerOptions } from "typescript/async";
 import { createFileSystem, type FileSystemCallbacks, type FileSystemEntries, serverFS } from "typescript/fs";
 
 /** What `sourcesOnly` gives the compiler: its host callbacks and the snapshot's request file system. */
@@ -70,3 +71,11 @@ export function sourcesOnly(texts: ReadonlyMap<string, string>): SourcesOnly {
   };
   return { host, request: createFileSystem([...texts]) };
 }
+
+/**
+ * The compiler options of the parser's one program of every source (`shadow-parse.ts`, #920): its sources are
+ * JavaScript modules (`.mjs`, stripped of their types) read for their syntax alone, so the compiler follows no import
+ * or reference (`noResolve`) and loads no library or type package (`noLib`, `types`). A third line beside the two file
+ * systems, each of which seals the compiler alone (`test/shadow-host.test.ts` proves both with resolution on).
+ */
+export const SYNTAX_OPTIONS: RawCompilerOptions = { allowJs: true, noResolve: true, noLib: true, types: [] };

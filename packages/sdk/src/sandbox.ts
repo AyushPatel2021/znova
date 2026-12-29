@@ -32,7 +32,7 @@ import type { WireCall, WireColumn } from "./data-logic.ts";
 import type { SandboxError } from "./evaluate.ts";
 import { type CheckedFiles, checkFolders } from "./shadow.ts";
 import { DEFINITION_LIMITS, type DefinitionLimits, MAX_DEFINITION_LIMITS } from "./snapshot.ts";
-import { CHECK_ADDRESS_MB, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "./settings.ts";
+import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_FILE_MS, CHECK_MB_MS, CHECK_MEMORY_MB, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "./settings.ts";
 
 const SDK_SRC = fileURLToPath(new URL(".", import.meta.url));
 /** The sandbox's entry: the compile cache, read only, then `evaluate.ts` (`compile-cache.ts`). */
@@ -455,8 +455,11 @@ export interface ReportBounds {
   /** The parser's time per folder and per compiler request (ms); default `ZN_BUILD_CHECK_MS` and `_CHECK_REQUEST_MS`. */
   readonly checkMs?: number;
   readonly checkRequestMs?: number;
-  /** The parser's most address space (MiB); default `ZN_BUILD_CHECK_ADDRESS_MB`. */
-  readonly checkAddressMb?: number;
+  /** The memory the parser and its compiler may use, each (MiB); default `ZN_BUILD_CHECK_MEMORY_MB`. */
+  readonly checkMemoryMb?: number;
+  /** The time each source file and each MB of source add to the parser's bounds (ms); default `ZN_BUILD_CHECK_FILE_MS` and `_CHECK_MB_MS`. */
+  readonly checkFileMs?: number;
+  readonly checkMbMs?: number;
   /** Bytes of definitions per module folder; default `ZN_BUILD_COPY_BYTES`. */
   readonly copyBytes?: number;
   /** One sandbox's time (ms), heap (MiB) and result bytes; default `ZN_BUILD_SANDBOX_MS`, `_SANDBOX_HEAP_MB`, `_RESULT_BYTES`. */
@@ -494,7 +497,9 @@ export async function reportsOf(dirs: readonly string[], limits: DefinitionLimit
     batchFolders: wholeSetting(CHECK_BATCH_FOLDERS, bounds.batchFolders),
     timeoutMs: wholeSetting(CHECK_MS, bounds.checkMs),
     requestMs: wholeSetting(CHECK_REQUEST_MS, bounds.checkRequestMs),
-    addressMb: wholeSetting(CHECK_ADDRESS_MB, bounds.checkAddressMb),
+    memoryMb: wholeSetting(CHECK_MEMORY_MB, bounds.checkMemoryMb),
+    fileMs: wholeSetting(CHECK_FILE_MS, bounds.checkFileMs),
+    mbMs: wholeSetting(CHECK_MB_MS, bounds.checkMbMs),
   };
   const copyBytes = wholeSetting(COPY_BYTES, bounds.copyBytes);
   const caps: Caps = {

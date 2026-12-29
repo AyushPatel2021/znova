@@ -291,7 +291,7 @@ declare module "node:perf_hooks" {
 }
 
 declare module "node:v8" {
-  export function getHeapStatistics(): { readonly total_allocated_bytes: number };
+  export function getHeapStatistics(): { readonly total_allocated_bytes: number; readonly heap_size_limit: number };
 }
 
 declare module "node:worker_threads" {
