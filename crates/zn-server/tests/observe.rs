@@ -1337,6 +1337,7 @@ fn families_scraped(text: &str) {
     deadlocks_scraped(text);
     audit_writes_scraped(text);
     sequences_scraped(text);
+    cascade_refusals_scraped(text);
 }
 
 /// Every series of the sequence families is present (0 before any draw), and none carries another
@@ -1365,4 +1366,20 @@ fn sequences_scraped(text: &str) {
             "{line}"
         );
     }
+}
+
+/// The delete jobs refused for a dead queue job (#833 step 5b): one series, present before any
+/// refusal, its only label the reason.
+fn cascade_refusals_scraped(text: &str) {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("zn_cascade_refused_total"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .all(|l| l.starts_with("zn_cascade_refused_total{reason=\"dead\"} ")),
+        "{lines:?}"
+    );
 }

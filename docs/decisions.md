@@ -1266,15 +1266,18 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       (`fence_xid` the page transaction's own id, only from `walking`: every transaction that held an id
       before it holds a smaller one; not the snapshot's `xmax`, the last completed id plus one, which a running
       transaction may hold: a writer's open id equal to it passed the fence at once in the test); the phase move
-      (into `checking` unless another job of the tenant is in the phase or an older job waits in `fencing` with
-      its queue job live, which it then waits behind, `ahead`); the clean-up pages of the work rows, then of the
+      (into `checking` unless another job of the tenant is in the phase, with its queue job live or past its
+      point of no return, or an older job waits in `fencing` with its queue job live, which it then waits
+      behind, `ahead`; step 5b below); the clean-up pages of the work rows, then of the
       value rows (the first N of the job by `(tenant_id, job, model, id)`; also run in `fencing` before the phase
       move, the amendment of step 6's design); the job row's deletion once its rows are gone (refused or done
       only); and a plain state move.
       Per record 0; per page bounded by the edges of the schema; nothing in a per-record loop.
     - *The route's read* (`Tx::cascade_status`, `cascade/route.rs`): one statement, the job only when the caller
       started it (anything else reads as no job), with the job it waits behind, whether the caller started that
-      one too, and whether that one still holds it back.
+      one too, and whether that one still holds it back. The job ahead is named (its id, state and code) only
+      when the caller started it too; otherwise the answer says the job waits and nothing more, and the
+      statement itself leaves those columns out (step 5b), so they never reach the server.
     - *Run as the framework* (D5): the job is never caller-carrying, because every access decision is taken at
       its start and the walk runs under the starter's principal as it was then, the same rule as an inline
       delete, whose foreign key cascade removes children without per-row checks. A starter who loses sign-in
@@ -1298,9 +1301,54 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       `meter` feature) returns every rendered statement a future sent with its parameters, and
       `job_statements_tenant_led` binds them as the client does, with sequential scans off: every statement reads
       our tables by an index whose condition leads with the tenant as the statement's own value or a join from a
-      row led by it, never by the row policy's setting alone (the start inserts and reads only the catalog).
+      row led by it, never by the row policy's setting alone (the start inserts, and reads the catalog and, since step 5b, its tenant's live jobs).
       `a_walk_over_wide_sources_reads_about_its_page` reads the walk's rows by EXPLAIN ANALYZE of the statement
       as sent.
+  - *The delete job, part 1 continued (part 3b step 5b, 2026-12-28, lead under autopilot, #833; zn-sql and the
+    server's settings and metrics, still inert until the server's handler and start send them).* From the
+    system review of 2026-12-28:
+    - *Dead queue jobs at the phase move.* A queue job buried or given up left its delete job live: one in
+      `checking` held the phase for good, its records stayed frozen and the drain refused contracts. Now a job
+      in the phase counts only while its queue job is live or once it is past its point of no return
+      (`deleting`, `blocked`: an operator's requeue resumes such a job, so it keeps the phase). The phase move's
+      one statement also refuses the tenant's jobs still before that point (`BEFORE_NO_RETURN`) whose queue job
+      is dead, at most the lock cap of them and none another transaction holds (`FOR UPDATE SKIP LOCKED`): each
+      becomes `refused` at its clean-up's first step, with no code, and its queue job `ready` again with its
+      attempts restarted, so the handler's refused branch clears the rows and lets the records go. Reusing the
+      handler's clean-up, not a second writer of it, keeps one path. The refusals count in
+      `zn_cascade_refused_total{reason="dead"}` (`Db::cascade_refusals`), kept by the transaction and counted
+      once its `COMMIT` succeeds (by `Tx::commit` or a wave ending in `COMMIT`), as the audit records are, so no
+      caller of the phase move can forget it and a rolled-back one never counts. A refusal inside a savepoint
+      that is rolled back still counts on `COMMIT`, like the audit counters. From #910's review: a dead job this
+      statement does not refuse (another transaction holds it, or past the lock cap) still holds the phase until
+      a move refuses it, so a job never enters beside one that may still be cleared; a queue row purged past
+      `ZN_JOBS_KEEP_DEAD_H` reads as dead (a left join, `q.id IS NULL`), and since an update of the missing row
+      would match nothing and leave the job refused with no clean-up for good, the same statement enqueues a new
+      queue row as the start does (`cascade:<id>`, the moving job's attempt limit) and points the job at it. The
+      refusal is one set of parts (`cascade::job::dead_refusal`) sent by both the phase move and the start.
+    - *Live delete jobs per tenant* (`ZN_CASCADE_LIVE_JOBS`, 16, 1 to 1,000, else `ZN-H529`; `Start::live`).
+      The start's one statement counts the tenant's live jobs over `zn_cascade__live__ix` (at most the cap of
+      entries) beside its edge gate; at the cap it writes nothing (`Started::Full`, the server's `503 ZN-H528`
+      with `Retry-After: 1`; a failed gate answers as such whatever the count). Chosen over a partial index of
+      the `fencing` jobs: the setting also bounds each tenant's work in flight (rule 18 fair share), and with it
+      the phase move's read of older `fencing` jobs and the start's count pass over at most 1,000 entries.
+      Starts racing each other may pass it by the number in flight: a fair-share bound, not an exact one, so no
+      lock is taken for it. The start's statement first refuses the tenant's dead jobs as the phase move does and
+      leaves what it refuses out of the count (#910's review): a cap filled with dead jobs, whose phase move
+      never runs once every start answers full, would otherwise hold the tenant's deletes for good.
+    - *Deep chains.* A page ends at each level, so a chain of depth d takes at least d pages per generation
+      and at least 2d for a job (the first generation and the one after the fence): depth 1,000 is 2,000 pages
+      or more. Left as is: each page stays bounded; #877's B0 bench measures it before anything changes.
+    - *Budgets* (rule 17): the start stays one statement (the count and the dead refusal ride in it), the phase
+      move one (the refusal, the requeue and a purged row's new queue row are parts of it). No server route sends either yet, so no route's count moves.
+    - *Tests:* `tests/cascade_job.rs` (a dead job in each state before the point of no return refused and its queue
+      job ready again, another tenant's untouched, one past it keeping the phase, one another transaction holds
+      skipped yet still holding the phase until the next move refuses it, one past the lock cap holding it too, a
+      purged queue row refused and enqueued anew keyed `cascade:<id>`; the refusals counted on commit by either path and never on a rollback;
+      the cap reached, freed by refused and done jobs and by the start refusing dead and purged ones itself, never
+      taken by another tenant's, a failed gate first, a cap
+      of 0 or past 1,000 refused unsent; another user's job ahead named by nothing); the setting at 1, 1,000 and
+      one past each edge in `config.rs`; the series in `tests/observe.rs`.
   - *Removing users* (part 3b step 3, 2026-12-28, lead under autopilot). A delete job's pages remove a page of
     principal records at a time, so the credentials go the same way: `zn_auth::credential::remove_users(tx,
     users)` deletes the credentials of every user given in one statement (`zn_sql::query::DeleteKeyed`,
@@ -7129,19 +7177,23 @@ measured unless marked as a guess.
        property key of the sections object, recursively through object literals, at the first character of the
        key's token (comments skipped). A spread or a computed key records nothing below it; a `model` whose id is
        not a string literal records nothing. The build checks the parser's answer (`shadow.ts` `readPositions`: a
-       malformed one is `ZN-M036`) and joins key paths to pointers with one section table (`sources.ts`
-       `SECTIONS`; `checks` are a model's constraints or an extension's `disable`, `computes` and `defaults` the
-       field's `compute` and `default_function`, `access.can` and `access.rules` the top-level access entries
-       and rules, `principal` the top-level principal). `defineModule` counts only in `module.ts`, `defineRoles`
-       in `roles.ts`, `model` and `extend` in `models/`. Sections without positions are listed with their
-       reason in `NO_SOURCE` (schedules, mails, mailboxes, reports, views and view patches, whose lines stay
-       inline per decisions 4.4, partials, logic); a coverage test over every example, module and upgrade
-       fixture version fails on a named node without an entry, and on a manifest section in neither table. A
-       position in a file the parser did not read, or past that file's end, or a table its schema refuses, is
-       `ZN-M205`: a bug of the build, which stops rather than write a shorter table. Legacy `defineModel` files
-       get no entries; `zn check` keeps its guess for them. Rejected: capturing stacks while the definitions run
-       in the sandbox (module code runs first and can change how stacks are made, the copy's folder would have
-       to be stripped from every frame, and a field's chain call does not know its key).
+       malformed one is `ZN-M036` with the fix of a build bug, never the slow parser's "retry") and joins key paths
+       to pointers with one section table (`sources.ts` `SECTIONS`; `checks` are a model's constraints or an
+       extension's `disable`, `computes` and `defaults` the field's `compute` and `default_function`, `access.can`
+       and `access.rules` the top-level access entries and rules, `principal` the top-level principal).
+       `defineModule` counts only in `module.ts`, `defineRoles` in `roles.ts`, `model` and `extend` in `models/`.
+       Sections without positions are listed with their reason in `NO_SOURCE` (schedules, mails, mailboxes,
+       reports, views and view patches, whose lines stay inline per decisions 4.4, partials, logic); a coverage
+       test over every example, module and upgrade fixture version fails on a named node without an entry, and on a
+       manifest section in neither table. A position in a file the parser did not read, past that file's end or
+       past its line's end, or a table its schema refuses, is `ZN-M205`: a bug of the build, which stops rather
+       than write a shorter table. The build measures each line of the text it sent with the line breaks TypeScript
+       counts (CR, LF, CRLF, U+2028, U+2029), so a lone CR or a U+2028 in a string moves its lines exactly as it
+       moves the parser's (#913 follow-up: counting only LF refused such a file or placed its declarations a line
+       off). Legacy `defineModel` files get no entries; `zn check` keeps its guess for them. Rejected: capturing
+       stacks while the definitions run in the sandbox (module code runs first and can change how stacks are made,
+       the copy's folder would have to be stripped from every frame, and a field's chain call does not know its
+       key).
      - Build cache: the stamp covers the new output (`STAMP_FORMAT` 3, `outputs.sources`), so a reused module
        whose `dist/sources.json` was edited or removed is built again.
      - Measured on the nine committed dists (five examples, `modules/base`, three upgrade fixture versions):

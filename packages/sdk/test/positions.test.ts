@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { BUILD_BUG_FIX, DefinitionError } from "../src/errors.ts";
 import type { Position } from "../src/positions.ts";
 import { readPositions, readSources } from "../src/shadow.ts";
 
@@ -13,7 +14,7 @@ import { readPositions, readSources } from "../src/shadow.ts";
 async function positionsIn(name: string, text: string): Promise<readonly Position[]> {
   const read = await readSources(new Map([[name, text]]));
   assert.equal(read.found.get(name), undefined, "the file is clean");
-  assert.equal(read.positions.lines.get(name), text.split("\n").length, "the build counts the file's lines");
+  assert.equal(read.positions.lines.get(name)?.length, text.split("\n").length, "the build counts the file's lines");
   return read.positions.found.find(([file]) => file === name)?.[1] ?? [];
 }
 
@@ -121,8 +122,8 @@ test("the parser's positions are checked: a malformed answer fails the build (ZN
   const none = readPositions(undefined, sources, clean);
   assert.deepEqual(none.found, []);
   assert.deepEqual([...none.lines], [
-    ["module.ts", 3],
-    ["models/a.ts", 1],
+    ["module.ts", [1, 1, 0]],
+    ["models/a.ts", [1]],
   ]);
   const good = { path: ["module"], line: 1, column: 1 };
   assert.deepEqual(readPositions([["module.ts", [good]]], sources, clean).found, [["module.ts", [good]]]);
@@ -140,6 +141,8 @@ test("the parser's positions are checked: a malformed answer fails the build (ZN
   ];
   for (const [what, raw] of refused) {
     assert.throws(() => readPositions(raw, sources, clean), /ZN-M036: .*answered malformed source positions/, what);
+    // A malformed answer is a bug of the build: its fix says so, never the slow parser's "retry".
+    assert.throws(() => readPositions(raw, sources, clean), (err: unknown) => err instanceof DefinitionError && err.fix === BUILD_BUG_FIX, what);
   }
   const found = new Map([
     ["module.ts", { at: 0, line: 1, what: "names __znX", fix: "rename it" }],
@@ -174,4 +177,39 @@ test("a file the compute check refuses has no positions, and its clean neighbour
     read.positions.found.map(([file]) => file),
     ["module.ts"],
   );
+});
+
+test("the build splits lines where the parser does: CR, LF, CRLF, U+2028 and U+2029, so every column lies on its line", async () => {
+  const name = "module.ts";
+  const text = [
+    'import { defineModule } from "@znova/sdk";\r\n',
+    '// a lone CR ends a line\r',
+    'const note = "one\u2028two\u2029three";\n',
+    "export default defineModule({\r\n",
+    '  name: "crm",\r',
+    '  label: "CRM",\n',
+    "});\n",
+  ].join("");
+  const read = await readSources(new Map([[name, text]]));
+  assert.equal(read.found.get(name), undefined, "the file is clean");
+  const lines = text.split(/\r\n|[\r\n\u2028\u2029]/);
+  assert.deepEqual(
+    read.positions.lines.get(name),
+    lines.map((line) => line.length),
+  );
+  const positions = read.positions.found.find(([file]) => file === name)?.[1] ?? [];
+  assert.deepEqual(
+    positions.map((p) => [p.path.join("."), p.line]),
+    [
+      ["module", 6],
+      ["module.name", 7],
+      ["module.label", 8],
+    ],
+  );
+  for (const p of positions) {
+    const width = read.positions.lines.get(name)?.[p.line - 1] ?? 0;
+    assert.ok(p.column <= width, `${p.path.join(".")} lies on its line`);
+    const key = p.path.at(-1) === "module" ? "{" : (p.path.at(-1) ?? "");
+    assert.ok(lines[p.line - 1]?.slice(p.column - 1).startsWith(key), `${p.path.join(".")} points at ${key}`);
+  }
 });

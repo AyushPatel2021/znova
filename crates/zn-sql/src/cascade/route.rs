@@ -1,11 +1,13 @@
 //! The jobs route's read (docs/decisions.md 2.2 "The delete job's statements"): one statement,
 //! the job only when the caller started it (anything else reads as no job), with the job it waits
-//! behind, whether the caller started that one too, and whether that one still holds it back (in
-//! the phase, or older and waiting in `fencing` with its queue job live).
+//! behind, whether the caller started that one too, and whether that one still holds it back (as
+//! the phase move counts it: in the phase with its queue job live or past its point of no return,
+//! or older and waiting in `fencing` with its queue job live). Another user's job ahead is named
+//! by nothing: its id, state and code are left out in the statement itself (#833 step 5b).
 
 use super::cursor::Cursor;
 use super::job::{JobState, int, quoted, shape, statement};
-use super::{LIVE_QUEUE, PHASE};
+use super::{BEFORE_NO_RETURN, LIVE_QUEUE, PHASE};
 use crate::db::{Row, Tx};
 use crate::error::DbError;
 use crate::query::Value;
@@ -27,10 +29,12 @@ pub struct JobStatus {
 /// The job another one waits behind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ahead {
-    pub id: i64,
-    pub state: JobState,
+    /// Its id, state and code: `None` unless the caller started it too (the statement leaves them
+    /// out, so another user's job never reaches the server's memory).
+    pub id: Option<i64>,
+    pub state: Option<JobState>,
     pub code: Option<String>,
-    /// Whether the caller started it too (only then may its id be shown).
+    /// Whether the caller started it too.
     pub mine: bool,
     /// Whether it still holds the job back; `false` is a stale mark the next move retries.
     pub live: bool,
@@ -42,17 +46,27 @@ impl Tx {
     /// # Errors
     /// `ZN-S321`; `ZN-S322` for a row of another shape, an unknown state or a malformed cursor.
     pub async fn cascade_status(&self, job: i64, user: i64) -> Result<Option<JobStatus>, DbError> {
+        let past: Vec<&str> = PHASE
+            .iter()
+            .copied()
+            .filter(|s| !BEFORE_NO_RETURN.contains(s))
+            .collect();
         let sql = format!(
-            "SELECT j.state, j.deleted, j.code, j.cursor, a.id, a.state, a.code, \
+            "SELECT j.state, j.deleted, j.code, j.cursor, a.id IS NOT NULL, \
+             CASE WHEN a.starter = $3::int8 THEN a.id END, \
+             CASE WHEN a.starter = $3::int8 THEN a.state END, \
+             CASE WHEN a.starter = $3::int8 THEN a.code END, \
              coalesce(a.starter = $3::int8, false), \
-             coalesce(a.state IN ({}) OR (a.state = 'fencing' \
-             AND (a.created_at, a.id) < (j.created_at, j.id) AND q.state IN ({})), false) \
+             coalesce(a.state IN ({past}) OR (a.state IN ({phase}) AND q.state IN ({live})) \
+             OR (a.state = 'fencing' \
+             AND (a.created_at, a.id) < (j.created_at, j.id) AND q.state IN ({live})), false) \
              FROM zn_cascade AS j \
              LEFT JOIN zn_cascade AS a ON a.tenant_id = j.tenant_id AND a.id = j.ahead \
              LEFT JOIN zn_job AS q ON q.tenant_id = a.tenant_id AND q.id = a.queue_job \
              WHERE j.tenant_id = $1::int8 AND j.id = $2::int8 AND j.starter = $3::int8",
-            quoted(&PHASE),
-            quoted(&LIVE_QUEUE)
+            past = quoted(&past),
+            phase = quoted(&PHASE),
+            live = quoted(&LIVE_QUEUE)
         );
         let st = statement(&sql, vec![int(self.tenant().0), int(job), int(user)]);
         let rows = self.rows(self.tenant(), Ok(st)).await?;
@@ -62,7 +76,7 @@ impl Tx {
 
 fn status(row: &Row) -> Result<JobStatus, DbError> {
     let bad = || shape("the jobs route's read");
-    if row.len() != 9 {
+    if row.len() != 10 {
         return Err(bad());
     }
     let text = |at: usize| match row.get(at) {
@@ -86,16 +100,21 @@ fn status(row: &Row) -> Result<JobStatus, DbError> {
         Some(None) => None,
         _ => return Err(bad()),
     };
-    let ahead = match row.get(4) {
-        Some(Some(Value::Int(id))) => Some(Ahead {
-            id: *id,
-            state: JobState::parse(&text(5)?.ok_or_else(bad)?)?,
-            code: text(6)?,
-            mine: flag(7)?,
-            live: flag(8)?,
-        }),
+    let id = match row.get(5) {
+        Some(Some(Value::Int(id))) => Some(*id),
         Some(None) => None,
         _ => return Err(bad()),
+    };
+    let ahead = if flag(4)? {
+        Some(Ahead {
+            id,
+            state: text(6)?.as_deref().map(JobState::parse).transpose()?,
+            code: text(7)?,
+            mine: flag(8)?,
+            live: flag(9)?,
+        })
+    } else {
+        None
     };
     Ok(JobStatus {
         state,

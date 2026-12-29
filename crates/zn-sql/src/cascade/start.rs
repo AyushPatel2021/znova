@@ -5,15 +5,20 @@
 //! job), inserts the job `walking` at its first cursor, its roots' work rows at round 0 and its
 //! queue job (kind [`super::JOB_KIND`], run as the framework, keyed `cascade:<id>`, payload
 //! `{"job": <id>}`) with the queue's own column list ([`crate::queue::ENQUEUE_COLUMNS`]). Behind a
-//! failing one it writes nothing. The caller sends [`Tx::edge_guard`] before it, in the same
-//! transaction.
+//! failing one it starts no job. A second gate bounds the tenant's live delete jobs
+//! ([`Start::live`], `ZN_CASCADE_LIVE_JOBS`, #833 step 5b): with that many live already it starts
+//! none either. The same statement first refuses the tenant's dead jobs before their point of
+//! no return as the phase move does ([`super::job::dead_refusal`]), and the live count leaves out
+//! what it refuses, so a cap filled with dead jobs frees itself (review of #910). The caller sends
+//! [`Tx::edge_guard`] before it, in the same transaction.
 
 use std::collections::BTreeSet;
 
 use serde_json::Value as Json;
 
+use super::cursor::Clean;
 use super::cursor::Cursor;
-use super::job::{cursor, hex, int, shape};
+use super::job::{Refusal, cursor, dead_refusal, hex, int, shape};
 use super::{EDGES_BYTES, JOB_KIND, Reach};
 use crate::db::Tx;
 use crate::error::{DbError, RenderError};
@@ -35,17 +40,33 @@ pub struct Start<'a> {
     pub reach: Reach<'a>,
     /// The queue job's attempts.
     pub max_attempts: u32,
+    /// The most live delete jobs the tenant may hold ([`super::LIVE`] states), this one included:
+    /// with that many live, no job is written. Counted in the start's own statement (at most
+    /// `live` entries of the live jobs' index, leaving out the dead jobs it refuses), so starts racing each other may pass it by the
+    /// number in flight: a fair-share bound, not an exact one.
+    pub live: u32,
+}
+
+/// What a start did ([`Tx::cascade_start`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Started {
+    /// The job, written with its roots and queue job.
+    Job(i64),
+    /// The gate failed (Postgres holds other foreign keys than expected): no job written.
+    Gate,
+    /// The tenant holds [`Start::live`] live delete jobs already: no job written.
+    Full,
 }
 
 impl Tx {
-    /// Starts a delete job of the transaction's tenant: one statement. Its id, or `None` when the
-    /// gate failed (Postgres holds other foreign keys than `start.reach.expected`) and nothing was
-    /// written.
+    /// Starts a delete job of the transaction's tenant: one statement. Its id, or why no job was
+    /// written ([`Started`]): the gate failed, or the tenant holds [`Start::live`] live jobs. A
+    /// failed gate answers [`Started::Gate`] whatever the count.
     ///
     /// # Errors
-    /// `ZN-S399` (nothing sent) without roots; `ZN-S334` (nothing sent) with more distinct roots
-    /// than the lock cap; `ZN-S321`; `ZN-S322` for an answer of another shape.
-    pub async fn cascade_start(&self, start: &Start<'_>) -> Result<Option<i64>, DbError> {
+    /// `ZN-S399` (nothing sent) without roots or with a `live` outside 1 to [`MAX_LIVE_JOBS`]; `ZN-S334` (nothing sent) with
+    /// more distinct roots than the lock cap; `ZN-S321`; `ZN-S322` for an answer of another shape.
+    pub async fn cascade_start(&self, start: &Start<'_>) -> Result<Started, DbError> {
         let roots: BTreeSet<i64> = start.roots.iter().copied().collect();
         let asked = u32::try_from(roots.len()).unwrap_or(u32::MAX);
         if asked > self.lock_cap() {
@@ -54,17 +75,41 @@ impl Tx {
                 max: self.lock_cap(),
             });
         }
-        let st = start_statement(self.tenant().0, start, &roots);
+        let st = start_statement(self.tenant().0, self.lock_cap(), start, &roots);
         let rows = self.rows(self.tenant(), st).await?;
         match rows.first().map(Vec::as_slice) {
-            Some([None, Some(Value::Int(0)), Some(Value::Int(0))]) => Ok(None),
+            Some(
+                [
+                    None,
+                    Some(Value::Int(0)),
+                    Some(Value::Int(0)),
+                    Some(Value::Bool(false)),
+                    _,
+                    Some(Value::Int(refused)),
+                ],
+            ) => refused_too(self, *refused, Started::Gate),
+            Some(
+                [
+                    None,
+                    Some(Value::Int(0)),
+                    Some(Value::Int(0)),
+                    Some(Value::Bool(true)),
+                    Some(Value::Bool(false)),
+                    Some(Value::Int(refused)),
+                ],
+            ) => refused_too(self, *refused, Started::Full),
             Some(
                 [
                     Some(Value::Int(id)),
                     Some(Value::Int(n)),
                     Some(Value::Int(1)),
+                    Some(Value::Bool(true)),
+                    Some(Value::Bool(true)),
+                    Some(Value::Int(refused)),
                 ],
-            ) if usize::try_from(*n).ok() == Some(roots.len()) => Ok(Some(*id)),
+            ) if usize::try_from(*n).ok() == Some(roots.len()) => {
+                refused_too(self, *refused, Started::Job(*id))
+            }
             _ => Err(shape("a delete job's start")),
         }
     }
@@ -72,11 +117,17 @@ impl Tx {
 
 fn start_statement(
     tenant: i64,
+    cap: u32,
     start: &Start<'_>,
     roots: &BTreeSet<i64>,
 ) -> Result<Statement, RenderError> {
     if roots.is_empty() {
         return Err(RenderError::Cascade("a delete job without roots"));
+    }
+    if !(1..=MAX_LIVE_JOBS).contains(&start.live) {
+        return Err(RenderError::Cascade(
+            "a delete job's live job cap outside 1 to MAX_LIVE_JOBS",
+        ));
     }
     let mut params = vec![
         int(tenant),
@@ -91,11 +142,30 @@ fn start_statement(
         int(i64::from(start.max_attempts)),
     ];
     let gate = super::edges::gate(&start.reach, &mut params);
+    params.push(int(i64::from(start.live)));
+    let live = params.len();
+    params.push(int(i64::from(cap)));
+    let cap = params.len();
+    params.push(cursor(&Cursor::Refused {
+        refusal: None,
+        clean: Clean::Work,
+    })?);
+    let gone = params.len();
+    let dead = dead_refusal(&Refusal {
+        skip: "",
+        cap,
+        gone,
+        kind: 7,
+        attempts: "$8::int8",
+    });
+    let states = super::job::quoted(&super::LIVE);
     let columns = crate::queue::ENQUEUE_COLUMNS;
     let sql = format!(
-        "WITH g AS (SELECT {gate} AS ok), \
+        "WITH {dead}, g AS (SELECT {gate} AS ok, (SELECT count(*) FROM (SELECT 1 FROM zn_cascade AS l \
+         WHERE l.tenant_id = $1::int8 AND l.state IN ({states}) AND l.id NOT IN (SELECT d.id FROM d) \
+         LIMIT ${live}::int8) AS l) < ${live}::int8 AS room), \
          n AS MATERIALIZED (SELECT nextval('\"zn_cascade__id__seq\"'::regclass) AS j, \
-         nextval('\"zn_job__id__seq\"'::regclass) AS q FROM g WHERE g.ok), \
+         nextval('\"zn_job__id__seq\"'::regclass) AS q FROM g WHERE g.ok AND g.room), \
          j AS (INSERT INTO zn_cascade (tenant_id, id, model, starter, state, edges, cursor, queue_job) \
          SELECT $1::int8, n.j, $2::text, $3::int8, 'walking', decode($4::text, 'hex'), $5::jsonb, n.q \
          FROM n RETURNING id), \
@@ -105,7 +175,29 @@ fn start_statement(
          q AS (INSERT INTO \"zn_job\" (\"id\", {columns}) \
          SELECT n.q, $1::int8, $7::text, jsonb_build_object('job', n.j), NULL::int8, NULL::text, \
          $8::int8, now(), 'cascade:' || n.j::text FROM n RETURNING 1) \
-         SELECT (SELECT j.id FROM j), (SELECT count(*) FROM w), (SELECT count(*) FROM q)"
+         SELECT (SELECT j.id FROM j), (SELECT count(*) FROM w), (SELECT count(*) FROM q), \
+         (SELECT g.ok FROM g), (SELECT g.room FROM g), (SELECT count(*) FROM r)"
     );
     Ok(Statement { sql, params })
+}
+
+// ── the live delete jobs a tenant may hold | #833 step 5b ──
+
+/// `ZN_CASCADE_LIVE_JOBS`'s default ([`Start::live`]): a tenant's live delete jobs at once. Each
+/// walks on its own and they enter the phase one at a time, so more in flight only wait longer
+/// while they keep their records frozen.
+pub const LIVE_JOBS: u32 = 16;
+
+/// The largest `ZN_CASCADE_LIVE_JOBS`: the most entries the start's count and the phase move's read
+/// of older `fencing` jobs ever pass over for one tenant (rule 18).
+pub const MAX_LIVE_JOBS: u32 = 1_000;
+
+// ── dead jobs refused at the start | #833 step 5b, review of #910 ──
+
+/// `answer`, keeping the start's `refused` dead jobs to count on `COMMIT`
+/// ([`Tx::keep_dead_refusals`]).
+fn refused_too(tx: &Tx, refused: i64, answer: Started) -> Result<Started, DbError> {
+    let n = u64::try_from(refused).map_err(|_| shape("a delete job's start"))?;
+    tx.keep_dead_refusals(n);
+    Ok(answer)
 }
