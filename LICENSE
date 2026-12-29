@@ -20,6 +20,9 @@ license. If You do not accept it, do not use the Software.
         packages/sdk   (the developer SDK: Apache License 2.0)
         spec           (module interfaces, example modules, shared test
                         vectors: Apache License 2.0)
+      Code from packages/sdk that a build copies into a module's dist/ folder
+      stays under the SDK's license wherever it is copied, including inside
+      modules/.
 
   (c) Third-party material. Material owned by others (named in NOTICE files and
       in DEPENDENCIES.md) is under its own license. Nothing in this license
@@ -95,8 +98,8 @@ license. If You do not accept it, do not use the Software.
 
   This license ends automatically if You break any of its terms. The Licensor
   may also end the Evaluation license by notice to You. When it ends, You must
-  stop using the Software and delete your copies of it. Sections 2, 6, 8, 9,
-  10, 12 and 13 survive the end of this license.
+  stop using the Software and delete your copies of it. Sections 2, 6, 7, 8,
+  9, 10, 12 and 13 survive the end of this license.
 
 9. No warranty
 

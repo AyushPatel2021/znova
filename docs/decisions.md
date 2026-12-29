@@ -27950,16 +27950,18 @@ measurement asks for one).
   all rights reserved, non-production evaluation allowed, production use, redistribution and commercial
   deployment only under a znova Cloud subscription or a self-hosted commercial license. The developer SDK
   (`packages/sdk`) and the module interfaces, example modules and shared vectors (`spec`) are under Apache-2.0,
-  each with its own `LICENSE` and `NOTICE`; the `zn` CLI crate and `modules/` stay core. Customers keep their
+  each with its own `LICENSE` and `NOTICE`; SDK code a build copies into a module's `dist/` stays Apache-2.0
+  wherever it lands, and the surface modules import from the planned `@znova/client` will be Apache-2.0 too.
+  Customers keep their
   data and the modules they write. Third-party material keeps its own licence. No enforcement code. The
   licensor is the owner personally, the law India's, evaluation has no time limit (so module developers need
   no separate licence) and every production use pays (no free tier; one can come later through the
   commercial agreements without changing the licence); copies taken under PolyForm Strict keep its terms;
-  the `zn` CLI crate and `modules/base` stay core (opening cannot be taken back; base is the module every
+  the `zn` CLI crate and `modules/` (today `base`) stay core (opening cannot be taken back; base is the module every
   install needs, not an example), and the author commands may later move into an open crate. The map:
   `LICENSING.md`. Reason: a proprietary platform with an open developer ecosystem, earning from cloud and
   self-hosted licences, needs module authors free to sell their modules, which PolyForm Strict forbade. The
-  open parts never depend on core code, so the line holds. Reason for the public repository: a public
+  code the open parts ship never depends on core code, so the line holds (SDK tests may read core files). Reason for the public repository: a public
   repository gets free GitHub Actions minutes, and the private one ran out mid month, which failed the
   checks of open pull requests. CI therefore runs on GitHub-hosted runners only; the self-hosted VM runner
   and the `ZN_RUNNER` switch are retired. The private repository, with pull requests #1 to #67 and old

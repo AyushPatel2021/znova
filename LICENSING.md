@@ -23,14 +23,19 @@ A directory with its own `LICENSE` file is under that license; everything else i
   into a crate of their own under Apache-2.0; until then they stay core.
 - **First-party modules are core.** `modules/` (today `base`) is under the commercial license. The example
   modules in `spec/examples/` are open. Future premium business modules get their own licenses.
-- **Built modules carry SDK code.** `zn-build` writes parts of the SDK's runtime into a module's `dist/`.
-  Those parts stay Apache-2.0, so a module shipped to others keeps the SDK's `LICENSE` and `NOTICE` with it.
-- **The core may use the open parts** (the Apache license allows it); the open parts never depend on core code.
+- **Built modules carry SDK code.** `zn-build` writes parts of the SDK's runtime into a module's `dist/`
+  (also inside `modules/`). Those parts stay Apache-2.0 wherever they are copied (root `LICENSE` section
+  1(b)), so a module shipped to others keeps the SDK's `LICENSE` and `NOTICE` with it.
+- **The core may use the open parts** (the Apache license allows it); the code the open parts ship never
+  depends on core code. Some SDK tests read core files to check that both sides agree; they ship nothing.
+- **The planned client package** (`@znova/client`): the surface modules import from it will be Apache-2.0
+  too, so a module never needs a commercial license to be written or sold.
 
 ## Using znova
 
 - **Evaluation** (non-production use with test data, learning it, developing and testing modules) is allowed
-  under the root `LICENSE`, with no time limit.
+  under the root `LICENSE`, with no time limit. Like any free license it can be withdrawn by notice
+  (`LICENSE` section 8).
 - **Production use, redistribution and commercial deployment** need a written agreement: a **znova Cloud**
   subscription (znova runs it for you) or a **self-hosted commercial license** (you run it on your own
   systems). Every production use needs one, whatever its size; there is no free production tier.
