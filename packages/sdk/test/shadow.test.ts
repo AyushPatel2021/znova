@@ -13,8 +13,8 @@ import { test } from "node:test";
 import * as url from "node:url";
 
 import { DefinitionError } from "../src/errors.ts";
-import { CHECK_BATCH_BYTES, CHECK_FILE_MS, CHECK_MB_MS, CHECK_MEMORY_MB, COPY_BYTES, wholeSetting } from "../src/settings.ts";
-import { batchesOf, ceilingBytes, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, MEMORY_FIX, OUT_OF_MEMORY, PARSER_HEAP_SHARE, PARSER_MEMORY_BYTES, PARSER_MEMORY_PER_BYTE, PARSER_RESERVE_BYTES, parserHeapMb, parserMemory, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_FILE_MS, SHADOW_MB_MS, SHADOW_STDERR_BYTES, SHADOW_STDERR_HEAD_BYTES, sizeMs, sourceBytes } from "../src/shadow.ts";
+import { CHECK_ANSWER_BYTES, CHECK_BATCH_BYTES, CHECK_FILE_MS, CHECK_MB_MS, CHECK_MEMORY_MB, COPY_BYTES, wholeSetting } from "../src/settings.ts";
+import { batchesOf, ceilingBytes, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, MEMORY_FIX, OUT_OF_MEMORY, PARSER_HEAP_SHARE, PARSER_MEMORY_BYTES, PARSER_MEMORY_PER_BYTE, PARSER_RESERVE_BYTES, parserHeapMb, parserMemory, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_FILE_MS, SHADOW_MB_MS, SHADOW_STDERR_BYTES, SHADOW_STDERR_HEAD_BYTES, sizeMs, sourceBytes, ANSWER_PER_BYTE, ANSWER_PER_FILE, answerBytes } from "../src/shadow.ts";
 import { build, MODULE_TS, REPO, withScratch, writeModule } from "./helpers.ts";
 
 const SDK = 'import { always, f, model, never, today } from "@znova/sdk";\n';
@@ -336,18 +336,23 @@ test("a parser failure on a batch names its folders", async () => {
 });
 
 test("the answer caps count bytes, not UTF-16 units: a non-ASCII answer one byte over is refused, one at the cap is read", async () => {
-  // The fixture pads its answer (or each folder's part of it) to the bytes each folder's one file names.
+  // The fixture pads its answer (or each folder's part of it) to the bytes each folder's one file names. A folder's
+  // cap is the base, 1 KiB for its file and 32 bytes per byte of its name and text (#921): every seven-digit text
+  // gives the same cap, so the cap itself can be the text.
   const sized = new URL("./fixtures/shadow/sized.ts", import.meta.url).pathname;
   const of = (bytes: number): Map<string, string> => new Map([["a.ts", String(bytes)]]);
-  const tooMuch = /ZN-M036: the check of today, always and never answered more than 4 MB/;
-  assert.equal((await readSources(of(SHADOW_OUTPUT_BYTES), { parser: sized })).found.size, 1);
-  await assert.rejects(() => readSources(of(SHADOW_OUTPUT_BYTES + 1), { parser: sized }), tooMuch);
-  // Two folders: the whole answer is under its 8 MB, so only one folder's own cap can refuse it.
-  const [atCap] = await readFolders([of(SHADOW_OUTPUT_BYTES), of(100)], { parser: sized });
+  const cap = answerBytes(of(1_000_000));
+  assert.equal(cap, SHADOW_OUTPUT_BYTES + ANSWER_PER_FILE + ANSWER_PER_BYTE * ("a.ts".length + 7));
+  assert.equal(answerBytes(of(cap)), cap);
+  const tooMuch = new RegExp(`ZN-M036: the check of today, always and never answered more than ${String(cap)} bytes \\(ZN_BUILD_CHECK_ANSWER_BYTES and its folders' share of their files and source\\)`);
+  assert.equal((await readSources(of(cap), { parser: sized })).found.size, 1);
+  await assert.rejects(() => readSources(of(cap + 1), { parser: sized }), tooMuch);
+  // Two folders: the whole answer is under the sum of their caps, so only one folder's own cap can refuse it.
+  const [atCap] = await readFolders([of(cap), of(100)], { parser: sized });
   assert.equal(atCap?.found.size, 1);
   await assert.rejects(
-    () => readFolders([of(SHADOW_OUTPUT_BYTES + 1), of(100)], { parser: sized }, ["first", "second"]),
-    /ZN-M036: the check of today, always and never of first answered more than 4 MB for one module folder/,
+    () => readFolders([of(cap + 1), of(100)], { parser: sized }, ["first", "second"]),
+    new RegExp(`ZN-M036: the check of today, always and never of first answered more than ${String(cap)} bytes for one module folder \\(ZN_BUILD_CHECK_ANSWER_BYTES and its share of its files and source\\)`),
   );
 });
 
@@ -908,4 +913,45 @@ test("only V8's and Go's own out-of-memory words read as out of memory", () => {
   for (const words of ["models/a.ts: the text says out of memory", "Error: ran out of memory somewhere", "out of memory", "a fatal error: out of memory in a comment"]) {
     assert.ok(!OUT_OF_MEMORY.test(words), words);
   }
+});
+
+// ── The answer bound (#921) ──
+
+test("the answer bound's base is ZN_BUILD_CHECK_ANSWER_BYTES, a setting with its range, and a low one refuses an answer over it, coded", async () => {
+  assert.equal(SHADOW_OUTPUT_BYTES, 4 * MIB);
+  assert.equal(ANSWER_PER_FILE, 1024);
+  assert.equal(ANSWER_PER_BYTE, 32);
+  assert.equal(wholeSetting(CHECK_ANSWER_BYTES, undefined, {}), 4 * MIB);
+  assert.equal(wholeSetting(CHECK_ANSWER_BYTES, undefined, { ZN_BUILD_CHECK_ANSWER_BYTES: "0" }), 0);
+  assert.equal(wholeSetting(CHECK_ANSWER_BYTES, undefined, { ZN_BUILD_CHECK_ANSWER_BYTES: String(1024 * MIB) }), 1024 * MIB);
+  assert.throws(() => wholeSetting(CHECK_ANSWER_BYTES, undefined, { ZN_BUILD_CHECK_ANSWER_BYTES: String(1024 * MIB + 1) }), /ZN-M122: ZN_BUILD_CHECK_ANSWER_BYTES is "1073741825"/);
+  // Names and texts count in UTF-8 bytes, each file once more.
+  assert.equal(answerBytes(new Map([["\u00e9.ts", "ab"], ["b.ts", ""]]), 10), 10 + 2 * 1024 + 32 * (5 + 2 + 4));
+  // At a base of 0, the cap is the folder's share alone: an answer at it is read, one byte more refused.
+  const sized = new URL("./fixtures/shadow/sized.ts", import.meta.url).pathname;
+  const of = (bytes: number): Map<string, string> => new Map([["a.ts", String(bytes)]]);
+  const cap = answerBytes(of(1000), 0);
+  assert.equal(cap, 1024 + 32 * (4 + 4));
+  assert.equal((await readSources(of(cap), { parser: sized, answerBytes: 0 })).found.size, 1);
+  const over = await readSources(of(cap + 1), { parser: sized, answerBytes: 0 }).then(
+    () => undefined,
+    (e: unknown) => e,
+  );
+  assert.ok(over instanceof DefinitionError, String(over));
+  assert.equal(over.code, "ZN-M036");
+  assert.match(over.message, new RegExp(`answered more than ${String(cap)} bytes \\(ZN_BUILD_CHECK_ANSWER_BYTES`));
+});
+
+test("the real parser's answer fits the folder's share alone: a build at a base of 0 passes, and the dist holds every position", async () => {
+  await withScratch(async (dir) => {
+    const fields = Array.from({ length: 30 }, (_, i) => `    field_${String(i)}: f.string("Field ${String(i)}").help("A text value").pii(false).max(200),`).join("\n");
+    const root = writeModule(join(dir, "m"), {
+      "module.ts": MODULE_TS("crm"),
+      "models/item.ts": `import { f, model } from "@znova/sdk";\n\nexport const Item = model("crm:item", {\n  label: "Item",\n  help: "A thing",\n  display: "field_0",\n\n  fields: {\n${fields}\n  },\n});\n`,
+    });
+    await build({ dir: root, checkAnswerBytes: 0 });
+    const { at } = JSON.parse(readFileSync(join(root, "dist/sources.json"), "utf8")) as { readonly at: Record<string, unknown> };
+    // Every field's position reached the dist, each under its own pointer.
+    assert.equal(Object.keys(at).filter((pointer) => /^\/models\/0\/fields\/[^/]+$/.test(pointer)).length, 30, Object.keys(at).join("\n"));
+  });
 });

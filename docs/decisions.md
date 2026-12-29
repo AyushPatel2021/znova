@@ -6690,8 +6690,8 @@ measured unless marked as a guess.
       hashed and sent when the batch starts and dropped once it is answered, so the parent holds one
       batch of sources at a time, never every folder's. A batch is stopped at `ZN_BUILD_CHECK_MS`
       (`SHADOW_TIMEOUT_MS`, 30 s) times its folders, answered for as soon as it exits, its stderr kept to
-      `SHADOW_STDERR_BYTES` = 16 KB, its answer capped at `SHADOW_OUTPUT_BYTES` = 4 MB times its folders and
-      each folder's part at 4 MB; time is pooled within a batch. It waits at most `SHADOW_CLOSE_MS` = 2 s for
+      `SHADOW_STDERR_BYTES` = 16 KB, its answer capped at the sum of its folders' answer bounds and each
+      folder's part at its own (`answerBytes`, #921 below); time is pooled within a batch. It waits at most `SHADOW_CLOSE_MS` = 2 s for
       the compiler to close, and the build kills the group anyway. The startup probe (below) runs beside the copies and this
       check, and both finish before any sandbox starts. A file Node could not load as it is (not UTF-8, types Node does
       not strip such as an `enum`, a syntax error) is not refused by the check, since a logic file the
@@ -6823,6 +6823,27 @@ measured unless marked as a guess.
       formula over a batch's folders, files and bytes (a silent compiler, a hanging parser, a build); the
       allowance and both settings at their bounds and past them; the out-of-memory words, V8's and Go's, and
       text that only says "out of memory"; the kept start and end of stderr.
+      (2026-12-29, #921) The parser's answer had a fixed cap of 4 MB per folder, and the source positions of the
+      definitions (`dist/sources.json`) count toward it, so a module with many declared keys was refused for its
+      size, against rule 18: one module of 500 models of 30 fields and 30 unique checks (63,007 positions from
+      2.36 MB of source) answered 5.09 MB of positions alone. Two changes. (1) The positions travel compact
+      (`positions.ts` `CompactPositions`): a table of JSON-pointer paths, each entry its parent's index and its
+      own segment, so a shared prefix is sent once, and per file a list of `[path, line, column]`; the parent
+      checks every index points back and every number is whole, and rebuilds the same pointers, so the dist
+      bytes do not change. The same module's positions take 1.99 MB. (2) The cap grows with what produces the
+      answer: per folder `ZN_BUILD_CHECK_ANSWER_BYTES` (4 MiB, 0 to 1 GiB, `ZN-M122` out of range; passed through
+      by `zn build`) plus `ANSWER_PER_FILE` (1024) per file plus `ANSWER_PER_BYTE` (32) per UTF-8 byte of file
+      names and source (a position takes one path entry and three numbers, about 30 bytes for the densest keys,
+      12 a source byte; a name goes at most three times, escaped at most six times as long); a batch's cap is
+      the sum of its folders'. That module's bound is 80 MB, its answer about 2 MB. Over the bound is still
+      ZN-M036 ("answered more than N bytes"), now naming the setting. Rejected: raising the fixed 4 MB (it would
+      still not grow with the folder); positions in a second answer or a file (a second channel to bound and
+      clean up, for what the compact form already fits); a per-file part alone (one large file holds any number
+      of keys). Tests: the compact form round-trips and every malformed table is refused; a sized fixture runs
+      exactly at the bound and one byte over is refused; a real build at a base of 0 still writes its positions,
+      its bound being its files and source alone; the setting at its bounds and past them; the 500-model module
+      builds at the defaults and writes 48,006 pointers, every field of every model among them
+      (`check-memory.test.ts`).
       Every file the definitions load is a `.ts` ES module of the folder (ZN-M094): a `.cts`, `.mts`,
       `.js`, `.json` or test file is refused at `resolve`, and a `.ts` file that would run as CommonJS
       (no import or export) at `load`, since CommonJS reaches every built-in module through
