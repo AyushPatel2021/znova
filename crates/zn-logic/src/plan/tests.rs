@@ -651,6 +651,26 @@ fn two_plans_of_one_registry_compare_equal() {
 }
 
 #[test]
+fn the_watch_build_merges_every_trigger_of_one_watch() {
+    // The build merges a trigger only among its owner's watches at the end of the list: each
+    // (owner, target, hops) is still one watch on every model, as a search of the whole list made
+    // it.
+    for (name, reg) in every_registry() {
+        let plan = Plan::new(&reg);
+        for model in reg.models() {
+            let mut seen = HashSet::new();
+            for w in plan.watches(model.handle()) {
+                assert!(
+                    seen.insert((w.owner, w.target, w.hops.clone())),
+                    "{name}: {} {w:?}",
+                    model.id
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn upstream_does_not_grow_with_the_registry() {
     // Per probe: groups reached, feeds itself, watches on the way, and the walk's visits.
     let walk = |n: usize| -> Vec<(usize, bool, usize, usize)> {

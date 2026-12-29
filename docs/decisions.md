@@ -751,9 +751,12 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   deleted children), makes the owner rows reached by walking the path back due. The plan also indexes
   each watch under the owner and target it makes due, with the groups whose writes set it off
   (`Plan::watchers`, built once in `Plan::new`, linear in the watches' triggers), and `Plan::upstream`
-  walks it in the size of what it reaches, never the registry; the watch build slots watches by
-  (watched model, owner, target, hops), so it is linear in the `depends` paths, not quadratic in the
-  watches of a model every owner watches (#929). A write notes its
+  walks it in the size of what it reaches, never the registry. The watch build merges a trigger only
+  among its owner's watches at the end of the watched model's list (the plan is built owner by owner,
+  so they are all there), so it is linear in the registry, not quadratic in the watches of a model
+  every owner watches; a map from (watched model, owner, target, hops) to the watch was measured
+  first and cost more than the scan it saved (`zn-logic/plan_build` at 2,000 models: 129.7M
+  instructions against 91.5M for the scan), the end of the list costs nothing to keep (#929). A write notes its
   changes before (rows it is about to move or delete) and after; recomputes run to a fixed point
   (at most 256 rounds, else `logic.contract`), then logic constraints, all before commit. A
   recompute writes only the computed columns and leaves `version`, `updated_at` and `updated_by`

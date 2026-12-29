@@ -726,8 +726,8 @@ the foreign key stage, and two doc wordings. Decisions 5 "A contract waits for e
 The plan indexes each watch under the owner and target it makes due, with the groups whose writes set it off
 (`Plan::watchers`, built once with the plan), so `Effects::may_recompute` (the money re-fit's check, per record and
 money field) walks only what can reach the group (`Plan::upstream`) instead of every watch of the registry for each
-group reached. The watch build finds the watch to merge into through a map, so it is linear in the `depends` paths
-instead of quadratic in the watches of a model every owner watches. Benches `zn-logic/watch_reach` and
+group reached. The watch build searches only the owner's own watches at the end of the watched model's list, so
+it is linear in the registry instead of quadratic in the watches of a model every owner watches. Benches `zn-logic/watch_reach` and
 `zn-logic/plan_build` on a registry of 2,000 models of 30 fields. A delete run's check of the tables it changes
 (`run_deletes`) reads the fields pointing at the models it reaches from the plan (`Plan::referring`) instead of
 every field of the registry per model reached. Decisions 2.2 "On the write path, as built" and 2.3 "Writes in
