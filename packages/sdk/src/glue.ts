@@ -294,8 +294,15 @@ function callOf(entry: EntryJson): string | undefined {
       return entry.batch ? "batch" : "test";
     case "action":
       return entry.batch ? "batch" : "run";
-    default:
+    case "compute":
+    case "default":
+    case "suggest":
       return "get";
+    default: {
+      // A new entry kind fails the type check here until it says which function the glue calls.
+      const unknown: never = entry;
+      throw new DefinitionError(`the glue has no call for entry ${JSON.stringify(unknown)}`, undefined, CODES.evaluation);
+    }
   }
 }
 

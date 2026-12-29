@@ -456,6 +456,46 @@ test("the glue resolves every entry once at the top level: a definition kept oth
   });
 });
 
+/** `crm:item` with `sections` and `top` before it; `inBundle` is true only where the file runs in the bundle. */
+const ITEM_950_ALL = (sections: string, top = ""): string =>
+  `import { f, model } from "@znova/sdk";\nconst inBundle = typeof (f as unknown as Record<string, unknown>)["zzz"] === "function";\n${top}export const Item = model("crm:item", {\n  label: "Item",\n  help: "A thing sold",\n  fields: { price: f.int("Price").help("Price of one"), title: f.string("Title").help("Its title").pii(false), total: f.int("Total").help("Shifted").computed() },\n  computes: { total: { uses: (i) => [i.price], get: (i) => (i.price ?? 0) + 1 } },\n${sections}});\n`;
+const BUMP_950 = 'label: "Bump", help: "Sets the price", ai: "confirm", uses: (i) => [i.price], writes: ["price"]';
+
+test("every call kind of the glue fails the build when recorded but not kept; a throw outside the glue keeps its fix", async () => {
+  await withScratch(async (dir) => {
+    const GLUE_FIX = /fix: build each definition from literals and the SDK's builders only/;
+    const OLD_FIX = /fix: logic files declare functions; keep top-level code to constants/;
+    const cases: readonly [string, Record<string, string>, RegExp, RegExp][] = [
+      ["action-run", { "models/item.ts": ITEM_950_ALL(`  actions: inBundle ? {} : { bump: { ${BUMP_950}, run: (i) => { i.price = 1; } } },\n`) }, /keeps no actions\.bump with a function run, though the build recorded one/, GLUE_FIX],
+      ["action-batch", { "models/item.ts": ITEM_950_ALL(`  actions: inBundle ? {} : { bump: { ${BUMP_950}, batch(rs) { for (const r of rs) r.price = 1; } } },\n`) }, /keeps no actions\.bump with a function batch/, GLUE_FIX],
+      ["default-get", { "models/item.ts": ITEM_950_ALL("  defaults: inBundle ? {} : { price: { get: (c) => 1 } },\n") }, /keeps no defaults\.price with a function get/, GLUE_FIX],
+      ["suggest-get", { "models/item.ts": ITEM_950_ALL("  suggest: inBundle ? {} : { title: { uses: (i) => [i.price], get: (i) => ({ title: String(i.price) }) } },\n") }, /keeps no suggest\.title with a function get/, GLUE_FIX],
+      // A throw that never reaches the glue keeps the fix it had: a model file's top level, a logic file's.
+      ["model-throws", { "models/item.ts": ITEM_950_ALL("", 'if (inBundle) throw new RangeError("only in the bundle");\n') }, /threw at models\/item\.ts:3:\d+: RangeError: only in the bundle/, OLD_FIX],
+      ["logic-throws", { "models/item.ts": ITEM_950_ALL(""), "logic/a.ts": "export function a() { return 1; }\nthrow new RangeError('no');\n" }, /threw at logic\/a\.ts:2:\d+: RangeError: no/, OLD_FIX],
+    ];
+    for (const [name, files, message, fix] of cases) {
+      const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), ...files });
+      await assert.rejects(
+        () => build({ dir: root }),
+        (error: unknown) => {
+          const text = error instanceof Error ? error.message : "";
+          assert.match(text, /^ZN-M040: the top-level code of the logic threw at /, name);
+          assert.match(text, message, name);
+          assert.match(text, fix, name);
+          return true;
+        },
+      );
+    }
+    // A compute's get cannot differ: the purity check reads only a function written in the entry, before any module code runs.
+    const compute = writeModule(join(dir, "compute-get"), {
+      "module.ts": MODULE_TS("crm"),
+      "models/item.ts": ITEM_950_ALL("").replace("get: (i) => (i.price ?? 0) + 1", "get: inBundle ? undefined : (i) => (i.price ?? 0) + 1"),
+    });
+    await assert.rejects(() => build({ dir: compute }), /ZN-M171: models\/item\.ts:\d+ has get of compute total that is not a function written in the entry/);
+  });
+});
+
 test("runtime entry() answers the kept entry, and refuses a missing model, section, entry or function", () => {
   const run = (): number => 1;
   bundled.model("t950:item", { checks: { ok: { test: run }, bad: { test: 1 }, odd: 3 }, computes: { total: { get: run } } });
