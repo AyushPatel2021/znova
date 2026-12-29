@@ -1221,9 +1221,7 @@ fn pass_fits(
 ) -> Result<Vec<zn_sql::query::Fit>, InstallError> {
     let scheduled = |f: &RegistryField| {
         later.iter().any(|d| {
-            d.model == model.handle()
-                && d.group(plan)
-                    .is_some_and(|g| g.fields.iter().any(|n| *n == f.name))
+            d.model == model.handle() && d.group(plan).is_some_and(|g| g.fields.contains(&f.name))
         })
     };
     zn_engine::money::fits_deferring(
