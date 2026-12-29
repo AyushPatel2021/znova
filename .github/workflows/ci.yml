@@ -366,7 +366,7 @@ jobs:
 
   # Its own job beside `rust`, not one of its steps: it took about 56 s on that job's critical path (measured
   # review of 2026-12-24). It needs no Postgres, Node or pnpm, and it restores the rust job's cargo cache
-  # (the same paths and key) and never saves it. Not a required check yet.
+  # (the same paths and key) and never saves it. A required check of main.
   # `rquickjs-sys` builds twice here: `cc`'s `parallel` feature is on across the workspace, not for zn-runtime alone.
   members:
     name: each member builds alone
@@ -663,8 +663,8 @@ jobs:
 
   # RO2, the upgrade test (docs/decisions.md 5 "RO2 gate"): the release before (the first parent of the commit
   # checked out: on a pull request the merge commit GitHub builds, so main's tip) migrated and seeded with its own
-  # binary, then upgraded by this one and checked five ways by tools/upgrade_gate.py. Not a required check until
-  # the owner adds it; the merge flow watches it by name meanwhile (CLAUDE.md, the merge-branch skill).
+  # binary, then upgraded by this one and checked five ways by tools/upgrade_gate.py. A required check of main
+  # (CLAUDE.md, the merge-branch skill).
   upgrade:
     name: upgrade test (RO2)
     needs: [changes, zn-bin]
