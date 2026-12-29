@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { sha256 } from "../src/build.ts";
-import { sourceOf, splitImports } from "../src/bundle.ts";
+import { sourceOf, splitAuthored, splitImports } from "../src/bundle.ts";
 import { f, type Fields } from "../src/index.ts";
 import { chainDef, type FieldChain } from "../src/chain.ts";
 import type { ComputeOptions } from "../src/fields.ts";
@@ -333,9 +333,21 @@ test("action arguments are field values the caller gives", () => {
 
 // ── Model files the bundle cannot follow | #928 ──
 
-/** `crm:item` with a computed `total` that calls the file's own helper `shiftBy`, imported as `imports` says. */
-const ITEM_928 = (imports: string, call = "model", fields = "f", compute = true): string =>
-  `${imports}\nfunction shiftBy(n: number): number {\n  return n + 1;\n}\nexport const Item = ${call}("crm:item", {\n  label: "Item",\n  help: "A thing sold",\n  fields: {\n    price: ${fields}.int("Price").help("Price of one"),\n    total: ${fields}.int("Total").help("Price shifted")${compute ? ".computed()" : ""},\n  },\n${compute ? "  computes: { total: { uses: (i) => [i.price], get: (i) => shiftBy(i.price ?? 0) } },\n" : ""}});\n`;
+/** The section of `ITEM_928` that calls the file's helper: a compute, a check, or none (no logic, no glue). */
+type Section928 = "compute" | "check" | "none";
+const SECTION_928: Readonly<Record<Section928, string>> = {
+  compute: "  computes: { total: { uses: (i) => [i.price], get: (i) => shiftBy(i.price ?? 0) } },\n",
+  check: '  checks: { shifted: { uses: (i) => [i.price], test: (i) => shiftBy(i.price ?? 0) > 0, message: "The price shifts past zero" } },\n',
+  none: "",
+};
+/** `crm:item` whose `section` calls the file's own helper `shiftBy`, imported as `imports` says. */
+const ITEM_928 = (imports: string, call = "model", fields = "f", section: Section928 = "compute"): string =>
+  `${imports}\nfunction shiftBy(n: number): number {\n  return n + 1;\n}\nexport const Item = ${call}("crm:item", {\n  label: "Item",\n  help: "A thing sold",\n  fields: {\n    price: ${fields}.int("Price").help("Price of one"),\n    total: ${fields}.int("Total").help("Price shifted")${section === "compute" ? ".computed()" : ""},\n  },\n${SECTION_928[section]}});\n`;
+/** `lib/make.ts`, a helper that makes the model with the builder it is given, and a model file that calls it. */
+const MAKER_928 = (section: Section928): Record<string, string> => ({
+  "lib/make.ts": "export function make(build, id, def) {\n  return build(id, def);\n}\n",
+  "models/item.ts": ITEM_928('import { f, model } from "@znova/sdk";\nimport { make } from "../lib/make.ts";', "model", "f", section).replace('model("crm:item", {', 'make(model, "crm:item", {'),
+});
 
 test("a model file is in the bundle with its helpers, or its import form is refused: never left out", async () => {
   await withScratch(async (dir) => {
@@ -346,6 +358,17 @@ test("a model file is in the bundle with its helpers, or its import form is refu
     assert.match(text, /function shiftBy\(n        \)         \{/);
     assert.ok(built.manifest.logic?.files.some((file) => file.path === "models/item.ts"), "the model file is a file of the bundle");
 
+    // A type beside the builders in one import is kept: the strip leaves the builders, and the helper is in logic.js.
+    // So is a check calling the helper (the section the refusals of another name for the builder use below).
+    for (const [name, item] of [
+      ["mixed-type", ITEM_928('import { type Batch, f, model } from "@znova/sdk";\nexport type Rows = Batch;')],
+      ["plain-check", ITEM_928('import { f, model } from "@znova/sdk";', "model", "f", "check")],
+    ] as const) {
+      const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), "models/item.ts": item });
+      await build({ dir: root });
+      assert.match(readFileSync(join(root, "dist/logic.js"), "utf8"), /function shiftBy\(n        \)         \{/, name);
+    }
+
     const SDK = '"@znova/sdk"';
     const cases: readonly [string, Record<string, string>, RegExp][] = [
       ["renamed", { "models/item.ts": ITEM_928(`import { f, model as m } from ${SDK};`, "m") }, /ZN-M038: models\/item\.ts:1 imports "model as m": renaming imports \(as\) is not supported[^]*fix: import at the top: \{ model, f \} from "@znova\/sdk"/],
@@ -355,9 +378,17 @@ test("a model file is in the bundle with its helpers, or its import form is refu
       ["default", { "models/item.ts": ITEM_928(`import sdk from ${SDK};`, "sdk.model", "sdk.f") }, /ZN-M036: evaluating the definitions failed: SyntaxError: [^\n]*does not provide an export named 'default'/],
       ["default-lib", { "lib/kit.ts": "export default { n: 1 };\n", "models/item.ts": ITEM_928(`import { f, model } from ${SDK};\nimport kit from "../lib/kit.ts";\nconst N = kit.n;`) }, /ZN-M038: models\/item\.ts:2 imports in a form the logic bundle cannot keep: a default import/],
       ["reexport", { "lib/sdk.ts": `export { f, model } from ${SDK};\n`, "models/item.ts": ITEM_928('import { f, model } from "../lib/sdk.ts";') }, /ZN-M038: lib\/sdk\.ts:1 re-exports from another module \(export \.\.\. from\)/],
+      // The builder reached through another name, by a local or a lib helper: the purity check reads only
+      // `const X = model(...)` at the top of a model file and refuses any other use of the name, whatever the
+      // sections (ZN-M171, before any module code runs), so neither builds without its logic.
+      ["assigned", { "models/item.ts": ITEM_928(`import { f, model } from ${SDK};\nconst m = model;`, "m", "f", "check") }, /ZN-M171: models\/item\.ts:2 uses model other than as const X = model/],
+      ["lib-maker", MAKER_928("check"), /ZN-M171: models\/item\.ts:\d+ uses model other than as const X = model/],
+      ["lib-maker-compute", MAKER_928("compute"), /ZN-M171: models\/item\.ts:\d+ uses model other than as const X = model/],
+      ["side-effect", { "models/item.ts": ITEM_928('import "@znova/sdk";\nimport { f, model } from "@znova/sdk";') }, /ZN-M038: models\/item\.ts:1 imports in a form the logic bundle cannot keep: a side-effect import/],
+      ["reexport-type-only", { "lib/types.ts": 'export { type Batch } from "@znova/sdk";\n', "models/item.ts": ITEM_928('import { f, model } from "@znova/sdk";') }, /ZN-M038: lib\/types\.ts:1 re-exports from another module[^]*a type-only re-export is written export type \{ A \} from/],
       ["reexport-star", { "lib/sdk.ts": `export * from ${SDK};\n`, "models/item.ts": ITEM_928('import { f, model } from "../lib/sdk.ts";') }, /ZN-M038: lib\/sdk\.ts:1 re-exports from another module/],
       // No compute, so no glue: the form is refused all the same, not only once the model gains logic.
-      ["renamed-no-logic", { "models/item.ts": ITEM_928(`import { f, model as m } from ${SDK};`, "m", "f", false) }, /ZN-M038: models\/item\.ts:1 imports "model as m": renaming imports/],
+      ["renamed-no-logic", { "models/item.ts": ITEM_928(`import { f, model as m } from ${SDK};`, "m", "f", "none") }, /ZN-M038: models\/item\.ts:1 imports "model as m": renaming imports/],
     ];
     for (const [name, files, message] of cases) {
       const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), ...files });
@@ -365,4 +396,23 @@ test("a model file is in the bundle with its helpers, or its import form is refu
       assert.equal(existsSync(join(root, "dist/logic.js")), false, `${name}: no bundle is written`);
     }
   });
+});
+
+test("a refused import says its form: a phase word counts only before a binding", () => {
+  const cases: readonly [string, RegExp][] = [
+    ['import * as sdk from "@znova/sdk";', /: a namespace import \(import \* as name\)$/],
+    ['import defer * as sdk from "@znova/sdk";', /: a deferred namespace import \(import defer \* as name\)$/],
+    ['import source sdk from "@znova/sdk";', /: a source phase import \(import source name\)$/],
+    ['import defer from "@znova/sdk";', /: a default import$/],
+    ['import source from "@znova/sdk";', /: a default import$/],
+    ['import sdk, { f } from "@znova/sdk";', /: a default import$/],
+    ['import "@znova/sdk";', /: a side-effect import$/],
+  ];
+  for (const [line, form] of cases) {
+    assert.throws(
+      () => splitAuthored("models/a.ts", `${line}\n`, "models", new Set()),
+      (error: unknown) => error instanceof Error && /ZN-M038: models\/a\.ts:1 imports in a form the logic bundle cannot keep/.test(error.message) && form.test(error.message.split("\n")[0] ?? ""),
+      line,
+    );
+  }
 });

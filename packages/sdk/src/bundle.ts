@@ -25,7 +25,7 @@ import { CODES, DefinitionError } from "./errors.ts";
 import { HARDENER, hardenerPrelude, isModuleLibrary, loadLibrary, prelude } from "./libraries.ts";
 import { BUNDLED } from "./runtime.ts";
 import type { LogicFileJson } from "./manifest.ts";
-import { findDynamicImport, findReexport } from "./scan.ts";
+import { findLoads, type Reexport } from "./scan.ts";
 
 export interface Bundle {
   readonly text: string;
@@ -130,11 +130,11 @@ export function splitImports(
   }
   const late = LATE_IMPORT.exec(out.slice(i));
   if (late !== null) throw form(`${file}:${lineOf(out, i + late.index)} imports after other statements`);
-  const dynamic = findDynamicImport(out);
-  if (dynamic >= 0) {
-    throw form(`${file}:${lineOf(out, dynamic)} uses import() or import.meta`, "logic loads nothing at run time: import named functions of other logic files at the top");
+  const loads = findLoads(out);
+  if (loads.dynamic >= 0) {
+    throw form(`${file}:${lineOf(out, loads.dynamic)} uses import() or import.meta`, "logic loads nothing at run time: import named functions of other logic files at the top");
   }
-  refuseReexport(file, out);
+  refuseReexport(file, out, loads.reexport);
   return { text: out, deps, names, libraries, sdk: [] };
 }
 
@@ -306,9 +306,9 @@ export function splitAuthored(file: string, text: string, folder: "lib" | "model
   }
   const late = LATE_IMPORT.exec(out.slice(i));
   if (late !== null) throw form(`${file}:${lineOf(out, i + late.index)} imports after other statements`, AUTHORED_FIX);
-  const dynamic = findDynamicImport(out);
-  if (dynamic >= 0) throw form(`${file}:${lineOf(out, dynamic)} uses import() or import.meta`, "logic loads nothing at run time: import named functions at the top");
-  refuseReexport(file, out);
+  const loads = findLoads(out);
+  if (loads.dynamic >= 0) throw form(`${file}:${lineOf(out, loads.dynamic)} uses import() or import.meta`, "logic loads nothing at run time: import named functions at the top");
+  refuseReexport(file, out, loads.reexport);
   return { text: out, deps, names, libraries, sdk };
 }
 
@@ -418,12 +418,16 @@ function unkept(text: string): string {
   if (head === undefined) return "";
   if (head === "") return ": a side-effect import";
   if (head.startsWith("*")) return ": a namespace import (import * as name)";
+  // A phase word only when a binding follows it: `import defer from` and `import source from` are default imports.
+  if (/^defer\s*\*/.test(head)) return ": a deferred namespace import (import defer * as name)";
+  if (/^source\s+[A-Za-z_$]/.test(head)) return ": a source phase import (import source name)";
   return /^[A-Za-z_$]/.test(head) ? ": a default import" : "";
 }
 
 /** A re-export (`export * from`, `export { a } from`): the bundle keeps no import below the top, so the file is refused where it says it. */
-function refuseReexport(file: string, text: string): void {
-  const at = findReexport(text);
-  if (at < 0) return;
-  throw form(`${file}:${lineOf(text, at)} re-exports from another module (export ... from)`, "import the names at the top of the file that uses them; a file exports only what it declares");
+function refuseReexport(file: string, text: string, found: Reexport | undefined): void {
+  if (found === undefined) return;
+  // Node's strip leaves `export {  } from` of `export { type A } from`: say so, the source shows a name.
+  const typeOnly = found.empty ? "; a type-only re-export is written export type { A } from, which leaves nothing in the bundle" : "";
+  throw form(`${file}:${lineOf(text, found.at)} re-exports from another module (export ... from)`, `import the names at the top of the file that uses them; a file exports only what it declares${typeOnly}`);
 }

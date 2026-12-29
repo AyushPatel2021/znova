@@ -7,7 +7,7 @@ import process from "node:process";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
-import { findDynamicImport, findReexport } from "../src/scan.ts";
+import { findDynamicImport, findLoads } from "../src/scan.ts";
 import { REPO } from "./helpers.ts";
 
 test("import() and import.meta are found wherever tokens put them", () => {
@@ -75,7 +75,12 @@ test("a re-export is found where it starts, and nothing else reads as one", () =
     ['export {\n  f,\n  model as m,\n} from "@znova/sdk";', 0],
     ['export /* c */ { a } /* c */ from /* c */ "./b.ts";', 0],
   ];
-  for (const [text, at] of found) assert.equal(findReexport(text), at, text);
+  for (const [text, at] of found) assert.deepEqual(findLoads(text).reexport, { at, empty: false }, text);
+  // What Node's strip leaves of `export { type A } from "./x.ts"`: empty braces, which the refusal explains.
+  assert.deepEqual(findLoads('export {  } from "./x.ts";').reexport, { at: 0, empty: true });
+  // One pass finds both, each at its first place, whichever comes first.
+  assert.deepEqual(findLoads('export * from "./b.ts";\nconst a = import("./c.ts");\nexport * from "./d.ts";'), { dynamic: 34, reexport: { at: 0, empty: false } });
+  assert.deepEqual(findLoads('const u = import.meta.url;\nexport { a } from "./b.ts";'), { dynamic: 10, reexport: { at: 27, empty: false } });
   const clean: readonly string[] = [
     "export { a };",
     "export { a as b };\nconst from = 1;",
@@ -86,5 +91,5 @@ test("a re-export is found where it starts, and nothing else reads as one", () =
     "const t = `export { a } from \"./b.ts\"`;",
     "o.export * 2;",
   ];
-  for (const text of clean) assert.equal(findReexport(text), -1, text);
+  for (const text of clean) assert.deepEqual(findLoads(text), { dynamic: -1, reexport: undefined }, text);
 });

@@ -6385,8 +6385,12 @@ measured unless marked as a guess.
       naming the plain import): the files share one scope and the bundle binds the SDK's names itself, so a
       renamed, namespace or default binding of the SDK would need a binding per file the shared scope cannot
       give. A default import of `@znova/sdk` is refused by Node before the bundle (ZN-M036: the SDK has no
-      default export); a re-export (`export ... from`) is found by token (`scan.ts` `findReexport`) at its
-      file and line. Every model and lib file's imports are read even when the module has no glue, so a form
+      default export); a re-export (`export ... from`) is found by token at its file and line, in the same
+      pass over the tokens as `import()` (`scan.ts` `findLoads`), with a hint when Node's strip left
+      `export {  } from` of a type-only name (`export type { A } from` leaves nothing). The builder reached
+      through another name (`const m = model`, a lib helper given `model`) never gets this far: the purity
+      check reads only `const X = model(...)` at the top of a model file and refuses any other use of the
+      name before any module code runs (ZN-M171). Every model and lib file's imports are read even when the module has no glue, so a form
       is refused the same before and after the model gains logic. Module and roles files are not bundled and
       keep any import form (their positions follow aliases and namespaces: "Source positions" D4, below).
       Rejected: binding the aliases (two files could alias the same name to different builders, or use the
