@@ -47,7 +47,10 @@
 //! MATERIALIZED (<the group page>) SELECT "zn$p".*, COALESCE("zn$r"."a", "zn$l"."a") AS "a" FROM
 //! "zn$p" LEFT JOIN (<one partitioned scan of the small groups>) AS "zn$r" ON <keys match> LEFT
 //! JOIN LATERAL (<the laterals, gated on a large count>) AS "zn$l" ON true) AS "zn$g"`, the select
-//! list naming `"zn$g"`'s columns and the `ref` keys' laterals as above (`records_split`).
+//! list naming `"zn$g"`'s columns and the `ref` keys' laterals as above (`records_split`). With no
+//! index for the records' order ([`Walk::Laterals`]) a lateral is one read of the filter, so only a
+//! group over `rows` that also holds more than an eighth of the page's records ([`LATERAL_SHARE`],
+//! #891) takes one: a page runs fewer than eight laterals and one sort of at most its own rows.
 //!
 //! With [`Walk::Order`] (#881: an index holds the records' whole order) a large group is read by a
 //! bounded walk instead of a lateral: the page also takes each group's seek (`"s"`, the extreme of
@@ -73,6 +76,19 @@ use crate::query::{
 /// (two branches per such key, so at most four); with more, one null-safe branch reads them. A
 /// plan shape, not a setting: it bounds the statement's size, never the data.
 pub const GATED_NULL_TERMS: usize = 2;
+
+/// Under [`Walk::Laterals`] a group of more than `rows` records is read by its own lateral only when
+/// it also holds more than `1/LATERAL_SHARE` of the page's records (`count * LATERAL_SHARE > the
+/// sum of the page's counts`); every other group of the page goes to the one partitioned scan, so a
+/// page runs fewer than `LATERAL_SHARE` laterals, each one read of the filter, never groups x rows
+/// (#891). A plan shape, not a setting: it bounds no input and caps no data, and the bound holds for
+/// any value of at least 2. Why 8 (measured at 200k and 1M rows, docs/decisions.md section 5, *An
+/// unindexed grouping*): all laterals and all sorted tie at 10 equal groups covering the filter, and
+/// the marginal group, beside a scan side that runs anyway, crosses between a tenth and a seventh of
+/// the page; 6 sent groups of 15% to the scan side (slower), 10 kept groups of 10% on their laterals
+/// (slower by 1.0 to 1.2 s), 8 keeps both wins and costs 0.3 s at its worst, groups just over an
+/// eighth.
+pub const LATERAL_SHARE: u32 = 8;
 
 /// The plain form, for use inside a transaction that set the tenant.
 ///
@@ -678,10 +694,12 @@ fn array_agg(w: &mut Writer, r: &GroupRecords) {
 /// ` LEFT JOIN (<scan>) AS "zn$r" ON <keys match> LEFT JOIN LATERAL (<branches>) AS "zn$l" ON
 /// true`, after `FROM "zn$p"` (the group page, its keys `"c<i>"` and its count `"c<k>"`, `k` the
 /// number of keys): the first `r.cap` records (plus one) of every group of the page, for keys no
-/// index leads with ([`KeyPath::Scan`]), each group by one of two sides chosen by its count against
-/// `rows` (bound once as `$s`):
+/// index leads with ([`KeyPath::Scan`]) and an order no index holds ([`Walk::Laterals`]), each
+/// group by one of two sides chosen by its count against `rows` (bound once as `$s`) and against the
+/// page's total count:
 ///
-/// - `"zn$r"`, the groups of at most `rows` records: `SELECT "zn$x"."k0", ..., array_agg(...) AS
+/// - `"zn$r"`, the groups of at most `rows` records (and, below, the large ones holding at most an
+///   eighth of the page): `SELECT "zn$x"."k0", ..., array_agg(...) AS
 ///   "a" FROM (SELECT <columns>, <refs>, <files>, <order keys>, <keys> AS "k<i>" FROM (SELECT
 ///   <alias>.*, row_number() OVER (PARTITION BY <keys> ORDER BY <order>) AS "zn$n" FROM <table> AS
 ///   <alias> WHERE <tenant, scope, filter> AND (<keys>) IN (SELECT <page keys> FROM "zn$p" WHERE
@@ -692,11 +710,16 @@ fn array_agg(w: &mut Writer, r: &GroupRecords) {
 ///   rows only. It sorts at most `rows` rows a group. With no such group the semi join's inner side
 ///   is empty and the hash join ends after the one row of the table it fetches first.
 /// - `"zn$l"`, the larger groups: the laterals of [`records_lateral`] on `"zn$p"`'s keys, every
-///   branch gated on `"zn$p"."c<k>" > $s`, so a small group's lateral reads nothing. A large group
-///   holds more than `rows` of the filter's rows, so its lateral stops at the cap after about
-///   `cap + 1` times its share of them when its rows are spread along the records' order, and after
-///   up to the whole filter when the key follows that order (a walk, [`Walk::Order`], bounds that
-///   by the group's count; see the module doc and `records_walk`).
+///   branch gated on `"zn$p"."c<k>" > $s AND "zn$p"."c<k>" * 8 > (SELECT sum("zn$q"."c<k>") FROM
+///   "zn$p" AS "zn$q")` ([`LATERAL_SHARE`], #891), so a group's lateral reads nothing unless the
+///   group holds more than `rows` records and more than an eighth of the page's. Such a group's
+///   lateral is one read of the filter (no index holds the records' order) and a top-N of `cap +
+///   1`, cheaper than sorting its rows on the scan side; fewer than [`LATERAL_SHARE`] groups of a
+///   page can pass the gate. Every other group, small or not, goes to `"zn$r"`, whose condition is
+///   the gate's complement (`"zn$p"."c<k>" <= $s OR "zn$p"."c<k>" * 8 <= (SELECT sum(...) ...)`),
+///   so a group takes exactly one side. The page's total is an uncorrelated scalar subquery over
+///   `"zn$p"`, which Postgres runs once (an init plan per condition) and, in the laterals, checks
+///   in each branch's one-time filter before it reads anything.
 ///
 /// A nullable key is compared on the scan side as `ARRAY[<key>]`: array equality takes two nulls
 /// as equal and still hashes, so the null group is one more key of the same semi join and the same
@@ -725,8 +748,19 @@ fn records_split(
     w.value(&Value::Int(rows.into()));
     let small = w.sql.split_off(mark);
     let count = format!("\"zn$p\".\"c{}\"", r.keys.len());
+    let total = format!(
+        "(SELECT sum(\"zn$q\".\"c{}\") FROM \"zn$p\" AS \"zn$q\")",
+        r.keys.len()
+    );
     w.push(" LEFT JOIN (");
-    let on = records_scan(w, r, &text, &ordered, &format!("{count} <= {small}"), None);
+    let on = records_scan(
+        w,
+        r,
+        &text,
+        &ordered,
+        &format!("({count} <= {small} OR {count} * {LATERAL_SHARE} <= {total})"),
+        None,
+    );
     w.push(") AS \"zn$r\" ON ");
     w.push(&on);
     let outer: Vec<String> = (0..r.keys.len())
@@ -737,7 +771,9 @@ fn records_split(
         r,
         &text,
         &outer,
-        Some(&format!("{count} > {small}")),
+        Some(&format!(
+            "{count} > {small} AND {count} * {LATERAL_SHARE} > {total}"
+        )),
         "zn$l",
     );
     for _ in 0..=r.refs.len() + 2 * r.files.len() {

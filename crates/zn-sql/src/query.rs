@@ -1236,9 +1236,12 @@ pub enum KeyPath {
     /// when an index holds the records' whole order. A lateral per small group would read the
     /// whole range of the filter once per group (groups x rows); a scan of a large group would
     /// sort all of its rows to keep `cap + 1`. Both sides sit in the one
-    /// statement; a side no group of the page takes reads nothing. `rows` is the server's
-    /// `ZN_GROUP_SCAN_ROWS`; 0 sends every group to its lateral, or to its walk under
-    /// [`Walk::Order`]. `walk` says how a large group is read ([`Walk`]).
+    /// statement; a side no group of the page takes reads nothing. Under [`Walk::Laterals`] a
+    /// large group takes its lateral only when it also holds more than an eighth of the page's
+    /// records ([`crate::render::LATERAL_SHARE`], #891); the others go to the scan. `rows` is the
+    /// server's `ZN_GROUP_SCAN_ROWS`; 0 makes every group large: under [`Walk::Order`] every group
+    /// is walked first, under [`Walk::Laterals`] a group still takes its lateral only past the
+    /// share. `walk` says how a large group is read ([`Walk`]).
     Scan { rows: u32, walk: Walk },
 }
 
@@ -1419,7 +1422,10 @@ pub struct RelianceRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Walk {
     /// No index the planner builds holds the records' whole order: a lateral per large group reads
-    /// the filter in the records' order up to its `cap + 1`-th row.
+    /// the filter in the records' order up to its `cap + 1`-th row, one read of the filter each, so
+    /// only a large group holding more than `1/LATERAL_SHARE` of the page's records takes one
+    /// ([`crate::render::LATERAL_SHARE`], #891): a page runs fewer than that many laterals and the
+    /// scan side sorts at most the page's rows, never groups x rows.
     Laterals,
     /// An index the planner builds holds the records' whole order: each large group walks it from
     /// its seek ([`Seek`]), reading at most its own count of rows, and a walk that comes back short
