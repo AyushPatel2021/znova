@@ -499,7 +499,9 @@ fn recut_of(fits: Vec<Fit>, rows: u32) -> crate::query::RecutPage {
 }
 
 #[test]
-fn a_recut_page_locks_its_rows_and_recuts_only_trailing_zeros() {
+fn a_recut_page_reads_without_a_lock_and_rechecks_what_it_recuts() {
+    // The read takes no row lock (#939): the `UPDATE` locks only the rows it re-cuts, each
+    // re-tested on the target row with its own currency's decimals and cut from its own value.
     let s = recut_page(&recut_of(vec![fit("charge", 0)], 500)).unwrap();
     assert_eq!(
         s.sql,
@@ -508,16 +510,24 @@ fn a_recut_page_locks_its_rows_and_recuts_only_trailing_zeros() {
             r#""zn$c1"."decimals"::int8 FROM "base_currency" AS "zn$c1" WHERE "zn$c1"."tenant_id" = "#,
             r#"$1::int8 AND "zn$c1"."tenant_id" = "zn$r"."tenant_id" AND "zn$c1"."id" = "#,
             r#""zn$r"."currency") AS "d0" FROM "sales_line" AS "zn$r" WHERE "zn$r"."tenant_id" = "#,
-            r#"$1::int8 AND "zn$r"."id" > $2::int8 ORDER BY "zn$r"."id" LIMIT $3::int8 FOR NO KEY "#,
-            r#"UPDATE OF "zn$r"), "zn$u" AS (UPDATE "sales_line" AS "zn$a" SET "charge" = CASE WHEN "#,
-            r#"CASE WHEN "zn$p"."d0" BETWEEN 0 AND 18 AND scale("zn$p"."v0") > "zn$p"."d0" THEN "#,
-            r#"round("zn$p"."v0", "zn$p"."d0"::int4) = "zn$p"."v0" ELSE false END THEN "#,
-            r#"round("zn$p"."v0", "zn$p"."d0"::int4) ELSE "zn$a"."charge" END FROM "zn$p" WHERE "#,
-            r#""zn$a"."tenant_id" = $1::int8 AND "zn$a"."id" = "zn$p"."id" AND (CASE WHEN "zn$p"."d0" "#,
-            r#"BETWEEN 0 AND 18 AND scale("zn$p"."v0") > "zn$p"."d0" THEN round("zn$p"."v0", "#,
-            r#""zn$p"."d0"::int4) = "zn$p"."v0" ELSE false END) RETURNING 1) SELECT (SELECT max("id") "#,
-            r#"FROM "zn$p"), (SELECT count(*) FROM "zn$p"), (SELECT count(*) FROM "zn$u"), (SELECT "#,
-            r#"count(*) FROM "zn$p" WHERE "zn$p"."v0" IS NOT NULL AND NOT CASE WHEN "zn$p"."d0" "#,
+            r#"$1::int8 AND "zn$r"."id" > $2::int8 ORDER BY "zn$r"."id" LIMIT $3::int8), "zn$u" AS "#,
+            r#"(UPDATE "sales_line" AS "zn$a" SET "charge" = coalesce((SELECT CASE WHEN "zn$k2"."d" "#,
+            r#"BETWEEN 0 AND 18 AND scale("zn$a"."charge") > "zn$k2"."d" THEN CASE WHEN "#,
+            r#"round("zn$a"."charge", "zn$k2"."d"::int4) = "zn$a"."charge" THEN round("zn$a"."charge", "#,
+            r#""zn$k2"."d"::int4) END END FROM (SELECT (SELECT "zn$c3"."decimals"::int8 FROM "#,
+            r#""base_currency" AS "zn$c3" WHERE "zn$c3"."tenant_id" = $1::int8 AND "zn$c3"."tenant_id" "#,
+            r#"= "zn$a"."tenant_id" AND "zn$c3"."id" = "zn$a"."currency") AS "d") AS "zn$k2"), "#,
+            r#""zn$a"."charge") FROM "zn$p" WHERE "zn$a"."tenant_id" = $1::int8 AND "zn$a"."id" = "#,
+            r#""zn$p"."id" AND (CASE WHEN "zn$p"."d0" BETWEEN 0 AND 18 AND scale("zn$p"."v0") > "#,
+            r#""zn$p"."d0" THEN round("zn$p"."v0", "zn$p"."d0"::int4) = "zn$p"."v0" ELSE false END) AND "#,
+            r#"((SELECT CASE WHEN "zn$k4"."d" BETWEEN 0 AND 18 AND scale("zn$a"."charge") > "zn$k4"."d" "#,
+            r#"THEN CASE WHEN round("zn$a"."charge", "zn$k4"."d"::int4) = "zn$a"."charge" THEN "#,
+            r#"round("zn$a"."charge", "zn$k4"."d"::int4) END END FROM (SELECT (SELECT "#,
+            r#""zn$c5"."decimals"::int8 FROM "base_currency" AS "zn$c5" WHERE "zn$c5"."tenant_id" = "#,
+            r#"$1::int8 AND "zn$c5"."tenant_id" = "zn$a"."tenant_id" AND "zn$c5"."id" = "#,
+            r#""zn$a"."currency") AS "d") AS "zn$k4") IS NOT NULL) RETURNING 1) SELECT (SELECT "#,
+            r#"max("id") FROM "zn$p"), (SELECT count(*) FROM "zn$p"), (SELECT count(*) FROM "zn$u"), "#,
+            r#"(SELECT count(*) FROM "zn$p" WHERE "zn$p"."v0" IS NOT NULL AND NOT CASE WHEN "zn$p"."d0" "#,
             r#"BETWEEN 0 AND 18 AND scale("zn$p"."v0") IS NOT NULL THEN round("zn$p"."v0", "#,
             r#""zn$p"."d0"::int4) = "zn$p"."v0" ELSE false END)"#,
         )
@@ -530,7 +540,8 @@ fn a_recut_page_locks_its_rows_and_recuts_only_trailing_zeros() {
             Some(Value::Int(500))
         ]
     );
-    // Two fits: two values read, two set, either re-cut writes the row, one count each.
+    // Two fits: two values read, two set, either re-cut writes the row (re-tested on the target
+    // with each its own currency), one count each.
     let mut amount = fit("amount", 1);
     amount.currency = id("other_currency");
     let two = recut_page(&recut_of(vec![fit("charge", 0), amount], 1))
@@ -539,8 +550,10 @@ fn a_recut_page_locks_its_rows_and_recuts_only_trailing_zeros() {
     for part in [
         r#""zn$r"."amount" AS "v1", (SELECT "zn$c2"."decimals"::int8"#,
         r#""zn$c2"."id" = "zn$r"."other_currency") AS "d1""#,
-        r#"ELSE "zn$a"."charge" END, "amount" = CASE WHEN"#,
+        r#""zn$a"."charge"), "amount" = coalesce((SELECT CASE WHEN"#,
         r#"ELSE false END OR CASE WHEN "zn$p"."d1" BETWEEN"#,
+        r#"IS NOT NULL OR (SELECT CASE WHEN"#,
+        r#""zn$a"."other_currency") AS "d")"#,
         r#"(SELECT count(*) FROM "zn$p" WHERE "zn$p"."v1" IS NOT NULL AND NOT"#,
     ] {
         assert!(two.contains(part), "{part}: {two}");
