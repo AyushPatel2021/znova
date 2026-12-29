@@ -774,27 +774,33 @@ pub(super) struct Refusal<'a> {
 /// The dead refusal's parts, shared by the phase move and the start (docs/decisions.md 2.2, #833
 /// step 5b): `d` locks the tenant's jobs before their point of no return whose queue job is dead
 /// or gone (a purged row reads as dead through the left join), oldest id first, at most the lock
-/// cap and none another transaction holds; `r` makes them `refused` at the clean-up's first step;
-/// `rq` makes a dead queue job `ready` again with its attempts restarted; for a purged one `nq`
-/// draws a new queue id, `ri` inserts the queue row the start would (keyed `cascade:<id>`), and
-/// `r` points the job at it, since an update of the missing row would match nothing and leave the
-/// job refused with no clean-up. Counted by the caller as `count(r)` and `count(rq) + count(ri)`.
+/// cap and none another transaction holds; `dq` then locks their queue rows (`FOR UPDATE`, waiting
+/// for a purge in flight: a row deleted meanwhile is not returned), and a job whose queue row `dq`
+/// did not return is lost; `r` makes them `refused` at the clean-up's first step; `rq` makes a dead
+/// queue job `ready` again with its attempts restarted; for a lost one `nq` draws a new queue id,
+/// `ri` inserts the queue row the start would (keyed `cascade:<id>`), and `r` points the job at
+/// it, since an update of the missing row would match nothing and leave the job refused with no
+/// clean-up. Lost is read from `dq`, never from `d`'s snapshot: a purge committing while the
+/// statement runs would read as present there, and `rq` would then update nothing (rv910d).
+/// Counted by the caller as `count(r)` and `count(rq) + count(ri)`.
 pub(super) fn dead_refusal(p: &Refusal<'_>) -> String {
     format!(
-        "d AS MATERIALIZED (SELECT o.id, o.queue_job, q.id IS NULL AS lost FROM zn_cascade AS o \
+        "d AS MATERIALIZED (SELECT o.id, o.queue_job FROM zn_cascade AS o \
          LEFT JOIN zn_job AS q ON q.tenant_id = o.tenant_id AND q.id = o.queue_job \
          WHERE o.tenant_id = $1::int8 AND o.state IN ({before}){skip} \
          AND (q.state = 'dead' OR q.id IS NULL) ORDER BY o.id LIMIT ${cap}::int8 \
          FOR UPDATE OF o SKIP LOCKED), \
+         dq AS MATERIALIZED (SELECT g.id FROM zn_job AS g WHERE g.tenant_id = $1::int8 \
+         AND g.id IN (SELECT d.queue_job FROM d) ORDER BY g.id FOR UPDATE OF g), \
          nq AS MATERIALIZED (SELECT d.id, nextval('\"zn_job__id__seq\"'::regclass) AS q FROM d \
-         WHERE d.lost), \
+         WHERE NOT EXISTS (SELECT 1 FROM dq WHERE dq.id = d.queue_job)), \
          r AS (UPDATE zn_cascade AS x SET state = 'refused', ahead = NULL, code = NULL, \
          cursor = ${gone}::jsonb, queue_job = coalesce(nq.q, x.queue_job), updated_at = now() \
          FROM d LEFT JOIN nq ON nq.id = d.id \
          WHERE x.tenant_id = $1::int8 AND x.id = d.id RETURNING 1), \
          rq AS (UPDATE zn_job AS g SET state = 'ready', attempts = 0, run_at = now(), \
-         finished_at = NULL FROM d WHERE g.tenant_id = $1::int8 AND g.id = d.queue_job \
-         AND NOT d.lost AND g.state = 'dead' RETURNING 1), \
+         finished_at = NULL FROM dq WHERE g.tenant_id = $1::int8 AND g.id = dq.id \
+         AND g.state = 'dead' RETURNING 1), \
          ri AS (INSERT INTO \"zn_job\" (\"id\", {columns}) \
          SELECT nq.q, $1::int8, ${kind}::text, jsonb_build_object('job', nq.id), NULL::int8, \
          NULL::text, {attempts}, now(), 'cascade:' || nq.id::text FROM nq RETURNING 1)",

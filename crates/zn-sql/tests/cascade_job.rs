@@ -1,7 +1,8 @@
 //! The delete job's statements against Postgres 18, run as `zn_app` (docs/decisions.md 2.2 "The
 //! delete job's statements", #833 step 5a):
 //!
-//! 1. the edge gate passes exactly the expected foreign keys and reads the given schema only;
+//! 1. the edge gate passes exactly the expected foreign keys and reads the given schema only, and
+//!    refuses a table of the reach that is not there (a renamed leaf);
 //! 2. the start writes the job, its roots at round 0 and its queue job behind the gate in one
 //!    statement, and nothing behind a failing gate;
 //! 3. the walk reads at most its page per statement and resumes from the cursor; a diamond is
@@ -11,6 +12,8 @@
 //! 5. the fence passes only once every transaction that held an id when it started has ended;
 //! 6. the move into `checking` lets one job of a tenant in, oldest first, waiting for an older job
 //!    whose queue job is live (parked and running past its lease included) and not for a dead one;
+//!    it refuses dead and purged jobs, waits out a purge in flight, and a dead or purged job it does
+//!    not refuse (past the lock cap, or held) keeps the phase;
 //! 7. an adoption takes the job once for two workers; the jobs route reads the starter's job only;
 //!    the clean-up pages remove work rows, then values, a lock cap at a time;
 //! 8. every statement leads with the tenant; the across role check reads the current schema; the
@@ -2136,4 +2139,173 @@ async fn start_live(
         live,
     })
     .await
+}
+
+// ── a purge in flight, a purged job holding the phase, a missing leaf (#833 step 5b-2) ──
+
+/// Waits until a backend of the database is blocked by backend `pid`. At most 1,000 looks 10 ms
+/// apart (a hang guard; nothing is timed).
+async fn until_blocked_by(watcher: &Client, pid: i64) -> Result {
+    let sql = format!(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+         AND {pid} = ANY (pg_blocking_pids(pid))"
+    );
+    for _ in 0..1_000 {
+        if int(watcher, &sql).await? > 0 {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Err(format!("nothing waited for backend {pid}").into())
+}
+
+/// A purge of a dead queue row committing while the phase move runs: the move reads the row as
+/// there in its snapshot, but locks it first, waits for the purge, finds it gone, and so enqueues
+/// a new queue row for the refused job instead of updating nothing and leaving the job refused
+/// with no clean-up (rv910d).
+#[tokio::test]
+async fn phase_move_waits_out_a_purge_in_flight_and_enqueues_anew() -> Result {
+    let (t, owner, db) = migrated(100).await?;
+    let lost = job_in(&owner, 1, "checking", 0, Some("dead")).await?;
+    let old = int(
+        &owner,
+        &format!("SELECT queue_job FROM zn_cascade WHERE id = {lost}"),
+    )
+    .await?;
+    let mine = job_in(&owner, 1, "fencing", 1, Some("running")).await?;
+    let purge = connect(t.owner_url()).await?;
+    let pid = int(&purge, "SELECT pg_backend_pid()::int8").await?;
+    purge
+        .batch_execute(&format!("BEGIN; DELETE FROM zn_job WHERE id = {old};"))
+        .await?;
+    let commits = async {
+        until_blocked_by(&owner, pid).await?;
+        purge.batch_execute("COMMIT").await?;
+        Result::Ok(())
+    };
+    let (moved, committed) = tokio::join!(phased(&db, 1, mine), commits);
+    committed?;
+    assert_eq!(
+        moved?,
+        Phased {
+            moved: PhaseMove::Moved,
+            refused: 1,
+            requeued: 1,
+        }
+    );
+    purged_enqueued(&owner, lost, old).await
+}
+
+/// A job whose queue row was purged and that this move does not refuse (past the lock cap, or
+/// held by another transaction) still holds the phase, as a dead one does: only a job the
+/// statement refuses lets it go.
+#[tokio::test]
+async fn phase_move_a_purged_job_past_the_cap_or_held_holds_the_phase() -> Result {
+    let (_t, owner, db) = migrated(1).await?;
+    // Past the lock cap of 1: the older dead job is refused, the purged one holds the phase.
+    let first = job_in(&owner, 1, "walking", 0, Some("dead")).await?;
+    let checking = job_in(&owner, 1, "checking", 1, Some("dead")).await?;
+    purge_queue_row(&owner, checking).await?;
+    let mine = job_in(&owner, 1, "fencing", 2, Some("running")).await?;
+    assert_eq!(
+        phased(&db, 1, mine).await?,
+        Phased {
+            moved: PhaseMove::Behind(checking),
+            refused: 1,
+            requeued: 1,
+        },
+        "a purged job past the lock cap"
+    );
+    assert_eq!(
+        int(
+            &owner,
+            &format!("SELECT count(*) FROM zn_cascade WHERE id = {first} AND state = 'refused'"),
+        )
+        .await?,
+        1
+    );
+    // Held by another transaction: skipped, and still in the way.
+    owner
+        .batch_execute("DELETE FROM zn_cascade; DELETE FROM zn_job;")
+        .await?;
+    let held = job_in(&owner, 1, "checking", 0, Some("dead")).await?;
+    purge_queue_row(&owner, held).await?;
+    let mine = job_in(&owner, 1, "fencing", 1, Some("running")).await?;
+    let holder = db.begin(TenantId(1)).await?;
+    holder.cascade_job(held).await?.ok_or("the held job")?;
+    assert_eq!(
+        phased(&db, 1, mine).await?,
+        Phased {
+            moved: PhaseMove::Behind(held),
+            refused: 0,
+            requeued: 0,
+        },
+        "a purged job another transaction holds"
+    );
+    holder.rollback().await?;
+    assert_eq!(
+        phased(&db, 1, mine).await?,
+        Phased {
+            moved: PhaseMove::Moved,
+            refused: 1,
+            requeued: 1,
+        },
+        "refused and enqueued anew once nothing holds it"
+    );
+    Ok(())
+}
+
+/// Deletes job `id`'s queue row, as the purge past `ZN_JOBS_KEEP_DEAD_H` does.
+async fn purge_queue_row(owner: &Client, id: i64) -> Result {
+    owner
+        .batch_execute(&format!(
+            "DELETE FROM zn_job WHERE id = (SELECT queue_job FROM zn_cascade WHERE id = {id});"
+        ))
+        .await?;
+    Ok(())
+}
+
+/// Every table of the reach must be there as a table of the schema: a leaf no foreign key points
+/// into, renamed or dropped outside the planner (or a view of its name in its place), fails the
+/// gate though the key list is unchanged.
+#[tokio::test]
+async fn edges_match_refuses_a_renamed_leaf() -> Result {
+    let (_t, owner, db) = migrated(100).await?;
+    owner
+        .batch_execute(
+            "CREATE TABLE zt_leaf (tenant_id bigint NOT NULL, id bigint NOT NULL, \
+             PRIMARY KEY (tenant_id, id));",
+        )
+        .await?;
+    let tables = strings(&["zt_leaf", "zt_project", "zt_task"]);
+    let expected = strings(&EXPECTED);
+    let check = || {
+        let (db, tables, expected) = (&db, &tables, &expected);
+        async move {
+            let tx = db.begin(TenantId(1)).await?;
+            let ok = tx
+                .cascade_edges_match(&Reach {
+                    schema: "public",
+                    tables,
+                    expected,
+                })
+                .await?;
+            tx.rollback().await?;
+            Result::Ok(ok)
+        }
+    };
+    assert!(check().await?, "every table there");
+    owner
+        .batch_execute("ALTER TABLE zt_leaf RENAME TO zt_leaf_old")
+        .await?;
+    assert!(!check().await?, "a renamed leaf");
+    owner
+        .batch_execute("CREATE VIEW zt_leaf AS SELECT * FROM zt_leaf_old")
+        .await?;
+    assert!(!check().await?, "a view of its name is no table");
+    owner
+        .batch_execute("DROP VIEW zt_leaf; ALTER TABLE zt_leaf_old RENAME TO zt_leaf")
+        .await?;
+    assert!(check().await?, "renamed back");
+    Ok(())
 }

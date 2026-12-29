@@ -1251,7 +1251,11 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       a job may delete from, whoever owns it and in whatever schema, as `"<name>:<confdeltype>"` sorted by bytes
       (`COLLATE "C"`), equal to the release's list. The tables are found in the planner's schema by name
       (`pg_namespace`, `pg_class`), never through the search path, so a same-named table elsewhere is never
-      read; a missing table drops its keys, so the lists differ. The schema is read once at the server's start by
+      read; a missing table drops its keys, so the lists differ, and every table must be there as a table of that
+      schema besides (#833 step 5b-2): a leaf no key points into, renamed or dropped outside the planner, would
+      pass the key list alone and fail the walk by its name later, with its records frozen until the job died. A
+      renamed model keeps its table (section 5), so the planner never moves one. The schema is read once at the
+      server's start by
       the role check (`Db::across_check`, which `Db::across_role` now calls; its one statement reads
       `current_schema()` beside the role's rights, no statement more).
     - *A page's statements* (`cascade/job.rs`): the job read every page starts with (`FOR NO KEY UPDATE`, which
@@ -1327,11 +1331,12 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       queue row as the start does (`cascade:<id>`, the moving job's attempt limit) and points the job at it. The
       refusal is one set of parts (`cascade::job::dead_refusal`) sent by both the phase move and the start.
     - *Live delete jobs per tenant* (`ZN_CASCADE_LIVE_JOBS`, 16, 1 to 1,000, else `ZN-H529`; `Start::live`).
-      The start's one statement counts the tenant's live jobs over `zn_cascade__live__ix` (at most the cap of
-      entries) beside its edge gate; at the cap it writes nothing (`Started::Full`, the server's `503 ZN-H528`
+      The start's one statement counts the tenant's live jobs over `zn_cascade__live__ix` (at most the cap plus
+      the lock cap of entries: the dead jobs it refuses are read, then left out) beside its edge gate; at the cap it writes nothing (`Started::Full`, the server's `503 ZN-H528`
       with `Retry-After: 1`; a failed gate answers as such whatever the count). Chosen over a partial index of
       the `fencing` jobs: the setting also bounds each tenant's work in flight (rule 18 fair share), and with it
-      the phase move's read of older `fencing` jobs and the start's count pass over at most 1,000 entries.
+      the phase move's read of older `fencing` jobs passes over at most the tenant's live jobs, and the start's
+      count over at most 1,000 plus the lock cap of entries.
       Starts racing each other may pass it by the number in flight: a fair-share bound, not an exact one, so no
       lock is taken for it. The start's statement first refuses the tenant's dead jobs as the phase move does and
       leaves what it refuses out of the count (#910's review): a cap filled with dead jobs, whose phase move
