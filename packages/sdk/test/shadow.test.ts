@@ -851,8 +851,8 @@ test("the size allowance is ZN_BUILD_CHECK_FILE_MS per file and ZN_BUILD_CHECK_M
   assert.equal(SHADOW_FILE_MS, 20);
   assert.equal(SHADOW_MB_MS, 15_000);
   assert.equal(sizeMs(0, 0), 0);
-  // 500 models of 30 fields (1.2 MB): 10 s and 18 s on top of the bounds.
-  assert.equal(sizeMs(500, 1_235_000), 500 * 20 + Math.ceil((15_000 * 1_235_000) / MIB));
+  // 500 models of 30 fields (1.1 MB): 10 s and 16 s on top of the bounds.
+  assert.equal(sizeMs(500, 1_117_560), 500 * 20 + Math.ceil((15_000 * 1_117_560) / MIB));
   assert.equal(sizeMs(3, MIB, 20, 15_000), 15_060);
   // Rounded up: a byte at 1 ms per MB still adds 1 ms.
   assert.equal(sizeMs(0, 1, 0, 1), 1);

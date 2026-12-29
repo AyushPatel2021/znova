@@ -6705,8 +6705,8 @@ measured unless marked as a guess.
       trees (`sizeMs`): `ZN_BUILD_CHECK_FILE_MS` per file (20 ms, 0 to 60 s; a one-line file took 2.7 ms, a
       model 7 to 13 ms) and `ZN_BUILD_CHECK_MB_MS` per MB of source (15 s, 0 to 1 h; the dense source took
       4.7 s per MB), both operator settings passed through by `zn build`. At the defaults the dense 32 MB gets
-      511 s, 20,000 one-line files 445 s, 500 models 58 s. Rejected: a per-file part alone (the dense 32 MB is 54
-      files) or a per-byte part alone (20,000 one-line files are 1 MB); raising the 10 s and 30 s (they would
+      511 s, 20,000 one-line files about 440 s, 500 models 56 s. Rejected: a per-file part alone (the dense 32 MB is 54
+      files) or a per-byte part alone (20,000 one-line files are half a MB); raising the 10 s and 30 s (they would
       still not grow with the folder); one request for every file's syntax errors (its answer carries source
       lines per error and grows with the batch, where one file's does not). Tests: V8's heap limit read in the
       parser under 1100, 5120 and 16384 MiB; the request deadline and the time bound each equal to their
