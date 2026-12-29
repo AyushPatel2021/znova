@@ -6393,6 +6393,24 @@ measured unless marked as a guess.
       that runs the per-record function over the batch (`records.ts`, row classes from the field shapes,
       no Proxy). The glue is typed by the module's own template and its dependencies' built manifests,
       so a module builds after the modules it depends on.
+    - No model file is left out of the bundle (2026-12-29, #928). Every `models/*.ts` file is a `model()` or
+      `extend()` file (`load.ts` refuses any other since `defineModel` went, #926), so the bundle takes every
+      one that is not disabled; the old text test that skipped a file not importing `model` or `extend` by
+      name let a renamed or namespace import build green with its code missing from `logic.js`, while the
+      glue still called it. The bundle refuses rather than follows the other forms (ZN-M038, with the fix
+      naming the plain import): the files share one scope and the bundle binds the SDK's names itself, so a
+      renamed, namespace or default binding of the SDK would need a binding per file the shared scope cannot
+      give. A default import of `@znova/sdk` is refused by Node before the bundle (ZN-M036: the SDK has no
+      default export); a re-export (`export ... from`) is found by token at its file and line, in the same
+      pass over the tokens as `import()` (`scan.ts` `findLoads`), with a hint when Node's strip left
+      `export {  } from` of a type-only name (`export type { A } from` leaves nothing). The builder reached
+      through another name (`const m = model`, a lib helper given `model`) never gets this far: the purity
+      check reads only `const X = model(...)` at the top of a model file and refuses any other use of the
+      name before any module code runs (ZN-M171). Every model and lib file's imports are read even when the module has no glue, so a form
+      is refused the same before and after the model gains logic. Module and roles files are not bundled and
+      keep any import form (their positions follow aliases and namespaces: "Source positions" D4, below).
+      Rejected: binding the aliases (two files could alias the same name to different builders, or use the
+      alias for something else, in the one scope).
     - The glue's names are the bundle's own (2026-12-16, after the #20 review): the model, lib and logic
       files share one module scope with the glue and the SDK libraries it inlines, whose bindings start
       with `__zn` (`__znS`, the shapes and formula trees; the holders `__znRecords`, `__znRuntime`,
