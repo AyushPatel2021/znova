@@ -1015,3 +1015,99 @@ fn names_near_a_reserved_prefix_are_accepted() {
         .collect();
     assert_eq!(errors, []);
 }
+
+// ── the window filter in a declared filter | docs/decisions.md 4.2 part 3, #603 PR 0 ──
+
+/// A change to the fixture manifests.
+type Mutation = Box<dyn FnOnce(&mut Vec<Json>)>;
+
+/// A window over `start`, a month of 2026.
+fn window(start: &str) -> Json {
+    json!({"window": {"start": start, "from": "2026-01-01", "to": "2026-02-01"}})
+}
+
+/// The errors of the fixtures after `mutate`, but the `where` check's own refusal.
+fn window_errors(mutate: impl FnOnce(&mut Vec<Json>)) -> Vec<(&'static str, String, String)> {
+    let mut m = all_json();
+    mutate(&mut m);
+    let manifests: Vec<_> = m.into_iter().map(manifest).collect();
+    check(&manifests)
+        .into_iter()
+        .filter(|f| f.severity == Severity::Error && f.code != code::CHECK_NOT_PLANNED)
+        .map(|f| (f.code, f.module, f.pointer))
+        .collect()
+}
+
+#[test]
+fn a_window_in_every_declared_filter_is_one_f219_at_its_pointer() {
+    let own = json!(["owner", "=", {"$ctx": "user"}]);
+    let in_and = json!({"and": [own, window("last_contacted")]});
+    let cases: Vec<(&str, &str, Mutation)> = vec![
+        (
+            "contacts",
+            "/rules/1/filter/window",
+            Box::new(|m| rule_filter(m, window("last_contacted"))),
+        ),
+        (
+            "contacts",
+            "/models/1/constraints/0/filter/window",
+            Box::new(|m| {
+                set(
+                    m,
+                    CONTACTS,
+                    "/models/1/constraints/0",
+                    credit_check(&window("birthday")),
+                );
+            }),
+        ),
+        (
+            "contacts",
+            "/models/1/constraints/1/filter/and/1/window",
+            Box::new(move |m| {
+                push(
+                    m,
+                    CONTACTS,
+                    "/models/1/constraints",
+                    json!({"kind": "caller", "name": "recent", "filter": in_and,
+                           "message": "Only recent contacts", "field": "last_contacted"}),
+                );
+            }),
+        ),
+        (
+            "sales",
+            "/models/1/actions/0/when/window",
+            Box::new(|m| set(m, SALES, "/models/1/actions/0/when", window("ordered_on"))),
+        ),
+        (
+            "sales",
+            "/models/1/capabilities/immutable_when/window",
+            Box::new(|m| {
+                set(
+                    m,
+                    SALES,
+                    "/models/1/capabilities/immutable_when",
+                    window("ordered_on"),
+                );
+            }),
+        ),
+        (
+            "sales",
+            "/schedules/0/filter/window",
+            Box::new(|m| {
+                m[SALES]["schedules"] = json!([{
+                    "name": "nightly", "label": "Nightly", "help": "Looks at orders every night",
+                    "cron": "0 2 * * *", "function": "confirmOrders", "run_as": "sales:manager",
+                    "model": "sales:order", "filter": window("ordered_on"), "reads": ["state"]
+                }]);
+            }),
+        ),
+    ];
+    assert_eq!(window_errors(|_| {}), [], "the fixtures are clean");
+    for (module, pointer, mutate) in cases {
+        assert_eq!(
+            window_errors(mutate),
+            [(code::WINDOW_DECLARED, module.to_owned(), pointer.to_owned())],
+            "{pointer}"
+        );
+    }
+}

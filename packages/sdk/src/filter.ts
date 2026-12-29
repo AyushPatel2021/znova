@@ -43,7 +43,16 @@ export type FilterJson =
   | { readonly and: readonly FilterJson[] }
   | { readonly or: readonly FilterJson[] }
   | { readonly not: FilterJson }
+  | { readonly window: WindowJson }
   | readonly [string, Op, ValueJson];
+
+/** `{"window": {...}}`: the records whose span from `start` to `end` (or `start` alone) meets `[from, to)`. */
+export interface WindowJson {
+  readonly start: string;
+  readonly end?: string;
+  readonly from: string;
+  readonly to: string;
+}
 
 declare const fieldsKey: unique symbol;
 
@@ -195,4 +204,73 @@ function isPlaceholder(value: ValueJson): value is CtxValue | CtxList | DateValu
 /** Whether `value` is `$ctx companies`, the caller's list of companies. */
 function isCompaniesValue(value: ValueJson): boolean {
   return isPlaceholder(value) && "$ctx" in value && value.$ctx === "companies";
+}
+
+// ── The window node | docs/decisions.md 4.2 part 3, #603 ──
+
+/** A field a window may span: one of the model itself, never a path through a reference. */
+type WindowField<F> = F extends LooseFields ? string : Named<F>;
+
+/** What `window` takes: the span's fields and the half-open range `[from, to)` as dates or instants. */
+export interface WindowDef<F> {
+  readonly start: WindowField<F>;
+  readonly end?: WindowField<F>;
+  readonly from: string;
+  readonly to: string;
+}
+
+const FIELD = /^[a-z][a-z0-9_]*$/;
+
+/**
+ * The records whose span from `start` to `end` (or the moment `start` when `end` is left out) meets the
+ * half-open range `[from, to)`: a screen's read, such as a calendar's week. `from` and `to` are dates or
+ * instants with their offset; the engine checks them against the fields' kinds. A declared filter (a rule,
+ * a check, `immutable_when`, a schedule's filter) never takes one (`declaredAst`, ZN-F219).
+ */
+export function window<F extends AnyFields>(def: NoInfer<WindowDef<F>>): Filter<F> {
+  const parts = def as WindowDef<LooseFields>;
+  for (const [key, name] of [["start", parts.start], ["end", parts.end]] as const) {
+    if (name !== undefined && (typeof name !== "string" || !FIELD.test(name))) {
+      throw new DefinitionError(`the window's ${key} ${JSON.stringify(name)} is not a field of the model itself`, "name a date or datetime field of the model, never a path through a reference", CODES.window);
+    }
+  }
+  if (parts.end === parts.start) {
+    throw new DefinitionError(`the window's end ${JSON.stringify(parts.end)} is its start`, "leave end out for a span of one moment, or name the field that ends it", CODES.window);
+  }
+  for (const [key, bound] of [["from", parts.from], ["to", parts.to]] as const) {
+    if (typeof bound !== "string") {
+      throw new DefinitionError(`the window's ${key} is ${JSON.stringify(bound)}, not a date or an instant`, 'write it as text, e.g. "2026-03-01" or "2026-03-01T09:00:00+01:00"');
+    }
+  }
+  const json: WindowJson =
+    parts.end === undefined
+      ? { start: parts.start, from: parts.from, to: parts.to }
+      : { start: parts.start, end: parts.end, from: parts.from, to: parts.to };
+  return { ast: { window: json } };
+}
+
+/**
+ * The AST of a declared filter (`where` names it: "rule own_leads", "check fee_positive"), refused with
+ * ZN-F219 at the first window it holds, as `zn check` refuses it: a window belongs to a screen's read.
+ */
+export function declaredAst<F extends AnyFields>(filter: Filter<F>, where: string): FilterJson {
+  const at = windowAt(filter.ast, "");
+  if (at !== undefined) {
+    throw new DefinitionError(`${where} holds a window at ${at}: a window belongs to a screen's read, never to a declared filter`, 'compare the fields with conditions instead, e.g. cond("starts_at", "<", "2026-04-01")', CODES.windowDeclared);
+  }
+  return filter.ast;
+}
+
+/** The JSON pointer of the first window in `ast`, or `undefined` when it holds none. */
+function windowAt(ast: FilterJson, at: string): string | undefined {
+  if (Array.isArray(ast)) return undefined;
+  const group = ast as { readonly and?: readonly FilterJson[]; readonly or?: readonly FilterJson[]; readonly not?: FilterJson; readonly window?: WindowJson };
+  if (group.window !== undefined) return `${at}/window`;
+  if (group.not !== undefined) return windowAt(group.not, `${at}/not`);
+  const [key, items] = group.and !== undefined ? ["and", group.and] : ["or", group.or ?? []];
+  for (const [index, item] of items.entries()) {
+    const found = windowAt(item, `${at}/${key}/${String(index)}`);
+    if (found !== undefined) return found;
+  }
+  return undefined;
 }

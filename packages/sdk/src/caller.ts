@@ -88,6 +88,7 @@ function leaves(ast: FilterJson): (readonly [string, unknown, ValueJson])[] {
   if (Array.isArray(ast)) return [ast as readonly [string, unknown, ValueJson]];
   const group = ast as { readonly and?: readonly FilterJson[]; readonly or?: readonly FilterJson[]; readonly not?: FilterJson };
   if (group.not !== undefined) return leaves(group.not);
+  // A window compares no value with the caller's context: no leaf (and zn check refuses it here, ZN-F219).
   return (group.and ?? group.or ?? []).flatMap(leaves);
 }
 

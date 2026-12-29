@@ -336,6 +336,12 @@ pub mod code {
     /// `untrusted` on a field whose value comes from module code or the framework: a secret, a
     /// compute, a function default or a sequence.
     pub const UNTRUSTED_SOURCE: &str = "ZN-E450";
+    /// A window filter (docs/decisions.md 4.2 part 3, #603) a caller sends: compiled from #603 PR 1,
+    /// refused until then.
+    pub const WINDOW: &str = "ZN-F217";
+    /// A window filter in a declared filter (a rule, a check, a caller check, an action's `when`,
+    /// an `immutable_when` or a schedule's filter): a window is a screen's read only.
+    pub const WINDOW_DECLARED: &str = "ZN-F219";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

@@ -79,6 +79,10 @@ pub enum ObjectKind {
     /// its direction; subject the columns joined by `__`, a descending one followed by `0desc`
     /// (`<table>__<column>__px`, `<table>__ordered_at__0desc__number__px`).
     PathIndex,
+    /// The planner's index for a window filter's span (docs/decisions.md 4.2 part 3, #603; built
+    /// with its compile in PR 1): subject the timeline's grouping column when it has one, then the
+    /// start and the end, joined by `__` (`<table>__[<group>__]<start>__<end>__wx`).
+    WindowIndex,
 }
 
 impl ObjectKind {
@@ -91,11 +95,12 @@ impl ObjectKind {
             ObjectKind::PrimaryKey => "pk",
             ObjectKind::Sequence => "seq",
             ObjectKind::PathIndex => "px",
+            ObjectKind::WindowIndex => "wx",
         }
     }
 }
 
-/// Name of an index or constraint: `<table>__<subject>__<ix|fk|ck|uq|px>`, where the subject is a column
+/// Name of an index or constraint: `<table>__<subject>__<ix|fk|ck|uq|px|wx>`, where the subject is a column
 /// name or a declared constraint name. Names over 63 bytes keep a readable prefix and end in an 8-digit
 /// hash of the full name, so they stay unique and stable.
 ///
@@ -526,5 +531,18 @@ mod tests {
         // An installed field keeps what was recorded: the old handle until the planner moves it.
         catalog.insert_column(key(3), ident("photo"));
         assert_eq!(catalog.field_column(&key(3), &field), Ok(ident("photo")));
+    }
+
+    #[test]
+    fn a_window_index_names_its_group_start_and_end() {
+        let t = ident("plan_task");
+        assert_eq!(
+            object_name(&t, "starts_on__ends_on", ObjectKind::WindowIndex),
+            Ok(ident("plan_task__starts_on__ends_on__wx"))
+        );
+        assert_eq!(
+            object_name(&t, "owner__starts_on__ends_on", ObjectKind::WindowIndex),
+            Ok(ident("plan_task__owner__starts_on__ends_on__wx"))
+        );
     }
 }

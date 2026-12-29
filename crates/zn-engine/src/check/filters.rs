@@ -154,5 +154,7 @@ fn same_row(model: &Model, filter: &Filter, module: &str, at: &str, findings: &m
                 );
             }
         }
+        // The check's own compile refuses a window as declared (`ZN-F219`), once.
+        Filter::Window(_) => {}
     }
 }

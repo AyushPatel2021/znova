@@ -24,6 +24,15 @@
       ["state", "in", ["new", "won"]],
       {"or": [["stage.name", "icontains", "proposal"], ["fee", ">=", 1000]]},
       {"not": ["owner", "=", {"$ctx": "user"}]}
+    ]},
+    {"window": {"start": "starts_at", "end": "ends_at", "from": "2026-03-01T00:00:00+01:00", "to": "2026-04-01T00:00:00+02:00"}},
+    {"window": {"start": "due_on", "from": "2026-03-01", "to": "2026-03-08"}},
+    {"and": [
+      ["state", "=", "open"],
+      {"or": [
+        {"window": {"start": "starts_at", "end": "ends_at", "from": "2026-03-01", "to": "2026-03-02"}},
+        {"not": {"window": {"start": "due_on", "from": "2026-01-01", "to": "2027-01-01"}}}
+      ]}
     ]}
   ],
   "invalid": [
@@ -41,6 +50,11 @@
     {"filter": ["a", "=", {"$ctx": "root"}], "pointer": "/2"},
     {"filter": ["a", "=", {"$ctx": "user", "$date": "today"}], "pointer": "/2"},
     {"filter": ["a", "="], "pointer": ""},
-    {"filter": "a = 1", "pointer": ""}
+    {"filter": "a = 1", "pointer": ""},
+    {"filter": {"window": {"start": "due_on", "from": "2026-03-01"}}, "pointer": "/window"},
+    {"filter": {"window": {"start": "due_on", "from": "2026-03-01", "to": "2026-03-08", "step": "1d"}}, "pointer": "/window"},
+    {"filter": {"window": {"start": "a..b", "from": "2026-03-01", "to": "2026-03-08"}}, "pointer": "/window/start"},
+    {"filter": {"window": {"start": "due_on", "from": 20260301, "to": "2026-03-08"}}, "pointer": "/window/from"},
+    {"filter": {"window": {"start": "due_on", "from": "2026-03-01", "to": "2026-03-08"}, "and": []}, "pointer": ""}
   ]
 }

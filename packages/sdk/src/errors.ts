@@ -130,6 +130,10 @@ export const CODES = {
   currencyRef: "ZN-E473",
   /** The source table the build would write to `dist/sources.json` names a file the check did not read, a line past a file's end, or does not match its schema: a bug of the build (C1, decisions 4 "Source positions"). */
   sourcePosition: "ZN-M205",
+  /** A window names a dotted path or the same field as its start and end, or reaches the engine before it compiles one (#603 PR 1). */
+  window: "ZN-F217",
+  /** A window inside a declared filter: a record rule, a check, an `immutable_when` or a schedule's filter (a window belongs to a screen's read). */
+  windowDeclared: "ZN-F219",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];

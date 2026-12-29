@@ -206,6 +206,7 @@ fn price_index() -> Vec<PathIndexName> {
     let column = |c: &str| PathColumnName {
         column: c.into(),
         desc: false,
+        span: None,
     };
     vec![PathIndexName {
         model: ModelId {
@@ -479,10 +480,12 @@ fn name_index(desc: bool) -> Vec<PathIndexName> {
             PathColumnName {
                 column: "name".into(),
                 desc,
+                span: None,
             },
             PathColumnName {
                 column: "id".into(),
                 desc: false,
+                span: None,
             },
         ],
     }]
