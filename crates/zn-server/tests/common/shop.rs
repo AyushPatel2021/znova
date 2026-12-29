@@ -38,9 +38,14 @@
 //!   five rows), `seen` (how many lines of a line's order echo its terms) and `balance` (a contact's
 //!   rounded sum of its orders' totals), `jobTerms` (sets order 1's terms) and the constraint
 //!   function `lineFits` (no line breaks it), for the settle page tests that add those fields
-//!   (`tests/common/settle.rs`).
+//!   (`tests/common/settle.rs`);
 //! - the compute function `crewOf`, how many people (contacts whose `parent` it is) an order's
-//!   customer has, for a test that adds that stored field (`tests/cascade.rs`).
+//!   customer has, for a test that adds that stored field (`tests/cascade.rs`);
+//! - the action function `takeDeposit`, which writes its `amount` argument to the `deposit` of each
+//!   of its orders, and the text the logic saw to their `terms`, for the money tests that add that
+//!   field and action (`tests/money.rs`).
+//! - the compute `sales$order$compute$fee`, the formula `deposit * rate` cut to two decimals, for
+//!   the money test that adds those fields (`tests/money.rs`, #912).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -197,6 +202,12 @@ const __crewS = __znRecords.frozenJson("{\"customer\":{\"k\":\"ref\",\"s\":{\"pe
 export function crewOf(batch) {
   return __znRecords.compute((r) => r.customer === null ? null : r.customer.people.length, "crew", { k: "int" }, __crewS, batch);
 }
+export function takeDeposit(batch, params) {
+  return { ops: Array.from(batch.cols.id, (id) => ({ op: "update", model: "sales:order", id: String(id), values: { deposit: params.args.amount, terms: `Deposit ${params.args.amount}` } })) };
+}
+export function sales$order$compute$fee(batch) {
+  return __znRecords.formula({ op: "mul", args: [{ field: "deposit" }, { field: "rate" }], scale: 2 }, "fee", { k: "money" }, { deposit: { k: "money" }, rate: { k: "decimal" } }, batch, __znDecimal);
+}
 "#;
 
 fn example(module: &str) -> Result<Json> {
@@ -350,6 +361,8 @@ async fn shop_pooled(
             &app_role()?,
             &zn_sql::ddl::AppRole::new(zn_sql::Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?,
         )?,
+        // The money functions every write of an order's money calls (docs/decisions.md 7.20).
+        zn_sql::money::framework_migrations(&app_role()?)?,
     ];
     zn_server::migrate::run(db.owner_url(), &lists).await?;
     let (manifests, bundle) = manifests_patched(patch)?;

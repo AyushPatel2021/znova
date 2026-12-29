@@ -24,6 +24,8 @@ pub mod plan;
 pub mod prepare;
 pub mod runtime;
 pub mod values;
+// Appended: money values checked in Rust (docs/decisions.md 7.20 part 4).
+pub mod money;
 
 pub use effects::{Broken, Change, Effects, Halving};
 pub use error::LogicFault;

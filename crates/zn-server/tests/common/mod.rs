@@ -246,6 +246,8 @@ impl Server {
         }]);
         // The delete jobs' tables, which every write checks (docs/decisions.md 2.2).
         lists.push(zn_sql::cascade::framework_migrations(&app_role()?)?);
+        // The money functions every write of a money field calls (docs/decisions.md 7.20 part 4).
+        lists.push(zn_sql::money::framework_migrations(&app_role()?)?);
         // The check pass's value rows, which every write's settle probes (2.2 part 3b step 4).
         let across = AppRole::new(zn_sql::Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
         lists.push(zn_sql::cascade::tenant_migrations(&app_role()?, &across)?);

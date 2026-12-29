@@ -131,6 +131,17 @@ pub mod code {
     /// `503` with `Retry-After`: an aggregate read (a group, an exact count) found no slot of the
     /// aggregate share within its wait (`ZN-S337`, docs/decisions.md 8 "Aggregate share").
     pub const AGGREGATE_BUSY: &str = "ZN-H731";
+    /// `422`: a money value with a non-zero digit past its currency's decimals (`ZN-S361`, or the
+    /// Rust check of an action argument), never rounded (docs/decisions.md 7.20 part 4).
+    pub const MONEY_FIT: &str = "ZN-H870";
+    /// `409`: a sum of children's money mixes currencies (`ZN-S362`, docs/decisions.md 7.20 part 5).
+    pub const MONEY_MIXED: &str = "ZN-H871";
+    /// `422`: a currency's decimals outside 0 to 18 on a write of the currency model
+    /// (docs/decisions.md 7.20 part 2).
+    pub const CURRENCY_DECIMALS: &str = "ZN-H872";
+    /// `409`: an update names a currency's decimals, which change through their own route
+    /// (docs/decisions.md 7.20 part 2).
+    pub const DECIMALS_NAMED: &str = "ZN-H873";
     /// `409` with `Retry-After`: a write's settle met a row whose computed values or constraint a
     /// delete job relies on (`records/apply.rs`, docs/decisions.md 2.2, part 3b; #833).
     pub const RELIED: &str = "ZN-H446";
@@ -319,6 +330,8 @@ impl ApiError {
                 tenant_share,
                 waited_ms,
             } => aggregate_busy(*tenant_share, *waited_ms),
+            // Appended (MO2b): a money refusal with no model to name its field from.
+            DbError::Money { .. } => Self::money(e, None),
             _ => Self::internal(&e.to_string()),
         }
     }
@@ -477,6 +490,47 @@ fn read_locked(lane: zn_sql::Lane, sqlstate: &str) -> ApiError {
         code::BUSY,
         "the database is busy; retry shortly",
     )
+}
+
+// ── Money refusals (docs/decisions.md 7.20 parts 4 and 5, MO2b) ──
+
+impl ApiError {
+    /// A [`DbError::Money`] as an answer at `pointer` (the field its index names, `/values/<field>`):
+    /// `422 ZN-H870` a value that does not fit its currency (`ZN-S361`), `409 ZN-H871` a sum mixing
+    /// currencies (`ZN-S362`), `422 ZN-H411` no currency with decimals behind a value (`ZN-S365`,
+    /// the missing reference's code), `500` decimals out of range (`ZN-S363`, which the write check
+    /// `ZN-H872` keeps out). Names the field only, never the decimals or the currency. Anything
+    /// else as [`ApiError::db`].
+    #[must_use]
+    pub fn money(e: &DbError, pointer: Option<String>) -> Self {
+        use zn_sql::money::MoneyState;
+        let DbError::Money { state, .. } = e else {
+            return Self::db(e);
+        };
+        let (status, code, message) = match state {
+            MoneyState::Fit => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code::MONEY_FIT,
+                "an amount has more decimals than its currency keeps",
+            ),
+            MoneyState::Mixed => (
+                StatusCode::CONFLICT,
+                code::MONEY_MIXED,
+                "a total adds amounts in another currency",
+            ),
+            MoneyState::NoCurrency => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code::NO_REFERENCE,
+                "an amount names no currency with decimals",
+            ),
+            MoneyState::Decimals => return Self::internal(&e.to_string()),
+        };
+        let answer = Self::new(status, code, message);
+        match pointer {
+            Some(p) => answer.at(p),
+            None => answer,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -810,6 +864,45 @@ mod tests {
                 ApiError::db(&query("23505", "duplicate")).status,
                 ApiError::db(&query("23505", "duplicate")).code
             )
+        );
+    }
+
+    #[test]
+    fn a_money_refusal_answers_at_its_field_and_names_no_value() {
+        use zn_sql::money::MoneyState;
+        let refused = |state| DbError::Money {
+            state,
+            at: Some(1),
+            row: Some(42),
+        };
+        let at = Some("/values/amount".to_owned());
+        for (state, status, code) in [
+            (MoneyState::Fit, StatusCode::UNPROCESSABLE_ENTITY, "ZN-H870"),
+            (MoneyState::Mixed, StatusCode::CONFLICT, "ZN-H871"),
+            (
+                MoneyState::NoCurrency,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ZN-H411",
+            ),
+        ] {
+            let e = ApiError::money(&refused(state), at.clone());
+            assert_eq!((e.status, e.code), (status, code), "{state:?}");
+            assert_eq!(e.pointer.as_deref(), Some("/values/amount"));
+            assert!(!e.message.contains("42"), "{}", e.message);
+            assert_eq!(ApiError::money(&refused(state), None).pointer, None);
+        }
+        let range = ApiError::money(&refused(MoneyState::Decimals), at);
+        assert_eq!(range.status, StatusCode::INTERNAL_SERVER_ERROR);
+        // Another database error is answered as any other.
+        let other = DbError::Connect("x".into());
+        assert_eq!(
+            ApiError::money(&other, None).code,
+            ApiError::db(&other).code
+        );
+        // The general answer of a database error routes a money refusal here.
+        assert_eq!(
+            ApiError::db_answer(&refused(MoneyState::Mixed)).code,
+            "ZN-H871"
         );
     }
 }

@@ -48,7 +48,7 @@
         "type": {"kind": "ref", "target": "sales:currency"}, "required": true},
        {"name": "total", "stable_id": 6, "label": "Total", "help": "Sum of the lines",
         "type": {"kind": "money", "currency": "currency"}, "readonly": true,
-        "compute": {"function": "computeTotal", "depends": ["lines.subtotal"], "store": true}},
+        "compute": {"function": "computeTotal", "depends": ["lines.subtotal", "currency"], "store": true}},
        {"name": "lines", "stable_id": 7, "label": "Lines", "help": "What was ordered",
         "type": {"kind": "children", "target": "sales:order_line", "inverse": "order"}}
      ]},
