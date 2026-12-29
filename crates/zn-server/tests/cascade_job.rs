@@ -989,65 +989,76 @@ fn canary_no_values_in_status_or_logs() -> Result {
             "{refused}"
         );
         said.push(refused.to_string());
-        // Another release's job while Postgres holds a key neither release expects: the warning.
-        let before = s.state.cascade_jobs().cascade_jobs();
-        set_job(&s, id, &format!("edges = '\\x{}'::bytea", "00".repeat(32))).await?;
-        s.owner(
-            "ALTER TABLE demo_note ADD CONSTRAINT demo_note__extra__fk \
-             FOREIGN KEY (tenant_id, item) REFERENCES demo_item (tenant_id, id) NOT VALID",
-        )
-        .await?;
-        due(&s, queue).await?;
-        worker.pass(s.acme).await?;
-        assert!(s.state.cascade_jobs().cascade_jobs().wrong_release > before.wrong_release);
-        s.owner("ALTER TABLE demo_note DROP CONSTRAINT demo_note__extra__fk")
-            .await?;
-        // Refused, cleared, kept, then forgotten.
-        set_job(&s, id, "state = 'refused', code = 'ZN-M091'").await?;
-        drive(&s, &worker, id, |r| {
-            r.is_some_and(|r| {
-                matches!(
-                    r.cursor,
-                    Some(Cursor::Refused {
-                        clean: Clean::Kept,
-                        ..
-                    })
-                )
-            })
-        })
-        .await?;
-        set_job(&s, id, "updated_at = now() - interval '9000 hours'").await?;
-        drive(&s, &worker, id, |r| r.is_none()).await?;
+        wrong_release_then_forgotten(&s, &worker, id, queue).await?;
         let log = log_text();
         for answer in &said {
             assert!(!answer.contains(&canary), "{answer}");
         }
         assert!(!log.contains(&canary), "a line holds the canary");
         assert_eq!(zn_server::logging::dropped(), 0, "a line was dropped");
-        // The happy path: each step's line was written.
-        let lines: Vec<Json> = log
-            .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect();
-        let said_of_job = |text: &str| {
-            lines
-                .iter()
-                .any(|l| l["job"] == id && l["msg"].as_str().is_some_and(|m| m.contains(text)))
-        };
-        assert!(said_of_job("other foreign keys"), "the wrong release");
-        assert!(said_of_job("a step this release does not run"), "checking");
-        assert!(
-            lines.iter().any(|l| l["msg"] == "job waits"
-                && l["kind"] == zn_sql::cascade::JOB_KIND
-                && l["job"] == queue),
-            "the queue job's waits"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|l| l["msg"] == "request" && l["route"] == "GET /api/v1/jobs/{id}"),
-            "the route's request line"
-        );
+        job_lines_written(&log, id, queue);
         Ok(())
     })?
+}
+
+/// The canary's later steps: job `id` (queue job `queue`) of another release waits while Postgres
+/// holds a key neither release expects (the warning), then is refused, cleared, kept and forgotten.
+async fn wrong_release_then_forgotten(s: &Server, worker: &Worker, id: i64, queue: i64) -> Result {
+    // Another release's job while Postgres holds a key neither release expects: the warning.
+    let before = s.state.cascade_jobs().cascade_jobs();
+    set_job(s, id, &format!("edges = '\\x{}'::bytea", "00".repeat(32))).await?;
+    s.owner(
+        "ALTER TABLE demo_note ADD CONSTRAINT demo_note__extra__fk \
+         FOREIGN KEY (tenant_id, item) REFERENCES demo_item (tenant_id, id) NOT VALID",
+    )
+    .await?;
+    due(s, queue).await?;
+    worker.pass(s.acme).await?;
+    assert!(s.state.cascade_jobs().cascade_jobs().wrong_release > before.wrong_release);
+    s.owner("ALTER TABLE demo_note DROP CONSTRAINT demo_note__extra__fk")
+        .await?;
+    // Refused, cleared, kept, then forgotten.
+    set_job(s, id, "state = 'refused', code = 'ZN-M091'").await?;
+    drive(s, worker, id, |r| {
+        r.is_some_and(|r| {
+            matches!(
+                r.cursor,
+                Some(Cursor::Refused {
+                    clean: Clean::Kept,
+                    ..
+                })
+            )
+        })
+    })
+    .await?;
+    set_job(s, id, "updated_at = now() - interval '9000 hours'").await?;
+    drive(s, worker, id, |r| r.is_none()).await?;
+    Ok(())
+}
+
+/// The canary's happy path: each step of job `id` (queue job `queue`) wrote its line in `log`.
+fn job_lines_written(log: &str, id: i64, queue: i64) {
+    let lines: Vec<Json> = log
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let said_of_job = |text: &str| {
+        lines
+            .iter()
+            .any(|l| l["job"] == id && l["msg"].as_str().is_some_and(|m| m.contains(text)))
+    };
+    assert!(said_of_job("other foreign keys"), "the wrong release");
+    assert!(said_of_job("a step this release does not run"), "checking");
+    assert!(
+        lines.iter().any(|l| l["msg"] == "job waits"
+            && l["kind"] == zn_sql::cascade::JOB_KIND
+            && l["job"] == queue),
+        "the queue job's waits"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["msg"] == "request" && l["route"] == "GET /api/v1/jobs/{id}"),
+        "the route's request line"
+    );
 }
