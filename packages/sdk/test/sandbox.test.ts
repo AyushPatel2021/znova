@@ -418,9 +418,12 @@ test("a Node older than the pin, or with an unreadable version, is refused (ZN-M
   requireNode();
 });
 
-test("the startup probe passes under the sandbox's flags and refuses a sandbox that lets fd 3 be opened (ZN-M036)", async () => {
+test("the startup probe passes under the sandbox's flags and refuses a sandbox that lets fd 3 be opened or keeps a built-in its flags turn off (ZN-M036)", async () => {
   await withScratch(async (dir) => {
     await probeSandbox(sandboxFlags(dir));
+    // A built-in the flags must turn off, left on: the probe finds it present.
+    const sqlite = sandboxFlags(dir).filter((flag) => flag !== "--no-experimental-sqlite");
+    await assert.rejects(() => probeSandbox(sqlite), /ZN-M036: the build sandbox of Node [0-9.]+ has a built-in its flags must turn off, which the permission model does not guard \(sqlite: present\)/);
     // Without the permission model every route opens fd 3, as on Node 26.8.2 with it.
     const open = sandboxFlags(dir).filter((flag) => flag !== "--permission" && !flag.startsWith("--allow-fs-read="));
     await assert.rejects(

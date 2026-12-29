@@ -659,9 +659,21 @@ Values in logic (contract, 2026-11-22). One table for every call that builds a b
   the cap; failing at once would stop a whole tenant's move for one slow moment, and waiting without
   end would hide a build that always fails. Section 5 "Recompute pages" has the page side.
 
-**Sandbox hardening has a finish line** (owner, 2026-12-29). A threat list for the sandbox names each escape class
-with its proof test. What is open on it is closed, then hardening passes stop: after that a sandbox change needs a
-new threat on the list or a finding with a working exploit. The monthly security review stays.
+**The sandbox threat list and its finish line** (owner, 2026-12-29). Both places module code runs, the logic runtime
+(this section) and the build's definitions and data sandboxes (section 4), are held to one threat list,
+`docs/sandbox-threats.md`: every escape or abuse class, its defence, the test that proves it, and its state (closed,
+open with its issue, or out of scope with the reason). Hardening passes end once every class is closed or out of
+scope (#925). From then on a change to either sandbox's defences needs one of two things. A new threat: a class
+added to the list in the same PR with the test that proves its defence; a new surface (a host function such as
+`host.read`, a global or intrinsic, a Node or engine upgrade that changes what is reachable, a new grant or flag)
+counts as one, and adds or reopens its class in the same PR. Or a finding with a working exploit on the pinned
+toolchain (the `.nvmrc` Node, the locked rquickjs), whose proof becomes the test; a security advisory that applies
+counts as one (the same-day bump above). Reviews read sandbox code against the list: a suspicion without one of these is a note, not a hardening item. The
+monthly security review stays. The public list names classes and tests only; exploit detail stays out of the
+repository. Reason: building without a finish line kept reopening the same boundary review after review; a list
+with a proof per class makes "is this already covered" a lookup, and a new item has to bring its own evidence.
+Not chosen: the list as a table in this file (a 45-row checklist reviewers walk would bury the rule around it and
+drift; one file of two tables keeps each PR's diff small and its test names easy to keep true).
 
 ### 2.2 Module logic contract (2026-11-22)
 
@@ -6017,7 +6029,11 @@ measured unless marked as a guess.
   swapped for a link between the check and the open is not caught (Node has no `openat`); it needs a writer running
   beside the build, which module code in the sandbox cannot be. The permission model
   is Node's; a flaw in it is the residual risk, which is why third-party modules also run in their own
-  sandboxed runner at run time (section 7).
+  sandboxed runner at run time (section 7). The sandbox's Node flags also turn off the built-ins the permission
+  model does not guard (`--no-experimental-sqlite`, `--freeze-flags-after-init`; `sandbox.ts` `sandboxFlags`), the
+  startup probe refuses a Node on which `node:sqlite` is still there (`PROBE_ABSENT`), and the permission-model test
+  covers them with the in-process guards off (#925). Both build sandboxes are held to the same threat list and
+  finish line as the logic runtime (2.1 "The sandbox threat list and its finish line").
 - **Build cache and parallel sandboxes** (2026-12-15, T2; `packages/sdk/src/stamp.ts`, `settings.ts`).
   A build of many folders evaluates up to `ZN_BUILD_SANDBOXES` sandboxes at once (default: the
   processors Node may use, at most 4; 1 to 64, `ZN-M122`; more than two gained nothing on two processors
@@ -7074,10 +7090,11 @@ measured unless marked as a guess.
       all four. So a `process.versions.node` below `MIN_NODE` (the `.nvmrc`
       version; a test checks they and `package.json` `engines` agree) is refused (ZN-M036), and a
       startup probe (`probe.ts`) runs under exactly the sandbox's flags, `prlimit` and an fd 3 pipe,
-      tries the four routes and must see each refused with `ERR_ACCESS_DENIED` and nothing reach fd 3,
+      tries the four routes and must see each refused with `ERR_ACCESS_DENIED`, each built-in the flags turn
+      off (`PROBE_ABSENT`) absent, and nothing reach fd 3,
       within `PROBE_TIMEOUT_MS` = 10 s (it answers in about 0.1 s) and printing at most
       `PROBE_OUTPUT_BYTES` = 4096 bytes on stdout and on stderr (its report is under 200); anything else
-      (a route allowed or failing otherwise, a byte on fd 3, a report that is not JSON, a probe over
+      (a route allowed or failing otherwise, a built-in present, a byte on fd 3, a report that is not JSON, a probe over
       either limit) refuses the build (ZN-M036) naming the Node found and the one required. Tests sit at
       each limit. A failed check is not remembered: the next build in the same process checks again. The version
       gate alone would trust that newer releases keep the refusal; the probe checks it on the Node that
