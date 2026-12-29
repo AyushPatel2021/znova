@@ -99,7 +99,7 @@ async fn live_row(s: &Server, id: i64) -> Result<JobRow> {
 }
 
 /// Runs the worker over ACME until job `id` satisfies `done` (its row, `None` once gone), making
-/// its queue job due again after every pass that left it waiting. At most 400 passes (a hang
+/// its queue job due again after every pass that left it waiting. At most 100 passes (a hang
 /// guard; nothing is timed).
 async fn drive(
     s: &Server,
@@ -647,4 +647,65 @@ fn jobs_route_names_the_job_ahead_only_to_its_starter() -> Result {
         assert_eq!(body["waiting"], json!({ "retrying": true }));
         Ok(())
     })?
+}
+
+// ── the jobs route refuses a held tenant (rule 19) ──
+
+/// The lists the holds need beside the queue: the install executor's tables, the across role's
+/// listings and the held tenants' listing.
+fn hold_lists() -> Result<Vec<Vec<zn_sql::ddl::FrameworkMigration>>> {
+    let app = common::app_role()?;
+    let across = zn_sql::ddl::AppRole::new(Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
+    Ok(vec![
+        zn_install::framework_migrations(&app)?,
+        zn_jobs::framework_migrations(&app)?,
+        zn_sql::across::framework_migrations(&app, &across)?,
+        zn_sql::across::held_migrations(&app, &across)?,
+    ])
+}
+
+/// A held tenant's jobs route answers `503 ZN-H426` and sends nothing, even to the job's own
+/// starter; once the hold goes the same read answers the job again.
+#[test]
+fn jobs_route_refuses_a_held_tenant_and_sends_nothing() -> Result {
+    zn_sql::block_on(held_tenant())?
+}
+
+async fn held_tenant() -> Result {
+    let (s, _worker) = setup().await?;
+    zn_server::migrate::run(s.db.owner_url(), &hold_lists()?).await?;
+    let (item, _) = item_with_notes(&s, "held", 1).await?;
+    let job = started(&s, &[item], 7).await?;
+    // The warm-up: fills the host and time-zone caches.
+    s.get(ACME, USER, "demo:item", item).await?;
+    let deadline = Duration::from_secs(10);
+    s.owner(&format!(
+        "INSERT INTO zn_tenant_hold (tenant_id, code, message) VALUES ({}, 'ZN-M090', \
+         'a shipped record broke a check')",
+        s.acme.0
+    ))
+    .await?;
+    zn_server::holds::refresh(&s.state, deadline)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let (status, body, sent) = read(&s, ACME, USER, &job.to_string()).await?;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("ZN-H426"))
+    );
+    assert_eq!(sent.statements, 0, "nothing sent for a held tenant");
+    s.owner(&format!(
+        "DELETE FROM zn_tenant_hold WHERE tenant_id = {}",
+        s.acme.0
+    ))
+    .await?;
+    zn_server::holds::refresh(&s.state, deadline)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let (status, body, _) = read(&s, ACME, USER, &job.to_string()).await?;
+    assert_eq!(
+        (status, body["kind"].as_str()),
+        (StatusCode::OK, Some("delete"))
+    );
+    Ok(())
 }
