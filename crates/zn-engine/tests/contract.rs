@@ -703,3 +703,72 @@ fn the_schema_lists_the_rust_constraint_kinds_and_caller_keys() {
         serde_json::json!(["kind", "name", "filter", "message"])
     );
 }
+
+/// The group a parsed filter is, by its JSON key; a new `Filter` variant fails to build here
+/// until the schema test below knows it.
+fn group_of(filter: &Filter) -> &'static str {
+    match filter {
+        Filter::And(_) => "and",
+        Filter::Or(_) => "or",
+        Filter::Not(_) => "not",
+        Filter::Cond(_) => "condition",
+        Filter::Window(_) => "window",
+    }
+}
+
+#[test]
+fn filter_schema_groups_are_the_parsers() {
+    let schema = read_json(&spec().join("filter-ast.schema.json"));
+    let defs = &schema["$defs"];
+    let names: Vec<String> = defs["filter"]["oneOf"]
+        .as_array()
+        .unwrap_or_else(|| panic!("filter must be a oneOf"))
+        .iter()
+        .map(|item| {
+            item["$ref"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("#/$defs/"))
+                .unwrap_or_else(|| panic!("{item}: a $ref into $defs"))
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(names, ["and", "or", "not", "condition", "window"]);
+    let window =
+        json!({"start": "due_on", "end": "done_on", "from": "2026-01-01", "to": "2026-02-01"});
+    for name in &names {
+        let def = &defs[name.as_str()];
+        let sample = match name.as_str() {
+            "and" | "or" => json!({ name.as_str(): [] }),
+            "not" => json!({"not": {"and": []}}),
+            "condition" => json!(["a", "=", 1]),
+            _ => json!({ name.as_str(): window.clone() }),
+        };
+        let parsed = Filter::from_json(&sample).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(group_of(&parsed), name, "{sample}");
+        if name != "condition" {
+            assert_eq!(def["required"], json!([name]), "{name}");
+            assert_eq!(def["additionalProperties"], json!(false), "{name}");
+        }
+    }
+    // The window's own keys: the schema's required ones are the ones the parser needs.
+    let inner = &defs["window"]["properties"]["window"];
+    assert_eq!(inner["additionalProperties"], json!(false));
+    let props: Vec<&String> = inner["properties"]
+        .as_object()
+        .unwrap_or_else(|| panic!("window properties"))
+        .keys()
+        .collect();
+    let required = strings(&inner["required"]);
+    for key in props {
+        let mut without = window.clone();
+        if let Some(map) = without.as_object_mut() {
+            map.remove(key);
+        }
+        let parsed = Filter::from_json(&json!({ "window": without }));
+        assert_eq!(
+            parsed.is_err(),
+            required.contains(key),
+            "{key}: required in the schema exactly when the parser needs it"
+        );
+    }
+}
