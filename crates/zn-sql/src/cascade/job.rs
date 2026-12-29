@@ -374,50 +374,8 @@ impl Tx {
         };
         let st = cursor(at).and_then(|c| {
             let gone = cursor(&refused)?;
-            let past: Vec<&str> = PHASE
-                .iter()
-                .copied()
-                .filter(|s| !super::BEFORE_NO_RETURN.contains(s))
-                .collect();
-            // The refused jobs' new queue rows take the attempt limit of the moving job's own
-            // queue row (every start of a server gives the same one).
-            let dead = dead_refusal(&Refusal {
-                skip: " AND o.id <> $2::int8",
-                cap: 4,
-                gone: 5,
-                kind: 6,
-                attempts: "coalesce((SELECT mq.max_attempts FROM zn_cascade AS m \
-                           JOIN zn_job AS mq ON mq.tenant_id = m.tenant_id AND mq.id = m.queue_job \
-                           WHERE m.tenant_id = $1::int8 AND m.id = $2::int8), 1)",
-            });
-            let sql = format!(
-                "WITH me AS (SELECT m.created_at, m.id FROM zn_cascade AS m \
-                 WHERE m.tenant_id = $1::int8 AND m.id = $2::int8), {dead}, \
-                 a AS (SELECT coalesce((SELECT o.id FROM zn_cascade AS o \
-                 LEFT JOIN zn_job AS q ON q.tenant_id = o.tenant_id AND q.id = o.queue_job \
-                 WHERE o.tenant_id = $1::int8 AND o.state IN ({phase}) AND o.id <> $2::int8 \
-                 AND (o.state IN ({past}) OR q.state IN ({live}) \
-                 OR ((q.state = 'dead' OR q.id IS NULL) AND o.id NOT IN (SELECT d.id FROM d))) \
-                 ORDER BY o.id LIMIT 1), \
-                 (SELECT o.id FROM zn_cascade AS o CROSS JOIN me \
-                 JOIN zn_job AS q ON q.tenant_id = o.tenant_id AND q.id = o.queue_job \
-                 WHERE o.tenant_id = $1::int8 AND o.state = 'fencing' \
-                 AND (o.created_at, o.id) < (me.created_at, me.id) AND q.state IN ({live}) \
-                 ORDER BY o.created_at, o.id LIMIT 1)) AS id), \
-                 m AS (UPDATE zn_cascade AS c SET \
-                 state = CASE WHEN a.id IS NULL THEN 'checking' ELSE 'fencing' END, ahead = a.id, \
-                 cursor = CASE WHEN a.id IS NULL THEN $3::jsonb ELSE c.cursor END, \
-                 updated_at = now() FROM a \
-                 WHERE c.tenant_id = $1::int8 AND c.id = $2::int8 AND c.state = 'fencing' \
-                 RETURNING c.ahead) \
-                 SELECT (SELECT count(*) FROM m), (SELECT m.ahead FROM m), (SELECT count(*) FROM r), \
-                 (SELECT count(*) FROM rq) + (SELECT count(*) FROM ri)",
-                phase = quoted(&PHASE),
-                past = quoted(&past),
-                live = quoted(&LIVE_QUEUE)
-            );
             Ok(Statement {
-                sql,
+                sql: phase_sql(),
                 params: vec![
                     int(self.tenant().0),
                     int(job),
@@ -579,7 +537,7 @@ fn adopt_statement(
          state = CASE WHEN state IN ({before}) THEN 'walking' ELSE state END, \
          cursor = CASE WHEN state IN ({before}) \
          THEN jsonb_set($5::jsonb, '{{s0}}', to_jsonb(round + 1)) ELSE $6::jsonb END, \
-         updated_at = now() \
+         ahead = NULL, updated_at = now() \
          WHERE tenant_id = $1::int8 AND id = $2::int8 AND edges = decode($4::text, 'hex') \
          AND state IN ({}) AND {gate} RETURNING state",
         quoted(&LIVE)
@@ -785,11 +743,12 @@ pub(super) struct Refusal<'a> {
 /// or gone (a purged row reads as dead through the left join), oldest id first, at most the lock
 /// cap and none another transaction holds; `dq` then locks their queue rows (`FOR UPDATE`, waiting
 /// for a purge in flight: a row deleted meanwhile is not returned), and a job whose queue row `dq`
-/// did not return is lost; `r` makes them `refused` at the clean-up's first step; `rq` makes a dead
+/// did not return is lost; `nq` carries every `d` row, with a new queue id drawn only for a lost
+/// one (one join, never an anti-join per row: measured 605-794 ms to 91-129 ms at 999 purged rows,
+/// review 2026-12-29a); `r` makes them `refused` at the clean-up's first step; `rq` makes a dead
 /// queue job `ready` again with its attempts restarted (an operator's requeue committing while the
 /// statement waits leaves the row ready, so the job is still refused and cleared, but `rq` matches
-/// nothing and it is not counted as requeued); for a lost one `nq` draws a new queue id,
-/// `ri` inserts the queue row the start would (keyed `cascade:<id>`), and `r` points the job at
+/// nothing and it is not counted as requeued); for a lost one `ri` inserts the queue row the start would (keyed `cascade:<id>`), and `r` points the job at
 /// it, since an update of the missing row would match nothing and leave the job refused with no
 /// clean-up. Lost is read from `dq`, never from `d`'s snapshot: a purge committing while the
 /// statement runs would read as present there, and `rq` would then update nothing (rv910d).
@@ -803,18 +762,19 @@ pub(super) fn dead_refusal(p: &Refusal<'_>) -> String {
          FOR UPDATE OF o SKIP LOCKED), \
          dq AS MATERIALIZED (SELECT g.id FROM zn_job AS g WHERE g.tenant_id = $1::int8 \
          AND g.id IN (SELECT d.queue_job FROM d) ORDER BY g.id FOR UPDATE OF g), \
-         nq AS MATERIALIZED (SELECT d.id, nextval('\"zn_job__id__seq\"'::regclass) AS q FROM d \
-         WHERE NOT EXISTS (SELECT 1 FROM dq WHERE dq.id = d.queue_job)), \
+         nq AS MATERIALIZED (SELECT d.id, CASE WHEN dq.id IS NULL \
+         THEN nextval('\"zn_job__id__seq\"'::regclass) END AS q \
+         FROM d LEFT JOIN dq ON dq.id = d.queue_job), \
          r AS (UPDATE zn_cascade AS x SET state = 'refused', ahead = NULL, code = NULL, \
          cursor = ${gone}::jsonb, queue_job = coalesce(nq.q, x.queue_job), updated_at = now() \
-         FROM d LEFT JOIN nq ON nq.id = d.id \
-         WHERE x.tenant_id = $1::int8 AND x.id = d.id RETURNING 1), \
+         FROM nq WHERE x.tenant_id = $1::int8 AND x.id = nq.id RETURNING 1), \
          rq AS (UPDATE zn_job AS g SET state = 'ready', attempts = 0, run_at = now(), \
          finished_at = NULL FROM dq WHERE g.tenant_id = $1::int8 AND g.id = dq.id \
          AND g.state = 'dead' RETURNING 1), \
          ri AS (INSERT INTO \"zn_job\" (\"id\", {columns}) \
          SELECT nq.q, $1::int8, ${kind}::text, jsonb_build_object('job', nq.id), NULL::int8, \
-         NULL::text, {attempts}, now(), 'cascade:' || nq.id::text FROM nq RETURNING 1)",
+         NULL::text, {attempts}, now(), 'cascade:' || nq.id::text FROM nq \
+         WHERE nq.q IS NOT NULL RETURNING 1)",
         before = quoted(&super::BEFORE_NO_RETURN),
         skip = p.skip,
         cap = p.cap,
@@ -822,6 +782,77 @@ pub(super) fn dead_refusal(p: &Refusal<'_>) -> String {
         kind = p.kind,
         attempts = p.attempts,
         columns = crate::queue::ENQUEUE_COLUMNS,
+    )
+}
+
+// ── the phase holder rule, one copy (#936) ──
+
+/// The phase states past the point of no return ([`PHASE`] without
+/// [`super::BEFORE_NO_RETURN`]): a job in one keeps the phase whatever its queue job is, since an
+/// operator's requeue resumes it.
+pub(crate) const PAST: [&str; 2] = ["deleting", "blocked"];
+
+/// Whether job `{o}` (its queue row `{q}`, left joined) holds the tenant's phase: in [`PHASE`],
+/// and past its point of no return or with its queue job live ([`LIVE_QUEUE`]), or with its queue
+/// job dead or gone unless `refused` (an SQL condition: the statement refuses it). The phase move
+/// and the jobs route read the rule from here. The start's live count is another rule (the live
+/// jobs, not the phase) and does not use it.
+pub(crate) fn in_phase(o: &str, q: &str, refused: &str) -> String {
+    format!(
+        "({o}.state IN ({phase}) AND ({o}.state IN ({past}) OR {q}.state IN ({live}) \
+         OR (({q}.state = 'dead' OR {q}.id IS NULL) AND NOT ({refused}))))",
+        phase = quoted(&PHASE),
+        past = quoted(&PAST),
+        live = quoted(&LIVE_QUEUE),
+    )
+}
+
+/// Whether job `{o}` (its queue row `{q}`) waits in `fencing` before job `{me}` (by
+/// `(created_at, id)`) with its queue job live: `{me}` waits behind it.
+pub(crate) fn fencing_before(o: &str, q: &str, me: &str) -> String {
+    format!(
+        "({o}.state = 'fencing' AND ({o}.created_at, {o}.id) < ({me}.created_at, {me}.id) \
+         AND {q}.state IN ({live}))",
+        live = quoted(&LIVE_QUEUE),
+    )
+}
+
+/// The move into `checking` ([`Tx::cascade_phase`]): `$1` the tenant, `$2` the job, `$3` its
+/// cursor once moved, `$4` the lock cap, `$5` the refused cursor, `$6` the queue kind. `a` is
+/// materialized so it runs once, after `d` (review 2026-12-29a).
+fn phase_sql() -> String {
+    // The refused jobs' new queue rows take the attempt limit of the moving job's own queue row
+    // (every start of a server gives the same one).
+    let dead = dead_refusal(&Refusal {
+        skip: " AND o.id <> $2::int8",
+        cap: 4,
+        gone: 5,
+        kind: 6,
+        attempts: "coalesce((SELECT mq.max_attempts FROM zn_cascade AS m \
+                   JOIN zn_job AS mq ON mq.tenant_id = m.tenant_id AND mq.id = m.queue_job \
+                   WHERE m.tenant_id = $1::int8 AND m.id = $2::int8), 1)",
+    });
+    format!(
+        "WITH me AS (SELECT m.created_at, m.id FROM zn_cascade AS m \
+         WHERE m.tenant_id = $1::int8 AND m.id = $2::int8), {dead}, \
+         a AS MATERIALIZED (SELECT coalesce((SELECT o.id FROM zn_cascade AS o \
+         LEFT JOIN zn_job AS q ON q.tenant_id = o.tenant_id AND q.id = o.queue_job \
+         WHERE o.tenant_id = $1::int8 AND o.id <> $2::int8 AND {holds} \
+         ORDER BY o.id LIMIT 1), \
+         (SELECT o.id FROM zn_cascade AS o CROSS JOIN me \
+         JOIN zn_job AS q ON q.tenant_id = o.tenant_id AND q.id = o.queue_job \
+         WHERE o.tenant_id = $1::int8 AND {older} \
+         ORDER BY o.created_at, o.id LIMIT 1)) AS id), \
+         m AS (UPDATE zn_cascade AS c SET \
+         state = CASE WHEN a.id IS NULL THEN 'checking' ELSE 'fencing' END, ahead = a.id, \
+         cursor = CASE WHEN a.id IS NULL THEN $3::jsonb ELSE c.cursor END, \
+         updated_at = now() FROM a \
+         WHERE c.tenant_id = $1::int8 AND c.id = $2::int8 AND c.state = 'fencing' \
+         RETURNING c.ahead) \
+         SELECT (SELECT count(*) FROM m), (SELECT m.ahead FROM m), (SELECT count(*) FROM r), \
+         (SELECT count(*) FROM rq) + (SELECT count(*) FROM ri)",
+        holds = in_phase("o", "q", "o.id IN (SELECT d.id FROM d)"),
+        older = fencing_before("o", "q", "me"),
     )
 }
 

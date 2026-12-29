@@ -1827,8 +1827,10 @@ const CASCADE_WRONG_RELEASE: Family = Family {
 
 const CASCADE_PHASE_WAITS: Family = Family {
     name: "zn_cascade_phase_waits_total",
-    help: "Delete job moves into checking that waited, per reason: install (the install held the \
-           tenant's phase) or ahead (another delete job of the tenant held it).",
+    help: "Delete job moves into checking that waited, per reason: install (the tenant's phase key \
+           was busy: the install's data half held it, or another delete job of the tenant was \
+           moving into the phase at that moment) or ahead (another delete job of the tenant held \
+           the phase).",
 };
 
 const CASCADE_JOBS: Family = Family {

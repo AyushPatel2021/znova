@@ -976,9 +976,11 @@ async fn adoption_one_row_for_two_workers() -> Result {
         .batch_execute("INSERT INTO zt_project VALUES (1, 1);")
         .await?;
     let job = start(&db, 1, "zt_project", &[1]).await?;
+    // It waited behind another job: the adoption clears the mark (#936).
+    let other = job_in(&owner, 1, "checking", 0, Some("ready")).await?;
     owner
         .batch_execute(&format!(
-            "UPDATE zn_cascade SET state = 'checking', round = 4 WHERE id = {job};"
+            "UPDATE zn_cascade SET state = 'checking', round = 4, ahead = {other} WHERE id = {job};"
         ))
         .await?;
     let tables = strings(&["zt_project", "zt_task"]);
@@ -1021,6 +1023,8 @@ async fn adoption_one_row_for_two_workers() -> Result {
         Some(Cursor::walk_from(5)),
         "from the roots, after round 4"
     );
+    let ahead = format!("SELECT count(*) FROM zn_cascade WHERE id = {job} AND ahead IS NULL");
+    assert_eq!(int(&owner, &ahead).await?, 1, "no longer waiting");
     // Past the point of no return it recounts first; a refused job is never adopted.
     owner
         .batch_execute(&format!(
@@ -2363,5 +2367,100 @@ async fn adoption_from_zero_edges_takes_no_key() -> Result {
     .await?;
     assert_eq!(keys, 0, "the page holds no advisory key");
     tx.commit().await?;
+    Ok(())
+}
+
+// ── the sources a walk read (#935) ──
+
+/// A walk statement answers the sources it read, at most the page it was asked: `k` childless
+/// sources and a page of `left` read `min(k, left)` of them, and the edge ends only when fewer
+/// than `left` were left.
+#[tokio::test]
+async fn walk_counts_the_sources_it_read() -> Result {
+    let (_t, owner, db) = migrated(100).await?;
+    owner
+        .batch_execute("INSERT INTO zt_project SELECT 1, g FROM generate_series(1, 6) AS g;")
+        .await?;
+    let job = start(&db, 1, "zt_project", &[1, 2, 3, 4, 5, 6]).await?;
+    let edges = Edges::new();
+    for (left, sources, ended) in [(4, 4, false), (6, 6, false), (7, 6, true), (10, 6, true)] {
+        let tx = db.begin(TenantId(1)).await?;
+        let Some(Cursor::Walk(at)) = tx.cascade_job(job).await?.and_then(|r| r.cursor) else {
+            return Err("a new job walks".into());
+        };
+        let next = Cursor::Walk(Walk { edge: 1, ..at });
+        let walked = tx
+            .cascade_walk(job, edges.list()[0], &at, left, &next)
+            .await?;
+        assert_eq!(
+            (walked.hits, walked.sources, walked.ended),
+            (0, sources, ended),
+            "a page of {left}"
+        );
+        tx.rollback().await?;
+    }
+    Ok(())
+}
+
+// ── one phase holder rule, one refusal writer (#936) ──
+
+/// A dead holder another transaction locks cannot be refused by the move, so it still holds the
+/// phase: the move waits behind it, and the jobs route reads it as not holding (the next move
+/// refuses it), so its starter reads that the job retries. Once the lock is released the next
+/// move refuses it and moves.
+#[tokio::test]
+async fn phase_move_waits_behind_a_locked_dead_holder_and_the_route_reads_retrying() -> Result {
+    let (t, owner, db) = migrated(100).await?;
+    let holder = job_in(&owner, 1, "checking", 0, Some("dead")).await?;
+    let mine = job_in(&owner, 1, "fencing", 1, Some("running")).await?;
+    owner
+        .batch_execute(&format!(
+            "UPDATE zn_cascade SET starter = 5 WHERE id = {mine};"
+        ))
+        .await?;
+    let locker = connect(t.owner_url()).await?;
+    locker
+        .batch_execute(&format!(
+            "BEGIN; SELECT 1 FROM zn_cascade WHERE id = {holder} FOR UPDATE;"
+        ))
+        .await?;
+    assert_eq!(phase(&db, 1, mine).await?, PhaseMove::Behind(holder));
+    let tx = db.begin(TenantId(1)).await?;
+    let status = tx.cascade_status(mine, 5).await?.ok_or("the job")?;
+    tx.rollback().await?;
+    let ahead = status.ahead.ok_or("it waits")?;
+    assert!(
+        !ahead.live,
+        "a dead holder reads as refused next: {ahead:?}"
+    );
+    locker.batch_execute("COMMIT").await?;
+    assert_eq!(phase(&db, 1, mine).await?, PhaseMove::Moved);
+    let refused =
+        format!("SELECT count(*) FROM zn_cascade WHERE id = {holder} AND state = 'refused'");
+    assert_eq!(int(&owner, &refused).await?, 1);
+    Ok(())
+}
+
+/// The breaker's refusal clears `ahead` as the dead refusal does: a refused job never reads as
+/// waiting behind another.
+#[tokio::test]
+async fn the_breakers_refusal_clears_ahead() -> Result {
+    let (_t, owner, db) = migrated(100).await?;
+    let first = job_in(&owner, 1, "checking", 0, Some("ready")).await?;
+    let waiting = job_in(&owner, 1, "fencing", 1, Some("ready")).await?;
+    owner
+        .batch_execute(&format!(
+            "UPDATE zn_cascade SET ahead = {first} WHERE id = {waiting};"
+        ))
+        .await?;
+    let tx = db.begin(TenantId(1)).await?;
+    let ids = tx.refuse_jobs(&["fencing"], None, "ZN-M096").await?;
+    tx.commit().await?;
+    assert_eq!(ids, [waiting]);
+    let cleared = format!(
+        "SELECT count(*) FROM zn_cascade WHERE id = {waiting} AND state = 'refused' \
+         AND ahead IS NULL AND code = 'ZN-M096'"
+    );
+    assert_eq!(int(&owner, &cleared).await?, 1);
     Ok(())
 }

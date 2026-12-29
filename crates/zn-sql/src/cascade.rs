@@ -530,8 +530,10 @@ impl crate::db::Tx {
 }
 
 /// The breaker's statement ([`crate::db::Tx::refuse_jobs`]): the tenant's jobs in the states `$1`, of
-/// the root tables `$2` (any when null), refused with code `$3`.
-const REFUSE: &str = "UPDATE zn_cascade SET state = 'refused', code = $3::text, updated_at = now() \
+/// the root tables `$2` (any when null), refused with code `$3`; it clears `ahead` as the dead
+/// refusal does, so a refused job never reads as waiting (#936).
+const REFUSE: &str = "UPDATE zn_cascade SET state = 'refused', code = $3::text, ahead = NULL, \
+     updated_at = now() \
      WHERE tenant_id = $4::int8 \
      AND state = ANY (ARRAY(SELECT jsonb_array_elements_text($1::jsonb))) \
      AND ($2::jsonb IS NULL OR model = ANY (ARRAY(SELECT jsonb_array_elements_text($2::jsonb)))) \
@@ -684,8 +686,10 @@ pub use encode::{encode, vals};
 // is step 5a, "The delete job's statements") ──
 
 /// The queue states of a job that still runs or will: a delete job whose queue job is in one of
-/// them is waited for by younger jobs' moves into `checking`; a `dead` or `done` one is not.
-pub const LIVE_QUEUE: [&str; 3] = ["ready", "running", "parked"];
+/// them is waited for by younger jobs' moves into `checking`; a `dead` or `done` one is not. Every
+/// queue state but those two ([`crate::queue::STATES`], a unit test ties them): a `held` queue
+/// row resumes, so it is live (#936).
+pub const LIVE_QUEUE: [&str; 4] = ["ready", "running", "parked", "held"];
 /// The queue kind of a delete job, run as the framework.
 pub const JOB_KIND: &str = "zn.cascade.delete";
 /// The migration of the walk's round index and the cursor's bound.

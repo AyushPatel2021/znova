@@ -199,5 +199,38 @@ fn a_job_read_of_another_shape_is_refused() {
 
 #[test]
 fn constants_become_quoted_literals() {
-    assert_eq!(quoted(&LIVE_QUEUE), "'ready', 'running', 'parked'");
+    assert_eq!(quoted(&LIVE_QUEUE), "'ready', 'running', 'parked', 'held'");
+}
+
+#[test]
+fn past_is_the_phase_after_the_point_of_no_return() {
+    let derived: Vec<&str> = PHASE
+        .iter()
+        .copied()
+        .filter(|s| !super::super::BEFORE_NO_RETURN.contains(s))
+        .collect();
+    assert_eq!(PAST.to_vec(), derived);
+}
+
+#[test]
+fn the_live_queue_states_are_every_queue_state_but_done_and_dead() {
+    use std::collections::BTreeSet;
+    let mut ours: BTreeSet<&str> = LIVE_QUEUE.into_iter().collect();
+    assert_eq!(ours.len(), LIVE_QUEUE.len(), "no state twice");
+    ours.extend(["done", "dead"]);
+    let queue: BTreeSet<&str> = crate::queue::STATES.into_iter().collect();
+    assert_eq!(ours, queue);
+}
+
+#[test]
+fn the_phase_move_and_the_route_read_one_holder_rule() {
+    let moved = phase_sql();
+    assert!(moved.contains(&in_phase("o", "q", "o.id IN (SELECT d.id FROM d)")));
+    assert!(moved.contains(&fencing_before("o", "q", "me")));
+    assert!(moved.contains("a AS MATERIALIZED"));
+    let route = super::super::route::status_sql();
+    assert!(route.contains(&in_phase("a", "q", "true")));
+    assert!(route.contains(&fencing_before("a", "q", "j")));
+    // Neither derives the states past the point of no return itself any more.
+    assert!(in_phase("o", "q", "true").contains(&quoted(&PAST)));
 }

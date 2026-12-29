@@ -458,20 +458,46 @@ fn a_dead_job_in_checking_lets_the_next_delete_through() -> Result {
         let checking = drive(&s, &worker, first, in_state(JobState::Checking))
             .await?
             .ok_or("gone")?;
-        // Its queue job is buried before its point of no return.
+        // Its queue job is buried before its point of no return, after the second start, so the
+        // start's own refusal cannot see it: the second job's phase move refuses it (#936).
         let queue = checking.queue_job.ok_or("queue job")?;
+        let second = started(&s, &[b], 7).await?;
         let t = s.acme.0;
         s.owner(&format!(
             "SELECT set_config('zn.tenant_id', '{t}', false); \
              UPDATE zn_job SET state = 'dead' WHERE tenant_id = {t} AND id = {queue};"
         ))
         .await?;
-        let second = started(&s, &[b], 7).await?;
         drive(&s, &worker, second, in_state(JobState::Checking)).await?;
         // The dead one was refused and its queue job made ready for the clean-up.
         let gone = live_row(&s, first).await?;
         assert_eq!(gone.state, JobState::Refused);
         assert_ne!(job(&s, queue).await?.0, "dead");
+        // Its clean-up runs, and its records are writable again.
+        drive(&s, &worker, first, |r| {
+            r.is_some_and(|r| {
+                matches!(
+                    r.cursor,
+                    Some(Cursor::Refused {
+                        clean: Clean::Kept,
+                        ..
+                    })
+                )
+            })
+        })
+        .await?;
+        let (status, read) = s.get(ACME, USER, "demo:item", a).await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = s
+            .patch(
+                ACME,
+                USER,
+                "demo:item",
+                a,
+                &json!({ "version": read["record"]["version"], "values": { "title": "Lit" } }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
         Ok(())
     })?
 }
