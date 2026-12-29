@@ -401,10 +401,20 @@ function describeLoad(error: unknown, files: readonly LogicFileJson[]): Definiti
     );
   }
   const stack = error instanceof Error ? String(error.stack) : "";
-  const top = stack.split("\n").find((l) => l.includes("data:text/javascript"));
-  const frame = top === undefined ? null : /:(\d+):(\d+)\)?$/.exec(top.trim());
-  const at = frame === null ? "" : ` at ${sourceOf(files, Number(frame[1]))}:${frame[2] ?? "?"}`;
-  return load(`the top-level code of the logic threw${at}: ${name}: ${message}`, "logic files declare functions; keep top-level code to constants");
+  const frames = stack
+    .split("\n")
+    .filter((l) => l.includes("data:text/javascript"))
+    .map((l) => /:(\d+):(\d+)\)?$/.exec(l.trim()))
+    .filter((m) => m !== null);
+  const frame = frames[0];
+  const at = frame === undefined ? "" : ` at ${sourceOf(files, Number(frame[1]))}:${frame[2] ?? "?"}`;
+  // The glue resolves every entry at the top level once the model files ran (#950): a throw it reaches means a
+  // file kept a definition other than the one the build recorded.
+  const glue = frames.some((m) => sourceOf(files, Number(m[1])).startsWith(`${GLUE_PATH}:`));
+  const fix = glue
+    ? "build each definition from literals and the SDK's builders only: its model file runs again in the bundle and must declare the same entries the build recorded"
+    : "logic files declare functions; keep top-level code to constants";
+  return load(`the top-level code of the logic threw${at}: ${name}: ${message}`, fix);
 }
 
 // ── Import forms named in refusals | #928 ──

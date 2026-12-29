@@ -545,7 +545,25 @@ const NEVER = harden({ or: []            });
        function never()                                    {
   return NEVER;
 }
-return __znHardener()({ BUNDLED, always, definition, extend, f, me, model, never, today });
+
+
+
+
+
+
+
+
+
+       function entry(id        , section        , name        , call        )                                    {
+  const kept                                    = definition(id);
+  const list = hasOwn(kept, section) ? kept[section] : undefined;
+  const found = typeof list === "object" && list !== null && hasOwn(list, name) ? (list                                     )[name] : undefined;
+  if (typeof found !== "object" || found === null || !hasOwn(found, call) || typeof (found                                     )[call] !== "function") {
+    throw new ErrorOf(`the model file of ${id} keeps no ${section}.${name} with a function ${call}, though the build recorded one: a definition must come out the same each time its file runs`);
+  }
+  return found                                     ;
+}
+return __znHardener()({ BUNDLED, always, definition, entry, extend, f, me, model, never, today });
 })();
 const { extend, f, model } = __znRuntime;
 const __znRecords = (() => {
@@ -2296,32 +2314,32 @@ export const OrderLine = model("sales:order_line", {
   },
 });
 const __znS = __znRecords.frozenJson("[{\"k\":\"money\"},{\"lines\":{\"k\":\"children\",\"s\":{\"amount\":{\"k\":\"decimal\"}},\"a\":[\"description\",\"order\",\"price\",\"quantity\"]}},{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"lines\",\"of\":{\"field\":\"amount\"}}],\"scale\":2},{\"k\":\"date\"},{\"total\":{\"k\":\"money\"},\"customer\":{\"k\":\"ref\",\"s\":{\"credit_limit\":{\"k\":\"decimal\"}},\"a\":[\"birthday\",\"company\",\"email\",\"extra\",\"kind\",\"name\",\"notes\",\"orders\",\"owner\",\"parent\",\"people\",\"phone\",\"photo\",\"tags\",\"tax_number\",\"website\"]}},[\"cancel_reason\",\"company\",\"currency\",\"lines\",\"number\",\"ordered_at\",\"quoted_on\",\"salesperson\",\"state\",\"terms\"],{\"state\":{\"k\":\"enum\"},\"number\":{\"k\":\"string\"}},{\"number\":{\"k\":\"string\",\"w\":true},\"customer\":{\"k\":\"ref\",\"w\":true,\"t\":\"contacts:contact\"},\"state\":{\"k\":\"enum\",\"w\":true},\"ordered_at\":{\"k\":\"datetime\",\"w\":true},\"currency\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:currency\"},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"total\":{\"k\":\"money\"},\"salesperson\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:user\"},\"terms\":{\"k\":\"text\",\"w\":true},\"cancel_reason\":{\"k\":\"text\",\"w\":true},\"quoted_on\":{\"k\":\"date\",\"w\":true},\"company\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:company\"}},[\"ordered_at\",\"state\"],{\"state\":{\"k\":\"enum\"},\"number\":{\"k\":\"string\"}},{\"number\":{\"k\":\"string\",\"w\":true},\"customer\":{\"k\":\"ref\",\"w\":true,\"t\":\"contacts:contact\"},\"state\":{\"k\":\"enum\",\"w\":true},\"ordered_at\":{\"k\":\"datetime\",\"w\":true},\"currency\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:currency\"},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"total\":{\"k\":\"money\"},\"salesperson\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:user\"},\"terms\":{\"k\":\"text\",\"w\":true},\"cancel_reason\":{\"k\":\"text\",\"w\":true},\"quoted_on\":{\"k\":\"date\",\"w\":true},\"company\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:company\"}},[\"cancel_reason\",\"state\"],{\"quoted_on\":{\"k\":\"date\"},\"total\":{\"k\":\"money\"}},{\"number\":{\"k\":\"string\",\"w\":true},\"customer\":{\"k\":\"ref\",\"w\":true,\"t\":\"contacts:contact\"},\"state\":{\"k\":\"enum\",\"w\":true},\"ordered_at\":{\"k\":\"datetime\",\"w\":true},\"currency\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:currency\"},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"total\":{\"k\":\"money\"},\"salesperson\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:user\"},\"terms\":{\"k\":\"text\",\"w\":true},\"cancel_reason\":{\"k\":\"text\",\"w\":true},\"quoted_on\":{\"k\":\"date\",\"w\":true},\"company\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:company\"}},[\"sales:quote_sent\"],{},{\"number\":{\"k\":\"string\",\"w\":true},\"customer\":{\"k\":\"ref\",\"w\":true,\"t\":\"contacts:contact\"},\"state\":{\"k\":\"enum\",\"w\":true},\"ordered_at\":{\"k\":\"datetime\",\"w\":true},\"currency\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:currency\"},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"total\":{\"k\":\"money\"},\"salesperson\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:user\"},\"terms\":{\"k\":\"text\",\"w\":true},\"cancel_reason\":{\"k\":\"text\",\"w\":true},\"quoted_on\":{\"k\":\"date\",\"w\":true},\"company\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:company\"}},[\"cancel_reason\",\"state\"],{\"k\":\"decimal\"},{\"quantity\":{\"k\":\"decimal\"},\"price\":{\"k\":\"decimal\"}},{\"op\":\"mul\",\"args\":[{\"field\":\"quantity\"},{\"field\":\"price\"}],\"scale\":2}]");
+const __znE1 = __znRuntime.entry("sales:order", "defaults", "quoted_on", "get");
+const __znE2 = __znRuntime.entry("sales:order", "checks", "within_credit_limit", "test");
+const __znE3 = __znRuntime.entry("sales:order", "actions", "confirm", "batch");
+const __znE4 = __znRuntime.entry("sales:order", "actions", "cancel", "batch");
+const __znE5 = __znRuntime.entry("sales:order", "actions", "send_quote", "run");
+const __znE6 = __znRuntime.entry("sales:order", "actions", "reopen", "run");
 export function sales$order$compute$total(batch) {
   return __znRecords.formula(__znS[2], "total", __znS[0], __znS[1], batch, __znDecimal);
 }
 export function sales$order$default$quoted_on(batch, params) {
-  const e = __znRuntime.definition("sales:order")["defaults"]["quoted_on"];
-  return __znRecords.defaults((c) => e.get(c), "quoted_on", __znS[3], batch, params);
+  return __znRecords.defaults((c) => __znE1.get(c), "quoted_on", __znS[3], batch, params);
 }
 export function sales$order$check$within_credit_limit(batch, params) {
-  const e = __znRuntime.definition("sales:order")["checks"]["within_credit_limit"];
-  return __znRecords.check((r, c) => e.test(r, c), "The total stays within the customer's credit limit", "total", __znS[4], batch, params, __znS[5]);
+  return __znRecords.check((r, c) => __znE2.test(r, c), "The total stays within the customer's credit limit", "total", __znS[4], batch, params, __znS[5]);
 }
 export function sales$order$action$confirm(batch, params) {
-  const e = __znRuntime.definition("sales:order")["actions"]["confirm"];
-  return __znRecords.action((rs, c) => e.batch(rs, c), true, "sales:order", __znS[6], __znS[7], batch, params, __znS[8]);
+  return __znRecords.action((rs, c) => __znE3.batch(rs, c), true, "sales:order", __znS[6], __znS[7], batch, params, __znS[8]);
 }
 export function sales$order$action$cancel(batch, params) {
-  const e = __znRuntime.definition("sales:order")["actions"]["cancel"];
-  return __znRecords.action((rs, c) => e.batch(rs, c), true, "sales:order", __znS[9], __znS[10], batch, params, __znS[11]);
+  return __znRecords.action((rs, c) => __znE4.batch(rs, c), true, "sales:order", __znS[9], __znS[10], batch, params, __znS[11]);
 }
 export function sales$order$action$send_quote(batch, params) {
-  const e = __znRuntime.definition("sales:order")["actions"]["send_quote"];
-  return __znRecords.action((r, c) => e.run(r, c), false, "sales:order", __znS[12], __znS[13], batch, params, undefined, __znS[14]);
+  return __znRecords.action((r, c) => __znE5.run(r, c), false, "sales:order", __znS[12], __znS[13], batch, params, undefined, __znS[14]);
 }
 export function sales$order$action$reopen(batch, params) {
-  const e = __znRuntime.definition("sales:order")["actions"]["reopen"];
-  return __znRecords.action((r, c) => e.run(r, c), false, "sales:order", __znS[15], __znS[16], batch, params, __znS[17]);
+  return __znRecords.action((r, c) => __znE6.run(r, c), false, "sales:order", __znS[15], __znS[16], batch, params, __znS[17]);
 }
 export function sales$order_line$compute$amount(batch) {
   return __znRecords.formula(__znS[20], "amount", __znS[18], __znS[19], batch, __znDecimal);

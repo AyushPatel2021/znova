@@ -258,7 +258,7 @@ test("computes, checks and suggestions throw ZN-M052 on a field of the model out
   assert.deepEqual(records.suggest((o) => [(o as { state: unknown }).state, (o as { nope?: unknown }).nope], ORDER_READS, batch, absent), [["draft", undefined]]);
   // The glue passes each call site the model's fields its uses leaves out.
   const sales = readFileSync(join(SPEC, "examples", "sales", "dist/logic.js"), "utf8");
-  assert.match(sales, /__znRecords\.check\(\(r, c\) => e\.test\(r, c\), "[^"]+", "total", __znS\[\d+\], batch, params, __znS\[\d+\]\)/);
+  assert.match(sales, /__znRecords\.check\(\(r, c\) => __znE\d+\.test\(r, c\), "[^"]+", "total", __znS\[\d+\], batch, params, __znS\[\d+\]\)/);
 });
 
 // ── Generated glue and the typed registry ──
@@ -309,13 +309,13 @@ const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "
  * sales example gained its views (decisions 4.2 part 11.3) and their templates, sales_invoicing its view patch
  * (decisions 4.4 part 11), modules/base its glue (#784) and then the currency capability and the principal's
  * language (decisions 7.20 parts 2 and 8, #428), modules/base and the sales example the money evaluator in their
- * bundle's formula library (decisions 7.20 part 5, #429), the contacts example its caller check (decisions 2.2), and the spec
+ * bundle's formula library (decisions 7.20 part 5, #429) and then the glue resolving each entry once (#950), the contacts example its caller check (decisions 2.2), and the spec
  * base the currency capability (decisions 7.20 part 2).
  */
 const RAISED_VERSIONS: Readonly<Record<string, readonly [string, string]>> = {
-  "examples-sales.json": ["0.2.0", "0.2.3"],
+  "examples-sales.json": ["0.2.0", "0.2.4"],
   "examples-sales_invoicing.json": ["0.1.0", "0.1.1"],
-  "modules-base.json": ["0.5.0", "0.6.1"],
+  "modules-base.json": ["0.5.0", "0.6.2"],
   "examples-contacts.json": ["0.1.0", "0.1.1"],
   "examples-base.json": ["0.2.0", "0.3.0"],
 };
