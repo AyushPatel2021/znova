@@ -67,6 +67,10 @@ Every change updates everything that describes it, in the same commit. Before co
 Our own tools (`zn` CLI, `zn ui`, guard, checks) evolve with the framework: when a feature lands, extend the
 tool that inspects or tests it in the same change, so no tool lags behind what it checks.
 
+Status, status-detail and decisions lines that describe a change ride in that change's own PR (owner, 2026-12-29).
+A separate docs PR is only for a review row or a routine, and even those go into the next PR when one opens within
+the hour.
+
 ## Agents work as one team
 
 - Each agent gets disjoint files, the contract it builds against, and the name it reports to.
@@ -96,8 +100,9 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   on `docs-sync` or a Sonnet agent. Reviews use the read-only `reviewer` agent.
 - **Whole-system reviews, on a schedule** (owner, 2026-12-14). Building without looking back piles up blind
   spots, so the lead reviews the whole system with several agents (one per area: SQL and engine, server and
-  auth, runtime and jobs, TypeScript SDK, CI, docs and security) at least every two weeks and after every 15
-  merged PRs, whichever comes first, before new builders start. Two kinds, in turns. A read-only code review
+  auth, runtime and jobs, TypeScript SDK, CI, docs and security) on a clock (owner, 2026-12-29): a read-only
+  code review every 3 to 4 days and a measured review once a week, in turns, plus an early area review only when
+  a large feature lands in that area. There is no trigger by a count of merged PRs. Two kinds, in turns. A read-only code review
   (no builds) finds structure, design, security and drift from these rules and ranks what to fix. A measured
   review runs what the first one only guessed: the bench gate, statement counts, a large scratch database,
   clippy and tests over everything (drop the scratch database after). Reading alone never justifies a speed
@@ -105,15 +110,20 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   agent reports at most 12 findings in under 5,000 characters (file:line, fix, gain, effort, verified or
   guess); the lead checks the top findings itself before queuing them, files the reports in the private notes,
   puts the P1 items in `docs/status.md` Next, and re-checks the previous review's open items first. The log of
-  reviews and the next due date: `docs/status.md`, "System reviews".
+  reviews and the next due date: `docs/status.md`, "System reviews". P1 and P2 findings each get their own issue;
+  the P3 findings of one review go into one batch issue for that review, as a checklist (owner, 2026-12-29).
 - **Routines** (owner, 2026-12-14): besides reviews, the lead keeps these going and logs each in `docs/status.md`
   "Routines": dependency and advisory scan daily (CI schedule) and an action and crate update pass weekly inside
   the 7-day cooldown; the upgrade test (previous release to current, with data, a second run changes nothing) on
   every PR that touches manifests, migrations or install; a security review by the strongest model monthly and
   before the first real customer; VM housekeeping weekly (disk, scratch databases, worktrees, stale branches);
-  the autopilot usage report weekly (it also flags a last scheduled scan older than 36 h); a lesson that repeats becomes a gate in `tools/guard.sh` or
-  `tools/check_repo.py`; a restore drill quarterly and before the first customer; owner questions open over 7
-  days and PRs open over 3 days are raised weekly.
+  the autopilot usage report weekly (it also flags a last scheduled scan older than 36 h); a repeated mistake becomes a gate (`tools/guard.sh`,
+  `tools/check_repo.py` or the pre_bash hook) only when it did real damage (a broken or red main, a leaked secret,
+  lost data or lost work, a wrong merge), otherwise the lesson goes in the notes and memory, and the pre_bash hook's
+  shell parsing does not grow for agents' own command styles (owner, 2026-12-29); a restore drill quarterly and before the first customer; owner questions open over 7
+  days and PRs open over 3 days are raised weekly. Sandbox hardening has a finish line (owner, 2026-12-29;
+  decisions 2.1): once the threat list is written and its open items closed, a sandbox change needs a new threat or
+  a finding with a working exploit; the monthly security review stays.
 
 ## Non-negotiable
 
@@ -364,6 +374,11 @@ cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, 
 ## Working style
 
 - Read the code a change touches end to end before editing; fix root causes in the shared function.
+- Build everything structurally (owner, 2026-12-29): every feature is a general mechanism declared in the contracts
+  (manifest, view and action registries, query model) and works the same for every model, module and tenant; no
+  special case for one model, field, screen or module in framework code, no hard-coded names, no one-off paths. If
+  a need looks particular, find the general rule behind it and build that (record it in decisions). A violation is
+  a review must-fix.
 - New fields with the field group, new functions at the end of their file, one model per file.
 - Shared registration lists (workspace members, module lists, registries): append at the end.
 - Parallel agents get disjoint files; say in each brief who they report to.
