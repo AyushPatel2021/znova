@@ -329,3 +329,8 @@ declare module "node:worker_threads" {
   /** The next message queued on `port`, read without waiting; `undefined` when there is none. */
   export function receiveMessageOnPort(port: MessagePort): { readonly message: unknown } | undefined;
 }
+
+declare module "node:buffer" {
+  /** V8's longest string, in UTF-16 units: what one parser answer is decoded into (`shadow.ts`, #921). */
+  export const constants: { readonly MAX_STRING_LENGTH: number };
+}

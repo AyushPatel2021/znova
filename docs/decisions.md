@@ -6724,8 +6724,8 @@ measured unless marked as a guess.
       hashed and sent when the batch starts and dropped once it is answered, so the parent holds one
       batch of sources at a time, never every folder's. A batch is stopped at `ZN_BUILD_CHECK_MS`
       (`SHADOW_TIMEOUT_MS`, 30 s) times its folders, answered for as soon as it exits, its stderr kept to
-      `SHADOW_STDERR_BYTES` = 16 KB, its answer capped at `SHADOW_OUTPUT_BYTES` = 4 MB times its folders and
-      each folder's part at 4 MB; time is pooled within a batch. It waits at most `SHADOW_CLOSE_MS` = 2 s for
+      `SHADOW_STDERR_BYTES` = 16 KB, its answer capped at the sum of its folders' answer bounds and each
+      folder's part at its own (`answerBytes`, #921 below); time is pooled within a batch. It waits at most `SHADOW_CLOSE_MS` = 2 s for
       the compiler to close, and the build kills the group anyway. The startup probe (below) runs beside the copies and this
       check, and both finish before any sandbox starts. A file Node could not load as it is (not UTF-8, types Node does
       not strip such as an `enum`, a syntax error) is not refused by the check, since a logic file the
@@ -6867,7 +6867,9 @@ measured unless marked as a guess.
       of that file (sent to the parser as `mbMs`), so a large file is not stopped at the 10 s of a request (the
       dense source took about 2.8 s per 600 KB file at load 9). The out-of-memory words are read on every line of
       stderr as it comes, before the kept start and end are cut, since Go prints its words and then every
-      goroutine's stack, longer than the kept end. A compiler that made no program (its client builds the list
+      goroutine's stack, longer than the kept end; a line too long to wait for is read in pieces, and the last 64
+      characters of a piece are read again with the next, so words split between two pieces are found too (#921).
+      A compiler that made no program (its client builds the list
       with `?.`) is the clear error "the TypeScript parser did not read the sources". The test of one module of
       one-line files runs 5,000 of them, not 20,000 (98 s at load 8.4): the old path took 44 s for 1,000, so a
       regression still fails. Tests: both size formulas at their most and every setting at its most cut to the
@@ -6875,6 +6877,45 @@ measured unless marked as a guess.
       timers' most passes (unclamped it fails at once); the compiler's `GOMEMLIMIT` read in a stand-in, 85 % of
       the limit in bytes; a parser that prints the out-of-memory words between a full kept start and a long dump
       fails as out of memory with its fix.
+      (2026-12-29, #921) The parser's answer had a fixed cap of 4 MB per folder, and the source positions of the
+      definitions (`dist/sources.json`) count toward it, so a module with many declared keys was refused for its
+      size, against rule 18: one module of 500 models of 30 fields and 30 unique checks (63,007 positions from
+      2.36 MB of source) answered 5.09 MB of positions alone. Two changes. (1) The positions travel compact
+      (`positions.ts` `CompactPositions`): a table of JSON-pointer paths, each entry its parent's index and its
+      own segment, so a shared prefix is sent once, and per file a list of `[path, line, column]`; the parent
+      checks every index points back and every number is whole, and rebuilds the same pointers, so the dist
+      bytes do not change. The same module's positions take 1.99 MB. (2) The cap grows with what produces the
+      answer: per folder `ZN_BUILD_CHECK_ANSWER_BYTES` (4 MiB, 0 to 1 GiB, `ZN-M122` out of range; passed through
+      by `zn build`) plus `ANSWER_PER_FILE` (1024) per file plus `ANSWER_PER_BYTE` (32) per UTF-8 byte of file
+      names and source (a position takes one path entry and three numbers, about 30 bytes for the densest keys,
+      12 a source byte; a name goes at most three times, escaped at most six times as long); a batch's cap is
+      the sum of its folders'; 0 leaves a folder its share alone. That module's bound is 80 MB, its answer about
+      2 MB. Over the bound is still ZN-M036 ("answered more than N bytes"), now naming the setting. The bound
+      stops at what one answer can be read in: the parent decodes it into one string, so no answer passes V8's
+      longest string (`ANSWER_CEILING_BYTES`, `node:buffer` `constants.MAX_STRING_LENGTH`, 2^29 - 24, about
+      512 MiB); a longer one is ZN-M036 naming that ceiling, and batches are cut so their folders' bounds add up
+      to at most `BATCH_ANSWER_BYTES` (256 MiB, half of it; from the listing, `folderAnswerBytes`, an upper bound
+      of what is read), so a folder is never refused for the folders it was put with; one whose own bound is
+      above it goes alone. So data is not capped in practice (an answer runs about one byte per source byte, and
+      the copy limit's most is 1 GiB of source), but a folder whose answer passes 512 MiB would be refused, and
+      that is the one ceiling left. The parent builds the key paths of the compact table only when a position
+      names one, each once, and counts their segments against a third of the folder's bound cut to the answer
+      ceiling (`pathBudget`: the plain form spent at least three bytes on a segment, so a plain answer within the
+      same cap never held more; at most about 179 million), refusing past it; not a third of the answer's own
+      length, which is shorter than the plain form by the depth of its shared paths and would refuse a sound answer
+      of deeply nested keys; an entry deeper than
+      `MAX_SHADOW_DEPTH` or repeating a parent and segment is refused, so a table of long chains (about 420,000
+      entries inside 4 MiB would expand to about 9e10 segments) cannot exhaust the parent's heap. Rejected:
+      raising the fixed 4 MB (it would still not grow with the folder); positions in a second answer or a file (a
+      second channel to bound and clean up, for what the compact form already fits); a per-file part alone (one
+      large file holds any number of keys); resolving every table entry up front (memory grows with the square of
+      the table). Tests: the compact form round-trips and every malformed table is refused, a chain deeper than
+      the walk, a repeated entry and paths past the budget among them; a sized fixture runs exactly at the bound
+      and one byte over is refused; a real build at a base of 0 still writes its positions, its bound being its
+      files and source alone; the setting at its bounds and past them; the batch cut keeps every batch's bounds
+      within 256 MiB and sends a folder above it alone; the 500-model module, whose compact positions would fit
+      the old fixed 4 MiB too, builds at a base of 0 and writes 48,006 pointers, every field of every model among
+      them (`check-memory.test.ts`).
       Every file the definitions load is a `.ts` ES module of the folder (ZN-M094): a `.cts`, `.mts`,
       `.js`, `.json` or test file is refused at `resolve`, and a `.ts` file that would run as CommonJS
       (no import or export) at `load`, since CommonJS reaches every built-in module through

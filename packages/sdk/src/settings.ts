@@ -55,11 +55,20 @@ export const CHECK_REQUEST_MS: WholeSetting = { name: "ZN_BUILD_CHECK_REQUEST_MS
  */
 export const CHECK_FILE_MS: WholeSetting = { name: "ZN_BUILD_CHECK_FILE_MS", fallback: 20, min: 0, max: 60_000 };
 /**
- * How much time each MB (1,048,576 bytes) of source adds to the same two bounds, in milliseconds (`shadow.ts`
- * `sizeMs`, #920), so a folder of large files is never stopped for their size. Default 15 s, about three times what
+ * How much time each MB (1,048,576 bytes) of source adds to the same two bounds, the batch's time and its wait for the
+ * syntax trees (`shadow.ts` `sizeMs`, #920), and each MB of one file to each request about that file (its syntax
+ * tree, its syntax errors; `shadow.ts` `fileDeadlineMs`, #930), in milliseconds, so a folder of large files is never
+ * stopped for their size. Default 15 s, about three times what
  * a MB of the densest source took on a machine at load 9; 0 to 1 h.
  */
 export const CHECK_MB_MS: WholeSetting = { name: "ZN_BUILD_CHECK_MB_MS", fallback: 15_000, min: 0, max: 3_600_000 };
+/**
+ * The base of what the parser may answer per module folder, in bytes (`shadow.ts` `answerBytes`, #921): each folder
+ * also gets 1 KiB per file and 32 bytes per byte of its file names and source, so its findings, hints and source
+ * positions are never refused for the folder's size; this part only bounds a parser gone wrong. Default 4 MiB, 0 to
+ * 1 GiB.
+ */
+export const CHECK_ANSWER_BYTES: WholeSetting = { name: "ZN_BUILD_CHECK_ANSWER_BYTES", fallback: 4 * 1024 * 1024, min: 0, max: 1024 * 1024 * 1024 };
 /**
  * Most memory each of the parser's two processes (the parser and the TypeScript compiler it starts) may use, in
  * MiB (`shadow.ts`: the kernel's data limit, `prlimit --data`, which counts the writable memory a process maps,

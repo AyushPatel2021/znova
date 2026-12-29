@@ -194,7 +194,9 @@ limit of 0 and their own address space (`packages/sdk/src/prlimit.ts`); the pars
 the memory they use, `ZN_BUILD_CHECK_MEMORY_MB` (the kernel's data limit, V8's heap at half of it), not by a tight
 address space, and their time bounds grow with a batch's files and bytes (`ZN_BUILD_CHECK_FILE_MS`,
 `ZN_BUILD_CHECK_MB_MS`) while the syntax trees come as one program in time linear in the files, so 250 and 500 models
-of 30 fields, a batch of 16 modules of 14 models and 5,000 one-line files pass at every default bound (#920, #930),
+of 30 fields, a batch of 16 modules of 14 models and 5,000 one-line files pass at every default bound (#920, #930);
+its answer bound grows with each folder's files and source (`ZN_BUILD_CHECK_ANSWER_BYTES` is only its base) and the
+source positions travel as a compact table of paths, so a module of 63,000 declared keys builds (#921),
 and a parser out of memory fails once as `ZN-M036` naming the setting (decisions 4 "The check's own bounds").
 Source positions (C1 PR 1, #260; decisions 4 "Source positions"): zn-build writes `dist/sources.json` beside the
 manifest, never inside it: each manifest pointer of a declaration (`defineModule`, `defineRoles`, `model()`,
