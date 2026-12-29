@@ -134,3 +134,20 @@ fn candidates(model: &Model, ok: &dyn Fn(&Field) -> bool) -> String {
             .map(|f| f.name.as_str()),
     )
 }
+
+impl Registry {
+    /// The table of the model holding currencies and the column of its decimals, as zn-sql names a
+    /// currency's decimals read ([`zn_sql::query::CurrencyTable`]); `None` without the capability
+    /// (`zn check` refuses money then, `ZN-E473`). The one writer of it for the formula compiler
+    /// and the write check.
+    #[must_use]
+    pub fn currency_table(&self) -> Option<zn_sql::query::CurrencyTable> {
+        let currency = self.currency()?;
+        let model = self.get(currency.model)?;
+        let decimals = model.field(&currency.decimals).and_then(Field::column)?;
+        Some(zn_sql::query::CurrencyTable {
+            table: model.table.clone(),
+            decimals: decimals.clone(),
+        })
+    }
+}

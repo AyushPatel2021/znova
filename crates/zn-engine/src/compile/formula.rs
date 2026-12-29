@@ -504,15 +504,7 @@ impl<'a> Compiler<'a> {
     /// The currency model's table and decimals column; an internal error without the capability
     /// (`zn check` refuses a money field then, `ZN-E473`).
     fn currency_table(&mut self, at: &str) -> Option<CurrencyTable> {
-        let currency = self.reg.currency();
-        let found = currency.and_then(|c| {
-            let model = self.reg.get(c.model)?;
-            let decimals = model.field(&c.decimals).and_then(Field::column)?.clone();
-            Some(CurrencyTable {
-                table: model.table.clone(),
-                decimals,
-            })
-        });
+        let found = self.reg.currency_table();
         if found.is_none() {
             self.internal(
                 at,

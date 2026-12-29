@@ -44,6 +44,14 @@ fn fee() -> (String, String, String) {
     ("fee".to_owned(), "currency".to_owned(), "fee".to_owned())
 }
 
+fn total() -> (String, String, String) {
+    (
+        "total".to_owned(),
+        "currency".to_owned(),
+        "total".to_owned(),
+    )
+}
+
 #[test]
 fn an_insert_fits_the_money_it_writes() {
     let reg = registry(true);
@@ -73,18 +81,40 @@ fn an_update_fits_what_it_writes_and_refits_what_a_currency_switch_keeps() {
         shape(record, &found)
     };
     assert_eq!(update(&["fee"]), [fee()]);
-    // The switch re-fits `fee`, never the computed `total`, which its recompute writes (O5).
-    assert_eq!(update(&["currency"]), [fee()]);
+    // `total` is `sum(lines.amount)` rounded to two digits, no cut: its depends never reach the
+    // currency, so no recompute follows a switch and it is re-fitted like `fee`, never kept mixed.
+    assert_eq!(update(&["currency"]), [fee(), total()]);
     assert_eq!(update(&["quantity", "price"]), []);
     // A computed money value written (the recompute's own write) is fitted.
-    assert_eq!(
-        update(&["total"]),
-        [(
-            "total".to_owned(),
-            "currency".to_owned(),
-            "total".to_owned()
-        )]
-    );
+    assert_eq!(update(&["total"]), [total()]);
+}
+
+#[test]
+fn a_switch_leaves_a_cut_formula_to_its_recompute() {
+    let reg = cut_total();
+    let record = reg.model("calc:record").unwrap();
+    let update = |names: &[&str]| {
+        let found = fits(&reg, record, &columns(record, names), Write::Update).unwrap();
+        shape(record, &found)
+    };
+    // The cut reads `currency.decimals`, so the switch recomputes `total` and writes it through
+    // the fit (O5); re-fitting its stale value first would refuse a switch the recompute makes right.
+    assert_eq!(update(&["currency"]), [fee()]);
+    assert_eq!(update(&["total"]), [total()]);
+}
+
+#[test]
+fn a_compute_follows_its_currency_through_the_field_or_a_path_through_it() {
+    let depends = |d: &[&str]| d.iter().map(|&p| p.to_owned()).collect::<Vec<_>>();
+    assert!(follows_currency(&depends(&["currency"]), "currency"));
+    assert!(follows_currency(
+        &depends(&["lines.amount", "currency.decimals"]),
+        "currency"
+    ));
+    assert!(!follows_currency(&depends(&["lines.amount"]), "currency"));
+    // A field whose name only starts with the currency's is another field.
+    assert!(!follows_currency(&depends(&["currency_note"]), "currency"));
+    assert!(!follows_currency(&[], "currency"));
 }
 
 #[test]
@@ -152,4 +182,30 @@ fn decimals_outside_0_to_18_are_found_on_the_currency_model_only() {
         decimals_outside(&reg, record, &quantity, &[Some(Value::Int(99))]),
         None
     );
+}
+
+/// The formula fixture with `total` cutting the sum of its lines' charges to the currency, its
+/// depends as the build derives them (the cut reads `currency.decimals` last); `zn check` clean.
+fn cut_total() -> Registry {
+    let mut json: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/formulas.json")).unwrap();
+    let total = json["models"][0]["fields"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|f| f["name"] == "total")
+        .unwrap();
+    let sum = serde_json::json!({"op": "sum", "path": "lines", "of": {"field": "charge"}});
+    total["compute"]["formula"] =
+        serde_json::json!({"op": "round", "args": [sum], "scale": "currency"});
+    total["compute"]["depends"] = serde_json::json!(["lines.charge", "currency.decimals"]);
+    let manifest: Manifest = serde_json::from_value(json).unwrap();
+    let (reg, findings) = crate::check::run(&[manifest], &Catalog::default());
+    let errors: Vec<_> = findings
+        .iter()
+        .filter(|f| f.severity == crate::check::Severity::Error)
+        .map(|f| (f.code, f.pointer.clone()))
+        .collect();
+    assert_eq!(errors, [], "the cut fixture is clean");
+    reg
 }

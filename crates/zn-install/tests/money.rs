@@ -15,7 +15,7 @@ use std::time::Duration;
 use common::{Result, T1, T2, database, empty_lock, rows};
 use serde_json::{Value as Json, json};
 use zn_install::money::{Recuts, Step, recut};
-use zn_install::{Module, Options, Retry};
+use zn_install::{InstallError, Module, Options, Retry};
 use zn_sql::admin::Admin;
 use zn_sql::query::{Cond, TableRef, TenantId, Update, Value};
 use zn_sql::{Db, Ident};
@@ -201,8 +201,13 @@ async fn the_stored_values_step_recuts_zeros_counts_the_rest_and_resumes() -> Re
         money: Vec::new(),
     })
     .await?;
+    // The busy row stops the step, so the tenant's data half, for this run (decisions 7.20 part 15).
     let stopped = recut(&step(t.db(), &outcome, 1_000)?, T1).await;
-    assert!(stopped.is_err(), "{stopped:?}");
+    assert_eq!(
+        stopped.as_ref().map_err(InstallError::code).err(),
+        Some("ZN-M080"),
+        "{stopped:?}"
+    );
     tx.rollback().await?;
     // The two pages (ids up to 2,001: the shipped charge is id 1) hold 1,800 re-cut values.
     assert_eq!(
@@ -223,7 +228,8 @@ async fn the_stored_values_step_recuts_zeros_counts_the_rest_and_resumes() -> Re
         }
     );
     // One page statement per page, in its own transaction: three round trips each (the opening
-    // with its lock wait and statement bound, the page, the commit).
+    // with its lock wait and statement bound, the page, the commit). Paid on every data-half run of
+    // the tenant until #876 removes the step (decisions 7.20 part 15).
     assert_eq!(
         (sent.round_trips, sent.statements),
         (11 * 3, 11 * 4),
@@ -236,9 +242,16 @@ async fn the_stored_values_step_recuts_zeros_counts_the_rest_and_resumes() -> Re
         marks
     );
     assert_eq!(stored(t.db(), T2, &charges).await?, (9_000, 900, 100));
-    // A second run re-cuts nothing and still counts the hundred.
-    let again = recut(&step(t.db(), &outcome, 1_000)?, T1).await?;
-    assert_eq!((again.recut, again.unfit.len()), (0, 1));
+    // A second run re-cuts nothing and still counts the hundred, at the same cost: the step does
+    // not know it ran (no record of it without a framework migration).
+    let (again, sent) = zn_sql::meter::measure(recut(&step(t.db(), &outcome, 1_000)?, T1)).await;
+    let again = again?;
+    assert_eq!((again.pages, again.recut, again.unfit.len()), (11, 0, 1));
+    assert_eq!(
+        (sent.round_trips, sent.statements),
+        (11 * 3, 11 * 4),
+        "{sent}"
+    );
     Ok(())
 }
 

@@ -6,10 +6,15 @@
 //! - An insert fits every money column it writes.
 //! - An update fits every money column it writes and re-fits each money column it leaves out whose
 //!   currency column it writes (a currency switch keeps every amount fitting, or refuses), except a
-//!   computed one: the same transaction recomputes it and writes it through the fit (O5), and
-//!   re-fitting its stale value first would refuse a switch the recompute makes right.
-//! - An update naming the currency model's declared decimals field is refused here, before any
-//!   statement (`ZN-H873`): decimals change through their own route, which re-cuts what they hold.
+//!   computed one whose `depends` reach that currency ([`follows_currency`]: a cut formula, a `get`
+//!   compute past `ZN-E473`): the same transaction recomputes it and writes it through the fit
+//!   (O5), and re-fitting its stale value first would refuse a switch the recompute makes right. A
+//!   computed one whose `depends` do not reach it (a formula without a cut, `sum(lines.amount)`)
+//!   is never recomputed by the switch, so it is re-fitted like a stored one and nothing mixed is
+//!   kept.
+//! - An update naming the currency model's declared decimals field is refused here, before the
+//!   write statement (`ZN-H873`): decimals change through their own route, which re-cuts what they
+//!   hold.
 //! - A write of the currency model giving decimals outside 0 to 18 is refused ([`decimals_outside`],
 //!   `ZN-H872`), so every currency a cut or a fit reads holds decimals in range.
 //!
@@ -89,15 +94,20 @@ pub fn fits(
         };
         let fitted = written.contains(column)
             || (write == Write::Update
-                && field.compute.is_none()
-                && written.contains(currency_column));
+                && written.contains(currency_column)
+                && !field
+                    .compute
+                    .as_ref()
+                    .is_some_and(|c| follows_currency(&c.depends, currency)));
         if !fitted {
             continue;
         }
         let at = u16::try_from(i)
             .map_err(|_| Refusal::Internal(format!("{:?} has too many fields", model.id)))?;
         if table.is_none() {
-            table = Some(currency_table(reg)?);
+            table = Some(reg.currency_table().ok_or_else(|| {
+                Refusal::Internal("money without a model holding currencies".to_owned())
+            })?);
         }
         let Some(table) = table.clone() else {
             continue;
@@ -118,23 +128,9 @@ pub fn fitted(model: &Model, at: u16) -> Option<&Field> {
     model.fields().get(usize::from(at))
 }
 
-/// The currency model's table and the column of its decimals.
-fn currency_table(reg: &Registry) -> Result<CurrencyTable, Refusal> {
-    reg.currency()
-        .and_then(|c| {
-            let model = reg.get(c.model)?;
-            let decimals = model.field(&c.decimals).and_then(Field::column)?.clone();
-            Some(CurrencyTable {
-                table: model.table.clone(),
-                decimals,
-            })
-        })
-        .ok_or_else(|| Refusal::Internal("money without a model holding currencies".to_owned()))
-}
-
 /// The currency model's decimals field when a write of `model` gives it a value outside 0 to
 /// `zn_sql::money::MAX_DECIMALS` among `columns` (`row` in the same order): `ZN-H872`, refused
-/// before any statement. `None` for any other model, column or value (a null is the required
+/// before the write statement. `None` for any other model, column or value (a null is the required
 /// check's).
 #[must_use]
 pub fn decimals_outside<'m>(
@@ -155,6 +151,17 @@ pub fn decimals_outside<'m>(
         }
         _ => None,
     }
+}
+
+/// Whether a compute's `depends` reach the money's `currency` field: the field itself or a path
+/// through it, so a write of the currency recomputes the value in the same transaction.
+#[must_use]
+pub fn follows_currency(depends: &[String], currency: &str) -> bool {
+    depends.iter().any(|d| {
+        d == currency
+            || d.strip_prefix(currency)
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
 }
 
 #[cfg(test)]

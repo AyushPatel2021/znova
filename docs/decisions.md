@@ -22633,6 +22633,18 @@ statement meters); none raises a route's budget.
   not touch them, reads answer them in full and hashes never round them (part 4). The step's file joins
   `zn_install::sync::SOURCES` and raises `SYNC_VERSION` (section 5 "Tenants already up to date"), so tenants
   already up to date run it too. The upgrade test (routine RO2) runs on the pull requests that touch manifests or migrations.
+  As built (MO2b, review of #912): the step runs on every data-half run of a tenant, not once. A tenant's sync record
+  keeps only the key's hash (`zn_tenant_sync.sync_sha256`), and a run deletes it before it moves the tenant, so
+  telling a tenant that already ran the step from one that did not needs a new column or table (a framework
+  migration), which a step due to be removed (#876) does not justify while no tenant holds real data. Its cost, per
+  data-half run, per tenant and per model holding money: one statement and three round trips per page of
+  `ZN_INSTALL_PAGE_ROWS` rows (the opening with its bounds, the page, the commit), each page reading and locking its
+  rows (`FOR NO KEY UPDATE`) for that page's transaction only; nothing for a registry without money. A data half runs
+  only when the tenant's sync key moves (a framework upgrade, a module or shipped-data change), so a steady
+  installation pays nothing. A busy row: its page waits the page lock wait (`ZN_INSTALL_PAGE_LOCK_MS`) and is tried
+  again like a recompute page; past the retries the tenant's data half stops for that run with `ZN-M080`, the pages
+  before it stay committed, the tenant gets no sync row, and the next run starts the step over and re-cuts nothing
+  twice. Removing the step (#876) ends both.
 
 **16. Section 12 concepts.** Apply: caching (catalogs per registry and language, bounded in bytes, single flight;
 the tenant locale and the user's language with the principal cache and its TTL; deliberately no currency cache: the
@@ -22853,10 +22865,15 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   cuts to the currency in one `Expr::Money` on the record's currency column (an inlined formula in its own) and
   gives a sum whose term reads money its `Sum.mix`, spending the nodes zn-sql charges, so `ZN-E271` and `ZN-S311`
   agree. Writes: `zn_engine::money::fits(registry, model, written, write)` answers the `Fit`s of a write of those
-  columns: every money column it writes, and on an update each non-computed money column whose currency column it
-  writes (the re-fit); `at` is the field's index, which `fitted` reads back into a refused write's pointer. It
-  refuses an update that names the currency model's decimals (`ZN-H873`, 409, any value, no statement), and
-  `decimals_outside` finds a write of decimals outside 0 to 18 (`ZN-H872`, 422, no statement). Every write path
+  columns: every money column it writes, and on an update each money column whose currency column it writes (the
+  re-fit), except a computed one whose `depends` reach that currency (`money::follows_currency`: a cut formula, a
+  `get` compute past `ZN-E473`), which the switch recomputes and writes through the fit; a formula without a cut
+  (`sum(lines.amount)`, `fee + fee`) is never recomputed by a switch, so it is re-fitted like a stored amount and
+  answers `ZN-H870` when it does not fit the new currency, never kept mixed (review of #912). `at` is the field's
+  index, which `fitted` reads back into a refused write's pointer. It refuses an update that names the currency
+  model's decimals (`ZN-H873`, 409, any value, before the write statement), and `decimals_outside` finds a write of
+  decimals outside 0 to 18 (`ZN-H872`, 422, before the write statement). `Registry::currency_table` is the one
+  writer of the currency table both the compiler's cut and the fits name. Every write path
   passes them: the record API's inserts, updates and write runs, an action's write set (through the same writer),
   a stored compute's result (`zn_logic::effects`), the install recompute and shipped data; framework tables hold
   no money and keep none. The server answers `ZN-S361` as `422 ZN-H870` at `/values/<field>`, `ZN-S362` as `409
@@ -22868,8 +22885,8 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   `422 ZN-H411`. Shipped data drops a shipment's decimals for an existing currency (`ZN-H877`, logged, counted as
   kept); a shipped amount that does not fit holds the tenant (`ZN-M090`), and an install recompute's too
   (`ZN-M160`). `zn check`: the interim refusal of a currency cut into money (`ZN-E471`) is gone, and a stored `get`
-  compute into money must depend on its currency (`ZN-E473` at `compute/depends`), since a currency switch re-fits
-  only non-computed amounts. The stored-values step is `zn_install::money::recut`, run after the recomputes of every
+  compute into money must depend on its currency (`ZN-E473` at `compute/depends`), since a currency switch
+  recomputes only what depends on it and would otherwise only re-fit the old amount. The stored-values step is `zn_install::money::recut`, run after the recomputes of every
   data-half run (`SOURCES` gains `money.rs`, `SYNC_VERSION` is raised to 3): per model with money, `RecutPage`s of
   `ZN_INSTALL_PAGE_ROWS` rows keyed by id, each its own transaction under the page lock wait, tried again like a
   recompute page; amounts with only zeros past their decimals are re-cut without a version change, the others
@@ -22902,6 +22919,14 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   round-trip budgets unchanged, refusals at 0 and 18 decimals, a null `d`, `NaN` and the infinities refused, two
   tenants with the same currency ids and different decimals, a sum of children's money into a `decimal` target
   over two currencies refused.
+- MO2c, a money formula's fixed scale (D1's deferred refusal): `ZN-E471` refuses `Known(k > 0)` into money, so a
+  money target's result scale is `Currency` or `Known(0)` as part 5 says; the spec examples' order `total` moves
+  from `.round(2)` to `.round("currency")` with its version raised, and every crate fixture and test reading it
+  (`crates/zn-engine/tests/findings.rs`, zn-server `tests/money.rs`'s computed amount) moves with it. It closes
+  the last formula that `zn check` admits into money but that fits one currency and fails another at run time
+  (today a write answers `ZN-H870` for it). A formula without a cut that keeps `Currency` or `Known(0)` stays
+  admitted, and a currency switch keeps re-fitting it (MO2b). Acceptance: the refusal at its pointer, the
+  examples built `--frozen` with their new dists, the vectors unchanged.
 - MO3, reads and aggregates: padding, the `currencies` map, aggregates grouped by currency, the call hash's money
   rendering, import and export of money. Acceptance: the answer's shape, one statement for three currencies, totals
   per currency.

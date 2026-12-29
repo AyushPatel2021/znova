@@ -340,10 +340,14 @@ fn an_actions_money_argument_is_fitted_to_its_currency_argument() -> Result {
 fn an_unreadable_currency_argument_answers_like_a_missing_one() -> Result {
     zn_sql::block_on(async {
         let s = shop_patched(1_000, DEPOSIT).await?;
-        s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'HID', 2)")
+        // Made while Alice can read it, so its id comes from her answer, then hidden from her.
+        s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'HIX', 2)")
+            .await?;
+        let hid = currency_id(&s, "HIX").await?;
+        s.owner("UPDATE base_currency SET code = 'HID' WHERE tenant_id = 1 AND code = 'HIX'")
             .await?;
         let id = one_order(&s, "D2", "10").await?;
-        let hidden = take_deposit(&s, id, &json!({"amount": "1.234", "currency": 2})).await?;
+        let hidden = take_deposit(&s, id, &json!({"amount": "1.234", "currency": hid})).await?;
         let missing = take_deposit(&s, id, &json!({"amount": "1.234", "currency": 999})).await?;
         assert_eq!(
             err(&hidden),
@@ -353,7 +357,7 @@ fn an_unreadable_currency_argument_answers_like_a_missing_one() -> Result {
         );
         assert_eq!(err(&hidden), err(&missing), "{} / {}", hidden.1, missing.1);
         // Refused before the amount is checked: the same answer whatever it holds.
-        let fits = take_deposit(&s, id, &json!({"amount": "1.23", "currency": 2})).await?;
+        let fits = take_deposit(&s, id, &json!({"amount": "1.23", "currency": hid})).await?;
         assert_eq!(err(&fits), err(&hidden), "{}", fits.1);
         assert_eq!(deposit(&s, id).await?, Json::Null);
         Ok(())
@@ -424,4 +428,60 @@ async fn terms(s: &Server, id: i64) -> Result<Json> {
     let (status, body) = s.get(ACME, ALICE, "sales:order", id).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     Ok(body["record"]["terms"].clone())
+}
+
+/// The id of the currency `code` as Alice reads it through the record API (never a guess at the
+/// sequence).
+async fn currency_id(s: &Server, code: &str) -> Result<i64> {
+    let body = json!({"filter": ["code", "=", code], "fields": ["code"]});
+    let (status, found) = s
+        .post(ACME, ALICE, "base:currency", "search", &body)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    found["records"][0]["id"]
+        .as_i64()
+        .ok_or_else(|| format!("no currency {code}: {found}").into())
+}
+
+#[test]
+fn a_currency_switch_refits_a_formula_total_without_a_cut() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(1_000, DEPOSIT).await?;
+        s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'JPY', 0)")
+            .await?;
+        let jpy = currency_id(&s, "JPY").await?;
+        // The order's total is the sum of its lines rounded to two digits, no cut to the currency:
+        // nothing recomputes it on a switch, so the switch re-fits it as stored.
+        let switch = async |number: &str, price: &str| -> Result<(StatusCode, Json, i64)> {
+            let id = one_order(&s, number, price).await?;
+            let (status, body) = s.get(ACME, ALICE, "sales:order", id).await?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let version = body["record"]["version"].as_i64().ok_or("no version")?;
+            let patch = json!({"version": version, "values": {"currency": jpy}});
+            let (status, body) = s.patch(ACME, ALICE, "sales:order", id, &patch).await?;
+            Ok((status, body, id))
+        };
+        // A whole total fits the yen and follows it down to no decimals.
+        let (status, body, _) = switch("S1", "17").await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["record"]["total"], json!("17"), "{body}");
+        assert_eq!(body["record"]["currency"], json!(jpy), "{body}");
+        // Cents never fit it: refused at the total, though the request named only the currency,
+        // and the order keeps its currency and its total.
+        let (status, body, id) = switch("S2", "10.5").await?;
+        assert_eq!(
+            err(&(status, body.clone())),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ZN-H870",
+                Some("/values/total")
+            ),
+            "{body}"
+        );
+        let (status, kept) = s.get(ACME, ALICE, "sales:order", id).await?;
+        assert_eq!(status, StatusCode::OK, "{kept}");
+        assert_eq!(kept["record"]["total"], json!("10.50"), "{kept}");
+        assert_eq!(kept["record"]["currency"], json!(CURRENCY), "{kept}");
+        Ok(())
+    })?
 }

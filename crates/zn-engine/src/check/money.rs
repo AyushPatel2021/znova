@@ -442,9 +442,10 @@ pub(crate) fn is_tag(tag: &str) -> bool {
 // ── A computed money field follows its currency (ZN-E473, O5) ──
 
 /// `ZN-E473` for a stored money field a logic function computes whose `depends` do not reach its
-/// currency (the reference itself, or a path through it): a currency switch re-fits only the money
-/// nobody computes (decisions 7.20 part 4), so such a field must be recomputed, and written through
-/// the fit, in the switch's transaction. Formula computes derive their `depends` (`ZN-E230`).
+/// currency (the reference itself, or a path through it): a currency switch recomputes only what
+/// depends on it, and would only re-fit the old amount of such a field (decisions 7.20 part 4), so
+/// it must be recomputed, and written through the fit, in the switch's transaction. Formula
+/// computes derive their `depends` (`ZN-E230`); one without a cut is re-fitted on a switch.
 fn computed_money(reg: &Registry, findings: &mut Vec<Finding>) {
     for model in reg.models() {
         for field in model.fields() {
@@ -455,12 +456,7 @@ fn computed_money(reg: &Registry, findings: &mut Vec<Finding>) {
             if !compute.store || compute.formula.is_some() {
                 continue;
             }
-            let reaches = compute.depends.iter().any(|d| {
-                d == currency
-                    || d.strip_prefix(currency.as_str())
-                        .is_some_and(|rest| rest.starts_with('.'))
-            });
-            if reaches {
+            if crate::money::follows_currency(&compute.depends, currency) {
                 continue;
             }
             findings.push(

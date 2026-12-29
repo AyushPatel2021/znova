@@ -9,8 +9,11 @@
 //! - Each page is its own transaction under the page lock wait, tried again after a lost deadlock or
 //!   a busy row like a recompute page. A step that stopped part way starts over on the next run:
 //!   the pages it re-cut already fit, so they are read again and change nothing.
-//! - It runs on every data-half run of a tenant (the sync key decides when), until a follow-up
-//!   removes it once every installation has run it: no tenant writes money that does not fit now.
+//! - It runs on every data-half run of a tenant (the sync key decides when), not once: the sync
+//!   record keeps only the key's hash, so running it once would need a framework migration (7.20
+//!   part 15). A busy row past the page's retries stops the tenant's data half for that run
+//!   (`ZN-M080`); the next run starts the step over. A follow-up (#876) removes it once every
+//!   installation has run it: no tenant writes money that does not fit now.
 
 use std::num::NonZeroU32;
 use std::time::Duration;
