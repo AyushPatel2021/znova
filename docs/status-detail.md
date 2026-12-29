@@ -1057,10 +1057,11 @@ a finished item moves to `docs/status-history.md`.
       `ZN-E260`-`ZN-E269` (search and embeddings never name a sensitive field).
     - Encryption: a seal key per tenant and a lookup key per tenant and field in `zn_field_key`, wrapped by 7.6's
       master key; AES-256-GCM-SIV bound to tenant, model, record, field and key version (how the seal gets the record id
-      goes to the owner: PV1a's id blocks are superseded by decisions 7.1, owner, 2026-12-29); HMAC-SHA256 cut to 16 bytes for lookups on string, email, phone and url only; a bounded cache
-      of keys with a time limit, never of values; seal rotation by paged compare-and-set; both hash columns made with
-      the field, so a lookup rotation is driven by key rows through the cache, with no DDL; a field made sensitive
-      takes two releases and drops its plain column hard after a verified seal step.
+      goes to the owner: PV1a's id blocks are superseded by decisions 7.1, owner, 2026-12-29); HMAC-SHA256 cut to 16
+      bytes for lookups on string, email, phone and url only; a bounded cache of keys with a time limit, never of
+      values; seal rotation by paged compare-and-set; both hash columns made with the field, so a lookup rotation is
+      driven by key rows through the cache, with no DDL; a field made sensitive takes two releases and drops its plain
+      column hard after a verified seal step.
     - Every copy stores a sensitive value sealed or leaves it out (`zn_privacy::REACH` flags, a canary test).
     - Erasure: asked for under the `privacy.erase` right (account-wide administrators only), `ai: never`, checked
       again at the apply's start, then run to its end as the framework; plan pages through the
@@ -1082,9 +1083,9 @@ a finished item moves to `docs/status-history.md`.
       shapes in `crates/zn-engine/tests/privacy_graph.rs`), the analytics projection without sensitive fields,
       retention periods up to 1,000,000 days. After the re-review: a cycle of cascades is one node of the delete
       order, so a model it deletes with waits for the whole cycle.
-    - Build: PV0 the manifest contract; PV1a (id blocks) is superseded by decisions 7.1 (owner, 2026-12-29); PV1 field encryption (strongest model's
-      review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and
-      the operations guide. The AI mask lands with the AI path.
+    - Build: PV0 the manifest contract; PV1a (id blocks) is superseded by decisions 7.1 (owner, 2026-12-29); PV1 field
+      encryption (strongest model's review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4
+      retention; PV5 backups and the operations guide. The AI mask lands with the AI path.
 
 ## Next 35: Discussion capabilities and mail
 

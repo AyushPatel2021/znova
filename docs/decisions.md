@@ -6173,9 +6173,8 @@ measured unless marked as a guess.
   each starting from inspiration the owner provides.
 - **Clean views:** `.vue` single files; a large script or style moves to a sibling file. No `style=""`
   attributes, no `on*` attributes, no `v-html`; no `.tsx/.jsx/.svelte` (CLAUDE.md rule 3, guard).
-- **Module authoring** (owner, 2026-11-25; built with modules/base and spec/examples moved; the SDK
-  still builds `defineModel` + `logic/` for modules not moved yet; the old `defineModel` path is retired and the
-  `logic/` folder build stays, "The `defineModel` path is retired" below):
+- **Module authoring** (owner, 2026-11-25; built with modules/base and spec/examples moved; the old `defineModel`
+  path is retired and the `logic/` folder build stays, "The `defineModel` path is retired" below):
   - One file per model: `model("<module>:<entity>", { label, help, fields, computes, checks, suggest,
     actions })`, fields on top, behaviour below in named sections; `extend("<module>:<entity>", {...})`
     from other modules (an override receives the original as `base`; a named logic or caller check can be switched off; a database
