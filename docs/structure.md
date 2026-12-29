@@ -1576,7 +1576,11 @@ after the sweep period times 2^n, n the
 revivals so far; past it the row stays
 dead for `zn jobs requeue`, counted as
 zn_cascade_requeued_total{reason=
-"abandoned"}; out of range ZN-H530);
+"abandoned"}; out of range ZN-H530, and
+ZN-H530 too when the last backoff, the
+period times 2^(cap-1), is not below
+ZN_JOBS_KEEP_DEAD_H: at its 24 h minimum
+the cap is at most 5);
 reads, decisions 3 "No data caps":
 ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
 ZN_RELATED_PAGE_MAX 1000,

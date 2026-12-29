@@ -160,6 +160,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_sweep_period_is_the_gap_between_two_firings_of_its_cron() {
+        let cron = Cron::parse(SWEEP_CRON).unwrap_or_else(|e| panic!("{e}"));
+        let first = cron.next_after(0).unwrap_or_else(|| panic!("it fires"));
+        let second = cron
+            .next_after(first)
+            .unwrap_or_else(|| panic!("it fires again"));
+        let gap = u64::try_from(second - first).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(std::time::Duration::from_secs(gap), SWEEP_PERIOD);
+    }
+
+    #[test]
     fn the_migration_and_the_sweep_schedule_build() {
         let role = zn_sql::Ident::new("zn_app")
             .ok()

@@ -866,9 +866,10 @@ pub(crate) const ENDED: [&str; 2] = ["refused", "done"];
 pub const REVIVALS: u32 = 3;
 
 /// The largest `ZN_CASCADE_REVIVALS` (rule 18): the backoff before the tenth revival is the sweep
-/// period times 2^9, 512 hours (about 21 days) at an hourly sweep, so the revivals of one queue job
-/// span about six weeks, past the default dead retention (`ZN_JOBS_KEEP_DEAD_H`, 30 days), which
-/// purges the row first.
+/// period times 2^9, 512 hours (about 21 days) at an hourly sweep. The server also refuses a cap
+/// whose last backoff, the period times 2^(cap - 1), is at least the dead retention
+/// (`ZN_JOBS_KEEP_DEAD_H`, `ZN-H530`), so the purge never deletes a row before its last revival:
+/// at the shortest retention (24 h) the cap is at most 5, at the default (30 days) at most 10.
 pub const MAX_REVIVALS: u32 = 10;
 
 /// How the revisit revives ended jobs' dead queue jobs ([`Tx::cascade_revisit`]).

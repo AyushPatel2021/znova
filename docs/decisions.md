@@ -1372,7 +1372,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       abandoned. A revival is bounded with a backoff (rv948, rule 18): one revived `n` times (the payload's
       `revivals`, counted by `eq`; no cursor or column change, no migration) is revived again only once it has
       been dead for the sweep's period (`zn_jobs::SWEEP_PERIOD`, an hour) times 2^n, and at most
-      `ZN_CASCADE_REVIVALS` times (3, 0 to 10, else `ZN-H530`); past the cap it stays dead with `"abandoned":
+      `ZN_CASCADE_REVIVALS` times (3, 0 to 10, else `ZN-H530`; also `ZN-H530` at start when the last backoff,
+      the period times 2^(cap - 1), is not below `ZN_JOBS_KEEP_DEAD_H`, since the purge would delete the row
+      before that revival: at the 24 h minimum retention the cap is at most 5); past the cap it stays dead with `"abandoned":
       true`, counted once (`zn_cascade_requeued_total{reason="abandoned"}`), and ages out with the dead
       retention like any dead row. The operator's path is the existing `zn jobs requeue --id N` (or `--kind
       zn.cascade.delete`), which needs no change; the sweep never revives that row again. The revivals never

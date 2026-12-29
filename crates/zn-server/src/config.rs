@@ -699,6 +699,7 @@ impl Config {
         };
         config.relax_fits()?;
         config.blocking_fits()?;
+        revivals_fit(&config)?;
         aggregate_fits(&config).map(|()| config)
     }
 
@@ -2816,6 +2817,30 @@ fn cascade_revivals(get: &impl Fn(&str) -> Option<String>) -> Result<u32, Config
     )
     .map_err(|e| err(e.var, format!("ZN-H530: {}", e.reason)))?;
     u32::try_from(n).map_err(|_| err("ZN_CASCADE_REVIVALS", "ZN-H530: too large"))
+}
+
+/// `ZN-H530` when the backoff before the last revival (the sweep's period times 2^(cap - 1)) is at
+/// least the dead retention (`ZN_JOBS_KEEP_DEAD_H`): the purge would delete the row before that
+/// revival could come. A cap of 0 revives nothing and always fits.
+fn revivals_fit(config: &Config) -> Result<(), ConfigError> {
+    let Some(last) = config.cascade_revivals.checked_sub(1) else {
+        return Ok(());
+    };
+    let backoff = zn_jobs::SWEEP_PERIOD.saturating_mul(1u32 << last);
+    let keep = config.jobs_sweep.keep_dead;
+    if backoff < keep {
+        return Ok(());
+    }
+    Err(err(
+        "ZN_CASCADE_REVIVALS",
+        format!(
+            "ZN-H530: {} revivals wait {} h before the last one, not less than ZN_JOBS_KEEP_DEAD_H \
+             ({} h): the purge would delete the dead row first",
+            config.cascade_revivals,
+            backoff.as_secs() / 3600,
+            keep.as_secs() / 3600
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -6039,5 +6064,31 @@ mod tests {
                 "{value}: {refused:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_revivals_must_come_before_the_dead_retention_purges_the_row() {
+        let fits = |revivals: &str, keep: &str| {
+            with(&[
+                ("ZN_CASCADE_REVIVALS", revivals),
+                ("ZN_JOBS_KEEP_DEAD_H", keep),
+            ])
+            .map(|c| c.cascade_revivals)
+            .map_err(|e| e.to_string())
+        };
+        // Six revivals wait 32 h before the last: just under a retention of 33 h fits, at 32 h not.
+        assert_eq!(fits("6", "33"), Ok(6));
+        let at = fits("6", "32");
+        assert!(
+            at.as_ref()
+                .is_err_and(|e| e.starts_with("ZN-H430: ZN_CASCADE_REVIVALS: ZN-H530: 6 revivals")),
+            "{at:?}"
+        );
+        // At the shortest retention (24 h) five fit (16 h) and six do not; none always fits.
+        assert_eq!(fits("5", "24"), Ok(5));
+        assert!(fits("6", "24").is_err());
+        assert_eq!(fits("0", "24"), Ok(0));
+        // The defaults fit: three revivals (4 h) inside 30 days.
+        assert_eq!(with(&[]).map(|c| c.cascade_revivals), Ok(3));
     }
 }
