@@ -379,7 +379,8 @@ fn conditions(f: &Filter, at: &str, negated: bool, found: &mut dyn FnMut(String,
         Filter::Cond(c) if !negated && !matches!(c.op, Op::Ne | Op::NotIn) => {
             found(format!("{at}/0"), &c.path, c.op);
         }
-        Filter::Cond(_) => {}
+        // A window's index is its own kind, planned with its compile (#603 PR 1): none yet.
+        Filter::Cond(_) | Filter::Window(_) => {}
     }
 }
 

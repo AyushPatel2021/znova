@@ -475,6 +475,14 @@ impl Constraint {
                         out.push(&c.path);
                     }
                 }
+                // A window reads its start and its end (#603).
+                Filter::Window(w) => {
+                    for path in std::iter::once(&w.start).chain(&w.end) {
+                        if !out.contains(&path.as_str()) {
+                            out.push(path);
+                        }
+                    }
+                }
             }
         }
         out

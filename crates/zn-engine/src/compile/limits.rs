@@ -99,5 +99,7 @@ fn walk(filter: &Filter, at: &str, count: &mut Count) {
                 }
             }
         }
+        // One node, holding no list: its four parts are strings the body limit bounds.
+        Filter::Window(_) => {}
     }
 }

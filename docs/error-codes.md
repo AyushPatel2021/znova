@@ -313,6 +313,9 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-F214` | Caller filter has too many groups and conditions | Simplify the filter |
 | `ZN-F215` | Caller filter list, or all its lists, hold too many values | Split the request |
 | `ZN-F216` | Declared filter names a field of a module not in `depends` | Add that module to `depends` |
+| `ZN-F217` | A caller's window filter (`{"window": {"start", "end"?, "from", "to"}}`, decisions 4.2 part 3, #603) at its `/window` pointer: not compiled yet, refused until #603 PR 1 compiles it (then: a start or end that is not a stored date or datetime of the model itself, a start and end of different kinds, or an end equal to the start). The SDK's `window()` refuses a dotted path or an end equal to the start with the same code. The refusal names no field. | Compare the fields with conditions (`<`, `>=`) until then |
+| `ZN-F218` | Reserved: a window whose `from` is not before its `to` (#603 PR 1). | (not emitted yet) |
+| `ZN-F219` | A window filter in a declared filter, by `zn check` and the SDK at its `/window` pointer: a record rule, a check constraint, a caller check, an action's `when`, an `immutable_when` or a schedule's filter. A window is a screen's read only. | Compare the fields with conditions (`<`, `>=`) |
 | `ZN-F230` | An upload while no file store is configured (`ZN_FILES_STORE` unset; 503) | Set `ZN_FILES_STORE`, `ZN_FILES_DIR` and `ZN_FILES_SPOOL_DIR` |
 | `ZN-F231` | An upload larger than its limit, the field's `maxBytes` or `ZN_FILES_MAX_BYTES`, whichever is smaller, by its declared `Content-Length` or as it arrives (413, the limit named) | Send a smaller file, or raise the setting or the field's limit |
 | `ZN-F232` | The type found in the bytes is not one the field's `mime` allows (415, the type named) | Upload a file of an allowed type |

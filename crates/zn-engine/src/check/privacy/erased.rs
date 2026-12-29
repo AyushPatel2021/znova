@@ -111,6 +111,10 @@ fn paths<'a>(filter: &'a Filter, out: &mut Vec<&'a str>) {
         }
         Filter::Not(inner) => paths(inner, out),
         Filter::Cond(c) => out.push(c.path.as_str()),
+        Filter::Window(w) => {
+            out.push(w.start.as_str());
+            out.extend(w.end.as_deref());
+        }
     }
 }
 
@@ -182,6 +186,8 @@ impl Checks<'_, '_> {
                 Some(f) => condition(f, leaves(f), c),
                 None => Holds::Maybe,
             },
+            // Its bounds are strings the compiler reads (#603 PR 1): not decided here.
+            Filter::Window(_) => Holds::Maybe,
         }
     }
 }
