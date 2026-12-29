@@ -12771,10 +12771,12 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   distinct across tenants, so the sequences stay free to change later; revisit with cells.
 - **Record ids are the framework's** (owner, 2026-12-29). Every table has one `id` that grows by one per record,
   one counter per table shared by all tenants (nothing per server or per cell, no blocks). No path writes it
-  (create, write, import, bulk edit, API body): a body that sends one is refused (`ZN-H408`), and an id is never
-  reused. Document numbers are separate per-tenant sequences (7.17) and never match the id. Where cells (section 3
-  "Cells and id ranges", planned) or the planned id blocks (7.11 PV1a) need something else, the owner is asked first,
-  with measurements.
+  (create, write, import, bulk edit, API body): a body that sends one is refused (`ZN-H408`, a system column, on
+  create, `PATCH` and nested children; `ZN-H423` in write sets), and an id is never reused. Any later bulk, import
+  or MCP write path goes through the same check (`changes::read_at`, the write-set ops); the missing tests are
+  #917. Document numbers are separate per-tenant sequences (7.17) and never match the id. Where cells (section 3
+  "Cells and id ranges", planned) or the planned id blocks (7.11 PV1a) need something else, the owner is asked
+  first, with measurements.
 - **The control connection runs as the control role alone** (review 2026-12-19): a start, and every CLI
   command that opens the control connection, refuses `ZN_CONTROL_DATABASE_URL` unless it runs as
   `ZN_CONTROL_ROLE` itself, logged in as it, neither superuser nor `BYPASSRLS`, owning nothing and a member of
