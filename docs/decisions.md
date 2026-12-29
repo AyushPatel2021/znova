@@ -7626,6 +7626,36 @@ lists what the backend has and what is missing, each piece to get its own issue.
     Rejected: a flat page of (column, lane) pairs in key order, which is part 3's read unchanged but lays lanes out
     one after the other, so a lane with many columns hides every lane below it and no head has a count; and lanes
     each with their own column page, whose columns no longer line up.
+- **The window filter: its contract** (VK4 PR 0, #603; lead, 2026-12-27). The timeline's and calendar's window is a
+  filter node of its own, `{"window": {"start": path, "end"?: path, "from": string, "to": string}}`: the records
+  whose span from `start` to `end` (the moment `start` when `end` is left out) meets the half-open range `[from,
+  to)`. It is one node under the filter size limit (`ZN-F214`), takes no list value and needs no new setting; the
+  body limit bounds its strings. As built in PR 0, nothing compiles yet:
+  - The node (`zn_engine::filter::Window`, boxed so `Filter` keeps its size), its schema (`$defs.window`, the last
+    `oneOf` item of `spec/filter-ast.schema.json` and its SDK copy) and vectors. A missing or unknown key, a part
+    that is not a string and a malformed path are the parser's `ZN-F200` at the part's pointer (L3).
+  - A window in a declared filter (a record rule, a check, a caller check, an action's `when`, `immutable_when`
+    or a schedule's filter; a view's default filter once one exists) is `ZN-F219` at its pointer plus `/window`,
+    from `zn check` and from the SDK (`declaredAst`). A schedule's filter compiles under the roles reader, so its
+    check maps the refusal to `ZN-F219` itself: one finding per site. The manifest schema is untouched (L1): it
+    takes the filter schema by `$ref`, so a manifest window is schema-valid and refused by the check and the SDK,
+    with no second contract and no dist moved.
+  - Every window a caller sends answers `ZN-F217` at its pointer until PR 1 compiles it (L2, as `ZN-E518` did
+    before its feature): the refusal names no field, so an unreadable start answers like an unknown one, and an
+    unreadable model still answers as missing (`ZN-H405`) first. PR 1 lifts it and raises `ZN-F217` for a start or
+    end that is not a stored date or datetime of the model itself, kinds that differ and an end equal to its
+    start, and `ZN-F218` (reserved now) for a `from` not before its `to`. The SDK's `window()` refuses a dotted
+    path and an end equal to its start (`ZN-F217`) now.
+  - The walkers read a window's `start` and `end`: caller dependencies, caller checks (no person key), the
+    sealed-field check (a sensitive start or end is refused like a condition on it), the erasure check (holds:
+    maybe), the SDK's paths and disabled references; the schedule company check and the declared paths see none.
+  - The index name and the install state (L4): `ObjectKind::WindowIndex`, `<table>__[<group>__]<start>__<end>__wx`
+    (5 *Names*), and `PathColumnName.span` (`{end, unit: seconds | days}`, the column being the start), left out
+    when absent so an older state reads and writes byte for byte the same. PR 0 reads a span back as `ZN-M079`;
+    PR 1 adds the span class, its renderer and planner arms.
+  - Reason: the contract lands alone first because `Filter` gains a variant every builder's match meets; the
+    refusals keep each path's answer stable until the compile lands. Zero statements (rule 17; `roundtrips.rs`
+    untouched).
 
 **4. Calendar.**
 
@@ -9523,7 +9553,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     digit: two different keys never share a name, a field named `desc` included. A name too long is
     cut and ends in a 32-bit hash of the whole name (`zn_engine::physical`); a cut name that meets
     another's after hashing is refused like any name another relation holds (`ZN-M007`), never
-    silently shared.
+    silently shared. A window filter's index (4.2 part 3, #603, built in PR 1) is
+    `<table>__[<group>__]<start>__<end>__wx` (`ObjectKind::WindowIndex`): the timeline's grouping
+    column when it has one, then the span's start and end.
   - *Direction*: the compiler orders every term `NULLS LAST` and ends with `id`, ascending unless
     every term is descending, so a descending term reads `column DESC NULLS LAST`. No ascending index
     serves that (a backward scan gives `NULLS FIRST`, which is a top-N sort of every row), not the

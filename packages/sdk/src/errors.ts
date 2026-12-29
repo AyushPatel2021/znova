@@ -128,6 +128,10 @@ export const CODES = {
   ctxCompanies: "ZN-M174",
   /** A formula cuts to the currency, but its money field's currency reference does not reach the model that declares the currency capability among the module and its dependencies (decisions 7.20 part 5). */
   currencyRef: "ZN-E473",
+  /** A window names a dotted path or the same field as its start and end, or reaches the engine before it compiles one (#603 PR 1). */
+  window: "ZN-F217",
+  /** A window inside a declared filter: a record rule, a check, an `immutable_when` or a schedule's filter (a window belongs to a screen's read). */
+  windowDeclared: "ZN-F219",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];

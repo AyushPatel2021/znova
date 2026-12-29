@@ -8,7 +8,7 @@
 
 import { CODES, DefinitionError, requireModelId, requireSnake, requireText } from "./errors.ts";
 import { type FieldDef, isSystemColumnName, requireEndAtSystemColumn, SYSTEM_COLUMN_NAMES, type SystemColumnName } from "./fields.ts";
-import type { FieldPath, Filter, FilterJson } from "./filter.ts";
+import { declaredAst, type FieldPath, type Filter, type FilterJson } from "./filter.ts";
 import { type Action, type PrincipalOptions, principalJson } from "./logic.ts";
 import type { ConstraintJson, FieldTypeJson, RetentionJson } from "./manifest.ts";
 import { isCondition } from "./condition.ts";
@@ -224,7 +224,7 @@ export function check<F extends Fields>(name: string, filter: NoInfer<Filter<F>>
       "a check constraint may use fields of the same record only; enforce cross-record rules in logic",
     );
   }
-  return { json: { kind: "check", name, filter: filter.ast, message } };
+  return { json: { kind: "check", name, filter: declaredAst(filter, `check constraint ${name}`), message } };
 }
 
 function checkFields(model: string, fields: Fields, owned: boolean): void {
@@ -251,6 +251,7 @@ function checkFields(model: string, fields: Fields, owned: boolean): void {
 /** Every field path a filter names. */
 function paths(ast: FilterJson): string[] {
   if (Array.isArray(ast)) return [(ast as readonly [string, ...unknown[]])[0]];
+  if ("window" in ast) return ast.window.end === undefined ? [ast.window.start] : [ast.window.start, ast.window.end];
   const group = ast as { readonly and?: readonly FilterJson[]; readonly or?: readonly FilterJson[]; readonly not?: FilterJson };
   if (group.not !== undefined) return paths(group.not);
   return (group.and ?? group.or ?? []).flatMap(paths);

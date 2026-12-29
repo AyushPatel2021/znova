@@ -43,7 +43,17 @@ test("every valid filter vector matches filter-ast.schema.json", () => {
   for (const filter of vectors.valid) {
     assert.deepEqual(schemas.validate("filter-ast.schema.json", filter), [], JSON.stringify(filter));
   }
-  for (const filter of [{ xor: [] }, ["a", "~", 1], ["a", "=", { $ctx: "root" }], ["a", "="], "a = 1", ["a..b", "=", 1]]) {
+  const span = { start: "due_on", from: "2026-01-01", to: "2026-02-01" };
+  const windows = [
+    { window: { start: "due_on", from: "2026-01-01" } },
+    { window: { ...span, step: "1d" } },
+    { window: { ...span, start: "a..b" } },
+    { window: { ...span, end: "" } },
+    { window: { ...span, from: 20260101 } },
+    { window: span, and: [] },
+    { window: "due_on" },
+  ];
+  for (const filter of [{ xor: [] }, ["a", "~", 1], ["a", "=", { $ctx: "root" }], ["a", "="], "a = 1", ["a..b", "=", 1], ...windows]) {
     assert.notEqual(schemas.validate("filter-ast.schema.json", filter).length, 0, JSON.stringify(filter));
   }
 });
