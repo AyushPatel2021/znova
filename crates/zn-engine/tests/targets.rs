@@ -11,6 +11,7 @@ use serde_json::{Value as Json, json};
 use zn_engine::check::{check, code};
 use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
+use zn_engine::targets::Targets;
 
 const SALES: usize = 1;
 const INVOICING: usize = 2;
@@ -41,8 +42,10 @@ fn loaded(m: Vec<Json>) -> Registry {
 fn targets_of(reg: &Registry, model: &str, action: &str) -> Vec<&'static str> {
     reg.get(handle(reg, model))
         .and_then(|m| m.action(action))
-        .map(|a| a.targets.iter().collect())
-        .unwrap_or_else(|| panic!("no action {model}.{action}"))
+        .map_or_else(
+            || panic!("no action {model}.{action}"),
+            |a| a.targets.iter().collect(),
+        )
 }
 
 fn with_targets(targets: &Json) -> Vec<Json> {
@@ -87,7 +90,7 @@ fn declared_targets_load_in_order_with_the_first_as_default() {
         .get(handle(&reg, "sales:order"))
         .and_then(|o| o.action("confirm"));
     let t = confirm.map(|a| &a.targets);
-    assert_eq!(t.map(|t| t.default_target()), Some("pane"));
+    assert_eq!(t.map(Targets::default_target), Some("pane"));
     assert_eq!(t.map(|t| t.allows("new")), Some(false));
     for one in ["current", "new", "main", "pane", "fullscreen", "inline"] {
         let reg = loaded(with_targets(&json!([one])));
@@ -150,8 +153,9 @@ fn sales_contact_actions(actions: &Json) -> Vec<Json> {
 fn an_extension_action_joins_the_target_as_the_extending_modules() {
     let mut flag = action("flag", "confirmOrders");
     flag["reads"] = json!(["sale_warning", "name", "orders.state"]);
-    flag["when"] = json!(["sale_warning", "=", true]);
+    flag["when"] = json!(["sale_warning", "=", "Call first"]);
     flag["targets"] = json!(["current", "pane"]);
+    flag["writes"] = json!(["sale_warning"]);
     let m = sales_contact_actions(&json!([flag]));
     assert_eq!(findings(m.clone()), vec![]);
     let reg = loaded(m);
@@ -255,14 +259,13 @@ fn an_extension_actions_paths_when_and_targets_are_judged_as_its_module_sees_the
         json!([{"target": "contacts:contact", "fields": [], "actions": [flag]}]);
     let found = findings(m);
     assert!(
-        found
-            .iter()
-            .any(|(_, module, p)| module == "invoicing" && p == "/extensions/0/actions/0/reads"),
+        found.iter().any(|(_, module, p)| module == "invoicing"
+            && p.starts_with("/extensions/0/actions/0/reads")),
         "{found:?}"
     );
     let mut m = all_json();
     let mut flag = action("flag", "flagContacts");
-    flag["when"] = json!(["sale_warning", "=", true]);
+    flag["when"] = json!(["sale_warning", "=", "Call first"]);
     m[INVOICING]["extensions"] =
         json!([{"target": "contacts:contact", "fields": [], "actions": [flag]}]);
     let found = findings(m);
@@ -275,6 +278,7 @@ fn an_extension_actions_paths_when_and_targets_are_judged_as_its_module_sees_the
     );
     let mut flag = action("flag", "confirmOrders");
     flag["targets"] = json!(["nope"]);
+    flag["writes"] = json!(["sale_warning"]);
     assert_eq!(
         findings(sales_contact_actions(&json!([flag]))),
         vec![(

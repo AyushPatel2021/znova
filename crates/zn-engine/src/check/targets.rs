@@ -95,7 +95,7 @@ mod tests {
     fn each_target_alone_passes() {
         for t in TARGETS {
             let (set, findings) = judge(Some(&[t.name]));
-            assert!(findings.is_empty(), "{}: {findings:?}", t.name);
+            assert_eq!(findings, Vec::new(), "{}", t.name);
             assert_eq!(set, [t.name]);
         }
     }
@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn left_out_is_current() {
         let (set, findings) = judge(None);
-        assert!(findings.is_empty());
+        assert_eq!(findings, Vec::new());
         assert_eq!(set, ["current"]);
     }
 
@@ -112,7 +112,7 @@ mod tests {
         let mut findings = Vec::new();
         let names = ["current".to_owned(), "pane".to_owned()];
         let t = declared("sales", Some(&names), "/x", &mut findings);
-        assert!(findings.is_empty());
+        assert_eq!(findings, Vec::new());
         assert_eq!(t.default_target(), "current");
         assert!(t.allows("current") && t.allows("pane"));
         for other in ["new", "main", "fullscreen", "inline"] {
