@@ -10,7 +10,9 @@ import { test } from "node:test";
 import { resultScale } from "../src/arithmetic.ts";
 import { CURRENCY_SCALE, hasCurrencyCut, type ManifestFormulaJson, recordFormula } from "../src/formula.ts";
 import { currencyOf, glue, visibleFields, withCurrencyDepends } from "../src/glue.ts";
-import { defineModel, f, unique } from "../src/index.ts";
+import { f } from "../src/index.ts";
+import { chainDef, type FieldChain } from "../src/chain.ts";
+import { defineModel, unique } from "../src/model.ts";
 import type { ManifestJson } from "../src/manifest.ts";
 import type { Batch } from "../src/logic-types.ts";
 import * as decimal from "../src/decimal.ts";
@@ -122,12 +124,14 @@ test("a module's source language is a tag other than en", () => {
   }
 });
 
+// `defineModel` and `unique`, internal since #400, are what `model()` builds on; they take manifest fields.
+const field = (chain: FieldChain): ReturnType<typeof chainDef> => chainDef("base:user", "field", chain);
 const userFields = {
-  login: f.email({ help: "Login", pii: true, required: true }),
-  active: f.bool({ help: "Active" }),
-  roles: f.refMany({ help: "Roles", target: "base:role" }),
-  company: f.ref({ help: "Company", target: "base:company" }),
-  companies: f.refMany({ help: "Companies", target: "base:company" }),
+  login: field(f.email("Login").help("Login").pii(true).required()),
+  active: field(f.bool("Active").help("Active")),
+  roles: field(f.refMany("base:role", "Roles").help("Roles")),
+  company: field(f.ref("base:company", "Company").help("Company")),
+  companies: field(f.refMany("base:company", "Companies").help("Companies")),
 };
 const principal = { login: "login", active: "active", roles: "roles.key", company: "company", companies: "companies" } as const;
 

@@ -1,12 +1,8 @@
-// Logic in definitions: actions, logic constraints and the principal declaration, given to `defineModel`
-// in its third argument. The functions they name are exported by the module's logic files
-// (`logic/*.ts`), which the build bundles (`bundle.ts`) and checks against every name used here.
-//
-//   defineModel("sales:order", { ... }, {
-//     constraints: [logic("within_credit", { function: "withinCredit", depends: ["total", "customer.credit_limit"] }, "...")],
-//     actions: [action({ name: "cancel", label, help, function: "cancelOrders", ai: "confirm", records: "many",
-//                         params: { reason: f.text({ help: "Why the orders are cancelled", pii: false }) } })],
-//   });
+// Logic in definitions: actions, logic constraints and the principal declaration, which `model()` (`define.ts`)
+// builds from its `actions`, `checks` and `principal` sections and gives to `defineModel` in its third argument.
+// Not part of the SDK's public entry since the lower-level forms were retired (#400, owner 2026-12-29). The
+// functions they name are exported by the module's model files, or its logic files (`logic/*.ts`), which the
+// build bundles (`bundle.ts`) and checks against every name used here.
 
 import { sentence } from "./emit.ts";
 import { CODES, DefinitionError, requireFunction, requireModelId, requireSnake, requireText } from "./errors.ts";
@@ -35,7 +31,7 @@ export interface ActionDef<F extends Fields> {
   /** Field paths loaded into the batch besides `id`. */
   readonly reads?: readonly Path<F>[];
   /**
-   * Arguments the caller gives, built with the field builders (`reason: f.text({ help, pii })`), in
+   * Arguments the caller gives, built with the field chains (`reason: f.text("Reason")`), in
    * display order. The host checks them like field values and passes them as `params.args`; `ai:
    * confirm` shows them. Not secret, readonly, indexed or computed, and no file, refMany or children.
    */
@@ -52,7 +48,6 @@ const RECORDS_MODES: readonly RecordsMode[] = ["one", "many", "none"];
 
 /**
  * An operation users, and AI as the user, run on records of the model.
- * @deprecated The lower-level form, kept for modules not moved to sections yet (decisions 4 "The SDK's public entry"): write an `actions` entry of `model()`.
  */
 export function action<F extends Fields>(def: NoInfer<ActionDef<F>>): Action<F> {
   requireSnake("action name", def.name);
@@ -93,7 +88,6 @@ export function action<F extends Fields>(def: NoInfer<ActionDef<F>>): Action<F> 
 
 /**
  * Rows must pass an exported logic function, which returns the rows that break the rule.
- * @deprecated The lower-level form, kept for modules not moved to sections yet (decisions 4 "The SDK's public entry"): write a `checks` entry `{ test, message }` or `{ batch, message }` of `model()`.
  */
 export function logic<F extends Fields>(
   name: string,

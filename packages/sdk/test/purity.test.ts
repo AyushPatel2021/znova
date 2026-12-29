@@ -214,7 +214,6 @@ test("pure computes are accepted: lib helpers, the file's own functions, constan
     ["string keys", FOLDER(ITEM("", '{ "total": { "uses": (i) => [i.price], "get": (i) => i.price } }').replace("computes:", '"computes":'))],
     ["extend", FOLDER(ITEM("", GET("withTax(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`, "extend"))],
     ["a local named model in a logic file", FOLDER(ITEM("", GET("i.price")), { "logic/act.ts": "export function act(model, extend) {\n  const pick = (model2) => model2;\n  return pick(model) ?? extend;\n}\n" })],
-    ["a model file without model()", FOLDER(`import { defineModel, f } from "@znova/sdk";\n${SERVER_IMPORT}\nexport const M = defineModel("crm:item", { label: "M", help: "h", fields: { a: f.string({ help: "x", pii: false }) } });\nexport const use = () => lookup("1");\n`)],
     ["a computed key the compute may read, beside a parameter of the same name", FOLDER(ITEM('const KEY = "k";', ENTRY("get: (i) => {\n    const o = { [KEY](KEY) { return KEY; }, get [KEY]() { return 1; }, set [i.price](v) { } };\n    const C = class { static [KEY](KEY) { return KEY; } };\n    return o === null || C === null ? null : i.price;\n  }")))],
     ["arguments of a function in a field initializer, and in a method's key", FOLDER(ITEM("", ENTRY("get(i) {\n    const C = class { f = function () { return arguments[0]; }; [arguments[0]]() { return 1; } };\n    return C === null ? null : i.price;\n  }")))],
     // The form the "only call" message suggests for a callback.

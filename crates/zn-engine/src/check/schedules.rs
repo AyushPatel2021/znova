@@ -74,7 +74,7 @@ fn cannot_read(module: &str, at: &str, role: &str, model: &str) -> Finding {
         format!("role {role:?} cannot read {model:?}, so the schedule would see no record"),
     )
     .fix(format!(
-        "grant {role} read on {model} in security.ts, or run the schedule as a role that has it"
+        "grant {role} read on {model} in the access section of its model file, or run the schedule as a role that has it"
     ))
 }
 

@@ -976,8 +976,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   edits, not the declaring module's own logic), never computed fields, system columns or `children`;
   `confirm` and AI dry runs roll the savepoint back and show the diff. Names are `snake_case`, unique per model (`ZN-E179`); roles must be visible (`ZN-E180`).
 - **Action arguments** (2026-11-22): an action may declare `params: [{ name, label, help, type,
-  required?, pii?, default? }]` in display order, written in the SDK as `params: { reason: f.text({ help,
-  pii, required }) }` with the field builders. An argument is a value of a field kind, never stored in a
+  required?, pii?, default? }]` in display order, written in the SDK as `params: { reason:
+  f.text("Reason").help("...").pii(false).required() }` with the field chains. An argument is a value of a field kind, never stored in a
   record (7.19 keeps copies of it, below): it
   is checked like a field (name, texts, `pii`, kind options, literal default) and may not be a `file`,
   `ref_many` or `children`, nor repeat a name (`ZN-E187`); a `money` argument's `currency` names a `ref`
@@ -1620,8 +1620,7 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   - *Shape.* In the manifest `{ "kind": "caller", "name", "filter", "message", "field"? }`
     (`Constraint::Caller { name, filter, message, field }`). `filter` is the condition language of rules.
     Its depends are the paths the filter reads: derived, never stored. In the SDK a `model()` check
-    `{ caller: (o, me) => o.company.isEmpty().or(o.company.in(me.companies)), message, field? }`; `defineModel`
-    gets no builder. The filter reads fields of the written row only (no other model, no `ref_many` or
+    `{ caller: (o, me) => o.company.isEmpty().or(o.company.in(me.companies)), message, field? }`. The filter reads fields of the written row only (no other model, no `ref_many` or
     `children`, no computed field; `ZN-E540`). It must name a `$ctx` key: `user`, `company` or `companies`
     (`tenant` is implicit in every statement and never a key). One that names none is refused (`ZN-E541`,
     lead, 2026-12-26), a filter of `today()` alone included: access belongs in a rule, and a message without
@@ -6037,17 +6036,21 @@ measured unless marked as a guess.
 - **The SDK's public entry** (2026-12-23, #271 review; `packages/sdk/src/index.ts`). Every name it exports is
   a contract with module authors, so it stays small: a name module code never makes a value of is exported as
   a type only (`Condition`, `Num`, and `FieldChain`, whose chains only `f` makes; `brands.test.ts` proves none of
-  them is a value). The lower-level forms, `defineModel`, `extendModel`, `check`, `unique`, `action`, `logic`,
-  `defineRole`, `defineSecurity`, `modelRef`, `allow` and `rule`, are used by no module or example in the
-  repository any more, only by SDK tests, yet they stay public, marked `@deprecated` with the section form
-  that replaces each: (1) "Module authoring" above promises the build still builds `defineModel` + `logic/` for
-  modules not moved yet (the `defineModel` path is retired since and `logic/` stays, "The `defineModel` path is
-  retired" below), and retiring that path changes
-  what that section promises; (2) an internal entry would not shrink
-  the surface, because module files reach the SDK only through what the sandbox's loader maps (`@znova/sdk`,
-  `@znova/sdk/decimal`, `load.ts`), so an entry the tests' module files could import would be reachable by
-  every module, and it would add a specifier to the loader, the parser's checks and the purity check. They go
-  with that build path, together (#400).
+  them is a value). The old lower-level path is retired, except the `logic/` folder, which stays (owner,
+  2026-12-29, #400, "The `defineModel` path is retired" below; no deprecation period, since no module or
+  example used it). Its forms, `defineModel`,
+  `extendModel`, `check`, `unique`, `action`, `logic`, `defineRole`, `defineSecurity`, `modelRef`, `allow` and
+  `rule`, are gone from the entry with the types only they took
+  (`ModelDef`, `ModelOptions`, `Capabilities`, `Constraint`, `OrderTerm`, `Access`, `Ops`, `Rule`, `RuleDef`,
+  `Security`, `Action`, `ActionDef`, `EnumOptions`), with the options form of `f` (`f.string({ help, pii })`;
+  `f` makes chains only) and with the `security.ts` module file, which the build refuses (`ZN-M047`) rather
+  than skips, since a skipped restrict rule would widen access. `defineModel`, `extendModel`, `check`,
+  `unique`, `action` and `logic` stay as the internal steps `model()` and `extend()` build on (`model.ts`,
+  `logic.ts`): module files reach the SDK only through what the sandbox's loader maps (`@znova/sdk`,
+  `@znova/sdk/decimal`, `load.ts`), so nothing outside the entry is reachable from a module, and the SDK tests
+  import them from their own files. The `logic/` folder still builds: the upgrade fixture's version folders,
+  history the current SDK builds unchanged, keep their schedule's function there, and a schedule may name a
+  function of `logic/` as well as of a model or lib file.
 - **Comments blanked in library text** (2026-12-23, SDK-4, #270; `packages/sdk/src/scan.ts` `blankComments`,
   `libraries.ts`). Every SDK library a bundle inlines (the hardener, `decimal`, `runtime`, `records`, and
   `testing` in test modules) loses its comments and the white space at the end of each line after its types
@@ -6332,8 +6335,9 @@ measured unless marked as a guess.
       tests sit beside what they test (`models/<entity>.test.ts`, `lib/<file>.test.ts`) and run in the
       engine through `zn test` and in Node.js through `pnpm test`, with `@znova/sdk/testing`
       (`checkOf`, `computeOf`, `defaultOf`, `ctxOf`) reaching a section by name and failing a read its
-      `uses` does not declare (ZN-M052). The `logic/` folder and `security.ts` go: they still build, and
-      retire once no module uses them. Schedules name an exported function of a model or lib file.
+      `uses` does not declare (ZN-M052). `security.ts` is retired and refused (`ZN-M047`, #400); the `logic/`
+      folder stays and still builds (the upgrade fixture's history versions use it). Schedules name an exported function
+      of a model, lib or logic file.
     - The build bundles the model files as written and generates the glue: one exported batch function
       per section entry, named `<module>$<entity>$<section>$<name>` (`sales$order$check$within_credit`),
       that runs the per-record function over the batch (`records.ts`, row classes from the field shapes,
@@ -6568,8 +6572,7 @@ measured unless marked as a guess.
       short string is often personal (a birthday, a name). Every other kind (bool, int, decimal, money,
       enum, ref, ref_many, children) is not personal unless `.pii()` says so (a salary): they hold
       numbers, fixed keys or links, and the record linked to keeps its own answer.
-    - Untrusted text (7.19 part 6; AI0a, #436): `.untrusted()` (the options form's `untrusted: true`,
-      the manifest's `"untrusted": true`, never written false) marks a field that holds text from outside
+    - Untrusted text (7.19 part 6; AI0a, #436): `.untrusted()` (the manifest's `"untrusted": true`, never written false) marks a field that holds text from outside
       the tenant's people (inbound mail, what a call writes); an AI tool that reads a non-null value
       taints its run. Only on a kind that holds text (string, text, rich_text, email, phone, url, json,
       file: `FieldKind::holds_text`, the SDK's `TEXT_KINDS`), refused on any other at build and by `zn
@@ -6837,7 +6840,7 @@ measured unless marked as a guess.
       made (rev40j, `snapshot.ts`): module code holds its definitions, and another model file, a promise
       callback or the rest of a file after a top-level `await` rewrote `M.authored.rules[0].filter` (the
       source said deny-all, the manifest allow-all). So each constructor (`model`, `extend`,
-      `defineModel`, `extendModel`, `defineSecurity`, `defineRoles`, `defineSchedule`, `defineModule`)
+      the internal `defineModel` and `extendModel` they build on, `defineRoles`, `defineSchedule`, `defineModule`)
       first copies its input with `plainCopy` and checks and builds from that copy only, then ends with
       `sealed`: what the build reads (the definition less `def`, the sections as written, which only
       tests call) is copied the same way, written to JSON text and kept in a `WeakMap` private to
@@ -7298,7 +7301,8 @@ measured unless marked as a guess.
        counts (CR, LF, CRLF, U+2028, U+2029), so a lone CR or a U+2028 in a string moves its lines exactly as it
        moves the parser's (#913 follow-up: the table's lines and columns come from the parser, never from the
        build's count, so counting only LF could not move a declaration but could only refuse such a file, `ZN-M205`).
-       Legacy `defineModel` files get no entries; `zn check` keeps its guess for them. Rejected: capturing
+       `defineModel` files, which had no entries, are retired (#400); a file without entries, such as one of the
+       `logic/` folder that stays, keeps `zn check`'s guess. Rejected: capturing
        stacks while the definitions run in the sandbox (module code runs first and can change how stacks are made,
        the copy's folder would have to be stripped from every frame, and a field's chain call does not know its
        key).
@@ -18187,7 +18191,7 @@ server and the CLI, `ZN-E380`-`ZN-E389` for `zn check`, `ZN-J750`-`ZN-J759` for 
 
 **1. What a module declares.**
 
-- `trash: { days, min? }` on a model (SDK `model(..., { trash: { days: 30 } })`, the same key on `defineModel`):
+- `trash: { days, min? }` on a model (SDK `model(..., { trash: { days: 30 } })`):
   a delete of a record of that model moves it to the trash, where it stays `days` days before the purge deletes it
   for good. `min` is the least period a tenant may set (defaults to `days`); a tenant administrator sets a longer
   or shorter period, never below `min` nor above `ZN_TRASH_DAYS_MAX` (`PUT /api/v1/trash/settings/{model}`, `400
@@ -20723,7 +20727,7 @@ counts, the measured contention, the names of the functions and settings it adde
   U+FEFF), so two numbers never look alike; a width is canonical digits (`{n:05}` is refused, `{n:5}` says it). (4)
   `when` names exactly one field (the map form allows more, `ZN-E435`), and a scope field may not be the numbered
   field itself, nor be named twice (`ZN-E433`). (5) The SDK builder `.sequence({...})` exists on string chains only
-  (not on the older options builder `f.string({...})`), fills every default, and refuses at build what one
+  (the older options builder `f.string({...})` is retired, #400), fills every default, and refuses at build what one
   declaration shows on its own (`ZN-E430`-`ZN-E437` as `ZN-M047`); the fields it names are `zn check`'s. Its
   `start` is a JavaScript number, so a module can declare up to `Number.MAX_SAFE_INTEGER`, below the manifest's
   `999,999,999,999,999,999`; nobody starts a series that high, and the counter itself is not bounded by it. (6)
@@ -22334,7 +22338,8 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
 
 - AI0a (#436), the `untrusted` field flag: `manifest::Field::untrusted` and `registry::Field::untrusted` (serde
   default, written only when true, so every manifest without it reads and writes as before), SDK `.untrusted()` on
-  the chain (typed to the text kinds) and `untrusted: true` in the options form of the text, json and file builders.
+  the chain (typed to the text kinds) and `untrusted: true` in the options form of the text, json and file builders
+  (that form retired with `defineModel`, #400).
   The kinds that hold text are `FieldKind::holds_text`, mirrored by the SDK's `TEXT_KINDS`: `string`, `text`,
   `rich_text`, `email`, `phone`, `url`, `json` and `file` (a file's name and media type come from outside and reach a
   model as metadata, so an attachment field can be flagged); `rich` joins them with its kind (7.12). `ZN-E251` at
