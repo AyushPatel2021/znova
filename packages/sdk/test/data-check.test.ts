@@ -19,6 +19,7 @@ import { checkData, checkLoaded, type DataCheckCache, type DataFile, type DataRe
 import type { Batch, Violation } from "../src/logic-types.ts";
 import { logicAnswer, logicInSandbox } from "../src/sandbox.ts";
 import { DATA_BYTES, DATA_ROWS, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES } from "../src/settings.ts";
+import { STAMP_FORMAT } from "../src/stamp.ts";
 import { MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
 /** The data sandbox with the build's default caps. */
@@ -621,7 +622,7 @@ test("zn-build with the build cache checks shipped data once: an unchanged build
     data("RED");
     // The first build writes the lockfile, which the second reads: from then on the module and its data are as built.
     for (let i = 0; i < 2; i += 1) assert.deepEqual(await znBuild([shop], cache), { code: 0, err: "" });
-    const stamps = join(cache, "v2");
+    const stamps = join(cache, `v${String(STAMP_FORMAT)}`);
     const [name] = readdirSync(stamps).filter((n) => n.startsWith("data-"));
     assert.ok(name !== undefined, "the clean check is stamped");
     // Aged by hand, a day back (pruning keeps it for DATA_STAMP_MS): a check run again would write the stamp anew, a

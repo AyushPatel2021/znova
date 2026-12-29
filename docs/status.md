@@ -173,6 +173,11 @@ walk*; bench `zn-server/grouped_walk`), else by a lateral each.
 The build's child processes, the sandbox children and the module check's parser, start under `prlimit` with a core
 limit of 0 and their own address space (`packages/sdk/src/prlimit.ts`); the parser's grows with its request,
 and a parser out of memory fails once as `ZN-M036` with a hint (decisions 4 "The check's own bounds").
+Source positions (C1 PR 1, #260; decisions 4 "Source positions"): zn-build writes `dist/sources.json` beside the
+manifest, never inside it: each manifest pointer of a declaration (`defineModule`, `defineRoles`, `model()`,
+`extend()`) to its module file, line and column, read from the syntax tree the module check's parser already holds
+(`positions.ts`, joined in `sources.ts`, `spec/sources.schema.json`, `ZN-M205`); nothing reads it yet. Next: PR 2,
+the Rust reader (`zn check` and install errors with the place), then PR 3, the server, after DV0 and DV2.
 
 ## Tooling, private research, release checklist
 

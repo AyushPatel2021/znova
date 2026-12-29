@@ -1,7 +1,8 @@
 // Builds a module folder: evaluates its definitions and bundles its logic in the sandbox
 // (`sandbox.ts`, `bundle.ts`), numbers the result through `schema.lock.json`, and writes
 // `dist/manifest.json`, `dist/logic.js`, `dist/generators.json` (its volume generators, outside the manifest and
-// the bundle, decisions 7.26 part 5) and the lockfile. Only this process writes. Every logic function
+// the bundle, decisions 7.26 part 5), `dist/sources.json` (where each declaration was written, outside the manifest,
+// `sources.ts`) and the lockfile. Only this process writes. Every logic function
 // the manifest names must be exported by the bundle (ZN-M039); the manifest records the bundle's
 // SHA-256, so the installer can refuse a bundle that changed after the build.
 //
@@ -37,6 +38,7 @@ import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
 import { currencyOf, glue, hasCurrencyCuts, visibleFields, withCurrencyDepends } from "./glue.ts";
 import { removeCopy } from "./copy.ts";
 import { checkOutputs, type Output, writeOutputs } from "./outputs.ts";
+import { checkSources, SOURCES_FILE, sourcesJson, sourcesOf } from "./sources.ts";
 import { buildLimits, bundleOf, type ReportBounds, type Reported, reportsOf, type SandboxResult } from "./sandbox.ts";
 import { CHECK_ADDRESS_MB, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, VIEW_HEAP_MB, VIEW_MS, wholeSetting } from "./settings.ts";
 import type { DefinitionLimits } from "./snapshot.ts";
@@ -111,6 +113,8 @@ export interface BuildResult {
    * wrote (`stamp.ts`); `notes` and `warnings` are that build's.
    */
   readonly reused: boolean;
+  /** `dist/sources.json`, when a declaration of the manifest has a source position (`sources.ts`). */
+  readonly sourcesPath: string | undefined;
 }
 
 type OwnerKey = { readonly module: string; readonly model: number };
@@ -146,6 +150,7 @@ interface Finished {
   readonly manifestText: string;
   readonly logicText: string | undefined;
   readonly generatorsText: string | undefined;
+  readonly sourcesText: string | undefined;
   readonly lockText: string;
   /** Whether `dependencyManifests` ran, whose check of copies on the module path a reused module repeats. */
   readonly readManifests: boolean;
@@ -211,6 +216,10 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
           logic: { file: LOGIC_FILE, sha256: sha256(logic.text), exports: [...logic.exports], files: logic.files.map((f) => ({ path: f.path, line: f.line })) },
         };
   checkManifest(manifest);
+  // Where each declaration was written, joined to the finished manifest and checked against its own schema.
+  const table = sourcesOf(manifest, pending.reported.positions);
+  const sourcesText = table.at.length === 0 ? undefined : sourcesJson(table);
+  if (sourcesText !== undefined) checkSources(sourcesText);
   const manifestPath = join(dir, "dist", "manifest.json");
   const logicPath = join(dir, LOGIC_FILE);
   const generatorsPath = join(dir, GENERATORS_FILE);
@@ -220,10 +229,12 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
   writeOutputs(dir, [
     generatorsText === undefined ? { path: GENERATORS_FILE, kind: "keep" } : { path: GENERATORS_FILE, kind: "write", text: generatorsText },
     logic === undefined ? { path: LOGIC_FILE, kind: "keep" } : { path: LOGIC_FILE, kind: "write", text: logic.text },
+    sourcesText === undefined ? { path: SOURCES_FILE, kind: "keep" } : { path: SOURCES_FILE, kind: "write", text: sourcesText },
     lockChanged ? { path: LOCK_FILE, kind: "write", text: lockText } : { path: LOCK_FILE, kind: "keep" },
     { path: MANIFEST_FILE, kind: "write", text: manifestText },
     ...(generatorsText === undefined ? [{ path: GENERATORS_FILE, kind: "remove" } as const] : []),
     ...(logic === undefined ? [{ path: LOGIC_FILE, kind: "remove" } as const] : []),
+    ...(sourcesText === undefined ? [{ path: SOURCES_FILE, kind: "remove" } as const] : []),
   ]);
   const result: BuildResult = {
     manifest,
@@ -236,8 +247,9 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
     logicPath: logic === undefined ? undefined : logicPath,
     generatorsPath: generatorsText === undefined ? undefined : generatorsPath,
     reused: false,
+    sourcesPath: sourcesText === undefined ? undefined : join(dir, SOURCES_FILE),
   };
-  return { result, manifestText, logicText: logic?.text, generatorsText, lockText, readManifests };
+  return { result, manifestText, logicText: logic?.text, generatorsText, sourcesText, lockText, readManifests };
 }
 
 function defaultModulePath(dir: string): string[] {
@@ -625,7 +637,8 @@ type Node = Built | Reused;
 
 /**
  * `dir` as a {@link Candidate}: its stamp's tools and folder hash are those of now, and `dist/manifest.json`,
- * `dist/logic.js` and `dist/generators.json` (or their absence) and `schema.lock.json` hash as that build wrote them;
+ * `dist/logic.js`, `dist/generators.json` and `dist/sources.json` (or their absence) and `schema.lock.json` hash as
+ * that build wrote them;
  * else `undefined`.
  */
 function candidateOf(dir: string, stamp: Stamp | undefined, tools: string, copyBytes: number | undefined): Candidate | undefined {
@@ -636,7 +649,7 @@ function candidateOf(dir: string, stamp: Stamp | undefined, tools: string, copyB
     const manifest = readFileSync(join(dir, "dist", "manifest.json"));
     const lock = readFileSync(join(dir, "schema.lock.json"));
     const same = (file: string, hash: string | null): boolean => (hash === null ? !existsSync(join(dir, file)) : sha256Hex(readFileSync(join(dir, file))) === hash);
-    const files = same(LOGIC_FILE, stamp.outputs.logic) && same(GENERATORS_FILE, stamp.outputs.generators);
+    const files = same(LOGIC_FILE, stamp.outputs.logic) && same(GENERATORS_FILE, stamp.outputs.generators) && same(SOURCES_FILE, stamp.outputs.sources);
     if (!files || sha256Hex(manifest) !== stamp.outputs.manifest || sha256Hex(lock) !== stamp.outputs.lock) return undefined;
     const utf8 = new TextDecoder("utf-8", { fatal: true });
     return { stamp, manifestText: utf8.decode(manifest), lockText: utf8.decode(lock) };
@@ -764,6 +777,7 @@ function finishAndStamp(node: Built, run: Run): BuildResult {
       logic: finished.logicText === undefined ? null : sha256Hex(finished.logicText),
       generators: finished.generatorsText === undefined ? null : sha256Hex(finished.generatorsText),
       lock: sha256Hex(finished.lockText),
+      sources: finished.sourcesText === undefined ? null : sha256Hex(finished.sourcesText),
     },
     notes: [...result.notes],
     warnings: [...result.warnings],
@@ -793,6 +807,7 @@ function reuse(node: Reused, given: Given): BuildResult {
     logicPath: stamp.outputs.logic === null ? undefined : join(dir, LOGIC_FILE),
     generatorsPath: stamp.outputs.generators === null ? undefined : join(dir, GENERATORS_FILE),
     reused: true,
+    sourcesPath: stamp.outputs.sources === null ? undefined : join(dir, SOURCES_FILE),
   };
 }
 
@@ -801,4 +816,4 @@ function reuse(node: Reused, given: Given): BuildResult {
 const MANIFEST_FILE = "dist/manifest.json";
 const LOCK_FILE = "schema.lock.json";
 /** Every output of a build, only checked. */
-const OUTPUT_PATHS: readonly Output[] = [GENERATORS_FILE, LOGIC_FILE, LOCK_FILE, MANIFEST_FILE].map((path) => ({ path, kind: "keep" }));
+const OUTPUT_PATHS: readonly Output[] = [GENERATORS_FILE, LOGIC_FILE, LOCK_FILE, MANIFEST_FILE, SOURCES_FILE].map((path) => ({ path, kind: "keep" }));

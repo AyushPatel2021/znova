@@ -1,5 +1,5 @@
-// Writes generated files into a folder: zn-build's `dist/manifest.json`, `dist/logic.js`, `dist/generators.json` and
-// `schema.lock.json` in a module folder, and zn-types' `.gen/models.d.ts` in a folder of modules. Each lands whole:
+// Writes generated files into a folder: zn-build's `dist/manifest.json`, `dist/logic.js`, `dist/generators.json`,
+// `dist/sources.json` and `schema.lock.json` in a module folder, and zn-types' `.gen/models.d.ts` in a folder of modules. Each lands whole:
 // written to a new temporary file beside it (created exclusively and never through a link, mode 0o644), flushed to
 // disk, then renamed over the file before it; a removed output is unlinked. zn-build writes the bundle and the
 // lockfile, then the manifest, then removes what is gone: a build stopped half way can leave the old manifest beside
@@ -29,7 +29,7 @@ export type Output =
 /** How old a temporary file of a stopped build is before the next build removes it. */
 export const LEFTOVER_MS = 60 * 60 * 1000;
 /** A temporary output: `.<name>.<pid>.<8 hex>.tmp`. */
-const TEMPORARY = /^\.(manifest\.json|logic\.js|generators\.json|schema\.lock\.json|models\.d\.ts)\.\d+\.[0-9a-f]{8}\.tmp$/;
+const TEMPORARY = /^\.(manifest\.json|logic\.js|generators\.json|schema\.lock\.json|models\.d\.ts|sources\.json)\.\d+\.[0-9a-f]{8}\.tmp$/;
 
 /** Whether `name` is a temporary output of a build: never a definition, so neither copied nor hashed (`copy.ts`). */
 export function isTemporary(name: string): boolean {
