@@ -258,7 +258,7 @@ test("computes, checks and suggestions throw ZN-M052 on a field of the model out
   assert.deepEqual(records.suggest((o) => [(o as { state: unknown }).state, (o as { nope?: unknown }).nope], ORDER_READS, batch, absent), [["draft", undefined]]);
   // The glue passes each call site the model's fields its uses leaves out.
   const sales = readFileSync(join(SPEC, "examples", "sales", "dist/logic.js"), "utf8");
-  assert.match(sales, /__znRecords\.check\(\(r, c\) => e\.test\(r, c\), "[^"]+", "total", __znS\[\d+\], batch, params, __znS\[\d+\]\)/);
+  assert.match(sales, /__znRecords\.check\(\(r, c\) => __znE\d+\.test\(r, c\), "[^"]+", "total", __znS\[\d+\], batch, params, __znS\[\d+\]\)/);
 });
 
 // ── Generated glue and the typed registry ──
