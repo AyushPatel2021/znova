@@ -417,7 +417,7 @@ async fn a_release_an_older_framework_left_expanding_is_finished_without_them() 
         path_indexes: None,
         older_files: false,
         numbered_held: true,
-        ids: state.ids(),
+        ids: zn_schema::Ids::Held,
     })?;
     let mut recorded = state.next(&target, &retired, &older.catalog);
     recorded.path_indexes = None;

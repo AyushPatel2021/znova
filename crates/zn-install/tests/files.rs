@@ -174,7 +174,7 @@ async fn a_release_an_older_framework_left_expanding_keeps_its_file_handle() -> 
         path_indexes: Some(&std::collections::BTreeSet::new()),
         older_files: true,
         numbered_held: true,
-        ids: state.ids(),
+        ids: zn_schema::Ids::Held,
     })?;
     let recorded = state.next(&target, &retired, &older.catalog);
     assert!(recorded.file_handles());

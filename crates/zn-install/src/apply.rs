@@ -217,13 +217,17 @@ pub(crate) struct Releases {
     pub expanding: Option<(i64, String, State)>,
     /// Which of these releases a framework recorded that builds the installed numbered fields'
     /// indexes ([`Release::numbered_indexes`], 7.17 part 4, #573).
-    pub numbered: NumberedBy,
+    pub numbered: RecordedBy,
+    /// Which of these releases a framework recorded whose module ids are generated always
+    /// ([`Release::ids_always`], decisions 5 "Ids generated always", #754).
+    pub ids: RecordedBy,
 }
 
-/// [`Release::numbered_indexes`] of the releases a run starts from; `false` for one that does not
-/// exist (it installed nothing, so there is nothing to build).
+/// A flag of each release a run starts from ([`Release::numbered_indexes`],
+/// [`Release::ids_always`]); `false` for one that does not exist (it installed nothing, so there
+/// is nothing to build or flip).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct NumberedBy {
+pub(crate) struct RecordedBy {
     pub settled: bool,
     pub before: bool,
     pub expanding: bool,
@@ -242,10 +246,11 @@ pub(crate) async fn releases(m: &Migrator) -> Result<Releases, InstallError> {
 /// also what a server start reads without migrating ([`crate::fit`]).
 pub(crate) fn from_rows(latest: Vec<Release>) -> Result<Releases, InstallError> {
     let mut latest = latest.into_iter().peekable();
-    let mut numbered = NumberedBy::default();
+    let (mut numbered, mut ids) = (RecordedBy::default(), RecordedBy::default());
     let expanding = match latest.next_if(|r| r.phase == ReleasePhase::Expanding) {
         Some(r) => {
             numbered.expanding = r.numbered_indexes;
+            ids.expanding = r.ids_always;
             Some((r.id, r.plan_sha256, State::from_json(r.state)?))
         }
         None => None,
@@ -254,6 +259,7 @@ pub(crate) fn from_rows(latest: Vec<Release>) -> Result<Releases, InstallError> 
     let state = match &settled {
         Some(r) => {
             numbered.settled = r.numbered_indexes;
+            ids.settled = r.ids_always;
             State::from_json(r.state.clone())?
         }
         None => State::default(),
@@ -261,6 +267,7 @@ pub(crate) fn from_rows(latest: Vec<Release>) -> Result<Releases, InstallError> 
     let before = match latest.next() {
         Some(r) => {
             numbered.before = r.numbered_indexes;
+            ids.before = r.ids_always;
             State::from_json(r.state)?
         }
         None => State::default(),
@@ -271,6 +278,7 @@ pub(crate) fn from_rows(latest: Vec<Release>) -> Result<Releases, InstallError> 
         before,
         expanding,
         numbered,
+        ids,
     })
 }
 
@@ -387,7 +395,8 @@ pub(crate) async fn schema(
         let new_target = changed && state.target != target;
         refuse_behind(holds, release.id, new_target, listed.take()).await?;
         let numbered = (r.numbered.before, r.numbered.settled);
-        let previous = plan_recorded((&r.before, &state), numbered, app_role)?;
+        let ids = recorded_ids(r.ids.settled, r.ids.before);
+        let previous = plan_recorded((&r.before, &state), (numbered, ids), app_role)?;
         if plan_sha256(&previous) != release.plan_sha256 {
             return Err(InstallError::Record(format!(
                 "the contract of release {} planned again differs from the plan it recorded",
@@ -419,8 +428,6 @@ pub(crate) async fn schema(
     let mut next = state.next(target, retired, &plan.catalog);
     // As the older framework recorded it (none), so its contract plans again without them.
     next.path_indexes = next.path_indexes.take().filter(|_| !older_expanding);
-    // The same for ids generated always (decisions 5 "Ids generated always").
-    next.ids_always = !older_ids(&r);
     let id = match r.expanding {
         Some((id, _, _)) => id,
         // Recorded first, so a run that stops part way can only be resumed toward this target.
@@ -485,14 +492,14 @@ fn changes_path_indexes(plan: &Plan) -> bool {
 /// The plan from `state` to `target`, with the path indexes the database holds; `file` fields as
 /// handles when `older_files` (a release a framework from before file references recorded,
 /// resumed); the installed numbered fields' indexes unless `numbered` (the state's release says
-/// they are built, or a release recorded before they were planned is resumed); ids as the state
-/// says ([`State::ids`]).
+/// they are built, or a release recorded before they were planned is resumed); ids as `ids` says
+/// ([`settled_ids`] of the state's release).
 fn plan_next(
     state: &State,
     target: &[Manifest],
     retired: &Retired,
     app_role: &AppRole,
-    (older_files, numbered): (bool, bool),
+    (older_files, numbered, ids): (bool, bool, Ids),
 ) -> Result<Plan, InstallError> {
     let held = state.held_path_indexes()?;
     plan_for(
@@ -500,7 +507,7 @@ fn plan_next(
         target,
         retired,
         app_role,
-        (Some(&held), state.ids()),
+        (Some(&held), ids),
         (older_files, numbered),
     )
 }
@@ -510,10 +517,10 @@ fn plan_next(
 /// `file` fields as handles when a framework from before file references recorded it (7.8), and
 /// the installed numbered fields' indexes only when it built them over a release that had not
 /// (`(before, state)` of [`Release::numbered_indexes`]; 7.17 part 4, #573), and its ids as it made
-/// them ([`State::recorded_ids`], decisions 5 "Ids generated always").
+/// them (`ids`: [`recorded_ids`], decisions 5 "Ids generated always").
 fn plan_recorded(
     (before, state): (&State, &State),
-    (numbered_before, numbered_state): (bool, bool),
+    ((numbered_before, numbered_state), ids): ((bool, bool), Ids),
     app_role: &AppRole,
 ) -> Result<Plan, InstallError> {
     let held = before.held_path_indexes()?;
@@ -524,7 +531,7 @@ fn plan_recorded(
         &state.target,
         &state.retired(),
         app_role,
-        (path_indexes, state.recorded_ids(before)),
+        (path_indexes, ids),
         (state.file_handles(), numbered),
     )
 }
@@ -692,7 +699,7 @@ fn plan_toward(
     let ids = if older_ids(r) {
         Ids::Older
     } else {
-        r.state.ids()
+        settled_ids(r.ids.settled)
     };
     let held = r.state.held_path_indexes()?;
     let plan = plan_for(
@@ -1234,7 +1241,8 @@ async fn while_repeating(
     if !waits {
         return Ok((plan, None));
     }
-    let reduced = plan_next(&r.state, target, retired, app_role, (false, true))?;
+    let ids = settled_ids(r.ids.settled);
+    let reduced = plan_next(&r.state, target, retired, app_role, (false, true, ids))?;
     if changes_alone(&reduced) {
         return Ok((plan, None));
     }
@@ -1587,12 +1595,28 @@ fn first_ids(ids: &[i64]) -> &[i64] {
 // ── ids generated always | docs/decisions.md 5 "Ids generated always" (#754) ──
 
 /// Whether the release `r` resumes was recorded by a framework from before ids were generated
-/// always (its state lacks the flag): it is finished as it was planned ([`Ids::Older`]), and the
-/// next run flips the installed tables.
+/// always ([`Release::ids_always`] false): it is finished as it was planned ([`Ids::Older`]), and
+/// the next run flips the installed tables.
 fn older_ids(r: &Releases) -> bool {
-    r.expanding
-        .as_ref()
-        .is_some_and(|(_, _, recorded)| !recorded.ids_always)
+    r.expanding.is_some() && !r.ids.expanding
+}
+
+/// How a plan from the settled release makes ids: its tables generated always already
+/// ([`Ids::Held`]) when a framework from #754 recorded it, else not yet, so the plan flips each
+/// installed model table ([`Ids::Adopt`]; also on a fresh database, where there is none).
+pub(crate) fn settled_ids(always: bool) -> Ids {
+    if always { Ids::Held } else { Ids::Adopt }
+}
+
+/// How the settled release planned its ids from the one before it, planned again for its contract:
+/// as [`settled_ids`] of the one before when a framework from #754 recorded it (`always`), else as
+/// before #754 ([`Ids::Older`]), so the plan made again hashes to the one it recorded.
+fn recorded_ids(always: bool, before: bool) -> Ids {
+    if always {
+        settled_ids(before)
+    } else {
+        Ids::Older
+    }
 }
 
 /// A plan that makes an installed model table's id generated always ([`Ids::Adopt`]).
@@ -1945,25 +1969,34 @@ mod tests {
         )])));
         assert!(!flips_ids(&plan_of(vec![other("a")])));
         assert!(!changes_alone(&plan_of(vec![other("a")])));
-        let releases = |expanding: Option<State>| Releases {
+        let releases = |expanding: Option<State>, ours: bool| Releases {
             settled: None,
             state: State::default(),
             before: State::default(),
             expanding: expanding.map(|s| (2, String::new(), s)),
-            numbered: NumberedBy::default(),
+            numbered: RecordedBy::default(),
+            ids: RecordedBy {
+                expanding: ours,
+                ..RecordedBy::default()
+            },
         };
-        assert!(!older_ids(&releases(None)), "nothing resumed");
+        assert!(!older_ids(&releases(None, false)), "nothing resumed");
         assert!(
-            older_ids(&releases(Some(State::default()))),
+            older_ids(&releases(Some(State::default()), false)),
             "recorded before #754"
         );
-        let ours = State {
-            ids_always: true,
-            ..State::default()
-        };
         assert!(
-            !older_ids(&releases(Some(ours))),
+            !older_ids(&releases(Some(State::default()), true)),
             "recorded by this framework"
         );
+        // A plan from the settled release flips its tables until a framework from #754 recorded it.
+        assert_eq!(settled_ids(false), Ids::Adopt);
+        assert_eq!(settled_ids(true), Ids::Held);
+        // Its contract plans again as it was recorded: from the one before when it is ours, else
+        // as before #754.
+        assert_eq!(recorded_ids(true, false), Ids::Adopt);
+        assert_eq!(recorded_ids(true, true), Ids::Held);
+        assert_eq!(recorded_ids(false, true), Ids::Older);
+        assert_eq!(recorded_ids(false, false), Ids::Older);
     }
 }

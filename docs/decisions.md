@@ -9971,19 +9971,25 @@ election (nothing stored).
     frozen list of the 13 framework identity tables; `zn_job` and `zn_cascade` stay `ByDefault` until
     `sql-0022-ids-always-jobs` (#754 PR B), a contract in the framework sense (jobs-0009 precedent): the release
     before PR A inserts their ids without `OVERRIDING SYSTEM VALUE`, so they flip once PR A is the release before.
-  - *Module tables:* the install state records `ids_always` (serde default false, written only when true, so an
-    older state reads and writes back byte for byte; every release from #754 records it). `zn_schema::PlanInput::ids`
-    says how a plan makes ids: `Ids::Older` (planning a release recorded before again, its contract or its
-    resumed expand: new tables by default, no flip, the recorded hash, no `ZN-M079`), `Ids::Adopt` (the settled state
-    lacks the flag: new tables always and one flip per installed model table of the target, stage `IdsAlways`,
-    expand, R0, so an unchanged target gets them: `changes_alone`) and `Ids::Held` (new tables always only).
+  - *Module tables:* each release records `zn_schema_release.ids_always` (`zn_sql::control::Release::ids_always`),
+    added by `install-0010-ids` (R0: a constant default, metadata only), written true by every release this
+    framework records; a release from before reads false (the default, also what an older framework's insert
+    leaves). A column, not a key of the install state, for the reason of `numbered_indexes` (7.17 part 4): the
+    release before reads the state with `deny_unknown_fields`, so a new key would stop it serving the upgraded
+    database (RO2 check 3). `zn_schema::PlanInput::ids` says how a plan makes ids: `Ids::Older` (planning a
+    release recorded before again, its contract or its resumed expand: new tables by default, no flip, the
+    recorded hash, no `ZN-M079`), `Ids::Adopt` (the settled release lacks the flag: new tables always and one flip
+    per installed model table of the target, stage `IdsAlways`, expand, R0, so an unchanged target gets them:
+    `changes_alone`) and `Ids::Held` (new tables always only). A release an older binary records after the flips
+    reads false, so the next run flips again, which changes nothing (the flip is idempotent).
     Retired model tables and link tables get none: nothing writes a row there, and a link table has no id. Expand,
-    not contract: the release before never sends a module id (`ZN-S305`). Known cost, as for the path indexes: an
-    older framework refuses a newer state (`deny_unknown_fields`). `SYNC_VERSION` stays: no data changes.
+    not contract: the release before never sends a module id (`ZN-S305`). `SYNC_VERSION` stays: no data changes.
   - *Upgrade test (RO2):* check 5 compares `pg_dump` schemas, which carry `GENERATED ALWAYS AS IDENTITY (...
-    MAXVALUE ...)`, so it proves the upgraded side matches a fresh install; no new table and no value change, so
-    `VALUE_CHANGES`, `ROW_DROPS` and `UNSEEDED` are unchanged; check 3 holds because the release before never writes
-    an id into a table PR A flips.
+    MAXVALUE ...)`, so it proves the upgraded side matches a fresh install; no new table and no value change (the
+    new release column reads its default on the rows before), so `VALUE_CHANGES`, `ROW_DROPS` and `UNSEEDED` are
+    unchanged; check 3 holds because the release before never writes an id into a table PR A flips and reads the
+    state it finds (the flag is a column, not a key of the state; the first run of the gate failed check 3 with the
+    flag in the state).
   - *Round trips:* requests unchanged (the cascade's start and re-queue add the clause, not a statement); an install
     sends one statement per installed model table, once; the framework 13 statements, once (PR B: 2). No new
     setting: the waits use the DDL `lock_timeout` and the retries.
@@ -11859,7 +11865,8 @@ election (nothing stored).
   that needs a zn-sql id before those land takes the next free one after the highest reserved here, and a
   reservation is removed in the change that builds it. Grep `sql-00` in `crates/` and this file before choosing
   one. The same goes for zn-install ids (`install-00`): `install-0009-release-sync` is taken by #849 (section 5
-  "A contract waits for every tenant of its release"), so the next free one is `install-0010`.
+  "A contract waits for every tenant of its release") and `install-0010-ids` by #754 PR A (section 5 "Ids generated
+  always"), so the next free one is `install-0011`.
 - **The delete job's walk (`sql-0023-cascade-walk`, 2026-12-28, #833 part 3b step 5a, lead under autopilot, D3 and
   D8; `zn_sql::cascade::walk_migrations`, appended to the cascade tenant migrations so the server applies it with
   them)**, risk R0, expand only, no new table (the upgrade gate's check 6 and its seed unchanged):

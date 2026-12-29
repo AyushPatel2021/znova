@@ -136,8 +136,8 @@ pub async fn plan(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
         .map(|p| p.id)
         .collect();
     // Before the install tables exist nothing is installed.
-    let (state, dev, numbered_held) = if pending.iter().any(|id| id.starts_with("install-")) {
-        (State::default(), false, false)
+    let (state, dev, numbered_held, ids) = if pending.iter().any(|id| id.starts_with("install-")) {
+        (State::default(), false, false, zn_schema::Ids::Adopt)
     } else {
         let db = pool(&config).await?;
         let executor = Executor::new(owner, config.app_role.clone(), db);
@@ -155,7 +155,7 @@ pub async fn plan(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
         path_indexes: Some(&state.held_path_indexes()?),
         older_files: false,
         numbered_held,
-        ids: state.ids(),
+        ids,
     })
     .map_err(zn_install::InstallError::Plan)?;
     let sha = zn_install::plan_sha256(&plan);

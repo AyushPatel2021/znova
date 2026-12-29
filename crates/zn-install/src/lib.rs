@@ -1166,18 +1166,23 @@ impl Executor {
     /// [`Executor::installed`] with whether the newest settled release was recorded by a framework
     /// that builds the installed numbered fields' unique indexes
     /// (`zn_sql::control::Release::numbered_indexes`), from one read of the releases: what `zn plan`
-    /// passes as `zn_schema::PlanInput::numbered_held`, as a run does.
+    /// passes as `zn_schema::PlanInput::numbered_held`, as a run does; and how a plan from it makes
+    /// ids (`zn_schema::PlanInput::ids`, from `zn_sql::control::Release::ids_always`; decisions 5
+    /// "Ids generated always").
     ///
     /// # Errors
     /// `ZN-M080`, `ZN-M079`.
-    pub async fn installed_numbered(&self) -> Result<(State, bool, bool), InstallError> {
+    pub async fn installed_numbered(
+        &self,
+    ) -> Result<(State, bool, bool, zn_schema::Ids), InstallError> {
         let m = self.migrator().await?;
         let releases = apply::releases(&m).await?;
         let dev = m
             .has_flag(DEV)
             .await
             .map_err(InstallError::db("reading the dev flag"))?;
-        Ok((releases.state, dev, releases.numbered.settled))
+        let ids = apply::settled_ids(releases.ids.settled);
+        Ok((releases.state, dev, releases.numbered.settled, ids))
     }
 }
 

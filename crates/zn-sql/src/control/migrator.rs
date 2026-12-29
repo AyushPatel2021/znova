@@ -24,8 +24,8 @@ mod release;
 mod sync;
 
 pub use release::{
-    DEV, FLAG_TABLE, NUMBERED_COLUMN, RELEASE_SYNC_COLUMN, RELEASE_TABLE, Release, ReleasePhase,
-    release_numbered_column, release_sync_column, release_tables,
+    DEV, FLAG_TABLE, IDS_COLUMN, NUMBERED_COLUMN, RELEASE_SYNC_COLUMN, RELEASE_TABLE, Release,
+    ReleasePhase, release_ids_column, release_numbered_column, release_sync_column, release_tables,
 };
 pub use sync::{HELD_NUMBERS_KEY, SYNC_PAGE, SYNC_TABLE, sync_table};
 

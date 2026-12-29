@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use zn_engine::manifest::Manifest;
 use zn_engine::physical::{Catalog, FieldKey, ModelKey};
-use zn_schema::{CatalogChange, Ids, PathColumn, PathIndex, Retired};
+use zn_schema::{CatalogChange, PathColumn, PathIndex, Retired};
 use zn_sql::Ident;
 
 use crate::error::InstallError;
@@ -31,12 +31,6 @@ pub struct State {
     /// without them, so its contract still hashes to the plan it recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_indexes: Option<Vec<PathIndexName>>,
-    /// The model tables' ids are generated always (docs/decisions.md 5 "Ids generated always",
-    /// #754): every release recorded from then on says so. Absent (false) in a state recorded
-    /// before, so it reads and writes back byte for byte, and its release plans again as it did
-    /// ([`State::ids`], [`State::recorded_ids`]).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub ids_always: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -257,7 +251,6 @@ impl State {
             tables: self.tables.clone(),
             columns: self.columns.clone(),
             path_indexes: Some(self.path_indexes.clone().unwrap_or_default()),
-            ids_always: true,
         };
         for change in changes {
             match change {
@@ -335,33 +328,6 @@ impl State {
                 .columns
                 .iter()
                 .any(|c| c.column.ends_with(zn_engine::physical::FILE_SUFFIX))
-    }
-}
-
-// ── ids generated always (docs/decisions.md 5 "Ids generated always", #754) ──
-
-impl State {
-    /// How a plan from this installed state makes ids: its tables generated always already
-    /// ([`Ids::Held`]), or not yet, so the plan flips each installed model table ([`Ids::Adopt`]).
-    #[must_use]
-    pub fn ids(&self) -> Ids {
-        if self.ids_always {
-            Ids::Held
-        } else {
-            Ids::Adopt
-        }
-    }
-
-    /// How the release that recorded this state planned its ids from `before`: as [`State::ids`]
-    /// of `before` when this framework recorded it, else as before #754 ([`Ids::Older`]), so the
-    /// plan made again hashes to the one it recorded.
-    #[must_use]
-    pub fn recorded_ids(&self, before: &Self) -> Ids {
-        if self.ids_always {
-            before.ids()
-        } else {
-            Ids::Older
-        }
     }
 }
 
@@ -641,40 +607,5 @@ mod tests {
             state.held_path_indexes().err().map(|e| e.code()),
             Some("ZN-M079")
         );
-    }
-
-    // ── ids generated always (#754) ──
-
-    #[test]
-    fn a_state_from_before_ids_always_reads_and_writes_as_it_did_and_plans_as_it_was() {
-        let old = State::default();
-        assert!(!old.ids_always, "absent reads false");
-        let json = old.to_json().map_err(|e| e.to_string());
-        assert_eq!(
-            json.as_ref().map(|j| j.get("ids_always").is_none()),
-            Ok(true),
-            "not written while false, so the state reads byte for byte as it did"
-        );
-        assert_eq!(
-            old.ids(),
-            Ids::Adopt,
-            "its installed tables are flipped next"
-        );
-        let next = old.next(&[], &Retired::default(), &[]);
-        assert!(next.ids_always, "every release from #754 records it");
-        let json = next.to_json().map_err(|e| e.to_string());
-        assert_eq!(
-            json.as_ref().map(|j| j.get("ids_always").cloned()),
-            Ok(Some(serde_json::Value::Bool(true)))
-        );
-        let back = json.and_then(|j| State::from_json(j).map_err(|e| e.to_string()));
-        assert_eq!(back.as_ref(), Ok(&next));
-        assert_eq!(next.ids(), Ids::Held);
-        // The release that recorded a state planned its ids from the one before it: as that one
-        // says when this framework recorded it, else as before #754.
-        assert_eq!(next.recorded_ids(&old), Ids::Adopt);
-        assert_eq!(next.recorded_ids(&next), Ids::Held);
-        assert_eq!(old.recorded_ids(&next), Ids::Older);
-        assert_eq!(old.recorded_ids(&old), Ids::Older);
     }
 }

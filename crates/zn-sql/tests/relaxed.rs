@@ -47,6 +47,7 @@ async fn migrated() -> Result<(TestDb, Migrator)> {
             control::release_tables()?,
             control::migrator::release_numbered_column()?,
             control::migrator::release_sync_column()?,
+            control::migrator::release_ids_column()?,
         ]
         .concat(),
     })

@@ -210,6 +210,12 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
             id: RELEASE_SYNC_MIGRATION,
             ops: zn_sql::control::migrator::release_sync_column()?,
         },
+        // Which framework's ids each release made, so the release before still reads the state
+        // (docs/decisions.md 5 "Ids generated always", #754).
+        FrameworkMigration {
+            id: IDS_MIGRATION,
+            ops: zn_sql::control::migrator::release_ids_column()?,
+        },
     ])
 }
 
@@ -482,6 +488,13 @@ pub const NUMBERED_MIGRATION: &str = "install-0008-numbered";
 /// reads null, whose tenants are judged by time alone).
 pub const RELEASE_SYNC_MIGRATION: &str = "install-0009-release-sync";
 
+// ── which framework's ids a release made (docs/decisions.md 5 "Ids generated always", #754) ──
+
+/// The framework migration that adds `zn_schema_release.ids_always` (risk R0: a column with a
+/// constant default on a control table, metadata only; every release before it reads `false`, as
+/// one whose module ids were made by default).
+pub const IDS_MIGRATION: &str = "install-0010-ids";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,10 +505,7 @@ mod tests {
         let Some(role) = role else {
             panic!("role");
         };
-        let lists = framework_migrations(&role).map_err(|e| e.to_string());
-        let Ok(lists) = lists else {
-            panic!("{lists:?}");
-        };
+        let lists = framework_migrations(&role).unwrap_or_else(|e| panic!("{e}"));
         let ids: Vec<&str> = lists.iter().map(|m| m.id).collect();
         assert_eq!(
             ids,
@@ -510,7 +520,8 @@ mod tests {
                 "files-0001-tables",
                 "install-0008-numbered",
                 "sql-0011-cascade",
-                "install-0009-release-sync"
+                "install-0009-release-sync",
+                "install-0010-ids"
             ]
         );
         let relaxed: Vec<String> = lists[6].ops.iter().flat_map(DdlOp::statements).collect();
@@ -615,24 +626,49 @@ mod tests {
         assert!(!files.ops.iter().all(DdlOp::in_transaction));
     }
 
-    /// The release's key (#849): last in the list, a nullable column with no default, so nothing is
-    /// rewritten or backfilled.
+    /// The release's key (#849): a nullable column with no default, so nothing is rewritten or
+    /// backfilled (its place in the list: the test above).
     #[test]
-    fn the_release_key_is_a_nullable_column_added_last() {
+    fn the_release_key_is_a_nullable_column() {
         let role = Ident::new("zn_app").ok().and_then(|i| AppRole::new(i).ok());
         let Some(lists) = role.and_then(|r| framework_migrations(&r).ok()) else {
             panic!("the lists build");
         };
-        let Some(last) = lists.last() else {
-            panic!("no list");
+        let Some(last) = lists.iter().find(|m| m.id == RELEASE_SYNC_MIGRATION) else {
+            panic!("no release key");
         };
-        assert_eq!(last.id, RELEASE_SYNC_MIGRATION);
         assert_eq!(
             last.ops
                 .iter()
                 .flat_map(DdlOp::statements)
                 .collect::<Vec<_>>(),
             ["ALTER TABLE \"zn_schema_release\" ADD COLUMN \"sync_sha256\" text"]
+        );
+    }
+
+    // ── which framework's ids a release made (#754) ──
+
+    #[test]
+    fn the_ids_column_is_added_last_with_a_constant_default() {
+        let role = Ident::new("zn_app").ok().and_then(|i| AppRole::new(i).ok());
+        let Some(role) = role else {
+            panic!("role");
+        };
+        let lists = framework_migrations(&role).unwrap_or_else(|e| panic!("{e}"));
+        let last = lists
+            .last()
+            .map(|m| (m.id, m.ops.iter().flat_map(DdlOp::statements).collect()));
+        assert_eq!(
+            last,
+            Some((
+                IDS_MIGRATION,
+                vec![
+                    "ALTER TABLE \"zn_schema_release\" ADD COLUMN \"ids_always\" boolean NOT NULL \
+                     DEFAULT false"
+                        .to_owned()
+                ]
+            )),
+            "metadata only: every release before it reads false"
         );
     }
 }
