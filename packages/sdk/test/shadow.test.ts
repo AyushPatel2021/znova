@@ -223,13 +223,14 @@ test("one parser reads many folders and each gets what it gets alone, with the s
     const alone = await readSources(sources);
     assert.deepEqual(together[i]?.found, alone.found, `folder ${String(i)}`);
     assert.deepEqual(together[i]?.hints, alone.hints, `folder ${String(i)}`);
+    assert.deepEqual(together[i]?.positions, alone.positions, `folder ${String(i)}`);
   }
   assert.match(together[0]?.found.get("models/a.ts")?.what ?? "", /binds or uses always/);
   assert.equal(together[2]?.found.get("models/a.ts"), undefined);
   // No files at all: no parser.
   assert.deepEqual(await readFolders([new Map(), new Map()], { parser: "/nonexistent/parser.ts" }), [
-    { found: new Map(), hints: { hints: [], more: 0 } },
-    { found: new Map(), hints: { hints: [], more: 0 } },
+    { found: new Map(), hints: { hints: [], more: 0 }, positions: { lines: new Map(), found: [] } },
+    { found: new Map(), hints: { hints: [], more: 0 }, positions: { lines: new Map(), found: [] } },
   ]);
 });
 

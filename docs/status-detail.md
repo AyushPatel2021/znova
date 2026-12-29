@@ -107,7 +107,15 @@ a finished item moves to `docs/status-history.md`.
 ## Next 11: C1: source file and line in the manifest
 
 11. **C1: source file and line in the manifest**, so check, install and API errors say `models/order.ts:42`. A
-    contract change, made alone, after R2 and T1.
+    contract change, made alone, after R2 and T1. Designed in three pull requests (decisions 4
+    "Source positions"). PR 1 (TypeScript): zn-build writes `dist/sources.json` beside the manifest (the
+    contract: format 1, `spec/sources.schema.json`), from the syntax tree of the module check's parser
+    (`packages/sdk/src/positions.ts`, `sources.ts`), `ZN-M205`; no manifest or bundle changed, so no module
+    version was raised. PR 2 (Rust): `zn_engine::sources` parses it (bounded by `ZN_MODULE_FILE_BYTES_MAX`, a bad
+    file the warning `ZN-E546`), `zn check` prints `path:line:col` from it before its guess (`check/locate.rs`),
+    and the install errors `ZN-M077`, `ZN-M081`, `ZN-M083`, `ZN-M089`, `ZN-M090` and `ZN-M130` append the place.
+    PR 3 (server, after DV0 and DV2): `source` in API bodies on a dev database only, in log lines everywhere.
+    Codes: `ZN-M206`-`ZN-M209` and `ZN-E546`-`ZN-E549` reserved.
 
 ## Next 12: Second and third groups by lane
 

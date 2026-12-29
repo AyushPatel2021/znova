@@ -43,6 +43,11 @@ snake_case .ts files (and their .test.ts files), a generator of a model the modu
 extendGenerator of one it does not extend ZN-E509. Without generators the
 file is not written (and an old one is removed).
 
+Writes where each declaration was written to <module-dir>/dist/sources.json, outside the manifest: a
+manifest JSON pointer to its module file, line and column, read from the syntax tree of the check of the
+module files (defineModule, defineRoles, model and extend; spec/sources.schema.json). A table the build
+cannot trust is ZN-M205. Without any position the file is not written (and an old one is removed).
+
   --rename OLD=NEW  keep the id (and the data) of a renamed model or field (one module folder only):
                       --rename crm:lead=crm:deal       a model, or a model this module extends
                       --rename crm:lead.fee=amount     a field (use the current model id)
@@ -211,6 +216,7 @@ export async function main(
         result.manifestPath,
         ...(result.logicPath === undefined ? [] : [result.logicPath]),
         ...(result.generatorsPath === undefined ? [] : [result.generatorsPath]),
+        ...(result.sourcesPath === undefined ? [] : [result.sourcesPath]),
         ...(result.lockChanged ? [result.lockPath] : []),
       ];
       stdout(`${result.reused ? "unchanged" : "wrote"} ${written.map(shown).join(", ")}\n`);

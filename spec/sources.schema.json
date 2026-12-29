@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "sources.schema.json",
+  "title": "znova module source positions",
+  "description": "dist/sources.json of a module, written by @znova/sdk beside dist/manifest.json and never part of it (decisions 4 \"Source positions\"). Where each declaration of the manifest was written: a manifest JSON pointer to [index into files, line, column], line and column 1-based, the column in UTF-16 code units. Entries in manifest document order; a reader looks a pointer up by its longest prefix that has an entry.",
+  "type": "object",
+  "required": [
+    "format",
+    "files",
+    "at"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "format": {
+      "const": 1
+    },
+    "files": {
+      "description": "The module-relative paths used, sorted by code unit; never an absolute path.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^(module\\.ts|roles\\.ts|(models|lib)/[a-z][a-z0-9_]*(\\.server)?\\.ts)$"
+      }
+    },
+    "at": {
+      "description": "A manifest JSON pointer to [index into files, line, column].",
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 3,
+        "maxItems": 3,
+        "prefixItems": [
+          {
+            "type": "integer",
+            "minimum": 0
+          },
+          {
+            "type": "integer",
+            "minimum": 1
+          },
+          {
+            "type": "integer",
+            "minimum": 1
+          }
+        ]
+      }
+    }
+  }
+}

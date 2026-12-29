@@ -94,7 +94,7 @@ test("temporary files a stopped build left do not break the next build; old ones
     assert.equal(existsSync(lock), false);
     assert.equal(existsSync(young), true, "a temporary file of a build that may still run is kept");
     assert.deepEqual(JSON.parse(readFileSync(join(root, "dist", "manifest.json"), "utf8")), result.manifest);
-    assert.deepEqual(readdirSync(join(root, "dist")).sort(), [".logic.js.2.cafebabe.tmp", "manifest.json"]);
+    assert.deepEqual(readdirSync(join(root, "dist")).sort(), [".logic.js.2.cafebabe.tmp", "manifest.json", "sources.json"]);
   });
 });
 
