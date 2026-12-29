@@ -7693,8 +7693,9 @@ lists what the backend has and what is missing, each piece to get its own issue.
     before its feature): the refusal names no field, so an unreadable start answers like an unknown one, and an
     unreadable model still answers as missing (`ZN-H405`) first. PR 1 lifts it and raises `ZN-F217` for a start or
     end that is not a stored date or datetime of the model itself, kinds that differ and an end equal to its
-    start, and `ZN-F218` (reserved now) for a `from` not before its `to`. The SDK's `window()` refuses a dotted
-    path and an end equal to its start (`ZN-F217`) now.
+    start, and `ZN-F218` (reserved now) for a `from` not before its `to`. The SDK's `within()` refuses a dotted
+    path and an end equal to its start (`ZN-F217`) now. The SDK names its builder `within`, never `window`, so an
+    import of it never shadows the browser's global in client code; the node in the JSON stays `window`.
   - The walkers read a window's `start` and `end`: caller dependencies, caller checks (no person key), the
     sealed-field check (a sensitive start or end is refused like a condition on it), the erasure check (holds:
     maybe), the SDK's paths and disabled references; the schedule company check and the declared paths see none.

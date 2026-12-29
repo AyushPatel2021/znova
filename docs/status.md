@@ -171,7 +171,7 @@ count (#841): the small ones by one partitioned scan, the large ones walked alon
 when an index holds the records' order, each read bounded by its group's count (#881, decisions 5 *The bounded
 walk*; bench `zn-server/grouped_walk`), else by a lateral each.
 Window filter contract (#603, VK4 PR 0; decisions 4.2 part 3 "The window filter: its contract"): the
-`{"window": ...}` node in the engine, the filter schema and its vectors and the SDK (`window()`), refused in every
+`{"window": ...}` node in the engine, the filter schema and its vectors and the SDK (`within()`), refused in every
 declared filter (`ZN-F219`, `zn check` and the SDK's `declaredAst`) and from every caller until it compiles
 (`ZN-F217`), its walker arms, the `__wx` index name and the install state's span (read back as `ZN-M079`). Next:
 PR 1 (the compile and SQL, `ZN-F218`, the span class and index), then PR 2 (VK3 laterals, the month).
