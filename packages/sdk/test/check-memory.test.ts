@@ -58,12 +58,14 @@ test("a batch of 16 modules of 14 models of 30 fields passes the check at its de
   await withScratch(async (dir) => passes(Array.from({ length: 16 }, (_, m) => generated(dir, `big${String(m)}`, 14)), 15));
 });
 
-test("one module of 20,000 one-line files passes the check at its default bounds", async () => {
+// 5,000 files: the quadratic path of before took 44 s for 1,000 at load 9, past every default bound, so a regression
+// still fails clearly, in a fraction of the time 20,000 took.
+test("one module of 5,000 one-line files passes the check at its default bounds", async () => {
   await withScratch(async (dir) => {
     const files: Record<string, string> = {
       "module.ts": `import { defineModule } from "@znova/sdk";\n\nexport default defineModule({ name: "tiny", version: "0.1.0", framework: "^0.1", label: "tiny", summary: "A generated module", depends: [] });\n`,
     };
-    for (let k = 0; k < 20_000; k += 1) files[`lib/t_${String(k)}.ts`] = `export const t${String(k)} = ${String(k)};\n`;
-    await passes([writeModule(join(dir, "tiny"), files)], 20_001);
+    for (let k = 0; k < 5_000; k += 1) files[`lib/t_${String(k)}.ts`] = `export const t${String(k)} = ${String(k)};\n`;
+    await passes([writeModule(join(dir, "tiny"), files)], 5_001);
   });
 });

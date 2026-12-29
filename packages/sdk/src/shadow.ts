@@ -68,6 +68,13 @@ export const SHADOW_FILE_MS = CHECK_FILE_MS.fallback;
  */
 export const SHADOW_MB_MS = CHECK_MB_MS.fallback;
 /**
+ * The longest wait Node's timers take, 2^31 - 1 ms (about 24.8 days): a longer one warns (TimeoutOverflowWarning) and
+ * fires after 1 ms. Every deadline the check computes from its settings is cut to it ({@link timerMs}), since the
+ * settings' ranges allow more (`ZN_BUILD_CHECK_FILE_MS` at 60 s for 35,800 files, `ZN_BUILD_CHECK_MB_MS` at 1 h for a
+ * 1 GiB folder); a raised setting then waits about 24.8 days, never 1 ms.
+ */
+export const TIMER_MAX_MS = 2 ** 31 - 1;
+/**
  * The start of a stage mark on the parser's stderr: `<mark><ms since it started> <what it did>`, one line
  * each. Marks are not kept with the rest of its stderr; the last one goes into the error of a parser that
  * failed or ran out of time.
@@ -296,7 +303,7 @@ async function askOnce(
   if (bounds.signal?.aborted === true) return { error: parserFailed("was not started: the build stopped", "", where), stalled: false };
   // The batch's size allowance, on top of its time bound and of its request for the syntax trees.
   const allowance = sizeMs(files, bytes, bounds.fileMs ?? SHADOW_FILE_MS, bounds.mbMs ?? SHADOW_MB_MS);
-  const timeoutMs = (bounds.timeoutMs ?? SHADOW_TIMEOUT_MS) * folders + allowance;
+  const timeoutMs = batchDeadlineMs(bounds.timeoutMs ?? SHADOW_TIMEOUT_MS, folders, allowance);
   const requestMs = bounds.requestMs ?? SHADOW_REQUEST_MS;
   const outputBytes = SHADOW_OUTPUT_BYTES * folders;
   // The compiler's threads are capped (COMPILER_THREADS): the parser hands its environment to the
@@ -310,7 +317,7 @@ async function askOnce(
     ...(bounds.compileCache === undefined ? {} : { NODE_COMPILE_CACHE: bounds.compileCache }),
   };
   // The request, written whole once the parser runs.
-  const body = new TextEncoder().encode(JSON.stringify({ ...request, requestMs, sizeMs: allowance, ...(bounds.compiler === undefined ? {} : { compiler: bounds.compiler }) }));
+  const body = new TextEncoder().encode(JSON.stringify({ ...request, requestMs, sizeMs: allowance, mbMs: bounds.mbMs ?? SHADOW_MB_MS, ...(bounds.compiler === undefined ? {} : { compiler: bounds.compiler }) }));
   // V8's heap is sized from the memory limit (PARSER_HEAP_SHARE of it), never left to V8, which caps it near 2 GiB
   // whatever the data limit (#930).
   const argv = ["--disable-warning=ExperimentalWarning", `--max-old-space-size=${String(parserHeapMb(memory))}`, bounds.parser ?? PARSER];
@@ -356,8 +363,9 @@ async function askOnce(
         if (settled) return;
         const stderr = err.end();
         // V8's own words for its heap and its array buffers, and Go's (the compiler shares the parser's stderr):
-        // a parser or compiler out of memory is not tried again, and its fix names the setting that helps.
-        if (OUT_OF_MEMORY.test(stderr)) {
+        // a parser or compiler out of memory is not tried again, and its fix names the setting that helps. Read on
+        // every line as it came, so a long dump after the words (Go prints every goroutine's stack) cannot cut them.
+        if (err.outOfMemory) {
           const limit = ` (out of memory: it and its compiler may use ${String(Math.floor(memory / 1024 / 1024))} MiB each, ZN_BUILD_CHECK_MEMORY_MB)`;
           done({ error: parserFailed(`${why}${limit}`, stderr, where, err.stage, MEMORY_FIX), stalled: false });
           return;
@@ -680,6 +688,8 @@ function stageOf(stage: string | undefined): string {
 class StderrReader {
   /** The last stage mark, without its prefix. */
   stage: string | undefined;
+  /** Whether a line said out of memory ({@link OUT_OF_MEMORY}), read before anything was left out. */
+  outOfMemory = false;
   #head = "";
   #tail = "";
   #dropped = 0;
@@ -709,6 +719,7 @@ class StderrReader {
       this.stage = line.slice(STAGE_MARK.length).trimEnd();
       return;
     }
+    if (!this.outOfMemory && OUT_OF_MEMORY.test(line)) this.outOfMemory = true;
     const room = SHADOW_STDERR_HEAD_BYTES - this.#head.length;
     this.#head += line.slice(0, Math.max(0, room));
     this.#tail += line.slice(Math.max(0, room));
@@ -838,4 +849,44 @@ export function compilerSoftLimit(memory: number): number {
  */
 export function sizeMs(files: number, bytes: number, fileMs: number = SHADOW_FILE_MS, mbMs: number = SHADOW_MB_MS): number {
   return fileMs * files + Math.ceil((mbMs * bytes) / (1024 * 1024));
+}
+
+// ── Deadlines within Node's timers (#930) ──
+
+/** `ms`, cut to {@link TIMER_MAX_MS}: what every deadline computed from the check's settings goes through. */
+export function timerMs(ms: number): number {
+  return Math.min(ms, TIMER_MAX_MS);
+}
+
+/** A batch's time bound: `ZN_BUILD_CHECK_MS` per folder and its size allowance ({@link sizeMs}), within Node's timers. */
+export function batchDeadlineMs(timeoutMs: number, folders: number, allowance: number): number {
+  return timerMs(timeoutMs * folders + allowance);
+}
+
+/** The parser's wait for a batch's syntax trees: `ZN_BUILD_CHECK_REQUEST_MS` per folder and the size allowance, within Node's timers. */
+export function treesDeadlineMs(requestMs: number, folders: number, allowance: number): number {
+  return timerMs(requestMs * folders + allowance);
+}
+
+/**
+ * The parser's wait for each request about one file (its syntax tree, its syntax errors): `ZN_BUILD_CHECK_REQUEST_MS`
+ * and `ZN_BUILD_CHECK_MB_MS` per MB of the file, within Node's timers, so a large file is not stopped for its size.
+ */
+export function fileDeadlineMs(requestMs: number, bytes: number, mbMs: number): number {
+  return timerMs(requestMs + Math.ceil((mbMs * bytes) / (1024 * 1024)));
+}
+
+/** The UTF-8 bytes of `text`, counted without encoding it (a lone surrogate counts 3, as TextEncoder writes U+FFFD). */
+export function utf8Length(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const unit = text.charCodeAt(i);
+    if (unit < 0x80) bytes += 1;
+    else if (unit < 0x800) bytes += 2;
+    else if (unit >= 0xd800 && unit <= 0xdbff && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      bytes += 4;
+      i += 1;
+    } else bytes += 3;
+  }
+  return bytes;
 }

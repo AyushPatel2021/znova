@@ -6785,7 +6785,7 @@ measured unless marked as a guess.
       folder at the limit (in one-byte, two-byte and JSON-escaped characters) runs under exactly it and one byte
       over is refused without a parser; two folders that fit only apart go to two parsers; a build passes the
       setting; the defaults agree; the setting at its bounds and past them; one module of 250 and one of 500
-      models of 30 fields, 16 modules of 14 models and one module of 20,000 one-line files pass the check at
+      models of 30 fields, 16 modules of 14 models and one module of 5,000 one-line files pass the check at
       all its default bounds, any refusal failing the test (`check-memory.test.ts`); and every spawn of
       `shadow.ts` is `prlimit` with `prlimitArgs`.
       (2026-12-29, #930, the review of #920) Three gaps the first fix left. (1) V8's heap did not follow the
@@ -6823,6 +6823,24 @@ measured unless marked as a guess.
       formula over a batch's folders, files and bytes (a silent compiler, a hanging parser, a build); the
       allowance and both settings at their bounds and past them; the out-of-memory words, V8's and Go's, and
       text that only says "out of memory"; the kept start and end of stderr.
+      (2026-12-29, the review of #930) Every deadline the check computes from its settings goes through one cut,
+      `timerMs`, to Node's longest timer, `TIMER_MAX_MS` = 2^31 - 1 ms (about 24.8 days): the time bound
+      (`batchDeadlineMs`), the wait for the syntax trees (`treesDeadlineMs`) and each request about one file
+      (`fileDeadlineMs`), and the parser cuts every wait again where it sets its timer. Node fires a longer timer
+      after 1 ms, with a warning, and the settings' ranges allow longer ones (`ZN_BUILD_CHECK_FILE_MS` at 60 s for
+      35,800 files, `ZN_BUILD_CHECK_MB_MS` at 1 h for one 1 GiB folder), so a raised setting failed the check at once.
+      Each request about one file (its syntax tree, its syntax errors) now also waits `ZN_BUILD_CHECK_MB_MS` per MB
+      of that file (sent to the parser as `mbMs`), so a large file is not stopped at the 10 s of a request (the
+      dense source took about 2.8 s per 600 KB file at load 9). The out-of-memory words are read on every line of
+      stderr as it comes, before the kept start and end are cut, since Go prints its words and then every
+      goroutine's stack, longer than the kept end. A compiler that made no program (its client builds the list
+      with `?.`) is the clear error "the TypeScript parser did not read the sources". The test of one module of
+      one-line files runs 5,000 of them, not 20,000 (98 s at load 8.4): the old path took 44 s for 1,000, so a
+      regression still fails. Tests: both size formulas at their most and every setting at its most cut to the
+      timers' most, one below kept, each formula as written below it; a check whose every deadline is past the
+      timers' most passes (unclamped it fails at once); the compiler's `GOMEMLIMIT` read in a stand-in, 85 % of
+      the limit in bytes; a parser that prints the out-of-memory words between a full kept start and a long dump
+      fails as out of memory with its fix.
       Every file the definitions load is a `.ts` ES module of the folder (ZN-M094): a `.cts`, `.mts`,
       `.js`, `.json` or test file is refused at `resolve`, and a `.ts` file that would run as CommonJS
       (no import or export) at `load`, since CommonJS reaches every built-in module through
