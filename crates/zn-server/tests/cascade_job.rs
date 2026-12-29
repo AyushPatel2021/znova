@@ -107,7 +107,7 @@ async fn drive(
     id: i64,
     done: impl Fn(Option<&JobRow>) -> bool,
 ) -> Result<Option<JobRow>> {
-    for _ in 0..400 {
+    for _ in 0..100 {
         let now = row(s, id).await?;
         if done(now.as_ref()) {
             return Ok(now);
