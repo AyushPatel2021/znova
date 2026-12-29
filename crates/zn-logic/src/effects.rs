@@ -1600,8 +1600,8 @@ impl Effects<'_> {
     /// of watches) is due for any row, or a write still to come sets off a watch of those groups:
     /// `coming(model, triggers)` answers whether one writes a row of `model` (creates or deletes
     /// one, or writes one of `triggers`). `false` means the stored value is the final one, so a
-    /// re-fit can judge it at once. Reads the plan alone, no statement: each group reached once,
-    /// each time over the plan's watches.
+    /// re-fit can judge it at once. Reads the plan alone, no statement: [`Plan::upstream`], in the
+    /// size of what reaches the group, never of the registry.
     #[must_use]
     pub fn may_recompute(
         &self,
@@ -1627,37 +1627,14 @@ impl Effects<'_> {
         {
             return true;
         }
-        let mut reached = BTreeSet::from([start]);
-        let mut feeds_itself = false;
-        let mut todo = vec![start];
-        let mut watches: Vec<(ModelRef, &Watch)> = Vec::new();
-        while let Some((owner, g)) = todo.pop() {
-            for watched in self.registry.models() {
-                let at = watched.handle();
-                for watch in self.plan.watches(at) {
-                    if watch.owner != owner || watch.target != Target::Compute(g) {
-                        continue;
-                    }
-                    watches.push((at, watch));
-                    for (i, up) in self.plan.computes(at).iter().enumerate() {
-                        if !up.fields.iter().any(|f| watch.triggers.contains(f)) {
-                            continue;
-                        }
-                        if (at, i) == start {
-                            feeds_itself = true;
-                        } else if reached.insert((at, i)) {
-                            todo.push((at, i));
-                        }
-                    }
-                }
-            }
-        }
+        let up = self.plan.upstream(model, group);
         let due = |key: &(ModelRef, usize)| {
-            (*key != start || feeds_itself)
+            (*key != start || up.feeds_itself)
                 && self.dues.computes.get(key).is_some_and(|d| !d.is_empty())
         };
-        reached.iter().any(due)
-            || watches
+        up.reached.iter().any(due)
+            || up
+                .watches
                 .iter()
                 .any(|(at, watch)| coming(*at, &watch.triggers))
     }

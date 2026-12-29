@@ -81,10 +81,22 @@ pub struct Plan {
     stored: StoredColumns,
     /// The models some `ref_many` field targets ([`Plan::linked`]).
     linked: HashSet<ModelRef>,
+    /// Per owner and target: the watches that make it due ([`Plan::watchers`]), in registry model
+    /// order then watch order. Built once with the plan, from the watches alone.
+    watchers: HashMap<(ModelRef, Target), Vec<Watcher>>,
+    /// Every `ref` and `ref_many` field pointing at each model ([`Plan::referring`]).
+    referring: HashMap<ModelRef, Vec<FieldAt>>,
 }
 
 /// Columns by table: [`Plan::stored_columns`].
 pub type StoredColumns = HashMap<Ident, HashSet<Ident>>;
+
+/// A field of a model: the model and the field's index in its `fields()`.
+pub type FieldAt = (ModelRef, usize);
+
+/// While a plan is built: per (watched model, owner, target), each watch's index in the watched
+/// model's watches by its hops, so a trigger finds the watch it merges into in one lookup.
+type Slots = HashMap<(ModelRef, ModelRef, Target), HashMap<Vec<Hop>, usize>>;
 
 /// Groups the fields `pick` selects by (declaring module, function), in declaration order.
 fn grouped(
@@ -149,6 +161,7 @@ impl Plan {
     #[must_use]
     pub fn new(registry: &Registry) -> Self {
         let mut plan = Self::default();
+        let mut slots = Slots::new();
         for model in registry.models() {
             let computes = ordered(grouped(model, |f| {
                 f.compute
@@ -161,13 +174,13 @@ impl Plan {
             });
             for (i, group) in computes.iter().enumerate() {
                 for path in &group.depends {
-                    plan.watch(registry, model, Target::Compute(i), path);
+                    plan.watch(&mut slots, registry, model, Target::Compute(i), path);
                 }
             }
             for (i, constraint) in model.constraints.iter().enumerate() {
                 if let Constraint::Logic { depends, .. } = constraint {
                     for path in depends {
-                        plan.watch(registry, model, Target::Constraint(i), path);
+                        plan.watch(&mut slots, registry, model, Target::Constraint(i), path);
                     }
                 }
             }
@@ -184,7 +197,9 @@ impl Plan {
             plan.add_incoming(model);
             plan.add_stored(model);
             plan.add_linked(model);
+            plan.add_referring(model);
         }
+        plan.index_watchers(registry);
         plan
     }
 
@@ -207,12 +222,19 @@ impl Plan {
     }
 
     /// Watches `path` of `owner` for `target` at every model it passes through.
-    fn watch(&mut self, registry: &Registry, owner: &Model, target: Target, path: &str) {
+    fn watch(
+        &mut self,
+        slots: &mut Slots,
+        registry: &Registry,
+        owner: &Model,
+        target: Target,
+        path: &str,
+    ) {
         let mut at = owner;
         let mut hops: Vec<Hop> = Vec::new();
         let parts: Vec<&str> = path.split('.').collect();
         for (i, part) in parts.iter().enumerate() {
-            self.add(at.handle(), owner.handle(), target, &hops, part);
+            self.add(slots, at.handle(), owner.handle(), target, &hops, part);
             let Some(field) = at.field(part) else {
                 return;
             };
@@ -234,27 +256,36 @@ impl Plan {
             });
             // New, moved or deleted child rows show as a change of their inverse reference.
             if let FieldKind::Children { inverse, .. } = &field.kind {
-                self.add(next.handle(), owner.handle(), target, &hops, inverse);
+                self.add(slots, next.handle(), owner.handle(), target, &hops, inverse);
             }
             if i + 1 == parts.len() {
                 // A path ending in a relation still reads which records it reaches: deleting one
                 // (its links cascade, or a `set_null` reference empties) makes the owner due.
-                self.add(next.handle(), owner.handle(), target, &hops, DELETED);
+                self.add(slots, next.handle(), owner.handle(), target, &hops, DELETED);
                 return;
             }
             at = next;
         }
     }
 
-    fn add(&mut self, at: ModelRef, owner: ModelRef, target: Target, hops: &[Hop], trigger: &str) {
+    /// Adds `trigger` to the watch of `owner` for `target` at `at` over `hops`, a new one when there
+    /// is none yet: one lookup in `slots`, so the build stays linear however many owners watch `at`.
+    fn add(
+        &mut self,
+        slots: &mut Slots,
+        at: ModelRef,
+        owner: ModelRef,
+        target: Target,
+        hops: &[Hop],
+        trigger: &str,
+    ) {
         let list = self.watches.entry(at).or_default();
-        if let Some(w) = list
-            .iter_mut()
-            .find(|w| w.owner == owner && w.target == target && w.hops == hops)
-        {
+        let slot = slots.entry((at, owner, target)).or_default();
+        if let Some(w) = slot.get(hops).and_then(|&k| list.get_mut(k)) {
             w.triggers.insert(trigger.to_owned());
             return;
         }
+        slot.insert(hops.to_vec(), list.len());
         list.push(Watch {
             owner,
             target,
@@ -490,11 +521,21 @@ fn root_columns(e: &Expr, root: &Ident, out: &mut Vec<Ident>) {
 
 #[cfg(test)]
 impl Plan {
-    /// This plan plus a watch of `path` of `owner` for its constraint 0.
+    /// This plan plus a watch of `path` of `owner` for its constraint 0, its watchers indexed again.
     fn with_path(mut self, registry: &Registry, owner: ModelRef, path: &str) -> Self {
-        if let Some(m) = registry.get(owner) {
-            self.watch(registry, m, Target::Constraint(0), path);
+        let mut slots = Slots::new();
+        for (at, list) in &self.watches {
+            for (k, w) in list.iter().enumerate() {
+                slots
+                    .entry((*at, w.owner, w.target))
+                    .or_default()
+                    .insert(w.hops.clone(), k);
+            }
         }
+        if let Some(m) = registry.get(owner) {
+            self.watch(&mut slots, registry, m, Target::Constraint(0), path);
+        }
+        self.index_watchers(registry);
         self
     }
 }
@@ -508,6 +549,145 @@ pub struct Incoming {
     pub table: Ident,
     pub column: Ident,
     pub on_delete: OnDelete,
+}
+
+// ── Who watches a group | #929 ──
+
+/// A watch seen from what it makes due: the model it watches, its index in [`Plan::watches`] of
+/// that model, and the groups of that model whose fields meet its triggers (their writes set it
+/// off), sorted, each once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Watcher {
+    pub at: ModelRef,
+    pub watch: usize,
+    pub feeders: Vec<usize>,
+}
+
+/// What can make a group due within one settle: every group whose write reaches it through any
+/// chain of watches (itself included), whether its own write reaches it again, and every watch on
+/// the way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upstream<'p> {
+    pub reached: BTreeSet<(ModelRef, usize)>,
+    pub feeds_itself: bool,
+    pub watches: Vec<(ModelRef, &'p Watch)>,
+}
+
+impl Plan {
+    /// The watches that make `target` of `owner` due, in registry model order then watch order.
+    #[must_use]
+    pub fn watchers(&self, owner: ModelRef, target: Target) -> &[Watcher] {
+        self.watchers
+            .get(&(owner, target))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// What can make compute group `group` of `model` due ([`Upstream`]): a walk over
+    /// [`Plan::watchers`] from it, each group reached once, in the size of what it reaches, never
+    /// of the registry.
+    #[must_use]
+    pub fn upstream(&self, model: ModelRef, group: usize) -> Upstream<'_> {
+        self.walk_upstream(model, group, &mut 0)
+    }
+
+    /// [`Plan::upstream`], counting in `visits` each group taken from the work list, each watcher
+    /// and each feeder it reads: the whole work of the walk.
+    fn walk_upstream(&self, model: ModelRef, group: usize, visits: &mut usize) -> Upstream<'_> {
+        let start = (model, group);
+        let mut reached = BTreeSet::from([start]);
+        let mut feeds_itself = false;
+        let mut todo = vec![start];
+        let mut watches: Vec<(ModelRef, &Watch)> = Vec::new();
+        while let Some((owner, g)) = todo.pop() {
+            *visits += 1;
+            for w in self.watchers(owner, Target::Compute(g)) {
+                *visits += 1;
+                // Never misses: the index is built from these watches.
+                let Some(watch) = self.watches(w.at).get(w.watch) else {
+                    continue;
+                };
+                watches.push((w.at, watch));
+                for &i in &w.feeders {
+                    *visits += 1;
+                    if (w.at, i) == start {
+                        feeds_itself = true;
+                    } else if reached.insert((w.at, i)) {
+                        todo.push((w.at, i));
+                    }
+                }
+            }
+        }
+        Upstream {
+            reached,
+            feeds_itself,
+            watches,
+        }
+    }
+
+    /// Indexes every watch under its owner and target, with the groups of the watched model whose
+    /// fields meet its triggers. Linear in the models, the computed fields and the triggers; in
+    /// registry order, so two plans of one registry compare equal.
+    fn index_watchers(&mut self, registry: &Registry) {
+        self.watchers.clear();
+        for model in registry.models() {
+            let at = model.handle();
+            let Some(watches) = self.watches.get(&at) else {
+                continue;
+            };
+            // A field is in exactly one group (`grouped`).
+            let by_field: HashMap<&str, usize> = self
+                .computes
+                .get(&at)
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .enumerate()
+                .flat_map(|(i, g)| g.fields.iter().map(move |f| (f.as_str(), i)))
+                .collect();
+            for (k, w) in watches.iter().enumerate() {
+                let mut feeders: Vec<usize> = w
+                    .triggers
+                    .iter()
+                    .filter_map(|t| by_field.get(t.as_str()).copied())
+                    .collect();
+                feeders.sort_unstable();
+                feeders.dedup();
+                self.watchers
+                    .entry((w.owner, w.target))
+                    .or_default()
+                    .push(Watcher {
+                        at,
+                        watch: k,
+                        feeders,
+                    });
+            }
+        }
+    }
+}
+
+// ── What points at a model | #942 ──
+
+impl Plan {
+    /// Every `ref` and `ref_many` field pointing at rows of `model`, stored or not, in registry
+    /// model then field order: what a delete of them may reach, read without a scan of the
+    /// registry.
+    #[must_use]
+    pub fn referring(&self, model: ModelRef) -> &[FieldAt] {
+        self.referring.get(&model).map_or(&[], Vec::as_slice)
+    }
+
+    /// Records each `ref` and `ref_many` field of `model` under the model it points at.
+    fn add_referring(&mut self, model: &Model) {
+        for (i, f) in model.fields().iter().enumerate() {
+            if let (FieldKind::Ref { .. } | FieldKind::RefMany { .. }, Some(target)) =
+                (&f.kind, f.target)
+            {
+                self.referring
+                    .entry(target)
+                    .or_default()
+                    .push((model.handle(), i));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

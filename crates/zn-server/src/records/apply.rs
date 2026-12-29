@@ -27,7 +27,7 @@ use zn_engine::manifest::{Constraint, FieldKind, OnDelete};
 use zn_engine::money::Write as MoneyWrite;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
-use zn_logic::plan::Watch;
+use zn_logic::plan::{FieldAt, Plan, Watch};
 use zn_logic::{Broken, Change, Create, Effects, LogicFault, NewRow, prepare};
 use zn_sql::query::{
     Agg, Aggregate, CmpOp, Cond, Delete, DeleteLinks, Dir, Fit, Insert, InsertLinks, KeepLinks,
@@ -1448,7 +1448,7 @@ impl Writer<'_> {
             return Ok(Ran::Static);
         }
         self.touched.insert(model.id.clone());
-        let Some(written) = run_deletes(self.state.registry(), model) else {
+        let Some(written) = run_deletes(self.state.registry(), self.state.plan(), model) else {
             return Ok(Ran::Static);
         };
         // A record a delete job is deleting is left out, so the run goes op by op and that op answers.
@@ -1658,27 +1658,44 @@ pub(crate) fn reads_any(cond: &Cond, tables: &[&Ident]) -> bool {
 /// answers as deleting them one at a time does; `None` otherwise: when `model` itself references
 /// one of those models (a delete would change a later row of the run), a `cascade` leads back to
 /// `model`, or one of those models restricts deletes of another (the row order would decide).
-fn run_deletes(registry: &Registry, model: &Model) -> Option<Vec<Ident>> {
+/// Reads only the fields pointing at the models it reaches ([`Plan::referring`]) and their own
+/// links, never the whole registry (#942).
+fn run_deletes(registry: &Registry, plan: &Plan, model: &Model) -> Option<Vec<Ident>> {
+    walk_deletes(registry, plan, model, &mut 0)
+}
+
+/// [`run_deletes`], counting in `visits` each field it reads.
+fn walk_deletes(
+    registry: &Registry,
+    plan: &Plan,
+    model: &Model,
+    visits: &mut usize,
+) -> Option<Vec<Ident>> {
+    let field = |(m, i): FieldAt| {
+        registry
+            .get(m)
+            .and_then(|other| other.fields().get(i).map(|f| (other, f)))
+    };
     let mut reached: Vec<ModelRef> = vec![model.handle()];
+    let mut inside: HashSet<ModelRef> = HashSet::from([model.handle()]);
     let mut i = 0;
     while let Some(&target) = reached.get(i) {
         i += 1;
-        for other in registry.models() {
-            for f in other.fields() {
-                if f.target != Some(target) {
-                    continue;
+        for &at in plan.referring(target) {
+            *visits += 1;
+            let Some((other, f)) = field(at) else {
+                continue;
+            };
+            if let FieldKind::Ref {
+                on_delete: OnDelete::Cascade,
+                ..
+            } = f.kind
+            {
+                if other.handle() == model.handle() {
+                    return None;
                 }
-                if let FieldKind::Ref {
-                    on_delete: OnDelete::Cascade,
-                    ..
-                } = f.kind
-                {
-                    if other.handle() == model.handle() {
-                        return None;
-                    }
-                    if !reached.contains(&other.handle()) {
-                        reached.push(other.handle());
-                    }
+                if inside.insert(other.handle()) {
+                    reached.push(other.handle());
                 }
             }
         }
@@ -1689,30 +1706,49 @@ fn run_deletes(registry: &Registry, model: &Model) -> Option<Vec<Ident>> {
             tables.push(t.clone());
         }
     };
+    // The fields that may act: every reference or link into a reached model, and the links of a
+    // reached model, in registry model then field order (the order of the answer).
+    let mut acting: Vec<FieldAt> = Vec::new();
     for m in &reached {
+        acting.extend_from_slice(plan.referring(*m));
         if let Some(m) = registry.get(*m) {
             add(&m.table);
+            for (k, f) in m.fields().iter().enumerate() {
+                *visits += 1;
+                if let (FieldKind::RefMany { .. }, Storage::Link(_), Some(_)) =
+                    (&f.kind, &f.storage, f.target)
+                {
+                    acting.push((m.handle(), k));
+                }
+            }
         }
     }
-    for other in registry.models() {
-        let inside = reached.contains(&other.handle());
-        for f in other.fields() {
-            let Some(target) = f.target else { continue };
-            let into = reached.contains(&target);
-            match (&f.kind, &f.storage) {
-                (FieldKind::Ref { on_delete, .. }, _) if into => {
-                    if other.handle() == model.handle()
-                        || (inside && *on_delete == OnDelete::Restrict)
-                    {
-                        return None;
-                    }
-                    if *on_delete == OnDelete::SetNull {
-                        add(&other.table);
-                    }
+    acting.sort_unstable();
+    acting.dedup();
+    for at in acting {
+        *visits += 1;
+        let Some((other, f)) = field(at) else {
+            continue;
+        };
+        let Some(target) = f.target else { continue };
+        let into = inside.contains(&target);
+        match (&f.kind, &f.storage) {
+            (FieldKind::Ref { on_delete, .. }, _) if into => {
+                if other.handle() == model.handle()
+                    || (inside.contains(&other.handle()) && *on_delete == OnDelete::Restrict)
+                {
+                    return None;
                 }
-                (FieldKind::RefMany { .. }, Storage::Link(link)) if into || inside => add(link),
-                _ => {}
+                if *on_delete == OnDelete::SetNull {
+                    add(&other.table);
+                }
             }
+            (FieldKind::RefMany { .. }, Storage::Link(link))
+                if into || inside.contains(&other.handle()) =>
+            {
+                add(link);
+            }
+            _ => {}
         }
     }
     Some(tables)
@@ -2874,7 +2910,9 @@ mod tests {
     #[test]
     fn a_delete_run_names_the_tables_it_changes_or_none() {
         let r = crate::records::demo();
-        let run = |m: &str| super::run_deletes(&r, r.model(m).unwrap_or_else(|| panic!("{m}")));
+        let plan = zn_logic::Plan::new(&r);
+        let run =
+            |m: &str| super::run_deletes(&r, &plan, r.model(m).unwrap_or_else(|| panic!("{m}")));
         assert_eq!(
             run("demo:item"),
             Some(vec![
@@ -2921,7 +2959,12 @@ mod tests {
         ] {
             let r = demo_with(model, &f);
             let m = r.model(deleted).unwrap_or_else(|| panic!("{deleted}"));
-            assert_eq!(super::run_deletes(&r, m), None, "{model} {f}");
+            assert_eq!(
+                super::run_deletes(&r, &zn_logic::Plan::new(&r), m),
+                None,
+                "{model} {f}"
+            );
+            assert_eq!(scan_deletes(&r, m), None, "{model} {f}");
         }
     }
 
@@ -3273,5 +3316,206 @@ mod tests {
         coming.from = Some(3);
         assert!(!coming.sets_off(2, &triggers(&["price"])));
         assert!(!coming.sets_off(3, &triggers(&["anything"])));
+    }
+
+    // ── A delete run reads the plan, never the whole registry | #942 ──
+
+    /// [`super::run_deletes`] as it was before the plan's index: each model reached scans every
+    /// field of the registry. The reference the index must answer exactly like.
+    fn scan_deletes(
+        registry: &zn_engine::registry::Registry,
+        model: &zn_engine::registry::Model,
+    ) -> Option<Vec<zn_sql::Ident>> {
+        use zn_engine::manifest::{FieldKind, OnDelete};
+        use zn_engine::registry::{ModelRef, Storage};
+        let mut reached: Vec<ModelRef> = vec![model.handle()];
+        let mut i = 0;
+        while let Some(&target) = reached.get(i) {
+            i += 1;
+            for other in registry.models() {
+                for f in other.fields() {
+                    if f.target != Some(target) {
+                        continue;
+                    }
+                    if let FieldKind::Ref {
+                        on_delete: OnDelete::Cascade,
+                        ..
+                    } = f.kind
+                    {
+                        if other.handle() == model.handle() {
+                            return None;
+                        }
+                        if !reached.contains(&other.handle()) {
+                            reached.push(other.handle());
+                        }
+                    }
+                }
+            }
+        }
+        let mut tables: Vec<zn_sql::Ident> = Vec::new();
+        let mut add = |t: &zn_sql::Ident| {
+            if !tables.contains(t) {
+                tables.push(t.clone());
+            }
+        };
+        for m in &reached {
+            if let Some(m) = registry.get(*m) {
+                add(&m.table);
+            }
+        }
+        for other in registry.models() {
+            let inside = reached.contains(&other.handle());
+            for f in other.fields() {
+                let Some(target) = f.target else { continue };
+                let into = reached.contains(&target);
+                match (&f.kind, &f.storage) {
+                    (FieldKind::Ref { on_delete, .. }, _) if into => {
+                        if other.handle() == model.handle()
+                            || (inside && *on_delete == OnDelete::Restrict)
+                        {
+                            return None;
+                        }
+                        if *on_delete == OnDelete::SetNull {
+                            add(&other.table);
+                        }
+                    }
+                    (FieldKind::RefMany { .. }, Storage::Link(link)) if into || inside => add(link),
+                    _ => {}
+                }
+            }
+        }
+        Some(tables)
+    }
+
+    /// The registries of the engine fixtures (contacts, sales, invoicing and their bridge).
+    fn engine_fixtures() -> zn_engine::registry::Registry {
+        let manifests: Vec<zn_engine::manifest::Manifest> = [
+            include_str!("../../../zn-engine/tests/fixtures/contacts.json"),
+            include_str!("../../../zn-engine/tests/fixtures/sales.json"),
+            include_str!("../../../zn-engine/tests/fixtures/invoicing.json"),
+            include_str!("../../../zn-engine/tests/fixtures/sales_invoicing.json"),
+        ]
+        .iter()
+        .map(|t| serde_json::from_str(t).unwrap_or_else(|e| panic!("{e}")))
+        .collect();
+        zn_engine::registry::Registry::load(&manifests, &zn_engine::physical::Catalog::default())
+            .unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    /// A registry of `n` models (`n` a multiple of 4) of 14 fields: each references the first
+    /// with `set_null` and links to it, and, unless its number is a multiple of 4, the model
+    /// before it with `cascade`: chains of four models a delete of the chain's first reaches.
+    fn delete_scale(n: usize) -> zn_engine::registry::Registry {
+        let id = |i: usize| format!("wide:t{i:04}");
+        let models: Vec<serde_json::Value> = (0..n)
+            .map(|i| {
+                let mut fields: Vec<serde_json::Value> = (0..10)
+                    .map(|f| {
+                        json!({
+                            "name": format!("f{f}"), "stable_id": f + 1, "label": "A number",
+                            "help": "A number", "type": { "kind": "int" },
+                        })
+                    })
+                    .collect();
+                fields.push(json!({
+                    "name": "first", "stable_id": 11, "label": "First", "help": "The first model",
+                    "type": { "kind": "ref", "target": id(0), "on_delete": "set_null" },
+                }));
+                fields.push(json!({
+                    "name": "tags", "stable_id": 12, "label": "Tags", "help": "Links to the first",
+                    "type": { "kind": "ref_many", "target": id(0) },
+                }));
+                if i % 4 != 0 {
+                    fields.push(json!({
+                        "name": "up", "stable_id": 13, "label": "Up", "help": "The model before",
+                        "type": { "kind": "ref", "target": id(i - 1), "on_delete": "cascade" },
+                    }));
+                }
+                json!({
+                    "id": id(i), "stable_id": i + 1, "label": "Wide", "help": "A wide model",
+                    "fields": fields,
+                })
+            })
+            .collect();
+        let manifest: zn_engine::manifest::Manifest = serde_json::from_value(json!({
+            "format": 1,
+            "module": {
+                "name": "wide", "version": "0.1.0", "framework": "^0.1", "label": "Wide",
+                "summary": "Many models for the delete run's scale test",
+            },
+            "models": models,
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        zn_engine::registry::Registry::load(&[manifest], &zn_engine::physical::Catalog::default())
+            .unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    /// Every model of the demo, the engine fixtures and a patched demo answers as the scan did.
+    #[test]
+    fn a_delete_run_answers_as_the_registry_scan_did() {
+        let field = |name: &str, target: &str, on_delete: &str| {
+            json!([{
+                "name": name, "stable_id": 90, "label": name, "help": "A test reference",
+                "type": { "kind": "ref", "target": target, "on_delete": on_delete },
+            }])
+        };
+        let registries = [
+            crate::records::demo(),
+            engine_fixtures(),
+            demo_with("demo:note", &field("origin", "demo:item", "restrict")),
+            demo_with("demo:item", &field("first", "demo:note", "cascade")),
+        ];
+        let (mut some, mut none) = (0, 0);
+        for r in &registries {
+            let plan = zn_logic::Plan::new(r);
+            for m in r.models() {
+                let answer = super::run_deletes(r, &plan, m);
+                assert_eq!(answer, scan_deletes(r, m), "{}", m.id);
+                if answer.is_some() {
+                    some += 1
+                } else {
+                    none += 1
+                }
+            }
+        }
+        assert!(some > 0 && none > 0, "both answers are met: {some} {none}");
+    }
+
+    /// A delete run reads the same fields in a registry of 20 models as in one of 2,000, and
+    /// answers as the scan did there.
+    #[test]
+    fn a_delete_run_does_not_grow_with_the_registry() {
+        let walk = |n: usize| {
+            let r = delete_scale(n);
+            let plan = zn_logic::Plan::new(&r);
+            let chain = r
+                .model(&format!("wide:t{:04}", n - 4))
+                .unwrap_or_else(|| panic!("chain"));
+            let mut visits = 0;
+            let answer = super::walk_deletes(&r, &plan, chain, &mut visits);
+            assert_eq!(answer, scan_deletes(&r, chain));
+            // Every 32nd model and the first (whose references reach every model) answer as the
+            // scan did too.
+            for m in r.models().iter().step_by(32) {
+                assert_eq!(
+                    super::run_deletes(&r, &plan, m),
+                    scan_deletes(&r, m),
+                    "{}",
+                    m.id
+                );
+            }
+            let tables: Vec<String> = answer
+                .unwrap_or_else(|| panic!("a chain deletes together"))
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            (tables, visits)
+        };
+        let (small, small_visits) = walk(20);
+        let (large, large_visits) = walk(2_000);
+        assert_eq!(small_visits, large_visits);
+        // The chain's four tables and their four link tables.
+        assert_eq!(small.len(), 8, "{small:?}");
+        assert_eq!(large.len(), 8, "{large:?}");
     }
 }
