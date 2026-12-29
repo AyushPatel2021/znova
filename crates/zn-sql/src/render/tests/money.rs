@@ -552,7 +552,7 @@ fn a_recut_page_reads_without_a_lock_and_rechecks_what_it_recuts() {
         r#""zn$c2"."id" = "zn$r"."other_currency") AS "d1""#,
         r#""zn$a"."charge"), "amount" = coalesce((SELECT CASE WHEN"#,
         r#"ELSE false END OR CASE WHEN "zn$p"."d1" BETWEEN"#,
-        r#"IS NOT NULL OR (SELECT CASE WHEN"#,
+        "IS NOT NULL OR (SELECT CASE WHEN",
         r#""zn$a"."other_currency") AS "d")"#,
         r#"(SELECT count(*) FROM "zn$p" WHERE "zn$p"."v1" IS NOT NULL AND NOT"#,
     ] {

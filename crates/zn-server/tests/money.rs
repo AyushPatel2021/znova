@@ -778,9 +778,9 @@ fn a_switch_refits_a_computed_amount_its_recompute_leaves_unchanged() -> Result 
         // B: a switch whose recompute changes the fee writes it through the fit, so the re-fit
         // after the recomputes sends nothing. One update either way: the switch whose fee stays
         // sends exactly what the switch whose fee changes sends.
-        let changes = flat_order(&s, "B1", "cents").await?;
+        let moving = flat_order(&s, "B1", "cents").await?;
         let ((status, body), changed) =
-            patch_counted(&s, changes, json!({"currency": jpy, "terms": "whole"})).await?;
+            patch_counted(&s, moving, json!({"currency": jpy, "terms": "whole"})).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["record"]["flat"], json!("17"), "{body}");
         assert_eq!(
