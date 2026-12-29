@@ -9901,7 +9901,8 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     read by the lateral above, every branch gated on `count > rows` (checked once per group before it reads). A
     group takes exactly one side; when no group is small, the semi join's inner side is empty and the hash join
     ends after the one outer row it fetches first, so the scan side costs nothing. `rows` is `ZN_GROUP_SCAN_ROWS`
-    (default 2,000, 0 to 1,000,000; 0 reads every group by its lateral (or by its walk, #881); out of range
+    (default 2,000, 0 to 1,000,000; 0 reads every group by its lateral (or by its walk, #881; with no index for
+    the order only past an eighth of the page, #891); out of range
     `ZN-H733` inside
     `ZN-H430`), bound once for both sides. The `ref` keys' laterals stay behind the gate (#848), and so do both
     sides. On the scan side a nullable key compares as `ARRAY[k]` (array equality takes two nulls as equal and
@@ -9979,8 +9980,7 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     19, and fixes neither ad hoc groupings nor the first reads; a grouping used often belongs in the view's
     declared `group_by`, which the planner indexes); the seek alone (one early row per group puts it back at the
     start, 7.5 to 8.8 s); every group by the scan (2.3 to 2.7 s where the laterals take 0.3 to 0.4 s). A records
-    order no index holds whole keeps the laterals (9.3 s for 80 spread large groups, where the scan alone takes
-    2.6 s but loses on few huge groups): its own issue, #891. Proved in `crates/zn-sql/tests/grouped.rs`: over
+    order no index holds whole keeps the laterals, bounded by the share below (#891). Proved in `crates/zn-sql/tests/grouped.rs`: over
     four layouts (the key following the order, an early row per group, spread, few huge with many tiny), a
     nullable first order term both ways, a twin order, the null key group, a filter dropping each group's head,
     a clustered filter and the fixture's own reads, at splits 0, 3, 100 and every group, from the seek and
@@ -9989,6 +9989,58 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     index condition and reads at most `cap + 1` rows while the scan side fetches at most one, and on the
     early-row page each walk reads at most its count and the scan numbers exactly the short groups' rows; a
     group of exactly the split is not walked; one statement.
+    *A lateral only past an eighth of the page* (2026-12-29, #891). Where no index holds the records' order
+    (`Walk::Laterals`), a large group's lateral is one read of the filter and a top-N of `cap + 1`, so a page of
+    p large groups cost p reads: 37 month groups of 27,000 on 1M orders ordered by `total` answered `503
+    ZN-H453` at 8.0 s over HTTP (the 2026-12-29a review). Now a group of more than `rows` records takes its
+    lateral only when it also holds more than an eighth of the page's records (`count * 8 > the sum of the
+    page's counts`, `zn_sql::render::LATERAL_SHARE`); every other group of the page goes to the partitioned scan
+    (`count <= rows OR count * 8 <= sum`, the gate's complement, so a group takes exactly one side). The sum is an
+    uncorrelated scalar subquery over `"zn$p"` (alias `"zn$q"`) in both conditions: Postgres runs it once as an
+    init plan per condition and checks the laterals' one in each branch's one-time filter, so a lateral not
+    taken reads nothing. No new parameter (8 is a literal), no contract change (`KeyPath`, `Walk` and `Seek`
+    keep their shape), no new setting: 8 picks a plan, caps no data and bounds no input, and the bound holds for
+    any value of at least 2. The bound: the group page reads the filter once; fewer than 8 large groups are read
+    by a lateral each, one read of the tenant through the filter and a top-N; every other group by the one scan
+    side, one more read and a sort of at most the page's rows (at most the filter). So a page costs at most 9
+    reads and one sort of the filter, never groups x rows. With no grouping the one group holds the whole page,
+    so past `rows` it keeps its lateral. `ZN_GROUP_SCAN_ROWS` 0 no longer sends every group to its lateral on
+    this path, only those past the share. Why 8 (the design's measurements, 1M and 200k rows, an order on a
+    text field): all laterals and all sorted tie at 10 equal groups covering the filter; the marginal group,
+    beside a scan side that runs anyway, crosses between a tenth and a seventh of the page (groups of 10.1% lost
+    1.0 to 1.2 s on their laterals, groups of 15% won 0.4 s); 8 keeps the 15% and 20% wins, and its worst case,
+    groups just over an eighth, costs 0.3 s over the scan side (3.66 against 3.36 s). Every layout measured
+    there was under 5 s, against main over it on 80 spread groups of 12,500 (14 to 17 s), 20 and 40 equal
+    groups (5.4 and 9.9 s) and 5 x 150,000 beside 75 x 3,333 (25.2 s), with md5-identical answers on every
+    layout, both filters, the nullable key and shares 6, 8 and 10. Measured again on this build's statement
+    (scratch database, 1M orders of one tenant beside 1k of another, eight record columns, ordered by
+    `numeric` `total` then id with no index for it, FORCE RLS as the application role, `jit` off, typed
+    parameters, page 80, `cap` 20, `rows` 2,000, best of 3, the VM at load 4 to 7 on 2 cores): 37 groups of
+    27,000, main 7.14 s (17.6 s in `EXPLAIN ANALYZE`, 37 laterals of a 1M-row scan each), now 3.30 s (no
+    lateral, one sort spilling 88 MB); 80 spread groups of 12,500, main 12.91 s (28.4 s in `EXPLAIN`, 80
+    laterals), now 2.80 s; 5 groups of 200,000, main 1.47 s, now 1.34 s (the same 5 laterals, the scan side
+    empty); every group by the scan alone 3.31, 2.85 and 3.17 s. Answers md5-identical in every form.
+    Rejected (the design): one form for the whole page, every large group by its lateral or every one sorted
+    (a page mixing huge and medium groups loses either way: 25.2 s or 3.3 to 4.0 s against 3.05 s per group);
+    the scan for every group (few huge groups go from 1.9 to 3.4 s, #881's rejected form); an incremental sort
+    (needs input presorted on the keys, which no index gives here); a top-N aggregate per group (a framework
+    function, slower per row than the sort); an index on demand (runtime DDL outside the planner; a sort used
+    often belongs in the view's declared order, which the planner indexes, and then the walk applies). Measured
+    and not adopted: a narrow window, numbering only the keys, the order terms and the id and fetching the kept
+    rows by primary key (a `LATERAL ... LIMIT 1` per kept row; a plain join was hashed over the whole table,
+    3.55 s). At `cap` 20 it was faster (37 groups 2.74 against 3.30 s, the sort spilling 32 MB instead of 88;
+    80 spread 2.35 against 2.80 s; with two record columns 2.75 to 2.85 against 2.86 to 2.89 s), but each kept
+    row is a random heap probe, so at `cap` 1,000 (80,000 kept rows) it was slower (2 columns 3.20 to 3.24
+    against 2.35 to 2.69 s, 8 columns 3.48 against 3.12 s): it does not win on every page, and the worst case is
+    the one the bound is for. Risk accepted: a selective unindexed caller filter still sends a group holding a
+    fifth of the filter to its lateral, which reads every row the filter crosses (1.1 to 1.4 s against 0.6 s
+    sorted at 1M); never slower than main (the same plan) and at most 7 reads. Rule 17: one statement
+    (`crates/zn-server/tests/roundtrips.rs` "group orders by an unindexed field with records in an unindexed
+    order" stays at 1). Proved in `crates/zn-sql/tests/grouped.rs` by loops, never time: few huge groups run
+    exactly their 5 laterals and the scan numbers nothing; many medium groups and a page of 80 large groups run
+    none and the scan numbers them; a mix runs exactly its 2 groups past the share; 8 equal groups (exactly an
+    eighth each) run none and one card more in one group runs exactly that one; the share's init plans run once;
+    every share layout at splits 0, 3 and every group answers what the laterals answer.
     Should a page pass the statement bound (a 10M row filter is about ten times these times, the aggregate
     alone near the bound), the read is refused with `ZN-H453` like any aggregate under the lane limits, never
     cut silently, and a narrower filter is answered (rule 18). The caller's scope and filter stay in the `WHERE`

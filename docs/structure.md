@@ -1563,10 +1563,14 @@ group of a grouping no index leads with is
 read by the page's one partitioned scan while
 its count is at most this; above it, walked
 along the records' order when an index holds
-it whole (#881), else by its own lateral; 0
-walks (or reads by its lateral) every group
-first; out of range ZN-H733 inside ZN-H430;
-decisions 5 *A view's grouping*);
+it whole (#881), else by its own lateral, but
+only when it also holds more than an eighth
+of the page's records (#891, the scan takes
+the rest); 0 walks every group first, and
+with no index for the order sends a group to
+its lateral only past that eighth; out of
+range ZN-H733 inside ZN-H430; decisions 5 *A
+view's grouping*);
 writes, decisions 8 "Waves":
 ZN_LOCK_CAP 10000 (1 to 1000000; also cuts
 a write set's runs, decisions 2.3

@@ -175,7 +175,8 @@ and `crates/zn-server/tests/grouped.rs` (search continues a group, cuts with `ne
 bench `zn-server/grouped` (fit and render, 20 groups of 20). A grouping no index leads with splits its groups by
 count (#841): the small ones by one partitioned scan, the large ones walked along the order index from their seek
 when an index holds the records' order, each read bounded by its group's count (#881, decisions 5 *The bounded
-walk*; bench `zn-server/grouped_walk`), else by a lateral each.
+walk*; bench `zn-server/grouped_walk`), else by a lateral each, only for a group past an eighth of the page (the
+rest by the scan, so fewer than 8 laterals a page; #891, decisions 5 *A lateral only past an eighth of the page*).
 Window filter contract (#603, VK4 PR 0; decisions 4.2 part 3 "The window filter: its contract"): the
 `{"window": ...}` node in the engine, the filter schema and its vectors and the SDK (`within()`), refused in every
 declared filter (`ZN-F219`, `zn check` and the SDK's `declaredAst`) and from every caller until it compiles
