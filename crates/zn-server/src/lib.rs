@@ -249,6 +249,9 @@ pub enum StartError {
     /// `ZN-H666`: a writer of `zn_sql::ddl::WRITERS` is missing or unlike its entry, or the audit
     /// role owns another object (why).
     Writers { role: String, why: String },
+    /// The outbound HTTP client cannot be built, with egress's own `ZN-G` code (`ZN-G820`: the
+    /// system's root certificates cannot be loaded; its settings were checked with the rest).
+    Egress(zn_egress::EgressError),
 }
 
 impl fmt::Display for StartError {
@@ -275,18 +278,7 @@ impl fmt::Display for StartError {
                 modules.join(", ")
             ),
             Self::Logic(m) => write!(f, "ZN-H437: the module logic cannot start: {m}"),
-            Self::AllHeld { tenants, codes } => {
-                let codes = if codes.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", codes.join(", "))
-                };
-                write!(
-                    f,
-                    "ZN-H439: every tenant ({tenants}) is held: the shipped data of this release \
-                     does not load for any of them{codes}; fix the release's data or roll back"
-                )
-            }
+            Self::AllHeld { tenants, codes } => f.write_str(&all_held(*tenants, codes)),
             Self::Jobs(m) => write!(f, "ZN-H440: the job worker cannot start: {m}"),
             Self::Across { role, why } => write!(
                 f,
@@ -352,6 +344,7 @@ impl fmt::Display for StartError {
                 f,
                 "ZN-H666: the writer definers of ZN_AUDIT_ROLE {role:?} are not in place: {why}"
             ),
+            Self::Egress(e) => e.fmt(f),
         }
     }
 }
@@ -728,6 +721,11 @@ async fn run(
         })?,
     );
     state.set_trusted_proxies(config.trusted_proxies.clone());
+    // The one outbound client, before anything that could call out: its limits checked with the
+    // rest of the settings, so only its TLS setup (`ZN-G820`) can refuse here.
+    state.set_egress(
+        zn_egress::Egress::with_settings(config.egress.clone()).map_err(StartError::Egress)?,
+    );
     // The filestore, before the listener: its directories made and checked (`ZN-F245`).
     if let Some(files) = zn_files::Files::open(config.files.clone()).map_err(files_refused)? {
         state.set_files(files);
@@ -1189,6 +1187,15 @@ mod tests {
             assert!(text.contains(&function), "{function}: {text}");
         }
     }
+
+    /// An egress client that cannot start carries egress's own code (#943).
+    #[test]
+    fn an_egress_client_that_cannot_start_keeps_its_code() {
+        let e = StartError::Egress(zn_egress::EgressError::TlsSetup("no roots".to_owned()));
+        let text = e.to_string();
+        assert!(text.starts_with("ZN-G820: "), "{text}");
+        assert!(text.contains("no roots"), "{text}");
+    }
 }
 
 // ── The checked request pool (#833 step 5b) ──
@@ -1199,4 +1206,19 @@ mod tests {
 pub struct CheckedPool {
     pub db: Db,
     pub schema: String,
+}
+
+// ── the start refused for held tenants ──
+
+/// `ZN-H439`'s text: every tenant (`tenants`) is held, with the codes that held them.
+fn all_held(tenants: usize, codes: &[String]) -> String {
+    let codes = if codes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", codes.join(", "))
+    };
+    format!(
+        "ZN-H439: every tenant ({tenants}) is held: the shipped data of this release does not load \
+         for any of them{codes}; fix the release's data or roll back"
+    )
 }

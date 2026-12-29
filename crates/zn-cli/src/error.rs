@@ -156,6 +156,7 @@ fn start_code(e: &StartError) -> &'static str {
         StartError::DefaultGrant { .. } => "ZN-H524",
         StartError::Audit { .. } => "ZN-H665",
         StartError::Writers { .. } => "ZN-H666",
+        StartError::Egress(e) => e.code(),
     }
 }
 
