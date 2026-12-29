@@ -190,7 +190,7 @@ fn without_sources_the_manifest_line_is_used() {
     // An extension file is models/<owner>_<entity>.ts.
     let ext = dir.join("models");
     if let Err(e) = std::fs::create_dir_all(&ext)
-        .and_then(|()| std::fs::write(ext.join("o_b.ts"), "x\nextendModel(\"o:b\", {\n})\n"))
+        .and_then(|()| std::fs::write(ext.join("o_b.ts"), "x\nextend(\"o:b\", {\n})\n"))
     {
         panic!("{e}");
     }

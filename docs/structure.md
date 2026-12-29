@@ -709,8 +709,8 @@ znova/
 
 Every module, first-party or external, has exactly this shape. Only the folders it needs exist.
 One file per model holds its fields and its behaviour in named sections (decisions 4 "Module authoring");
-tests sit beside what they test. `logic/` and `security.ts` still build, for modules not moved yet, and
-retire once none uses them.
+tests sit beside what they test. `security.ts` is retired and refused (#400); `logic/` still builds function
+files a schedule names (the upgrade fixture's history versions use it).
 
 ```
 modules/<name>/

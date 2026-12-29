@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 
 import { build as sdkBuild, type BuildManyOptions, buildMany as sdkBuildMany, type BuildOptions, type BuildResult } from "../src/build.ts";
+import { sentence } from "../src/emit.ts";
 
 export const REPO = resolve(import.meta.dirname, "../../..");
 export const SPEC = join(REPO, "spec");
@@ -53,8 +54,8 @@ export const MODULE_TS = (name: string, depends: readonly string[] = []): string
 
 /** A model file with the given string fields. */
 export const MODEL_TS = (id: string, fields: readonly string[]): string =>
-  `import { defineModel, f } from "@znova/sdk";\nexport const M = defineModel(${JSON.stringify(id)}, { label: "M", help: "Test model", fields: { ${fields
-    .map((name) => `${name}: f.string({ help: "x", pii: false })`)
+  `import { f, model } from "@znova/sdk";\nexport const M = model(${JSON.stringify(id)}, { label: "M", help: "Test model", fields: { ${fields
+    .map((name) => `${name}: f.string(${JSON.stringify(sentence(name))}).help("x").pii(false)`)
     .join(", ")} } });\n`;
 
 // ── A shared compile cache for the tests (decisions 4 "The compile cache") ──

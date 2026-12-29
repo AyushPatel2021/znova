@@ -329,7 +329,7 @@ export function chainComputed(chain: FieldChain): { readonly store: boolean } | 
 
 /**
  * The manifest field of `chain`, field `name` of `owner`: compute and function default from the
- * model's sections. Missing help is ZN-M050; the per-kind checks are those of the option builders.
+ * model's sections. Missing help is ZN-M050; the per-kind checks are `makeField`'s (`fields.ts`).
  */
 export function chainDef(owner: string, name: string, chain: FieldChain, sources: { readonly compute?: ComputeOptions; readonly defaultFunction?: string } = {}): FieldDef {
   const s = state(chain);

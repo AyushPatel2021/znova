@@ -14,7 +14,7 @@ import { cacheFolder, CHECK_ADDRESS_MB, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, 
 
 export const HELP = `usage: zn-build <module-dir>... [--rename OLD=NEW]... [--retire KEY]... [--frozen] [--rebuild] [--module-path DIR]...
 
-Compiles <module-dir>/module.ts, models/*.ts and security.ts to <module-dir>/dist/manifest.json and
+Compiles <module-dir>/module.ts, models/*.ts and roles.ts to <module-dir>/dist/manifest.json and
 assigns stable ids in <module-dir>/schema.lock.json (commit it). models/ holds only snake_case .ts files
 and their .test.ts, directly in the folder (anything else is ZN-M038).
 

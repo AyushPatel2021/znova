@@ -2,30 +2,22 @@
 // marked @ts-expect-error compiles, or if a valid line does not. Never executed (`system-columns.test.ts`
 // runs the same definitions and pins the SDK's classes to the engine's).
 
-import { action, cond, defineModel, defineSchedule, f, type FieldPath, type Filter, logic, type LooseFields, type OrderTerm, type Path, type PathRef, type Paths, type SystemColumnName, type SystemColumns } from "../src/index.ts";
+import { cond, defineSchedule, f, type FieldDef, type FieldPath, type Filter, type LooseFields, type ModelRef, type Path, type PathRef, type Paths, type SystemColumnName, type SystemColumns } from "../src/index.ts";
+import type { FieldChain, TraitsFor } from "../src/chain.ts";
 import type { SYSTEM_COLUMN_CLASSES } from "../src/fields.ts";
+import type { OrderTerm } from "../src/model.ts";
 import type { Where } from "../src/condition.ts";
 
-const fields = {
-  title: f.string({ help: "What the task is", pii: false, required: true }),
-  due_on: f.date({ help: "When it is due", pii: false }),
-  owner: f.ref({ help: "Who does it", target: "base:user" }),
+const chains = {
+  title: f.string("Title").help("What the task is").pii(false).required(),
+  due_on: f.date("Due on").help("When it is due").pii(false),
+  owner: f.ref("base:user", "Owner").help("Who does it"),
 };
-type TaskFields = typeof fields;
+/** The filter traits of chain fields (`TraitsFor`), as typed sorts, paths and filters read them. */
+type TaskFields = { readonly [K in keyof typeof chains]: (typeof chains)[K] extends FieldChain<infer S> ? FieldDef<TraitsFor<S>> : never };
+declare const Task: ModelRef<TaskFields>;
 
-// Sorts: every system column, alone or after a field, either way.
-export const Task = defineModel(
-  "todo:task",
-  { label: "Task", help: "Something to do", fields },
-  {
-    display: "title",
-    order: [{ field: "created_at", desc: true }, { field: "due_on" }, { field: "id" }],
-    capabilities: { embed: ["title", "owner.name"] },
-    constraints: [logic("due_after_creation", { function: "dueAfterCreation", depends: ["due_on", "created_at", "owner.created_at"] }, "A task is due after it was created")],
-    actions: [action({ name: "close", label: "Close", help: "Closes the tasks", function: "closeTasks", ai: "confirm", records: "many", reads: ["title", "version", "updated_by", "owner.updated_at"] })],
-  },
-);
-
+// Sorts (`OrderTerm`, what `model()`'s `order` compiles to): every system column, alone or after a field, either way.
 export const sorts: readonly OrderTerm<TaskFields>[] = [
   { field: "id" },
   { field: "version", desc: true },
@@ -70,20 +62,6 @@ export const embedded: readonly FieldPath<TaskFields>[] = ["title", "owner.name"
 // @ts-expect-error a system column is no embed path
 export const embedSystem: FieldPath<TaskFields> = "created_at";
 
-defineModel(
-  "todo:note",
-  { label: "Note", help: "A remark", fields: { body: f.text({ help: "What it says", pii: false }) } },
-  // @ts-expect-error embed refuses a system column
-  { capabilities: { embed: ["updated_at"] } },
-);
-
-defineModel(
-  "todo:remark",
-  { label: "Remark", help: "A remark", fields: { body: f.text({ help: "What it says", pii: false }) } },
-  // @ts-expect-error a sort never names tenant_id
-  { order: [{ field: "tenant_id" }] },
-);
-
 defineSchedule({
   name: "sweep",
   label: "Sweep",
@@ -108,7 +86,7 @@ defineSchedule({
   reads: ["tenant_id"],
 });
 
-// A model of another module (`modelRef`): any path, as before.
+// A model of another module: any path, as before.
 export const loosePath: Path<LooseFields> = "anything.at_all";
 
 // The classes: `SystemColumns` and the condition lambdas' `Where` follow `SYSTEM_COLUMN_CLASSES`, so the

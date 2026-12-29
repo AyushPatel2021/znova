@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { and, check, cond, ctx, date, defineModel, defineModule, defineSchedule, f, type Filter, type FilterJson, type LooseFields, not, or, rule, type SystemColumns, within } from "../src/index.ts";
+import { and, cond, ctx, date, defineModule, defineSchedule, f, type Filter, type FilterJson, type LooseFields, model, not, or, type SystemColumns, within } from "../src/index.ts";
+import { chainDef } from "../src/chain.ts";
 import { emitTemplate } from "../src/emit.ts";
 import { declaredAst } from "../src/filter.ts";
-import { type Model, SYSTEM_COLUMNS } from "../src/model.ts";
+import { check, defineModel, type Model, SYSTEM_COLUMNS } from "../src/model.ts";
 import { readJson, SPEC } from "./helpers.ts";
 
 type Any = Filter<LooseFields>;
@@ -82,7 +83,7 @@ test("typed paths offer exactly the system columns a filter may name", () => {
 });
 
 test("a typed filter on a system column writes the plain condition", () => {
-  const Team = defineModel("crm:team", { label: "Team", help: "A group of people", fields: { name: f.string({ help: "Name", pii: false }) } });
+  const Team = model("crm:team", { label: "Team", help: "A group of people", fields: { name: f.string("Name").help("Name").pii(false) } });
   const members: Filter<typeof Team.fields> = cond("id", "in", ctx("companies"));
   const recent: Filter<typeof Team.fields> = and(cond("created_at", ">=", date("today-7d")), cond("created_by", "=", ctx("user")));
   assert.deepEqual(members.ast, ["id", "in", { $ctx: "companies" }]);
@@ -115,7 +116,8 @@ test("a window spans fields of the model itself, never a path or the same field 
 });
 
 test("a window in a declared filter is ZN-F219 at its pointer, at every site", () => {
-  const fields = { due_on: f.date({ help: "Due", pii: false }), state: f.enum({ help: "Stage", values: { open: "Open", won: "Won" } }) };
+  // `defineModel` and `check`, internal since #400, are what `model()` builds on; they take manifest fields.
+  const fields = { due_on: chainDef("crm:lead", "due_on", f.date("Due on").help("Due").pii(false)), state: chainDef("crm:lead", "state", f.enum("State", { open: "Open", won: "Won" }).help("Stage")) };
   type F = typeof fields;
   const Lead = defineModel("crm:lead", { label: "Lead", help: "A lead", fields });
   const span: Filter<F> = within({ start: "due_on", from: "2026-01-01", to: "2026-02-01" });
@@ -123,10 +125,9 @@ test("a window in a declared filter is ZN-F219 at its pointer, at every site", (
   const Deal = defineModel("crm:deal", { label: "Deal", help: "A deal", fields }, { capabilities: { immutableWhen: or(open, not(span)) } });
   const module = defineModule({ name: "crm", version: "0.1.0", framework: "^0.1", label: "Crm", summary: "Test module", depends: [] });
   const sites: readonly [() => unknown, RegExp][] = [
-    [() => rule(Lead, { name: "own", ops: { read: true }, filter: span }), /ZN-F219: rule own holds a window at \/window/],
     [() => check<F>("in_month", and(open, span), "m"), /ZN-F219: check constraint in_month holds a window at \/and\/1\/window/],
     [
-      () => emitTemplate({ module, models: [Deal as unknown as Model], extensions: [], security: undefined, schedules: [] }),
+      () => emitTemplate({ module, models: [Deal as unknown as Model], extensions: [], schedules: [] }),
       /ZN-F219: immutable_when holds a window at \/or\/1\/not\/window/,
     ],
     [
