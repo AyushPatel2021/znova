@@ -629,6 +629,17 @@ function limitOf(text: string, name: string): number | undefined {
   return found !== null && found[1] === found[2] ? Number(found[1]) : undefined;
 }
 
+/**
+ * Whether `lines` (`data <MiB>` after each buffer of 64 MiB a fixture took) show it stopped by a data limit of
+ * `limitMb`: at least one buffer taken, never over the limit, and the last within a buffer and 8 MiB of slack (what
+ * the process allocates between buffers) of it, so the next buffer was refused for the limit.
+ */
+function stoppedAt(lines: readonly string[], limitMb: number): boolean {
+  const data = lines.filter((line) => line.startsWith("data ")).map((line) => Number(line.slice("data ".length)));
+  const last = data.at(-1);
+  return last !== undefined && data.every((mb) => mb <= limitMb) && last > limitMb - 64 - 8;
+}
+
 /** The parser's error as text, or "the parser did not fail". */
 async function failure(sources: ReadonlyMap<string, string>, bounds: Parameters<typeof findShadowedBuilders>[1]): Promise<string> {
   return findShadowedBuilders(sources, bounds).then(
@@ -689,10 +700,10 @@ test("a parser that runs out of its memory is stopped at the limit and fails onc
     assert.match(error.message, /^ZN-M036: the check of today, always and never failed \(exit code 1\) \(out of memory: it and its compiler may use 1100 MiB each, ZN_BUILD_CHECK_MEMORY_MB\)/);
     assert.match(error.message, /Array buffer allocation failed/);
     assert.equal(error.fix, MEMORY_FIX);
-    // The limit stopped it: it took more than half of its 1100 MiB (Node itself holds the rest), never more.
+    // The limit stopped it: the data the kernel counted never went over 1100 MiB, and the buffer it was refused
+    // would have taken it over (64 MiB, and a few more for what the parser allocates between buffers).
     const lines = readFileSync(log, "utf8").split("\n").filter((line) => line !== "");
-    const reached = Math.max(0, ...lines.filter((line) => line.startsWith("reached ")).map((line) => Number(line.slice("reached ".length))));
-    assert.ok(reached > 550 && reached <= 1100, lines.join("\n"));
+    assert.ok(stoppedAt(lines, 1100), lines.join("\n"));
     // A parser that failed is never tried again: only a stalled compiler is (CHECK_TRIES).
     assert.equal(lines.filter((line) => line === "started").length, 1, lines.join("\n"));
   });
@@ -707,7 +718,7 @@ test("the compiler runs under the parser's memory limit: one that runs out of it
     const greedy = join(dir, "greedy.mjs");
     writeFileSync(
       greedy,
-      `import { appendFileSync } from "node:fs";\nconst kept = [];\nfor (;;) { kept.push(new ArrayBuffer(64 * 1024 * 1024)); appendFileSync(${JSON.stringify(seen)}, \`reached \${kept.length * 64}\\n\`); }\n`,
+      `import { appendFileSync, readFileSync } from "node:fs";\nconst kept = [];\nfor (;;) { kept.push(new ArrayBuffer(64 * 1024 * 1024)); const kb = /^VmData:\\s+(\\d+) kB$/m.exec(readFileSync("/proc/self/status", "utf8"))[1]; appendFileSync(${JSON.stringify(seen)}, \`data \${Math.floor(kb / 1024)}\\n\`); }\n`,
     );
     const compiler = standIn(join(dir, "compiler"), `cat /proc/self/limits >> '${seen}'\nexec '${process.execPath}' '${greedy}'`);
     const outcome = await readSources(new Map([["a.ts", "export {};\n"]]), { compiler, memoryMb: 1100, requestMs: 2000, timeoutMs: FAR_MS }).then(
@@ -724,8 +735,7 @@ test("the compiler runs under the parser's memory limit: one that runs out of it
     assert.equal((text.match(/^Max data size/gm) ?? []).length, 1, text);
     assert.equal(limitOf(text, "data size"), 1100 * MIB, text);
     assert.equal(limitOf(text, "address space"), 1100 * MIB + PARSER_RESERVE_BYTES, text);
-    const reached = Math.max(0, ...[...text.matchAll(/^reached (\d+)$/gm)].map((m) => Number(m[1])));
-    assert.ok(reached > 550 && reached <= 1100, text);
+    assert.ok(stoppedAt(text.split("\n"), 1100), text);
   });
 });
 

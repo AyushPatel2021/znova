@@ -6665,7 +6665,8 @@ measured unless marked as a guess.
       alone (it bounds the parser's heap, not its compiler, not memory outside the heap); a limit grown from the
       source under a ceiling (raising the ceiling would not help a parser that ran out below it). Tests: the
       parser and its compiler read their own limits (data, address space, core); a parser and a compiler that
-      map memory until refused stop between half and all of the limit and fail once, coded, with the fix; a
+      map memory until refused stop at it (the data the kernel counts never over it, and the buffer refused
+      would have crossed it) and fail once, coded, with the fix; a
       folder at the limit (in one-byte, two-byte and JSON-escaped characters) runs under exactly it and one byte
       over is refused without a parser; two folders that fit only apart go to two parsers; a build passes the
       setting; the defaults agree; the setting at its bounds and past them; one module of 250 and one of 500
