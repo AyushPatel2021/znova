@@ -499,7 +499,7 @@ znova/
                                   grouping and watches (`plan`), function defaults and computes before
                                   an insert (`prepare`), recomputes and logic constraints after a write
                                   (`effects`); stored formulas compiled once per plan
-                                  (`Plan::formulas`); `decimal` (own exact decimal, `Dec`, `Big`) and
+                                  (`Plan::formulas`, not read by the write path yet, #938); `decimal` (own exact decimal, `Dec`, `Big`) and
                                   `formula` (the Rust formula evaluator, `eval`, `RowSource`,
                                   `eval_money` with its `Money` context for a cut to the currency
                                   and the mix check of a sum of children's money, and `delta`, a
