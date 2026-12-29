@@ -1403,8 +1403,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       then its values, in pages of the lock cap, is kept `ZN_JOBS_KEEP_DONE_H` after its last change (waits of at
       most `zn_jobs::MAX_LATER`, chained), then its row goes and its queue job is done. A database failure is
       judged as a plain job page's (`jobs::failure`). Statements per page: 1 job read plus the step's (a walk
-      page 1 + e, e the edges it reaches, usually 1; a fence poll 1; a phase move 3; a clean-up page 2); per
-      record 0.
+      page 1 + e, e the edges it reaches, usually 1; a fence poll 1; a phase move 3; a clean-up page 2, or 3
+      when rows were left after a forget); per record 0.
     - *The jobs route* (`route.rs`, section 3): `GET /api/v1/jobs/{id}`, class `read`, one statement outside a
       transaction (`Db::cascade_status`: the tenant set in the statement, the read fenced after it, on the range
       lane under the tenant's share; the transaction form, `Tx::cascade_status`, would cost a `BEGIN` and a

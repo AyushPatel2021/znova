@@ -777,7 +777,9 @@ pub(super) struct Refusal<'a> {
 /// cap and none another transaction holds; `dq` then locks their queue rows (`FOR UPDATE`, waiting
 /// for a purge in flight: a row deleted meanwhile is not returned), and a job whose queue row `dq`
 /// did not return is lost; `r` makes them `refused` at the clean-up's first step; `rq` makes a dead
-/// queue job `ready` again with its attempts restarted; for a lost one `nq` draws a new queue id,
+/// queue job `ready` again with its attempts restarted (an operator's requeue committing while the
+/// statement waits leaves the row ready, so the job is still refused and cleared, but `rq` matches
+/// nothing and it is not counted as requeued); for a lost one `nq` draws a new queue id,
 /// `ri` inserts the queue row the start would (keyed `cascade:<id>`), and `r` points the job at
 /// it, since an update of the missing row would match nothing and leave the job refused with no
 /// clean-up. Lost is read from `dq`, never from `d`'s snapshot: a purge committing while the

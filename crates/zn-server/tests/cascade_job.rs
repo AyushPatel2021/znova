@@ -609,8 +609,11 @@ fn jobs_route_reads_only_the_starters_job_in_one_statement() -> Result {
         let (status, theirs, sent) = read(&s, ACME, OTHER, &id.to_string()).await?;
         assert_eq!((status, &theirs), (StatusCode::NOT_FOUND, &missing));
         one.check("another user's job", sent)?;
-        let (status, elsewhere, _) = read(&s, BETA, USER, &id.to_string()).await?;
+        // Its own warm-up first: the other host's and its user's caches.
+        s.get(BETA, USER, "demo:item", item).await?;
+        let (status, elsewhere, sent) = read(&s, BETA, USER, &id.to_string()).await?;
         assert_eq!((status, &elsewhere), (StatusCode::NOT_FOUND, &missing));
+        one.check("another tenant's id", sent)?;
         // A malformed id sends nothing.
         for bad in ["0", "-3", "x", "1.5"] {
             let (status, body, sent) = read(&s, ACME, USER, bad).await?;

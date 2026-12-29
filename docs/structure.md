@@ -1492,7 +1492,8 @@ its writer slot; 1000 or more gives the
 job back for the pause; ZN-H517; both
 read by the delete job's handler, the one
 bulk kind, registered in `jobs.rs` since
-#833 step 5b-2);
+#833 step 5b-2; no production start
+before 3c);
 the framework sweep, decisions 2.3 "The
 session sweep": ZN_JOBS_KEEP_DONE_H 168
 (24..8760; hours a done job is kept),
@@ -1531,8 +1532,8 @@ decisions 2.2 part 3b: ZN_CASCADE_LIVE_JOBS
 statement, a start past it writes no job,
 ZN-H528; out of range ZN-H529; read by
 `zn_server::cascade::start` since #833
-step 5b-2, which no request calls before
-3c's request switch);
+step 5b-2; no production start before
+3c);
 reads, decisions 3 "No data caps":
 ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
 ZN_RELATED_PAGE_MAX 1000,
