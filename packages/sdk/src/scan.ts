@@ -6,6 +6,8 @@
 // heuristic, and these scans are early, readable refusals only, never the guard itself:
 // - `findDynamicImport`: logic and tests load nothing at run time and have no module URL
 //   (docs/decisions.md section 2.2); the runtime has no module loader either.
+// - `findReexport`: a bundled file exports only what it declares; the bundle keeps no import below the
+//   top of a file (#928).
 // - `findRecordingOperator`: recorded lambdas are then parsed by `grammar.ts`, which refuses every form
 //   outside its grammar.
 // The checks that must be exact (today, always and never keep the SDK's meaning, ZN-M092; computes reach
@@ -280,4 +282,22 @@ function gap(text: string, start: number, end: number, beforeToken: boolean): st
   const parts = trivia.split(LINE_BREAKS);
   // Odd indexes are the line breaks; the last part is what stands before the token on its line.
   return parts.map((part, i) => (i % 2 === 1 ? part : i === parts.length - 1 && beforeToken ? " ".repeat(part.length) : "")).join("");
+}
+
+// ── Re-exports in bundled files | #928 ──
+
+/** Offset of the first `export * from`, `export * as name from` or `export { ... } from` in `text`, or -1. */
+export function findReexport(text: string): number {
+  const list = tokens(text);
+  for (let i = 0; i < list.length; i += 1) {
+    const t = list[i];
+    if (t?.kind !== SyntaxKind.ExportKeyword || isProperty(list, i)) continue;
+    const next = list[i + 1]?.kind;
+    if (next === SyntaxKind.AsteriskToken) return t.start;
+    if (next !== SyntaxKind.OpenBraceToken) continue;
+    let close = i + 2;
+    while (close < list.length && list[close]?.kind !== SyntaxKind.CloseBraceToken) close += 1;
+    if (list[close + 1]?.kind === SyntaxKind.FromKeyword && list[close + 2]?.kind === SyntaxKind.StringLiteral) return t.start;
+  }
+  return -1;
 }

@@ -7,7 +7,7 @@ import process from "node:process";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
-import { findDynamicImport } from "../src/scan.ts";
+import { findDynamicImport, findReexport } from "../src/scan.ts";
 import { REPO } from "./helpers.ts";
 
 test("import() and import.meta are found wherever tokens put them", () => {
@@ -63,4 +63,28 @@ test("a '#' with no name after it ends the scan", () => {
   const scan = pathToFileURL(join(REPO, "packages/sdk/src/scan.ts")).href;
   const code = `import { findDynamicImport } from ${JSON.stringify(scan)};\nprocess.stdout.write(String(findDynamicImport("const a = 1 # 2;")));\n`;
   assert.equal(execFileSync(process.execPath, ["--max-old-space-size=128", "--input-type=module", "--eval", code], { encoding: "utf8", timeout: 30_000 }), "-1");
+});
+
+// ── Re-exports | #928 ──
+
+test("a re-export is found where it starts, and nothing else reads as one", () => {
+  const found: readonly [string, number][] = [
+    ['export * from "./b.ts";', 0],
+    ['export * as kit from "@znova/sdk";', 0],
+    ['const a = 1;\nexport { f, model } from "@znova/sdk";', 13],
+    ['export {\n  f,\n  model as m,\n} from "@znova/sdk";', 0],
+    ['export /* c */ { a } /* c */ from /* c */ "./b.ts";', 0],
+  ];
+  for (const [text, at] of found) assert.equal(findReexport(text), at, text);
+  const clean: readonly string[] = [
+    "export { a };",
+    "export { a as b };\nconst from = 1;",
+    "export const x = 1;",
+    "export function f() { return 1; }",
+    'const s = "export * from \\"./b.ts\\"";',
+    '// export * from "./b.ts"',
+    "const t = `export { a } from \"./b.ts\"`;",
+    "o.export * 2;",
+  ];
+  for (const text of clean) assert.equal(findReexport(text), -1, text);
 });

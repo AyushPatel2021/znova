@@ -227,8 +227,8 @@ test("logic the bundle cannot keep or load fails the build with its code and pos
       ["cycle", { "logic/a.ts": 'import { b } from "./b.ts";\nexport function a() { return b(); }\n', "logic/b.ts": 'import { a } from "./a.ts";\nexport function b() { return a(); }\n' }, /ZN-M038: logic files import each other in a cycle: a\.ts -> b\.ts -> a\.ts/],
       ["late-import", { "logic/a.ts": 'export function a() { return 1; }\nimport { b } from "./b.ts";\n', "logic/b.ts": "export function b() { return 2; }\n" }, /ZN-M038: logic\/a\.ts:2 imports after other statements/],
       ["default", { "logic/a.ts": "export default function a() { return 1; }\n" }, /ZN-M038: a logic file has export default/],
-      ["reexport", { "logic/a.ts": 'export function a() { return 1; }\nexport * from "./b.ts";\n', "logic/b.ts": "export function b() { return 2; }\n" }, /ZN-M038: a logic file imports "\.\/b\.ts" after other statements/],
-      ["named-reexport", { "logic/a.ts": 'export function a() { return 1; }\nexport { c } from "./b.ts";\n', "logic/b.ts": "export function b() { return 2; }\n" }, /ZN-M038: a logic file imports "\.\/b\.ts"/],
+      ["reexport", { "logic/a.ts": 'export function a() { return 1; }\nexport * from "./b.ts";\n', "logic/b.ts": "export function b() { return 2; }\n" }, /ZN-M038: logic\/a\.ts:2 re-exports from another module \(export \.\.\. from\)/],
+      ["named-reexport", { "logic/a.ts": 'export function a() { return 1; }\nexport { c } from "./b.ts";\n', "logic/b.ts": "export function b() { return 2; }\n" }, /ZN-M038: logic\/a\.ts:2 re-exports from another module/],
       ["same-line", { "logic/a.ts": 'export function a() { return 1; } import { zz } from "./b.ts";\n', "logic/b.ts": "export function b() { return 2; }\n" }, /ZN-M038: a logic file imports "\.\/b\.ts"/],
       ["dynamic", { "logic/a.ts": 'export function a() {\n  return import("./b.ts");\n}\n', "logic/b.ts": "export function b() { return 2; }\n" }, /ZN-M038: logic\/a\.ts:2 uses import\(\) or import\.meta/],
       ["meta", { "logic/a.ts": "export function a() { return import.meta.url; }\n" }, /ZN-M038: logic\/a\.ts:1 uses import\(\) or import\.meta/],
@@ -329,4 +329,40 @@ test("action arguments are field values the caller gives", () => {
     [() => action({ ...ok, params: { customer_id: field(f.ref("contacts:customer", "Who").help("Who")) } }), /argument customer_id of action cancel ends in _id or _ids\n {2}fix: name it by what it holds, e\.g\. customer$/],
   ];
   for (const [fn, message] of cases) assert.throws(fn, message);
+});
+
+// ── Model files the bundle cannot follow | #928 ──
+
+/** `crm:item` with a computed `total` that calls the file's own helper `shiftBy`, imported as `imports` says. */
+const ITEM_928 = (imports: string, call = "model", fields = "f", compute = true): string =>
+  `${imports}\nfunction shiftBy(n: number): number {\n  return n + 1;\n}\nexport const Item = ${call}("crm:item", {\n  label: "Item",\n  help: "A thing sold",\n  fields: {\n    price: ${fields}.int("Price").help("Price of one"),\n    total: ${fields}.int("Total").help("Price shifted")${compute ? ".computed()" : ""},\n  },\n${compute ? "  computes: { total: { uses: (i) => [i.price], get: (i) => shiftBy(i.price ?? 0) } },\n" : ""}});\n`;
+
+test("a model file is in the bundle with its helpers, or its import form is refused: never left out", async () => {
+  await withScratch(async (dir) => {
+    // The plain import builds, and the model file's code is in logic.js with the glue that calls it.
+    const plain = writeModule(join(dir, "plain"), { "module.ts": MODULE_TS("crm"), "models/item.ts": ITEM_928('import { f, model } from "@znova/sdk";') });
+    const built = await build({ dir: plain });
+    const text = readFileSync(join(plain, "dist/logic.js"), "utf8");
+    assert.match(text, /function shiftBy\(n        \)         \{/);
+    assert.ok(built.manifest.logic?.files.some((file) => file.path === "models/item.ts"), "the model file is a file of the bundle");
+
+    const SDK = '"@znova/sdk"';
+    const cases: readonly [string, Record<string, string>, RegExp][] = [
+      ["renamed", { "models/item.ts": ITEM_928(`import { f, model as m } from ${SDK};`, "m") }, /ZN-M038: models\/item\.ts:1 imports "model as m": renaming imports \(as\) is not supported[^]*fix: import at the top: \{ model, f \} from "@znova\/sdk"/],
+      ["renamed-fields", { "models/item.ts": ITEM_928(`import { f as fields, model } from ${SDK};`, "model", "fields") }, /ZN-M038: models\/item\.ts:1 imports "f as fields": renaming imports/],
+      ["namespace", { "models/item.ts": ITEM_928(`import * as sdk from ${SDK};`, "sdk.model", "sdk.f") }, /ZN-M038: models\/item\.ts:1 imports in a form the logic bundle cannot keep: a namespace import \(import \* as name\)[^]*fix: import at the top: \{ model, f \}/],
+      // The SDK has no default export: Node refuses the file as the definitions load, before the bundle.
+      ["default", { "models/item.ts": ITEM_928(`import sdk from ${SDK};`, "sdk.model", "sdk.f") }, /ZN-M036: evaluating the definitions failed: SyntaxError: [^\n]*does not provide an export named 'default'/],
+      ["default-lib", { "lib/kit.ts": "export default { n: 1 };\n", "models/item.ts": ITEM_928(`import { f, model } from ${SDK};\nimport kit from "../lib/kit.ts";\nconst N = kit.n;`) }, /ZN-M038: models\/item\.ts:2 imports in a form the logic bundle cannot keep: a default import/],
+      ["reexport", { "lib/sdk.ts": `export { f, model } from ${SDK};\n`, "models/item.ts": ITEM_928('import { f, model } from "../lib/sdk.ts";') }, /ZN-M038: lib\/sdk\.ts:1 re-exports from another module \(export \.\.\. from\)/],
+      ["reexport-star", { "lib/sdk.ts": `export * from ${SDK};\n`, "models/item.ts": ITEM_928('import { f, model } from "../lib/sdk.ts";') }, /ZN-M038: lib\/sdk\.ts:1 re-exports from another module/],
+      // No compute, so no glue: the form is refused all the same, not only once the model gains logic.
+      ["renamed-no-logic", { "models/item.ts": ITEM_928(`import { f, model as m } from ${SDK};`, "m", "f", false) }, /ZN-M038: models\/item\.ts:1 imports "model as m": renaming imports/],
+    ];
+    for (const [name, files, message] of cases) {
+      const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), ...files });
+      await assert.rejects(() => build({ dir: root }), message, name);
+      assert.equal(existsSync(join(root, "dist/logic.js")), false, `${name}: no bundle is written`);
+    }
+  });
 });
