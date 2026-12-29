@@ -57,7 +57,7 @@ fn an_insert_fits_the_money_it_writes() {
     let reg = registry(true);
     let record = reg.model("calc:record").unwrap();
     let written = columns(record, &["quantity", "currency", "fee"]);
-    let found = fits(&reg, record, &written, Write::Insert).unwrap();
+    let found = fits(&reg, record, &written).unwrap();
     assert_eq!(shape(record, &found), [fee()]);
     let currency = reg.model("calc:currency").unwrap();
     assert_eq!(
@@ -69,7 +69,7 @@ fn an_insert_fits_the_money_it_writes() {
     );
     // Writing the currency alone fits nothing on an insert: the money left out is null.
     let written = columns(record, &["currency", "quantity"]);
-    assert_eq!(fits(&reg, record, &written, Write::Insert), Ok(Vec::new()));
+    assert_eq!(fits(&reg, record, &written), Ok(Vec::new()));
 }
 
 #[test]
@@ -77,7 +77,12 @@ fn an_update_fits_what_it_writes_and_refits_what_a_currency_switch_keeps() {
     let reg = registry(true);
     let record = reg.model("calc:record").unwrap();
     let update = |names: &[&str]| {
-        let found = fits(&reg, record, &columns(record, names), Write::Update).unwrap();
+        let (found, later) = update_fits(&reg, record, &columns(record, names));
+        assert_eq!(
+            later,
+            [],
+            "nothing may recompute, nothing follows the currency"
+        );
         shape(record, &found)
     };
     assert_eq!(update(&["fee"]), [fee()]);
@@ -90,17 +95,22 @@ fn an_update_fits_what_it_writes_and_refits_what_a_currency_switch_keeps() {
 }
 
 #[test]
-fn a_switch_leaves_a_cut_formula_to_its_recompute() {
+fn a_switch_defers_a_cut_formula_to_after_its_recompute() {
     let reg = cut_total();
     let record = reg.model("calc:record").unwrap();
     let update = |names: &[&str]| {
-        let found = fits(&reg, record, &columns(record, names), Write::Update).unwrap();
-        shape(record, &found)
+        let (now, later) = update_fits(&reg, record, &columns(record, names));
+        (shape(record, &now), shape(record, &later))
     };
-    // The cut reads `currency.decimals`, so the switch recomputes `total` and writes it through
-    // the fit (O5); re-fitting its stale value first would refuse a switch the recompute makes right.
-    assert_eq!(update(&["currency"]), [fee()]);
-    assert_eq!(update(&["total"]), [total()]);
+    // The cut reads `currency.decimals`, so the switch recomputes `total`: re-fitting its stale
+    // value in the statement would refuse a switch the recompute makes right, and leaving it out
+    // would keep an unchanged value unfit (#937). Its re-fit waits for the recompute.
+    assert_eq!(update(&["currency"]), (vec![fee()], vec![total()]));
+    assert_eq!(update(&["total"]), (vec![total()], vec![]));
+    assert_eq!(
+        update(&["total", "currency"]),
+        (vec![fee(), total()], vec![])
+    );
 }
 
 #[test]
@@ -122,7 +132,7 @@ fn naming_a_currency_decimals_is_refused_on_an_update_only() {
     let reg = registry(true);
     let currency = reg.model("calc:currency").unwrap();
     let both = columns(currency, &["code", "decimals"]);
-    let refused = fits(&reg, currency, &both, Write::Update);
+    let refused = fits_deferring(&reg, currency, &both, Write::Update, |_| false);
     assert_eq!(
         refused,
         Err(Refusal::Decimals {
@@ -131,10 +141,10 @@ fn naming_a_currency_decimals_is_refused_on_an_update_only() {
     );
     assert_eq!(refused.unwrap_err().code(), "ZN-H873");
     assert_eq!(
-        fits(&reg, currency, &columns(currency, &["code"]), Write::Update),
-        Ok(Vec::new())
+        update_fits(&reg, currency, &columns(currency, &["code"])),
+        (vec![], vec![])
     );
-    assert_eq!(fits(&reg, currency, &both, Write::Insert), Ok(Vec::new()));
+    assert_eq!(fits(&reg, currency, &both), Ok(Vec::new()));
 }
 
 #[test]
@@ -142,17 +152,17 @@ fn a_model_without_money_or_without_the_capability() {
     let reg = registry(true);
     let customer = reg.model("calc:customer").unwrap();
     let all = columns(customer, &["name", "credit", "region"]);
-    assert_eq!(fits(&reg, customer, &all, Write::Update), Ok(Vec::new()));
+    assert_eq!(update_fits(&reg, customer, &all), (vec![], vec![]));
     // Without a model holding currencies, money to fit is internal (`zn check` refuses it first);
     // a write fitting nothing still passes.
     let reg = registry(false);
     let record = reg.model("calc:record").unwrap();
     let fee = columns(record, &["fee"]);
-    let refused = fits(&reg, record, &fee, Write::Insert).unwrap_err();
+    let refused = fits(&reg, record, &fee).unwrap_err();
     assert_eq!(refused.code(), "ZN-F299");
     assert_eq!(
-        fits(&reg, record, &columns(record, &["price"]), Write::Update),
-        Ok(Vec::new())
+        update_fits(&reg, record, &columns(record, &["price"])),
+        (vec![], vec![])
     );
     assert!(fitted(record, u16::MAX).is_none());
 }
@@ -244,16 +254,32 @@ fn a_deferred_refit_leaves_the_statement_for_the_settle() {
 }
 
 #[test]
-fn a_cut_formula_is_never_asked_to_defer() {
+fn a_cut_formula_is_deferred_whatever_defer_says() {
     let reg = cut_total();
     let record = reg.model("calc:record").unwrap();
     let written = columns(record, &["currency"]);
-    let asked = std::cell::RefCell::new(Vec::new());
-    let (now, later) = fits_deferring(&reg, record, &written, Write::Update, |f| {
-        asked.borrow_mut().push(f.name.clone());
-        true
-    })
-    .unwrap();
-    assert_eq!((shape(record, &now), later), (vec![fee()], vec![]));
-    assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+    for answer in [true, false] {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let (now, later) = fits_deferring(&reg, record, &written, Write::Update, |f| {
+            asked.borrow_mut().push(f.name.clone());
+            answer
+        })
+        .unwrap();
+        // Its depends reach the currency, so the switch always sets its recompute off: the re-fit
+        // waits for the value that recompute leaves, written or not (#937), and `defer` is never
+        // asked.
+        assert_eq!(
+            (shape(record, &now), shape(record, &later)),
+            (vec![fee()], vec![total()])
+        );
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+    }
+    // An insert defers nothing: the money it leaves out is null.
+    assert_eq!(fits(&reg, record, &written), Ok(Vec::new()));
+}
+
+/// The fits of an update for which nothing may recompute (`defer` always false): the statement's,
+/// then the deferred ones.
+fn update_fits(reg: &Registry, model: &Model, written: &[Ident]) -> (Vec<Fit>, Vec<Fit>) {
+    fits_deferring(reg, model, written, Write::Update, |_| false).unwrap()
 }

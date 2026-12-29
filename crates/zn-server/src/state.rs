@@ -99,6 +99,9 @@ struct Inner {
     /// The live delete jobs one tenant may hold ([`AppState::set_cascade_live_jobs`], #833 step
     /// 5b); the default until set.
     cascade_live_jobs: OnceLock<u32>,
+    /// The revivals of an ended delete job's dead queue job ([`AppState::set_cascade_revivals`],
+    /// #934); the default until set.
+    cascade_revivals: OnceLock<u32>,
     /// The schema the planner creates module tables in, read by the role check at start
     /// ([`AppState::set_cascade_schema`]); a delete job's edge gate names it.
     cascade_schema: OnceLock<String>,
@@ -179,6 +182,7 @@ impl AppState {
                 relied_give_up: OnceLock::new(),
                 sequence_meter: SequenceMeter::default(),
                 cascade_live_jobs: OnceLock::new(),
+                cascade_revivals: OnceLock::new(),
                 cascade_schema: OnceLock::new(),
                 bulk_pace: OnceLock::new(),
                 cascade_jobs: crate::cascade::job::Counters::default(),
@@ -784,5 +788,30 @@ impl<S: PrincipalSource> Passwords for zn_auth::Auth<S> {
         by: &'a zn_auth::SetBy<'a>,
     ) -> SettingOwn<'a> {
         Box::pin(self.set_own_password(tenant, user, login, password, by))
+    }
+}
+
+// ── the revivals of an ended delete job's dead queue job | #934 ──
+
+impl AppState {
+    /// Sets `ZN_CASCADE_REVIVALS`: how many times the sweep revives an ended delete job's dead
+    /// queue job ([`zn_sql::cascade::Revive::cap`]); as [`AppState::set_reads`], only the first call
+    /// counts and it must come before the worker's handlers are built.
+    pub fn set_cascade_revivals(&self, revivals: u32) {
+        if self.inner.cascade_revivals.set(revivals).is_err() {
+            tracing::warn!(
+                "the delete job revival cap was already fixed; the later one is ignored"
+            );
+        }
+    }
+
+    /// The revivals of an ended delete job's dead queue job ([`zn_sql::cascade::REVIVALS`] unless
+    /// set first).
+    #[must_use]
+    pub fn cascade_revivals(&self) -> u32 {
+        *self
+            .inner
+            .cascade_revivals
+            .get_or_init(|| zn_sql::cascade::REVIVALS)
     }
 }

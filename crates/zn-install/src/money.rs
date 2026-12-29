@@ -7,8 +7,10 @@
 //! - Cost: one statement per page per model holding money ([`zn_sql::query::RecutPage`], keyset by
 //!   id, at most the install's page rows each), none for a registry without money.
 //! - Each page is its own transaction under the page lock wait, tried again after a lost deadlock or
-//!   a busy row like a recompute page. A step that stopped part way starts over on the next run:
-//!   the pages it re-cut already fit, so they are read again and change nothing.
+//!   a busy row like a recompute page. The page reads without a lock and locks only the rows it
+//!   re-cuts, each re-tested on its committed value ([`zn_sql::query::RecutPage`], #939), so a busy
+//!   row that needs no re-cut never stops it. A step that stopped part way starts over on the next
+//!   run: the pages it re-cut already fit, so they are read again and change nothing.
 //! - It runs on every data-half run of a tenant (the sync key decides when), not once: the sync
 //!   record keeps only the key's hash, so running it once would need a framework migration (7.20
 //!   part 15). A busy row past the page's retries stops the tenant's data half for that run
@@ -19,7 +21,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use zn_engine::manifest::FieldKind;
-use zn_engine::money::{Refusal, Write};
+use zn_engine::money::Refusal;
 use zn_engine::registry::{Field, Model, Registry};
 use zn_sql::query::{Fit, Recut, RecutPage, TenantId};
 use zn_sql::{Db, Opening};
@@ -136,7 +138,7 @@ fn stored(reg: &Registry, model: &Model) -> Result<Vec<Fit>, InstallError> {
     if columns.is_empty() {
         return Ok(Vec::new());
     }
-    zn_engine::money::fits(reg, model, &columns, Write::Insert).map_err(|e| InstallError::Value {
+    zn_engine::money::fits(reg, model, &columns).map_err(|e| InstallError::Value {
         model: model.id.clone(),
         field: match &e {
             Refusal::Decimals { field } => field.clone(),

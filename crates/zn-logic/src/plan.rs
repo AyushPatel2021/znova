@@ -10,8 +10,10 @@
 //!   inverse reference that ties a row to its parent) makes the owner rows reached by walking the path
 //!   back due for a recompute or a check.
 //! - A model's stored formula computes are compiled once, here, to `zn_sql::query::Expr` on the
-//!   row at [`ROOT_ALIAS`], in dependency order ([`Plan::formulas`]): the statement that computes
-//!   several inlines an earlier one where a later one reads it. Building a plan sends nothing.
+//!   row at [`ROOT_ALIAS`], in dependency order ([`Plan::formulas`]), for the SQL formula path: a
+//!   statement that computes several inlines an earlier one where a later one reads it. No
+//!   production write reads that path yet; the settle computes formulas in the logic bundle (#938).
+//!   Building a plan sends nothing.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};

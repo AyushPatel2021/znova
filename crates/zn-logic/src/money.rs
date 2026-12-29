@@ -1,7 +1,7 @@
 //! Money values checked in Rust (docs/decisions.md 7.20 part 4): where no writing statement can put
 //! `zn_money_fit` around a value (an action's money argument, O9), [`fit`] gives the same answer,
 //! the shared `fit` vectors prove it. Every value a statement writes is fitted in SQL instead
-//! (`zn_engine::money::fits`).
+//! (`zn_engine::money::fits` for an insert, `zn_engine::money::fits_deferring` for an update).
 
 use crate::decimal::{Dec, Rounding};
 use crate::formula::MAX_CURRENCY_DECIMALS;

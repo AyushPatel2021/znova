@@ -90,8 +90,11 @@ pub struct Effects<'a> {
     halvings: u64,
     /// Whether this write meets the delete jobs of its tenant ([`Effects::meets_jobs`]).
     jobs: bool,
-    /// Money re-fits a currency switch left for after the recomputes ([`Effects::refit`]).
+    /// Money re-fits a currency switch left for after the recomputes ([`Effects::refit_update`]).
     refits: Refits,
+    /// The groups of the settle's current round still to run, with their due ids: popped one at a
+    /// time, so [`Effects::may_recompute`] sees a group due later in the same round (#940).
+    round: BTreeMap<(ModelRef, usize), BTreeSet<i64>>,
 }
 
 pub(crate) fn ident(s: &str) -> Result<Ident, LogicFault> {
@@ -209,6 +212,7 @@ impl<'a> Effects<'a> {
             halvings: 0,
             jobs: false,
             refits: Refits::new(),
+            round: BTreeMap::new(),
         }
     }
 
@@ -476,9 +480,9 @@ impl<'a> Effects<'a> {
     }
 
     /// Runs every due recompute until nothing changes, then the money re-fits no recompute settled
-    /// ([`Effects::refit`]), then every due logic constraint; returns the rows that break one. Each
-    /// group's due ids go in pages of [`Effects::recompute_page`] ids, every page of a group before
-    /// the next group; a page over a size limit is tried again at half its ids
+    /// ([`Effects::refit_update`]), then every due logic constraint; returns the rows that break
+    /// one. Each group's due ids go in pages of [`Effects::recompute_page`] ids, every page of a
+    /// group before the next group; a page over a size limit is tried again at half its ids
     /// ([`Effects::halving`]), so no number of due rows is refused for its size alone
     /// (docs/decisions.md 2.2 "Settle pages").
     ///
@@ -488,8 +492,8 @@ impl<'a> Effects<'a> {
     pub async fn settle(&mut self) -> Result<Vec<Broken>, LogicFault> {
         let mut rounds = 0;
         loop {
-            let due = std::mem::take(&mut self.dues.computes);
-            let Some(((first_model, first_group), _)) = due.first_key_value() else {
+            self.round = std::mem::take(&mut self.dues.computes);
+            let Some(((first_model, first_group), _)) = self.round.first_key_value() else {
                 break;
             };
             rounds += 1;
@@ -508,7 +512,7 @@ impl<'a> Effects<'a> {
             }
             // One round: everything due now, each model's groups in dependency order; what they
             // change is due in the next round.
-            for ((m, g), ids) in due {
+            while let Some(((m, g), ids)) = self.round.pop_first() {
                 let model = model_of(self.registry, m)?;
                 let Some(group) = self.plan.computes(m).get(g) else {
                     continue;
@@ -518,7 +522,7 @@ impl<'a> Effects<'a> {
                 while let Some(page) = pages.next() {
                     let live = self.existing(model, page).await?;
                     match self.recompute(model, group, &live).await {
-                        Ok(changed) => {
+                        Ok((changed, refits)) => {
                             pages.done();
                             let columns: Vec<&Ident> = group
                                 .fields
@@ -526,6 +530,10 @@ impl<'a> Effects<'a> {
                                 .filter_map(|f| model.field(f).and_then(|f| f.column()))
                                 .collect();
                             self.refits.written(m, &columns, &changed);
+                            // A currency this page wrote: its deferred re-fits wait for the rest.
+                            for (currency, rows, fits) in refits {
+                                self.refits.add(m, &currency, &rows, &fits);
+                            }
                             let fields = group.fields.iter().cloned().collect();
                             self.note(m, &changed, &Change::Fields(fields)).await?;
                         }
@@ -556,22 +564,23 @@ impl<'a> Effects<'a> {
         Ok(broken)
     }
 
-    /// Recomputes `group` for `ids` and writes the values that changed; returns those rows. A
-    /// fault names whether it came before the page's `UPDATE` or after it ([`PageFault`]).
+    /// Recomputes `group` for `ids` and writes the values that changed; returns those rows and,
+    /// for a currency column the group writes, what the settle hands [`Refits`] ([`refit_rows`]).
+    /// A fault names whether it came before the page's `UPDATE` or after it ([`PageFault`]).
     async fn recompute(
         &self,
         model: &Model,
         group: &Group,
         ids: &[i64],
-    ) -> Result<Vec<i64>, PageFault> {
+    ) -> Result<(Vec<i64>, Vec<Refit>), PageFault> {
         let (columns, rows, current) = self
             .computed(model, group, ids)
             .await
             .map_err(PageFault::Unwritten)?;
         if rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
-        self.write(model, columns, rows, &current)
+        self.write(model, group, columns, rows, &current)
             .await
             .map_err(PageFault::Written)
     }
@@ -633,29 +642,45 @@ impl<'a> Effects<'a> {
         Ok((columns, rows, current))
     }
 
-    /// Writes `rows` (values in `columns` order) over their stored values `current`; returns the
-    /// rows written.
+    /// Writes `rows` (values in `columns` order, the fields of `group`) over their stored values
+    /// `current`; returns the rows written and, for a currency column the group writes, their
+    /// [`Refit`]s.
     async fn write(
         &self,
         model: &Model,
+        group: &Group,
         columns: Vec<Ident>,
         rows: Vec<(i64, Vec<Option<Value>>)>,
         current: &HashMap<i64, Vec<Option<Value>>>,
-    ) -> Result<Vec<i64>, LogicFault> {
+    ) -> Result<(Vec<i64>, Vec<Refit>), LogicFault> {
         let changed: Vec<i64> = rows.iter().map(|r| r.0).collect();
         let (filter, targets) = self.free_refs(model, &columns, &rows, current)?;
         // Computed money goes through the fit in the same statement (docs/decisions.md 7.20 part 4).
-        let money = zn_engine::money::fits(
+        // A group writing a currency defers each amount it leaves out that this settle may still
+        // recompute, so its re-fit judges the value the recompute leaves (#940). The settle runs
+        // after every op of the write, so what is still to come is this write itself: the other
+        // fields of the group, which set off their watches once it is done (noted after it).
+        let at = model.handle();
+        let sets_off = |m: ModelRef, triggers: &BTreeSet<String>| {
+            m == at && group.fields.iter().any(|f| triggers.contains(f))
+        };
+        let (money, deferred) = zn_engine::money::fits_deferring(
             self.registry,
             model,
             &columns,
             zn_engine::money::Write::Update,
+            |f| self.may_recompute(at, &f.name, &changed, sets_off),
         )
         .map_err(|r| LogicFault::Value {
             model: model.id.clone(),
             field: String::new(),
             message: format!("{}: {r:?}", r.code()),
         })?;
+        let refits = {
+            let written: Vec<(i64, &[Option<Value>])> =
+                rows.iter().map(|(id, r)| (*id, r.as_slice())).collect();
+            refit_rows(model, &columns, &written, &deferred)
+        };
         let written = self
             .tx
             .update(&Update {
@@ -685,7 +710,7 @@ impl<'a> Effects<'a> {
                 checked: targets,
             });
         }
-        Ok(changed)
+        Ok((changed, refits))
     }
 
     /// The stored values of `columns` of the rows `ids`. When the write meets delete jobs, the
@@ -1542,7 +1567,7 @@ impl<O: Ord + Copy> Refits<O> {
         }
     }
 
-    /// [`Effects::refit`] on the waiting re-fits.
+    /// [`Effects::refit_update`] on the waiting re-fits, for one currency column.
     fn add(&mut self, model: O, currency: &Ident, rows: &[(i64, Option<Value>)], fits: &[Fit]) {
         let key = (model, currency.clone());
         if fits.is_empty() {
@@ -1597,7 +1622,8 @@ impl<O: Ord + Copy> Refits<O> {
 impl Effects<'_> {
     /// Whether this write may still recompute `field` of `model` on one of `ids` before its settle
     /// ends: its group is due for one of them, a group whose change reaches it (through any number
-    /// of watches) is due for any row, or a write still to come sets off a watch of those groups:
+    /// of watches) is due for any row (due counts a group still to run in the settle's current
+    /// round, #940), or a write still to come sets off a watch of those groups:
     /// `coming(model, triggers)` answers whether one writes a row of `model` (creates or deletes
     /// one, or writes one of `triggers`). `false` means the stored value is the final one, so a
     /// re-fit can judge it at once. Reads the plan alone, no statement: each group reached once,
@@ -1619,12 +1645,12 @@ impl Effects<'_> {
             return false;
         };
         let start = (model, group);
-        if self
-            .dues
-            .computes
-            .get(&start)
-            .is_some_and(|due| ids.iter().any(|id| due.contains(id)))
-        {
+        let due_for = |key: (ModelRef, usize)| {
+            [&self.dues.computes, &self.round]
+                .into_iter()
+                .filter_map(move |dues| dues.get(&key))
+        };
+        if due_for(start).any(|due| ids.iter().any(|id| due.contains(id))) {
             return true;
         }
         let mut reached = BTreeSet::from([start]);
@@ -1653,29 +1679,12 @@ impl Effects<'_> {
             }
         }
         let due = |key: &(ModelRef, usize)| {
-            (*key != start || feeds_itself)
-                && self.dues.computes.get(key).is_some_and(|d| !d.is_empty())
+            (*key != start || feeds_itself) && due_for(*key).any(|d| !d.is_empty())
         };
         reached.iter().any(due)
             || watches
                 .iter()
                 .any(|(at, watch)| coming(*at, &watch.triggers))
-    }
-
-    /// Defers the re-fits `fits` of `model` on the rows `rows` (each with the value the write gave
-    /// their currency column `currency`) to the end of the settle's recomputes: a row whose
-    /// column a recompute writes is fitted by that write, and every row left is re-fitted there in
-    /// one statement per model and currency column, against its final stored value. A later
-    /// switch of a waiting row's currency (`fits` empty) only moves the currency it is re-fitted
-    /// to.
-    pub fn refit(
-        &mut self,
-        model: ModelRef,
-        currency: &Ident,
-        rows: &[(i64, Option<Value>)],
-        fits: &[Fit],
-    ) {
-        self.refits.add(model, currency, rows, fits);
     }
 
     /// The re-fits no recompute settled: per model and currency column, one statement per settle
@@ -1700,6 +1709,26 @@ impl Effects<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Hands the settle what an update of `columns` of `model` wrote to its currency columns, once
+    /// its statement succeeded: per currency column it writes, each of `rows` (its id and values in
+    /// `columns` order) with the value it gives that column, and the re-fits of `deferred` to that
+    /// currency, left for the end of the settle's recomputes. A row whose column a recompute writes
+    /// is fitted by that write, and every row left is re-fitted there in one statement per model
+    /// and currency column, against its final stored value ([`Effects::refit_left`]). A currency
+    /// column with no deferred re-fit is still handed over, so a row already waiting is re-fitted
+    /// to its latest currency. Nothing for a model without money.
+    pub fn refit_update(
+        &mut self,
+        model: &Model,
+        columns: &[Ident],
+        rows: &[(i64, &[Option<Value>])],
+        deferred: &[Fit],
+    ) {
+        for (currency, rows, fits) in refit_rows(model, columns, rows, deferred) {
+            self.refits.add(model.handle(), &currency, &rows, &fits);
+        }
     }
 }
 
@@ -1766,6 +1795,46 @@ fn left_update(
         old: Vec::new(),
         money: money.to_vec(),
     })
+}
+
+/// What an update hands [`Refits`] per currency column it writes: the column, each row with the
+/// value it gives that column, and the deferred re-fits to that currency.
+type Refit = (Ident, Vec<(i64, Option<Value>)>, Vec<Fit>);
+
+/// The [`Refit`]s of an update of `columns` of `model` writing `rows`, given its `deferred`
+/// re-fits ([`Effects::refit_update`]); none for a model without money, and no allocation then.
+fn refit_rows(
+    model: &Model,
+    columns: &[Ident],
+    rows: &[(i64, &[Option<Value>])],
+    deferred: &[Fit],
+) -> Vec<Refit> {
+    let mut out: Vec<Refit> = Vec::new();
+    for field in model.fields() {
+        let FieldKind::Money { currency } = &field.kind else {
+            continue;
+        };
+        let Some(column) = model.field(currency).and_then(|f| f.column()) else {
+            continue;
+        };
+        let Some(at) = columns.iter().position(|c| c == column) else {
+            continue;
+        };
+        if out.iter().any(|(c, ..)| c == column) {
+            continue;
+        }
+        let values = rows
+            .iter()
+            .map(|(id, row)| (*id, row.get(at).cloned().flatten()))
+            .collect();
+        let fits = deferred
+            .iter()
+            .filter(|f| f.currency == *column)
+            .cloned()
+            .collect();
+        out.push((column.clone(), values, fits));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2456,6 +2525,97 @@ mod tests {
                 vec![Some(Value::Int(2)), Some(Value::Int(9))],
                 vec![Some(Value::Int(3)), None],
                 vec![Some(Value::Int(4)), Some(Value::Int(5))],
+            ]
+        );
+        Ok(())
+    }
+
+    /// With a money column to fit (#940): the left page re-fits a row's amount to the currency it
+    /// keeps through `zn_money_fit` (17.00 in a currency of 0 digits is stored as 17) and refuses
+    /// one that does not fit (10.50: `ZNM01` at the fit's field), leaving it as it was.
+    #[tokio::test]
+    async fn a_left_refit_page_fits_the_money_to_the_currency_it_keeps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let p = zn_sql::TENANT_POLICY_EXPR;
+        let t = zn_testkit::TestDb::new(
+            "logic_left_fit",
+            &format!(
+                "CREATE TABLE base_currency (tenant_id bigint NOT NULL, id bigint NOT NULL,
+                   decimals bigint, PRIMARY KEY (tenant_id, id));
+                 INSERT INTO base_currency VALUES (1, 7, 0);
+                 CREATE TABLE left_fit (tenant_id bigint NOT NULL, id bigint NOT NULL,
+                   currency bigint, amount numeric, PRIMARY KEY (tenant_id, id));
+                 INSERT INTO left_fit VALUES (1, 1, 7, 17.00), (1, 2, 7, 10.50);
+                 ALTER TABLE base_currency ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE base_currency FORCE ROW LEVEL SECURITY;
+                 CREATE POLICY tenant ON base_currency USING ({p}) WITH CHECK ({p});
+                 ALTER TABLE left_fit ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE left_fit FORCE ROW LEVEL SECURITY;
+                 CREATE POLICY tenant ON left_fit USING ({p}) WITH CHECK ({p});"
+            ),
+        )
+        .await?;
+        let m = zn_sql::control::Migrator::connect(t.owner_url(), 2000).await?;
+        m.lock().await?;
+        m.ensure_ledger().await?;
+        let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
+        for entry in zn_sql::money::framework_migrations(&zn_sql::ddl::AppRole::new(id(&app))?)? {
+            m.apply(&entry).await?;
+        }
+        m.unlock().await?;
+        let tenant = zn_sql::query::TenantId(1);
+        let table = id("left_fit");
+        let currency = id("currency");
+        let money = [fit("amount", 3)];
+        let row = |i: i64| [(i, vec![Some(Value::Int(7))])];
+        let tx = t.db().begin(tenant).await?;
+        let update = left_update(tenant, &table, &currency, &money, &row(1))?;
+        assert_eq!(tx.update(&update).await?, 1);
+        let refused = left_update(tenant, &table, &currency, &money, &row(2))?;
+        let e = tx.update(&refused).await.err().ok_or("10.50 fitted")?;
+        assert!(
+            matches!(
+                e,
+                zn_sql::DbError::Money {
+                    state: zn_sql::money::MoneyState::Fit,
+                    at: Some(3),
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        tx.rollback().await?;
+        let tx = t.db().begin(tenant).await?;
+        tx.update(&update).await?;
+        let at = |c: &str| Col {
+            alias: id(ROOT_ALIAS),
+            column: id(c),
+        };
+        let stored = tx
+            .select(&Select {
+                tenant,
+                from: TableRef {
+                    table,
+                    alias: id(ROOT_ALIAS),
+                },
+                columns: vec![at("id"), at("amount")],
+                filter: Cond::True,
+                order: vec![zn_sql::query::OrderBy {
+                    col: at("id"),
+                    dir: zn_sql::query::Dir::Asc,
+                    nulls_first: false,
+                }],
+                limit: Some(10),
+                offset: None,
+            })
+            .await?;
+        tx.commit().await?;
+        let decimal = |d: &str| Some(Value::Decimal(d.to_owned()));
+        assert_eq!(
+            stored,
+            [
+                vec![Some(Value::Int(1)), decimal("17")],
+                vec![Some(Value::Int(2)), decimal("10.50")],
             ]
         );
         Ok(())

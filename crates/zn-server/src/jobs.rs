@@ -27,9 +27,9 @@ use zn_auth::{AuthConfig, PrincipalSource};
 use zn_engine::registry::Registry;
 use zn_jobs::{
     Acting, Admit, Callers, Due, DuePage, DueTenant, Failure, Handler, Handlers, Job, Loading,
-    NewJob, Resume, RunAs, Running, SWEEP_FAILURES, SWEEP_JOBS, SWEEP_KEYS, SWEEP_KIND,
-    SWEEP_SESSIONS, Schedule, SweepConfig, Swept, Worker, digest, enqueue, enqueue_caller,
-    sweep_parts,
+    NewJob, Resume, RunAs, Running, SWEEP_CASCADE, SWEEP_FAILURES, SWEEP_JOBS, SWEEP_KEYS,
+    SWEEP_KIND, SWEEP_SESSIONS, Schedule, SweepConfig, Swept, Worker, digest, enqueue,
+    enqueue_caller, sweep_parts,
 };
 use zn_sql::query::TenantId;
 use zn_sql::{DbError, Tx};
@@ -73,6 +73,10 @@ pub fn handlers(state: &AppState, auth: AuthConfig, sweep: SweepConfig) -> Handl
         auth,
         key_batch: state.idempotency().sweep_batch,
         config: sweep,
+        revive: zn_sql::cascade::Revive {
+            cap: state.cascade_revivals(),
+            period: zn_jobs::SWEEP_PERIOD,
+        },
     };
     let mut handlers = Handlers::new().with(SWEEP_KIND, sweep);
     // Module schedules run module logic: tenant work, never leased for a tenant admitted for
@@ -142,8 +146,9 @@ async fn stopped(mut stop: watch::Receiver<bool>) {
 
 /// `zn.sweep`: one page of each part (`zn_jobs::sweep_parts`): spent sessions and failed sign-ins,
 /// finished jobs past their retention (`page` rows each, `ZN_JOBS_SWEEP_PAGE`, and the keep periods
-/// `ZN_JOBS_KEEP_DONE_H` and `ZN_JOBS_KEEP_DEAD_H`), and `key_batch` (`ZN_IDEMPOTENCY_SWEEP_BATCH`)
-/// expired request keys. The parts whose page came back full get one follow-up job, keyed by this
+/// `ZN_JOBS_KEEP_DONE_H` and `ZN_JOBS_KEEP_DEAD_H`), `key_batch` (`ZN_IDEMPOTENCY_SWEEP_BATCH`)
+/// expired request keys, and one revisit of the tenant's dead delete jobs (`Tx::cascade_revisit`,
+/// at most the lock cap each of refused jobs and resumed queue jobs; #934). The parts whose page came back full get one follow-up job, keyed by this
 /// job's id and committed with it (`zn_jobs::Swept::follow_up`), so each page commits in its own
 /// short transaction and a backlog drains job by job under the tenant's fair share instead of one
 /// long transaction. A row not yet swept is inert: an expired session or key signs nobody in, a
@@ -152,6 +157,8 @@ struct Sweep {
     auth: AuthConfig,
     key_batch: u32,
     config: SweepConfig,
+    /// The cascade part's revivals (`ZN_CASCADE_REVIVALS`, the sweep's period).
+    revive: zn_sql::cascade::Revive,
 }
 
 impl Handler for Sweep {
@@ -162,6 +169,13 @@ impl Handler for Sweep {
             let now = SystemTime::now();
             let page = self.config.page;
             let mut swept = Swept::default();
+            let mut revisited = zn_sql::cascade::Revisited {
+                refused: 0,
+                requeued: 0,
+                resumed: 0,
+                abandoned: 0,
+                full: false,
+            };
             for part in sweep_parts(&job.payload) {
                 let (deleted, full) = match part {
                     SWEEP_SESSIONS => {
@@ -188,6 +202,16 @@ impl Handler for Sweep {
                             .map_err(|e| retry(&e))?;
                         (n, n >= u64::from(self.key_batch))
                     }
+                    SWEEP_CASCADE => {
+                        revisited = tx
+                            .cascade_revisit(zn_jobs::MAX_ATTEMPTS, self.revive)
+                            .await
+                            .map_err(|e| retry(&e))?;
+                        let r = &revisited;
+                        // Each changed row once: a refused job's requeued queue job is not counted
+                        // again.
+                        (r.refused + r.resumed + r.abandoned, r.full)
+                    }
                     _ => continue,
                 };
                 swept.page(part, deleted, full);
@@ -199,6 +223,10 @@ impl Handler for Sweep {
                 failures = swept.deleted(SWEEP_FAILURES),
                 jobs = swept.deleted(SWEEP_JOBS),
                 keys = swept.deleted(SWEEP_KEYS),
+                cascade_refused = revisited.refused,
+                cascade_requeued = revisited.requeued,
+                cascade_resumed = revisited.resumed,
+                cascade_abandoned = revisited.abandoned,
                 more,
                 "swept"
             );

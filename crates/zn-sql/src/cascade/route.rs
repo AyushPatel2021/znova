@@ -1,13 +1,14 @@
 //! The jobs route's read (docs/decisions.md 2.2 "The delete job's statements"): one statement,
 //! the job only when the caller started it (anything else reads as no job), with the job it waits
-//! behind, whether the caller started that one too, and whether that one still holds it back (as
-//! the phase move counts it: in the phase with its queue job live or past its point of no return,
-//! or older and waiting in `fencing` with its queue job live). Another user's job ahead is named
+//! behind, whether the caller started that one too, and whether that one still holds it back (the
+//! phase move's own fragments, `job::in_phase` and `job::fencing_before`: in the phase with its
+//! queue job live or past its point of no return, or older and waiting in `fencing` with its queue
+//! job live). A holder whose queue job is dead or gone reads as not holding: the waiter's next move
+//! refuses it (#936), so the route answers that it retries. Another user's job ahead is named
 //! by nothing: its id, state and code are left out in the statement itself (#833 step 5b).
 
 use super::cursor::Cursor;
-use super::job::{JobState, int, quoted, shape, statement};
-use super::{BEFORE_NO_RETURN, LIVE_QUEUE, PHASE};
+use super::job::{JobState, fencing_before, in_phase, int, shape, statement};
 use crate::db::{Row, Tx};
 use crate::error::DbError;
 use crate::query::Value;
@@ -56,28 +57,20 @@ impl Tx {
 }
 
 /// The read of [`Tx::cascade_status`]: `$1` the tenant, `$2` the job, `$3` the caller.
-fn status_sql() -> String {
-    let past: Vec<&str> = PHASE
-        .iter()
-        .copied()
-        .filter(|s| !BEFORE_NO_RETURN.contains(s))
-        .collect();
+pub(super) fn status_sql() -> String {
     format!(
         "SELECT j.state, j.deleted, j.code, j.cursor, a.id IS NOT NULL, \
          CASE WHEN a.starter = $3::int8 THEN a.id END, \
          CASE WHEN a.starter = $3::int8 THEN a.state END, \
          CASE WHEN a.starter = $3::int8 THEN a.code END, \
          coalesce(a.starter = $3::int8, false), \
-         coalesce(a.state IN ({past}) OR (a.state IN ({phase}) AND q.state IN ({live})) \
-         OR (a.state = 'fencing' \
-         AND (a.created_at, a.id) < (j.created_at, j.id) AND q.state IN ({live})), false) \
+         coalesce({holds} OR {older}, false) \
          FROM zn_cascade AS j \
          LEFT JOIN zn_cascade AS a ON a.tenant_id = j.tenant_id AND a.id = j.ahead \
          LEFT JOIN zn_job AS q ON q.tenant_id = a.tenant_id AND q.id = a.queue_job \
          WHERE j.tenant_id = $1::int8 AND j.id = $2::int8 AND j.starter = $3::int8",
-        past = quoted(&past),
-        phase = quoted(&PHASE),
-        live = quoted(&LIVE_QUEUE)
+        holds = in_phase("a", "q", "true"),
+        older = fencing_before("a", "q", "j"),
     )
 }
 

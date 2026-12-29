@@ -4,6 +4,11 @@ use super::*;
 fn a_scheduled_run_takes_every_part_and_a_follow_up_its_own() {
     assert_eq!(sweep_parts(&json!({})), SWEEP_PARTS.to_vec());
     assert_eq!(
+        SWEEP_PARTS.last(),
+        Some(&SWEEP_CASCADE),
+        "the cascade part runs last"
+    );
+    assert_eq!(
         sweep_parts(&json!({ PARTS_KEY: ["keys", "sessions"] })),
         [SWEEP_SESSIONS, SWEEP_KEYS],
         "in run order"
@@ -37,10 +42,11 @@ fn full_pages_are_counted_apart_from_deleted_rows() {
     swept.page(SWEEP_FAILURES, 1, false);
     swept.page(SWEEP_JOBS, 0, false);
     swept.page(SWEEP_KEYS, 5, true);
+    swept.page(SWEEP_CASCADE, 3, false);
     assert_eq!(swept.full(), [SWEEP_SESSIONS, SWEEP_KEYS]);
     assert_eq!(
         SWEEP_PARTS.map(|p| swept.deleted(p)),
-        [2, 1, 0, 5],
+        [2, 1, 0, 5, 3],
         "rows per part"
     );
     assert_eq!(Swept::default().deleted(SWEEP_JOBS), 0);
