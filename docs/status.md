@@ -165,8 +165,10 @@ formula compiler renders the currency cut and the mix check (`zn_engine::compile
 `zn_engine::money::fits` which money its statement fits (`ZN-H873` for a currency's decimals named by an update,
 `ZN-H872` for decimals outside 0 to 18); an action's money argument is fitted in Rust (`zn_logic::money::fit`) to the
 decimals its currency argument's readable statement reads, and shipped data keeps a currency's own decimals
-(`ZN-H877`, logged). The data half re-cuts money stored before the fit check once per tenant run
+(`ZN-H877`, logged). The data half re-cuts money stored before the fit check on every data-half run
 (`zn_install::money`, in `SOURCES`, `SYNC_VERSION` raised), to be removed once every installation ran it. Next: MO2c.
+The SQL formula path (formulas in the write statement, `Recompute`, `Adjust` and their mix checks) is built but not
+wired: the bundle computes formulas and sums in the settle (#938).
 
 Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's

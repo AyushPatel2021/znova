@@ -6936,6 +6936,10 @@ measured unless marked as a guess.
     formula and the record's currency gives the digits (7.20 "As built"). The formula compiler emits it (MO2b): a
     money target whose formula cuts to the currency is wrapped in one `Expr::Money` on the record's currency, an
     inlined formula in its own, and a sum whose term reads children's money carries the mix check (`Sum.mix`).
+    **Built, not wired (2026-12-29, #938).** No production code runs this SQL path, nor the delta recompute below:
+    nothing outside tests reads `Plan::formulas`, every write sends `computed` empty, and `Recompute` and `Adjust`
+    run only in tests and benches. Until it is wired, the bundle computes formulas and sums in the settle: each
+    child write recomputes the whole sum, and a mixed sum answers `422 ZN-H423` (`ZN-H871` in its message).
   - Formula rounding modes and the shared vectors (2026-12-06, C1b part 1): `mul` with a `scale`, `div` and `round` take an optional `mode` (the six names of
     `@znova/sdk/decimal` `Rounding`), written into the manifest only when it is not `half_up`, so every
     manifest without one keeps its bytes and each formula has one form; the schema refuses it on `add`, `sub` and an exact `mul`, and an explicit `half_up` anywhere. SDK:
@@ -6990,7 +6994,7 @@ measured unless marked as a guess.
     no statement (metered). `zn_logic::decimal` (`Dec`, `Big`: base-10^9 limbs, schoolbook multiply,
     Knuth division, the six cuts) and `zn_logic::formula::eval` give the digits of the SQL rendering
     and the bundle on every vector (`formula/tests.rs`, and `zn-sql/tests/formula.rs` renders and runs
-    every vector on Postgres 18 as `zn_app`); used by the write path when a formula feeds logic (C4c).
+    every vector on Postgres 18 as `zn_app`); meant for the write path when a formula feeds logic (C4c; not wired yet, #938).
     Deviations from contracts-next 1.5-1.6, accepted by the lead (2026-12-11): `Dec`'s scale is `u16`
     up to 16,383 and its range Postgres `numeric`'s (131,072 integer digits), not `u8`, because a
     `money` input may hold any scale and the evaluator must give what SQL gives; `eval` answers
@@ -7039,7 +7043,7 @@ measured unless marked as a guess.
     random child creates, updates of amount, rate and owner, and deletes over 20 owners in two tenants
     with the same ids, as `zn_app` with row-level security forced; after every step each owner's
     adjusted sum equals a full recompute to the last digit. Wiring into the write path is C4c's
-    (contracts-next 4.4): nothing in zn-server calls `Adjust` yet; the delta then runs in the same
+    (contracts-next 4.4): nothing in zn-server calls `Adjust` yet (still so on 2026-12-29, #938); the delta then runs in the same
     transaction as the child write (rule 21, SQL transactions). Known limit, hot owners: one row
     receiving most child writes serialises them on its row lock. The alternative, recorded for when a
     benchmark shows it: an append-only balance model (each child write appends its delta as a row)
@@ -22593,7 +22597,9 @@ shipped with modules; screens format in the browser, documents and mail on the s
   `UPDATE ... FROM`. Into a `decimal` target (a count of amounts, a ratio) the terms share one currency:
   `count(DISTINCT term currency) > 1` raises `ZNM02`; such a sum takes the full `Recompute`, never the delta path
   (a delta cannot see the other children's currencies). Zero statements more. A `sum` of a `decimal` term has no
-  check. The delta path stays open for `sum(lines.amount).round("currency")`: a term in the owner's currency holds
+  check. Both statement checks here are built but not wired (2026-12-29, #938): today the bundle refuses a mixed
+  sum, `422 ZN-H423` with `ZN-H871` in its message, and recomputes the whole sum on each child write. The delta
+  path stays open for `sum(lines.amount).round("currency")`: a term in the owner's currency holds
   at most its decimals, so the cut changes nothing, which the currency check guarantees.
 - **SQL rendering of a currency cut.** `half_up` is `round(x, d)` and `down` `trunc(x, d)`, both taking an integer
   expression. The other four modes and `div` take `10^d` from `zn_pow10(d int)`, created by a framework migration:
@@ -22820,6 +22826,7 @@ statement meters); none raises a route's budget.
 - A write: zero more. The fit check, the cut and a currency change's re-fit are in the write statement; the decimals
   subquery probes the currency's key and the running change's partial unique index.
 - A formula, a `Recompute`, an `Adjust`: zero more (the `Related` hop and the currency comparison are inside them).
+  These are the SQL formula path, not wired yet (2026-12-29, #938; part 5): the settle computes in the bundle.
 - An aggregate: zero more (one group column). An action's money argument: zero more (inside the `ref` argument's
   check).
 - Languages: zero per request (principal cache); the principal reader stays one statement on a miss (one join
