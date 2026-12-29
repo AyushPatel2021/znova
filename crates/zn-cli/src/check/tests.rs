@@ -21,7 +21,7 @@ fn faulty(root: &Path) -> std::path::PathBuf {
         std::fs::create_dir_all(dir.join("models"))?;
         std::fs::write(
             dir.join("models/item.ts"),
-            "import { defineModel, f } from \"@znova/sdk\";\n\nexport const Item = defineModel(\n  \"shop:item\",\n  {\n    fields: {\n      title: f.string({ help: \"Title\", max: 10 }),\n    },\n  },\n);\n",
+            "import { f, model } from \"@znova/sdk\";\n\nexport const Item = model(\"shop:item\", {\n  label: \"Item\",\n  help: \"An item\",\n  fields: {\n    title: f.string(\"Title\").help(\"Title\").max(10),\n  },\n});\n",
         )
     };
     if let Err(e) = write() {
@@ -80,7 +80,7 @@ fn engine_findings_point_at_the_source_line() {
     assert!(out.contains("  fix: "), "{out}");
     // The model grants no role access either: a warning at the model line.
     assert!(
-        out.contains("shop/models/item.ts:4: warning ZN-E172"),
+        out.contains("shop/models/item.ts:3: warning ZN-E172"),
         "{out}"
     );
     assert!(out.ends_with("1 error(s), 1 warning(s)\n"), "{out}");

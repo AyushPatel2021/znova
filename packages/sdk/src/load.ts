@@ -23,7 +23,6 @@ import { type Generator, generatorFile } from "./generator.ts";
 import { reportFolders } from "./template-files.ts";
 import { impure } from "./seal.ts";
 import type { CheckedFiles } from "./shadow.ts";
-import type { Security } from "./security.ts";
 import { viewOf } from "./snapshot.ts";
 
 // Computed when the SDK loads, before any module code runs (`hooks.ts`).
@@ -38,6 +37,7 @@ const TRUSTED: readonly string[] = [new URL(".", import.meta.url).href, new URL(
 const BUNDLE = { parent: new URL("./bundle.ts", import.meta.url).href, prefix: "data:text/javascript;charset=utf-8," };
 
 let loading = false;
+const SECURITY_FIX = "declare the roles in roles.ts with defineRoles({ ... }) and each model's access and record rules in the access section of its model() or extend(), then delete security.ts";
 /**
  * Files of the module folder `module.ts` disables, relative to it; set once module.ts is evaluated, so
  * an import made by module.ts itself is not refused (module.ts only declares the module).
@@ -45,7 +45,7 @@ let loading = false;
 let refusedImports: ReadonlySet<string> = new Set();
 
 /**
- * Evaluate `module.ts`, every `models/*.ts` it does not list in `disabled`, `roles.ts`, `security.ts`,
+ * Evaluate `module.ts`, every `models/*.ts` it does not list in `disabled`, `roles.ts`,
  * `schedules.ts`, `mailboxes.ts`, the mail and report folders and every `generators/*.ts` of `dir`. What it returns are views (`snapshot.ts` `viewOf`): copies of what each
  * definition was when it was made, which no module code holds.
  * `afterModule` runs once `module.ts` is evaluated, before any model file (the sandbox bundles the logic
@@ -65,7 +65,6 @@ export async function loadModule(dir: string, checked: CheckedFiles, afterModule
   const generatorFiles = generatorFolder(root);
   const named = [
     "module.ts",
-    "security.ts",
     "roles.ts",
     "schedules.ts",
     "mailboxes.ts",
@@ -90,6 +89,10 @@ export async function loadModule(dir: string, checked: CheckedFiles, afterModule
     }
     const module = viewOf(expectKind<Module>(await importDefault(entry("module.ts")), "module", "module.ts", "export default defineModule({ ... })"), "the default export of module.ts");
     requireDisabledFiles(root, module.name, module.disabled);
+    // Retired with defineSecurity (#400, owner 2026-12-29): refused, never skipped, since a skipped restrict rule would widen access.
+    if (existsSync(join(root, "security.ts"))) {
+      throw new DefinitionError(`module ${module.name} has a security.ts, which the build no longer reads`, SECURITY_FIX, CODES.authoring);
+    }
     // From here on, an import of a disabled file is refused: a listed file is never evaluated.
     refusedImports = new Set(module.disabled);
     await afterModule?.(module);
@@ -106,9 +109,6 @@ export async function loadModule(dir: string, checked: CheckedFiles, afterModule
         extensions.push(definition);
       }
     }
-    const security = present.has("security.ts")
-      ? viewOf(expectKind<Security>(await importDefault(entry("security.ts")), "security", "security.ts", "export default defineSecurity({ ... })"), "the default export of security.ts")
-      : undefined;
     const roles = present.has("roles.ts")
       ? viewOf(expectKind<Roles>(await importDefault(entry("roles.ts")), "roles", "roles.ts", "export default defineRoles({ ... })"), "the default export of roles.ts")
       : undefined;
@@ -120,7 +120,7 @@ export async function loadModule(dir: string, checked: CheckedFiles, afterModule
     for (const name of reportNames) reports.push(await importReport(entry(`reports/${name}/${name}.ts`), module.name, name));
     const generators: Generator[] = [];
     for (const file of generatorFiles) generators.push(await importGenerator(entry(`generators/${file}`), `generators/${file}`));
-    return { module, models, extensions, security, roles, schedules, mails, mailboxes, reports, generators };
+    return { module, models, extensions, roles, schedules, mails, mailboxes, reports, generators };
   } finally {
     loading = false;
   }
@@ -135,7 +135,7 @@ async function importDefault(url: string): Promise<unknown> {
   return (await importModule(url))["default"];
 }
 
-/** A file in `models/` exports exactly one `defineModel` or `extendModel` result. */
+/** A file in `models/` exports exactly one `model()` or `extend()` result. */
 async function importDefinition(url: string, file: string): Promise<Model | Extension> {
   const exported = Object.values(await importModule(url)).filter(
     (value): value is Model | Extension => isKind(value, "model") || isKind(value, "extension"),
@@ -143,7 +143,7 @@ async function importDefinition(url: string, file: string): Promise<Model | Exte
   // The same definition exported under two names is still one definition.
   const found = [...new Set(exported)];
   if (found.length !== 1 || found[0] === undefined) {
-    throw new DefinitionError(`models/${file} exports ${found.length} model definitions`, "export exactly one defineModel or extendModel result per file");
+    throw new DefinitionError(`models/${file} exports ${found.length} model definitions`, "export exactly one model() or extend() result per file");
   }
   return viewOf(found[0], `the definition models/${file} exports`);
 }

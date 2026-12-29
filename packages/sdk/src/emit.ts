@@ -15,7 +15,7 @@ import type { Schedule } from "./schedule.ts";
 import type { Mail } from "./mail.ts";
 import type { Mailbox } from "./mailbox.ts";
 import type { Report } from "./report.ts";
-import type { Role, Security } from "./security.ts";
+import type { Role } from "./security.ts";
 import type { Authored } from "./define.ts";
 import type { Generator } from "./generator.ts";
 import type { ModelAccessJson, RecordRuleJson } from "./manifest.ts";
@@ -25,7 +25,6 @@ export interface ModuleParts {
   readonly module: Module;
   readonly models: readonly Model[];
   readonly extensions: readonly Extension[];
-  readonly security: Security | undefined;
   /** `roles.ts`, when the module has one. */
   readonly roles?: Roles | undefined;
   /** From `schedules.ts`, sorted by name. */
@@ -45,18 +44,15 @@ function authored(def: Model | Extension): Authored | undefined {
   return (def as { readonly authored?: Authored }).authored;
 }
 
-/** Every role of the module: `security.ts` and `roles.ts`. */
+/** Every role of the module: `roles.ts`. */
 function allRoles(parts: ModuleParts): Role[] {
-  return [...(parts.security?.roles ?? []), ...(parts.roles === undefined ? [] : rolesOf(parts.module.name, parts.roles))];
+  return parts.roles === undefined ? [] : rolesOf(parts.module.name, parts.roles);
 }
 
-/** Model access entries and record rules: `security.ts` first, then each model file in load order. */
+/** Model access entries and record rules: each model file's `access` section, in load order. */
 function allAccess(parts: ModuleParts): { access: ModelAccessJson[]; rules: RecordRuleJson[] } {
   const files = [...parts.models, ...parts.extensions].map(authored).filter((a): a is Authored => a !== undefined);
-  return {
-    access: [...(parts.security?.access ?? []).map((a) => a.json), ...files.flatMap((a) => a.access)],
-    rules: [...(parts.security?.rules ?? []).map((r) => r.json), ...files.flatMap((a) => a.rules)],
-  };
+  return { access: files.flatMap((a) => a.access), rules: files.flatMap((a) => a.rules) };
 }
 
 /** Checks that span files: ids belong to this module, references stay within `depends`. */
@@ -76,7 +72,7 @@ export function validateParts(parts: ModuleParts): void {
     references(model.id, model.fields);
   }
   for (const ext of parts.extensions) {
-    if (owner(ext.target) === name) errors.push(`${ext.target} is owned by ${name}: add the fields to its defineModel instead`);
+    if (owner(ext.target) === name) errors.push(`${ext.target} is owned by ${name}: add the fields to its model() instead`);
     else if (!reachable(ext.target)) unreachable("extended model", ext.target);
     if (seen.has(ext.target)) errors.push(`${ext.target} is extended twice: keep one file per extended model`);
     seen.add(ext.target);
@@ -85,7 +81,7 @@ export function validateParts(parts: ModuleParts): void {
   const roleIds = new Set<string>();
   for (const role of allRoles(parts)) {
     if (owner(role.id) !== name) errors.push(`role ${role.id} must be named ${name}:<role> in module ${name}`);
-    if (roleIds.has(role.id)) errors.push(`role ${role.id} is declared twice (security.ts and roles.ts declare roles; keep one)`);
+    if (roleIds.has(role.id)) errors.push(`role ${role.id} is declared twice`);
     roleIds.add(role.id);
     for (const implied of role.implies) if (!reachable(implied)) unreachable(`role implied by ${role.id}`, implied);
   }

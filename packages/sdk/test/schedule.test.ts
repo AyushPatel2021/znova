@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { cond, defineModel, defineSchedule, f } from "../src/index.ts";
+import { cond, defineSchedule, f, model } from "../src/index.ts";
 import { requireCron } from "../src/schedule.ts";
-import { build, MODEL_TS, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
+import { build, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
-const Lead = defineModel("crm:lead", { label: "Lead", help: "A lead", fields: { state: f.enum({ help: "Stage", values: { open: "Open", won: "Won" } }) } });
+const Lead = model("crm:lead", { label: "Lead", help: "A lead", fields: { state: f.enum("State", { open: "Open", won: "Won" }).help("Stage") } });
 
 const base = {
   name: "nightly",
@@ -65,15 +65,16 @@ test("cron expressions follow the engine's grammar", () => {
 
 test("schedules.ts is loaded, sorted by name, and checked against the bundle and depends", async () => {
   await withScratch(async (dir) => {
-    const security = `import { allow, defineRole, defineSecurity } from "@znova/sdk";\nimport { M } from "./models/lead.ts";\nexport const User = defineRole("crm:user", { label: "User", help: "Works leads" });\nexport default defineSecurity({ roles: [User], access: [allow(M, User, { read: true })] });\n`;
+    const roles = `import { defineRoles } from "@znova/sdk";\nexport default defineRoles({ user: { label: "User", help: "Works leads" } });\n`;
+    const lead = `import { f, model } from "@znova/sdk";\nexport const M = model("crm:lead", { label: "M", help: "Test model", fields: { name: f.string("Name").help("x").pii(false) }, access: { can: { user: ["read"] } } });\n`;
     const logic = "export function nightly(batch: unknown) { return { ops: [] }; }\nexport function weekly(batch: unknown) { return { ops: [] }; }\n";
     const schedule = (name: string, fn: string, extra = ""): string =>
       `export const ${name} = defineSchedule({ name: ${JSON.stringify(name)}, label: "S", help: "Runs", cron: "0 2 * * *", function: ${JSON.stringify(fn)}, runAs: "crm:user"${extra} });\n`;
     const head = `import { defineSchedule } from "@znova/sdk";\nimport { M } from "./models/lead.ts";\n`;
     const files = (schedules: string): Record<string, string> => ({
       "module.ts": MODULE_TS("crm"),
-      "models/lead.ts": MODEL_TS("crm:lead", ["name"]),
-      "security.ts": security,
+      "models/lead.ts": lead,
+      "roles.ts": roles,
       "logic/lead.ts": logic,
       "schedules.ts": head + schedules,
     });

@@ -3,7 +3,7 @@
 // A definition is an object module code holds: another model file that imports it, a promise callback
 // or the rest of a file after a top-level `await` could change it before the sandbox emits the manifest
 // (`M.authored.rules[0].filter = { and: [] }` turned a deny-all rule into allow-all). So every
-// constructor (`model`, `extend`, `defineModel`, `extendModel`, `defineSecurity`, `defineRoles`,
+// constructor (`model`, `extend`, the `defineModel` and `extendModel` they build on, `defineRoles`,
 // `defineSchedule`, `defineModule`) first copies its input with `plainCopy` and checks and builds from
 // that copy only, then ends with `sealed`: what the build reads is copied again the same way, written to
 // JSON text and kept here, keyed by the returned object, where no module code can reach it. The loader
@@ -191,7 +191,7 @@ export function sealed<T extends object>(definition: T, what: string, view: obje
 export function viewOf<T extends object>(definition: T, what: string): T {
   const text = taken.get(definition);
   if (text === undefined) {
-    throw new DefinitionError(`${what} is not a definition the SDK made`, "export what defineModule, model, extend, defineSecurity, defineRoles or defineSchedule returned", CODES.evaluation);
+    throw new DefinitionError(`${what} is not a definition the SDK made`, "export what defineModule, model, extend, defineRoles or defineSchedule returned", CODES.evaluation);
   }
   return parse(text) as T;
 }

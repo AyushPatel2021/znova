@@ -557,6 +557,7 @@ pub const ROUTE_CLASSES: &[(&str, RouteClass)] = &[
     ("POST /api/v1/files", RouteClass::PerCall),
     ("POST /api/v1/audit/search", RouteClass::Read),
     ("POST /api/v1/audit/count", RouteClass::Read),
+    ("GET /api/v1/jobs/{id}", RouteClass::Read),
 ];
 
 /// The class of `method path` (`path` as matched, `{param}` and all; a `HEAD` as its `GET`, the

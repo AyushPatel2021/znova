@@ -46,32 +46,39 @@ impl Tx {
     /// # Errors
     /// `ZN-S321`; `ZN-S322` for a row of another shape, an unknown state or a malformed cursor.
     pub async fn cascade_status(&self, job: i64, user: i64) -> Result<Option<JobStatus>, DbError> {
-        let past: Vec<&str> = PHASE
-            .iter()
-            .copied()
-            .filter(|s| !BEFORE_NO_RETURN.contains(s))
-            .collect();
-        let sql = format!(
-            "SELECT j.state, j.deleted, j.code, j.cursor, a.id IS NOT NULL, \
-             CASE WHEN a.starter = $3::int8 THEN a.id END, \
-             CASE WHEN a.starter = $3::int8 THEN a.state END, \
-             CASE WHEN a.starter = $3::int8 THEN a.code END, \
-             coalesce(a.starter = $3::int8, false), \
-             coalesce(a.state IN ({past}) OR (a.state IN ({phase}) AND q.state IN ({live})) \
-             OR (a.state = 'fencing' \
-             AND (a.created_at, a.id) < (j.created_at, j.id) AND q.state IN ({live})), false) \
-             FROM zn_cascade AS j \
-             LEFT JOIN zn_cascade AS a ON a.tenant_id = j.tenant_id AND a.id = j.ahead \
-             LEFT JOIN zn_job AS q ON q.tenant_id = a.tenant_id AND q.id = a.queue_job \
-             WHERE j.tenant_id = $1::int8 AND j.id = $2::int8 AND j.starter = $3::int8",
-            past = quoted(&past),
-            phase = quoted(&PHASE),
-            live = quoted(&LIVE_QUEUE)
+        let st = statement(
+            &status_sql(),
+            vec![int(self.tenant().0), int(job), int(user)],
         );
-        let st = statement(&sql, vec![int(self.tenant().0), int(job), int(user)]);
         let rows = self.rows(self.tenant(), Ok(st)).await?;
         rows.first().map(status).transpose()
     }
+}
+
+/// The read of [`Tx::cascade_status`]: `$1` the tenant, `$2` the job, `$3` the caller.
+fn status_sql() -> String {
+    let past: Vec<&str> = PHASE
+        .iter()
+        .copied()
+        .filter(|s| !BEFORE_NO_RETURN.contains(s))
+        .collect();
+    format!(
+        "SELECT j.state, j.deleted, j.code, j.cursor, a.id IS NOT NULL, \
+         CASE WHEN a.starter = $3::int8 THEN a.id END, \
+         CASE WHEN a.starter = $3::int8 THEN a.state END, \
+         CASE WHEN a.starter = $3::int8 THEN a.code END, \
+         coalesce(a.starter = $3::int8, false), \
+         coalesce(a.state IN ({past}) OR (a.state IN ({phase}) AND q.state IN ({live})) \
+         OR (a.state = 'fencing' \
+         AND (a.created_at, a.id) < (j.created_at, j.id) AND q.state IN ({live})), false) \
+         FROM zn_cascade AS j \
+         LEFT JOIN zn_cascade AS a ON a.tenant_id = j.tenant_id AND a.id = j.ahead \
+         LEFT JOIN zn_job AS q ON q.tenant_id = a.tenant_id AND q.id = a.queue_job \
+         WHERE j.tenant_id = $1::int8 AND j.id = $2::int8 AND j.starter = $3::int8",
+        past = quoted(&past),
+        phase = quoted(&PHASE),
+        live = quoted(&LIVE_QUEUE)
+    )
 }
 
 fn status(row: &Row) -> Result<JobStatus, DbError> {
@@ -123,4 +130,34 @@ fn status(row: &Row) -> Result<JobStatus, DbError> {
         cursor,
         ahead,
     })
+}
+
+// ── The jobs route's read outside a transaction (#833 step 5b) ──
+
+/// The tenant set for the statement (`zt.t`), named first so the read runs after it.
+const TENANT: &str = "(SELECT set_config('zn.tenant_id', ($1::int8)::text, true) AS t) AS zt";
+
+impl crate::db::Db {
+    /// [`Tx::cascade_status`] as one statement outside a transaction, the tenant set in the
+    /// statement itself (the jobs route's read: no `BEGIN`, no writer, one round trip), on the
+    /// range lane under the tenant's share.
+    ///
+    /// # Errors
+    /// `ZN-S320`, `ZN-S321`; `ZN-S322` as [`Tx::cascade_status`]; `ZN-S327` when no scanner comes
+    /// within the wait.
+    pub async fn cascade_status(
+        &self,
+        tenant: crate::query::TenantId,
+        job: i64,
+        user: i64,
+    ) -> Result<Option<JobStatus>, DbError> {
+        // `OFFSET 0` fences the read: it runs after the tenant is set, never pulled up beside it.
+        let sql = format!(
+            "SELECT s.* FROM {TENANT} CROSS JOIN LATERAL ({} OFFSET 0) AS s",
+            status_sql()
+        );
+        let st = statement(&sql, vec![int(tenant.0), int(job), int(user)]);
+        let rows = self.range_rows(&st, tenant).await?;
+        rows.first().map(status).transpose()
+    }
 }

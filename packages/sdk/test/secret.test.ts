@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import type { FieldChain } from "../src/chain.ts";
+import { chainDef, type FieldChain } from "../src/chain.ts";
 import { f, model } from "../src/index.ts";
 import { build, MODULE_TS, writeModule } from "./helpers.ts";
 
@@ -43,9 +43,8 @@ test("an indexed or defaulted secret is refused", () => {
   assert.throws(() => define(secret.index()), SHAPE);
   assert.throws(() => define(secret.default("sk-live-1")), SHAPE);
   assert.throws(() => define(f.text("Note").help("A note").pii(false).default("x").secret()), SHAPE);
-  assert.throws(() => f.string({ help: "A key", pii: false, secret: true, index: true }), SHAPE);
-  assert.throws(() => f.string({ help: "A key", pii: false, secret: true, defaultFunction: "makeKey" }), SHAPE);
-  assert.throws(() => f.json({ help: "A key", pii: false, secret: true, default: {} } as never), SHAPE);
+  assert.throws(() => chainDef("t:contact", "key", secret, { defaultFunction: "makeKey" }), SHAPE);
+  assert.throws(() => define(f.json("Key").help("A key").pii(false).secret().default({})), SHAPE);
 });
 
 test("string, text and json fields stay secret", () => {
