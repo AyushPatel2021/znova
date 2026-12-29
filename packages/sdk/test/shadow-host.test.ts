@@ -11,11 +11,11 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFil
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { API } from "typescript/async";
+import { API, type RawCompilerOptions } from "typescript/async";
 import { type FileSystemCallbacks, serverFS } from "typescript/fs";
 
 import { readSources } from "../src/shadow.ts";
-import { sourcesOnly } from "../src/shadow-host.ts";
+import { sourcesOnly, SYNTAX_OPTIONS } from "../src/shadow-host.ts";
 import { REPO, withScratch } from "./helpers.ts";
 
 const ROOT = "/zn-shadow";
@@ -84,13 +84,17 @@ function probe(disk: Disk): Map<string, string> {
 
 /**
  * Which of `disk`'s files the compiler, started with `host` and given `request` for the snapshot, read, by the form
- * that names it, with the module source itself and the missing name.
+ * that names it, with the module source itself and the missing name. The source is opened as an editor opens a file
+ * (its project follows every import and reference), or, given `options`, is the one root of a program of those
+ * compiler options, as the parser's is.
  */
-async function reads(host: FileSystemCallbacks | undefined, request: ReturnType<typeof sourcesOnly>["request"], disk: Disk): Promise<Record<string, boolean>> {
+async function reads(host: FileSystemCallbacks | undefined, request: ReturnType<typeof sourcesOnly>["request"], disk: Disk, options?: RawCompilerOptions): Promise<Record<string, boolean>> {
   const api = new API({ cwd: disk.root, ...(host === undefined ? {} : { fs: host }) });
   try {
-    const snapshot = await api.createSnapshot({ openFiles: [disk.source], fileSystem: request });
-    const program = (await snapshot.getDefaultProjectForFile(disk.source))?.program;
+    const program =
+      options === undefined
+        ? (await (await api.createSnapshot({ openFiles: [disk.source], fileSystem: request })).getDefaultProjectForFile(disk.source))?.program
+        : (await api.createSnapshot({ createPrograms: [{ rootFiles: [disk.source], compilerOptions: options }], fileSystem: request })).operation.createdPrograms[0];
     assert.ok(program !== undefined, "the compiler has a project for the module source");
     const has = async (path: string): Promise<boolean> => (await program.getSourceFile(path)) !== undefined;
     const read: Record<string, boolean> = { source: await has(disk.source), missing: await has(disk.missing) };
@@ -229,5 +233,18 @@ test("the shadow check answers a module that imports and references a real file 
     assert.match(withReal.found.get("models/c.ts")?.what ?? "", /binds WeakMap, a global of the logic runtime/);
     assert.equal(withReal.found.get("models/d.ts"), undefined);
     assert.deepEqual(tree(dir), before);
+  });
+});
+
+test("the third line alone: the parser's own program follows no import or reference, even where both file systems would serve the disk", async () => {
+  // The control's file systems (a request layer over the disk as host), which read every file of the probe; the
+  // parser's program of SYNTAX_OPTIONS reads the source alone. With resolution on, the same program reads them all,
+  // so this sees a leak too.
+  await withScratch(async (dir) => {
+    const disk = onDisk(dir);
+    const layer = { kind: "layer" as const, files: Object.fromEntries(probe(disk)) };
+    assert.deepEqual(await reads(undefined, layer, disk, SYNTAX_OPTIONS), only(disk, false));
+    const resolving = { allowJs: true };
+    assert.deepEqual(await reads(undefined, layer, disk, resolving), only(disk, true));
   });
 });

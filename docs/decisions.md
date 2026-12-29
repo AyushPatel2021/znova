@@ -6599,7 +6599,7 @@ measured unless marked as a guess.
       two-file folder whose builds take about 1 s; that file takes 9 to 15 s over its 11 builds in the other
       runs). So: every request to the compiler has a deadline inside the parser, `ZN_BUILD_CHECK_REQUEST_MS`
       (`SHADOW_REQUEST_MS`, 10 s, 100 ms to 1 h; the request for a batch's syntax trees, which also starts
-      the compiler, gets it once per folder), and a lost connection the client does report (a failed write,
+      the compiler, gets it once per folder, and the batch's size allowance on top, #930 below), and a lost connection the client does report (a failed write,
       also thrown where nothing awaits it) ends the wait at once; either way the parser says which request
       it was and exits with `COMPILER_STALLED` (75), and the build tries the batch once more with a new
       parser and compiler (`CHECK_TRIES` = 2, each try with the whole time bound). A second stall is ZN-M036
@@ -6631,9 +6631,13 @@ measured unless marked as a guess.
       0, soft and hard, and a memory limit, the kernel's data limit (`--data`, `RLIMIT_DATA`) of
       `ZN_BUILD_CHECK_MEMORY_MB`, which its compiler inherits, so each of the two may use that much; the address
       space is that and `PARSER_RESERVE_BYTES` (16 GiB) more. A parser or compiler that runs out of it fails as
-      `ZN-M036` naming the setting (V8's "heap out of memory" or "Array buffer allocation failed", Go's "out of
-      memory", on the parser's stderr, which the compiler shares) and is not tried again, also when the compiler
-      was the one that died. (2026-12-29, #920) It was an address space limit of 2 GiB plus 256 bytes per byte
+      `ZN-M036` naming the setting (V8's and Go's own words on the parser's stderr, which the compiler shares,
+      matched exactly, `OUT_OF_MEMORY`: "JavaScript heap out of memory", "Fatal JavaScript out of memory", "Fatal
+      process out of memory", "Array buffer allocation failed", a line starting "fatal error: out of memory",
+      "fatal error: runtime: out of memory" or "runtime: out of memory: cannot allocate", so a module's text quoted
+      in an error is never read as one) and is not tried again, also when the compiler was the one that died. The
+      error keeps the first 4 KB of that stderr and its last 12 KB (V8 and Go print why they died last), counting
+      what it left out between. (2026-12-29, #920) It was an address space limit of 2 GiB plus 256 bytes per byte
       of source, capped by an address space setting, and that refused ordinary modules: the check of one
       module of 250 models of 30 fields (545 KB) stopped at 2184 MiB with a heap of 15 MB, and so did a build of
       16 modules of 14 models, while 500 models passed. The address space is not memory: V8 and Go reserve far
@@ -6644,8 +6648,9 @@ measured unless marked as a guess.
       82 MiB, 157 MB resident, 9.4 GiB of address space; 500 models: 456 and 111 MiB; the 16 x 14 batch: 405 and
       74 MiB; a batch of 32 MB: 2050 MiB in the parser (1.7 GB resident, 11 GiB of address space) and 1529 MiB in
       the compiler. The data limit counts the private writable memory a process maps, never what it only
-      reserves, and V8 sizes its heap at half of it: the 32 MB batch stops at 2 GiB of data (V8's own heap out of
-      memory, at a 1 GB heap) and passes at 3 GiB, and 250 models pass at 512 MiB. So a batch needs
+      reserves, and V8 left alone sizes its heap at about half of it, but never past about 2 GiB (#930, below): the
+      32 MB batch stops at 2 GiB of data (V8's own heap out of memory, at a 1 GB heap) and passes at 3 GiB, and
+      250 models pass at 512 MiB. So a batch needs
       `PARSER_MEMORY_BYTES` (1 GiB) plus `PARSER_MEMORY_PER_BYTE` (128) per byte of its source (`parserMemory`;
       5 GiB at 32 MB, 1.7 times what passed), counted in the UTF-8 bytes of the files' text, not the bytes of
       the JSON request, whose escapes count some characters up to six times. The limit itself is the setting
@@ -6670,8 +6675,44 @@ measured unless marked as a guess.
       folder at the limit (in one-byte, two-byte and JSON-escaped characters) runs under exactly it and one byte
       over is refused without a parser; two folders that fit only apart go to two parsers; a build passes the
       setting; the defaults agree; the setting at its bounds and past them; one module of 250 and one of 500
-      models of 30 fields and 16 modules of 14 models pass the check at the defaults (`check-memory.test.ts`);
-      and every spawn of `shadow.ts` is `prlimit` with `prlimitArgs`.
+      models of 30 fields, 16 modules of 14 models and one module of 20,000 one-line files pass the check at
+      all its default bounds, any refusal failing the test (`check-memory.test.ts`); and every spawn of
+      `shadow.ts` is `prlimit` with `prlimitArgs`.
+      (2026-12-29, #930, the review of #920) Three gaps the first fix left. (1) V8's heap did not follow the
+      setting: under a data limit of 1100 MiB V8 took a heap of 598 MiB, but under 5120 and under 16384 MiB both
+      2144 MiB, so a source needing more heap, raised for, got a fix naming a setting that did nothing. The parser
+      now starts with `--max-old-space-size` at `PARSER_HEAP_SHARE` (half) of the setting (`parserHeapMb`; V8's
+      heap limit is that plus its young space, 96 MiB measured: 2656 MiB at 5120, 8288 MiB at 16384), the share V8
+      takes by itself below the cap; the other half holds Node, code, buffers and the young space. The compiler
+      gets `GOMEMLIMIT` at `COMPILER_MEMORY_SHARE` (85 %) of it, a soft limit that makes its collector work harder
+      before the data limit stops it. Since each of the two may use the setting, the host needs about twice it
+      free (in `zn-build`'s help). Measured on the VM at load 9, the densest source we could write (nested
+      arrays of one-digit numbers, about 1.7 bytes per syntax node), 32 MB in 54 files at the default 5120 MiB:
+      the parser peaked at 3611 MiB of data, the compiler at 2920 MiB, both under it, so 128 bytes per byte holds
+      (the parser took 81 per byte above its 1 GiB). (2) The syntax trees took a time that grew with the square
+      of the files: the parser opened every file as an editor opens one (`openFiles`), and the compiler placed
+      each opened file in a project, one by one (measured at load 9 with one-line files: 250 files 3.8 s, 500
+      12.8 s, 1000 44 s; 20,000 never finished in 4 min), so 500 models missed the 10 s deadline under load. The
+      parser now asks for one program of all its sources (`createPrograms`, its root files, `SYNTAX_OPTIONS`:
+      `allowJs`, `noResolve`, `noLib`, no type packages), whose trees come in one pass (1000 files 0.3 s, 20,000
+      files 3.7 s, 500 models 0.5 s, at load 9), and reads each file from it: two requests per file, the
+      per-file project request gone. The same parse: the tests over every finding pass unchanged. `noResolve` and
+      `noLib` make it a third line beside the two file systems, each still tested alone with resolution on
+      (`shadow-host.test.ts`). (3) Both time bounds grew only with the batch's folders, so a folder of many files,
+      or of large ones, was stopped for its size: at load 9 a parser took 8 s for 500 models, 19 s for 2000, 62 s
+      for 20,000 one-line files and 152 s for the dense 32 MB (most of it reading the large trees in Node), past
+      30 s. Each batch now gets a size allowance on top of both its time bound and its request for the syntax
+      trees (`sizeMs`): `ZN_BUILD_CHECK_FILE_MS` per file (20 ms, 0 to 60 s; a one-line file took 2.7 ms, a
+      model 7 to 13 ms) and `ZN_BUILD_CHECK_MB_MS` per MB of source (15 s, 0 to 1 h; the dense source took
+      4.7 s per MB), both operator settings passed through by `zn build`. At the defaults the dense 32 MB gets
+      511 s, 20,000 one-line files 445 s, 500 models 58 s. Rejected: a per-file part alone (the dense 32 MB is 54
+      files) or a per-byte part alone (20,000 one-line files are 1 MB); raising the 10 s and 30 s (they would
+      still not grow with the folder); one request for every file's syntax errors (its answer carries source
+      lines per error and grows with the batch, where one file's does not). Tests: V8's heap limit read in the
+      parser under 1100, 5120 and 16384 MiB; the request deadline and the time bound each equal to their
+      formula over a batch's folders, files and bytes (a silent compiler, a hanging parser, a build); the
+      allowance and both settings at their bounds and past them; the out-of-memory words, V8's and Go's, and
+      text that only says "out of memory"; the kept start and end of stderr.
       Every file the definitions load is a `.ts` ES module of the folder (ZN-M094): a `.cts`, `.mts`,
       `.js`, `.json` or test file is refused at `resolve`, and a `.ts` file that would run as CommonJS
       (no import or export) at `load`, since CommonJS reaches every built-in module through

@@ -133,6 +133,8 @@ mod tests {
             ("ZN_BUILD_DATA_ROWS", "0"),
             ("ZN_BUILD_DATA_BYTES", "0"),
             ("ZN_BUILD_CHECK_MEMORY_MB", "1023"),
+            ("ZN_BUILD_CHECK_FILE_MS", "60001"),
+            ("ZN_BUILD_CHECK_MB_MS", "3600001"),
         ] {
             let mut refused: Vec<(&str, &str)> =
                 vars.iter().copied().filter(|&(k, _)| k != name).collect();

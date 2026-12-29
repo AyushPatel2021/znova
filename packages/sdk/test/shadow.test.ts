@@ -13,8 +13,8 @@ import { test } from "node:test";
 import * as url from "node:url";
 
 import { DefinitionError } from "../src/errors.ts";
-import { CHECK_BATCH_BYTES, CHECK_MEMORY_MB, COPY_BYTES, wholeSetting } from "../src/settings.ts";
-import { batchesOf, ceilingBytes, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, MEMORY_FIX, PARSER_MEMORY_BYTES, PARSER_MEMORY_PER_BYTE, PARSER_RESERVE_BYTES, parserMemory, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_STDERR_BYTES, sourceBytes } from "../src/shadow.ts";
+import { CHECK_BATCH_BYTES, CHECK_FILE_MS, CHECK_MB_MS, CHECK_MEMORY_MB, COPY_BYTES, wholeSetting } from "../src/settings.ts";
+import { batchesOf, ceilingBytes, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, MEMORY_FIX, OUT_OF_MEMORY, PARSER_HEAP_SHARE, PARSER_MEMORY_BYTES, PARSER_MEMORY_PER_BYTE, PARSER_RESERVE_BYTES, parserHeapMb, parserMemory, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_FILE_MS, SHADOW_MB_MS, SHADOW_STDERR_BYTES, SHADOW_STDERR_HEAD_BYTES, sizeMs, sourceBytes } from "../src/shadow.ts";
 import { build, MODULE_TS, REPO, withScratch, writeModule } from "./helpers.ts";
 
 const SDK = 'import { always, f, model, never, today } from "@znova/sdk";\n';
@@ -187,12 +187,20 @@ const FAR_MS = 300_000;
 test("the parser is bounded: stopped with what it started at the timeout, answered for as soon as it dies, stderr capped", async () => {
   const fixture = (name: string): string => new URL(`./fixtures/shadow/${name}.ts`, import.meta.url).pathname;
   const one = new Map([["a.ts", "export {};\n"]]);
-  const hung = await findShadowedBuilders(one, { timeoutMs: HANG_BOUND_MS, parser: fixture("hang") }).then(
+  // The time bound and the batch's size allowance on top (#920): 500 ms for its one file and 1 ms per byte of its 11.
+  const hung = await findShadowedBuilders(one, { timeoutMs: HANG_BOUND_MS, fileMs: 500, mbMs: 1024 * 1024, parser: fixture("hang") }).then(
     () => "answered",
     (e: unknown) => (e instanceof Error ? e.message : String(e)),
   );
-  assert.match(hung, new RegExp(`ZN-M036: the check of today, always and never did not finish within ${HANG_BOUND_MS / 1000} s \\(ZN_BUILD_CHECK_MS\\) \\(its last stage, 1\\.5 s after it started: read the request\\):\n`));
+  const bound = (HANG_BOUND_MS + 500 + 11) / 1000;
+  assert.match(hung, new RegExp(`ZN-M036: the check of today, always and never did not finish within ${String(bound)} s \\(ZN_BUILD_CHECK_MS, ZN_BUILD_CHECK_FILE_MS and ZN_BUILD_CHECK_MB_MS\\) \\(its last stage, 1\\.5 s after it started: read the request\\):\n`));
   assert.ok(hung.length < SHADOW_STDERR_BYTES + 500, `stderr kept to its cap: ${hung.length}`);
+  // Its start and its end are kept, and what lies between is counted: 1 MiB of "e" after the pid line, of which the
+  // kept end holds the last SHADOW_STDERR_BYTES - SHADOW_STDERR_HEAD_BYTES.
+  const pidLine = /\):\n(\d+\n)/.exec(hung)?.[1] ?? "";
+  const dropped = pidLine.length + 1024 * 1024 - SHADOW_STDERR_BYTES;
+  assert.ok(hung.includes(`\n[${String(dropped)} characters left out]\n${"e".repeat(SHADOW_STDERR_BYTES - SHADOW_STDERR_HEAD_BYTES)}`), hung.slice(-200));
+  assert.ok(hung.endsWith("e"), "the end of stderr is kept");
   // The whole group is gone: the grandchild the parser started (its pid is the first stderr line).
   const pid = Number(/\):\n(\d+)\n/.exec(hung)?.[1]);
   assert.ok(pid > 0, "the parser printed its grandchild's pid before the bound");
@@ -468,8 +476,9 @@ test("a compiler that never answers is given up at ZN_BUILD_CHECK_REQUEST_MS, tw
     // would last as long as the compiler sleeps, past the time bound, and the error would say so.
     const pids = join(dir, "pids");
     const silent = standIn(join(dir, "silent"), `echo $$ >> '${pids}'\nexec sleep 600`);
-    // Each try gives the stand-in the request deadline to start and write its pid, so it is seconds.
-    const outcome = await readSources(new Map([["a.ts", "export {};\n"]]), { compiler: silent, requestMs: 3000, timeoutMs: FAR_MS }).then(
+    // Each try gives the stand-in the request deadline to start and write its pid, so it is seconds. The request for
+    // the syntax trees gets the batch's size allowance on top (#920): 500 ms for its one file, 1 ms per byte of its 11.
+    const outcome = await readSources(new Map([["a.ts", "export {};\n"]]), { compiler: silent, requestMs: 3000, fileMs: 500, mbMs: 1024 * 1024, timeoutMs: FAR_MS }).then(
       () => "answered",
       (e: unknown) => (e instanceof Error ? e.message : String(e)),
     );
@@ -477,7 +486,7 @@ test("a compiler that never answers is given up at ZN_BUILD_CHECK_REQUEST_MS, tw
     await assertGone(readFileSync(pids, "utf8"), 2);
     assert.match(outcome, /^ZN-M036: the check of today, always and never stopped: its TypeScript compiler stopped or did not answer in time, on each of 2 tries/);
     assert.match(outcome, /\(its last stage, [0-9.]+ s after it started: started the compiler and asked it for the syntax trees of 1 file\)/);
-    assert.match(outcome, /the TypeScript compiler did not answer the request for the syntax trees within 3 s \(ZN_BUILD_CHECK_REQUEST_MS\)/);
+    assert.match(outcome, /the TypeScript compiler did not answer the request for the syntax trees within 3\.511 s \(ZN_BUILD_CHECK_REQUEST_MS, ZN_BUILD_CHECK_FILE_MS and ZN_BUILD_CHECK_MB_MS\)/);
     assert.ok(!outcome.includes("did not finish within"), outcome);
   });
 });
@@ -655,19 +664,28 @@ test("the parser runs under its memory limit, an address space far above it and 
   assert.equal(parserMemory(0), PARSER_MEMORY_BYTES);
   assert.equal(parserMemory(1000), PARSER_MEMORY_BYTES + 1000 * PARSER_MEMORY_PER_BYTE);
   // The limits as the parser itself reads them: by default and with the setting given, the memory limit is the
-  // setting, whatever the source, and the address space is that and the reserve.
+  // setting, whatever the source, and the address space is that and the reserve. V8's heap follows the setting
+  // (#930): its old space is PARSER_HEAP_SHARE of it, and its young space adds at most 128 MiB (measured: 96 MiB).
+  // Left to V8, 5120 and 16384 both gave 2144 MiB, so the two large settings fail without the flag.
+  assert.equal(PARSER_HEAP_SHARE, 0.5);
+  assert.equal(parserHeapMb(5120 * MIB), 2560);
+  assert.equal(parserHeapMb(1025 * MIB), 512);
   const limits = new URL("./fixtures/shadow/limits.ts", import.meta.url).pathname;
   const small = new Map([["a.ts", "export {};\n"]]);
   for (const [memoryMb, sources] of [
     [undefined, small],
     [1100, small],
     [1100, new Map([["a.ts", `export {};\n${"x".repeat(512 * 1024)}`]])],
+    [16_384, small],
   ] as const) {
     const error = await failure(sources, { timeoutMs: FAR_MS, parser: limits, ...(memoryMb === undefined ? {} : { memoryMb }) });
     const memory = (memoryMb ?? CHECK_MEMORY_MB.fallback) * MIB;
     assert.equal(limitOf(error, "core file size"), 0, error);
     assert.equal(limitOf(error, "data size"), memory, error);
     assert.equal(limitOf(error, "address space"), memory + PARSER_RESERVE_BYTES, error);
+    const heap = limitOf(error, "heap") ?? 0;
+    const old = parserHeapMb(memory) * MIB;
+    assert.ok(heap >= old && heap <= old + 128 * MIB, `a heap of ${String(heap / MIB)} MiB under ${String(memory / MIB)} MiB: ${error}`);
   }
   // The one spawn of shadow.ts starts prlimit with prlimitArgs as its whole argument list. Every other use of
   // `spawn` (a call, a copy of it under another name) or of another child process function fails here.
@@ -721,7 +739,9 @@ test("the compiler runs under the parser's memory limit: one that runs out of it
       `import { appendFileSync, readFileSync } from "node:fs";\nconst kept = [];\nfor (;;) { kept.push(new ArrayBuffer(64 * 1024 * 1024)); const kb = /^VmData:\\s+(\\d+) kB$/m.exec(readFileSync("/proc/self/status", "utf8"))[1]; appendFileSync(${JSON.stringify(seen)}, \`data \${Math.floor(kb / 1024)}\\n\`); }\n`,
     );
     const compiler = standIn(join(dir, "compiler"), `cat /proc/self/limits >> '${seen}'\nexec '${process.execPath}' '${greedy}'`);
-    const outcome = await readSources(new Map([["a.ts", "export {};\n"]]), { compiler, memoryMb: 1100, requestMs: 2000, timeoutMs: FAR_MS }).then(
+    // The compiler's client never answers once its compiler died, so the request deadline ends the wait: seconds, with
+    // room for a busy machine to start the stand-in and fill its limit first.
+    const outcome = await readSources(new Map([["a.ts", "export {};\n"]]), { compiler, memoryMb: 1100, requestMs: HANG_BOUND_MS, timeoutMs: FAR_MS }).then(
       () => undefined,
       (e: unknown) => e,
     );
@@ -823,4 +843,69 @@ test("a build passes its memory limit to the parser: a module folder over it fai
     const root = writeModule(join(dir, "m"), { "module.ts": MODULE_TS("crm") });
     await assert.rejects(() => build({ dir: root, checkMemoryMb: 1024 }), /ZN-M036: the check of today, always and never needs \d+ MiB of memory for its \d+ bytes of source, more than ZN_BUILD_CHECK_MEMORY_MB \(1024 MiB\)/);
   });
+});
+
+// ── The batch's size allowance and the out-of-memory words (#920, #930) ──
+
+test("the size allowance is ZN_BUILD_CHECK_FILE_MS per file and ZN_BUILD_CHECK_MB_MS per MB of source, rounded up, and both settings take their range", () => {
+  assert.equal(SHADOW_FILE_MS, 20);
+  assert.equal(SHADOW_MB_MS, 15_000);
+  assert.equal(sizeMs(0, 0), 0);
+  // 500 models of 30 fields (1.2 MB): 10 s and 18 s on top of the bounds.
+  assert.equal(sizeMs(500, 1_235_000), 500 * 20 + Math.ceil((15_000 * 1_235_000) / MIB));
+  assert.equal(sizeMs(3, MIB, 20, 15_000), 15_060);
+  // Rounded up: a byte at 1 ms per MB still adds 1 ms.
+  assert.equal(sizeMs(0, 1, 0, 1), 1);
+  assert.equal(sizeMs(2, MIB / 2, 7, 3), 14 + 2);
+  for (const [setting, fallback, max] of [
+    [CHECK_FILE_MS, 20, 60_000],
+    [CHECK_MB_MS, 15_000, 3_600_000],
+  ] as const) {
+    assert.equal(wholeSetting(setting, undefined, {}), fallback);
+    assert.equal(wholeSetting(setting, undefined, { [setting.name]: "0" }), 0);
+    assert.equal(wholeSetting(setting, undefined, { [setting.name]: String(max) }), max);
+    assert.throws(() => wholeSetting(setting, undefined, { [setting.name]: String(max + 1) }), new RegExp(`ZN-M122: ${setting.name} is "${String(max + 1)}"`));
+    assert.throws(() => wholeSetting(setting, undefined, { [setting.name]: "-1" }), new RegExp(`ZN-M122: ${setting.name} is "-1"`));
+  }
+});
+
+test("a batch's request for the syntax trees waits ZN_BUILD_CHECK_REQUEST_MS per folder and the size allowance of all its files, exactly", async () => {
+  await withScratch(async (dir) => {
+    const pids = join(dir, "pids");
+    const silent = standIn(join(dir, "silent"), `echo $$ >> '${pids}'\nexec sleep 600`);
+    // Two folders of three files and 33 bytes in all: 2 x 1000 ms, 3 x 300 ms and 1 ms per byte.
+    const folders = [new Map([["a.ts", "export {};\n"], ["b.ts", "export {};\n"]]), new Map([["a.ts", "export {};\n"]])];
+    const outcome = await readFolders(folders, { compiler: silent, requestMs: 1000, fileMs: 300, mbMs: MIB, timeoutMs: FAR_MS }).then(
+      () => "answered",
+      (e: unknown) => (e instanceof Error ? e.message : String(e)),
+    );
+    await assertGone(readFileSync(pids, "utf8"), 2);
+    assert.match(outcome, /the TypeScript compiler did not answer the request for the syntax trees within 2\.933 s \(ZN_BUILD_CHECK_REQUEST_MS, ZN_BUILD_CHECK_FILE_MS and ZN_BUILD_CHECK_MB_MS\)/);
+  });
+});
+
+test("a build passes its size allowance to the parser's time bound", async () => {
+  await withScratch(async (dir) => {
+    const root = writeModule(join(dir, "m"), { "module.ts": MODULE_TS("crm") });
+    const hang = new URL("./fixtures/shadow/hang.ts", import.meta.url).pathname;
+    // One file: its folder's time and 4000 ms for the file; nothing per byte.
+    await assert.rejects(() => build({ dir: root, parser: hang, checkMs: HANG_BOUND_MS, checkFileMs: 4000, checkMbMs: 0 }), new RegExp(`ZN-M036: the check of today, always and never did not finish within ${String((HANG_BOUND_MS + 4000) / 1000)} s \\(ZN_BUILD_CHECK_MS, ZN_BUILD_CHECK_FILE_MS and ZN_BUILD_CHECK_MB_MS\\)`));
+  });
+});
+
+test("only V8's and Go's own out-of-memory words read as out of memory", () => {
+  for (const words of [
+    "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory",
+    "FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory",
+    "#\n# Fatal process out of memory: Zone\n#",
+    "# Fatal JavaScript out of memory: Committing semi space failed",
+    "RangeError: Array buffer allocation failed",
+    "fatal error: runtime: out of memory",
+    "runtime: out of memory: cannot allocate 4194304-byte block (5368709120 in use)\nfatal error: out of memory",
+  ]) {
+    assert.ok(OUT_OF_MEMORY.test(words), words);
+  }
+  for (const words of ["models/a.ts: the text says out of memory", "Error: ran out of memory somewhere", "out of memory", "a fatal error: out of memory in a comment"]) {
+    assert.ok(!OUT_OF_MEMORY.test(words), words);
+  }
 });

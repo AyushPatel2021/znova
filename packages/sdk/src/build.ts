@@ -40,7 +40,7 @@ import { removeCopy } from "./copy.ts";
 import { checkOutputs, type Output, writeOutputs } from "./outputs.ts";
 import { checkSources, SOURCES_FILE, sourcesJson, sourcesOf } from "./sources.ts";
 import { buildLimits, bundleOf, type ReportBounds, type Reported, reportsOf, type SandboxResult } from "./sandbox.ts";
-import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MEMORY_MB, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, VIEW_HEAP_MB, VIEW_MS, wholeSetting } from "./settings.ts";
+import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_FILE_MS, CHECK_MB_MS, CHECK_MEMORY_MB, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, VIEW_HEAP_MB, VIEW_MS, wholeSetting } from "./settings.ts";
 import type { DefinitionLimits } from "./snapshot.ts";
 import { cacheUsable, ownHash, pruneStamps, readStamp, removeStamp, type Stamp, STAMP_FORMAT, sha256Hex, toolsHash, treeHash, writeStamp } from "./stamp.ts";
 import { checkManifest, currentOf, functionReferences, type LogicResult, numberTemplate, readLogic, readTemplate, type Template } from "./template.ts";
@@ -75,6 +75,9 @@ export interface BuildOptions {
   readonly checkRequestMs?: number;
   /** The memory the parser and its compiler may use, each (MiB); default `ZN_BUILD_CHECK_MEMORY_MB`. */
   readonly checkMemoryMb?: number;
+  /** The time each source file and each MB of source add to the parser's bounds (ms); default `ZN_BUILD_CHECK_FILE_MS` and `ZN_BUILD_CHECK_MB_MS`. */
+  readonly checkFileMs?: number;
+  readonly checkMbMs?: number;
   /** Bytes of definitions one module folder may hold; default `ZN_BUILD_COPY_BYTES` (`data/` and `demo/` do not count). */
   readonly copyBytes?: number;
   /** One sandbox's time (ms), heap (MiB) and result (bytes); default `ZN_BUILD_SANDBOX_MS`, `_SANDBOX_HEAP_MB`, `_RESULT_BYTES`. */
@@ -458,6 +461,8 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
     checkMs: wholeSetting(CHECK_MS, options.checkMs),
     checkRequestMs: wholeSetting(CHECK_REQUEST_MS, options.checkRequestMs),
     checkMemoryMb: wholeSetting(CHECK_MEMORY_MB, options.checkMemoryMb),
+    checkFileMs: wholeSetting(CHECK_FILE_MS, options.checkFileMs),
+    checkMbMs: wholeSetting(CHECK_MB_MS, options.checkMbMs),
     copyBytes: wholeSetting(COPY_BYTES, options.copyBytes),
     sandboxMs: wholeSetting(SANDBOX_MS, options.sandboxMs),
     sandboxHeapMb: wholeSetting(SANDBOX_HEAP_MB, options.sandboxHeapMb),

@@ -47,6 +47,20 @@ export const CHECK_MS: WholeSetting = { name: "ZN_BUILD_CHECK_MS", fallback: 30_
  */
 export const CHECK_REQUEST_MS: WholeSetting = { name: "ZN_BUILD_CHECK_REQUEST_MS", fallback: 10_000, min: 100, max: 3_600_000 };
 /**
+ * How much time each source file adds to the parser's bounds, in milliseconds (`shadow.ts` `sizeMs`, #920): to its
+ * time bound (`ZN_BUILD_CHECK_MS` per folder) and to its deadline for the batch's syntax trees
+ * (`ZN_BUILD_CHECK_REQUEST_MS` per folder), so a folder of many files is never stopped for their count. Default
+ * 20 ms, about seven times what a one-line file took on a machine at load 9 (decisions 4 "The check's own bounds");
+ * 0 to 60 s.
+ */
+export const CHECK_FILE_MS: WholeSetting = { name: "ZN_BUILD_CHECK_FILE_MS", fallback: 20, min: 0, max: 60_000 };
+/**
+ * How much time each MB (1,048,576 bytes) of source adds to the same two bounds, in milliseconds (`shadow.ts`
+ * `sizeMs`, #920), so a folder of large files is never stopped for their size. Default 15 s, about three times what
+ * a MB of the densest source took on a machine at load 9; 0 to 1 h.
+ */
+export const CHECK_MB_MS: WholeSetting = { name: "ZN_BUILD_CHECK_MB_MS", fallback: 15_000, min: 0, max: 3_600_000 };
+/**
  * Most memory each of the parser's two processes (the parser and the TypeScript compiler it starts) may use, in
  * MiB (`shadow.ts`: the kernel's data limit, `prlimit --data`, which counts the writable memory a process maps,
  * never the address space it only reserves): batches are cut to fit under it (`shadow.ts` `parserMemory`: 1 GiB
