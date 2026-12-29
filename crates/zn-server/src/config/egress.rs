@@ -642,4 +642,36 @@ mod tests {
         let other = refused(&EgressError::TlsSetup("x".to_owned()));
         assert_eq!(other.var, UNKNOWN);
     }
+
+    /// The server's settings carry them: `Config::from_vars` reads them with the rest, and refuses
+    /// the start naming the variable.
+    #[test]
+    fn the_server_settings_read_them() {
+        let base = [
+            ("ZN_DATABASE_URL", "host=h user=zn_app"),
+            ("ZN_CONTROL_DATABASE_URL", "host=h user=zn_control"),
+            ("ZN_MODULE_PATH", "/srv/modules"),
+            ("ZN_BREACHED_FILE", "off"),
+        ];
+        let config = |extra: &[(&str, &str)]| {
+            let vars: HashMap<String, String> = base
+                .iter()
+                .chain(extra)
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            super::super::Config::from_vars(|k| vars.get(k).cloned()).map_err(|e| e.to_string())
+        };
+        assert_eq!(config(&[]).map(|c| c.egress), Ok(Settings::default()));
+        assert_eq!(
+            config(&[("ZN_EGRESS_REQUESTS", "300")]).map(|c| c.egress.requests),
+            Ok(300)
+        );
+        let refused = config(&[("ZN_EGRESS_REQUESTS", "0")]).map(|c| c.egress);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.starts_with("ZN-H430: ZN_EGRESS_REQUESTS: ZN-G819: ")),
+            "{refused:?}"
+        );
+    }
 }
