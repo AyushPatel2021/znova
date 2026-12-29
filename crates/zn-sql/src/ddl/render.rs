@@ -108,9 +108,7 @@ pub(super) fn statements(op: &DdlOp) -> Vec<String> {
         } => vec![grant(table, role, rights)],
         DdlOp::Data(super::DataStep::AuditStart) => vec![crate::audit::START.to_owned()],
         DdlOp::NoDelete { .. } | DdlOp::FillFactor { .. } => vec![kept_rows(op)],
-        DdlOp::IdentityAlways { table, column } => vec![format!(
-            "ALTER TABLE {table} ALTER COLUMN {column} SET GENERATED ALWAYS SET MAXVALUE {ID_MAX}"
-        )],
+        DdlOp::IdentityAlways { table, column } => vec![identity_always(table, column)],
     }
 }
 
@@ -732,4 +730,9 @@ fn kept_rows(op: &DdlOp) -> String {
         ),
         _ => String::new(),
     }
+}
+
+/// The text of [`DdlOp::IdentityAlways`] (docs/decisions.md 7.1 "Record ids are the framework's").
+fn identity_always(table: &Ident, column: &Ident) -> String {
+    format!("ALTER TABLE {table} ALTER COLUMN {column} SET GENERATED ALWAYS SET MAXVALUE {ID_MAX}")
 }
