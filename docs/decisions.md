@@ -1112,7 +1112,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     `MERGE`). Success
     paths send what they sent (`roundtrips.rs` unchanged). The form relies on no row ever having id 0: no insert
     may supply `id` (`ZN-S305`, zn-sql's renderer) and every identity sequence starts at 1 (section 3 "Cells and
-    id ranges"); a `CHECK (id > 0)` comes with the first path that supplies ids (#754).
+    id ranges"), and every id comes from its table's counter, generated always from 1 (7.1 "Record ids are the
+    framework's").
   - *A shipped reference to a record being deleted* (review of #730). A shipped load reads such a record as gone
     (above), but a reference to it is not a reference to a deleted record: the job may still be refused. So a
     created record's reference to it is left empty, a changed one is not written, and either way that field's
@@ -9928,6 +9929,8 @@ election (nothing stored).
 - Import: parse, profile, map, validate, dry-run, commit; every import can be undone and re-importing the
   same file is a no-op (design: section 3.1).
 - Planner shapes (`zn-schema`): every table starts with the system columns and the key `(tenant_id, id)`.
+  Its `id` is `bigint NOT NULL GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME <table>__id__seq START WITH 1 MAXVALUE
+  9007199254740991)` ("Ids generated always" below).
   Its primary key and identity sequence are named `<table>__id__pk` and `<table>__id__seq`; a link table
   is `(tenant_id, source, target)` with key `<link>__link__pk`. Creating a table is one op, run in one
   transaction: the table, ENABLE + FORCE row-level security with one `tenant` policy on
@@ -9944,6 +9947,36 @@ election (nothing stored).
   (section 7.8 "A file field is a reference"; before it, an empty `jsonb` handle named after the field, which
   the next plan moves). Names containing `__` are refused, and
   every planned table, index, key and sequence name is checked against the installed ones.
+- **Ids generated always (#754, 2026-12-30, lead under autopilot; 7.1 "Record ids are the framework's").** Every
+  identity column is rendered `GENERATED ALWAYS ... MAXVALUE 9007199254740991` (`zn_sql::ddl::Generated::Always`);
+  `Generated::ByDefault` renders byte for byte the text from before, so an older release's plan hashes as it
+  recorded. Changing what an applied framework migration renders on a fresh install is accepted (the ledger records
+  ids only; precedent: the control marks, 7.1). An installed column is flipped by `DdlOp::IdentityAlways` (`ALTER
+  TABLE t ALTER COLUMN id SET GENERATED ALWAYS SET MAXVALUE 9007199254740991`): metadata only (no rewrite: heap and
+  key files unchanged, 0.7 to 2.3 ms on a 1M-row table, as fast on an empty one), `ACCESS EXCLUSIVE` on the table
+  (and each partition of a partitioned one, which it follows) to commit, idempotent, R0. It queues behind open
+  readers like any DDL, so each table is its own step under the DDL `lock_timeout` with the retries (a list entry
+  holding it applies op by op, `DdlOp::own_unit`, record last), never many tables in one transaction.
+  - *Framework tables:* `sql-0021-ids-always` (`zn_sql::ids`), appended last to `zn_server::migrate::lists`, flips a
+    frozen list of the 13 framework identity tables; `zn_job` and `zn_cascade` stay `ByDefault` until
+    `sql-0022-ids-always-jobs` (#754 PR B), a contract in the framework sense (jobs-0009 precedent): the release
+    before PR A inserts their ids without `OVERRIDING SYSTEM VALUE`, so they flip once PR A is the release before.
+  - *Module tables:* the install state records `ids_always` (serde default false, written only when true, so an
+    older state reads and writes back byte for byte; every release from #754 records it). `zn_schema::PlanInput::ids`
+    says how a plan makes ids: `Ids::Older` (planning a release recorded before again, its contract or its
+    resumed expand: new tables by default, no flip, the recorded hash, no `ZN-M079`), `Ids::Adopt` (the settled state
+    lacks the flag: new tables always and one flip per installed model table of the target, stage `IdsAlways`,
+    expand, R0, so an unchanged target gets them: `changes_alone`) and `Ids::Held` (new tables always only).
+    Retired model tables and link tables get none: nothing writes a row there, and a link table has no id. Expand,
+    not contract: the release before never sends a module id (`ZN-S305`). Known cost, as for the path indexes: an
+    older framework refuses a newer state (`deny_unknown_fields`). `SYNC_VERSION` stays: no data changes.
+  - *Upgrade test (RO2):* check 5 compares `pg_dump` schemas, which carry `GENERATED ALWAYS AS IDENTITY (...
+    MAXVALUE ...)`, so it proves the upgraded side matches a fresh install; no new table and no value change, so
+    `VALUE_CHANGES`, `ROW_DROPS` and `UNSEEDED` are unchanged; check 3 holds because the release before never writes
+    an id into a table PR A flips.
+  - *Round trips:* requests unchanged (the cascade's start and re-queue add the clause, not a statement); an install
+    sends one statement per installed model table, once; the framework 13 statements, once (PR B: 2). No new
+    setting: the waits use the DDL `lock_timeout` and the retries.
 - **Planner shapes at scale (audit 3, 2026-12-05; planned).**
   - *Sequence ranges* (owner, Q1; `cells` brief): every identity sequence is created in its cell's range
     (section 3 "Cells and id ranges"). Superseded for record ids by 7.1 (owner, 2026-12-29).
@@ -11807,7 +11840,8 @@ election (nothing stored).
   listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) is
   held too (MO2's money functions took `sql-0018-money`, since both designs picked 0017), and
   `sql-0019-role-rights` for the framework right grants (#822). `sql-0020-behind-tenants` is taken by #849, and
-  `sql-0021-id-range` and `sql-0022-id-range-validate` are held for #754 (identity column checks).
+  `sql-0021-ids-always` is taken by #754 PR A and `sql-0022-ids-always-jobs` is held for #754 PR B (ids generated
+  always; they replace the held names `sql-0021-id-range` and `sql-0022-id-range-validate`).
   `sql-0023-cascade-walk` is taken by #833 step 5a, `sql-0024` is held for SQ3's period index (#454),
   `sql-0025-usage` for the usage tables (UM0, #510) and `sql-0014` and `sql-0015` stay held for #749,
   `sql-0026-words` is held for SE1b (#906) and `sql-0027-ai-provider` for AI1b (#437), so the next free one is
@@ -13316,8 +13350,21 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   ids, the planned
   cell id ranges (section 3 "Cells and id ranges") and PV1a's in-memory id blocks (7.11) (owner, 2026-12-29): one id
   counter per table, nothing per server or per cell, no blocks, and anything else for cells goes to the owner first
-  with measurements. The id columns are still `GENERATED BY DEFAULT AS IDENTITY`; `ALWAYS` (or a `CHECK`) waits for
-  #754.
+  with measurements. The id columns are `GENERATED ALWAYS AS IDENTITY` with `MAXVALUE 9007199254740991` (2^53-1,
+  the largest integer a JSON number and the sandbox carry exactly) and no cycle (#754; section 5 "Ids generated
+  always"): the database refuses an id an insert, merge or update gives (`428C9`, answered with the renderer's own
+  code `ZN-S305`) behind `ZN-H408` and `ZN-H423`, and a counter at its end refuses the next create (`2200H`,
+  `ZN-S393`; the whole statement fails, nothing wraps). The one framework writer of an id is a delete job's start
+  and re-queue (2.2), which draw from the tables' own counters (`nextval`, the job and its queue row point at each
+  other, so `RETURNING` cannot give them) and insert `OVERRIDING SYSTEM VALUE`; `tools/check_repo.py` allows that
+  clause outside tests only there (`OVERRIDING_ALLOWED`) and refuses `OVERRIDING USER VALUE` (which silently drops
+  the id given) and `COPY ... FROM` (which ignores `ALWAYS`) anywhere. Postgres still accepts `UPDATE ... SET id =
+  DEFAULT` (it renumbers the row), so `ZN-S305` stays the guard of update lists. Owner SQL can still write ids
+  (`OVERRIDING SYSTEM VALUE`, `COPY`): a restore writes back what the database held (`pg_dump` writes the identity
+  as `ALWAYS` and `--inserts` data with the clause; `setval` and `RESTART WITH` move a counter, below 2^53-1 or
+  `22003`), and test fixtures that set ids say `OVERRIDING SYSTEM VALUE`. No `CHECK (id BETWEEN 1 AND 2^53-1)`:
+  `ALWAYS` and the counter's bounds cover every generated id, and a check would guard only owner SQL, at a validate
+  scan of every table (120 ms per 1M rows, measured on Postgres 18.7) and two more planner stages and migrations.
 - **The control connection runs as the control role alone** (review 2026-12-19): a start, and every CLI
   command that opens the control connection, refuses `ZN_CONTROL_DATABASE_URL` unless it runs as
   `ZN_CONTROL_ROLE` itself, logged in as it, neither superuser nor `BYPASSRLS`, owning nothing and a member of

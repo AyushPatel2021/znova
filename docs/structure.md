@@ -460,7 +460,11 @@ znova/
                                   `render/bulk.rs` (one page's tree in one statement, a `MERGE`
                                   over `unnest` per model, unit tests in `render/tests/bulk.rs`),
                                   live in `tests/bulk.rs`, the render bench `benches/bulk_insert.rs`
-                                  and the measurement `examples/bulk_measure.rs`
+                                  and the measurement `examples/bulk_measure.rs`;
+                                  `ids` (decisions 7.1 "Record ids are the framework's", #754: migration
+                                  `sql-0021-ids-always`, every framework identity `GENERATED ALWAYS`
+                                  bounded by `ddl::ID_MAX`, 2^53 - 1; `DdlOp::IdentityAlways`), live
+                                  in `tests/ids.rs`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;
                                   `path_index.rs`: the `(tenant_id, column, id)` index of every declared
                                   filter nothing else covers, `(tenant_id, column, <default order>, id)` for
@@ -2242,6 +2246,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
     while the code of a template's `${...}` is. Clippy's `print_stdout` and `dbg_macro` cover the rest of Rust.
     `TEST_OUTPUT_ALLOWED` names a file that prints on purpose, with its reason (`crates/zn-engine/tests/modules.rs`,
     the shipped modules' check warnings); an entry whose file prints nothing in test code is stale.
+  - Given ids (`check_overriding`; #754, every identity is `GENERATED ALWAYS`): in non-test Rust code under a
+    crate's `src/`, `OVERRIDING SYSTEM VALUE` appears only in the files of `OVERRIDING_ALLOWED`, each with its reason
+    (zn-sql's `cascade/start.rs` and `cascade/job.rs`, which give the ids they took from `nextval` up front so one
+    statement links the rows), and `OVERRIDING USER VALUE` (which drops the id given silently) and a `COPY ... FROM`
+    STDIN, PROGRAM or a file (which writes past the identity) nowhere; read after comments are blanked, a `\`
+    continuation read as a space, any case; an entry whose file no longer gives ids is stale.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the seven required checks always report. The required checks of
