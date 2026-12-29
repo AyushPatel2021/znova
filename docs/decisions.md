@@ -12,7 +12,7 @@ then read only that part. The index names headings, never line numbers, which mo
 - 1. What znova is: the product in short: AI-native both ways (authorable by agents, acting for users).
 - 2. Stack: the layer choices and the logic engine.
   - 2.1 Module logic engine: QuickJS runtime, tiers, call shape, deadlines, frozen realm, runtime cache, formulas, limits.
-  - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify; deletes too big for one request (the delete jobs' tables, the checks for records being deleted), caller checks (a write-time test against the caller's context).
+  - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify; deletes too big for one request (the delete jobs' tables, the checks for records being deleted), caller checks (a write-time test against the caller's context), actions an extension adds, where an action's screen opens.
   - 2.3 Jobs and schedules: `zn-jobs`, leases, effect jobs, fairness, external calls in a business flow, writes in runs.
 - 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys, the answer of a delete that starts a job.
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.

@@ -288,3 +288,28 @@ fn an_extension_actions_paths_when_and_targets_are_judged_as_its_module_sees_the
         )]
     );
 }
+
+/// An extension that only switches a check off is not empty either (decisions 2.2 "Actions an
+/// extension adds": `ZN-E153` asks for fields, actions or `disable`), and it loads: the check is
+/// gone from the target.
+#[test]
+fn an_extension_holding_only_disable_is_not_empty() {
+    let mut m = all_json();
+    m[SALES_INVOICING]["extensions"][0]["fields"] = json!([]);
+    m[SALES_INVOICING]["extensions"][0]["disable"] = json!(["within_credit"]);
+    let found = findings(m.clone());
+    assert!(
+        !found.iter().any(|(c, _, _)| *c == code::EXTENSION_EMPTY),
+        "{found:?}"
+    );
+    let reg = loaded(m);
+    let names: Vec<&str> = reg
+        .get(handle(&reg, "sales:order"))
+        .map_or_else(Vec::new, |o| {
+            o.constraints
+                .iter()
+                .map(zn_engine::manifest::Constraint::name)
+                .collect()
+        });
+    assert_eq!(names, ["number_unique"]);
+}

@@ -4,6 +4,8 @@
 //! model across modules (`ZN-E179`). Names, texts and function names are checked per manifest
 //! (`check::bundle`, arguments in `check::params`), field paths against the registry (`check::logic`).
 
+use std::collections::HashMap;
+
 use super::build::{Builder, origin};
 use super::{Action, ModelRef, Param};
 use crate::check::{Finding, code};
@@ -58,36 +60,68 @@ impl Builder<'_> {
         }
     }
 
+    /// The arguments of one action; a `ref` argument's target must be a model the module sees.
+    fn params(&mut self, module: &str, params: &[manifest::Param], at: &str) -> Vec<Param> {
+        params
+            .iter()
+            .enumerate()
+            .map(|(p, param)| {
+                let target = match &param.kind {
+                    FieldKind::Ref { target, .. } => self.resolve_model(
+                        module,
+                        target,
+                        &format!("{at}/params/{p}/type/target"),
+                        code::UNKNOWN_TARGET,
+                        code::TARGET_NOT_VISIBLE,
+                    ),
+                    _ => None,
+                };
+                Param {
+                    name: param.name.clone(),
+                    label: param.label.clone(),
+                    help: param.help.clone(),
+                    kind: param.kind.clone(),
+                    required: param.required,
+                    pii: param.pii.unwrap_or(false),
+                    default: param.default.clone(),
+                    target,
+                }
+            })
+            .collect()
+    }
+
     /// Append the actions an extension adds to `target`, refusing a name another module already
     /// declares on it (`ZN-E179`). A name repeated inside the one extension is reported per manifest.
+    /// One pass over the names already on the model, so the check stays linear in actions.
     fn extension_actions(&mut self, target: ModelRef, added: Vec<Action>) {
         let Some(slot) = self.reg.models.get_mut(target.0) else {
             return;
         };
-        let before = slot.actions.len();
+        let taken: HashMap<&str, &str> = slot
+            .actions
+            .iter()
+            .map(|a| (a.name.as_str(), a.origin.module.as_str()))
+            .collect();
+        let mut kept = Vec::with_capacity(added.len());
         for action in added {
-            if let Some(taken) = slot
-                .actions
-                .iter()
-                .take(before)
-                .find(|a| a.name == action.name)
-            {
+            if let Some(by) = taken.get(action.name.as_str()) {
                 self.findings.push(
                     Finding::error(
                         code::ACTION_NAME,
                         &action.origin.module,
                         format!("{}/name", action.origin.pointer),
                         format!(
-                            "action {:?} is already declared on {:?} by {:?}",
-                            action.name, slot.id, taken.origin.module
+                            "action {:?} is already declared on {:?} by {by:?}",
+                            action.name, slot.id
                         ),
                     )
                     .fix("give the action a name of its own on this model"),
                 );
                 continue;
             }
-            slot.actions.push(action);
+            kept.push(action);
         }
+        slot.actions.extend(kept);
     }
 
     /// One action of `module`, declared at `at`.
@@ -117,35 +151,5 @@ impl Builder<'_> {
             targets,
             origin: origin(module, at),
         }
-    }
-
-    /// The arguments of one action; a `ref` argument's target must be a model the module sees.
-    fn params(&mut self, module: &str, params: &[manifest::Param], at: &str) -> Vec<Param> {
-        params
-            .iter()
-            .enumerate()
-            .map(|(p, param)| {
-                let target = match &param.kind {
-                    FieldKind::Ref { target, .. } => self.resolve_model(
-                        module,
-                        target,
-                        &format!("{at}/params/{p}/type/target"),
-                        code::UNKNOWN_TARGET,
-                        code::TARGET_NOT_VISIBLE,
-                    ),
-                    _ => None,
-                };
-                Param {
-                    name: param.name.clone(),
-                    label: param.label.clone(),
-                    help: param.help.clone(),
-                    kind: param.kind.clone(),
-                    required: param.required,
-                    pii: param.pii.unwrap_or(false),
-                    default: param.default.clone(),
-                    target,
-                }
-            })
-            .collect()
     }
 }
