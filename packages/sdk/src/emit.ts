@@ -6,7 +6,7 @@
 import { DefinitionError } from "./errors.ts";
 import type { FieldDef } from "./fields.ts";
 import { principalJson } from "./logic.ts";
-import type { CapabilitiesJson, FieldJson, ManifestJson, ModelExtensionJson, ModelJson, RoleJson, TimelineJson } from "./manifest.ts";
+import type { ActionJson, CapabilitiesJson, FieldJson, ManifestJson, ModelExtensionJson, ModelJson, RoleJson, TimelineJson } from "./manifest.ts";
 import { MANIFEST_FORMAT } from "./manifest.ts";
 import { type Capabilities, type Extension, type Fields, type Model, retentionJson } from "./model.ts";
 import type { Module } from "./module.ts";
@@ -105,11 +105,15 @@ export function validateParts(parts: ModuleParts): void {
     if (!reachable(json.model)) unreachable("model", json.model);
     for (const role of "role" in json ? [json.role] : (json.roles ?? [])) if (!reachable(role)) unreachable("role", role);
   }
-  for (const model of parts.models) {
-    for (const { json } of model.options.actions ?? []) {
-      for (const role of json.roles ?? []) if (!reachable(role)) unreachable(`role of action ${model.id}.${json.name}`, role);
+  const actionHolders = [
+    ...parts.models.map((m) => ({ id: m.id, actions: (m.options.actions ?? []).map((a) => a.json) })),
+    ...parts.extensions.map((e) => ({ id: e.target, actions: extensionActions(e) })),
+  ];
+  for (const { id, actions } of actionHolders) {
+    for (const json of actions) {
+      for (const role of json.roles ?? []) if (!reachable(role)) unreachable(`role of action ${id}.${json.name}`, role);
       for (const param of json.params ?? []) {
-        if (param.type.kind === "ref" && !reachable(param.type.target)) unreachable(`target of argument ${param.name} of action ${model.id}.${json.name}`, param.type.target);
+        if (param.type.kind === "ref" && !reachable(param.type.target)) unreachable(`target of argument ${param.name} of action ${id}.${json.name}`, param.type.target);
       }
     }
   }
@@ -164,7 +168,8 @@ export function emitTemplate(parts: ModuleParts): ManifestJson {
   const models = parts.models.map(modelJson);
   const extensions = parts.extensions.map((e): ModelExtensionJson => {
     const disable = [...((e as { readonly disable?: readonly string[] }).disable ?? [])].sort();
-    return { target: e.target, fields: fieldsJson(e.fields), ...(disable.length > 0 ? { disable } : {}) };
+    const actions = extensionActions(e);
+    return { target: e.target, fields: fieldsJson(e.fields), ...(disable.length > 0 ? { disable } : {}), ...(actions.length > 0 ? { actions: [...actions] } : {}) };
   });
   const roles = allRoles(parts).map((r): RoleJson => ({ id: r.id, label: r.label, help: r.help, ...(r.implies.length > 0 ? { implies: [...r.implies] } : {}) }));
   const { access, rules } = allAccess(parts);
@@ -268,4 +273,9 @@ export function sentence(name: string): string {
 function timelineJson(timeline: true | { readonly post?: string; readonly internal?: string }): TimelineJson {
   if (timeline === true) return {};
   return { ...(timeline.post === undefined ? {} : { post: timeline.post }), ...(timeline.internal === undefined ? {} : { internal: timeline.internal }) };
+}
+
+/** The actions an `extend()` file adds to its target (`define.ts`); none for any other extension. */
+function extensionActions(def: Extension): readonly ActionJson[] {
+  return (def as { readonly actions?: readonly ActionJson[] }).actions ?? [];
 }

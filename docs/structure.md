@@ -249,7 +249,12 @@ znova/
                                   money and languages (decisions 7.20): `registry/currency.rs` (the
                                   currency model, `Registry::currency`), the principal's language in
                                   `registry/principal.rs` (`ZN-E478`), `check/money.rs` (`ZN-E470`,
-                                  `E472`-`E474`, `E479`; `E471` in `check/formula.rs`), `tests/money.rs`
+                                  `E472`-`E474`, `E479`; `E471` in `check/formula.rs`), `tests/money.rs`,
+                                  action targets (decisions 4.5): `targets.rs` (the table `TARGETS`
+                                  and the checked set `Targets`; its test reads the SDK's mirror
+                                  `targets.ts`), `check/targets.rs` (`ZN-E564`, `E565`, run while the
+                                  registry is built), `tests/targets.rs` (with the actions an extension
+                                  adds, `registry/actions.rs`)
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -654,7 +659,9 @@ znova/
                                   view-limits.ts; decisions 4.2 part 11; the element policy both sides
                                   read, view-policy.json, and the template and patch types in
                                   manifest.ts, decisions 4.4), and
-                                  mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts),
+                                  mailboxes (mailbox.ts), the action targets (targets.ts, `TARGET_NAMES`
+                                  and `Target`, no imports so the client reads it too; zn-engine's
+                                  `targets.rs` is the contract, decisions 4.5), the typed registry (`zn-types`, registry.ts),
                                   the source positions of the declarations (positions.ts, read in the
                                   check's parser child; joined to the manifest and written to
                                   dist/sources.json by sources.ts, decisions 4 "Source positions");

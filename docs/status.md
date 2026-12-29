@@ -186,6 +186,11 @@ manifest, never inside it: each manifest pointer of a declaration (`defineModule
 `extend()`) to its module file, line and column, read from the syntax tree the module check's parser already holds
 (`positions.ts`, joined in `sources.ts`, `spec/sources.schema.json`, `ZN-M205`); nothing reads it yet. Next: PR 2,
 the Rust reader (`zn check` and install errors with the place), then PR 3, the server, after DV0 and DV2.
+Action targets (#919 PR 1; decisions 4.5, 2.2 "Actions an extension adds"): `extend()` takes actions (the manifest's
+`extensions[].actions`, run by the extending module's bundle, names unique on the model across modules); an action
+declares `targets` (`target` in the SDK), checked against the table `zn_engine::targets::TARGETS` and its SDK mirror
+`packages/sdk/src/targets.ts` (`ZN-E564`, `ZN-E565`, SDK `ZN-M221`, `ZN-M222`), left out `["current"]`, so no dist
+moved. Next: PR 2 (the answer's `open`, `ZN-L630`-`ZN-L633`) and PR 3 (the `action-button` `target`, `ZN-E566`).
 
 ## Tooling, private research, release checklist
 

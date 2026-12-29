@@ -96,9 +96,14 @@ export function readTemplate(value: unknown): Template {
     reachable(rule["model"], `rules/${i}.model`);
     list(rule["roles"], `rules/${i}.roles`).forEach((role, j) => reachable(role, `rules/${i}.roles/${j}`));
   });
-  list(root["models"], "models").forEach((m, i) => {
-    list(obj(m, `models/${i}`)["actions"], `models/${i}.actions`).forEach((a, k) => {
-      const where = `models/${i}.actions/${k}`;
+  // The actions of models and of extensions (decisions 4.5 "extend() takes actions") alike.
+  const holders: [string, unknown][] = [
+    ...list(root["models"], "models").map((m, i): [string, unknown] => [`models/${i}`, m]),
+    ...list(root["extensions"], "extensions").map((e, i): [string, unknown] => [`extensions/${i}`, e]),
+  ];
+  holders.forEach(([at, h]) => {
+    list(obj(h, at)["actions"], `${at}.actions`).forEach((a, k) => {
+      const where = `${at}.actions/${k}`;
       list(obj(a, where)["roles"], `${where}.roles`).forEach((role, j) => reachable(role, `${where}.roles/${j}`));
       list(obj(a, where)["params"], `${where}.params`).forEach((p, j) => {
         const type = obj(obj(p, `${where}.params/${j}`)["type"], `${where}.params/${j}.type`);
@@ -136,8 +141,10 @@ export function readTemplate(value: unknown): Template {
       const t = obj(timeline, `models/${i}.capabilities.timeline`);
       for (const roleKey of ["post", "internal"]) if (t[roleKey] !== undefined) reachable(t[roleKey], `models/${i}.capabilities.timeline.${roleKey}`);
     }
-    list(obj(m, `models/${i}`)["actions"], `models/${i}.actions`).forEach((a, k) => {
-      list(obj(a, `models/${i}.actions/${k}`)["sends"], `models/${i}.actions/${k}.sends`).forEach((mail, j) => reachable(mail, `models/${i}.actions/${k}.sends/${j}`));
+  });
+  holders.forEach(([at, h]) => {
+    list(obj(h, at)["actions"], `${at}.actions`).forEach((a, k) => {
+      list(obj(a, `${at}.actions/${k}`)["sends"], `${at}.actions/${k}.sends`).forEach((mail, j) => reachable(mail, `${at}.actions/${k}.sends/${j}`));
     });
   });
   if (Object.hasOwn(root, "logic")) bad("logic is written by the build from logic/*.ts, never by definitions");
@@ -269,6 +276,9 @@ export function functionReferences(manifest: ManifestJson): { readonly name: str
       if (constraint.kind === "logic") found.push({ name: constraint.function, where: `constraint ${constraint.name} of ${model.id}` });
     }
     for (const action of model.actions ?? []) found.push({ name: action.function, where: `action ${action.name} of ${model.id}` });
+  }
+  for (const ext of manifest.extensions ?? []) {
+    for (const action of ext.actions ?? []) found.push({ name: action.function, where: `action ${action.name} of ${ext.target}` });
   }
   for (const schedule of manifest.schedules ?? []) found.push({ name: schedule.function, where: `schedule ${schedule.name}` });
   for (const mail of manifest.mails ?? []) if (mail.data !== undefined) found.push({ name: mail.data, where: `data of mail ${mail.id}` });

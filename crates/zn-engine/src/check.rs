@@ -44,6 +44,8 @@ mod view_tree;
 mod callers;
 // Appended: money and languages (docs/decisions.md 7.20).
 mod money;
+// Appended: action targets (docs/decisions.md 4.5).
+pub(crate) mod targets;
 
 /// A view merged as `zn check` merges it, for `Registry::merged`.
 pub(crate) use view_patches::merged as merged_view;
@@ -342,6 +344,12 @@ pub mod code {
     /// A window filter in a declared filter (a rule, a check, a caller check, an action's `when`,
     /// an `immutable_when` or a schedule's filter): a window is a screen's read only.
     pub const WINDOW_DECLARED: &str = "ZN-F219";
+    // Action targets (docs/decisions.md 4.5); `ZN-E566` comes with the view prop, the rest of the
+    // range stays reserved.
+    /// A target name that is not one of `targets::TARGETS`.
+    pub const TARGET_NAME: &str = "ZN-E564";
+    /// A declared `targets` list that is empty or names a target twice.
+    pub const TARGETS_SET: &str = "ZN-E565";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

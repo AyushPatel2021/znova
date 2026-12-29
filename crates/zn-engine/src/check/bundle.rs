@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use super::names::{is_blank, is_js_ident, is_snake, list};
 use super::{Finding, code};
-use crate::manifest::{Constraint, Field, FieldKind, LOGIC_FILE, Logic, Manifest, Model};
+use crate::manifest::{Action, Constraint, Field, FieldKind, LOGIC_FILE, Logic, Manifest};
 
 struct Bundle<'a> {
     module: &'a str,
@@ -46,12 +46,13 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
                 b.function(function, &format!("{at}/constraints/{k}/function"), true);
             }
         }
-        b.actions(model, &at);
+        b.actions(&model.actions, &at);
     }
     for (e, ext) in m.extensions.iter().enumerate() {
         for (j, field) in ext.fields.iter().enumerate() {
             b.field(field, &format!("/extensions/{e}/fields/{j}"));
         }
+        b.actions(&ext.actions, &format!("/extensions/{e}"));
     }
     for (i, schedule) in m.schedules.iter().enumerate() {
         b.function(
@@ -241,9 +242,10 @@ impl Bundle<'_> {
         }
     }
 
-    fn actions(&mut self, model: &Model, at: &str) {
+    /// The actions of a model or of an extension, declared at `at`.
+    fn actions(&mut self, actions: &[Action], at: &str) {
         let mut names = HashSet::new();
-        for (k, action) in model.actions.iter().enumerate() {
+        for (k, action) in actions.iter().enumerate() {
             let aat = format!("{at}/actions/{k}");
             if !is_snake(&action.name) {
                 let message = format!("action name {:?} is not snake_case", action.name);

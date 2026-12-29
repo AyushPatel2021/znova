@@ -1051,3 +1051,59 @@ fn a_delete_whose_scope_reads_a_stored_compute_keeps_the_check_after_the_write()
         Ok(())
     })?
 }
+
+/// The shop where sales adds the action `contact_ops` (`runOps`, `sales:manager`) to
+/// `contacts:contact` through its extension of that model: contacts, the model's owner, ships no
+/// logic, so only the sales bundle can run it.
+fn contact_ops_patch(sales: &mut Json) -> Result {
+    let ext = sales["extensions"]
+        .as_array_mut()
+        .and_then(|e| e.iter_mut().find(|e| e["target"] == "contacts:contact"))
+        .ok_or("no extension of contacts:contact")?;
+    ext["actions"] = json!([{
+        "name": "contact_ops", "label": "Contact ops", "help": "Applies the write set it is given",
+        "function": "runOps", "ai": "never", "records": "one", "roles": ["sales:manager"],
+        "targets": ["current", "pane"],
+        "params": [
+            { "name": "ops", "label": "Ops", "help": "The write set as JSON text",
+              "type": { "kind": "text" }, "required": true, "pii": false },
+        ],
+    }]);
+    Ok(())
+}
+
+/// An action another module's extension adds is that module's (decisions 2.2 "Actions"): its bundle
+/// runs the function and the write set is applied as that module sees the models, so Mia's call on
+/// a contact updates a sales order. Its declared targets change nothing in the answer.
+#[test]
+fn an_action_an_extension_adds_runs_in_the_extending_modules_bundle() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &contact_ops_patch).await?;
+        let id = alice_order(&s, "X1").await?;
+        let ops = json!([update_op(
+            id,
+            &json!({ "terms": "Agreed with the contact" })
+        )]);
+        let body = json!({ "ids": [RICH], "args": { "ops": ops.to_string() } });
+        let answer = s
+            .post(ACME, MIA, "contacts:contact", "actions/contact_ops", &body)
+            .await?;
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+        assert_eq!(answer.1["action"], json!("contact_ops"));
+        assert!(answer.1.get("open").is_none(), "{}", answer.1);
+        let (_, read) = s.get(ACME, MIA, "sales:order", id).await?;
+        assert_eq!(read["record"]["terms"], json!("Agreed with the contact"));
+        // Alice holds no sales:manager: the action is not hers to run, as for an owned action.
+        let refused = s
+            .post(
+                ACME,
+                ALICE,
+                "contacts:contact",
+                "actions/contact_ops",
+                &body,
+            )
+            .await?;
+        assert_eq!(err(&refused).0, StatusCode::NOT_FOUND, "{}", refused.1);
+        Ok(())
+    })
+}

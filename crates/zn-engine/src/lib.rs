@@ -16,3 +16,5 @@ pub mod view_types;
 // and the components registry.
 pub mod view_components;
 pub mod views;
+// Appended: where an opened screen appears (docs/decisions.md 4.5).
+pub mod targets;

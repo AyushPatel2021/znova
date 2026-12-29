@@ -15,7 +15,7 @@ import * as decimal from "../src/decimal.ts";
 import { DefinitionError } from "../src/errors.ts";
 import { formulaPaths } from "../src/formula.ts";
 import { glue, visibleFields } from "../src/glue.ts";
-import { always, extend, f, me, model, never, today } from "../src/index.ts";
+import { always, extend, f, me, model, never, TARGET_NAMES, today } from "../src/index.ts";
 import type { ManifestJson } from "../src/manifest.ts";
 import * as records from "../src/records.ts";
 import { registryText } from "../src/registry.ts";
@@ -987,4 +987,131 @@ test("ctx.moreCompanies() with no next page is ZN-L620, and a host sending only 
     [[], 0, null],
     [[], 0, null],
   ]);
+});
+
+// ── Action targets and extension actions (decisions 4.5) ──
+
+test("an action's target is written as the manifest's targets, the default left out", () => {
+  const go = { label: "Go", help: "Goes", ai: "never", run() {} } as const;
+  const m = model("t:order", {
+    ...HEAD,
+    fields: { number: NUMBER },
+    actions: {
+      dialog: { ...go, target: "new" },
+      beside: { ...go, target: ["current", "pane"] },
+      here: { ...go, target: "current" },
+      listed: { ...go, target: ["current"] },
+      plain: go,
+    },
+  });
+  const targets = actions(m).map((a) => [(a as { name: string }).name, (a as { targets?: unknown }).targets]);
+  assert.deepEqual(targets, [
+    ["dialog", ["new"]],
+    ["beside", ["current", "pane"]],
+    ["here", undefined],
+    ["listed", undefined],
+    ["plain", undefined],
+  ]);
+  assert.equal(Object.keys(actions(m)[1] as object).at(-1), "targets", "the last key, as the Rust serializer writes it");
+});
+
+test("an action's target outside the table is ZN-M221, a malformed or repeated one ZN-M222", () => {
+  const go = { label: "Go", help: "Goes", ai: "never", run() {} } as const;
+  const withTarget = (target: unknown): unknown => model("t:order", { ...HEAD, fields: { number: NUMBER }, actions: { go: { ...go, target } as never } });
+  assert.throws(() => withTarget("nope"), /ZN-M221: target of action go of t:order names "nope", which is not a target\n {2}fix: use one of current, new, main, pane, fullscreen, inline/);
+  assert.throws(() => withTarget(["current", "Current"]), /ZN-M221: .*names "Current"/);
+  assert.throws(() => withTarget([]), /ZN-M222: target of action go of t:order is an empty list/);
+  assert.throws(() => withTarget(["pane", "pane"]), /ZN-M222: target of action go of t:order names pane twice/);
+  assert.throws(() => withTarget(["pane", 3]), /ZN-M222: target of action go of t:order holds 3, which is not a target name/);
+  assert.throws(() => withTarget({ default: "pane" }), /ZN-M222: target of action go of t:order is neither a target nor a list of targets/);
+  assert.throws(() => withTarget(7), /ZN-M222/);
+  for (const t of TARGET_NAMES) assert.ok(withTarget(t), t);
+});
+
+test("extend() adds actions: named for the target, run by the extending module, roles and mails by id", () => {
+  const e = extend("t:order", {
+    actions: {
+      open_invoice: {
+        label: "Invoice",
+        help: "Opens the latest invoice of the order",
+        ai: "auto",
+        records: "one",
+        roles: ["t:user"],
+        target: ["current", "pane"],
+        writes: ["any_field_the_target_has"],
+        run() {},
+      },
+    },
+  });
+  assert.deepEqual(e.actions, [
+    {
+      name: "open_invoice",
+      label: "Invoice",
+      help: "Opens the latest invoice of the order",
+      function: "t$order$action$open_invoice",
+      ai: "auto",
+      records: "one",
+      roles: ["t:user"],
+      writes: ["any_field_the_target_has"],
+      targets: ["current", "pane"],
+    },
+  ]);
+  assert.deepEqual(e.authored.entries, [{ kind: "action", model: "t:order", name: "open_invoice", uses: [], batch: false, writes: ["any_field_the_target_has"] }]);
+  const go = { label: "Go", help: "Goes", ai: "never", run() {} } as const;
+  assert.throws(() => extend("t:order", { actions: { go: { ...go, roles: ["user"] } } }), /ZN-M047: action go of t:order names the role "user"\n {2}fix: name the roles of an extension's action by id: "<module>:user"/);
+  assert.throws(() => extend("t:order", { actions: { go: { ...go, ai: "confirm", sends: ["sent"] } } }), /ZN-M108: sends of action go of t:order names the mail "sent"/);
+  assert.throws(() => extend("t:order", { actions: { go: { ...go, target: "nope" } as never } }), /ZN-M221/);
+  assert.throws(() => extend("t:order", { actions: {} }), /the extension of t:order adds nothing/);
+  assert.equal(extend("t:order", { checks: { a_check: false } }).actions.length, 0);
+});
+
+test("a module builds an action on another module's model into its own manifest and bundle", async () => {
+  await withScratch(async (dir) => {
+    for (const name of ["base", "contacts"] as const) copyExample(name, dir);
+    const root = writeModule(join(dir, "crm"), {
+      "module.ts": MODULE_TS("crm", ["base", "contacts"]),
+      "models/contacts_contact.ts": `import { extend } from "@znova/sdk";
+export const ContactActions = extend("contacts:contact", {
+  actions: {
+    rename: {
+      label: "Rename",
+      help: "Puts the kind in front of the name",
+      ai: "confirm",
+      records: "one",
+      target: "new",
+      uses: (c) => [c.name, c.kind],
+      writes: ["name"],
+      run(contact) {
+        contact.name = contact.kind + ": " + contact.name;
+      },
+    },
+  },
+});
+`,
+    });
+    await build({ dir: root });
+    const manifest = readJson(join(root, "dist/manifest.json")) as ManifestJson;
+    assert.deepEqual(manifest.extensions, [
+      {
+        target: "contacts:contact",
+        fields: [],
+        actions: [
+          {
+            name: "rename",
+            label: "Rename",
+            help: "Puts the kind in front of the name",
+            function: "contacts$contact$action$rename",
+            ai: "confirm",
+            records: "one",
+            reads: ["name", "kind"],
+            writes: ["name"],
+            targets: ["new"],
+          },
+        ],
+      },
+    ]);
+    assert.deepEqual(manifest.logic?.exports, ["contacts$contact$action$rename"]);
+    const bundle = readFileSync(join(root, "dist/logic.js"), "utf8");
+    assert.match(bundle, /export function contacts\$contact\$action\$rename\(batch, params\)/);
+  });
 });

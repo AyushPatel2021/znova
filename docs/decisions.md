@@ -21,6 +21,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, board lanes on a second term, a calendar coloured by the grouping, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, the read each kind needs, and each kind's own state and the screen's last pick in the user's layout, and the VK1 build contract (views' root declarations in the manifest, the view types registry, what a model offers, `ZN-E517`-`ZN-E519`).
   - 4.3 Client paths: `/<app>/<screen>[/<id>|/new]`, the entry page for every extensionless `GET` outside the server's roots (the same bytes for every path, no record read), path segments declared by apps and screens in `apps.ts` (grammar, defaults, unique, former segments, kept across a model rename), the kind a screen path opens (the user's last, else the screen's first), the screen a reference opens under (the current app, else the model's home), the id segment (a positive safe integer), the build plan.
   - 4.4 The views pipeline: each view's template tree in the manifest (`template`, nodes with lines), module patches (`view_patches`: add, swap, remove, set, move, wrap) merged by zn-engine in module order with stand-ins, slots and each module's perspective, conflicts refused whatever the order, ids, the element and URL policy shared by the build and `zn check`, the components registry, the bounds, `ZN-E530`-`ZN-E539`, the build plan; the client compile left to the frontend phase.
+  - 4.5 Where an opened screen appears: the six targets (`current`, `new`, `main`, `pane`, `fullscreen`, `inline`) in one table shared by zn-engine and the SDK, an ordered set declared by an action (the first the default, the rest allowed and the fallback order, `current` when left out), narrowing by a view's `action-button` and by the answer's `open`, never widening, the answer's `open` checked in process (`zn check` `ZN-E564`-`ZN-E566`, the SDK's mirror `ZN-M221`-`ZN-M223`, run time `ZN-L630`-`ZN-L633`), the client's order and fallbacks, the build plan.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
@@ -967,7 +968,7 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   of the action's module and of the modules it lists in `depends` (rule 5), else `logic.contract`; an op
   may set a `readonly` field only when the action's module declared that field (readonly limits direct
   edits, not the declaring module's own logic), never computed fields, system columns or `children`;
-  `confirm` and AI dry runs roll the savepoint back and show the diff. Names are `snake_case`, unique per model (`ZN-E179`); roles must be visible (`ZN-E180`).
+  `confirm` and AI dry runs roll the savepoint back and show the diff. Names are `snake_case`, unique per model across modules (`ZN-E179`; an extension may add actions, "Actions an extension adds" below); roles must be visible (`ZN-E180`).
 - **Action arguments** (2026-11-22): an action may declare `params: [{ name, label, help, type,
   required?, pii?, default? }]` in display order, written in the SDK as `params: { reason: f.text({ help,
   pii, required }) }` with the field builders. An argument is a value of a field kind, never stored in a
@@ -1680,6 +1681,39 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     record answering like a missing one, a held or suspended tenant refused before any check, and the written
     values never in the answer. Toolkit as the contract says; no data is capped (rule 18): the rows of a call
     are bound as two arrays, as many as it writes.
+- **Actions an extension adds** (lead under autopilot, 2026-12-29; #919 PR 1). `extend()` takes `actions`
+  like `model()`, and the manifest's `extensions[]` gains `actions` (the same shape as a model's). Such an
+  action is the extending module's: its bundle exports and runs the function (the registry's
+  `action.origin.module`, which the action route now runs in place of the model's owner), and its `reads`,
+  `when`, ops and their visibility are judged as that module sees the model, as for every other thing an
+  extension adds. A model's actions are its owner's, then those its dependents' extensions add, in module
+  order; a name is unique on the model across modules (`ZN-E179`, at the later module's action). In the SDK
+  an extension's action names roles and mails by id (`"sales:user"`, like its `access`), and its `writes`
+  are judged by `zn check` alone (the target's fields are in its owner's manifest). An extension that holds
+  only actions, or only switches checks off, is not empty (`ZN-E153` now asks for fields, actions or
+  `disable`). Reason: "open the related record" and other actions across two modules belong to the module
+  that sees both (a bridge such as `sales_invoicing`); the owner cannot see the other model and must not
+  depend on it.
+- **Where an action's screen opens** (owner, 2026-12-29; 4.5; the declaration built in #919 PR 1, the
+  answer's `open` in PR 2). An action may declare `targets`, an ordered set of the target names of 4.5
+  (`target` in the SDK: one name or a list), the first its default; left out it is `["current"]`. It bounds
+  every screen the action opens: its argument form, when it has `params`, and the screen its answer names.
+  The function's result may carry `open: { model?, id? | filter?, view?, target? }` beside `ops` and
+  `messages`: one screen, a record (an id or a `{ tmp }` label of this write set) or the model's list under
+  a filter. The host checks it in process before applying the write set, each refusal a module contract
+  breach answered through `ZN-H423` (500): a target outside the declared set is `ZN-L630`
+  (`logic.open_target`); an `open` from a call that has no screen (a schedule, an automation, an inbound
+  hook) is `ZN-L631` (`logic.open_no_screen`); one that does not resolve (a model or view the module does
+  not see, a malformed id, an unknown label, an id with a filter, a filter the engine refuses) is `ZN-L632`
+  (`logic.open_unresolved`); the SDK glue refuses a second `ctx.open`, an undeclared target or a record with
+  a filter inside the engine with `ZN-L633` (`logic.open_call`). Nothing is written. A filter in `open`
+  meets the caller-filter caps at the answer and the read check of rule 9 when the list opens; `open` is
+  stored with a keyed answer like any answer body, inside `ZN_IDEMPOTENCY_ANSWER_BYTES`. A dry run checks it
+  and returns none; a keyed replay returns it. The host never reads the record it names (rule 9). No
+  statement is added. Until PR 2 the write set's reader refuses an `open` key as it refuses every unknown
+  key (`logic.contract`), and the manifest schema's action text names no `open`. Reason: the client must
+  never guess where a screen goes, and a declared set lets the answer choose by result without the client
+  trusting it beyond what the module wrote at build time.
 
 ### 2.3 Jobs and schedules (2026-11-22)
 
@@ -9288,6 +9322,87 @@ database index, SQL transactions, idempotency key, saga (nothing read or written
 fair share (no route); read replicas, load balancer, sharding, API gateway (no route, no placement change); message
 queue, pub/sub, stream processing, WebSockets (nothing asynchronous); circuit breaker (no outbound call); search
 index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (no new store).
+
+### 4.5 Where an opened screen appears: design (owner, 2026-12-29; built in its own pull requests)
+
+An action, a button, a link counter, a menu entry or a server action's answer that opens a screen says where, so
+the client never guesses (owner, 2026-12-29). Builds on 2.2 "Actions", 4 "Registries", 4.3 (addresses, part 6) and
+4.4 part 7 (components), and re-decides none of them. Built structurally (owner, 2026-12-29): names come from the
+table, never a fixed enum or a special case for one action or model.
+
+**1. The targets.** `current`: in the screen in front, adding a crumb. `new`: a dialog over the screen (a wizard,
+a quick create, "Search more"); closing it returns to the screen. `main`: a new root, replacing the crumb trail.
+`pane`: a docked pane beside the main one. `fullscreen`: the screen alone, the shell stepped away. `inline`: inside
+the calling view, in place. One table, `crates/zn-engine/src/targets.rs` (`TARGETS`, each entry a name, a version
+and whether it needs a calling view), mirrored by `packages/sdk/src/targets.ts` (`TARGET_NAMES`, no imports, so
+the client reads the same file) and kept equal by a zn-engine test that reads the SDK file. Owned names, not a
+closed enum: a later target joins as an entry (a module's with the client build and the `client` need, 11.2's
+naming); until then any other name is `ZN-E564` (SDK `ZN-M221`). The manifest schema lists the six as the
+authoring aid; `zn check` judges by the table, so a new target changes the table, the mirror and the schema in one
+pull request.
+
+**2. The declaration.** An ordered set, `targets` in the manifest (`target` in the SDK: one name, or a list whose
+first is the default): the first is the default, every name is allowed, and the order is the fallback order (part
+4). Left out it means `["current"]`, and the SDK never writes that, so manifests without targets mean what they
+meant and no dist or module version moves. Never empty and never repeating (`ZN-E565`, SDK `ZN-M222`, which also
+takes a `target` that is neither a name nor a list of names). The manifest key is optional (`Option` in Rust, as
+`writes` is), so an explicit `[]` is read as written and refused, never taken for "left out" or "every target".
+The check is one function (`check/targets.rs`) run while the registry is built, so the registry load at install
+and start refuses what `zn check` refuses, and the registry holds the checked set (`Targets`: `default_target`,
+`allows`, `iter` in declared order), never an unchecked list. A model action declares it now, an action an
+extension adds too (2.2); every later trigger that opens a screen (a menu entry, a link counter, a command, a
+navigation-only button) declares the same key with the same grammar and the same check, never a second
+spelling. Reason for a set over one value: the answer and the trigger may choose by result and by place, and
+the set is what the module promised at build time.
+
+**3. Narrowing, never widening.** An `action-button` may pick one declared target (`target="pane"`, plain text;
+`ZN-E566` (SDK `ZN-M223`) for an undeclared or bound one, judged like `ZN-E532` against the module that wrote
+it). The answer may name one (`open.target`, `ZN-L630` otherwise, 2.2). The client may map a user's gesture to a
+declared target only. Placement is never access: the opened screen reads through the one access path (rule 9),
+and a missing or unreadable record shows the one notice and the model's list whatever the target.
+
+**4. Which target the client uses, and fallbacks.** The answer's `open.target`, else the trigger's pick, else the
+declared first. An action with `params` opens its argument form at that target before the call; the answer's
+screen opens at its own. Where a target cannot show (`inline` with no calling view; `pane` and `fullscreen` on the
+phone's one column), the client takes the next declared target it can show, then `current`. Address (4.3):
+`current` and `fullscreen` push the screen's address, `current` adding a crumb; `main` pushes it and replaces the
+trail; `new`, `pane` and `inline` leave the address as it is (layout, like open parts). The screen: `open.view`
+when given, else 4.3 part 6. Client-built openings that are not actions (a picker's "Search more", quick create)
+use the same table.
+
+**5. What the client receives.** The screen index (4.1 part 3) carries each action its views name with its
+targets; the view tree carries an `action-button`'s `target`; the action answer carries `open` (`model`, `id` or
+`filter` or neither, `view`, and `target` only when the logic named one). The AI catalog lists no targets (a tool
+has no screen); MCP and chat pass `open` through as data.
+
+**6. Budgets and limits.** No statement added: the declaration is registry data, the answer's check runs in
+process before the write set is applied, the opened screen's read is the one the client sends anyway (a test pins
+the action route's count with and without `open`). No new setting: at most six names; one `open` per answer
+inside the logic result memory bound; its filter inside the caller-filter caps, refused with a code, never cut.
+
+**7. Codes.** Reserved: `ZN-E564`-`ZN-E569`, `ZN-M221`-`ZN-M224`, `ZN-L630`-`ZN-L634`. `zn check`: `ZN-E564` an
+unknown target name, `ZN-E565` targets empty or repeated, `ZN-E566` an `action-button`'s target undeclared or
+bound. The SDK mirrors them at build time: `ZN-M221`, `ZN-M222` (also a `target` of the wrong shape), `ZN-M223`
+(its own module's actions). Run time, each with its `logic.*` name: `ZN-L630` `logic.open_target` (an answer's
+target outside the declared set), `ZN-L631` `logic.open_no_screen` (an `open` from a schedule, an automation or an
+inbound hook), `ZN-L632` `logic.open_unresolved` (an `open` that does not resolve), `ZN-L633` `logic.open_call`
+(the glue's refusal of `ctx.open`). The rest are spare.
+
+**8. Build order.** PR 1, alone (#919): `extend()` taking actions (2.2), the table, the manifest key and schema
+(with its SDK copy), `zn check` and the registry, the SDK's `target`, `ZN-E564`, `ZN-E565` and their mirrors
+`ZN-M221`, `ZN-M222`, this text. PR 2: the answer: zn-runtime's `open` shape, zn-server's check
+(`ZN-L630`-`ZN-L632`) for actions and every other write-set caller, dry runs and request keys, the glue's
+`ctx.open` and `ZN-L633`, the action's targets passed to its glue entry, the schema's action text naming `open`, a
+spec example using it. PR 3, beside PR 2: the `action-button` `target` prop, `ZN-E566` and `ZN-M223`. With the
+client: part 4. Each later trigger's design adds `targets` with part 2's check.
+
+**Section 12 concepts.** Apply: caching (registry and screen index, nothing per request); SQL transactions (a
+refused `open` rolls back the action's transaction); idempotency key (a replay returns the same `open`); API
+gateway (the existing action route); monitoring (the route's existing counts). Do not apply: database index (no
+new read path), read replicas, sharding, consistent hashing and load balancer (no state or placement), message
+queue, pub/sub, stream processing, WebSockets and saga (nothing asynchronous), rate limiting and circuit breaker
+(no new endpoint or outbound call), search index, object storage, Bloom filter, NoSQL, CAP, replication and leader
+election (nothing stored).
 
 ## 5. Migrations and upgrades
 
