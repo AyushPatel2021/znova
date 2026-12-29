@@ -466,7 +466,7 @@ test("zn-build prints unchanged for a reused module, builds everything with --re
       ["ZN_BUILD_VIEW_HEAP_MB", "4097"],
       ["ZN_BUILD_DATA_ROWS", "0"],
       ["ZN_BUILD_DATA_BYTES", "268435457"],
-      ["ZN_BUILD_CHECK_ADDRESS_MB", "264193"],
+      ["ZN_BUILD_CHECK_MEMORY_MB", "132097"],
       ["ZN_BUILD_CACHE", "relative/cache"],
     ] as const) {
       const refused = await cli([one], { [name]: value });

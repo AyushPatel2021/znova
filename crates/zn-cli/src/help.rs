@@ -115,10 +115,10 @@ ZN_BUILD_SANDBOX_HEAP_MB (default 256, 64 to 4096), ZN_BUILD_RESULT_BYTES (defau
 3600000), ZN_BUILD_VIEW_MS (Vue's parse of one view file, default 10000, 100 to 3600000),
 ZN_BUILD_VIEW_HEAP_MB (that parse's heap, default 256, 64 to 4096), ZN_BUILD_DATA_ROWS (rows per
 request of the data check's logic constraints, default 10000, 1 to 10000000), ZN_BUILD_DATA_BYTES
-(bytes of values per such request, default 8388608, 1 to 268435456), ZN_BUILD_CHECK_ADDRESS_MB (the
-parser's most address space in MiB, default 10240, 2048 to 264192; batches are cut to fit under
-it, and a folder that needs more on its own is ZN-M036) and ZN_BUILD_CACHE (a value out of range
-is ZN-M122). Exits with zn-build's status.
+(bytes of values per such request, default 8388608, 1 to 268435456), ZN_BUILD_CHECK_MEMORY_MB (the
+memory the parser and its compiler may use, each, in MiB, default 5120, 1024 to 132096; batches are
+cut to fit under it, and a folder that needs more on its own is ZN-M036) and ZN_BUILD_CACHE (a value
+out of range is ZN-M122). Exits with zn-build's status.
 
 After the build, zn-build checks the shipped records of each folder (data/*.json, demo/*.json)
 against its manifest without a database: file layout, fields and values, keys and references,

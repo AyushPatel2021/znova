@@ -10,7 +10,7 @@ import { type BuildWarning, DefinitionError } from "../errors.ts";
 import type { Decisions } from "../lock.ts";
 import { logicInSandbox } from "../sandbox.ts";
 import { dataCheckCache } from "../stamp.ts";
-import { cacheFolder, CHECK_ADDRESS_MB, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, DATA_BYTES, DATA_ROWS, type Env, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, VIEW_HEAP_MB, VIEW_MS, wholeSetting } from "../settings.ts";
+import { cacheFolder, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MEMORY_MB, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, DATA_BYTES, DATA_ROWS, type Env, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, VIEW_HEAP_MB, VIEW_MS, wholeSetting } from "../settings.ts";
 
 export const HELP = `usage: zn-build <module-dir>... [--rename OLD=NEW]... [--retire KEY]... [--frozen] [--rebuild] [--module-path DIR]...
 
@@ -81,10 +81,10 @@ source (default 33554432, 1 to 268435456), one parser process each. A parser may
 ZN_BUILD_CHECK_MS milliseconds per folder of its batch (default 30000, 1000 to 3600000) and wait
 ZN_BUILD_CHECK_REQUEST_MS milliseconds for each answer of the TypeScript compiler it starts (default
 10000, 100 to 3600000; the request for the batch's syntax trees gets it once per folder); a compiler
-that does not answer in time is stopped and the batch tried once more. A parser gets 2 GiB of address
-space and 256 bytes more per byte of its batch's source, at most ZN_BUILD_CHECK_ADDRESS_MB MiB
-(default 10240, 2048 to 264192): batches are cut to fit under it, and a folder that needs more on its
-own is ZN-M036. A value out of range is ZN-M122.
+that does not answer in time is stopped and the batch tried once more. A parser and its compiler may
+use ZN_BUILD_CHECK_MEMORY_MB MiB of memory each (default 5120, 1024 to 132096): a batch needs 1 GiB and
+128 bytes more per byte of its source, batches are cut to fit under it, and a folder that needs more
+on its own, or a parser that runs out of it, is ZN-M036. A value out of range is ZN-M122.
 
 A module folder's definitions (everything but node_modules, dist, .git and the top-level data/ and
 demo/ folders, which hold shipped records that install reads from the folder and are never copied,
@@ -243,7 +243,7 @@ export async function main(
       checkBatchFolders: wholeSetting(CHECK_BATCH_FOLDERS, undefined, env),
       checkMs: wholeSetting(CHECK_MS, undefined, env),
       checkRequestMs: wholeSetting(CHECK_REQUEST_MS, undefined, env),
-      checkAddressMb: wholeSetting(CHECK_ADDRESS_MB, undefined, env),
+      checkMemoryMb: wholeSetting(CHECK_MEMORY_MB, undefined, env),
       copyBytes: wholeSetting(COPY_BYTES, undefined, env),
       sandboxMs: wholeSetting(SANDBOX_MS, undefined, env),
       sandboxHeapMb: wholeSetting(SANDBOX_HEAP_MB, undefined, env),

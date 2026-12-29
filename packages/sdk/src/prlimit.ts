@@ -26,10 +26,12 @@ export function prlimitPath(paths: readonly string[] = PRLIMIT_PATHS): string {
 }
 
 /**
- * The whole `prlimit` argument list of a child of the build: its limits (`addressBytes` of address space and a
- * core limit of 0, soft and hard), then this Node running `argv`. Every spawn of the build is `prlimit` with
- * this list.
+ * The whole `prlimit` argument list of a child of the build: its limits (`addressBytes` of address space, a
+ * core limit of 0 and, when given, `dataBytes` of data, soft and hard), then this Node running `argv`. Every
+ * spawn of the build is `prlimit` with this list. The data limit (`RLIMIT_DATA`) counts the private writable
+ * memory a process maps, never the address space it only reserves (V8 and Go reserve gigabytes they never
+ * use), so it bounds the memory a child uses where the address space cannot; V8 also sizes its heap from it.
  */
-export function prlimitArgs(addressBytes: number, argv: readonly string[]): string[] {
-  return [`--as=${String(addressBytes)}`, "--core=0", "--", process.execPath, ...argv];
+export function prlimitArgs(addressBytes: number, argv: readonly string[], dataBytes?: number): string[] {
+  return [`--as=${String(addressBytes)}`, ...(dataBytes === undefined ? [] : [`--data=${String(dataBytes)}`]), "--core=0", "--", process.execPath, ...argv];
 }

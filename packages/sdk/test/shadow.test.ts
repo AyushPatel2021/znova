@@ -13,8 +13,8 @@ import { test } from "node:test";
 import * as url from "node:url";
 
 import { DefinitionError } from "../src/errors.ts";
-import { CHECK_ADDRESS_MB, CHECK_BATCH_BYTES, COPY_BYTES, wholeSetting } from "../src/settings.ts";
-import { batchesOf, ceilingBytes, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, PARSER_ADDRESS_SPACE_BYTES, PARSER_ADDRESS_SPACE_PER_BYTE, parserAddressSpace, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_STDERR_BYTES, sourceBytes } from "../src/shadow.ts";
+import { CHECK_BATCH_BYTES, CHECK_MEMORY_MB, COPY_BYTES, wholeSetting } from "../src/settings.ts";
+import { batchesOf, ceilingBytes, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, MEMORY_FIX, PARSER_MEMORY_BYTES, PARSER_MEMORY_PER_BYTE, PARSER_RESERVE_BYTES, parserMemory, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_STDERR_BYTES, sourceBytes } from "../src/shadow.ts";
 import { build, MODULE_TS, REPO, withScratch, writeModule } from "./helpers.ts";
 
 const SDK = 'import { always, f, model, never, today } from "@znova/sdk";\n';
@@ -621,33 +621,43 @@ test("a parser gone before it reads its request fails as that batch, never as a 
 
 // ── The parser's limits ──
 
-test("the parser runs with an address space for its source and a core limit of 0, and every spawn of shadow.ts is prlimit with prlimitArgs", async () => {
-  assert.equal(PARSER_ADDRESS_SPACE_BYTES, 2 * 1024 * 1024 * 1024);
-  assert.equal(parserAddressSpace(0), PARSER_ADDRESS_SPACE_BYTES);
-  assert.equal(parserAddressSpace(1000), PARSER_ADDRESS_SPACE_BYTES + 1000 * PARSER_ADDRESS_SPACE_PER_BYTE);
-  // The limits as the parser itself reads them, for a source of a few bytes, one of a megabyte more in two-byte
-  // characters (counted in bytes, never in characters), and one of 64 KiB more that the request's JSON escapes
-  // six times (counted as the source's bytes, never the request's).
+const MIB = 1024 * 1024;
+
+/** Each `Max <name>` limit line of `text` (`/proc/self/limits`) as its soft value, when soft and hard agree. */
+function limitOf(text: string, name: string): number | undefined {
+  const found = new RegExp(`^Max ${name}\\s+(\\d+)\\s+(\\d+)\\s+bytes\\s*$`, "m").exec(text);
+  return found !== null && found[1] === found[2] ? Number(found[1]) : undefined;
+}
+
+/** The parser's error as text, or "the parser did not fail". */
+async function failure(sources: ReadonlyMap<string, string>, bounds: Parameters<typeof findShadowedBuilders>[1]): Promise<string> {
+  return findShadowedBuilders(sources, bounds).then(
+    () => "the parser did not fail",
+    (e: unknown) => String(e),
+  );
+}
+
+test("the parser runs under its memory limit, an address space far above it and a core limit of 0, and every spawn of shadow.ts is prlimit with prlimitArgs", async () => {
+  assert.equal(PARSER_MEMORY_BYTES, 1024 * MIB);
+  assert.equal(PARSER_MEMORY_PER_BYTE, 128);
+  assert.equal(PARSER_RESERVE_BYTES, 16 * 1024 * MIB);
+  assert.equal(parserMemory(0), PARSER_MEMORY_BYTES);
+  assert.equal(parserMemory(1000), PARSER_MEMORY_BYTES + 1000 * PARSER_MEMORY_PER_BYTE);
+  // The limits as the parser itself reads them: by default and with the setting given, the memory limit is the
+  // setting, whatever the source, and the address space is that and the reserve.
   const limits = new URL("./fixtures/shadow/limits.ts", import.meta.url).pathname;
-  const asked: number[] = [];
-  const escaped = `export {};\n${"\u0001".repeat(64 * 1024)}`;
-  assert.equal(JSON.stringify(escaped).length > 6 * 64 * 1024, true, "the JSON escapes every added character");
-  for (const sources of [new Map([["a.ts", "export {};\n"]]), new Map([["a.ts", `export {};\n${"\u00e9".repeat(512 * 1024)}`]]), new Map([["a.ts", escaped]])]) {
-    const error = await findShadowedBuilders(sources, { timeoutMs: FAR_MS, parser: limits }).then(
-      () => "the parser did not fail",
-      (e: unknown) => String(e),
-    );
-    assert.match(error, /^Max core file size\s+0\s+0\s+bytes\s*$/m);
-    const space = /^Max address space\s+(\d+)\s+(\d+)\s+bytes\s*$/m.exec(error);
-    assert.ok(space !== null && space[1] === space[2], error);
-    const bytes = Number(space[1]);
-    assert.ok(bytes > PARSER_ADDRESS_SPACE_BYTES && (bytes - PARSER_ADDRESS_SPACE_BYTES) % PARSER_ADDRESS_SPACE_PER_BYTE === 0, error);
-    asked.push((bytes - PARSER_ADDRESS_SPACE_BYTES) / PARSER_ADDRESS_SPACE_PER_BYTE);
+  const small = new Map([["a.ts", "export {};\n"]]);
+  for (const [memoryMb, sources] of [
+    [undefined, small],
+    [1100, small],
+    [1100, new Map([["a.ts", `export {};\n${"x".repeat(512 * 1024)}`]])],
+  ] as const) {
+    const error = await failure(sources, { timeoutMs: FAR_MS, parser: limits, ...(memoryMb === undefined ? {} : { memoryMb }) });
+    const memory = (memoryMb ?? CHECK_MEMORY_MB.fallback) * MIB;
+    assert.equal(limitOf(error, "core file size"), 0, error);
+    assert.equal(limitOf(error, "data size"), memory, error);
+    assert.equal(limitOf(error, "address space"), memory + PARSER_RESERVE_BYTES, error);
   }
-  // The second request is the first with a megabyte more of source, the third with 64 KiB more.
-  assert.equal(asked[0], "export {};\n".length, `source bytes ${asked.join(", ")}`);
-  assert.equal((asked[1] ?? 0) - (asked[0] ?? 0), 1024 * 1024, `source bytes ${asked.join(", ")}`);
-  assert.equal((asked[2] ?? 0) - (asked[0] ?? 0), 64 * 1024, `source bytes ${asked.join(", ")}`);
   // The one spawn of shadow.ts starts prlimit with prlimitArgs as its whole argument list. Every other use of
   // `spawn` (a call, a copy of it under another name) or of another child process function fails here.
   const source = readFileSync(join(REPO, "packages/sdk/src/shadow.ts"), "utf8");
@@ -660,113 +670,147 @@ test("the parser runs with an address space for its source and a core limit of 0
   const prlimitSpawns = uses.filter((use) => use.startsWith("spawn(prlimitPath(), prlimitArgs("));
   assert.equal(prlimitSpawns.length, 1, uses.join("\n"));
   assert.equal(uses.length, prlimitSpawns.length + 1, `a spawn that is not prlimit with prlimitArgs:\n${uses.join("\n")}`);
-  assert.equal((source.match(/--as=|--core=/g) ?? []).length, 0, "a limit outside prlimitArgs");
+  assert.equal((source.match(/--as=|--core=|--data=/g) ?? []).length, 0, "a limit outside prlimitArgs");
 });
 
-test("a parser that runs out of memory under its address space fails once, coded, with the out-of-memory hint", async () => {
+test("a parser that runs out of its memory is stopped at the limit and fails once, coded, with the fix naming ZN_BUILD_CHECK_MEMORY_MB", async () => {
   await withScratch(async (dir) => {
     const log = join(dir, "parser.log");
     writeFileSync(log, "");
     const memory = new URL("./fixtures/shadow/memory.ts", import.meta.url).pathname;
     const sources = new Map([["parser-log.ts", `// ${log}\n`]]);
-    const error = await findShadowedBuilders(sources, { timeoutMs: FAR_MS, parser: memory }).then(
+    const error = await findShadowedBuilders(sources, { timeoutMs: FAR_MS, parser: memory, memoryMb: 1100 }).then(
       () => undefined,
       (e: unknown) => e,
     );
     assert.ok(error instanceof DefinitionError, String(error));
     assert.equal(error.code, "ZN-M036");
     // The parser's own exit, never the time bound: it failed at once with V8's allocation error.
-    assert.match(error.message, /^ZN-M036: the check of today, always and never failed \(exit code 1\) \(out of memory within its address space of (\d+) MiB; split very large files\)/);
-    const mib = Number(/address space of (\d+) MiB/.exec(error.message)?.[1]);
-    // The limit it names is the parser's: the base and, for a request of under 4 KB, at most 1 MiB more.
-    const base = PARSER_ADDRESS_SPACE_BYTES / 1024 / 1024;
-    assert.ok(mib >= base && mib <= base + (4096 * PARSER_ADDRESS_SPACE_PER_BYTE) / 1024 / 1024, error.message);
+    assert.match(error.message, /^ZN-M036: the check of today, always and never failed \(exit code 1\) \(out of memory: it and its compiler may use 1100 MiB each, ZN_BUILD_CHECK_MEMORY_MB\)/);
     assert.match(error.message, /Array buffer allocation failed/);
+    assert.equal(error.fix, MEMORY_FIX);
+    // The limit stopped it: it took more than half of its 1100 MiB (Node itself holds the rest), never more.
+    const lines = readFileSync(log, "utf8").split("\n").filter((line) => line !== "");
+    const reached = Math.max(0, ...lines.filter((line) => line.startsWith("reached ")).map((line) => Number(line.slice("reached ".length))));
+    assert.ok(reached > 550 && reached <= 1100, lines.join("\n"));
     // A parser that failed is never tried again: only a stalled compiler is (CHECK_TRIES).
-    assert.equal(readFileSync(log, "utf8"), "started\n");
+    assert.equal(lines.filter((line) => line === "started").length, 1, lines.join("\n"));
   });
 });
 
-// ── The parser's address space ceiling (ZN_BUILD_CHECK_ADDRESS_MB) ──
+test("the compiler runs under the parser's memory limit: one that runs out of it fails the check once, never tried again, naming ZN_BUILD_CHECK_MEMORY_MB", async () => {
+  await withScratch(async (dir) => {
+    // In place of the compiler: it writes its limits, then maps array buffers of 64 MiB (never written) until
+    // its data limit refuses one, writing how far it got after each, and dies with V8's error on the parser's
+    // stderr (the compiler inherits it), as a compiler out of memory would (Go says "out of memory").
+    const seen = join(dir, "seen");
+    const greedy = join(dir, "greedy.mjs");
+    writeFileSync(
+      greedy,
+      `import { appendFileSync } from "node:fs";\nconst kept = [];\nfor (;;) { kept.push(new ArrayBuffer(64 * 1024 * 1024)); appendFileSync(${JSON.stringify(seen)}, \`reached \${kept.length * 64}\\n\`); }\n`,
+    );
+    const compiler = standIn(join(dir, "compiler"), `cat /proc/self/limits >> '${seen}'\nexec '${process.execPath}' '${greedy}'`);
+    const outcome = await readSources(new Map([["a.ts", "export {};\n"]]), { compiler, memoryMb: 1100, requestMs: 2000, timeoutMs: FAR_MS }).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    assert.ok(outcome instanceof DefinitionError, String(outcome));
+    assert.equal(outcome.code, "ZN-M036");
+    assert.match(outcome.message, /^ZN-M036: the check of today, always and never stopped: its TypeScript compiler stopped or did not answer in time \(out of memory: it and its compiler may use 1100 MiB each, ZN_BUILD_CHECK_MEMORY_MB\)/);
+    assert.match(outcome.message, /Array buffer allocation failed/);
+    assert.equal(outcome.fix, MEMORY_FIX);
+    const text = readFileSync(seen, "utf8");
+    // One start only: out of memory is not a stall worth another try.
+    assert.equal((text.match(/^Max data size/gm) ?? []).length, 1, text);
+    assert.equal(limitOf(text, "data size"), 1100 * MIB, text);
+    assert.equal(limitOf(text, "address space"), 1100 * MIB + PARSER_RESERVE_BYTES, text);
+    const reached = Math.max(0, ...[...text.matchAll(/^reached (\d+)$/gm)].map((m) => Number(m[1])));
+    assert.ok(reached > 550 && reached <= 1100, text);
+  });
+});
 
-test("the address space ceiling's defaults admit what the default bounds let through, and its range is the parser's own", () => {
-  const MIB = 1024 * 1024;
+// ── The parser's memory limit (ZN_BUILD_CHECK_MEMORY_MB) ──
+
+test("the memory limit's default admits what the default bounds let through, and its range is the parser's own", () => {
   // The default is what a batch at the default batch bound, and a folder at the default copy limit, needs.
-  assert.equal(CHECK_ADDRESS_MB.fallback * MIB, parserAddressSpace(CHECK_BATCH_BYTES.fallback));
-  assert.equal(CHECK_ADDRESS_MB.fallback * MIB, parserAddressSpace(COPY_BYTES.fallback));
+  assert.equal(CHECK_MEMORY_MB.fallback * MIB, parserMemory(CHECK_BATCH_BYTES.fallback));
+  assert.equal(CHECK_MEMORY_MB.fallback * MIB, parserMemory(COPY_BYTES.fallback));
   // The least is a parser with no source; the most, a folder at the copy limit's most (it goes alone in its batch).
-  assert.equal(CHECK_ADDRESS_MB.min * MIB, parserAddressSpace(0));
-  assert.equal(CHECK_ADDRESS_MB.max * MIB, parserAddressSpace(COPY_BYTES.max));
+  assert.equal(CHECK_MEMORY_MB.min * MIB, parserMemory(0));
+  assert.equal(CHECK_MEMORY_MB.max * MIB, parserMemory(COPY_BYTES.max));
   // The setting at its bounds and one past them.
-  assert.equal(wholeSetting(CHECK_ADDRESS_MB, undefined, {}), 10_240);
-  assert.equal(wholeSetting(CHECK_ADDRESS_MB, undefined, { ZN_BUILD_CHECK_ADDRESS_MB: "2048" }), 2048);
-  assert.equal(wholeSetting(CHECK_ADDRESS_MB, undefined, { ZN_BUILD_CHECK_ADDRESS_MB: "264192" }), 264_192);
-  for (const out of ["2047", "264193"]) {
-    assert.throws(() => wholeSetting(CHECK_ADDRESS_MB, undefined, { ZN_BUILD_CHECK_ADDRESS_MB: out }), new RegExp(`ZN-M122: ZN_BUILD_CHECK_ADDRESS_MB is "${out}"`));
+  assert.equal(wholeSetting(CHECK_MEMORY_MB, undefined, {}), 5120);
+  assert.equal(wholeSetting(CHECK_MEMORY_MB, undefined, { ZN_BUILD_CHECK_MEMORY_MB: "1024" }), 1024);
+  assert.equal(wholeSetting(CHECK_MEMORY_MB, undefined, { ZN_BUILD_CHECK_MEMORY_MB: "132096" }), 132_096);
+  for (const out of ["1023", "132097"]) {
+    assert.throws(() => wholeSetting(CHECK_MEMORY_MB, undefined, { ZN_BUILD_CHECK_MEMORY_MB: out }), new RegExp(`ZN-M122: ZN_BUILD_CHECK_MEMORY_MB is "${out}"`));
   }
-  // The most source a parser may read under a ceiling: the inverse of parserAddressSpace.
+  // The most source a parser may read under a limit: the inverse of parserMemory.
   assert.equal(ceilingBytes(), CHECK_BATCH_BYTES.fallback);
-  assert.equal(ceilingBytes(2048), 0);
-  assert.equal(ceilingBytes(2049), 4096);
+  assert.equal(ceilingBytes(1024), 0);
+  assert.equal(ceilingBytes(1025), 8192);
   // Source bytes are the UTF-8 bytes of the texts of every folder, never of the names.
   assert.equal(sourceBytes([new Map([["a-long-file-name.ts", "ab\u00e9"]]), new Map([["b.ts", "\u{1f600}"]])]), 4 + 4);
 });
 
-test("a folder at the address space ceiling runs under exactly it, and one byte of source over is refused before its parser starts (ZN-M036)", async () => {
+test("a folder at the memory limit runs under exactly it, and one byte of source over is refused before its parser starts (ZN-M036), counted in source bytes", async () => {
   const limits = new URL("./fixtures/shadow/limits.ts", import.meta.url).pathname;
-  // 2048 MiB and 256 bytes per byte of source: 4096 bytes need exactly 2049 MiB.
-  const ceiling = 2049;
-  const at = (bytes: number): Map<string, string> => new Map([["a.ts", `//${"x".repeat(bytes - 2)}`]]);
-  const ran = await findShadowedBuilders(at(4096), { timeoutMs: FAR_MS, parser: limits, addressMb: ceiling }).then(
-    () => "the parser did not fail",
-    (e: unknown) => String(e),
-  );
-  const space = /^Max address space\s+(\d+)\s+(\d+)\s+bytes\s*$/m.exec(ran);
-  assert.equal(Number(space?.[1]), ceiling * 1024 * 1024, ran);
+  // 1024 MiB and 128 bytes per byte of source: 8192 bytes need exactly 1025 MiB.
+  const memoryMb = 1025;
+  // At the limit in one-byte, two-byte and JSON-escaped characters (each escaped six times in the request):
+  // source bytes count, never characters or the request's bytes.
+  for (const sources of [
+    new Map([["a.ts", `//${"x".repeat(8190)}`]]),
+    new Map([["a.ts", `//${"\u00e9".repeat(4095)}`]]),
+    new Map([["a.ts", `//${"\u0001".repeat(8190)}`]]),
+  ]) {
+    assert.equal(sourceBytes([sources]), 8192);
+    const ran = await failure(sources, { timeoutMs: FAR_MS, parser: limits, memoryMb });
+    assert.equal(limitOf(ran, "data size"), memoryMb * MIB, ran);
+  }
   // One byte more: refused with the setting named, and the parser (which prints its limits) never ran.
-  const over = await findShadowedBuilders(at(4097), { timeoutMs: FAR_MS, parser: limits, addressMb: ceiling }).then(
+  const over = await findShadowedBuilders(new Map([["a.ts", `//${"x".repeat(8191)}`]]), { timeoutMs: FAR_MS, parser: limits, memoryMb }).then(
     () => undefined,
     (e: unknown) => e,
   );
   assert.ok(over instanceof DefinitionError, String(over));
   assert.equal(over.code, "ZN-M036");
-  assert.equal(over.reason, "the check of today, always and never needs an address space of 2050 MiB for its 4097 bytes of source, more than ZN_BUILD_CHECK_ADDRESS_MB (2049 MiB)");
-  assert.equal(over.fix, "make the module folder's source smaller (move generated or large data out of it), or raise ZN_BUILD_CHECK_ADDRESS_MB");
+  assert.equal(over.reason, "the check of today, always and never needs 1026 MiB of memory for its 8193 bytes of source, more than ZN_BUILD_CHECK_MEMORY_MB (1025 MiB)");
+  assert.equal(over.fix, MEMORY_FIX);
 });
 
-test("folders are batched to fit under the address space ceiling: two that fit only apart go to two parsers, each at or under it", async () => {
+test("folders are batched to fit under the memory limit: two that fit only apart go to two parsers, each under it", async () => {
   await withScratch(async (dir) => {
     const limits = new URL("./fixtures/shadow/limits.ts", import.meta.url).pathname;
-    const ceiling = 2049;
+    const memoryMb = 1025;
     const log = join(dir, "parser.log");
     writeFileSync(log, "");
-    // A folder of `bytes` bytes of source, its parser-log.ts (which makes the parser log its address space) included.
+    // A folder of `bytes` bytes of source, its parser-log.ts (which makes the parser log its data limit) included.
     const named = `// ${log}\n`;
     const folder = (bytes: number): Map<string, string> => new Map([["parser-log.ts", named], ["a.ts", `//${"x".repeat(bytes - named.length - 2)}`]]);
-    const spaces = (): number[] => readFileSync(log, "utf8").split("\n").filter((line) => line !== "").map((line) => Number(line.replace("space ", "")));
-    const bounds = { timeoutMs: FAR_MS, parser: limits, addressMb: ceiling };
-    // Together at the ceiling: one parser, under exactly it.
-    await readFolders([folder(2048), folder(2048)], bounds);
-    assert.deepEqual(spaces(), [ceiling * 1024 * 1024]);
-    // One byte more together: two parsers, each at or under the ceiling, never a refusal.
+    const limitsSeen = (): number[] => readFileSync(log, "utf8").split("\n").filter((line) => line !== "").map((line) => Number(line.replace("data ", "")));
+    const bounds = { timeoutMs: FAR_MS, parser: limits, memoryMb };
+    // Together at the limit: one parser, under exactly it.
+    await readFolders([folder(4096), folder(4096)], bounds);
+    assert.deepEqual(limitsSeen(), [memoryMb * MIB]);
+    // One byte more together: two parsers, each under the limit, never a refusal.
     writeFileSync(log, "");
-    const reads = await readFolders([folder(2048), folder(2049)], bounds);
+    const reads = await readFolders([folder(4096), folder(4097)], bounds);
     assert.equal(reads.length, 2);
-    assert.deepEqual(spaces(), [PARSER_ADDRESS_SPACE_BYTES + 2048 * PARSER_ADDRESS_SPACE_PER_BYTE, PARSER_ADDRESS_SPACE_BYTES + 2049 * PARSER_ADDRESS_SPACE_PER_BYTE]);
-    assert.ok(spaces().every((space) => space <= ceiling * 1024 * 1024), spaces().join(", "));
-    // A folder over both the batch bound and the ceiling goes alone and is refused, with no parser started.
+    assert.deepEqual(limitsSeen(), [memoryMb * MIB, memoryMb * MIB]);
+    // A folder over both the batch bound and the limit goes alone and is refused, with no parser started.
     writeFileSync(log, "");
     await assert.rejects(
-      () => readFolders([folder(4097)], { ...bounds, batchBytes: 1000 }),
-      (e: unknown) => e instanceof DefinitionError && e.code === "ZN-M036" && e.reason === "the check of today, always and never needs an address space of 2050 MiB for its 4097 bytes of source, more than ZN_BUILD_CHECK_ADDRESS_MB (2049 MiB)",
+      () => readFolders([folder(8193)], { ...bounds, batchBytes: 1000 }),
+      (e: unknown) => e instanceof DefinitionError && e.code === "ZN-M036" && e.reason === "the check of today, always and never needs 1026 MiB of memory for its 8193 bytes of source, more than ZN_BUILD_CHECK_MEMORY_MB (1025 MiB)",
     );
-    assert.deepEqual(spaces(), [], "no parser started");
+    assert.deepEqual(limitsSeen(), [], "no parser started");
   });
 });
 
-test("a build passes its address space ceiling to the parser: a module folder over it fails as ZN-M036 naming the setting", async () => {
+test("a build passes its memory limit to the parser: a module folder over it fails as ZN-M036 naming the setting", async () => {
   await withScratch(async (dir) => {
     const root = writeModule(join(dir, "m"), { "module.ts": MODULE_TS("crm") });
-    await assert.rejects(() => build({ dir: root, checkAddressMb: 2048 }), /ZN-M036: the check of today, always and never needs an address space of \d+ MiB for its \d+ bytes of source, more than ZN_BUILD_CHECK_ADDRESS_MB \(2048 MiB\)/);
+    await assert.rejects(() => build({ dir: root, checkMemoryMb: 1024 }), /ZN-M036: the check of today, always and never needs \d+ MiB of memory for its \d+ bytes of source, more than ZN_BUILD_CHECK_MEMORY_MB \(1024 MiB\)/);
   });
 });

@@ -6628,31 +6628,49 @@ measured unless marked as a guess.
       answering costs one more try and the result is the same as a clean run; the time bound's error names
       the last stage; each setting at its bounds and one past them.
       The parser starts under `prlimit` like the sandbox children (`prlimit.ts` `prlimitArgs`): a core limit of
-      0, soft and hard, and an address space of `PARSER_ADDRESS_SPACE_BYTES` (2 GiB, the sandbox's) plus
-      `PARSER_ADDRESS_SPACE_PER_BYTE` (256) per byte of the source it reads (`parserAddressSpace`); a parser that runs out
-      of memory under it fails as `ZN-M036` naming its address space, and is not tried again. Measured with the
-      pinned Node and TypeScript: on `modules/base` (340 KB) the parser peaks at 111 MB resident and its
-      compiler at 21 MB, but the compiler reserves about 1.2 GiB of address space from the start, so the pair
-      stops at 1 GiB and passes at 1.25 GiB; 2 GiB leaves 60 % over that. A batch at the 32 MB bound (54 files)
-      peaks at 1.5 GB resident in the parser and 1.9 to 2.5 GB in the compiler (3.2 to 3.7 GiB of address
-      space); V8 sizes its heap from the address space (about a quarter, by these runs), so a fixed limit stops it (at 4 and at 6 GiB)
-      and 8 GiB passes; at 256 per byte it gets 10 GiB. So the limit grows with the batch, as the batch's time
-      and output bounds do. It counts the UTF-8 bytes of the files' text, not the bytes of the JSON request,
-      whose escapes count some characters up to six times. Its growth has a top, the operator setting
-      `ZN_BUILD_CHECK_ADDRESS_MB` (rule 18: a limit is a setting): a folder over the batch bound goes alone, so
-      with a raised `ZN_BUILD_COPY_BYTES` the space would otherwise grow without end. Batches are cut to fit under
-      the ceiling as well as under `ZN_BUILD_CHECK_BATCH_BYTES` (each holds at most the source the ceiling admits,
-      `ceilingBytes`), so it never refuses a batch those bounds let through and could split: only a module folder
-      that needs more on its own is refused, as `ZN-M036` before its parser starts, the fix naming the setting
-      (splitting its files changes nothing, the count is the folder's total). Its default, 10240 MiB, is what a
-      batch of 32 MB of source needs (the default copy limit of one folder and the default batch bound), so the
-      defaults never refuse what they let through; 2048 (no source at all) to 264192 (a folder at the copy
-      limit's most, 1 GiB). Tests: the parser reads its own limits (the core limit 0 and the address space for
-      requests a megabyte of two-byte characters apart, and for source the JSON escapes six times, counted in
-      source bytes); a folder at the ceiling runs under exactly it and one byte over is refused without a parser,
-      also when it is over the batch bound too; two folders that fit only apart go to two parsers, each at or
-      under the ceiling; the defaults agree; and every spawn of `shadow.ts` is `prlimit` with `prlimitArgs`
-      (mutation-checked).
+      0, soft and hard, and a memory limit, the kernel's data limit (`--data`, `RLIMIT_DATA`) of
+      `ZN_BUILD_CHECK_MEMORY_MB`, which its compiler inherits, so each of the two may use that much; the address
+      space is that and `PARSER_RESERVE_BYTES` (16 GiB) more. A parser or compiler that runs out of it fails as
+      `ZN-M036` naming the setting (V8's "heap out of memory" or "Array buffer allocation failed", Go's "out of
+      memory", on the parser's stderr, which the compiler shares) and is not tried again, also when the compiler
+      was the one that died. (2026-12-29, #920) It was an address space limit of 2 GiB plus 256 bytes per byte
+      of source, capped by an address space setting, and that refused ordinary modules: the check of one
+      module of 250 models of 30 fields (545 KB) stopped at 2184 MiB with a heap of 15 MB, and so did a build of
+      16 modules of 14 models, while 500 models passed. The address space is not memory: V8 and Go reserve far
+      more than they use and size what they reserve from the limit, so whether a source fit was chance, and no
+      setting helped (the setting only capped the growth, and the printed fix named `ZN_BUILD_CHECK_MS`).
+      Measured with the pinned Node and TypeScript on the 2-processor VM, with nothing limiting the address
+      space: a parser of a few files uses about 340 MiB of data and its compiler 45 MiB; 250 models: 416 MiB and
+      82 MiB, 157 MB resident, 9.4 GiB of address space; 500 models: 456 and 111 MiB; the 16 x 14 batch: 405 and
+      74 MiB; a batch of 32 MB: 2050 MiB in the parser (1.7 GB resident, 11 GiB of address space) and 1529 MiB in
+      the compiler. The data limit counts the private writable memory a process maps, never what it only
+      reserves, and V8 sizes its heap at half of it: the 32 MB batch stops at 2 GiB of data (V8's own heap out of
+      memory, at a 1 GB heap) and passes at 3 GiB, and 250 models pass at 512 MiB. So a batch needs
+      `PARSER_MEMORY_BYTES` (1 GiB) plus `PARSER_MEMORY_PER_BYTE` (128) per byte of its source (`parserMemory`;
+      5 GiB at 32 MB, 1.7 times what passed), counted in the UTF-8 bytes of the files' text, not the bytes of
+      the JSON request, whose escapes count some characters up to six times. The limit itself is the setting
+      (rule 18: a limit is a setting that works), never a figure grown from the source under a ceiling, so
+      raising it always helps and the fix can say so: batches are cut to fit what they need under it (each holds
+      at most the source it admits, `ceilingBytes`, as well as `ZN_BUILD_CHECK_BATCH_BYTES`), so it never refuses
+      a batch those bounds let through and could split; only a module folder that needs more on its own is
+      refused, as `ZN-M036` before its parser starts, the fix naming the setting (splitting its files changes
+      nothing, the count is the folder's total). Its default, 5120 MiB, is what a batch of 32 MB of source needs
+      (the default copy limit of one folder and the default batch bound), so the defaults never refuse what they
+      let through; 1024 (no source at all) to 132096 (a folder at the copy limit's most, 1 GiB). After the change
+      the generated modules build at the default (one module of 250 models: 12 s, 500 models: 21 s, the 16 x 14
+      batch: 35 s, on the loaded VM). The address space stays, 16 GiB over the memory, as a second bound should a
+      kernel not enforce the data limit (a boot option can turn it off), and is far above the 11 GiB measured.
+      Rejected: a larger address space alone (it bounds no memory, and V8 still sizes from it); a cgroup memory
+      limit (it needs a delegated cgroup or a systemd user session, missing in CI and containers); V8's heap flag
+      alone (it bounds the parser's heap, not its compiler, not memory outside the heap); a limit grown from the
+      source under a ceiling (raising the ceiling would not help a parser that ran out below it). Tests: the
+      parser and its compiler read their own limits (data, address space, core); a parser and a compiler that
+      map memory until refused stop between half and all of the limit and fail once, coded, with the fix; a
+      folder at the limit (in one-byte, two-byte and JSON-escaped characters) runs under exactly it and one byte
+      over is refused without a parser; two folders that fit only apart go to two parsers; a build passes the
+      setting; the defaults agree; the setting at its bounds and past them; one module of 250 and one of 500
+      models of 30 fields and 16 modules of 14 models pass the check at the defaults (`check-memory.test.ts`);
+      and every spawn of `shadow.ts` is `prlimit` with `prlimitArgs`.
       Every file the definitions load is a `.ts` ES module of the folder (ZN-M094): a `.cts`, `.mts`,
       `.js`, `.json` or test file is refused at `resolve`, and a `.ts` file that would run as CommonJS
       (no import or export) at `load`, since CommonJS reaches every built-in module through
