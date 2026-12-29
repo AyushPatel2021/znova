@@ -578,13 +578,13 @@ fn settle_pages_keep_group_order() -> Result {
 /// Every order also has a line of product 1: each total is 3 and drops to 2 when its other line goes.
 fn trace_data(a: i64) -> String {
     format!(
-        "INSERT INTO sales_product (tenant_id, id, name) SELECT {a}, g, 'P' || g
+        "INSERT INTO sales_product (tenant_id, id, name) OVERRIDING SYSTEM VALUE SELECT {a}, g, 'P' || g
            FROM generate_series(1, 9) g;
-         INSERT INTO contacts_contact (tenant_id, id, name, owner, credit_limit, balance)
+         INSERT INTO contacts_contact (tenant_id, id, name, owner, credit_limit, balance) OVERRIDING SYSTEM VALUE
            SELECT {a}, g, 'C' || g, 1, 1000, CASE WHEN g <= 16 THEN 15 ELSE 3 END
            FROM generate_series(5, 23) g;
          INSERT INTO sales_order (tenant_id, id, number, customer, currency, salesperson, state,
-           total) SELECT {a}, g, 'T' || g, CASE WHEN g <= 60 THEN 5 + (g - 1) / 5 ELSE g - 44 END,
+           total) OVERRIDING SYSTEM VALUE SELECT {a}, g, 'T' || g, CASE WHEN g <= 60 THEN 5 + (g - 1) / 5 ELSE g - 44 END,
            1, 1, 'draft', 3 FROM generate_series(1, 67) g;
          INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount,
            product) SELECT {a}, g, 'gone', 1, 1, 1,
@@ -649,10 +649,10 @@ fn constraint_pass_pages() -> Result {
         // Contact 5 has one order, contact 6 ten, contact 7 25: a new credit limit makes the
         // constraint due on each of them.
         s.owner(&format!(
-            "INSERT INTO contacts_contact (tenant_id, id, name, owner, credit_limit)
+            "INSERT INTO contacts_contact (tenant_id, id, name, owner, credit_limit) OVERRIDING SYSTEM VALUE
                SELECT {a}, g, 'C' || g, 1, 1000 FROM generate_series(5, 7) g;
              INSERT INTO sales_order (tenant_id, id, number, customer, currency, salesperson,
-               state, total) SELECT {a}, g, 'K' || g,
+               state, total) OVERRIDING SYSTEM VALUE SELECT {a}, g, 'K' || g,
                CASE WHEN g = 1 THEN 5 WHEN g <= 11 THEN 6 ELSE 7 END, 1, 1, 'draft', 3
                FROM generate_series(1, 36) g;"
         ))

@@ -6465,7 +6465,11 @@ def test_output_self_test() -> None:
 # `COPY ... FROM` (which ignores ALWAYS) nowhere. An entry whose file is gone or holds no such literal is stale.
 OVERRIDING_SYSTEM = re.compile(r"\bOVERRIDING\s+SYSTEM\s+VALUE\b", re.I)
 OVERRIDING_NEVER = re.compile(r"\bOVERRIDING\s+USER\s+VALUE\b|\bCOPY\b[^;]*?\bFROM\s+(?:STDIN\b|PROGRAM\b|')", re.I | re.S)
-OVERRIDING_ALLOWED: dict[str, str] = {
+OVERRIDING_ALLOWED = {
+    "crates/zn-sql/src/cascade/start.rs": "a delete job's start draws the job's and its queue row's ids from their "
+                                          "tables' own counters first (each row points at the other), then inserts them",
+    "crates/zn-sql/src/cascade/job.rs": "a lost delete job is queued again with a queue id drawn from zn_job's own "
+                                        "counter",
 }
 OVERRIDING = "writes an id past a column generated always (docs/decisions.md 7.1 \"Record ids are the framework's\")"
 

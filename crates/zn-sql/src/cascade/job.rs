@@ -771,7 +771,7 @@ pub(super) fn dead_refusal(p: &Refusal<'_>) -> String {
          rq AS (UPDATE zn_job AS g SET state = 'ready', attempts = 0, run_at = now(), \
          finished_at = NULL FROM dq WHERE g.tenant_id = $1::int8 AND g.id = dq.id \
          AND g.state = 'dead' RETURNING 1), \
-         ri AS (INSERT INTO \"zn_job\" (\"id\", {columns}) \
+         ri AS (INSERT INTO \"zn_job\" (\"id\", {columns}) OVERRIDING SYSTEM VALUE \
          SELECT nq.q, $1::int8, ${kind}::text, jsonb_build_object('job', nq.id), NULL::int8, \
          NULL::text, {attempts}, now(), 'cascade:' || nq.id::text FROM nq \
          WHERE nq.q IS NOT NULL RETURNING 1)",
