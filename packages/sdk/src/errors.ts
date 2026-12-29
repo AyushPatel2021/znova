@@ -134,6 +134,10 @@ export const CODES = {
   window: "ZN-F217",
   /** A window inside a declared filter: a record rule, a check, an `immutable_when` or a schedule's filter (a window belongs to a screen's read). */
   windowDeclared: "ZN-F219",
+  /** An action's `target` names something that is not a target (decisions 4.5; mirror of `ZN-E564`). */
+  targetName: "ZN-M221",
+  /** An action's `target` is neither a target nor a non-empty list of targets, or names one twice (mirror of `ZN-E565`). */
+  targetsSet: "ZN-M222",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];

@@ -72,17 +72,20 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
                 "declare these fields on the model itself, not in an extension",
             );
         }
-        if ext.fields.is_empty() {
+        if ext.fields.is_empty() && ext.actions.is_empty() && ext.disable.is_empty() {
             c.error(
                 code::EXTENSION_EMPTY,
                 format!("{at}/fields"),
-                "an extension adds no fields",
-                "add fields or remove the extension",
+                "an extension adds no fields or actions and switches no check off",
+                "add fields or actions, switch a check off, or remove the extension",
             );
         }
         for (j, field) in ext.fields.iter().enumerate() {
             c.field(field, &format!("{at}/fields/{j}"));
             c.record_member(field, &format!("{at}/fields/{j}"));
+        }
+        for (k, action) in ext.actions.iter().enumerate() {
+            c.params(action, &format!("{at}/actions/{k}"));
         }
     }
     c.security(m);

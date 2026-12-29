@@ -3,14 +3,15 @@
 // their output is data the build checks before using.
 //
 // Confinement: Node's permission model (no grant beyond reading the copy, the SDK and the `typescript`
-// package whose scanner the logic bundle uses), an empty
-// environment, `prlimit --as` on the address space (V8's heap flag does not cover ArrayBuffers) and a
+// package whose scanner the logic bundle uses) with the flags that turn off what it does not guard
+// (`sandboxFlags`), an empty environment, `prlimit --as` on the address space (V8's heap flag does not cover ArrayBuffers) and a
 // core limit of 0, soft and hard (`prlimit.ts` `prlimitArgs`), a
 // wall-clock timeout, and caps on everything the child prints. Its result is accepted only with a valid
 // HMAC under a key made for the run (`authenticated`), since definition code can open fd 3 itself.
 // Before the first run, the Node pin is enforced (`requireSandboxedNode`): a Node older than `MIN_NODE`
 // is refused, and a startup probe under the same flags (`probe.ts`) must see every known way of opening
-// fd 3 refused by the permission model, since older Nodes allowed it (rev40i).
+// fd 3 refused by the permission model, since older Nodes allowed it (rev40i), and the built-ins the
+// flags turn off absent.
 
 import { spawn } from "node:child_process";
 import { createHmac, createSecretKey, randomBytes, timingSafeEqual } from "node:crypto";
@@ -32,7 +33,7 @@ import type { WireCall, WireColumn } from "./data-logic.ts";
 import type { SandboxError } from "./evaluate.ts";
 import { type CheckedFiles, checkFolders } from "./shadow.ts";
 import { DEFINITION_LIMITS, type DefinitionLimits, MAX_DEFINITION_LIMITS } from "./snapshot.ts";
-import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_FILE_MS, CHECK_MB_MS, CHECK_MEMORY_MB, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "./settings.ts";
+import { CHECK_ANSWER_BYTES, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_FILE_MS, CHECK_MB_MS, CHECK_MEMORY_MB, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "./settings.ts";
 
 const SDK_SRC = fileURLToPath(new URL(".", import.meta.url));
 /** The sandbox's entry: the compile cache, read only, then `evaluate.ts` (`compile-cache.ts`). */
@@ -67,11 +68,21 @@ export const PROBE_TIMEOUT_MS = 10_000;
 export const PROBE_OUTPUT_BYTES = 4096;
 /** The routes to fd 3 `probe.ts` tries; each must come back "refused". */
 export const PROBE_ROUTES = ["pipe", "socket", "reopen", "tcp"] as const;
+/**
+ * The built-ins the permission model does not guard, which `sandboxFlags` turns off: `probe.ts` must find each
+ * one absent (`node:<name>`), so a Node on which a flag stops turning one off is refused.
+ */
+export const PROBE_ABSENT = ["sqlite"] as const;
 
 /**
  * Node flags of the sandbox: the permission model with read access to `dir`, the SDK sources and the
- * `typescript` package (`scan.ts`) only. Without a grant there are no file writes, child processes,
- * workers, addons, WASI, inspector or network.
+ * `typescript` package (`scan.ts`) only. Without a grant there are no file writes, child processes, workers,
+ * addons, WASI, inspector, UDP or other network, and no report or heap snapshot written (`confinement.test.ts`,
+ * "the permission model alone confines the sandbox", proves each with the in-process guards off). Two flags
+ * turn off what the permission model does not guard: `--no-experimental-sqlite` removes `node:sqlite`, whose
+ * file access it does not check (`PROBE_ABSENT`), and `--freeze-flags-after-init` fixes V8's flags once Node has
+ * started, so nothing can change the engine's settings later (a call that tries ends the process by a signal,
+ * and the parent discards a signalled child). The list is threat class B of `docs/sandbox-threats.md`.
  */
 export function sandboxFlags(dir: string, heapMb: number = DEFAULT_HEAP_MB): string[] {
   return [
@@ -80,6 +91,8 @@ export function sandboxFlags(dir: string, heapMb: number = DEFAULT_HEAP_MB): str
     `--allow-fs-read=${SDK_SRC}`,
     ...typescriptFolders().map((folder) => `--allow-fs-read=${folder}/`),
     "--disallow-code-generation-from-strings",
+    "--no-experimental-sqlite",
+    "--freeze-flags-after-init",
     // Built-in prototypes are frozen, so a definition cannot tamper with Object.prototype and friends;
     // the parent still re-checks the result, this is an extra layer. Its startup warning is silenced so
     // it never counts against the stderr cap.
@@ -351,9 +364,9 @@ export interface ProbeOptions {
 
 /**
  * Run `probe.ts` as the sandbox runs (`prlimit`, `flags`, an empty environment, a pipe on fd 3) and
- * refuse (ZN-M036) unless it reports every route to fd 3 refused by the permission model, nothing
- * reached fd 3, and it finished within `PROBE_TIMEOUT_MS`, printing at most `PROBE_OUTPUT_BYTES` on
- * stdout and on stderr.
+ * refuse (ZN-M036) unless it reports every route to fd 3 refused by the permission model and every built-in of
+ * `PROBE_ABSENT` absent, nothing reached fd 3, and it finished within `PROBE_TIMEOUT_MS`, printing at most
+ * `PROBE_OUTPUT_BYTES` on stdout and on stderr.
  */
 export function probeSandbox(flags: readonly string[], options: ProbeOptions = {}): Promise<void> {
   const found = options.found ?? process.versions.node;
@@ -409,6 +422,8 @@ export function probeSandbox(flags: readonly string[], options: ProbeOptions = {
       const outcomes = typeof report === "object" && report !== null ? new Map(Object.entries(report)) : new Map<string, unknown>();
       const open = PROBE_ROUTES.filter((route) => outcomes.get(route) !== "refused").map((route) => `${route}: ${String(outcomes.get(route) ?? "not reported")}`);
       if (open.length > 0) return reject(refuse(`does not refuse every route of its startup probe to fd 3 (${open.join(", ")})`));
+      const present = PROBE_ABSENT.filter((name) => outcomes.get(name) !== "absent").map((name) => `${name}: ${String(outcomes.get(name) ?? "not reported")}`);
+      if (present.length > 0) return reject(refuse(`has a built-in its flags must turn off, which the permission model does not guard (${present.join(", ")})`));
       resolve();
     });
   });
@@ -460,6 +475,8 @@ export interface ReportBounds {
   /** The time each source file and each MB of source add to the parser's bounds (ms); default `ZN_BUILD_CHECK_FILE_MS` and `_CHECK_MB_MS`. */
   readonly checkFileMs?: number;
   readonly checkMbMs?: number;
+  /** The base of the parser's answer per folder (bytes); default `ZN_BUILD_CHECK_ANSWER_BYTES`. */
+  readonly checkAnswerBytes?: number;
   /** Bytes of definitions per module folder; default `ZN_BUILD_COPY_BYTES`. */
   readonly copyBytes?: number;
   /** One sandbox's time (ms), heap (MiB) and result bytes; default `ZN_BUILD_SANDBOX_MS`, `_SANDBOX_HEAP_MB`, `_RESULT_BYTES`. */
@@ -500,6 +517,7 @@ export async function reportsOf(dirs: readonly string[], limits: DefinitionLimit
     memoryMb: wholeSetting(CHECK_MEMORY_MB, bounds.checkMemoryMb),
     fileMs: wholeSetting(CHECK_FILE_MS, bounds.checkFileMs),
     mbMs: wholeSetting(CHECK_MB_MS, bounds.checkMbMs),
+    answerBytes: wholeSetting(CHECK_ANSWER_BYTES, bounds.checkAnswerBytes),
   };
   const copyBytes = wholeSetting(COPY_BYTES, bounds.copyBytes);
   const caps: Caps = {

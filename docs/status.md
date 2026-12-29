@@ -185,7 +185,8 @@ and `crates/zn-server/tests/grouped.rs` (search continues a group, cuts with `ne
 bench `zn-server/grouped` (fit and render, 20 groups of 20). A grouping no index leads with splits its groups by
 count (#841): the small ones by one partitioned scan, the large ones walked along the order index from their seek
 when an index holds the records' order, each read bounded by its group's count (#881, decisions 5 *The bounded
-walk*; bench `zn-server/grouped_walk`), else by a lateral each.
+walk*; bench `zn-server/grouped_walk`), else by a lateral each, only for a group past an eighth of the page (the
+rest by the scan, so fewer than 8 laterals a page; #891, decisions 5 *A lateral only past an eighth of the page*).
 Window filter contract (#603, VK4 PR 0; decisions 4.2 part 3 "The window filter: its contract"): the
 `{"window": ...}` node in the engine, the filter schema and its vectors and the SDK (`within()`), refused in every
 declared filter (`ZN-F219`, `zn check` and the SDK's `declaredAst`) and from every caller until it compiles
@@ -196,13 +197,24 @@ limit of 0 and their own address space (`packages/sdk/src/prlimit.ts`); the pars
 the memory they use, `ZN_BUILD_CHECK_MEMORY_MB` (the kernel's data limit, V8's heap at half of it), not by a tight
 address space, and their time bounds grow with a batch's files and bytes (`ZN_BUILD_CHECK_FILE_MS`,
 `ZN_BUILD_CHECK_MB_MS`) while the syntax trees come as one program in time linear in the files, so 250 and 500 models
-of 30 fields, a batch of 16 modules of 14 models and 5,000 one-line files pass at every default bound (#920, #930),
+of 30 fields, a batch of 16 modules of 14 models and 5,000 one-line files pass at every default bound (#920, #930);
+its answer bound grows with each folder's files and source (`ZN_BUILD_CHECK_ANSWER_BYTES` is only its base) and the
+source positions travel as a compact table of paths, so a module of 63,000 declared keys builds (#921),
 and a parser out of memory fails once as `ZN-M036` naming the setting (decisions 4 "The check's own bounds").
+Sandbox threat list (#925; decisions 2.1 "The sandbox threat list and its finish line"): `docs/sandbox-threats.md`
+names every class of both sandboxes with its proof test; the build sandboxes' rows are closed (their flags turn off
+the built-ins the permission model does not guard, and its test covers them). Open: the runtime rows R7, R9, R14 and
+R20, for a Rust builder; once they close, hardening passes end.
 Source positions (C1 PR 1, #260; decisions 4 "Source positions"): zn-build writes `dist/sources.json` beside the
 manifest, never inside it: each manifest pointer of a declaration (`defineModule`, `defineRoles`, `model()`,
 `extend()`) to its module file, line and column, read from the syntax tree the module check's parser already holds
 (`positions.ts`, joined in `sources.ts`, `spec/sources.schema.json`, `ZN-M205`); nothing reads it yet. Next: PR 2,
 the Rust reader (`zn check` and install errors with the place), then PR 3, the server, after DV0 and DV2.
+Action targets (#919 PR 1; decisions 4.5, 2.2 "Actions an extension adds"): `extend()` takes actions (the manifest's
+`extensions[].actions`, run by the extending module's bundle, names unique on the model across modules); an action
+declares `targets` (`target` in the SDK), checked against the table `zn_engine::targets::TARGETS` and its SDK mirror
+`packages/sdk/src/targets.ts` (`ZN-E564`, `ZN-E565`, SDK `ZN-M221`, `ZN-M222`), left out `["current"]`, so no dist
+moved. Next: PR 2 (the answer's `open`, `ZN-L630`-`ZN-L633`) and PR 3 (the `action-button` `target`, `ZN-E566`).
 
 ## Tooling, private research, release checklist
 
@@ -259,7 +271,7 @@ date. Reports are kept in the private notes; this table is the public log.
 | 2026-12-27c | read-only code review (nothing built or run; the repository tools' self-tests and the full `check_repo` and `guard` on main; CI timings over 30 main runs) | three agents: SQL, engine, schema, jobs, install and fair share; server, auth, runtime, logic, files, egress, secrets, observability and the CLI; TypeScript SDK, modules, tools and gates, CI and docs; re-check of the 2026-12-27b and 2026-12-27a items | 18 findings, no P1; one hardening item kept private; three P2 bugs: the grouped read's ref key joins run outside the tenant lateral, so a hash or merge join drops the key's display (fails closed, #848), a contract can run past a tenant a delete job left behind (#849), and a read answers 500 on a filter value Postgres refuses (#844); filed #845 to #847, #850; comments on #431, #560, #632, #670, #799, #833; fixed since the last review: #824 (#838), #828 (#830); CI wall p50 666 s, p90 734 s, the rust job the critical path |
 | 2026-12-28a | measured (scratch database of 1M contacts, 1M orders and 1.12M lines plus a 121k-line cascade root, 100 active and 5,000 suspended tenants, on the real base module and four examples; every number through zn-server over HTTP and EXPLAIN ANALYZE BUFFERS as the application role with typed parameters; clippy, tests and the bench gate read from main's green runs on 70f17fb8 and dd2014de; CI timings over the last 100 main runs; the seven RO6 gates mutation-checked) | three agents: SQL, engine, schema, jobs, install and fair share; server, auth, runtime, logic, files, egress, secrets, observability and the CLI (read only, from main's CI); TypeScript SDK, modules, tools, CI and docs; re-check of the 2026-12-27c and 2026-12-27b items | 22 findings; one P1 kept private and queued as hardening; #841 widened and raised to P1 (an unindexed user-picked grouping answers 503 at the default page of 80 groups: 21.1 s, against 1.52 s for one partitioned scan); #850 measured and raised to P2 (a lone tenant's second aggregate is refused while a slot stays free); filed #870, #871; comments on #777 (203 ms against 0.07 ms with a pattern index), #841, #850; RO6 gate gaps taken up in #868; measured clean: #854 (10k groups, one statement, the key display present with each join method off), #843 (the walk charge equals the rows reached), #842 (the edge key held under 0.1 ms; the FK stage 4.7 ms on 1M rows), #855 (refused values send no statement); tenant isolation measured clean (FORCE RLS on 41 of 43 tables holding tenant_id, the other two control tables the application role cannot read); fixed since the last review: #844 (#855), #846 (#857), #847 (#859), #848 (#854), #827 (#863), #762 (#860), #348 (#865, #866); CI wall p50 632 s, p90 734 s, the rust job the critical path |
 | 2026-12-28b | read-only code review (nothing built or run; the repository tools' self-tests and the full `check_repo` and `guard` on main; CI timings over the last 100 main runs) | three agents: SQL, engine, jobs and install; server, auth, runtime and the CLI; TypeScript SDK, tools, CI, docs and cross-crate security; re-check of the 2026-12-28a items | 26 findings, no P1, no public security finding; filed #897 (the delete job's plan proofs on the real statements and a wide walk test) and #898 (bulk runner hardening); the tools and docs fixes in #899; #272 widened; fixed since the last review: #841 (#874), the 28a datetime bound (#873), the 28a hook items (#868); CI wall p50 642 s, all 100 main runs green |
-| 2026-12-29a | measured (main's CI green over the last 100 runs, wall p50 676 s, p90 789 s) | three agents: SQL, engine, jobs and install; server, auth, runtime and the CLI; TypeScript SDK, tools, CI and docs | one P1 (#920: the check parser's address space limit refuses 230 models of 30 fields); P2 #921; P3 batch #922; the SQL and engine area's findings are added with its report |
+| 2026-12-29a | measured (main's CI green over the last 100 runs, wall p50 676 s, p90 789 s) | three agents: SQL, engine, jobs and install; server, auth, runtime and the CLI; TypeScript SDK, tools, CI and docs | one P1 (#920: the check parser's address space limit refuses 230 models of 30 fields); P2 #921; P3 batch #922; SQL, engine, jobs and install measured on 1M contacts, orders, lines and jobs with 5,100 tenants: no P1; #891 raised to P1 (a grouped list with no index for its records' order answers 503 at 8.0 s on 1M orders in 37 groups; 3.2 to 4.3 s with the fixes), more P3s in #922 (the phase move's two plan faults, 605 to 794 ms down to 91 to 129 ms); tenant isolation clean on 36 captured statements, FORCE RLS on 41 of 43 tenant tables (the other two are control tables the app role cannot read) |
 
 Next review: read-only, due by 2027-01-02 (2026-12-29a was measured). Reviews run on a clock (owner, 2026-12-29):
 read-only every 3 to 4 days and measured once a week, alternating, plus an early area review only when a large

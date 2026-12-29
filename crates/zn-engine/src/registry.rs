@@ -195,7 +195,8 @@ pub struct Action {
     pub name: String,
     pub label: String,
     pub help: String,
-    /// Exported function of the owner module's logic bundle.
+    /// Exported function of the declaring module's logic bundle (`origin.module`: the model's owner, or
+    /// the module whose extension adds the action).
     pub function: String,
     pub ai: Ai,
     pub records: Records,
@@ -213,6 +214,8 @@ pub struct Action {
     pub writes: Option<Vec<String>>,
     /// The mails it may send (`zn check` ZN-E304/E305); `None` when it sends none, never empty.
     pub sends: Option<Vec<String>>,
+    /// Where a screen it opens may appear, checked (decisions 4.5); `["current"]` when left out.
+    pub targets: crate::targets::Targets,
     pub origin: Origin,
 }
 

@@ -25,11 +25,12 @@ import type { ComputeOptions, FieldDef } from "./fields.ts";
 import type { FilterJson } from "./filter.ts";
 import { type FormulaEntry, formulaPaths, recordFormula } from "./formula.ts";
 import { action, logic, type PrincipalOptions } from "./logic.ts";
-import type { AiMode, Json, ModelAccessJson, RecordRuleJson, RecordsMode, RuleOpsJson } from "./manifest.ts";
+import type { ActionJson, AiMode, Json, ModelAccessJson, RecordRuleJson, RecordsMode, RuleOpsJson } from "./manifest.ts";
 import { check, type Constraint, defineModel, type Extension, extendModel, type Fields, type Model, type ModelOptions, unique } from "./model.ts";
 import { recordPaths } from "./paths.ts";
 import { type CopyRules, isSealed, plainCopy, sealed } from "./snapshot.ts";
 import type { Created, Draft, FieldsOf, FieldValue, InputOf, Paths, PathRef, Row, SpecOf, Values } from "./rows.ts";
+import { DEFAULT_TARGET, isTarget, type Target, TARGET_NAMES } from "./targets.ts";
 
 // ── Section types ──
 
@@ -201,6 +202,11 @@ interface ActionBase<F, P> {
   readonly params?: P;
   /** Records it applies to; the action is refused on any other. */
   readonly when?: ConditionOf<F>;
+  /**
+   * Where a screen the action opens appears (decisions 4.5): one target, or several with the first as
+   * the default (`["current", "pane"]`). Left out: `"current"`. Its answer may pick another only from this list.
+   */
+  readonly target?: Target | readonly [Target, ...Target[]];
 }
 
 export type ActionEntry<F, P extends ChainFields = ChainFields> =
@@ -296,6 +302,11 @@ export interface ExtendSections<F extends ChainFields, T extends string> {
   /** `name: false` switches off a named logic or caller check of the model. */
   readonly checks?: { readonly [name: string]: false };
   readonly access?: Omit<AccessSection<FieldsOf<T> & F>, "follow">;
+  /**
+   * Actions added to the model, run by this module's logic and judged as this module sees the model;
+   * a name is unique on the model across modules. Roles and mails are named by id (`"sales:user"`).
+   */
+  readonly actions?: { readonly [name: string]: ActionEntry<FieldsOf<T> & F> };
 }
 
 /** What the build keeps of a model file beyond the manifest model. */
@@ -319,6 +330,8 @@ export interface AuthoredExtension<F extends ChainFields = ChainFields, T extend
   readonly authored: Authored;
   /** Logic checks of the target switched off. */
   readonly disable: readonly string[];
+  /** The actions added to the target, as the manifest holds them. */
+  readonly actions: readonly ActionJson[];
   readonly def: ExtendSections<F, T>;
   readonly [fieldsKey]?: F;
 }
@@ -327,7 +340,7 @@ export interface AuthoredExtension<F extends ChainFields = ChainFields, T extend
 
 const fail = (reason: string, fix?: string): DefinitionError => new DefinitionError(reason, fix, CODES.authoring);
 const MODEL_KEYS = ["label", "help", "display", "order", "fields", "capabilities", "principal", "computes", "defaults", "checks", "suggest", "actions", "access", "person", "retention"];
-const EXTEND_KEYS = ["fields", "computes", "defaults", "checks", "access"];
+const EXTEND_KEYS = ["fields", "computes", "defaults", "checks", "access", "actions"];
 /** What the sections of `model()` and `extend()` may hold besides plain data. */
 const SECTIONS: CopyRules = { functions: "keep", keep: (value) => isChain(value) || isCondition(value) || isSealed(value) };
 
@@ -344,7 +357,7 @@ export function model<const F extends ChainFields>(id: string, input: ModelSecti
   const entries: EntryJson[] = [];
   const fields = fieldDefs(id, def.fields, def.computes, def.defaults, entries, true);
   const constraints = checksOf(id, def.fields, def.checks ?? {}, entries);
-  const actions = actionsOf(id, names, def.actions ?? {}, entries);
+  const actions = actionsOf(id, names, def.actions ?? {}, entries, id.slice(0, id.indexOf(":")));
   suggestions(id, names, def.suggest ?? {}, entries);
   const caps = def.capabilities;
   const options: ModelOptions<Fields> = {
@@ -371,7 +384,7 @@ export function model<const F extends ChainFields>(id: string, input: ModelSecti
   return sealed(result, `model ${id}`, { ...result, def: undefined });
 }
 
-/** Fields, computes, defaults, check switch-offs and access added to another module's model. */
+/** Fields, computes, defaults, check switch-offs, access and actions added to another module's model. */
 export function extend<const T extends string, const F extends ChainFields = {}>(target: T, input: ExtendSections<F, T>): AuthoredExtension<F, T> {
   requireModelId("extension target", target);
   const def = plainCopy(input, `the extension of ${target}`, SECTIONS) as ExtendSections<F, T>;
@@ -387,13 +400,15 @@ export function extend<const T extends string, const F extends ChainFields = {}>
     return name;
   });
   const access = accessOf("", target, undefined, def.access as LooseAccess | undefined, false);
+  // The target's fields are in its owner's manifest only: paths and writes are judged by zn check.
+  const actions = actionsOf(target, undefined, def.actions ?? {}, entries, "").map((a) => a.json);
   const hasFields = Object.keys(fields).length > 0;
   // extendModel refuses an extension without fields; switching checks off or adding access needs none.
   const built: Extension = hasFields ? extendModel(target, { fields }) : { kind: "extension", target, fields: {} };
-  if (!hasFields && disable.length === 0 && access.access.length === 0 && access.rules.length === 0) {
-    throw fail(`the extension of ${target} adds nothing`, "add fields, switch a check off, or add access");
+  if (!hasFields && disable.length === 0 && access.access.length === 0 && access.rules.length === 0 && actions.length === 0) {
+    throw fail(`the extension of ${target} adds nothing`, "add fields or actions, switch a check off, or add access");
   }
-  const result = { ...built, authored: { entries, access: access.access, rules: access.rules }, disable, def };
+  const result = { ...built, authored: { entries, access: access.access, rules: access.rules }, disable, actions, def };
   return sealed(result, `the extension of ${target}`, { ...result, def: undefined });
 }
 
@@ -505,12 +520,16 @@ function checksOf(id: string, chains: ChainFields, checks: { readonly [name: str
 
 const DEFAULT_RECORDS: RecordsMode = "many";
 
-function actionsOf(id: string, names: readonly string[], actions: { readonly [name: string]: unknown }, entries: EntryJson[]): ReturnType<typeof action>[] {
-  const module = id.slice(0, id.indexOf(":"));
+/**
+ * The actions of model `id` declared by `module`; `names` are the model's fields, `undefined` in an
+ * extension (whose target's fields only the manifests know), where `module` is `""` and roles and mails
+ * are named by id.
+ */
+function actionsOf(id: string, names: readonly string[] | undefined, actions: { readonly [name: string]: unknown }, entries: EntryJson[], module: string): ReturnType<typeof action>[] {
   return Object.entries(actions).map(([name, raw]) => {
     requireSnake(`action of ${id}`, name);
     // Each option read once: what is checked is what is recorded.
-    const { run, batch: batchFn, uses: usesLambda, writes: writesList, sends: sendsList, params: args, label, help, ai, records, roles, when: whenLambda } = raw as ActionBase<unknown, ChainFields> & {
+    const { run, batch: batchFn, uses: usesLambda, writes: writesList, sends: sendsList, params: args, label, help, ai, records, roles, when: whenLambda, target } = raw as ActionBase<unknown, ChainFields> & {
       readonly run?: unknown;
       readonly batch?: unknown;
     };
@@ -520,6 +539,9 @@ function actionsOf(id: string, names: readonly string[], actions: { readonly [na
     const uses = usesLambda === undefined ? [] : recordPaths(`action ${name} of ${id}`, usesLambda, names);
     const writes = writesList === undefined ? undefined : writesOf(`action ${name} of ${id}`, writesList, names);
     const sends = sendsList === undefined ? undefined : sendsOf(`action ${name} of ${id}`, module, sendsList, ai);
+    const declared = target === undefined ? undefined : targetsOf(`action ${name} of ${id}`, target);
+    // The default is never written, so a manifest without targets means what it meant (decisions 4.5).
+    const targets = declared === undefined || (declared.length === 1 && declared[0] === DEFAULT_TARGET) ? undefined : declared;
     entries.push({ kind: "action", model: id, name, uses, batch, ...(writes === undefined ? {} : { writes }), ...(sends === undefined ? {} : { sends }) });
     const params: { [arg: string]: FieldDef } = {};
     for (const [arg, chain] of Object.entries(args ?? {})) {
@@ -533,13 +555,21 @@ function actionsOf(id: string, names: readonly string[], actions: { readonly [na
       function: functionFor(id, "action", name),
       ai,
       records: records ?? DEFAULT_RECORDS,
-      ...(roles === undefined ? {} : { roles: roles.map((r) => roleId(module, r)) }),
+      ...(roles === undefined ? {} : { roles: roles.map((r) => actionRole(`action ${name} of ${id}`, module, r)) }),
       ...(uses.length > 0 ? { reads: uses } : {}),
       ...(Object.keys(params).length > 0 ? { params } : {}),
     });
     const when = whenLambda === undefined ? undefined : recordCondition(`when of action ${name} of ${id}`, whenLambda, names);
-    if (when === undefined && writes === undefined && sends === undefined) return built;
-    return { json: { ...built.json, ...(when === undefined ? {} : { when }), ...(writes === undefined ? {} : { writes }), ...(sends === undefined ? {} : { sends }) } };
+    if (when === undefined && writes === undefined && sends === undefined && targets === undefined) return built;
+    return {
+      json: {
+        ...built.json,
+        ...(when === undefined ? {} : { when }),
+        ...(writes === undefined ? {} : { writes }),
+        ...(sends === undefined ? {} : { sends }),
+        ...(targets === undefined ? {} : { targets }),
+      },
+    };
   });
 }
 
@@ -657,15 +687,15 @@ function accessOf(module: string, id: string, names: readonly string[] | undefin
 
 // ── Action writes (owner, 2026-11-25) ──
 
-/** `writes` of an action, sorted: field names of its model, each once. */
-function writesOf(what: string, writes: unknown, names: readonly string[]): string[] {
+/** `writes` of an action, sorted: field names of its model (any name in an extension, `names` undefined), each once. */
+function writesOf(what: string, writes: unknown, names: readonly string[] | undefined): string[] {
   if (!Array.isArray(writes)) throw fail(`writes of ${what} is not a list of field names`, 'list the fields it sets: writes: ["state", "cancel_reason"]');
   // An empty list would read as "sets nothing" here and as "not declared" in the manifest: refused.
   if (writes.length === 0) throw fail(`writes of ${what} is empty`, 'list the fields it sets, or leave writes out when it sets none of the records\' fields');
   const out = new Set<string>();
   for (const name of writes as unknown[]) {
-    if (typeof name !== "string" || !names.includes(name)) {
-      throw fail(`writes of ${what} names ${JSON.stringify(name)}, which is not a field of the model`, `use one of ${names.join(", ")}`);
+    if (typeof name !== "string" || (names !== undefined && !names.includes(name))) {
+      throw fail(`writes of ${what} names ${JSON.stringify(name)}, which is not a field of the model`, names === undefined ? "list field names" : `use one of ${names.join(", ")}`);
     }
     if (out.has(name)) throw fail(`writes of ${what} names ${name} twice`, "list each field once");
     out.add(name);
@@ -700,6 +730,9 @@ function sendsOf(what: string, module: string, sends: unknown, ai: unknown): str
   if (ai === "auto") throw new DefinitionError(`${what} sends mail and AI could run it without asking`, 'an action that sends mail reaches people outside the tenant: use ai "confirm" or "never"', CODES.sendMail);
   const out = new Set<string>();
   for (const entry of sends as unknown[]) {
+    if (module === "" && typeof entry === "string" && !entry.includes(":")) {
+      throw new DefinitionError(`sends of ${what} names the mail ${JSON.stringify(entry)}`, `name the mails of an extension's action by id: "<module>:${entry}"`, CODES.sendMail);
+    }
     const id = typeof entry === "string" && !entry.includes(":") ? `${module}:${entry}` : entry;
     if (typeof id !== "string" || !/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*:[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(id)) {
       throw new DefinitionError(`sends of ${what} names ${JSON.stringify(entry)}, which is not a mail id`, fix, CODES.sendMail);
@@ -743,4 +776,28 @@ function currencyOption(id: string, names: readonly string[], currency: unknown)
   };
   const symbol = keys.includes("symbol") ? field("symbol") : undefined;
   return { code: field("code"), decimals: field("decimals"), ...(symbol === undefined ? {} : { symbol }) };
+}
+
+// ── Action targets (decisions 4.5) ──
+
+/** A role of an action: `user` is this module's, except in an extension (`module` `""`), which names roles by id. */
+function actionRole(what: string, module: string, role: string): string {
+  if (module === "" && !role.includes(":")) throw fail(`${what} names the role ${JSON.stringify(role)}`, `name the roles of an extension's action by id: "<module>:${role}"`);
+  return roleId(module, role);
+}
+
+/** `target` of an action: one target, or a non-empty list of targets each once, the default first. */
+function targetsOf(what: string, target: unknown): Target[] {
+  const shape = 'write one target (target: "new") or a list, the default first (target: ["current", "pane"])';
+  const list: readonly unknown[] | undefined = typeof target === "string" ? [target] : Array.isArray(target) ? (target as readonly unknown[]) : undefined;
+  if (list === undefined) throw new DefinitionError(`target of ${what} is neither a target nor a list of targets`, shape, CODES.targetsSet);
+  if (list.length === 0) throw new DefinitionError(`target of ${what} is an empty list`, `${shape}, or leave target out for "current"`, CODES.targetsSet);
+  const out: Target[] = [];
+  for (const name of list) {
+    if (typeof name !== "string") throw new DefinitionError(`target of ${what} holds ${JSON.stringify(name) ?? typeof name}, which is not a target name`, shape, CODES.targetsSet);
+    if (!isTarget(name)) throw new DefinitionError(`target of ${what} names ${JSON.stringify(name)}, which is not a target`, `use one of ${TARGET_NAMES.join(", ")}`, CODES.targetName);
+    if (out.includes(name)) throw new DefinitionError(`target of ${what} names ${name} twice`, "name each target once, the default first", CODES.targetsSet);
+    out.push(name);
+  }
+  return out;
 }

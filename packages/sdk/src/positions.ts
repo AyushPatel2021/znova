@@ -174,3 +174,43 @@ export interface SourcePositions {
 
 /** No file, no position: a folder the parser did not read. */
 export const NO_POSITIONS: SourcePositions = { lines: new Map(), found: [] };
+
+// ── The compact form the parser answers (#921) ──
+
+/**
+ * One folder's source positions as the parser answers them: every key path once, as the index of its parent path
+ * (-1 for a path of one segment, and always an earlier entry) and its last segment, and each file's positions as
+ * `[path index, line, column]`. A key path repeats every segment of its parents, so the plain form took about 94
+ * bytes a position and stopped near 45,000 declared keys under the old fixed answer cap; this one takes one table
+ * entry per distinct key and a few numbers per position.
+ */
+export interface CompactPositions {
+  readonly paths: readonly (readonly [number, string])[];
+  readonly files: readonly (readonly [string, readonly (readonly [number, number, number])[]])[];
+}
+
+/** `files` (each file's positions, in file order) in the {@link CompactPositions} form: paths numbered as first met. */
+export function compactPositions(files: readonly (readonly [string, readonly Position[]])[]): CompactPositions {
+  const paths: [number, string][] = [];
+  // Each parent's children by segment, to their index (-1: the root).
+  const children = new Map<number, Map<string, number>>();
+  const indexOf = (path: readonly string[]): number => {
+    let at = -1;
+    for (const segment of path) {
+      let below = children.get(at);
+      if (below === undefined) {
+        below = new Map();
+        children.set(at, below);
+      }
+      let next = below.get(segment);
+      if (next === undefined) {
+        next = paths.length;
+        paths.push([at, segment]);
+        below.set(segment, next);
+      }
+      at = next;
+    }
+    return at;
+  };
+  return { paths, files: files.map(([name, positions]) => [name, positions.map((p): [number, number, number] => [indexOf(p.path), p.line, p.column])]) };
+}

@@ -13,8 +13,8 @@ import { test } from "node:test";
 import * as url from "node:url";
 
 import { DefinitionError } from "../src/errors.ts";
-import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_FILE_MS, CHECK_MB_MS, CHECK_MEMORY_MB, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, wholeSetting } from "../src/settings.ts";
-import { batchesOf, ceilingBytes, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, MEMORY_FIX, OUT_OF_MEMORY, PARSER_HEAP_SHARE, PARSER_MEMORY_BYTES, PARSER_MEMORY_PER_BYTE, PARSER_RESERVE_BYTES, parserHeapMb, parserMemory, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_FILE_MS, SHADOW_MB_MS, SHADOW_STDERR_BYTES, SHADOW_STDERR_HEAD_BYTES, sizeMs, sourceBytes, batchDeadlineMs, compilerSoftLimit, fileDeadlineMs, TIMER_MAX_MS, timerMs, treesDeadlineMs, utf8Length } from "../src/shadow.ts";
+import { CHECK_ANSWER_BYTES, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_FILE_MS, CHECK_MB_MS, CHECK_MEMORY_MB, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, wholeSetting } from "../src/settings.ts";
+import { batchesOf, ceilingBytes, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, MEMORY_FIX, OUT_OF_MEMORY, PARSER_HEAP_SHARE, PARSER_MEMORY_BYTES, PARSER_MEMORY_PER_BYTE, PARSER_RESERVE_BYTES, parserHeapMb, parserMemory, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_FILE_MS, SHADOW_MB_MS, SHADOW_STDERR_BYTES, SHADOW_STDERR_HEAD_BYTES, sizeMs, sourceBytes, batchDeadlineMs, compilerSoftLimit, fileDeadlineMs, TIMER_MAX_MS, timerMs, treesDeadlineMs, utf8Length, ANSWER_PER_BYTE, ANSWER_PER_FILE, answerBytes, ANSWER_CEILING_BYTES, BATCH_ANSWER_BYTES, folderAnswerBytes } from "../src/shadow.ts";
 import { build, MODULE_TS, REPO, withScratch, writeModule } from "./helpers.ts";
 
 const SDK = 'import { always, f, model, never, today } from "@znova/sdk";\n';
@@ -336,18 +336,23 @@ test("a parser failure on a batch names its folders", async () => {
 });
 
 test("the answer caps count bytes, not UTF-16 units: a non-ASCII answer one byte over is refused, one at the cap is read", async () => {
-  // The fixture pads its answer (or each folder's part of it) to the bytes each folder's one file names.
+  // The fixture pads its answer (or each folder's part of it) to the bytes each folder's one file names. A folder's
+  // cap is the base, 1 KiB for its file and 32 bytes per byte of its name and text (#921): every seven-digit text
+  // gives the same cap, so the cap itself can be the text.
   const sized = new URL("./fixtures/shadow/sized.ts", import.meta.url).pathname;
   const of = (bytes: number): Map<string, string> => new Map([["a.ts", String(bytes)]]);
-  const tooMuch = /ZN-M036: the check of today, always and never answered more than 4 MB/;
-  assert.equal((await readSources(of(SHADOW_OUTPUT_BYTES), { parser: sized })).found.size, 1);
-  await assert.rejects(() => readSources(of(SHADOW_OUTPUT_BYTES + 1), { parser: sized }), tooMuch);
-  // Two folders: the whole answer is under its 8 MB, so only one folder's own cap can refuse it.
-  const [atCap] = await readFolders([of(SHADOW_OUTPUT_BYTES), of(100)], { parser: sized });
+  const cap = answerBytes(of(1_000_000));
+  assert.equal(cap, SHADOW_OUTPUT_BYTES + ANSWER_PER_FILE + ANSWER_PER_BYTE * ("a.ts".length + 7));
+  assert.equal(answerBytes(of(cap)), cap);
+  const tooMuch = new RegExp(`ZN-M036: the check of today, always and never answered more than ${String(cap)} bytes \\(ZN_BUILD_CHECK_ANSWER_BYTES and its folders' share of their files and source\\)`);
+  assert.equal((await readSources(of(cap), { parser: sized })).found.size, 1);
+  await assert.rejects(() => readSources(of(cap + 1), { parser: sized }), tooMuch);
+  // Two folders: the whole answer is under the sum of their caps, so only one folder's own cap can refuse it.
+  const [atCap] = await readFolders([of(cap), of(100)], { parser: sized });
   assert.equal(atCap?.found.size, 1);
   await assert.rejects(
-    () => readFolders([of(SHADOW_OUTPUT_BYTES + 1), of(100)], { parser: sized }, ["first", "second"]),
-    /ZN-M036: the check of today, always and never of first answered more than 4 MB for one module folder/,
+    () => readFolders([of(cap + 1), of(100)], { parser: sized }, ["first", "second"]),
+    new RegExp(`ZN-M036: the check of today, always and never of first answered more than ${String(cap)} bytes for one module folder \\(ZN_BUILD_CHECK_ANSWER_BYTES and its share of its files and source\\)`),
   );
 });
 
@@ -978,5 +983,130 @@ test("UTF-8 bytes are counted without encoding, as TextEncoder writes them", () 
   for (const text of ["", "ab", "\u00e9", "\u0800", "\uffff", "\u{1f600}", "\ud800", "\udc00x", "a\ud83d", `${"x".repeat(100)}\u00e9\u{1f600}`]) {
     assert.equal(utf8Length(text), encoder.encode(text).length, JSON.stringify(text));
   }
+});
+
+// ── The answer bound (#921) ──
+
+test("the answer bound's base is ZN_BUILD_CHECK_ANSWER_BYTES, a setting with its range, and a low one refuses an answer over it, coded", async () => {
+  assert.equal(SHADOW_OUTPUT_BYTES, 4 * MIB);
+  assert.equal(ANSWER_PER_FILE, 1024);
+  assert.equal(ANSWER_PER_BYTE, 32);
+  assert.equal(wholeSetting(CHECK_ANSWER_BYTES, undefined, {}), 4 * MIB);
+  assert.equal(wholeSetting(CHECK_ANSWER_BYTES, undefined, { ZN_BUILD_CHECK_ANSWER_BYTES: "0" }), 0);
+  assert.equal(wholeSetting(CHECK_ANSWER_BYTES, undefined, { ZN_BUILD_CHECK_ANSWER_BYTES: String(1024 * MIB) }), 1024 * MIB);
+  assert.throws(() => wholeSetting(CHECK_ANSWER_BYTES, undefined, { ZN_BUILD_CHECK_ANSWER_BYTES: String(1024 * MIB + 1) }), /ZN-M122: ZN_BUILD_CHECK_ANSWER_BYTES is "1073741825"/);
+  // Names and texts count in UTF-8 bytes, each file once more.
+  assert.equal(answerBytes(new Map([["\u00e9.ts", "ab"], ["b.ts", ""]]), 10), 10 + 2 * 1024 + 32 * (5 + 2 + 4));
+  // At a base of 0, the cap is the folder's share alone: an answer at it is read, one byte more refused.
+  const sized = new URL("./fixtures/shadow/sized.ts", import.meta.url).pathname;
+  const of = (bytes: number): Map<string, string> => new Map([["a.ts", String(bytes)]]);
+  const cap = answerBytes(of(1000), 0);
+  assert.equal(cap, 1024 + 32 * (4 + 4));
+  assert.equal((await readSources(of(cap), { parser: sized, answerBytes: 0 })).found.size, 1);
+  const over = await readSources(of(cap + 1), { parser: sized, answerBytes: 0 }).then(
+    () => undefined,
+    (e: unknown) => e,
+  );
+  assert.ok(over instanceof DefinitionError, String(over));
+  assert.equal(over.code, "ZN-M036");
+  assert.match(over.message, new RegExp(`answered more than ${String(cap)} bytes \\(ZN_BUILD_CHECK_ANSWER_BYTES`));
+});
+
+test("the real parser's answer fits the folder's share alone: a build at a base of 0 passes, and the dist holds every position", async () => {
+  await withScratch(async (dir) => {
+    const fields = Array.from({ length: 30 }, (_, i) => `    field_${String(i)}: f.string("Field ${String(i)}").help("A text value").pii(false).max(200),`).join("\n");
+    const root = writeModule(join(dir, "m"), {
+      "module.ts": MODULE_TS("crm"),
+      "models/item.ts": `import { f, model } from "@znova/sdk";\n\nexport const Item = model("crm:item", {\n  label: "Item",\n  help: "A thing",\n  display: "field_0",\n\n  fields: {\n${fields}\n  },\n});\n`,
+    });
+    await build({ dir: root, checkAnswerBytes: 0 });
+    const { at } = JSON.parse(readFileSync(join(root, "dist/sources.json"), "utf8")) as { readonly at: Record<string, unknown> };
+    // Every field's position reached the dist, each under its own pointer.
+    assert.equal(Object.keys(at).filter((pointer) => /^\/models\/0\/fields\/[^/]+$/.test(pointer)).length, 30, Object.keys(at).join("\n"));
+  });
+});
+
+// ── The answer's ceiling and the batch cut by answer bounds (#921, the review of #944) ──
+
+test("batches are cut so their folders' answer bounds add up to at most 256 MiB, and a folder above it goes alone", () => {
+  assert.equal(BATCH_ANSWER_BYTES, 256 * MIB);
+  // From a listing: the base, 1 KB per file and 32 per byte of source and of file names.
+  assert.equal(folderAnswerBytes({ files: 2, bytes: 10, names: 5 }, 7), 7 + 2 * 1024 + 32 * 15);
+  assert.equal(folderAnswerBytes({ files: 2, bytes: 10 }, 7), 7 + 2 * 1024 + 32 * 10);
+  assert.equal(answerBytes(new Map([["\u00e9.ts", "ab"]])), folderAnswerBytes({ files: 1, bytes: 2, names: 5 }));
+  // About 100 MiB of bound each (3 MiB of source), and one of about 324 MiB (10 MiB): byte and folder bounds far off.
+  const sizes = [
+    { files: 1, bytes: 3 * MIB, names: 4 },
+    { files: 1, bytes: 3 * MIB, names: 4 },
+    { files: 1, bytes: 3 * MIB, names: 4 },
+    { files: 1, bytes: 10 * MIB, names: 4 },
+    { files: 1, bytes: 1, names: 4 },
+  ];
+  const batches = batchesOf(sizes, 1024 * MIB, 64);
+  assert.deepEqual(batches, [[0, 1], [2], [3], [4]]);
+  for (const batch of batches) {
+    const sum = batch.reduce((all, i) => all + folderAnswerBytes(sizes[i] ?? { files: 0, bytes: 0 }), 0);
+    assert.ok(batch.length === 1 || sum <= BATCH_ANSWER_BYTES, `${batch.join(",")}: ${String(sum)}`);
+  }
+  // Exactly at the sum it stays one batch; one byte of name more cuts it. A base of 0 counts the shares alone.
+  const half = (BATCH_ANSWER_BYTES - 2 * (SHADOW_OUTPUT_BYTES + 1024)) / 2 / 32;
+  assert.deepEqual(batchesOf([{ files: 1, bytes: half }, { files: 1, bytes: half }], 1024 * MIB, 64), [[0, 1]]);
+  assert.deepEqual(batchesOf([{ files: 1, bytes: half }, { files: 1, bytes: half, names: 1 }], 1024 * MIB, 64), [[0], [1]]);
+  assert.deepEqual(batchesOf([{ files: 1, bytes: half }, { files: 1, bytes: half, names: 1 }], 1024 * MIB, 64, 0), [[0, 1]]);
+});
+
+test("one answer is never past V8's longest string: past it, it is refused, coded, naming that ceiling", async () => {
+  // The runtime's own: 2^29 - 24 UTF-16 units on 64-bit, which a UTF-8 answer of as many bytes never passes decoded.
+  assert.equal(ANSWER_CEILING_BYTES, 2 ** 29 - 24);
+  const sized = new URL("./fixtures/shadow/sized.ts", import.meta.url).pathname;
+  const of = (bytes: number): Map<string, string> => new Map([["a.ts", String(bytes)]]);
+  // A lower ceiling through the test seam: at it the answer is read, one byte past it refused, whatever the bound.
+  assert.equal((await readSources(of(4000), { parser: sized, answerCeiling: 4000 })).found.size, 1);
+  const over = await readSources(of(4001), { parser: sized, answerCeiling: 4000 }).then(
+    () => undefined,
+    (e: unknown) => e,
+  );
+  assert.ok(over instanceof DefinitionError, String(over));
+  assert.equal(over.code, "ZN-M036");
+  assert.match(over.message, /answered more than 4000 bytes, the most one answer can be read in \(V8's longest string\)/);
+});
+
+test("out-of-memory words split across two pieces of one long stderr line are still read", async () => {
+  await withScratch(async (dir) => {
+    // A line longer than the stderr kept is taken in pieces as it comes; V8's words end it, split by a pause between
+    // two writes (were the writes joined, one piece holds them whole and the test still holds).
+    const split = join(dir, "split.mjs");
+    writeFileSync(split, `process.stderr.write("x".repeat(${String(SHADOW_STDERR_BYTES + 100)}) + " JavaScript heap out", () => setTimeout(() => process.stderr.write(" of memory\\n", () => process.exit(3)), 200));\n`);
+    const error = await findShadowedBuilders(new Map([["a.ts", "export {};\n"]]), { timeoutMs: FAR_MS, parser: split }).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    assert.ok(error instanceof DefinitionError, String(error));
+    assert.match(error.message, /failed \(exit code 3\) \(out of memory: /);
+    assert.equal(error.fix, MEMORY_FIX);
+  });
+});
+
+test("the path budget follows the answer's cap, its bound cut to the answer ceiling", async () => {
+  await withScratch(async (dir) => {
+    // A parser answering one 1000-deep chain with a position on every link: 500,500 segments to build, in an answer
+    // of about 20 KB. Under the folder's bound (over 4 MiB) the budget holds them; with the ceiling lowered to 30,000
+    // bytes, which the answer still fits, the budget is 10,000 and the same answer is refused, coded.
+    const deep = join(dir, "deep.mjs");
+    writeFileSync(
+      deep,
+      `const paths = Array.from({ length: 1000 }, (_, i) => [i - 1, ""]);\nconst list = Array.from({ length: 1000 }, (_, i) => [i, 1, 1]);\nprocess.stdout.write(JSON.stringify({ found: [["a.ts", null]], hints: [], more: 0, positions: { paths, files: [["a.ts", list]] } }));\n`,
+    );
+    const sources = new Map([["a.ts", "export {};\n"]]);
+    const read = await readSources(sources, { parser: deep });
+    assert.equal(read.positions.found[0]?.[1].length, 1000);
+    const refused = await readSources(sources, { parser: deep, answerCeiling: 30_000 }).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    assert.ok(refused instanceof DefinitionError, String(refused));
+    assert.equal(refused.code, "ZN-M036");
+    assert.match(refused.message, /more than 10000 segments/);
+  });
 });
 

@@ -44,7 +44,8 @@ pub struct Action {
     pub name: String,
     pub label: String,
     pub help: String,
-    /// Exported logic function; returns `{ ops, messages? }`.
+    /// Exported logic function; returns `{ ops, messages? }` (and, once the answer is built, `open?`;
+    /// decisions 4.5).
     pub function: String,
     /// What AI may do with the action. Required: there is no default (CLAUDE.md rule 10).
     pub ai: Ai,
@@ -75,6 +76,13 @@ pub struct Action {
     /// never empty (ZN-E304).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sends: Option<Vec<String>>,
+    /// Where a screen the action opens may appear (decisions 4.5): an ordered set of target names,
+    /// the first the default, the rest allowed and the fallback order. `None` when left out, which
+    /// means `["current"]`; present it is never empty and never repeats a name (`zn check` ZN-E565),
+    /// and each name is in `targets::TARGETS` (ZN-E564), so an empty list cannot be read as "every
+    /// target" and fail open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<String>>,
 }
 
 /// One argument of an action: a value of a field kind, never stored in a record. Secrets, files and
@@ -267,5 +275,31 @@ mod tests {
         let mut missing = principal;
         missing.as_object_mut().map(|o| o.remove("companies"));
         assert!(serde_json::from_value::<Principal>(missing).is_err());
+    }
+
+    /// `targets` (decisions 4.5) round-trips in its declared order, is left out when not declared,
+    /// and an explicit empty list stays an empty list, never read as left out (`zn check` refuses it).
+    #[test]
+    fn action_targets_round_trip_and_an_empty_list_stays_empty() {
+        let src = json!({"name": "open", "label": "Open", "help": "Opens the record",
+                         "function": "openIt", "ai": "auto", "records": "one",
+                         "targets": ["pane", "current"]});
+        let action: Action = serde_json::from_value(src.clone()).expect("valid action");
+        assert_eq!(
+            action.targets.as_deref(),
+            Some(&["pane".to_owned(), "current".to_owned()][..])
+        );
+        assert_eq!(serde_json::to_value(&action).expect("serializes"), src);
+        let mut plain = src.clone();
+        plain.as_object_mut().map(|o| o.remove("targets"));
+        let action: Action = serde_json::from_value(plain.clone()).expect("valid action");
+        assert_eq!(action.targets, None);
+        assert_eq!(serde_json::to_value(&action).expect("serializes"), plain);
+        let mut empty = src;
+        empty["targets"] = json!([]);
+        let action: Action =
+            serde_json::from_value(empty.clone()).expect("parses; the check refuses");
+        assert_eq!(action.targets, Some(Vec::new()));
+        assert_eq!(serde_json::to_value(&action).expect("serializes"), empty);
     }
 }

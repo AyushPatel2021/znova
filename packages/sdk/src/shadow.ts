@@ -19,7 +19,8 @@
 // build stops: within SHADOW_TIMEOUT_MS (`ZN_BUILD_CHECK_MS`), as soon as the child exits, and
 // when the answer is in. Its stderr is kept up to SHADOW_STDERR_BYTES for the error message, apart from
 // its stage marks (`STAGE_MARK`), of which the last names where a failed parser was; its answer is capped
-// at SHADOW_OUTPUT_BYTES. Each compiler request has its own deadline inside the parser
+// at SHADOW_OUTPUT_BYTES (`ZN_BUILD_CHECK_ANSWER_BYTES`) per folder plus each folder's share of its files and source
+// (`answerBytes`, #921). Each compiler request has its own deadline inside the parser
 // (`ZN_BUILD_CHECK_REQUEST_MS`; the batch's syntax trees, asked as one program of its sources, get it per folder;
 // both that request and the time bound get the batch's size allowance on top, `sizeMs`, from
 // `ZN_BUILD_CHECK_FILE_MS` and `ZN_BUILD_CHECK_MB_MS`): a compiler that stopped or did not answer in time ends the parser with
@@ -31,6 +32,7 @@
 // one batch of sources at a time. The parser also answers the source positions of each clean file's declarations
 // (`positions.ts`), checked here (`readPositions`) and handed to the build with the rest (`sources.ts`).
 
+import { constants } from "node:buffer";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
@@ -43,7 +45,7 @@ import { BUILD_BUG_FIX, type Code, CODES, DefinitionError } from "./errors.ts";
 import { NO_POSITIONS, type Position, type SourcePositions } from "./positions.ts";
 import { prlimitArgs, prlimitPath } from "./prlimit.ts";
 import type { PurityCode } from "./purity.ts";
-import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_FILE_MS, CHECK_MB_MS, CHECK_MEMORY_MB, CHECK_MS, CHECK_REQUEST_MS } from "./settings.ts";
+import { CHECK_ANSWER_BYTES, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_FILE_MS, CHECK_MB_MS, CHECK_MEMORY_MB, CHECK_MS, CHECK_REQUEST_MS } from "./settings.ts";
 
 /**
  * Most time the parser may take over one module folder (it is capped at 32 MB by `copy.ts`); a batch of
@@ -97,10 +99,43 @@ export const SHADOW_CLOSE_MS = 2_000;
  * first) and the rest from its end (V8 and Go print why they died last); what lies between is dropped and counted.
  */
 export const SHADOW_STDERR_BYTES = 16 * 1024;
+/** How much of the end of one piece of a long stderr line is read again with the next ({@link OUT_OF_MEMORY} words are shorter). */
+const STDERR_CARRY = 64;
 /** How much of the start of the parser's stderr is kept, out of SHADOW_STDERR_BYTES. */
 export const SHADOW_STDERR_HEAD_BYTES = 4 * 1024;
-/** Most the parser may answer on stdout per module folder (a batch: per folder in it, and each folder's answer on its own); more stops it. */
-export const SHADOW_OUTPUT_BYTES = 4 * 1024 * 1024;
+/**
+ * The base of what the parser may answer on stdout per module folder (a batch: per folder in it, and each folder's
+ * answer on its own), to which each folder's share of its files and source is added ({@link answerBytes}, #921):
+ * more stops it. The default of `ZN_BUILD_CHECK_ANSWER_BYTES` (`settings.ts`, 4 MiB, 0 to 1 GiB).
+ */
+export const SHADOW_OUTPUT_BYTES = CHECK_ANSWER_BYTES.fallback;
+/**
+ * What each file of a folder adds to its answer bound: its entry in the findings (a finding's texts are at most a
+ * few hundred bytes) and its entries in the hints and positions, apart from what its name and source add.
+ */
+export const ANSWER_PER_FILE = 1024;
+/**
+ * What each byte of a folder's source text and of its file names adds to its answer bound (#921). Every position is
+ * a key token of at least one byte and a separator; in the compact form (`positions.ts` `CompactPositions`) it takes
+ * one path entry and three numbers, about 30 bytes for the densest keys of a 32 MB file (12 a source byte), and a
+ * name is sent at most three times, escaped at most six times as long (18 a byte). So the bound grows with what
+ * produced the answer, up to {@link ANSWER_CEILING_BYTES}, the most one answer can be read in.
+ */
+export const ANSWER_PER_BYTE = 32;
+/**
+ * The most one parser answer may be, whatever its folders' bounds: V8's longest string (`node:buffer`
+ * `constants.MAX_STRING_LENGTH`, 2^29 - 24 UTF-16 units on 64-bit), since the parent decodes the answer into one
+ * string before it parses it, and UTF-8 bytes decode to at most as many units. A longer answer is refused (ZN-M036)
+ * with a message that names this ceiling; the 500-model module of 63,000 declared keys answers about 2 MB.
+ */
+export const ANSWER_CEILING_BYTES = constants.MAX_STRING_LENGTH;
+/**
+ * The most the answer bounds of one batch's folders may add up to ({@link folderAnswerBytes}, 256 MiB, half of
+ * {@link ANSWER_CEILING_BYTES}): batches are cut to it ({@link batchesOf}), so a batch's answer is never refused for
+ * the folders it was put with, and the parent's bytes and their decoded text stay well inside V8's longest string.
+ * A folder whose own bound is above it goes alone.
+ */
+export const BATCH_ANSWER_BYTES = 256 * 1024 * 1024;
 /**
  * Most source bytes one parser process reads for a batch of module folders (rule 18): a build of many
  * folders sends them in batches of at most this many bytes and `SHADOW_BATCH_FOLDERS` folders, so the
@@ -211,12 +246,12 @@ function parserFailed(why: string, stderr: string, where = "", stage?: string, f
  * file that is clean. One parser process reads
  * them all. `bounds` is for tests: a shorter timeout and another parser script.
  *
- * @throws {DefinitionError} ZN-M036 when the parser fails, answers more than SHADOW_OUTPUT_BYTES, or
+ * @throws {DefinitionError} ZN-M036 when the parser fails, answers more than {@link answerBytes}, or
  * does not answer within SHADOW_TIMEOUT_MS.
  */
 export async function findShadowedBuilders(
   sources: ReadonlyMap<string, string>,
-  bounds: { readonly timeoutMs?: number; readonly requestMs?: number; readonly fileMs?: number; readonly mbMs?: number; readonly memoryMb?: number; readonly parser?: string; readonly compiler?: string } = {},
+  bounds: { readonly timeoutMs?: number; readonly requestMs?: number; readonly fileMs?: number; readonly mbMs?: number; readonly answerBytes?: number; readonly memoryMb?: number; readonly parser?: string; readonly compiler?: string } = {},
 ): Promise<Map<string, Shadow | undefined>> {
   return (await readSources(sources, bounds)).found;
 }
@@ -229,10 +264,11 @@ export interface Read {
 }
 
 /** {@link findShadowedBuilders}, with the arithmetic hints of the same parse. */
-export async function readSources(sources: ReadonlyMap<string, string>, bounds: { readonly timeoutMs?: number; readonly requestMs?: number; readonly fileMs?: number; readonly mbMs?: number; readonly memoryMb?: number; readonly parser?: string; readonly compiler?: string } = {}): Promise<Read> {
+export async function readSources(sources: ReadonlyMap<string, string>, bounds: { readonly timeoutMs?: number; readonly requestMs?: number; readonly fileMs?: number; readonly mbMs?: number; readonly answerBytes?: number; readonly answerCeiling?: number; readonly memoryMb?: number; readonly parser?: string; readonly compiler?: string } = {}): Promise<Read> {
   if (sources.size === 0) return { found: new Map(), hints: { hints: [], more: 0 }, positions: NO_POSITIONS };
-  const { parsed, stderr } = await ask({ files: [...sources] }, bounds, { folders: 1, files: sources.size, bytes: sourceBytes([sources]) });
-  return readAnswer(parsed, sources, stderr);
+  const answer = answerBytes(sources, bounds.answerBytes);
+  const { parsed, stderr } = await ask({ files: [...sources] }, bounds, { folders: 1, files: sources.size, bytes: sourceBytes([sources]), answer });
+  return readAnswer(parsed, sources, stderr, Math.min(answer, bounds.answerCeiling ?? ANSWER_CEILING_BYTES));
 }
 
 /** What {@link ask} may be given: the bounds of one batch and its test seams. */
@@ -248,6 +284,8 @@ interface AskBounds {
   readonly parser?: string;
   /** A test seam: another program the parser starts in place of the TypeScript compiler. */
   readonly compiler?: string;
+  /** A test seam: a lower ceiling than {@link ANSWER_CEILING_BYTES}, which takes 512 MiB of answer to reach. */
+  readonly answerCeiling?: number;
   readonly signal?: AbortSignal;
   readonly compileCache?: string;
 }
@@ -257,6 +295,8 @@ interface BatchSize {
   readonly folders: number;
   readonly files: number;
   readonly bytes: number;
+  /** The most it may answer: the {@link answerBytes} of its folders, summed. */
+  readonly answer: number;
 }
 
 /**
@@ -295,7 +335,7 @@ async function ask(request: object, bounds: AskBounds, size: BatchSize, where = 
 async function askOnce(
   request: object,
   bounds: AskBounds,
-  { folders, files, bytes }: BatchSize,
+  { folders, files, bytes, answer }: BatchSize,
   memory: number,
   where: string,
   tries: number,
@@ -305,7 +345,8 @@ async function askOnce(
   const allowance = sizeMs(files, bytes, bounds.fileMs ?? SHADOW_FILE_MS, bounds.mbMs ?? SHADOW_MB_MS);
   const timeoutMs = batchDeadlineMs(bounds.timeoutMs ?? SHADOW_TIMEOUT_MS, folders, allowance);
   const requestMs = bounds.requestMs ?? SHADOW_REQUEST_MS;
-  const outputBytes = SHADOW_OUTPUT_BYTES * folders;
+  // Never past what one answer can be read in (V8's longest string), whatever the folders' bounds.
+  const outputBytes = Math.min(answer, bounds.answerCeiling ?? ANSWER_CEILING_BYTES);
   // The compiler's threads are capped (COMPILER_THREADS): the parser hands its environment to the
   // compiler it starts, and so is its Go heap's soft limit (`GOMEMLIMIT`, COMPILER_MEMORY_SHARE of the memory
   // limit), so its collector works harder before the data limit stops it. The compile cache (`compile-cache.ts`),
@@ -377,7 +418,13 @@ async function askOnce(
         failed(`did not finish within ${String(timeoutMs / 1000)} s (ZN_BUILD_CHECK_MS, ZN_BUILD_CHECK_FILE_MS and ZN_BUILD_CHECK_MB_MS)`);
       }, timeoutMs);
       const ended = (code: number | null, signal: string | null): void => {
-        if (overflow) return failed(`answered more than ${String(outputBytes / 1024 / 1024)} MB`);
+        if (overflow) {
+          return failed(
+            outputBytes < answer
+              ? `answered more than ${String(outputBytes)} bytes, the most one answer can be read in (V8's longest string)`
+              : `answered more than ${String(outputBytes)} bytes (ZN_BUILD_CHECK_ANSWER_BYTES and its folders' share of their files and source)`,
+          );
+        }
         if (code === COMPILER_STALLED) return failed(`stopped: its TypeScript compiler stopped or did not answer in time${again}`, true);
         if (code !== 0) return failed(`failed (${signal ?? `exit code ${String(code)}`})`);
         // A parser that failed is named by its exit; one that exited cleanly without its whole request answered nothing.
@@ -413,14 +460,20 @@ async function askOnce(
   }
 }
 
-/** One folder's answer: a finding (or none) for each of `sources`, and the hints of the clean files; `where` names the folder in a batch. */
-function readAnswer(raw: unknown, sources: ReadonlyMap<string, string>, stderr: string, where = ""): Read {
+/**
+ * One folder's answer: a finding (or none) for each of `sources`, and the hints of the clean files; `where` names the
+ * folder in a batch. `cap` is the most its answer could be, its bound cut to the answer ceiling, which bounds the key
+ * paths its positions may build ({@link pathBudget}): never more segments than a plain-form answer within that cap
+ * could have held. Not the answer's own length: the compact form is shorter than the plain one by the depth of its
+ * shared paths, so a third of it would refuse a sound answer of deeply nested keys.
+ */
+function readAnswer(raw: unknown, sources: ReadonlyMap<string, string>, stderr: string, cap: number, where = ""): Read {
   const parsed = (typeof raw === "object" && raw !== null ? raw : {}) as { readonly found?: unknown; readonly hints?: unknown; readonly more?: unknown; readonly positions?: unknown };
   if (!Array.isArray(parsed.found)) throw parserFailed("answered without findings", stderr, where);
   const found = new Map<string, Shadow | undefined>();
   for (const entry of parsed.found as readonly (readonly [string, Shadow | null])[]) found.set(entry[0], entry[1] ?? undefined);
   for (const name of sources.keys()) if (!found.has(name)) throw parserFailed(`did not read ${name}`, stderr, where);
-  return { found, hints: hintsOf(parsed.hints, parsed.more, found), positions: readPositions(parsed.positions, sources, found, stderr, where) };
+  return { found, hints: hintsOf(parsed.hints, parsed.more, found), positions: readPositions(parsed.positions, sources, found, stderr, where, pathBudget(cap)) };
 }
 
 /** What the check settled about the files of a module folder, for the sandbox (`hooks.ts`). */
@@ -448,7 +501,7 @@ export interface ModuleFiles extends CheckedFiles {
  * An unreadable file the definitions never load (a logic file, which the bundle reads and reports itself,
  * or a disabled one) fails nothing. `bounds` is for tests, as in {@link readSources}.
  */
-export async function checkModuleFiles(dir: string, bounds: { readonly timeoutMs?: number; readonly requestMs?: number; readonly fileMs?: number; readonly mbMs?: number; readonly memoryMb?: number; readonly parser?: string } = {}): Promise<ModuleFiles> {
+export async function checkModuleFiles(dir: string, bounds: { readonly timeoutMs?: number; readonly requestMs?: number; readonly fileMs?: number; readonly mbMs?: number; readonly answerBytes?: number; readonly memoryMb?: number; readonly parser?: string } = {}): Promise<ModuleFiles> {
   const [files] = await checkFolders([dir], bounds);
   if (files === undefined) throw parserFailed(`gave no result for ${dir}`, "");
   return files;
@@ -489,6 +542,8 @@ export interface FolderBounds {
   readonly fileMs?: number;
   /** The time each MB of source adds to the same two; default `SHADOW_MB_MS` (zn-build: `ZN_BUILD_CHECK_MB_MS`). */
   readonly mbMs?: number;
+  /** The base of each folder's answer bound; default `SHADOW_OUTPUT_BYTES` (zn-build: `ZN_BUILD_CHECK_ANSWER_BYTES`). */
+  readonly answerBytes?: number;
   /** The memory one parser and its compiler may use, each (MiB); default `ZN_BUILD_CHECK_MEMORY_MB`'s. */
   readonly memoryMb?: number;
   readonly parser?: string;
@@ -508,6 +563,8 @@ export interface FolderBounds {
 export interface FolderSize {
   readonly files: number;
   readonly bytes: number;
+  /** The UTF-8 bytes of its file names, which its answer bound counts too ({@link folderAnswerBytes}). */
+  readonly names?: number;
 }
 
 /**
@@ -542,43 +599,51 @@ async function readBatches(
 ): Promise<void> {
   const many = sizes.length > 1;
   const maxBytes = Math.min(bounds.batchBytes ?? SHADOW_BATCH_BYTES, ceilingBytes(bounds.memoryMb));
-  for (const batch of batchesOf(sizes, maxBytes, bounds.batchFolders ?? SHADOW_BATCH_FOLDERS)) {
+  for (const batch of batchesOf(sizes, maxBytes, bounds.batchFolders ?? SHADOW_BATCH_FOLDERS, bounds.answerBytes)) {
     const sources = batch.map((i) => load(i));
     const where = many ? ` of ${batch.map((i) => shown[i] ?? "").join(", ")}` : "";
     if (sources.every((files) => files.size === 0)) {
       for (const i of batch) done(i, { found: new Map(), hints: { hints: [], more: 0 }, positions: NO_POSITIONS });
       continue;
     }
-    const size = { folders: batch.length, files: batch.reduce((count, i) => count + (sizes[i]?.files ?? 0), 0), bytes: sourceBytes(sources) };
+    const caps = sources.map((files) => answerBytes(files, bounds.answerBytes));
+    const size = { folders: batch.length, files: batch.reduce((count, i) => count + (sizes[i]?.files ?? 0), 0), bytes: sourceBytes(sources), answer: caps.reduce((all, cap) => all + cap, 0) };
     const { parsed, stderr } = await ask({ groups: sources.map((files) => [...files]) }, bounds, size, where);
     const groups = typeof parsed === "object" && parsed !== null ? (parsed as { readonly groups?: unknown }).groups : undefined;
     if (!Array.isArray(groups) || groups.length !== batch.length) throw parserFailed("answered without one result per module folder", stderr, where);
     batch.forEach((index, at) => {
       const group: unknown = (groups as readonly unknown[])[at];
       const named = many ? ` of ${shown[index] ?? ""}` : "";
-      if (new TextEncoder().encode(JSON.stringify(group)).length > SHADOW_OUTPUT_BYTES) throw parserFailed(`answered more than ${SHADOW_OUTPUT_BYTES / 1024 / 1024} MB for one module folder`, stderr, named);
-      done(index, readAnswer(group, sources[at] ?? new Map(), stderr, named));
+      const cap = caps[at] ?? 0;
+      if (utf8Length(JSON.stringify(group)) > cap) throw parserFailed(`answered more than ${String(cap)} bytes for one module folder (ZN_BUILD_CHECK_ANSWER_BYTES and its share of its files and source)`, stderr, named);
+      done(index, readAnswer(group, sources[at] ?? new Map(), stderr, Math.min(cap, ANSWER_CEILING_BYTES), named));
     });
   }
 }
 
 /**
- * The indexes of the folders with files, in order, cut into batches of at most `maxFolders` folders and
- * `maxBytes` source bytes; a folder over `maxBytes` alone is a batch of its own.
+ * The indexes of the folders with files, in order, cut into batches of at most `maxFolders` folders, `maxBytes`
+ * source bytes and {@link BATCH_ANSWER_BYTES} of answer bounds ({@link folderAnswerBytes} over `answerBase`); a folder
+ * over `maxBytes` or over that sum alone is a batch of its own.
  */
-export function batchesOf(sizes: readonly FolderSize[], maxBytes: number, maxFolders: number): number[][] {
+export function batchesOf(sizes: readonly FolderSize[], maxBytes: number, maxFolders: number, answerBase: number = SHADOW_OUTPUT_BYTES): number[][] {
   const batches: number[][] = [];
   let current: number[] = [];
   let bytes = 0;
-  sizes.forEach(({ files, bytes: size }, i) => {
+  let answer = 0;
+  sizes.forEach((folder, i) => {
+    const { files, bytes: size } = folder;
     if (files === 0) return;
-    if (current.length > 0 && (current.length >= maxFolders || bytes + size > maxBytes)) {
+    const bound = folderAnswerBytes(folder, answerBase);
+    if (current.length > 0 && (current.length >= maxFolders || bytes + size > maxBytes || answer + bound > BATCH_ANSWER_BYTES)) {
       batches.push(current);
       current = [];
       bytes = 0;
+      answer = 0;
     }
     current.push(i);
     bytes += size;
+    answer += bound;
   });
   if (current.length > 0) batches.push(current);
   return batches;
@@ -596,7 +661,7 @@ export async function checkFolders(dirs: readonly string[], bounds: FolderBounds
   const results: (ModuleFiles | undefined)[] = dirs.map(() => undefined);
   const loaded = new Map<number, Loaded>();
   await readBatches(
-    listed.map(({ files, bytes }) => ({ files: files.length, bytes })),
+    listed.map(({ files, bytes, names }) => ({ files: files.length, bytes, names })),
     (i) => {
       const files = loadFolder(dirs[i] ?? "", listed[i]?.files ?? []);
       loaded.set(i, files);
@@ -631,9 +696,10 @@ interface Loaded {
 }
 
 /** Every `.ts` file but tests of `dir`, by name in walk order, with their total size in bytes; nothing is read. */
-function listFolder(dir: string): { readonly files: string[]; readonly bytes: number } {
+function listFolder(dir: string): { readonly files: string[]; readonly bytes: number; readonly names: number } {
   const files: string[] = [];
   let bytes = 0;
+  let names = 0;
   const walk = (at: string): void => {
     for (const entry of readdirSync(join(dir, at)).sort()) {
       const name = at === "" ? entry : `${at}/${entry}`;
@@ -643,11 +709,12 @@ function listFolder(dir: string): { readonly files: string[]; readonly bytes: nu
       } else if (stat.isFile() && entry.endsWith(".ts") && !entry.endsWith(".test.ts")) {
         files.push(name);
         bytes += stat.size;
+        names += utf8Length(name);
       }
     }
   };
   walk("");
-  return { files, bytes };
+  return { files, bytes, names };
 }
 
 /** The listed `files` of `dir`: each one's text and the SHA-256 of its exact bytes, or why it is not UTF-8. */
@@ -694,6 +761,8 @@ class StderrReader {
   #tail = "";
   #dropped = 0;
   #line = "";
+  /** The end of the last piece of a line too long to wait for, so words split across two pieces are still read. */
+  #carry = "";
 
   add(chunk: string): void {
     this.#line += chunk;
@@ -719,7 +788,8 @@ class StderrReader {
       this.stage = line.slice(STAGE_MARK.length).trimEnd();
       return;
     }
-    if (!this.outOfMemory && OUT_OF_MEMORY.test(line)) this.outOfMemory = true;
+    if (!this.outOfMemory && OUT_OF_MEMORY.test(this.#carry + line)) this.outOfMemory = true;
+    this.#carry = line.endsWith("\n") ? "" : line.slice(-STDERR_CARRY);
     const room = SHADOW_STDERR_HEAD_BYTES - this.#head.length;
     this.#head += line.slice(0, Math.max(0, room));
     this.#tail += line.slice(Math.max(0, room));
@@ -768,22 +838,27 @@ export function sourceBytes(folders: readonly ReadonlyMap<string, string>[]): nu
 // ── Source positions (C1, `positions.ts`) ──
 
 /**
- * The parser's `positions` for one folder, checked entry by entry: each entry `[name, positions]` names a file it
- * was sent and read clean, once; each position has a key path of strings (at least one) and a line and column
- * that are positive safe integers. The parser is our own process, so a malformed answer is a bug of ours and
- * fails the build (ZN-M036, with {@link BUILD_BUG_FIX}), never a silently shorter `dist/sources.json`; an answer
- * without `positions` (an older parser, a test's stand-in) has none. Each file sent gets the length of each of its
- * lines, counted from the text sent with the line breaks TypeScript counts ({@link lineLengths}).
+ * The parser's `positions` for one folder, in their compact form (`positions.ts` `CompactPositions`, #921), checked
+ * entry by entry: each path entry is `[parent, segment]`, its parent -1 or an earlier entry and its segment a string;
+ * each file entry `[name, positions]` names a file it was sent and read clean, once; each position is
+ * `[path, line, column]`, its path an entry of the table and its line and column positive safe integers. The parser
+ * is our own process, so a malformed answer is a bug of ours and fails the build (ZN-M036, with
+ * {@link BUILD_BUG_FIX}), never a silently shorter `dist/sources.json`; an answer without `positions` (an older
+ * parser, a test's stand-in) has none. Positions of one path share its one array. Each file sent gets the length of
+ * each of its lines, counted from the text sent with the line breaks TypeScript counts ({@link lineLengths}).
  */
-export function readPositions(raw: unknown, sources: ReadonlyMap<string, string>, found: ReadonlyMap<string, Shadow | undefined>, stderr = "", where = ""): SourcePositions {
+export function readPositions(raw: unknown, sources: ReadonlyMap<string, string>, found: ReadonlyMap<string, Shadow | undefined>, stderr = "", where = "", budget = pathBudget(answerBytes(sources))): SourcePositions {
   const lines = new Map<string, readonly number[]>();
   for (const [name, text] of sources) lines.set(name, lineLengths(text));
   if (raw === undefined) return { lines, found: [] };
   const bad = (why: string): DefinitionError => parserFailed(`answered malformed source positions (${why})`, stderr, where, undefined, BUILD_BUG_FIX);
-  if (!Array.isArray(raw)) throw bad("not a list");
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw bad("not a table of paths and files");
+  const { paths: rawPaths, files: rawFiles } = raw as { readonly paths?: unknown; readonly files?: unknown };
+  if (!Array.isArray(rawPaths) || !Array.isArray(rawFiles)) throw bad("not a table of paths and files");
+  const pathOf = readPaths(rawPaths as readonly unknown[], budget, bad);
   const files: (readonly [string, readonly Position[]])[] = [];
   const seen = new Set<string>();
-  for (const entry of raw as readonly unknown[]) {
+  for (const entry of rawFiles as readonly unknown[]) {
     if (!Array.isArray(entry) || entry.length !== 2) throw bad("an entry is not [file, positions]");
     const [file, list] = entry as readonly unknown[];
     if (typeof file !== "string" || !sources.has(file)) throw bad(`${JSON.stringify(file)} is not a file it was sent`);
@@ -793,7 +868,7 @@ export function readPositions(raw: unknown, sources: ReadonlyMap<string, string>
     if (!Array.isArray(list)) throw bad(`the positions of ${file} are not a list`);
     const positions: Position[] = [];
     for (const item of list as readonly unknown[]) {
-      const position = positionOf(item);
+      const position = positionOf(item, pathOf);
       if (position === undefined) throw bad(`a position of ${file} is malformed`);
       positions.push(position);
     }
@@ -802,13 +877,64 @@ export function readPositions(raw: unknown, sources: ReadonlyMap<string, string>
   return { lines, found: files };
 }
 
-/** `raw` as a position, or `undefined` when it is not one. */
-function positionOf(raw: unknown): Position | undefined {
-  if (typeof raw !== "object" || raw === null) return undefined;
-  const { path, line, column } = raw as { readonly path?: unknown; readonly line?: unknown; readonly column?: unknown };
+/**
+ * The path table of a compact answer, checked entry by entry (an earlier parent or none, a text segment, no deeper than
+ * {@link MAX_SHADOW_DEPTH}, the parser's own walk, and never the same parent and segment twice), as a function from an
+ * index to its whole key path, or `undefined` past the table. A path is built only when a position names it, and once:
+ * its segments count against `budget` ({@link pathBudget}), so a table of long chains cannot make the parent build more
+ * than the plain form of the same answer would have held (#921).
+ */
+function readPaths(raw: readonly unknown[], budget: number, bad: (why: string) => DefinitionError): (index: unknown) => readonly string[] | undefined {
+  const parents: number[] = [];
+  const segments: string[] = [];
+  const depths: number[] = [];
+  const children = new Map<number, Set<string>>();
+  for (const entry of raw) {
+    const index = parents.length;
+    if (!Array.isArray(entry) || entry.length !== 2) throw bad(`path ${String(index)} is not [parent, segment]`);
+    const [parent, segment] = entry as readonly unknown[];
+    if (typeof parent !== "number" || !Number.isSafeInteger(parent) || parent < -1 || parent >= index || typeof segment !== "string") {
+      throw bad(`path ${String(index)} has no earlier parent or no text`);
+    }
+    const depth = parent === -1 ? 1 : (depths[parent] ?? 0) + 1;
+    if (depth > MAX_SHADOW_DEPTH) throw bad(`path ${String(index)} is deeper than ${String(MAX_SHADOW_DEPTH)}`);
+    let siblings = children.get(parent);
+    if (siblings === undefined) {
+      siblings = new Set();
+      children.set(parent, siblings);
+    }
+    if (siblings.has(segment)) throw bad(`path ${String(index)} repeats an earlier one`);
+    siblings.add(segment);
+    parents.push(parent);
+    segments.push(segment);
+    depths.push(depth);
+  }
+  const built = new Map<number, readonly string[]>();
+  let left = budget;
+  return (index) => {
+    if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0 || index >= parents.length) return undefined;
+    const known = built.get(index);
+    if (known !== undefined) return known;
+    const depth = depths[index] ?? 0;
+    left -= depth;
+    if (left < 0) throw bad(`its key paths take more than ${String(budget)} segments, past what its answer bound holds`);
+    const path: string[] = [];
+    path.length = depth;
+    for (let at = index, k = depth - 1; at !== -1 && k >= 0; at = parents[at] ?? -1, k -= 1) path[k] = segments[at] ?? "";
+    built.set(index, path);
+    return path;
+  };
+}
+
+/** `raw` (`[path, line, column]`) as a position, its path from `pathOf`, or `undefined` when it is not one. */
+function positionOf(raw: unknown, pathOf: (index: unknown) => readonly string[] | undefined): Position | undefined {
+  if (!Array.isArray(raw) || raw.length !== 3) return undefined;
+  const [index, line, column] = raw as readonly unknown[];
   const positive = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
-  if (!Array.isArray(path) || path.length === 0 || !path.every((segment) => typeof segment === "string") || !positive(line) || !positive(column)) return undefined;
-  return { path: [...(path as readonly string[])], line, column };
+  if (!positive(line) || !positive(column)) return undefined;
+  const path = pathOf(index);
+  if (path === undefined) return undefined;
+  return { path, line, column };
 }
 
 /**
@@ -849,6 +975,41 @@ export function compilerSoftLimit(memory: number): number {
  */
 export function sizeMs(files: number, bytes: number, fileMs: number = SHADOW_FILE_MS, mbMs: number = SHADOW_MB_MS): number {
   return fileMs * files + Math.ceil((mbMs * bytes) / (1024 * 1024));
+}
+
+// ── The answer bound (#921) ──
+
+/**
+ * The most the parser may answer for one module folder of `sources` (file name to text): `base`
+ * (`ZN_BUILD_CHECK_ANSWER_BYTES`), {@link ANSWER_PER_FILE} per file and {@link ANSWER_PER_BYTE} per UTF-8 byte of
+ * its file names and texts. It was a fixed 4 MiB, which source positions filled near 45,000 declared keys (#921).
+ */
+export function answerBytes(sources: ReadonlyMap<string, string>, base: number = SHADOW_OUTPUT_BYTES): number {
+  let bytes = 0;
+  let names = 0;
+  for (const [name, text] of sources) {
+    names += utf8Length(name);
+    bytes += utf8Length(text);
+  }
+  return folderAnswerBytes({ files: sources.size, bytes, names }, base);
+}
+
+/**
+ * The answer bound of a folder of `files` files, `bytes` of source and `names` bytes of file names: `base`,
+ * {@link ANSWER_PER_FILE} per file and {@link ANSWER_PER_BYTE} per byte of both. From a listing it is an upper bound
+ * of {@link answerBytes} of what is read (a byte order mark is dropped, an unreadable file is not sent).
+ */
+export function folderAnswerBytes({ files, bytes, names = 0 }: FolderSize, base: number = SHADOW_OUTPUT_BYTES): number {
+  return base + ANSWER_PER_FILE * files + ANSWER_PER_BYTE * (bytes + names);
+}
+
+/**
+ * The most key path segments the parent builds from one folder's compact positions, under an answer cap of `cap`
+ * bytes (its bound, cut to {@link ANSWER_CEILING_BYTES}): a third of it, since in the plain form each segment took at
+ * least three bytes (its quotes and a comma). At the ceiling, about 179 million segments.
+ */
+export function pathBudget(cap: number): number {
+  return Math.floor(cap / 3);
 }
 
 // ── Deadlines within Node's timers (#930) ──

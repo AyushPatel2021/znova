@@ -48,8 +48,9 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
         }
         for action in &model.actions {
             if let Some(when) = &action.when {
+                // Compiled as its declaring module wrote it, as the host compiles it.
                 let at = format!("{}/when", action.origin.pointer);
-                compile(reg, &ctx, model, when, module, &at, findings);
+                compile(reg, &ctx, model, when, &action.origin.module, &at, findings);
             }
         }
         if let Some(filter) = &model.capabilities.immutable_when {
