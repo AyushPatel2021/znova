@@ -19,7 +19,7 @@ import * as decimal from "../src/decimal.ts";
 import * as records from "../src/records.ts";
 import type { FormulaMoney } from "../src/records.ts";
 import { defineModule, MAX_LANGUAGE_TAG } from "../src/module.ts";
-import { build, MODEL_TS, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
+import { build, buildMany, MODEL_TS, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
 // The record is typed `any` on purpose: these lambdas are about the recorded form, not the typed API.
 type O = any;
@@ -249,4 +249,95 @@ test("the bundle's evaluator cuts to the record's own decimals, also inside a su
   const currency = { length: 1, offsets: Uint32Array.from([0, 1]), cols: { id: BigInt64Array.from([7n]), decimals: BigInt64Array.from([1n]) }, valid: {} };
   const batch = { length: 1, cols: { id: BigInt64Array.from([1n]), q: ["1.25"], currency }, valid: {} } as unknown as Batch;
   assert.deepEqual(records.formula(cut, "total", { k: "money" }, shape, batch, decimal, money), { cols: { total: ["1.3"] } });
+});
+
+// ── A sum of money in more than one currency (decisions 7.20 part 5 "Mixing, at run time") | #996 ──
+
+/** A module `crm` whose lines hold money and a decimal, and whose order has `fields` computed by `computes`. */
+const TOTALS = (fields: string, computes: string, line = "crm:line"): Record<string, string> => ({
+  "module.ts": MODULE_TS("crm", line === "crm:line" ? [] : ["stock"]),
+  ...(line === "crm:line" ? { "models/currency.ts": CURRENCY("crm:currency"), "models/line.ts": LINE("crm:line", "crm:currency") } : {}),
+  "models/order.ts": `import { f, model } from "@znova/sdk";
+export const O = model("crm:order", {
+  label: "Order",
+  help: "Something sold",
+  fields: {
+    currency: f.ref(${JSON.stringify(line === "crm:line" ? "crm:currency" : "stock:currency")}, "Currency").help("Currency of the amounts").required(),
+    lines: f.refMany(${JSON.stringify(line)}, "Lines").help("What is sold"),
+    ${fields}
+  },
+  computes: { ${computes} },
+});
+`,
+});
+const LINE = (id: string, currency: string): string => `import { f, model } from "@znova/sdk";
+export const L = model(${JSON.stringify(id)}, {
+  label: "Line",
+  help: "One thing sold",
+  fields: {
+    money_in: f.ref(${JSON.stringify(currency)}, "Currency").help("Currency of the amount").required(),
+    amount: f.money("Amount").help("What it costs").currency("money_in"),
+    weight: f.decimal("Weight", 10, 3).help("What it weighs"),
+  },
+});
+`;
+const MONEY_TOTAL = 'total: f.money("Total").help("The sum").computed(),';
+const DECIMAL_TOTAL = 'total: f.decimal("Total", 14, 2).help("The sum").computed(),';
+
+/** The `depends` of `crm:order.total`, and its formula's glue line with each `__znS[i]` written out from the glue's data. */
+function totalOf(root: string, manifest: ManifestJson): { readonly depends: readonly string[] | undefined; readonly line: string } {
+  const depends = manifest.models?.find((m) => m.id === "crm:order")?.fields.find((x) => x.name === "total")?.compute?.depends;
+  const logic = readFileSync(join(root, "dist", "logic.js"), "utf8");
+  const data = JSON.parse(JSON.parse(/frozenJson\(("(?:[^"\\]|\\.)*")\)/.exec(logic)?.[1] ?? '""') as string) as unknown[];
+  const line = /return __znRecords\.formula\((.*)\);/.exec(logic)?.[1] ?? "";
+  return { depends, line: line.replace(/__znS\[(\d+)\]/g, (_, i: string) => JSON.stringify(data[Number(i)])) };
+}
+
+test("a stored sum of its rows' money gets its context and depends, a sum of a decimal gets none", async () => {
+  await withScratch(async (dir) => {
+    const cases: readonly [string, string, string, readonly string[], string][] = [
+      ["money", MONEY_TOTAL, "o.lines.sum((l) => l.amount)", ["lines.amount", "lines.money_in", "currency"], '{"currency":"currency","terms":{"lines":"money_in"},"money":["lines.amount"],"into":"money"}'],
+      ["cut", MONEY_TOTAL, 'o.lines.sum((l) => l.amount.times(l.weight)).round("currency")', ["lines.amount", "lines.weight", "lines.money_in", "currency", "currency.decimals"], '{"decimals":"currency.decimals","currency":"currency","terms":{"lines":"money_in"},"money":["lines.amount"],"into":"money"}'],
+      ["decimal", DECIMAL_TOTAL, "o.lines.sum((l) => l.amount).round(2)", ["lines.amount", "lines.money_in"], '{"terms":{"lines":"money_in"},"money":["lines.amount"],"into":"decimal"}'],
+      ["weight", MONEY_TOTAL, 'o.lines.sum((l) => l.weight).round("currency")', ["lines.weight", "currency.decimals"], '{"decimals":"currency.decimals"}'],
+      ["plain", DECIMAL_TOTAL, "o.lines.sum((l) => l.weight).round(2)", ["lines.weight"], ""],
+      // Not stored: every read computes it in SQL, whose own check covers it.
+      ["read", DECIMAL_TOTAL.replace("computed()", "computed({ store: false })"), "o.lines.sum((l) => l.amount).round(2)", ["lines.amount"], ""],
+    ];
+    for (const [name, fields, lambda, depends, context] of cases) {
+      const root = writeModule(join(dir, name), TOTALS(fields, `total: { formula: (o) => ${lambda} }`));
+      const found = totalOf(root, (await build({ dir: root })).manifest);
+      assert.deepEqual(found.depends, depends, name);
+      assert.equal(found.line.split(", batch, __znDecimal")[1], context === "" ? "" : `, ${context}`, name);
+      // The batch loads what the check compares.
+      if (context.includes("money_in")) assert.match(found.line, /"money_in":\{"k":"ref"/, name);
+    }
+  });
+});
+
+test("a sum over rows of a dependency's model finds their currency in the dependency's manifest", async () => {
+  await withScratch(async (dir) => {
+    const stock = writeModule(join(dir, "stock"), { "module.ts": MODULE_TS("stock"), "models/currency.ts": CURRENCY("stock:currency"), "models/line.ts": LINE("stock:line", "stock:currency") });
+    const crm = writeModule(join(dir, "crm"), TOTALS(MONEY_TOTAL, "total: { formula: (o) => o.lines.sum((l) => l.amount) }", "stock:line"));
+    const built = await buildMany({ dirs: [stock, crm] });
+    const manifest = built.find((r) => r.manifest.module.name === "crm")?.manifest;
+    assert.ok(manifest !== undefined);
+    assert.deepEqual(totalOf(crm, manifest).depends, ["lines.amount", "lines.money_in", "currency"]);
+  });
+});
+
+test("the derived context refuses a total over two currencies, through the batch path", () => {
+  const sum = formula((o) => o.lines.sum((l: O) => l.amount));
+  const shape = { currency: { k: "ref" }, lines: { k: "ref_many", s: { amount: { k: "money" }, money_in: { k: "ref" } } } } as const;
+  const batch = (rows: readonly bigint[]): Batch =>
+    ({ length: 1, valid: {}, cols: { id: BigInt64Array.from([1n]), currency: BigInt64Array.from([7n]), lines: { length: rows.length, offsets: Uint32Array.from([0, rows.length]), valid: {}, cols: { id: BigInt64Array.from(rows.map((_, i) => BigInt(i))), amount: rows.map(() => "100"), money_in: BigInt64Array.from(rows) } } } }) as unknown as Batch;
+  const into = (money: FormulaMoney) => (rows: readonly bigint[]) => records.formula(sum, "total", { k: "money" }, shape, batch(rows), decimal, money);
+  const total = into({ currency: "currency", terms: { lines: "money_in" }, money: ["lines.amount"], into: "money" });
+  assert.deepEqual(total([7n, 7n]), { cols: { total: ["200"] } });
+  assert.throws(() => total([7n, 9n]), /ZN-H871/);
+  assert.throws(() => total([9n, 9n]), /ZN-H871/);
+  // Into a decimal the record has no currency of its own to compare: the rows share one.
+  const plain = into({ terms: { lines: "money_in" }, money: ["lines.amount"], into: "decimal" });
+  assert.deepEqual(plain([9n, 9n]), { cols: { total: ["200"] } });
+  assert.throws(() => plain([7n, 9n]), /ZN-H871/);
 });

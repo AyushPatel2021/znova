@@ -36,7 +36,7 @@ import { requireReportFiles, withTemplateFiles } from "./template-files.ts";
 import { withViews } from "./view-files.ts";
 import { closeViewParser, type ViewParseCaps } from "./view-parse.ts";
 import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
-import { currencyOf, glue, hasCurrencyCuts, visibleFields, withCurrencyDepends, uniqueFields } from "./glue.ts";
+import { currencyOf, glue, mayReadCurrency, visibleFields, withCurrencyDepends, uniqueFields } from "./glue.ts";
 import { removeCopy } from "./copy.ts";
 import { holdsSdkCode, NOTICE_FILE, noticeText } from "./notice.ts";
 import { checkOutputs, type Output, writeOutputs } from "./outputs.ts";
@@ -211,11 +211,12 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
   }
   // The template files' texts and the views come from the real folder, never from the sandbox.
   const viewed = withViews(dir, withTemplateFiles(dir, numberTemplate(template, lock, owners)), views);
-  // The dependencies' manifests, read once and only when needed: a formula that cuts to the currency depends on the
-  // decimals too, found through them, and paths through a dependency's relations reach a disabled extension's field.
-  const cuts = hasCurrencyCuts(viewed);
-  const dependencies = cuts || template.disabled.length > 0 ? manifestsOf(dir, template.depends, modulePath, given) : [];
-  const numbered = cuts ? withCurrencyDepends(viewed, dependencies) : viewed;
+  // The dependencies' manifests, read once and only when needed: a formula that cuts to the currency or sums rows may
+  // depend on currencies too, found through them, and paths through a dependency's relations reach a disabled
+  // extension's field.
+  const currencies = mayReadCurrency(viewed);
+  const dependencies = currencies || template.disabled.length > 0 ? manifestsOf(dir, template.depends, modulePath, given) : [];
+  const numbered = currencies ? withCurrencyDepends(viewed, dependencies) : viewed;
   requireNoDisabledReferences(numbered, template.disabled, kept, dependencies);
   requireExports(numbered, logic);
   const manifest: ManifestJson =
