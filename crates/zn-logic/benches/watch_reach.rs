@@ -5,7 +5,12 @@
 //! registry's size.
 //!
 //! `watch_reach <iterations>`: `tools/bench.py` runs it under valgrind with 0 and with N iterations
-//! and divides the difference by N, so building the registry and the plan cancels out.
+//! and divides the difference by N, so building the registry and the plan cancels out. Only nearly:
+//! the registry's maps hash with a seed drawn per process, so the start-up's count differs between
+//! the two runs by a few hundred thousand instructions; the crate declares 200,000 iterations, which
+//! divide that to about one a walk. The walk itself costs the same in every process (#965): the
+//! plan's own maps hash with a fixed seed, and its lists start with room for the probes' reach
+//! (`WALK_ROOM`), so it never calls `realloc`, whose cost hangs on the heap the start-up left.
 
 use std::hint::black_box;
 
