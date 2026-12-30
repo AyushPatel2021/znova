@@ -405,7 +405,7 @@
       "pattern": "^[A-Za-z_$][A-Za-z0-9_$]*$"
     },
     "action": {
-      "description": "An operation on records of the model; the function returns { ops, messages? }, applied through the caller's access.",
+      "description": "An operation on records of the model; the function returns { ops, messages?, open? }, applied through the caller's access; open names the one screen the action opens once it has run (a record or the model's list under a filter, a view, one of its targets; decisions 2.2 and 4.5).",
       "type": "object",
       "required": ["name", "label", "help", "function", "ai", "records"],
       "additionalProperties": false,

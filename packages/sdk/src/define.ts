@@ -156,6 +156,28 @@ export interface AfterCtx {
   job(effect: Effect): void;
 }
 
+/** What `ctx.open` may name besides the record or the filter (decisions 2.2, 4.5). */
+interface OpenBase {
+  /** The model whose screen opens: by default the created record's model, else the action's own. */
+  readonly model?: string;
+  /** A view of that model, `<module>:<name>`; left out, the client picks one (decisions 4.3 part 6). */
+  readonly view?: string;
+  /** One of the action's declared targets; left out, the client applies its order (decisions 4.5 part 4). */
+  readonly target?: Target;
+}
+
+/**
+ * The one screen an action opens once it has run: a record (`record`: a record of the batch, one this run
+ * created, or an id), the model's list under a filter (`filter`: the filter JSON, `["state", "=", "draft"]`), or
+ * the model's list (neither). Never both.
+ */
+export type OpenScreen = OpenBase &
+  (
+    | { readonly record: { readonly id: bigint } | Created | bigint; readonly filter?: never }
+    | { readonly filter: FilterJson; readonly record?: never }
+    | { readonly record?: never; readonly filter?: never }
+  );
+
 export interface ActionCtx<P> extends CallCtx {
   /** The caller's arguments, in the JSON encoding of write-set values. */
   readonly args: { readonly [K in keyof P]: Json };
@@ -173,6 +195,12 @@ export interface ActionCtx<P> extends CallCtx {
   moreCompanies(): void;
   /** Declare effects to run after commit: `ctx.after.mail(...)`. */
   readonly after: AfterCtx;
+  /**
+   * Open one screen once the action has run (decisions 4.5), at most once per run: a run over several records
+   * opens one screen, so open from `batch`. A second call, a target the action's `target` leaves out, or a
+   * record with a filter throws ZN-L633.
+   */
+  open(where: OpenScreen): void;
 }
 
 interface ActionBase<F, P> {
@@ -542,7 +570,8 @@ function actionsOf(id: string, names: readonly string[] | undefined, actions: { 
     const declared = target === undefined ? undefined : targetsOf(`action ${name} of ${id}`, target);
     // The default is never written, so a manifest without targets means what it meant (decisions 4.5).
     const targets = declared === undefined || (declared.length === 1 && declared[0] === DEFAULT_TARGET) ? undefined : declared;
-    entries.push({ kind: "action", model: id, name, uses, batch, ...(writes === undefined ? {} : { writes }), ...(sends === undefined ? {} : { sends }) });
+    // The glue gets the targets exactly when the manifest does: an action declaring none opens at `current` only.
+    entries.push({ kind: "action", model: id, name, uses, batch, ...(writes === undefined ? {} : { writes }), ...(sends === undefined ? {} : { sends }), ...(targets === undefined ? {} : { targets }) });
     const params: { [arg: string]: FieldDef } = {};
     for (const [arg, chain] of Object.entries(args ?? {})) {
       if (!isChain(chain)) throw fail(`argument ${arg} of action ${name} of ${id} is not a field chain`);

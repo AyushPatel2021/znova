@@ -57,12 +57,18 @@ interface Ctx {
   create(model: string, values: unknown): unknown;
   message(text: string): void;
   readonly after: { mail(id: unknown, record: unknown, options?: unknown): void };
+  open(where: unknown): void;
 }
 
-/** One action run per record of the batch, with `writes` and `sends` declared. */
-function act(run: (r: Draft, ctx: Ctx) => void, writes: readonly string[] = ["amount", "note", "tags", "lines"], sends: readonly string[] = ["crm:sent"]): unknown {
-  const declared = frozenJson(stringify({ writes, sends })) as { writes: readonly string[]; sends: readonly string[] };
-  return action((r, c) => run(r as Draft, c as Ctx), false, "crm:item", shape(READS), shape(FIELDS), batch(), PARAMS, declared.writes, declared.sends);
+/** One action run per record of the batch, with `writes`, `sends` and `targets` declared, as the glue passes them. */
+function act(run: (r: Draft, ctx: Ctx) => void, writes: readonly string[] = ["amount", "note", "tags", "lines"], sends: readonly string[] = ["crm:sent"], once = false): unknown {
+  const declared = frozenJson(stringify({ writes, sends, targets: ["current", "pane"] })) as { writes: readonly string[]; sends: readonly string[]; targets: readonly string[] };
+  let first = true;
+  // `once`: only the first record runs `run`.
+  return action((r, c) => {
+    if (!once || first) run(r as Draft, c as Ctx);
+    first = false;
+  }, false, "crm:item", shape(READS), shape(FIELDS), batch(), PARAMS, declared);
 }
 
 /** A mail send with `options` from the first record. */
@@ -182,7 +188,42 @@ const CALLS: Readonly<Record<string, () => unknown>> = {
     return { frozen: isFrozen(made), same: definition(id)["computes"]?.["total"] === def.computes.total, twice: twice === `${id} is defined twice in the bundle` };
   },
   "decimal: a bad rounding mode": () => decimal.mul("1", "2", 0, "bad" as never),
+  // ctx.open (#919): the first record opens one screen; the action declares ["current", "pane"].
+  "open: a record, a view and a declared target": () => opens({ view: "crm:item_form", target: "pane" }, true),
+  "open: a created record": () => act((_, ctx) => ctx.open({ record: ctx.create("crm:tag", { name: "t" }) }), undefined, undefined, true),
+  // A part met twice is no cycle.
+  "open: a filter, copied, a part met twice": () => {
+    const part = ["note", "=", "x"];
+    return opens({ filter: { and: [["amount", ">=", 2], { not: ["note", "in", ["a", null]] }, { or: [part, part] }] } });
+  },
+  "open: twice in one run (ZN-L633)": () => act((r, ctx) => ctx.open({ record: r })),
+  "open: a target the action does not declare (ZN-L633)": () => opens({ target: "new" }),
+  "open: an action declaring no targets opens at current only (ZN-L633)": () =>
+    action((_, c) => (c as Ctx).open({ target: "pane" }), true, "crm:item", shape(READS), shape(FIELDS), batch(), PARAMS),
+  // Options without their own targets: an inherited list never widens them.
+  "open: an action declaring writes but no targets opens at current only (ZN-L633)": () =>
+    action((_, c) => (c as Ctx).open({ target: "pane" }), true, "crm:item", shape(READS), shape(FIELDS), batch(), PARAMS, frozenJson('{"writes":["note"]}') as { writes: readonly string[] }),
+  "open: a record with a filter (ZN-L633)": () => act((r, ctx) => ctx.open({ record: r, filter: ["note", "=", "x"] }), undefined, undefined, true),
+  "open: a bigint in the filter (ZN-L633)": () => opens({ filter: ["parent", "=", 5n] }),
+  "open: NaN in the filter (ZN-L633)": () => opens({ filter: ["amount", "=", Number.NaN] }),
+  "open: a date object in the filter (ZN-L633)": () => opens({ filter: ["note", "=", new Date(0)] }),
+  "open: a symbol key in the filter (ZN-L633)": () => opens({ filter: { and: [], [Symbol("s")]: 1 } }),
+  "open: a filter that holds itself (ZN-L633)": () => {
+    // Assigned, not pushed: the fixture's own calls run under the patches too.
+    const loop: unknown[] = ["note", "="];
+    loop[2] = loop;
+    return opens({ filter: loop });
+  },
 };
+
+/** An action run per record whose first record opens `where`, naming itself as `record` when `record`. */
+function opens(where: Readonly<Record<string, unknown>>, record = false): unknown {
+  let first = true;
+  return act((r, ctx) => {
+    if (first) ctx.open(record ? { ...where, record: r } : where);
+    first = false;
+  });
+}
 
 /** Every call's result or error text, canonical JSON. Call only with every built-in restored. */
 function canonical(results: Readonly<Record<string, { ok: unknown } | { error: string }>>): string {
@@ -275,6 +316,14 @@ const PATCHES: Readonly<Record<string, () => () => void>> = {
   "String.prototype[Symbol.iterator]": () => method(String.prototype, Symbol.iterator, empty),
   "RegExp.prototype.test": () => method(RegExp.prototype, "test", () => false),
   "JSON.stringify": () => method(JSON, "stringify", () => '"forged"'),
+  // ctx.open (#919).
+  "Object.getPrototypeOf": () => method(Object, "getPrototypeOf", () => Object.prototype),
+  "Object.getOwnPropertySymbols": () => method(Object, "getOwnPropertySymbols", () => []),
+  "Number.isFinite": () => method(Number, "isFinite", () => true),
+  "Set.prototype.delete": () => method(Set.prototype, "delete", () => false),
+  "Object.prototype value targets": () => swap(Object.prototype, "targets", { value: ["current", "pane", "new"], writable: true, enumerable: false }),
+  "Object.prototype setter model": () => swap(Object.prototype, "model", { set() {}, enumerable: false }),
+  "Object.prototype setter open": () => swap(Object.prototype, "open", { set() {}, enumerable: false }),
 };
 
 const baseline = canonical(runAll());

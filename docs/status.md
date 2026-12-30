@@ -218,7 +218,10 @@ Action targets (#919 PR 1; decisions 4.5, 2.2 "Actions an extension adds"): `ext
 `extensions[].actions`, run by the extending module's bundle, names unique on the model across modules); an action
 declares `targets` (`target` in the SDK), checked against the table `zn_engine::targets::TARGETS` and its SDK mirror
 `packages/sdk/src/targets.ts` (`ZN-E564`, `ZN-E565`, SDK `ZN-M221`, `ZN-M222`), left out `["current"]`, so no dist
-moved. Next: PR 2 (the answer's `open`, `ZN-L630`-`ZN-L633`) and PR 3 (the `action-button` `target`, `ZN-E566`).
+moved. PR 2's SDK half: `ctx.open` writes the write set's `open` with the action's declared targets (the glue's one
+options object), refusing a second call, an undeclared target, a record with a filter or a filter that is not JSON
+data (`ZN-L633`, 422); the sales example's `duplicate` opens its copy. Next: PR 2's host half (`ZN-L630`-`ZN-L632`),
+PR 3 (the `action-button` `target`, `ZN-E566`), and typed run-time filters (#962).
 
 ## Tooling, private research, release checklist
 

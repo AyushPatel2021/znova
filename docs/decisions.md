@@ -1916,7 +1916,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   hook) is `ZN-L631` (`logic.open_no_screen`); one that does not resolve (a model or view the module does
   not see, a malformed id, an unknown label, an id with a filter, a filter the engine refuses) is `ZN-L632`
   (`logic.open_unresolved`); the SDK glue refuses a second `ctx.open`, an undeclared target or a record with
-  a filter inside the engine with `ZN-L633` (`logic.open_call`). Nothing is written. A filter in `open`
+  a filter inside the engine with `ZN-L633` (`logic.open_call`), which is thrown, so it answers 422 like any
+  `logic.error` (lead, 2026-12-30). Nothing is written. The glue gets the action's declared targets in one
+  frozen options object beside `writes` and `sends`, and `ctx.open`'s `filter` is the filter JSON, since a
+  condition made at run time cannot become a filter inside the bundle (typed builders: #962). A filter in `open`
   meets the caller-filter caps at the answer and the read check of rule 9 when the list opens; `open` is
   stored with a keyed answer like any answer body, inside `ZN_IDEMPOTENCY_ANSWER_BYTES`. A dry run checks it
   and returns none; a keyed replay returns it. The host never reads the record it names (rule 9). No
