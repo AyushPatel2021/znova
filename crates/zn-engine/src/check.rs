@@ -46,6 +46,8 @@ mod callers;
 mod money;
 // Appended: action targets (docs/decisions.md 4.5).
 pub(crate) mod targets;
+// Appended: a view's options against its kind's (docs/decisions.md 4.2 part 12).
+mod view_options;
 
 /// A view merged as `zn check` merges it, for `Registry::merged`.
 pub(crate) use view_patches::merged as merged_view;
@@ -351,6 +353,16 @@ pub mod code {
     pub const TARGET_NAME: &str = "ZN-E564";
     /// A declared `targets` list that is empty or names a target twice.
     pub const TARGETS_SET: &str = "ZN-E565";
+    // View options (docs/decisions.md 4.2 part 12); `ZN-E570` stays reserved.
+    /// An option the view's kind does not declare.
+    pub const VIEW_OPTION: &str = "ZN-E571";
+    /// A value the option does not take, a device class that does not exist, or a size the view also
+    /// sets at its top level.
+    pub const VIEW_OPTION_VALUE: &str = "ZN-E572";
+    /// A value per device class on an option that has one value for every device.
+    pub const VIEW_OPTION_DEVICES: &str = "ZN-E573";
+    /// A retired option (a warning).
+    pub const VIEW_OPTION_RETIRED: &str = "ZN-E574";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

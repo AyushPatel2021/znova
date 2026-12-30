@@ -432,6 +432,8 @@ export interface ViewJson {
   readonly rows?: number;
   readonly start?: string;
   readonly end?: string;
+  /** The kind's options the author set (decisions 4.2 part 12), by manifest name, sorted; never written empty. */
+  readonly options?: Readonly<Record<string, OptionValueJson>>;
   /** The root's children (decisions 4.4 part 1); left out when the root has none, never written empty. */
   readonly template?: readonly ViewNodeJson[];
 }
@@ -447,6 +449,15 @@ export type GroupTermJson =
   | string
   | { readonly field: string; readonly bucket: BucketJson; readonly axis?: "columns" }
   | { readonly field: string; readonly bucket?: BucketJson; readonly axis: "columns" };
+
+/** One value of a view option: a whole number, a yes or no, or a word. */
+export type OptionScalar = number | boolean | string;
+
+/**
+ * A view option as written: one value for every device, else a value per device class with the general one, when
+ * there is one, under `all`; never an empty object, never `all` alone.
+ */
+export type OptionValueJson = OptionScalar | Readonly<Record<string, OptionScalar>>;
 
 export type MailAccept = "anyone" | "known" | "aligned";
 

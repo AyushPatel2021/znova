@@ -18,7 +18,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the discussion's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
-  - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, board lanes on a second term, a calendar coloured by the grouping, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, the read each kind needs, and each kind's own state and the screen's last pick in the user's layout, and the VK1 build contract (views' root declarations in the manifest, the view types registry, what a model offers, `ZN-E517`-`ZN-E519`).
+  - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, board lanes on a second term, a calendar coloured by the grouping, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, the read each kind needs, and each kind's own state and the screen's last pick in the user's layout, and the VK1 build contract (views' root declarations in the manifest, the view types registry, what a model offers, `ZN-E517`-`ZN-E519`), and each kind's options (part 12: one typed table both sides read, values per device class, `ZN-E571`-`ZN-E574`).
   - 4.3 Client paths: `/<app>/<screen>[/<id>|/new]`, the entry page for every extensionless `GET` outside the server's roots (the same bytes for every path, no record read), path segments declared by apps and screens in `apps.ts` (grammar, defaults, unique, former segments, kept across a model rename), the kind a screen path opens (the user's last, else the screen's first), the screen a reference opens under (the current app, else the model's home), the id segment (a positive safe integer), the build plan.
   - 4.4 The views pipeline: each view's template tree in the manifest (`template`, nodes with lines), module patches (`view_patches`: add, swap, remove, set, move, wrap) merged by zn-engine in module order with stand-ins, slots and each module's perspective, conflicts refused whatever the order, ids, the element and URL policy shared by the build and `zn check`, the components registry, the bounds, `ZN-E530`-`ZN-E539`, the build plan; the client compile left to the frontend phase.
   - 4.5 Where an opened screen appears: the six targets (`current`, `new`, `main`, `pane`, `fullscreen`, `inline`) in one table shared by zn-engine and the SDK, an ordered set declared by an action (the first the default, the rest allowed and the fallback order, `current` when left out), narrowing by a view's `action-button` and by the answer's `open`, never widening, the answer's `open` checked in process (`zn check` `ZN-E564`-`ZN-E566`, the SDK's mirror `ZN-M221`-`ZN-M223`, run time `ZN-L630`-`ZN-L633`), the client's order and fallbacks, the build plan.
@@ -678,7 +678,7 @@ drift; one file of two tables keeps each PR's diff small and its test names easy
 ### 2.2 Module logic contract (2026-11-22)
 
 What a module declares and ships so the framework can run its logic; checked by `zn-build` (`ZN-M038`
-to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-E137`, `ZN-E139`).
+to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-E136`, `ZN-E137`, `ZN-E139`).
 
 - **The bundle.** A module's `logic/*.ts` files (flat in `logic/`, `snake_case` names, `*.test.ts`
   and files `module.ts` lists in `disabled` excluded, section 5) become one ES module, `dist/logic.js`,
@@ -8405,9 +8405,9 @@ lists what the backend has and what is missing, each piece to get its own issue.
 Switching kinds brings back each kind's own setup without a saved view: a calendar opens in the mode the user left,
 a chart in its type with its measures, a timeline at its zoom, a pivot with its measures, and a screen in the view the
 user last picked (4.3 part 6). All of it is kept in the user's layout (4.1 part 2, part 8 above) beside the columns
-and the sort, and costs no read. Nothing here is built. `ZN-E515`-`ZN-E519` are reserved for `zn check` and zn-build
-in `docs/error-codes.md` (`ZN-E515` and `ZN-E516` named here, `ZN-E517`-`ZN-E519` by part 11); the layout's write needs
-no new code.
+and the sort, and costs no read. Nothing here is built. `ZN-E516` is reserved for `zn check` and zn-build in
+`docs/error-codes.md`, and part 11 names `ZN-E517`-`ZN-E519`; the layout's write needs no new code. `ZN-E515`, named
+here for a malformed `mode`, `zoom` or `type`, is withdrawn: they are options of their kinds (part 12).
 
 - **Where it lives.** The layout keeps one entry per main view, keyed by the view's name (part 8), and a view has
   exactly one kind, so a kind's state is a key of its view's entry: two views of one kind keep two setups, and
@@ -8454,9 +8454,9 @@ no new code.
   (part 2): `<calendar-view mode="week">`, `<timeline-view zoom="week">`, `<chart-view type="line">`. Without one a
   calendar opens in `month`, a timeline at `month` and a chart as `bar`. The measures a chart or a pivot offers are
   the ones its view declares (parts 5 and 6), each a group route measure term; the view marks the ones shown by
-  default (at most `MEASURES_PER_SCREEN`), its first measure when it marks none. The syntax lands with views in the
-  manifest (part 9); `zn check` refuses a malformed default (`ZN-E515`) or a malformed measure declaration
-  (`ZN-E516`).
+  default (at most `MEASURES_PER_SCREEN`), its first measure when it marks none. The three root defaults and the kind
+  defaults are options (part 12: `ZN-E571`-`ZN-E574`); the measures' syntax lands with their build, and `zn check`
+  refuses a malformed measure declaration (`ZN-E516`).
 - **Bounds and the refusal** (rule 18). Each bound above is a named constant of the contract
   (`modules/base/lib/layout.ts`) and is checked by the logic check `panes_layout`, as part 8 says. A write that
   breaks one (a mode outside its three, a zoom outside its five, a type over 32 characters or outside the identifier
@@ -8503,9 +8503,9 @@ no new code.
   write, and a user with no layout opens the defaults.
 - **Build steps.** Part 8 adds a key to the contract only with the client that writes it, so no key exists that
   nothing writes; what can land before the client is the authoring half.
-  1. Before the client, once views are in the manifest (part 9): the view root defaults (`mode`, `zoom`, `type`) and
-     the declared measures with their default marks in the SDK and `zn check`, with `ZN-E515` and `ZN-E516` and
-     their rows. Nothing writes the layout here.
+  1. Before the client, once views are in the manifest (part 9): the declared measures with their default marks in
+     the SDK and `zn check`, with `ZN-E516` and its row (the root defaults `mode`, `zoom` and `type` are part 12's
+     options). Nothing writes the layout here.
   2. With the client's kind switcher (4.3 build step 4): the pick entry in `layout.ts` with `PICK_KEY_MAX`, the
      client's reading, writing and cleaning of it, its tests and a base minor bump.
   3. With each kind's client view: that kind's key in `layout.ts` with its constants and tests, the client code that
@@ -8537,7 +8537,7 @@ by part 10. Nothing here is built.
   that comes with the views pipeline and its readers (the tree checks of 4 "Views": fields, widgets, actions and
   patch targets; patches; the client compile and the open item "Compiled client per module set"), as one more
   optional key, `template`, under 11.3's rule for new keys (written since 4.4 PR 3). Also not in VK1: a view's default order and filter
-  (#642), part 10's `mode`, `zoom`, `type` and measures (#627 build step 1, `ZN-E515`, `ZN-E516`), the
+  (#642), part 10's `mode`, `zoom` and `type` (options since part 12) and its measures (#627 build step 1, `ZN-E516`), the
   declared-path indexes of `start` and `end` (VK4) and of a board's grouping (VK10), a screen's `views` (4.3 step
   5) and the part kinds (4.1 steps 2 and 3). Reason: one manifest change now for every root key already decided,
   and the tree once something reads it, so its shape is designed against its readers. The views pipeline is
@@ -8814,8 +8814,8 @@ load at install and at the server's start refuses the same (`ZN-H432` at start).
   kind key's value is malformed: a size outside 1 to 10,000, a `start` or `end` that is not a stored `date` or
   `datetime` field of the model visible to the view's module or that is secret or sensitive, an `end` of another
   field kind than `start`, or `end` the same field as `start`. Pointer: `/views/<i>/kind` or the key. A view with
-  an unknown or reserved kind gets no other finding. Once part 10's keys land (`mode`, `zoom`, `type`), a key of
-  theirs on any root is `ZN-E515` as its row says, on the wrong kind included; `ZN-E517` never reports them.
+  an unknown or reserved kind gets no other finding. The options (part 12), `mode`, `zoom` and `type` among them, are
+  `ZN-E571`-`ZN-E574`, on the wrong kind included; `ZN-E517` never reports them.
 - `ZN-E518`: the default grouping has more than 8 terms, a term twice, a term on a field that cannot be grouped,
   a bucket or an axis before VK2 or VK6 lifts it (11.2), and after that a bucket on a field that is neither `date`
   nor `datetime` or an `axis` on a kind that takes none. Groupable is the
@@ -8963,6 +8963,92 @@ saga (nothing is written); rate limiting (no route); read replicas, load balance
 CDN and API gateway (no route and no placement); message queue, pub/sub, stream processing and WebSockets (nothing
 asynchronous); circuit breaker (no outbound call); search index, object storage, Bloom filter, NoSQL, CAP,
 replication and leader election (no new store).
+
+**12. View options** (owner, 2026-12-29; the contract settled by the lead, 2026-12-30; #924).
+
+Every small behaviour of a view kind is a declared option, never hard-wired in the client (owner, 2026-12-29). Each
+kind carries named, typed options with defaults, read by one reader, and where it makes sense an option is also the
+user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows`) and part 10's `mode`, `zoom` and
+`type` become options too, so there is one mechanism for all of them. This part replaces part 10's root defaults and
+`ZN-E515`; part 10 keeps what the layout stores.
+
+- **One file, both sides.** `packages/sdk/src/view-options.json` holds the device classes and each kind's options. The
+  SDK reads it in `view-options.ts`; zn-engine reads the same bytes at compile time in `view_options.rs` (the
+  `view-policy.json` precedent, 4.4 part 3), once per process. The Rust reader refuses a malformed file, and its tests
+  hold each rule: unknown keys, a kind the registry lacks, a name that is not snake case, `min` above `max`, an enum
+  that is empty or repeats a value, a default outside its type, a size with other bounds than 1 to `MAX_VIEW_PAGE`, a
+  retired option whose replacement is not an option in use of the kind.
+- **Device classes are data**, ordered from the narrowest: `{name, max_width?}` in CSS pixels, at most 8
+  (`MAX_DEVICE_CLASSES`), the widths rising and only the last without one, so every width falls in exactly one class.
+  Today `phone` to 599, `tablet` to 1023, `desktop` above. `all` never names a class.
+- **An option** has a `type` (`int` with `min` and `max`, `bool`, `enum` with its `values`, or `name`: the identifier
+  form `[a-z][a-z0-9_]*` up to `max` characters, for a value only the client knows, such as a chart type it registers
+  later), a `default`, `devices` (whether a view may give a value per device class), `prefer` (where a user's own value
+  is kept: `none`, `session`, `layout`, or `device`, the layout per device) and, when it is retired, `retired` naming
+  the option that replaces it. A retired option stays accepted, with a warning, and is never removed from the file.
+- **The options today:**
+
+  | Kind | Option | Type | Default | Per device | Preference |
+  |---|---|---|---|---|---|
+  | `list` | `presentation` | `cards`, `table` | `table`, on a phone `cards` (part 8) | yes | device |
+  | `list` | `sticky_columns` | 0 to 8 | 1 | yes | none |
+  | `list` | `resize` | bool | true | no | none |
+  | `list` | `page` | size | 80 | no | session (docs/design.md "Pager") |
+  | `list` | `groups`, `group_page` | size | 20 | no | none |
+  | `board` | `page`, `columns`, `lanes`, `lane_page` | size | 20, 20, 10, 5 | no | none |
+  | `calendar` | `mode` | `month`, `week`, `day` | `month` | no | layout |
+  | `timeline` | `page`, `rows` | size | 20 | no | none |
+  | `timeline` | `zoom` | `day`, `week`, `month`, `quarter`, `year` | `month` | no | layout |
+  | `chart` | `type` | name, at most 32 | `bar` | no | layout |
+
+  A size is a whole number from 1 to `MAX_VIEW_PAGE`, the same on every device. It is a page, never a cap (rule 18): a
+  size above the live page setting gets a full page and `next`.
+- **In the manifest** a view gains one optional key, `options`, after `end`: option name to value, sorted, left out
+  when the author set none, so no manifest moves until a view writes one. A value is a scalar (a whole number, a
+  boolean or a text), or an object from device class to scalar with the general value, when there is one, under `all`:
+  `{"sticky_columns": {"all": 1, "phone": 2}}`. One form per value, as a group term has (11.3): an empty object, `all`
+  alone, a class twice, nesting, `null` and a number that is not whole are refused when the manifest is read. On the
+  root the author will write `sticky-columns="1, phone: 2"` (PR 2).
+- **The registry.** `ViewKind.options` holds a kind's options, borrowed from the table, so a registry load copies none
+  and a view without options costs nothing. The kinds that gained options (`list`, `board`, `calendar`, `timeline`,
+  `chart`) are at version 2 (11.4: the version rises when a kind's keys change). A module's kind declares no options
+  until 4.1 build step 3.
+- **`zn check`** (`check/view_options.rs`), in the registry load too, for a view of a built kind; a view of an unknown
+  or reserved kind keeps its one `ZN-E517`. The pointer is `/views/<i>/options/<name>`, with `/<class>` for one class's
+  value, and `zn check` prints the line of the option's attribute.
+  - `ZN-E571`: the kind does not declare the option.
+  - `ZN-E572`: a value outside the option's type, a device class that does not exist, or a size the view also sets at
+    its top level.
+  - `ZN-E573`: a value per device class on an option with one value for every device; its values are not judged beside
+    it.
+  - `ZN-E574`, a warning: the option is retired; the message names its replacement, and its value is still checked.
+- **The old top-level sizes keep working** until PR 4: no key, check or row of theirs changes in PR 1. A size is
+  written at the top level or in `options`, never both on one view (`ZN-E572`). Until PR 3 a reader takes the
+  top-level size, then the option's general value, then the kind's default; a test holds the registry's own size
+  defaults equal to the file's until they go.
+- **The reader** (PR 2) takes the first valid value of: the session, the user's layout, the tenant (reserved), the view,
+  the kind's default. Within a layer a class's value wins over the general one. A stale value (an option, class or value
+  the table no longer knows) is skipped, never an error, as part 10 treats a stale layout.
+- **Why a contract PR with its checks.** The key never sits on `main` unchecked, so `ZN-E571`-`ZN-E574` land with it.
+  Its reader comes first and alone (11.3): no module on the module path writes `options` before a later pull request.
+- **Pull requests.** 1, the contract (Rust and the SDK's types; built, 2026-12-30). 2, TypeScript: zn-build writes `options` from the
+  root's attributes (`ZN-M225` an unknown attribute, replacing that clause of `ZN-E519`; `ZN-M226` a bad value;
+  `ZN-M227` a retired option, a warning) and the reader above, a pure function that imports the file as JSON, since the
+  client has no file system. 3, Rust: the registry takes its sizes and their defaults from the file and
+  `ViewKind::size` reads the options. 4, a second contract: the top-level sizes leave the manifest, the schema and
+  `ZN-E517`, with a one-release upcast of installed views (section 5). 5, the layout keys (`prefer` `layout` and
+  `device`), with the client. PR 2 and PR 3 may run beside each other; PR 4 follows both. A view patch cannot set a root
+  option yet.
+- **Not chosen:** options as closed Rust enums with a TypeScript copy (two lists to keep equal, and a module's kind
+  could not declare its own); fixed device classes in code; a list of `{class, value}` pairs (two forms for one value).
+- **Round trips** (rule 17): none added. Options are manifest data loaded with the module set, no route reads them, and
+  `roundtrips.rs` is unchanged.
+- **Section 12 concepts** for this part. Apply: caching (the table is read once per process and borrowed by every
+  registry); monitoring (`zn check` findings with stable codes and file lines; no route, so no metric). Do not apply:
+  database index, read replicas, sharding and consistent hashing (no read); SQL transactions, idempotency key and saga
+  (no write); message queue, pub/sub, stream processing and WebSockets (nothing asynchronous); rate limiting, circuit
+  breaker, API gateway, load balancer and CDN (no route); search index, object storage, Bloom filter, NoSQL, CAP,
+  replication and leader election (nothing stored).
 
 **Section 12 concepts.** Apply: database index (the timeline's and calendar's date fields as declared paths, a board
 view's declared grouping and order as one, a spatial index led by `tenant_id` for the map; group keys and per-group

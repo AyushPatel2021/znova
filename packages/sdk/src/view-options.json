@@ -1,0 +1,44 @@
+{
+  "devices": [
+    { "name": "phone", "max_width": 599 },
+    { "name": "tablet", "max_width": 1023 },
+    { "name": "desktop" }
+  ],
+  "kinds": {
+    "list": {
+      "presentation": {
+        "type": { "kind": "enum", "values": ["cards", "table"] },
+        "default": { "all": "table", "phone": "cards" },
+        "devices": true,
+        "prefer": "device"
+      },
+      "sticky_columns": { "type": { "kind": "int", "min": 0, "max": 8 }, "default": 1, "devices": true, "prefer": "none" },
+      "resize": { "type": { "kind": "bool" }, "default": true, "devices": false, "prefer": "none" },
+      "page": { "type": { "kind": "int", "min": 1, "max": 10000 }, "default": 80, "devices": false, "prefer": "session" },
+      "groups": { "type": { "kind": "int", "min": 1, "max": 10000 }, "default": 20, "devices": false, "prefer": "none" },
+      "group_page": { "type": { "kind": "int", "min": 1, "max": 10000 }, "default": 20, "devices": false, "prefer": "none" }
+    },
+    "board": {
+      "page": { "type": { "kind": "int", "min": 1, "max": 10000 }, "default": 20, "devices": false, "prefer": "none" },
+      "columns": { "type": { "kind": "int", "min": 1, "max": 10000 }, "default": 20, "devices": false, "prefer": "none" },
+      "lanes": { "type": { "kind": "int", "min": 1, "max": 10000 }, "default": 10, "devices": false, "prefer": "none" },
+      "lane_page": { "type": { "kind": "int", "min": 1, "max": 10000 }, "default": 5, "devices": false, "prefer": "none" }
+    },
+    "calendar": {
+      "mode": { "type": { "kind": "enum", "values": ["month", "week", "day"] }, "default": "month", "devices": false, "prefer": "layout" }
+    },
+    "timeline": {
+      "page": { "type": { "kind": "int", "min": 1, "max": 10000 }, "default": 20, "devices": false, "prefer": "none" },
+      "rows": { "type": { "kind": "int", "min": 1, "max": 10000 }, "default": 20, "devices": false, "prefer": "none" },
+      "zoom": {
+        "type": { "kind": "enum", "values": ["day", "week", "month", "quarter", "year"] },
+        "default": "month",
+        "devices": false,
+        "prefer": "layout"
+      }
+    },
+    "chart": {
+      "type": { "type": { "kind": "name", "max": 32 }, "default": "bar", "devices": false, "prefer": "layout" }
+    }
+  }
+}

@@ -11,7 +11,7 @@ type Schema = boolean | { readonly [key: string]: unknown };
 const KNOWN = new Set([
   "$schema", "$id", "$ref", "$defs", "title", "description", "type", "enum", "const", "properties", "required",
   "additionalProperties", "items", "prefixItems", "minItems", "maxItems", "oneOf", "not", "pattern", "minLength",
-  "minimum", "maximum", "uniqueItems", "minProperties", "maxProperties",
+  "minimum", "maximum", "uniqueItems", "minProperties", "maxProperties", "propertyNames",
 ]);
 
 export class SchemaSet {
@@ -95,6 +95,7 @@ export class SchemaSet {
       if (typeof s["minProperties"] === "number" && count < s["minProperties"]) fail(`fewer than ${s["minProperties"]} properties`);
       if (typeof s["maxProperties"] === "number" && count > s["maxProperties"]) fail(`more than ${s["maxProperties"]} properties`);
       for (const [key, item] of Object.entries(obj)) {
+        if (s["propertyNames"] !== undefined) this.#check(s["propertyNames"] as Schema, key, `${at}/${key}`, file, errors);
         const sub = Object.hasOwn(props, key) ? props[key] : (s["additionalProperties"] as Schema | undefined);
         if (sub !== undefined) this.#check(sub, item, `${at}/${key}`, file, errors);
       }

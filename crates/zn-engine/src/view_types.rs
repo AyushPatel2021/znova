@@ -1,8 +1,8 @@
 //! The view types registry (docs/decisions.md 4.2 part 11.4): every kind of view, the framework's
 //! and, from 4.1 build step 3, the kinds modules declare. An entry says where the kind shows records
 //! (`place`), whether it is built or reserved for a later step, which kind keys it takes and needs,
-//! the sizes it uses when a view sets none, whether a group term may carry an axis and how many
-//! group terms it shows.
+//! the sizes it uses when a view sets none, whether a group term may carry an axis, how many
+//! group terms it shows and the options it declares (part 12, [`crate::view_options`]).
 //!
 //! Names and entries are owned values, never a closed enum of kinds: a module's kind will be an entry
 //! like the framework's, so no path that accepts a view matches over a fixed list. Each entry has a
@@ -10,9 +10,11 @@
 //! `tests/views.rs` holds every framework entry, so a kind cannot change without that test and its
 //! version moving in the same diff.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::manifest::View;
+use crate::view_options::{KindOptions, view_options};
 
 /// Where a kind shows its records (11.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,6 +79,9 @@ pub struct ViewKind {
     /// Whether a group term may carry an axis (a pivot's columns).
     pub axis: bool,
     pub shown: Shown,
+    /// The options a view of it may set (part 12), borrowed from the table read once, so a registry
+    /// load copies none. A module's kind declares none until 4.1 build step 3.
+    pub options: Cow<'static, KindOptions>,
 }
 
 /// Every kind, in the kind switcher's order for [`Place::Records`] (4.3 part 4): the framework's,
@@ -148,6 +153,12 @@ impl ViewKey {
             size => size.size_of(view).is_some(),
         }
     }
+
+    /// Whether the key is a size: how many records or groups one page of the view's read holds.
+    #[must_use]
+    pub fn is_size(self) -> bool {
+        !matches!(self, ViewKey::GroupBy | ViewKey::Start | ViewKey::End)
+    }
 }
 
 impl ViewKind {
@@ -182,9 +193,28 @@ impl ViewKind {
 }
 
 impl ViewTypes {
-    /// The framework's kinds (11.4's table), in the kind switcher's order.
+    /// The framework's kinds (11.4's table) with their options, in the kind switcher's order. When
+    /// the options' file does not read, the kinds have none and `check::view_options` says why.
     #[must_use]
     pub fn framework() -> Self {
+        let mut kinds = Self::without_options();
+        if let Ok(table) = view_options() {
+            for kind in &mut kinds {
+                if let Some(options) = table.kinds.get(&kind.name) {
+                    kind.options = Cow::Borrowed(options);
+                }
+            }
+        }
+        let index = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.name.clone(), i))
+            .collect();
+        Self { kinds, index }
+    }
+
+    /// The framework's kinds before their options join: what the options' file is checked against.
+    pub(crate) fn without_options() -> Vec<ViewKind> {
         use ViewKey::{Columns, End, GroupBy, LanePage, Lanes, Page, Rows, Start};
         let built = |name: &str, place: Place, takes: &[ViewKey], shown: Shown| ViewKind {
             name: name.to_owned(),
@@ -196,14 +226,19 @@ impl ViewTypes {
             defaults: Vec::new(),
             axis: false,
             shown,
+            options: Cow::Owned(KindOptions::new()),
         };
         let reserved = |name: &str, place: Place, step: &str| ViewKind {
             state: KindState::Reserved(step.to_owned()),
             ..built(name, place, &[], Shown::None)
         };
-        let kinds = vec![
-            built("list", Place::Records, &[GroupBy], Shown::All),
+        vec![
             ViewKind {
+                version: 2,
+                ..built("list", Place::Records, &[GroupBy], Shown::All)
+            },
+            ViewKind {
+                version: 2,
                 defaults: vec![(Page, 20), (Columns, 20), (Lanes, 10), (LanePage, 5)],
                 ..built(
                     "board",
@@ -213,6 +248,7 @@ impl ViewTypes {
                 )
             },
             ViewKind {
+                version: 2,
                 needs: vec![Start],
                 ..built(
                     "calendar",
@@ -222,6 +258,7 @@ impl ViewTypes {
                 )
             },
             ViewKind {
+                version: 2,
                 needs: vec![Start],
                 defaults: vec![(Page, 20), (Rows, 20)],
                 ..built(
@@ -231,7 +268,10 @@ impl ViewTypes {
                     Shown::First,
                 )
             },
-            built("chart", Place::Records, &[GroupBy], Shown::All),
+            ViewKind {
+                version: 2,
+                ..built("chart", Place::Records, &[GroupBy], Shown::All)
+            },
             ViewKind {
                 axis: true,
                 ..built("pivot", Place::Records, &[GroupBy], Shown::All)
@@ -242,13 +282,7 @@ impl ViewTypes {
             reserved("insights", Place::Part, "4.1 build step 2"),
             reserved("preview", Place::Part, "4.1 build step 3"),
             reserved("assistant", Place::Part, "4.1 build step 3"),
-        ];
-        let index = kinds
-            .iter()
-            .enumerate()
-            .map(|(i, k)| (k.name.clone(), i))
-            .collect();
-        Self { kinds, index }
+        ]
     }
 
     /// Every kind, in the kind switcher's order.

@@ -1,8 +1,9 @@
 //! Views against the registry (docs/decisions.md 4.2 part 11.4 and 11.5): the view types registry's
 //! framework kinds (a golden table), what each model offers with its generated views, and every
 //! refusal of `zn check` with its exact code and pointer and nothing else found: `ZN-E517` (the kind
-//! and its keys), `ZN-E518` (the default grouping, by the group route's own groupable rule) and
-//! `ZN-E519` (the view itself).
+//! and its keys), `ZN-E518` (the default grouping, by the group route's own groupable rule),
+//! `ZN-E519` (the view itself) and `ZN-E571`-`ZN-E573` (its options; `ZN-E574` in
+//! `src/check/view_options/tests.rs`, since no option is retired).
 
 mod common;
 
@@ -10,9 +11,12 @@ use common::{all_json, handle, manifest};
 use serde_json::{Value as Json, json};
 use zn_engine::check::{Finding, check, code};
 use zn_engine::compile::group::{Ungroupable, term};
-use zn_engine::manifest::{MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_PAGE, MAX_VIEWS};
+use zn_engine::manifest::{
+    MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_PAGE, MAX_VIEWS, OptionScalar, OptionValue,
+};
 use zn_engine::physical::Catalog;
 use zn_engine::registry::{Offer, Registry};
+use zn_engine::view_options::{OptionType, view_options};
 use zn_engine::view_types::{KindState, ViewKey, ViewKind, ViewTypes};
 
 const VIEWS: &str = include_str!("fixtures/views.json");
@@ -141,11 +145,11 @@ fn the_framework_kinds_are_the_decided_ones() {
     assert_eq!(
         rows,
         [
-            "list v1 Records built takes=group_by needs= defaults= axis=false shown=All",
-            "board v1 Records built takes=group_by,page,columns,lanes,lane_page needs= defaults=page:20,columns:20,lanes:10,lane_page:5 axis=false shown=FirstTwo",
-            "calendar v1 Records built takes=group_by,start,end needs=start defaults= axis=false shown=FirstAsColours",
-            "timeline v1 Records built takes=group_by,start,end,page,rows needs=start defaults=page:20,rows:20 axis=false shown=First",
-            "chart v1 Records built takes=group_by needs= defaults= axis=false shown=All",
+            "list v2 Records built takes=group_by needs= defaults= axis=false shown=All",
+            "board v2 Records built takes=group_by,page,columns,lanes,lane_page needs= defaults=page:20,columns:20,lanes:10,lane_page:5 axis=false shown=FirstTwo",
+            "calendar v2 Records built takes=group_by,start,end needs=start defaults= axis=false shown=FirstAsColours",
+            "timeline v2 Records built takes=group_by,start,end,page,rows needs=start defaults=page:20,rows:20 axis=false shown=First",
+            "chart v2 Records built takes=group_by needs= defaults= axis=false shown=All",
             "pivot v1 Records built takes=group_by needs= defaults= axis=true shown=All",
             "map v1 Records reserved: VK9 (decisions 4.2 part 7) takes= needs= defaults= axis=false shown=None",
             "form v1 Record built takes= needs= defaults= axis=false shown=None",
@@ -833,4 +837,342 @@ fn a_grouping_by_a_modules_own_extension_field_is_one_unindexed_path() {
         "{}",
         f.message
     );
+}
+
+// ── ZN-E571 to ZN-E573: the options (part 12) ──
+
+/// The options of every framework kind, one per line: type, default, whether it may differ per
+/// device class and who may change it. A change here is a change of the kind's contract, so the
+/// kind's `version` moves with it.
+#[test]
+fn the_framework_kinds_options_are_the_decided_ones() {
+    let types = ViewTypes::framework();
+    let mut rows = Vec::new();
+    for kind in types.kinds() {
+        for (name, o) in kind.options.iter() {
+            let takes = match &o.value {
+                OptionType::Int { min, max } => format!("{min}-{max}"),
+                OptionType::Bool {} => "bool".to_owned(),
+                OptionType::Enum { values } => values.join("|"),
+                OptionType::Name { max } => format!("name({max})"),
+            };
+            let default = serde_json::to_string(&o.default).unwrap_or_else(|e| panic!("{e}"));
+            let mut row = format!("{} {name} {takes} {default} {:?}", kind.name, o.prefer);
+            if o.devices {
+                row.push_str(" devices");
+            }
+            assert_eq!(o.retired, None, "{row}");
+            rows.push(row);
+        }
+    }
+    assert_eq!(
+        rows,
+        [
+            "list group_page 1-10000 20 None",
+            "list groups 1-10000 20 None",
+            "list page 1-10000 80 Session",
+            r#"list presentation cards|table {"all":"table","phone":"cards"} Device devices"#,
+            "list resize bool true None",
+            "list sticky_columns 0-8 1 None devices",
+            "board columns 1-10000 20 None",
+            "board lane_page 1-10000 5 None",
+            "board lanes 1-10000 10 None",
+            "board page 1-10000 20 None",
+            r#"calendar mode month|week|day "month" Layout"#,
+            "timeline page 1-10000 20 None",
+            "timeline rows 1-10000 20 None",
+            r#"timeline zoom day|week|month|quarter|year "month" Layout"#,
+            r#"chart type name(32) "bar" Layout"#,
+        ]
+    );
+    // Every kind of the file reached its registry entry.
+    let table = view_options().unwrap_or_else(|e| panic!("{e}"));
+    for (kind, options) in &table.kinds {
+        assert_eq!(
+            types.get(kind).map(|k| k.options.as_ref()),
+            Some(options),
+            "{kind}"
+        );
+    }
+}
+
+/// Until a size is read from the options alone, the registry's own defaults equal the file's.
+#[test]
+fn a_kinds_size_defaults_are_its_options_defaults() {
+    for kind in ViewTypes::framework().kinds() {
+        for key in ViewKey::ALL {
+            if !key.is_size() || !kind.takes(key) {
+                assert_eq!(kind.default_of(key), None, "{} {}", kind.name, key.name());
+                continue;
+            }
+            let option = kind.options.get(key.name()).map(|o| &o.default);
+            let own = kind
+                .default_of(key)
+                .map(|n| OptionValue::General(OptionScalar::Int(i64::from(n))));
+            assert!(own.is_some(), "{} {}", kind.name, key.name());
+            assert_eq!(option, own.as_ref(), "{} {}", kind.name, key.name());
+        }
+    }
+}
+
+/// The fixtures with `options` on the view at `pointer` of the contacts module.
+fn with_options(view: usize, options: Json) -> Vec<Json> {
+    edited(|m| set(m, CONTACTS, &format!("/views/{view}/options"), options))
+}
+
+/// The views of `fixtures/views.json` by kind, in the contacts module.
+const BOARD: usize = 0;
+const CALENDAR: usize = 1;
+const FORM: usize = 2;
+const LIST: usize = 3;
+
+#[test]
+fn every_option_at_its_bounds_is_accepted_and_loads() {
+    for (view, options) in [
+        (
+            LIST,
+            json!({"page": 1, "groups": MAX_VIEW_PAGE, "group_page": 1, "resize": false,
+                "sticky_columns": {"all": 0, "phone": 8}, "presentation": "cards"}),
+        ),
+        (
+            LIST,
+            json!({"page": MAX_VIEW_PAGE, "sticky_columns": 8,
+                "presentation": {"phone": "table", "tablet": "cards", "desktop": "table"}}),
+        ),
+        // The board sets `page` and `lanes` at its top level; the other sizes may be options.
+        (BOARD, json!({"columns": 1, "lane_page": MAX_VIEW_PAGE})),
+        (CALENDAR, json!({"mode": "week"})),
+    ] {
+        let m = with_options(view, options.clone());
+        assert_eq!(run(m.clone()), Vec::<Finding>::new(), "{options}");
+        load(m);
+    }
+    let chart = |name: &str| {
+        edited(|m| {
+            m[CONTACTS]["views"] = json!([{"id": "contacts:contact_chart", "kind": "chart",
+                "model": "contacts:contact", "options": {"type": name}}]);
+        })
+    };
+    assert_eq!(run(chart(&"a".repeat(32))), Vec::<Finding>::new());
+    for bad in ["a".repeat(33), "Bar".to_owned(), String::new()] {
+        let (f, k) = only(chart(&bad));
+        assert_eq!(
+            k,
+            key(code::VIEW_OPTION_VALUE, "contacts", "/views/0/options/type")
+        );
+        assert!(f.message.contains("a name of at most 32"), "{}", f.message);
+    }
+}
+
+#[test]
+fn an_option_the_kind_does_not_declare_is_refused() {
+    let (f, k) = only(with_options(LIST, json!({"lanes": 5})));
+    assert_eq!(
+        k,
+        key(code::VIEW_OPTION, "contacts", "/views/3/options/lanes")
+    );
+    assert_eq!(f.message, "a list view has no option \"lanes\"");
+    assert_eq!(
+        f.fix.as_deref(),
+        Some(
+            "remove it, or use one of: group-page, groups, page, presentation, resize, sticky-columns"
+        )
+    );
+    // A kind with no options, and a name that needs escaping in a pointer.
+    let (f, k) = only(with_options(FORM, json!({"a/b~c": 5})));
+    assert_eq!(
+        k,
+        key(code::VIEW_OPTION, "contacts", "/views/2/options/a~1b~0c")
+    );
+    assert_eq!(
+        f.fix.as_deref(),
+        Some("remove it; a form view has no options")
+    );
+    // A root key is no option, on the kind that takes it included.
+    let (_, k) = only(with_options(CALENDAR, json!({"start": "birthday"})));
+    assert_eq!(
+        k,
+        key(code::VIEW_OPTION, "contacts", "/views/1/options/start")
+    );
+}
+
+#[test]
+fn a_value_the_option_does_not_take_is_refused_where_it_is() {
+    let size = "a whole number from 1 to 10000";
+    let sticky = "a whole number from 0 to 8";
+    let cases = [
+        (LIST, json!({"page": 0}), "page", "page is 0, not", size),
+        (
+            LIST,
+            json!({"group_page": MAX_VIEW_PAGE + 1}),
+            "group_page",
+            "group-page is 10001, not",
+            size,
+        ),
+        (
+            LIST,
+            json!({"page": "80"}),
+            "page",
+            "page is \"80\", not",
+            size,
+        ),
+        (
+            LIST,
+            json!({"resize": 1}),
+            "resize",
+            "resize is 1, not",
+            "true or false",
+        ),
+        (
+            LIST,
+            json!({"presentation": "grid"}),
+            "presentation",
+            "presentation is \"grid\", not",
+            "one of cards, table",
+        ),
+        (
+            LIST,
+            json!({"sticky_columns": -1}),
+            "sticky_columns",
+            "sticky-columns is -1, not",
+            sticky,
+        ),
+        (
+            LIST,
+            json!({"sticky_columns": {"phone": 9}}),
+            "sticky_columns/phone",
+            "sticky-columns for phone is 9, not",
+            sticky,
+        ),
+        (
+            LIST,
+            json!({"sticky_columns": {"all": 9, "phone": 2}}),
+            "sticky_columns/all",
+            "sticky-columns for all is 9, not",
+            sticky,
+        ),
+        (
+            CALENDAR,
+            json!({"mode": "year"}),
+            "mode",
+            "mode is \"year\", not",
+            "one of month, week, day",
+        ),
+    ];
+    for (view, options, at, says, takes) in cases {
+        let (f, k) = only(with_options(view, options));
+        assert_eq!(
+            k,
+            key(
+                code::VIEW_OPTION_VALUE,
+                "contacts",
+                &format!("/views/{view}/options/{at}")
+            )
+        );
+        assert_eq!(f.message, format!("{says} {takes}"));
+        assert!(f.fix.as_deref().is_some_and(|x| x.ends_with(takes)));
+        assert!(f.is_error());
+    }
+    let (f, k) = only(with_options(
+        LIST,
+        json!({"sticky_columns": {"all": 1, "watch": 99}}),
+    ));
+    assert_eq!(
+        k,
+        key(
+            code::VIEW_OPTION_VALUE,
+            "contacts",
+            "/views/3/options/sticky_columns/watch"
+        )
+    );
+    assert!(f.message.contains("no device class"), "{}", f.message);
+    assert_eq!(f.fix.as_deref(), Some("use one of: phone, tablet, desktop"));
+}
+
+#[test]
+fn a_size_is_set_at_the_top_level_or_in_the_options_never_both() {
+    let (f, k) = only(with_options(BOARD, json!({"page": 10})));
+    assert_eq!(
+        k,
+        key(code::VIEW_OPTION_VALUE, "contacts", "/views/0/options/page")
+    );
+    assert!(f.message.contains("page is set twice"), "{}", f.message);
+    // A list takes no top-level page: that key's own refusal alone, not this one beside it.
+    let (_, k) = only(edited(|m| {
+        set(m, CONTACTS, "/views/3/page", json!(10));
+        set(m, CONTACTS, "/views/3/options", json!({"page": 10}));
+    }));
+    assert_eq!(k, key(code::VIEW_KIND, "contacts", "/views/3/page"));
+}
+
+#[test]
+fn a_value_per_device_on_an_option_that_takes_one_value_is_refused_once() {
+    for (view, name, value) in [
+        (LIST, "page", json!({"phone": 0, "watch": 1})),
+        (LIST, "resize", json!({"all": true, "phone": false})),
+        (BOARD, "columns", json!({"phone": 5})),
+        (CALENDAR, "mode", json!({"phone": "day"})),
+    ] {
+        let mut options = json!({});
+        options[name] = value;
+        let (f, k) = only(with_options(view, options));
+        assert_eq!(
+            k,
+            key(
+                code::VIEW_OPTION_DEVICES,
+                "contacts",
+                &format!("/views/{view}/options/{name}")
+            )
+        );
+        assert!(
+            f.message.contains("one value for every device"),
+            "{}",
+            f.message
+        );
+    }
+}
+
+#[test]
+fn a_view_of_an_unknown_reserved_or_module_kind_gets_no_option_finding() {
+    for kind in ["bord", "map", "contacts:cards"] {
+        let (_, k) = only(edited(|m| {
+            set(m, CONTACTS, "/views/0/kind", json!(kind));
+            set(
+                m,
+                CONTACTS,
+                "/views/0/options",
+                json!({"wide": {"watch": 0}}),
+            );
+        }));
+        assert_eq!(
+            k,
+            key(code::VIEW_KIND, "contacts", "/views/0/kind"),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn every_wrong_option_of_a_view_is_reported_and_none_loads() {
+    let m = with_options(
+        LIST,
+        json!({"lanes": 1, "page": {"phone": 1}, "resize": "no", "sticky_columns": {"tv": 1, "phone": 9}}),
+    );
+    let found: Vec<_> = run(m.clone())
+        .into_iter()
+        .map(|f| (f.code, f.pointer))
+        .collect();
+    let at = |name: &str| format!("/views/3/options/{name}");
+    assert_eq!(
+        found,
+        [
+            (code::VIEW_OPTION, at("lanes")),
+            (code::VIEW_OPTION_DEVICES, at("page")),
+            (code::VIEW_OPTION_VALUE, at("resize")),
+            (code::VIEW_OPTION_VALUE, at("sticky_columns/phone")),
+            (code::VIEW_OPTION_VALUE, at("sticky_columns/tv")),
+        ]
+    );
+    let manifests: Vec<_> = m.into_iter().map(manifest).collect();
+    assert!(Registry::load(&manifests, &Catalog::default()).is_err());
 }

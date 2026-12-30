@@ -648,6 +648,7 @@
         "rows": { "$ref": "#/$defs/view_size" },
         "start": { "description": "The date or datetime field dating a calendar's or a timeline's records.", "$ref": "#/$defs/snake" },
         "end": { "description": "The field ending them, of start's kind.", "$ref": "#/$defs/snake" },
+        "options": { "description": "The kind's options the author set (decisions 4.2 part 12), by name; left out when none. Which kind has which option and its values are zn check's (ZN-E571 to ZN-E573).", "type": "object", "propertyNames": { "$ref": "#/$defs/snake" }, "additionalProperties": { "$ref": "#/$defs/view_option" }, "minProperties": 1 },
         "template": { "description": "The root's children (decisions 4.4 part 1); left out when the root has none.", "type": "array", "items": { "$ref": "#/$defs/view_node" }, "minItems": 1 }
       }
     },
@@ -734,6 +735,19 @@
       }
     },
     "view_size": { "description": "A view's size, 1 to MAX_VIEW_PAGE; a larger live page setting is fitted by the read.", "type": "integer", "minimum": 1, "maximum": 10000 },
+    "view_option": {
+      "description": "One value for every device, else a value per device class with the general one under all; never an empty object, never all alone.",
+      "oneOf": [
+        { "type": ["integer", "boolean", "string"] },
+        {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/snake" },
+          "additionalProperties": { "type": ["integer", "boolean", "string"] },
+          "minProperties": 1,
+          "not": { "required": ["all"], "maxProperties": 1 }
+        }
+      ]
+    },
     "group_term": {
       "description": "A field name for a plain term, else the object with its bucket or its axis (never neither).",
       "oneOf": [

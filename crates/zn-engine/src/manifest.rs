@@ -32,6 +32,7 @@ pub use sequence::{
 };
 pub use template::{Brand, Partial, Report, ReportRecords, TemplatePatch};
 pub use view::grammar::{Grammar, GrammarError};
+pub use view::option::{ALL, OptionScalar, OptionValue};
 pub use view::patch::{Op, OpKind, Place, ViewPatch};
 pub use view::policy::{Arity, DirectivePolicy, Grammars, ViewPolicy, view_policy};
 pub use view::template::{Directive, Element, Node};

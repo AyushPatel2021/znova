@@ -111,6 +111,32 @@ test("the schema takes views as the engine writes them and refuses the rest", ()
   assert.notEqual(schemas.validate("manifest.schema.json", withViews(many)).length, 0);
 });
 
+test("the schema takes a view's options in one form per value and refuses the rest", () => {
+  const schemas = new SchemaSet(SPEC);
+  const manifest = readJson(join(SPEC, "examples", "contacts", "dist/manifest.json")) as Record<string, unknown>;
+  const withOptions = (options: unknown): Record<string, unknown> => ({ ...manifest, views: [{ id: "contacts:contact_list", kind: "list", model: "contacts:contact", options }] });
+  const options: ViewJson["options"] = { page: 40, presentation: { all: "table", phone: "cards" }, resize: false, sticky_columns: { phone: 2 } };
+  assert.deepEqual(schemas.validate("manifest.schema.json", withOptions(options)), []);
+  // Which kind has which option, and its range, are zn check's, so any name and any scalar reach it.
+  assert.deepEqual(schemas.validate("manifest.schema.json", withOptions({ wide: -1 })), []);
+  const bad: readonly unknown[] = [
+    {},
+    { page: {} },
+    { page: { all: 40 } },
+    { page: null },
+    { page: 1.5 },
+    { page: [40] },
+    { page: { phone: null } },
+    { page: { phone: { all: 1 } } },
+    { page: { Phone: 1 } },
+    { "sticky-columns": 1 },
+    40,
+  ];
+  for (const value of bad) {
+    assert.notEqual(schemas.validate("manifest.schema.json", withOptions(value)).length, 0, JSON.stringify(value));
+  }
+});
+
 test("the schema takes a disabled view file up to 70 bytes of name, in snake case", () => {
   const schemas = new SchemaSet(SPEC);
   const manifest = readJson(join(SPEC, "examples", "contacts", "dist/manifest.json")) as Record<string, unknown>;
