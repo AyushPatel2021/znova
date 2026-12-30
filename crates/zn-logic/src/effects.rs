@@ -484,8 +484,7 @@ impl<'a> Effects<'a> {
     /// due. A group writing an amount waits for a later round while a group its currency depends on
     /// is due in this one ([`Plan::currency_first`]), so the amount is fitted to the currency the
     /// ops leave, never to one about to change; what the amount feeds waits with it ([`waiting`]).
-    /// `refitting` says what a recompute writing a
-    /// currency does with the amounts it leaves.
+    /// `refitting` says what a recompute writing a currency does with the amounts it leaves.
     async fn settle_rounds(
         &mut self,
         only: Only<'_>,

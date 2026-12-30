@@ -1330,7 +1330,9 @@ fn an_amount_a_delete_rule_reads_must_fit_its_currency_at_the_delete() -> Result
             assert_eq!(read_order(&s, id).await?["currency"], json!(CURRENCY));
             line_record(&s, line).await?;
         }
+        // Both settles are counted, the one that failed on the amount too.
         let before = s.state.run_meter().snapshot().settles_named;
+        assert_eq!(before, 2);
         let set = json!([switch, price("11.5"), delete(gone), price("100")]);
         let (status, body) = run_ops(&s, id, &set).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
