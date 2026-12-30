@@ -2,6 +2,8 @@ import { f, model } from "@znova/sdk";
 
 // The upgrade gate's own model (docs/decisions.md 5 "RO2 gate"): a unique code, so a shipped record of
 // a later version can collide with a seeded one and hold that tenant.
+// Only version 1 indexes the note: version 2's release has a contract step, the drop of that index, that the
+// release before leaves to this one.
 export const Item = model("upgrade_fixture:item", {
   label: "Fixture item",
   help: "A record of the upgrade gate's fixture module",

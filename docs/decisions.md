@@ -10239,9 +10239,9 @@ election (nothing stored).
     framework records; a release from before reads false (the default, also what an older framework's insert
     leaves). A column, not a key of the install state, for the reason of `numbered_indexes` (7.17 part 4): the
     release before reads the state with `deny_unknown_fields`, so a new key would stop it serving the upgraded
-    database (RO2 check 3). `zn_schema::PlanInput::ids` says how a plan makes ids: `Ids::Older` (planning a
-    release recorded before again, its contract or its resumed expand: new tables by default, no flip, the
-    recorded hash, no `ZN-M079`), `Ids::Adopt` (the settled release lacks the flag: new tables always and one flip
+    database (RO2 check 3). `zn_schema::PlanInput::ids` says how a plan makes ids: `Ids::Older` (planning again a
+    release recorded before that has no steps, for its contract or its resumed expand: new tables by default, no
+    flip, the recorded hash, no `ZN-M079`), `Ids::Adopt` (the settled release lacks the flag: new tables always and one flip
     per installed model table of the target, stage `IdsAlways`, expand, R0, so an unchanged target gets them:
     `changes_alone`) and `Ids::Held` (new tables always only). A release an older binary records after the flips
     reads false, so the next run flips again, which changes nothing (the flip is idempotent).
@@ -10506,7 +10506,11 @@ election (nothing stored).
     that died part way leaves an invalid index under the name, which the next run drops and builds
     again (the migrator's `INDEX_VALID` probe). A state recorded before
     them has no `path_indexes` key: its release plans again with `PlanInput::path_indexes: None`
-    (none planned), so its pending contract still hashes to the plan it recorded (`ZN-M079`). An
+    (none planned), so its pending contract still hashes to the plan it recorded (`ZN-M079`). A release that
+    recorded its path indexes but not its steps ("The install executor", *The recorded steps*) is planned again
+    with `PlanInput::path_indexes_recorded`, the ones its own state lists: a path index this planner wants and
+    that release did not record is not created, one it dropped is dropped, so a rule that adds indexes does not
+    strand it (#985). An
     `expanding` release the older framework recorded (no `path_indexes` in its state) is finished the
     same way, planned with `None` so its hash matches and recorded without them (`zn_install` apply.rs
     `plan_toward`), never refused (`ZN-M086`); the next run adds them. Known cost: an older framework
@@ -10807,10 +10811,49 @@ election (nothing stored).
     start's schema check, section 5 "Migrations run outside server startup"): `state` holds the target manifests, the installed
     record (`zn_schema::installed_after`), the retired ids it was planned with (read from each module's
     `schema.lock.json`) and the physical catalog (table and column of every model and field by stable
-    key; a renamed model keeps its table, so the registry resolves names through it). No DDL is
-    stored: a pending contract is planned again from the release before and the newest release's
-    target, and must hash to the plan that release recorded (`ZN-M079`). A target equal to the
+    key; a renamed model keeps its table, so the registry resolves names through it). A target equal to the
     newest release's target plans and records nothing.
+  - **The recorded steps (lead, 2026-12-30, #985).** A release row also holds the steps of its plan, both phases,
+    in the column `steps` (jsonb, nullable, `install-0013-steps`, R0): `{"v": 1, "plan_sha256": ..., "steps":
+    [{"stage", "risk", "subject", "reason", "op": {"kind", ...}}]}`. Its contract, and a run that finishes a
+    stopped expand, run these steps; nothing plans them again.
+    - *Why this changed.* Until then no steps were stored: a pending contract was planned again and had to hash to
+      the plan the release recorded. That holds only while the planner stays the same. One more path index, or one
+      reworded reason, in a later `zn` changed the hash, and the database could then neither contract (`ZN-M079`)
+      nor finish a stopped upgrade (`ZN-M086`) with it.
+    - *What is stored* (`zn_install::steps`) is a closed set of typed ops with names and values, never SQL text; a
+      column type, an op or a stage without its stored form does not compile. The phase is not stored: it is
+      `Stage::phase()`. A JSON default is stored as its text and a decimal as text, since jsonb rewrites numbers.
+      The size is linear in models and fields, like `state`, with no cap.
+    - *Reading them back.* Every name and value goes through the checked constructor it was made with, a stage takes
+      only its own kinds of op, stages never go backwards (checked before they are stored too, `ZN-M079`, so a planner
+      change that puts an op in a new stage fails its first install), and `steps.plan_sha256` must be the row's
+      `plan_sha256`. Steps made for another application role are refused (`ZN-M079`). Anything else (null, another
+      `v`, an unknown kind, another hash) reads as not recorded: one warning with the release and the cause, then
+      the release is planned again as before and must hash to its record (`ZN-M079`, or `ZN-M086` for a stopped
+      one). So `v` stays 1 when a kind is added, and nothing runs that matches neither the row nor its hash.
+    - *Never rendered to compare.* Rendering the steps and comparing the hash would strand a release again on the
+      day the renderer prints an op differently, also one above R1. The approval of a plan above R1 is checked
+      before the row is written, so the row that carries its hash is the proof.
+    - *A stopped run* finishes with the recorded steps, the recorded hash and the recorded state. The same modules
+      only: another target, or a lockfile that retires other ids than the state, stays `ZN-M086`.
+    - *Who writes them.* The insert of the release, and the mark that takes out the numbered builds (7.17 part 4),
+      each in the statement it already sent. A contracted release's steps are set to null in the statement that
+      writes the phase. No path sends a statement more; a run with nothing to do still sends 7.
+    - *Older and newer `zn`.* An older one selects its columns by name, so it never sees `steps`: it plans again, and
+      its own releases have none. A release without steps whose plan the new planner cannot make again (one from
+      before #635, whose replaced index has no reason text today) stays `ZN-M079`; the text gives the way out, `zn
+      migrate --contract` with the release of `zn` that recorded it.
+    - *What stays for now.* The switches that make an older release's plan again (`path_indexes: None`,
+      `path_indexes_recorded`, `older_files`, `numbered_held`, `Ids`) stay until no supported upgrade starts from a
+      release without steps. A new switch of that kind is no longer needed: a planner change needs none.
+    - *Rejected:* the script's text (SQL out of a table, against rule 14), and one switch per planner change (each
+      forgotten one strands a database, which is what happened).
+    - *Shown.* `zn plan` prints the release whose contract is pending with its steps, or that they are planned
+      again and why, or that no run of this `zn` can contract it (`pending_contract` in `--json`). While the release
+      table exists but a column of it is still pending, as on the first upgrade to a `zn` that adds one, it says that
+      what is installed and the pending contract are unknown until `zn migrate` has applied the framework migrations
+      (null in `--json`, the reason in `unknown`), and prints no plan. It never says "nothing" there.
   - **Gates, before anything runs:** a dev build on a database not flagged `dev` is refused
     (`ZN-M070`); a plan whose risk is above `Options::allowed` (R1 by default, since the planner emits
     only R0 and R1) needs the SHA-256 of exactly that plan (`zn_install::plan_sha256`: of the expand
@@ -11516,7 +11559,7 @@ election (nothing stored).
   - **Scripts:** `Plan::psql_script` wraps each such step in the two `SET`s for an operator applying a plan
     by hand with `psql` (no framework path calls it; `zn plan` prints steps, not a script); `Plan::script`,
     the text the plan's SHA-256 covers, leaves them out, so an operator setting never changes a plan's hash
-    and every release recorded before keeps its hash (its contract is planned again and compared).
+    and every release recorded before keeps its hash (one without recorded steps is planned again and compared).
   - **Round trips:** two statements more per concurrent step (both `SET`s), none for any other step; a
     partition run with nothing to do still sends 4 statements in 2 round trips.
   - **Tests:** zn-sql `tests/migrator.rs` (a reader holding its snapshot 8 s, past the 3 s DDL wait: the build
@@ -11625,7 +11668,7 @@ election (nothing stored).
     gives the entry's default order an index led by `kind` (*Filter in the default order*) and every run carries it
     over seeded rows: the run that added it built it `CONCURRENTLY` on them, and a later change to that index's key
     builds the new one and contract-drops the old one there. The model
-    is the same in all three versions, since a sequence's kind, scope, reset and date never change on an installed
+    keeps its sequence in all three versions, since a sequence's kind, scope, reset and date never change on an installed
     field (`ZN-H818`), and every change to the fixture raises the version of each folder it touches, so the old
     server of check 3 meets an installed fixture that is newer, never the same version with another manifest. A
     change that forgets the raise fails check 3 loudly, so the rule needs no gate of its own: measured on #584 with
@@ -11635,8 +11678,15 @@ election (nothing stored).
     migrate` that installs `/2` holds that tenant (`zn_tenant_hold`), and `zn tenant release` (audited) marks the hold
     released and writes its release record (`zn_tenant_hold_release`), as an operator about to deploy a fix would. A
     moved tenant's hold row is deleted by the run that moves it (`zn_install::hold`), so holds are seeded and required
-    only in the held tenant, never listed as unseeded. Every old migrate runs with `--contract` (no older server runs in
-    the job), so no pending release is left for the held tenant to block. The tool lists the framework tables from the
+    only in the held tenant, never listed as unseeded. The first old migrate runs with `--contract`; the second, of
+    `/2`, does not (#985), so the release before leaves its contract to this one, which must run the steps as they
+    were recorded, whatever its planner would plan now. The released hold does not block that contract. `/1` has an
+    index on the item's note and `/2` and `/3` have one on the entry's kind instead (versions 0.1.3, 0.2.5 and
+    0.3.5), so release `/2` builds an index in its expand and drops one in its contract. *One stopped run*
+    (`stopped_run`), in a database of its own (`<prefix>_stop`), comes first: a table holds the name of the index
+    `/2` builds, read from the two manifests, so the release before's run of `/2` must fail and leave its release
+    `expanding`; without the table this release must finish it with the same modules, then contract it and move on
+    with its own. When the release before's `/2` builds no index, the head's fixture folders are used there. The tool lists the framework tables from the
     catalogue (every table whose key leads with `tenant_id`, less the tables of the installed modules' models), and each
     must hold rows before the upgrade starts, in both framework tenants, or for the two hold tables in the held tenant
     (the pattern of zn-auth's isolation `TABLES`, but read from the database so a new table cannot be missed); a table
@@ -11915,8 +11965,8 @@ election (nothing stored).
     `--contract` is no way out): nothing is changed, so the pending release stays `Expanded` and serves. It is
     not skipped while the new target goes on, because the new release's expand needs it: the releases are read
     as the settled one, the one before it and one expanding (`apply::from_rows`), one `Expanded` at a time, and
-    a pending contract is planned again from the release before (`plan_recorded(before, state)`, checked
-    against its recorded hash), so expanding past it would lose its drops for good, and the release before
+    a pending contract is run by the next release only (its recorded steps, or planned again from the release
+    before it), so expanding past it would lose its drops for good, and the release before
     the pending one, which still serves while it is `Expanded`, would have to serve beside two newer ones.
     Ending the run with success while leaving the new target uninstalled would quietly not deploy what was
     asked. A held tenant refuses that contract the same way (`ZN-M091`, `ContractHeld`). Not `EDGE_LOCK`: the
@@ -12133,7 +12183,9 @@ election (nothing stored).
   reservation is removed in the change that builds it. Grep `sql-00` in `crates/` and this file before choosing
   one. The same goes for zn-install ids (`install-00`): `install-0009-release-sync` is taken by #849 (section 5
   "A contract waits for every tenant of its release") and `install-0010-ids` by #754 PR A (section 5 "Ids generated
-  always"), so the next free one is `install-0011`.
+  always"); `install-0011` is held for #906, `install-0012` for #521, `install-0014` for the module identity and
+  `install-0015` for #982, and `install-0013-steps` is taken by #985 (section 5 "The install executor"), so the next
+  free one is `install-0016`.
 - **The delete job's walk (`sql-0023-cascade-walk`, 2026-12-28, #833 part 3b step 5a, lead under autopilot, D3 and
   D8; `zn_sql::cascade::walk_migrations`, appended to the cascade tenant migrations so the server applies it with
   them)**, risk R0, expand only, no new table (the upgrade gate's check 6 and its seed unchanged):
@@ -16187,8 +16239,8 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     is not raised for exactly this change; a kind change of a `file` field still is. An optional field made
     required in the same release is refused with `ZN-M020`, as for any column: its rows may hold no file.
   - *Releases an older framework recorded.* A release state whose target holds a `file` field and whose
-    recorded columns hold no reference (`State::file_handles`) is planned again with `PlanInput::older_files`
-    (file fields as handles), so its contract hashes to the plan it recorded, as `path_indexes: None` does for
+    recorded columns hold no reference (`State::file_handles`) has no recorded steps and is planned again with
+    `PlanInput::older_files` (file fields as handles), so its contract hashes to the plan it recorded, as `path_indexes: None` does for
     path indexes, and a release such a framework left expanding is finished as it planned it. An unchanged
     target still makes a release when its handles move (`moves_file_handles`, beside `changes_path_indexes`).
   - *The read.* `zn_sql::query::FileJoin`: per file field a `LEFT JOIN` on `zn_file` and `zn_blob`, each
@@ -21666,9 +21718,8 @@ counts, the measured contention, the names of the functions and settings it adde
   cannot move is (section 5 "Shipped data"), instead of one tenant's records stopping every tenant's upgrade. The
   index is one object over every tenant's rows, so a hold alone cannot let it build: the run forgets the held
   tenants' finished targets, records the expanding release as an older framework's (`numbered_indexes` false and
-  the hash of its plan without those builds, `Migrator::mark_release_older`, one guarded statement), and resumes it
-  once, which finishes it without the index, so a contract plans again to what it recorded, as for a release an
-  older framework left. Such a hold differs from the others in two ways, both needed so the next run can build
+  the hash and the steps of its plan without those builds, `Migrator::mark_release_older`, one guarded statement), and
+  resumes it once, which finishes it without the index, so its contract runs what it recorded. Such a hold differs from the others in two ways, both needed so the next run can build
   again: it never holds back the contract nor refuses a new target with `ZN-M091` (a later release contracts the
   one before first, and waiting for these tenants would stop every later run before its build), and a held
   tenant's data moves like any other's, while the move keeps its hold and records no target for it until the

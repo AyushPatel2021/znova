@@ -179,6 +179,13 @@ apply, then the schema plan from the installed modules to the ones on ZN_MODULE_
 with its risk (R0 metadata only, R1 scans or index builds; R2 and R3 need a human), the phase
 (expand now, contract at the next release), the warnings and the plan's SHA-256, which
 zn migrate --confirm-risk takes when the risk is above R1.
+A release whose contract is still pending is shown first, with the steps the next release or zn
+migrate --contract runs: as it recorded them, or planned again, with the reason; or why no run of
+this zn can run them. --json: pending_contract {release, steps, planned_again, refused}, null when
+none is pending.
+When an install migration is still to apply on a database that has releases, what is installed and
+the pending contract are unknown until zn migrate has applied it: no plan then. --json: every key
+but framework_pending is null and unknown holds the reason (null otherwise).
 Reads the configuration zn migrate reads (ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL,
 ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH): the migration ledger over ZN_ADMIN_DATABASE_URL, the
 installed release over ZN_DATABASE_URL. Writes nothing.

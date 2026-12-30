@@ -84,10 +84,10 @@ const REMAINING: &str = "SELECT GREATEST(0, ceil(EXTRACT(epoch FROM ($1::timesta
 /// The newest `$1` releases, newest first, beside the mark (one row with nulls when there is no
 /// release): its release, its G and the floor a run's wait keeps ([`floor`]).
 const LATEST_MARKED_HEAD: &str = r#"SELECT "r"."id", "r"."phase", "r"."plan_sha256", "r"."state",
- "r"."numbered_indexes", "r"."ids_always", "m"."release_id", "m"."wait_ms", "#;
+ "r"."numbered_indexes", "r"."ids_always", "r"."steps", "m"."release_id", "m"."wait_ms", "#;
 const LATEST_MARKED_TAIL: &str = r#"
  FROM (SELECT 1) AS "one"
- LEFT JOIN LATERAL (SELECT "id", "phase", "plan_sha256", "state", "numbered_indexes", "ids_always"
+ LEFT JOIN LATERAL (SELECT "id", "phase", "plan_sha256", "state", "numbered_indexes", "ids_always", "steps"
   FROM "zn_schema_release" ORDER BY "id" DESC LIMIT $1::int8) AS "r" ON true
  LEFT JOIN "zn_relaxed_mark" AS "m" ON "m"."name" = 'framework'
  ORDER BY "r"."id" DESC"#;
@@ -152,8 +152,8 @@ fn mark_set() -> String {
 fn insert_marked() -> String {
     format!(
         "WITH \"r\" AS (INSERT INTO \"zn_schema_release\" \
-         (\"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\", \"ids_always\", \"sync_sha256\") \
-         VALUES ($1::text, $2::text, $3::jsonb, true, true, $5::text) RETURNING \"id\"), \
+         (\"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\", \"ids_always\", \"sync_sha256\", \
+         \"steps\") VALUES ($1::text, $2::text, $3::jsonb, true, true, $5::text, $6::jsonb) RETURNING \"id\"), \
          \"m\" AS (INSERT INTO \"zn_relaxed_mark\" (\"name\", \"release_id\", \"wait_ms\") \
          SELECT 'framework', \"id\", $4::int8 FROM \"r\"{}) SELECT \"id\" FROM \"r\"",
         mark_upsert()
@@ -161,10 +161,11 @@ fn insert_marked() -> String {
 }
 
 /// Moves release `$1` to phase `$2` and marks release `$3` with G `$4`, in one statement: a run's
-/// finish.
+/// finish. A contracted release loses its steps, as in `Migrator::set_release_phase`.
 fn set_phase_marked() -> String {
     format!(
-        "WITH \"p\" AS (UPDATE \"zn_schema_release\" SET \"phase\" = $2::text \
+        "WITH \"p\" AS (UPDATE \"zn_schema_release\" SET \"phase\" = $2::text, \
+         \"steps\" = CASE WHEN $2::text = 'contracted' THEN NULL ELSE \"steps\" END \
          WHERE \"id\" = $1::int8) \
          INSERT INTO \"zn_relaxed_mark\" (\"name\", \"release_id\", \"wait_ms\") \
          VALUES ('framework', $3::int8, $4::int8){}",
@@ -373,14 +374,15 @@ impl Migrator {
 
     /// [`Migrator::insert_release`] and [`Migrator::set_relaxed_mark`] of the new id with G
     /// `wait_ms`, in one statement, the release recording `sync_sha256`, the key of the target its
-    /// run moves tenants to (`RELEASE_SYNC_COLUMN`, #849); returns the id.
+    /// run moves tenants to (`RELEASE_SYNC_COLUMN`, #849), and `steps`, its plan's
+    /// ([`Release::steps`], #985); returns the id.
     ///
     /// # Errors
     /// `ZN-S321`; `ZN-S322` when no id comes back.
     pub async fn insert_release_marked(
         &self,
         (phase, plan_sha256, sync_sha256): (ReleasePhase, &str, &str),
-        state: serde_json::Value,
+        (state, steps): (serde_json::Value, serde_json::Value),
         wait_ms: i64,
     ) -> Result<i64, DbError> {
         let params = vec![
@@ -389,6 +391,7 @@ impl Migrator {
             Value::Json(state),
             Value::Int(wait_ms),
             Value::Text(sync_sha256.to_owned()),
+            Value::Json(steps),
         ];
         let rows = run(&self.client, &stmt(&insert_marked(), params)).await?;
         match rows.first().and_then(|r| r.first()) {

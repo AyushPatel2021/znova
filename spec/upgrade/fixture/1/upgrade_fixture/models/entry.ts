@@ -2,8 +2,9 @@ import { f, model } from "@znova/sdk";
 
 // A numbered record of the upgrade gate (docs/decisions.md 5 "RO2 gate", 7.17): its number is drawn per kind
 // and per year of its date, so the seed fills the sequence counter table with series that use both the scope
-// and the period part of the key. The model is the same in every fixture version: a sequence's kind, scope,
-// reset and date never change on an installed field (ZN-H818).
+// and the period part of the key. The sequence is the same in every fixture version: its kind, scope, reset and
+// date never change on an installed field (ZN-H818). `kind` has its own index from version 2 on, so version 2's
+// release builds an index in its expand while its contract drops the one on the item's note.
 export const Entry = model("upgrade_fixture:entry", {
   label: "Fixture entry",
   help: "A numbered record of the upgrade gate's fixture module",

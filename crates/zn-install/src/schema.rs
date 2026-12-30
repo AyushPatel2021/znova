@@ -157,7 +157,7 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
     let n = Names::new()?;
     Ok(vec![
         FrameworkMigration {
-            id: "install-0001-release",
+            id: RELEASE_MIGRATION,
             ops: release_tables()?,
         },
         FrameworkMigration {
@@ -215,6 +215,12 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
         FrameworkMigration {
             id: IDS_MIGRATION,
             ops: zn_sql::control::migrator::release_ids_column()?,
+        },
+        // The steps each release recorded, so the release before still reads the state
+        // (docs/decisions.md 5 "The install executor", #985).
+        FrameworkMigration {
+            id: STEPS_MIGRATION,
+            ops: zn_sql::control::migrator::release_steps_column()?,
         },
     ])
 }
@@ -495,6 +501,16 @@ pub const RELEASE_SYNC_MIGRATION: &str = "install-0009-release-sync";
 /// one whose module ids were made by default).
 pub const IDS_MIGRATION: &str = "install-0010-ids";
 
+// ── the steps a release recorded (docs/decisions.md 5 "The install executor", #985) ──
+
+/// The framework migration that adds `zn_schema_release.steps` (risk R0: a nullable column with no
+/// default on a control table, metadata only, nothing backfilled; a release before it reads null
+/// and is planned again).
+pub const STEPS_MIGRATION: &str = "install-0013-steps";
+
+/// The framework migration that creates `zn_schema_release`: before it nothing is installed.
+pub const RELEASE_MIGRATION: &str = "install-0001-release";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,7 +537,8 @@ mod tests {
                 "install-0008-numbered",
                 "sql-0011-cascade",
                 "install-0009-release-sync",
-                "install-0010-ids"
+                "install-0010-ids",
+                "install-0013-steps"
             ]
         );
         let relaxed: Vec<String> = lists[6].ops.iter().flat_map(DdlOp::statements).collect();
@@ -649,17 +666,18 @@ mod tests {
     // ── which framework's ids a release made (#754) ──
 
     #[test]
-    fn the_ids_column_is_added_last_with_a_constant_default() {
+    fn the_ids_column_is_added_with_a_constant_default() {
         let role = Ident::new("zn_app").ok().and_then(|i| AppRole::new(i).ok());
         let Some(role) = role else {
             panic!("role");
         };
         let lists = framework_migrations(&role).unwrap_or_else(|e| panic!("{e}"));
-        let last = lists
-            .last()
+        let ids = lists
+            .iter()
+            .find(|m| m.id == IDS_MIGRATION)
             .map(|m| (m.id, m.ops.iter().flat_map(DdlOp::statements).collect()));
         assert_eq!(
-            last,
+            ids,
             Some((
                 IDS_MIGRATION,
                 vec![
@@ -669,6 +687,29 @@ mod tests {
                 ]
             )),
             "metadata only: every release before it reads false"
+        );
+    }
+
+    // ── the steps a release recorded (#985) ──
+
+    #[test]
+    fn the_steps_column_is_nullable() {
+        let role = Ident::new("zn_app").ok().and_then(|i| AppRole::new(i).ok());
+        let Some(role) = role else {
+            panic!("role");
+        };
+        let lists = framework_migrations(&role).unwrap_or_else(|e| panic!("{e}"));
+        let steps = lists
+            .iter()
+            .find(|m| m.id == STEPS_MIGRATION)
+            .map(|m| (m.id, m.ops.iter().flat_map(DdlOp::statements).collect()));
+        assert_eq!(
+            steps,
+            Some((
+                STEPS_MIGRATION,
+                vec!["ALTER TABLE \"zn_schema_release\" ADD COLUMN \"steps\" jsonb".to_owned()]
+            )),
+            "metadata only: every release before it reads null"
         );
     }
 }

@@ -31,6 +31,12 @@ pub struct PlanInput<'a> {
     /// database). `None` plans none of them, as the planner did before they existed: only to plan a
     /// release recorded then again, so its contract still hashes to the plan it recorded.
     pub path_indexes: Option<&'a BTreeSet<PathIndex>>,
+    /// The path indexes a release recorded in its state after its plan ran: only to plan a release
+    /// recorded without its steps again (docs/decisions.md 5 "Indexes for declared paths", #985).
+    /// Set, the plan creates only the wanted ones the release holds and drops only the installed
+    /// ones it does not, so a path this planner learned to index since changes nothing. `None` for
+    /// every plan that is not one made again.
+    pub path_indexes_recorded: Option<&'a BTreeSet<PathIndex>>,
     /// `true` plans `file` fields as the planner did before they were references: a `jsonb`
     /// handle named after the field, with no key and no index of its own, and an installed handle
     /// left as it is. Only to plan a release a framework from before recorded again, so its
@@ -209,11 +215,22 @@ pub enum Stage {
 }
 
 impl Stage {
+    /// Every stage is named: a recorded step holds its stage, never its phase, so one left out
+    /// would run in the wrong phase (docs/decisions.md 5 "The install executor", #985).
     #[must_use]
     pub fn phase(self) -> Phase {
         match self {
+            Self::CreateTable
+            | Self::DropUnboundIndex
+            | Self::AddColumn
+            | Self::AlterColumn
+            | Self::Comment
+            | Self::Check
+            | Self::ForeignKey
+            | Self::Validate
+            | Self::Index
+            | Self::IdsAlways => Phase::Expand,
             Self::DropDefault | Self::DropForeignKey | Self::DropIndex => Phase::Contract,
-            _ => Phase::Expand,
         }
     }
 }

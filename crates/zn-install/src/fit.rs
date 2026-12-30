@@ -97,15 +97,15 @@ pub fn fit(latest: Vec<Release>, target: &[Manifest]) -> Result<(Fit, State), In
     let compared = versions(&r.state.installed, target);
     let only_lower =
         compared.removed.is_empty() && compared.higher.is_empty() && !compared.lower.is_empty();
-    let fit = if let Some((release, _, newer)) = &r.expanding {
-        if newer.target == target {
-            Fit::Behind(Behind::Expanding { release: *release })
+    let fit = if let Some(newer) = &r.expanding {
+        if newer.state.target == target {
+            Fit::Behind(Behind::Expanding { release: newer.id })
         } else if r.settled.is_some() && r.state.target == target {
             Fit::Same
         } else if r.settled.is_some() && only_lower {
             Fit::Older
         } else {
-            Fit::Behind(Behind::Unfinished { release: *release })
+            Fit::Behind(Behind::Unfinished { release: newer.id })
         }
     } else if r.settled.is_none() {
         Fit::Behind(Behind::Nothing)
@@ -152,6 +152,7 @@ mod tests {
             state: state.to_json().unwrap_or_else(|e| panic!("{e}")),
             numbered_indexes: true,
             ids_always: true,
+            steps: None,
         }
     }
 
@@ -248,6 +249,7 @@ mod tests {
             state: json!({"nope": 1}),
             numbered_indexes: true,
             ids_always: true,
+            steps: None,
         };
         assert!(fit(vec![bad], &[]).is_err());
     }

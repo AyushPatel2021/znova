@@ -223,6 +223,7 @@ mod tests {
                 state: state.to_json().unwrap_or_else(|e| panic!("{e}")),
                 numbered_indexes: true,
                 ids_always: true,
+                steps: None,
             }]
         });
         SchemaVersion {
