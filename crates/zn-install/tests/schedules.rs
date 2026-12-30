@@ -193,7 +193,7 @@ async fn tick_held(db: &Db) -> common::Result<zn_jobs::Ticked> {
 /// Whether T1's schedule is marked missed, and whether it is due.
 async fn tidy(db: &Db) -> common::Result<(bool, bool)> {
     let tx = db.begin(T1).await?;
-    let now = queue::tick(&tx).await?.ok_or("the tick lock is free")?;
+    let now = queue::try_tick(&tx).await?.ok_or("the tick lock is free")?;
     let states = queue::schedules(&tx).await?;
     tx.rollback().await?;
     let st = states.iter().find(|s| s.name == TIDY).ok_or("no state")?;
@@ -229,7 +229,9 @@ async fn a_release_waits_for_the_tick_that_still_saw_the_hold() -> common::Resul
     let (t, executor, modules) = held_with_a_missed_firing(&path).await?;
     // The running tick: its lock taken, its states read while the hold was there.
     let tick = t.db().begin(T1).await?;
-    let now = queue::tick(&tick).await?.ok_or("the tick lock is free")?;
+    let now = queue::try_tick(&tick)
+        .await?
+        .ok_or("the tick lock is free")?;
     let mut marked = queue::schedules(&tick).await?;
     marked.retain(|s| s.name == TIDY);
     for s in &mut marked {

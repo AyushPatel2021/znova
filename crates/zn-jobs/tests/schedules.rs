@@ -551,7 +551,7 @@ async fn after_refusal(
     }
     .check(&format!("a refused firing under {admit:?}"), sent)?;
     let tx = t.db().begin(T1).await?;
-    let now = queue::tick(&tx).await?.ok_or("the tick lock is free")?;
+    let now = queue::try_tick(&tx).await?.ok_or("the tick lock is free")?;
     let states = queue::schedules(&tx).await?;
     tx.rollback().await?;
     let st = states.first().ok_or("no state")?;
