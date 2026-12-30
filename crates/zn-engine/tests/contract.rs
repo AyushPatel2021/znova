@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use zn_engine::check::{Severity, check};
 use zn_engine::encoding::{encoding, is_logic_decimal, system_encoding};
 use zn_engine::filter::{Filter, Op};
-use zn_engine::manifest::{Constraint, FieldKind, LOGIC_FILE, Manifest};
+use zn_engine::manifest::{Constraint, FieldKind, LOGIC_FILE, MAX_ACTION_PARAMS, Manifest};
 use zn_engine::physical::SYSTEM_COLUMNS;
 
 fn spec() -> PathBuf {
@@ -174,6 +174,10 @@ fn examples_cover_every_field_kind() {
 fn schemas_list_the_rust_kinds_and_operators() {
     let manifest_schema = read_json(&spec().join("manifest.schema.json"));
     let defs = &manifest_schema["$defs"];
+    assert_eq!(
+        defs["action"]["properties"]["params"]["maxItems"],
+        json!(MAX_ACTION_PARAMS)
+    );
     let mut kinds: Vec<String> = [
         "kind_string",
         "kind_plain",

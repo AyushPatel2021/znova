@@ -1043,7 +1043,14 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   and `pii` arguments are kept out of logs like `pii` fields. Reason: actions such as cancelling with a
   reason or moving to a date need input the records do not hold; reusing the field kinds gives one
   validator, one encoding and the same widgets later. Trade-off: no list arguments; an action on many
-  records takes them as its records.
+  records takes them as its records. **At most 64 arguments** (2026-12-30, #968): one more is refused,
+  never cut, by the SDK at definition (`ZN-M047`), by `zn check` and so by every registry load
+  (`ZN-E194`, at `<action>/params`) and by the manifest schema (`maxItems`). 64 is the size of the
+  action's other input list, `reads` (`ZN-E236`), and of one view element's attributes, above any form
+  one action needs; it also bounds the ref-argument read to one branch per target model, at most 64.
+  It bounds a definition, not data, so it is a contract limit and no `ZN_*` setting. A module written
+  with more is refused at build, check, install and server load after the upgrade and is fixed in its
+  source; no shipped module has more than one, and there is no customer yet, so there is no grace path.
 - **Write sets that create related records** (2026-11-22): a `create` op may carry `tmp: "<label>"`
   (a non-blank string). Later ops of the same write set write `{ "tmp": "<label>" }` wherever an id is
   expected: an update or delete target (`id`), a `ref` value, a `ref_many` entry. Labels resolve in op
