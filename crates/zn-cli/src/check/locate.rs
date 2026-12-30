@@ -6,7 +6,8 @@
 //! `models/<owner>_<entity>.ts`; `/roles` is `roles.ts`; `/access/<i>` and `/rules/<i>` are the
 //! `access` section of their model's file; `/principal` is the
 //! principal model's file; `/views/<i>` is `views/<name>.vue`, at the root attribute the pointer
-//! names as written (`group_by` is `group-by`, `lane_page` is `lane-page`), else the root's line;
+//! names as written (`group_by` is `group-by`, `lane_page` is `lane-page`, and
+//! `/views/<i>/options/sticky_columns/phone` is `sticky-columns`), else the root's line;
 //! `/views/<i>/template/...` and `/view_patches/<i>/...` are `views/<name>.vue` at the deepest line
 //! the manifest records along the pointer (an element's, a directive's or an op's), or the line of
 //! the attribute the pointer ends in when it follows that element within a few lines;
@@ -327,7 +328,8 @@ fn generated(dir: &Path, manifest: &Value, name: &str) -> Option<Place> {
 
 /// `/views/<i>/...`: `views/<name>.vue`, at the line of the root attribute the pointer names, as
 /// written (`group-by`, `lane-page`), else at the root's line. The id and the kind are no attribute
-/// (the file names one, the tag the other), so they point at the root.
+/// (the file names one, the tag the other), so they point at the root. Below `options` the attribute
+/// is the option's, whatever device class follows it (decisions 4.2 part 12).
 fn view(dir: &Path, id: &str, segments: &[String]) -> Option<Place> {
     // Only a view's file name reaches the folder: a malformed id never names a path.
     let name = entity(id).filter(|n| crate::scaffold::is_snake(n))?;
@@ -340,10 +342,15 @@ fn view(dir: &Path, id: &str, segments: &[String]) -> Option<Place> {
             .get(i)
             .is_some_and(|l| opens_view(if i == template { after_template(l) } else { l }))
     })?;
-    let key = segments
-        .get(2..)
-        .and_then(|rest| rest.iter().rev().find(|s| index(s).is_none()))
-        .filter(|k| !matches!(k.as_str(), "id" | "kind"));
+    let key = match segments.get(2..) {
+        Some([options, rest @ ..]) if options == "options" => rest.first(),
+        Some(rest) => rest
+            .iter()
+            .rev()
+            .find(|s| index(s).is_none())
+            .filter(|k| !matches!(k.as_str(), "id" | "kind")),
+        None => None,
+    };
     let line = key
         .and_then(|k| find_attribute(&lines, &k.replace('_', "-"), root, KEY_WINDOW))
         .unwrap_or(root);

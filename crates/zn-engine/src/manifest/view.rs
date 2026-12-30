@@ -1,17 +1,20 @@
 //! Views in the manifest (docs/decisions.md 4.2 part 11, VK1): each view's root declaration from
 //! `views/<name>.vue`, its id, kind, model, label, default grouping and kind keys, and its template
-//! tree (the root's children, [`template`], decisions 4.4 part 1); the view patches of a module are
-//! in [`patch`]. The build reads the files (the SDK's `view-files.ts`); `zn check` checks the kinds,
-//! the fields and the visibility (`check::views`, the Rust half of VK1). The element policy both
-//! sides apply is read from the SDK's `view-policy.json` ([`policy`], decisions 4.4 part 3).
+//! tree (the root's children, [`template`], decisions 4.4 part 1), and its options ([`option`],
+//! decisions 4.2 part 12); the view patches of a module are in [`patch`]. The build reads the files
+//! (the SDK's `view-files.ts`); `zn check` checks the kinds, the fields and the visibility
+//! (`check::views`, the Rust half of VK1). The element policy both sides apply is read from the
+//! SDK's `view-policy.json` ([`policy`], decisions 4.4 part 3).
 //! `packages/sdk/src/manifest.ts` mirrors these types and `packages/sdk/src/view-limits.ts` copies
 //! the constants, compared by an SDK test.
 
 pub mod grammar;
+pub mod option;
 pub mod patch;
 pub mod policy;
 pub mod template;
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::de::{self, MapAccess, Visitor};
@@ -33,6 +36,9 @@ pub const MAX_GROUP_DEFAULT_TERMS: usize = 8;
 /// bound, which zn-server's `PAGE_MAX` is also defined as. A size above the live page settings is
 /// fitted by the read with its continuation, never refused.
 pub const MAX_VIEW_PAGE: u32 = zn_sql::render::MAX_LIMIT;
+/// Characters of a view option's text value (part 12): a word of a list or a name, never prose. No
+/// option takes a longer one, the schema refuses it and a message quotes no more of it.
+pub const MAX_VIEW_OPTION_TEXT: usize = 64;
 /// Bytes of one attribute value, one directive expression or one interpolation's expression in a
 /// view or a patch (4.4 part 2): a longer expression belongs in the view's script, and the
 /// manifest stays small.
@@ -92,6 +98,14 @@ pub struct View {
     /// The field ending them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<String>,
+    /// The kind's options the author set (part 12), by manifest name; left out when none is set,
+    /// refused when written empty. Which exist and which values they take is `check::view_options`'.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "option::options"
+    )]
+    pub options: BTreeMap<String, option::OptionValue>,
     /// The root's children (4.4 part 1); left out when the root has none (the kind's generated
     /// content shows), refused when written empty.
     #[serde(
