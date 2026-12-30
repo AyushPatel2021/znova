@@ -8542,8 +8542,8 @@ by part 10. Nothing here is built.
   that comes with the views pipeline and its readers (the tree checks of 4 "Views": fields, widgets, actions and
   patch targets; patches; the client compile and the open item "Compiled client per module set"), as one more
   optional key, `template`, under 11.3's rule for new keys (written since 4.4 PR 3). Also not in VK1: a view's default order and filter
-  (#642), part 10's `mode`, `zoom` and `type` (options since part 12) and its measures (#627 build step 1,
-  `ZN-E516`), the declared-path indexes of `start` and `end` (VK4) and of a board's grouping (VK10), a screen's `views` (4.3 step
+  (#642), part 10's `mode`, `zoom` and `type` (options since part 12) and its measures (#627 build step 1, `ZN-E516`),
+  the declared-path indexes of `start` and `end` (VK4) and of a board's grouping (VK10), a screen's `views` (4.3 step
   5) and the part kinds (4.1 steps 2 and 3). Reason: one manifest change now for every root key already decided,
   and the tree once something reads it, so its shape is designed against its readers. The views pipeline is
   #710.
@@ -8735,15 +8735,17 @@ by part 10. Nothing here is built.
   with that folder's version raised (5 "RO2 gate": every change to the fixture raises the version of each folder it
   touches). `/2` is the folder the gate's check 3 meets: the old server serves the head's `/2` after the new
   release's migrate, and only the new release serves `/3`. So a writer whose release before has no reader fails
-  check 3, and the rule needs no gate of its own. It holds for `views` now, for part 12's
-  `options`, and later for `template` and a screen's `views`. `spec/examples`, which the gate does not install, follow the same order, since
+  check 3, and the rule needs no gate of its own. It holds for `views` now, for part 12's `options`, and later for
+  `template` and a screen's `views`. `spec/examples`, which the gate does not install, follow the same order, since
   their writer comes after the reader.
 - **The same holds for a value an older release's check refuses.** `check/views.rs` runs in the registry load at
   the server's start (11.5, `ZN-H432`), so release N-1 stops serving once release N's modules hold a value N-1
   refuses, even under a key it knows: a bucket or a `|` in a default before VK2 or VK6, a view of a kind going from
   reserved to built (`map`, VK9; `insights`, `preview` and `assistant` with 4.1). So VK2, VK6, VK9 and 4.1's steps
   each lift their refusal in one pull request, alone, and modules on the module path use the value (the fixture's
-  `/2` first) only from a later pull request, and once releases are cut, a later release.
+  `/2` first) only from a later pull request, and once releases are cut, a later release. Part 12's options file
+  follows the same rule: a new option, value or device class or a wider range lands alone, modules use it from a
+  later release, and nothing in it shrinks without a contract step.
 - A disabled view: `module.disabled` takes `views/<name>.vue` (the place 5 "Disabled files" kept for it), its name
   of the same grammar and length as a view's file name (up to 70 bytes for a generated view's name, 11.1). The
   build does not parse it and writes no entry for it; `ZN-M041` and `ZN-E185` accept the form, and `ZN-E185`
@@ -8985,39 +8987,49 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
   snake case, a name every root or a kind key has already (`model`, `name`, `label`, `group_by`, `start`, `end`:
   on the root both would be one attribute; the sizes are options, so theirs are free), `min` above `max`, an enum
   that is empty, repeats a value or has one outside `[a-z][a-z0-9_]*` (so a value never holds the `,`, `:` or space
-  that separates values per device class on the root), a default outside its type, a size with other bounds than 1
-  to `MAX_VIEW_PAGE`, a retired option whose replacement is not an option in use of the kind.
+  that separates values per device class on the root), a type that takes a text of more than `MAX_VIEW_OPTION_TEXT`
+  (64) characters, a default outside its type, a retired option whose replacement is not an option in use of the
+  kind.
 - **Device classes are data**, ordered from the narrowest: `{name, max_width?}` in CSS pixels, at most 8
   (`MAX_DEVICE_CLASSES`), the widths rising and only the last without one, so every width falls in exactly one class.
   Today `phone` to 599, `tablet` to 1023, `desktop` above. `all` never names a class.
-- **An option** has a `type` (`int` with `min` and `max`, `bool`, `enum` with its `values`, or `name`: the identifier
-  form `[a-z][a-z0-9_]*` up to `max` characters, for a value only the client knows, such as a chart type it registers
-  later), a `default`, `devices` (whether a view may give a value per device class), `prefer` (where a user's own value
-  is kept: `none`, `session`, `layout`, or `device`, the layout per device) and, when it is retired, `retired` naming
-  the option that replaces it. A retired option stays accepted, with a warning, and is never removed from the file.
+- **An option** has a `type` (`int` with `min` and `max`, `size`, `bool`, `enum` with its `values`, or `name`: the
+  identifier form `[a-z][a-z0-9_]*` up to `max` characters, for a value only the client knows, such as a chart type a
+  module registers), a `default`, `devices` (whether a view may give a value per device class), `prefer` (where a
+  user's own value is kept: `none`, `session`, `layout`, or `device`, the layout per device) and, when it is retired,
+  `retired` naming the option that replaces it. A retired option stays accepted, with a warning, and is never removed
+  from the file.
 - **The options today:**
 
   | Kind | Option | Type | Default | Per device | Preference |
   |---|---|---|---|---|---|
   | `list` | `presentation` | `cards`, `table` | `table`, on a phone `cards` (part 8) | yes | device |
-  | `list` | `sticky_columns` | 0 to 8 | 1 | yes | none |
+  | `list` | `sticky_columns` | 0 to 8 | 0, on a phone 1 | yes | none |
   | `list` | `resize` | bool | true | no | none |
-  | `list` | `page` | size | 80 | no | session (docs/design.md "Pager") |
-  | `list` | `groups`, `group_page` | size | 20 | no | none |
-  | `board` | `page`, `columns`, `lanes`, `lane_page` | size | 20, 20, 10, 5 | no | none |
+  | `list` | `page` | size | 80 | yes | session (docs/design.md "Pager") |
+  | `list` | `groups`, `group_page` | size | 20, 80 | yes | none |
+  | `board` | `page` | size | 20, on a phone 10 | yes | none |
+  | `board` | `columns`, `lanes`, `lane_page` | size | 20, 10, 5 | yes | none |
   | `calendar` | `mode` | `month`, `week`, `day` | `month` | no | layout |
-  | `timeline` | `page`, `rows` | size | 20 | no | none |
+  | `timeline` | `page`, `rows` | size | 20 | yes | none |
   | `timeline` | `zoom` | `day`, `week`, `month`, `quarter`, `year` | `month` | no | layout |
   | `chart` | `type` | name, at most 32 | `bar` | no | layout |
 
-  A size is a whole number from 1 to `MAX_VIEW_PAGE`, the same on every device. It is a page, never a cap (rule 18): a
-  size above the live page setting gets a full page and `next`.
+- **A size is a type of its own**, `{"kind": "size"}`: how many records or groups one page of a read holds, a whole
+  number from 1 to `MAX_VIEW_PAGE`. The bound is the type's, so no option repeats it and no reader finds a size by its
+  name; a module's kind will declare its sizes the same way. It is a page, never a cap (rule 18): a size above the live
+  page setting gets a full page and `next`.
+- **A size may differ per device class** (lead, 2026-12-30; it replaces "the same on every device"). The client sends
+  the page as its read's limit and knows its device, so nothing on the server depends on one value, and every read
+  stays bounded by its page. A phone shows one board column at a time, so its page there is 10. `ViewKind::size` takes
+  the general value (PR 3).
 - **In the manifest** a view gains one optional key, `options`, after `end`: option name to value, sorted, left out
   when the author set none, so no manifest moves until a view writes one. A value is a scalar (a whole number, a
   boolean or a text), or an object from device class to scalar with the general value, when there is one, under `all`:
   `{"sticky_columns": {"all": 1, "phone": 2}}`. One form per value, as a group term has (11.3): an empty object, `all`
-  alone, an option or a class twice, nesting, `null` and a number that is not whole are refused when the manifest is read. On the
-  root the author will write `sticky-columns="1, phone: 2"` (PR 2).
+  alone, an option or a class twice, nesting, `null` and a number that is not whole are refused when the manifest is
+  read. The manifest schema also refuses a text of more than `MAX_VIEW_OPTION_TEXT` characters, and a finding quotes no
+  more of one. On the root the author will write `sticky-columns="1, phone: 2"` (PR 2).
 - **The registry.** `ViewKind.options` holds a kind's options, borrowed from the table, so a registry load copies none
   and a view without options costs nothing. The kinds that gained options (`list`, `board`, `calendar`, `timeline`,
   `chart`) are at version 2 (11.4: the version rises when a kind's keys change). A module's kind declares no options
@@ -9028,13 +9040,18 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
   - `ZN-E571`: the kind does not declare the option.
   - `ZN-E572`: a value outside the option's type, a device class that does not exist, or a size the view also sets at
     its top level.
-  - `ZN-E573`: a value per device class on an option with one value for every device; its values are not judged beside
-    it.
+  - `ZN-E573`: a value per device class on an option with one value for every device (`resize`, `mode`, `zoom`, a
+    chart's `type`); its values are not judged beside it.
   - `ZN-E574`, a warning: the option is retired; the message names its replacement, and its value is still checked.
 - **The old top-level sizes keep working** until PR 4: no key, check or row of theirs changes in PR 1. A size is
-  written at the top level or in `options`, never both on one view (`ZN-E572`). Until PR 3 a reader takes the
-  top-level size, then the option's general value, then the kind's default; a test holds the registry's own size
-  defaults equal to the file's until they go.
+  written at the top level or in `options`, never both on one view (`ZN-E572`). Until PR 3 `ViewKind::size` does not
+  read `options`: it takes the top-level size, then the kind's default. So no module writes a size in `options` before
+  PR 3 is in, also when PR 2 lands first. A test holds the registry's own size defaults equal to the file's general
+  ones until they go.
+- **The file only grows.** Release N-1 refuses at its start what its own file does not hold (11.3), so a new option,
+  value or device class or a wider range lands alone and modules use it from a later release. An option is retired,
+  never removed, and a value, a class or a range never shrinks without a contract step (section 5), since installed
+  views may hold what would go.
 - **The reader** (PR 2) takes the first valid value of: the session, the user's layout, the tenant (reserved), the view,
   the kind's default. Within a layer a class's value wins over the general one. A stale value (an option, class or value
   the table no longer knows) is skipped, never an error, as part 10 treats a stale layout.
@@ -9043,11 +9060,11 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
 - **Pull requests.** 1, the contract (Rust and the SDK's types; built, 2026-12-30). 2, TypeScript: zn-build writes
   `options` from the root's attributes (`ZN-M225` an unknown attribute, replacing that clause of `ZN-E519`;
   `ZN-M226` a bad value; `ZN-M227` a retired option, a warning) and the reader above, a pure function that imports
-  the file as JSON, since the client has no file system. 3, Rust: the registry takes its sizes and their defaults from the file and
-  `ViewKind::size` reads the options. 4, a second contract: the top-level sizes leave the manifest, the schema and
-  `ZN-E517`, with a one-release upcast of installed views (section 5). 5, the layout keys (`prefer` `layout` and
-  `device`), with the client. PR 2 and PR 3 may run beside each other; PR 4 follows both. A view patch cannot set a root
-  option yet.
+  the file as JSON, since the client has no file system. 3, Rust: the registry takes its sizes and their defaults
+  from the file and `ViewKind::size` reads the options. 4, a second contract: the top-level sizes leave the manifest,
+  the schema and `ZN-E517`, with a one-release upcast of installed views (section 5). 5, the layout keys (`prefer`
+  `layout` and `device`), with the client. PR 2 and PR 3 may run beside each other; PR 4 follows both. A view patch
+  cannot set a root option yet.
 - **Not chosen:** options as closed Rust enums with a TypeScript copy (two lists to keep equal, and a module's kind
   could not declare its own); fixed device classes in code; a list of `{class, value}` pairs (two forms for one value).
 - **Round trips** (rule 17): none added. Options are manifest data loaded with the module set, no route reads them, and

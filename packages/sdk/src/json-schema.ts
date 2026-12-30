@@ -10,7 +10,7 @@ type Schema = boolean | { readonly [key: string]: unknown };
 
 const KNOWN = new Set([
   "$schema", "$id", "$ref", "$defs", "title", "description", "type", "enum", "const", "properties", "required",
-  "additionalProperties", "items", "prefixItems", "minItems", "maxItems", "oneOf", "not", "pattern", "minLength",
+  "additionalProperties", "items", "prefixItems", "minItems", "maxItems", "oneOf", "not", "pattern", "minLength", "maxLength",
   "minimum", "maximum", "uniqueItems", "minProperties", "maxProperties", "propertyNames",
 ]);
 
@@ -72,6 +72,8 @@ export class SchemaSet {
     if (typeof value === "string") {
       if (typeof s["pattern"] === "string" && !new RegExp(s["pattern"], "u").test(value)) fail(`${JSON.stringify(value)} does not match ${s["pattern"]}`);
       if (typeof s["minLength"] === "number" && value.length < s["minLength"]) fail("too short");
+      // A length counts characters (code points), as JSON Schema and the Rust side do.
+      if (typeof s["maxLength"] === "number" && Array.from(value).length > s["maxLength"]) fail("too long");
     }
     if (typeof value === "number") {
       if (typeof s["minimum"] === "number" && value < s["minimum"]) fail(`below ${s["minimum"]}`);

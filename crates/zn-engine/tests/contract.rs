@@ -439,7 +439,9 @@ fn examples_cover_the_privacy_contract() {
 #[test]
 fn the_schema_lists_the_rust_view_keys() {
     use std::collections::BTreeMap;
-    use zn_engine::manifest::{Axis, Bucket, GroupTerm, Node, OptionScalar, OptionValue, View};
+    use zn_engine::manifest::{
+        Axis, Bucket, GroupTerm, MAX_VIEW_OPTION_TEXT, Node, OptionScalar, OptionValue, View,
+    };
     let schema = read_json(&spec().join("manifest.schema.json"));
     let keys = |v: &Value| -> Vec<String> {
         let mut k: Vec<String> = v
@@ -480,6 +482,10 @@ fn the_schema_lists_the_rust_view_keys() {
         keys(&written),
         "manifest.schema.json view keys differ from manifest::View"
     );
+    let option = &schema["$defs"]["view_option"]["oneOf"];
+    for text in [&option[0], &option[1]["additionalProperties"]] {
+        assert_eq!(text["maxLength"], json!(MAX_VIEW_OPTION_TEXT));
+    }
     let term = &schema["$defs"]["group_term"]["oneOf"][1]["properties"];
     assert_eq!(
         keys(term),

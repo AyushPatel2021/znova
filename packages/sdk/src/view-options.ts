@@ -13,9 +13,13 @@ export interface DeviceClass {
   readonly max_width?: number;
 }
 
-/** What an option's value is: a whole number, a yes or no, one of a list, or a name (`[a-z][a-z0-9_]*`). */
+/**
+ * What an option's value is: a whole number, a size (records or groups in one page of a read, 1 to `MAX_VIEW_PAGE`), a
+ * yes or no, one of a list, or a name (`[a-z][a-z0-9_]*`).
+ */
 export type OptionType =
   | { readonly kind: "int"; readonly min: number; readonly max: number }
+  | { readonly kind: "size" }
   | { readonly kind: "bool" }
   | { readonly kind: "enum"; readonly values: readonly string[] }
   | { readonly kind: "name"; readonly max: number };

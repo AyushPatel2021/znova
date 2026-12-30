@@ -12,6 +12,8 @@ use std::marker::PhantomData;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use super::MAX_VIEW_OPTION_TEXT;
+
 /// The key of the general value beside values per device class; never the name of a class.
 pub const ALL: &str = "all";
 
@@ -34,13 +36,17 @@ pub enum OptionValue {
     Devices(BTreeMap<String, OptionScalar>),
 }
 
-/// The value as a message shows it: `2`, `true`, `"cards"`.
+/// The value as a message shows it: `2`, `true`, `"cards"`, a text past [`MAX_VIEW_OPTION_TEXT`]
+/// characters cut there and marked `...`.
 impl fmt::Display for OptionScalar {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bool(value) => write!(f, "{value}"),
             Self::Int(value) => write!(f, "{value}"),
-            Self::Text(value) => write!(f, "{value:?}"),
+            Self::Text(value) => match value.char_indices().nth(MAX_VIEW_OPTION_TEXT) {
+                None => write!(f, "{value:?}"),
+                Some((end, _)) => write!(f, "{:?}...", &value[..end]),
+            },
         }
     }
 }

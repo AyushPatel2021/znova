@@ -36,6 +36,9 @@ pub const MAX_GROUP_DEFAULT_TERMS: usize = 8;
 /// bound, which zn-server's `PAGE_MAX` is also defined as. A size above the live page settings is
 /// fitted by the read with its continuation, never refused.
 pub const MAX_VIEW_PAGE: u32 = zn_sql::render::MAX_LIMIT;
+/// Characters of a view option's text value (part 12): a word of a list or a name, never prose. No
+/// option takes a longer one, the schema refuses it and a message quotes no more of it.
+pub const MAX_VIEW_OPTION_TEXT: usize = 64;
 /// Bytes of one attribute value, one directive expression or one interpolation's expression in a
 /// view or a patch (4.4 part 2): a longer expression belongs in the view's script, and the
 /// manifest stays small.

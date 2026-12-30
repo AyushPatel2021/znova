@@ -10,9 +10,9 @@ import { MAX_VIEW_PAGE } from "../src/view-limits.ts";
 import { VIEW_OPTIONS } from "../src/view-options.ts";
 import type { OptionType } from "../src/view-options.ts";
 
-/** Each option with its kind and name. */
+/** Each option with its kind. */
 const OPTIONS = Object.entries(VIEW_OPTIONS.kinds).flatMap(([kind, options]) =>
-  Object.entries(options).map(([name, option]) => ({ at: `${kind} ${name}`, kind, name, option })),
+  Object.entries(options).map(([name, option]) => ({ at: `${kind} ${name}`, kind, option })),
 );
 
 /** Whether `value` is a value of `type`. */
@@ -20,6 +20,8 @@ function fits(type: OptionType, value: OptionScalar): boolean {
   switch (type.kind) {
     case "int":
       return Number.isInteger(value) && Number(value) >= type.min && Number(value) <= type.max;
+    case "size":
+      return Number.isInteger(value) && Number(value) >= 1 && Number(value) <= MAX_VIEW_PAGE;
     case "bool":
       return typeof value === "boolean";
     case "enum":
@@ -55,7 +57,7 @@ test("the table holds each kind's options", () => {
 });
 
 test("every option has the typed shape and defaults of its type", () => {
-  const keys: Readonly<Record<OptionType["kind"], readonly string[]>> = { int: ["kind", "min", "max"], bool: ["kind"], enum: ["kind", "values"], name: ["kind", "max"] };
+  const keys: Readonly<Record<OptionType["kind"], readonly string[]>> = { int: ["kind", "min", "max"], size: ["kind"], bool: ["kind"], enum: ["kind", "values"], name: ["kind", "max"] };
   const classes = VIEW_OPTIONS.devices.map((d) => d.name);
   for (const { at, kind, option } of OPTIONS) {
     const { retired } = option;
@@ -77,14 +79,5 @@ test("every option has the typed shape and defaults of its type", () => {
       assert.ok(name === "all" || classes.includes(name), `${at}: ${name}`);
       assert.ok(fits(option.type, value), `${at}: ${name}`);
     }
-  }
-});
-
-test("every page of a read runs from 1 to MAX_VIEW_PAGE, the same on every device", () => {
-  const sizes = OPTIONS.filter((o) => o.option.type.kind === "int" && o.name !== "sticky_columns");
-  assert.equal(sizes.length, 9);
-  for (const { at, option } of sizes) {
-    assert.deepEqual(option.type, { kind: "int", min: 1, max: MAX_VIEW_PAGE }, at);
-    assert.equal(option.devices, false, at);
   }
 });

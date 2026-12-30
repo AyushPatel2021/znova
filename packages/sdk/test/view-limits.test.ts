@@ -21,6 +21,7 @@ import {
   MAX_VIEW_DEPTH,
   MAX_VIEW_ID_BYTES,
   MAX_VIEW_NODES,
+  MAX_VIEW_OPTION_TEXT,
   MAX_VIEW_PAGE,
   MAX_VIEW_PATCHES,
   MAX_VIEWS,
@@ -49,6 +50,7 @@ test("the SDK's view limits equal zn-engine's", () => {
   assert.equal(MAX_VIEW_DEPTH, rust(view, "MAX_VIEW_DEPTH"));
   assert.equal(MAX_GROUP_DEFAULT_TERMS, rust(view, "MAX_GROUP_DEFAULT_TERMS"));
   assert.equal(MAX_VIEW_PAGE, rust(view, "MAX_VIEW_PAGE"));
+  assert.equal(MAX_VIEW_OPTION_TEXT, rust(view, "MAX_VIEW_OPTION_TEXT"));
   assert.equal(MAX_VIEW_ATTR_BYTES, rust(view, "MAX_VIEW_ATTR_BYTES"));
   assert.equal(MAX_VIEW_ATTRS, rust(view, "MAX_VIEW_ATTRS"));
   assert.equal(MAX_VIEW_ID_BYTES, rust(view, "MAX_VIEW_ID_BYTES"));
@@ -119,6 +121,9 @@ test("the schema takes a view's options in one form per value and refuses the re
   assert.deepEqual(schemas.validate("manifest.schema.json", withOptions(options)), []);
   // Which kind has which option, and its range, are zn check's, so any name and any scalar reach it.
   assert.deepEqual(schemas.validate("manifest.schema.json", withOptions({ wide: -1 })), []);
+  // A text is counted in characters, not in UTF-16 units.
+  const longest = "\u{1f600}".repeat(MAX_VIEW_OPTION_TEXT);
+  assert.deepEqual(schemas.validate("manifest.schema.json", withOptions({ mode: longest, type: { phone: longest } })), []);
   const bad: readonly unknown[] = [
     {},
     { page: {} },
@@ -130,6 +135,8 @@ test("the schema takes a view's options in one form per value and refuses the re
     { page: { phone: { all: 1 } } },
     { page: { Phone: 1 } },
     { "sticky-columns": 1 },
+    { mode: `${longest}a` },
+    { type: { phone: `${longest}a` } },
     40,
   ];
   for (const value of bad) {

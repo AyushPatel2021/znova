@@ -12,7 +12,7 @@ use serde_json::{Value as Json, json};
 use zn_engine::check::{Finding, check, code};
 use zn_engine::compile::group::{Ungroupable, term};
 use zn_engine::manifest::{
-    MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_PAGE, MAX_VIEWS, OptionScalar, OptionValue,
+    ALL, MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_PAGE, MAX_VIEWS, OptionScalar, OptionValue,
 };
 use zn_engine::physical::Catalog;
 use zn_engine::registry::{Offer, Registry};
@@ -852,6 +852,7 @@ fn the_framework_kinds_options_are_the_decided_ones() {
         for (name, o) in kind.options.iter() {
             let takes = match &o.value {
                 OptionType::Int { min, max } => format!("{min}-{max}"),
+                OptionType::Size {} => "size".to_owned(),
                 OptionType::Bool {} => "bool".to_owned(),
                 OptionType::Enum { values } => values.join("|"),
                 OptionType::Name { max } => format!("name({max})"),
@@ -868,19 +869,19 @@ fn the_framework_kinds_options_are_the_decided_ones() {
     assert_eq!(
         rows,
         [
-            "list group_page 1-10000 20 None",
-            "list groups 1-10000 20 None",
-            "list page 1-10000 80 Session",
+            "list group_page size 80 None devices",
+            "list groups size 20 None devices",
+            "list page size 80 Session devices",
             r#"list presentation cards|table {"all":"table","phone":"cards"} Device devices"#,
             "list resize bool true None",
-            "list sticky_columns 0-8 1 None devices",
-            "board columns 1-10000 20 None",
-            "board lane_page 1-10000 5 None",
-            "board lanes 1-10000 10 None",
-            "board page 1-10000 20 None",
+            r#"list sticky_columns 0-8 {"all":0,"phone":1} None devices"#,
+            "board columns size 20 None devices",
+            "board lane_page size 5 None devices",
+            "board lanes size 10 None devices",
+            r#"board page size {"all":20,"phone":10} None devices"#,
             r#"calendar mode month|week|day "month" Layout"#,
-            "timeline page 1-10000 20 None",
-            "timeline rows 1-10000 20 None",
+            "timeline page size 20 None devices",
+            "timeline rows size 20 None devices",
             r#"timeline zoom day|week|month|quarter|year "month" Layout"#,
             r#"chart type name(32) "bar" Layout"#,
         ]
@@ -896,7 +897,8 @@ fn the_framework_kinds_options_are_the_decided_ones() {
     }
 }
 
-/// Until a size is read from the options alone, the registry's own defaults equal the file's.
+/// Until a size is read from the options alone, each top-level size is an option of the type `size`
+/// and the registry's own default is the option's general one.
 #[test]
 fn a_kinds_size_defaults_are_its_options_defaults() {
     for kind in ViewTypes::framework().kinds() {
@@ -905,12 +907,21 @@ fn a_kinds_size_defaults_are_its_options_defaults() {
                 assert_eq!(kind.default_of(key), None, "{} {}", kind.name, key.name());
                 continue;
             }
-            let option = kind.options.get(key.name()).map(|o| &o.default);
+            let at = format!("{} {}", kind.name, key.name());
+            let option = kind
+                .options
+                .get(key.name())
+                .unwrap_or_else(|| panic!("{at}"));
+            assert_eq!(option.value, OptionType::Size {}, "{at}");
+            let general = match &option.default {
+                OptionValue::General(value) => Some(value),
+                OptionValue::Devices(by_class) => by_class.get(ALL),
+            };
             let own = kind
                 .default_of(key)
-                .map(|n| OptionValue::General(OptionScalar::Int(i64::from(n))));
-            assert!(own.is_some(), "{} {}", kind.name, key.name());
-            assert_eq!(option, own.as_ref(), "{} {}", kind.name, key.name());
+                .map(|n| OptionScalar::Int(i64::from(n)));
+            assert!(own.is_some(), "{at}");
+            assert_eq!(general, own.as_ref(), "{at}");
         }
     }
 }
@@ -941,6 +952,10 @@ fn every_option_at_its_bounds_is_accepted_and_loads() {
         ),
         // The board sets `page` and `lanes` at its top level; the other sizes may be options.
         (BOARD, json!({"columns": 1, "lane_page": MAX_VIEW_PAGE})),
+        (
+            BOARD,
+            json!({"columns": {"all": MAX_VIEW_PAGE, "phone": 1}, "lane_page": {"tablet": 2}}),
+        ),
         (CALENDAR, json!({"mode": "week"})),
     ] {
         let m = with_options(view, options.clone());
@@ -1052,6 +1067,13 @@ fn a_value_the_option_does_not_take_is_refused_where_it_is() {
             sticky,
         ),
         (
+            BOARD,
+            json!({"columns": {"all": 20, "phone": 0}}),
+            "columns/phone",
+            "columns for phone is 0, not",
+            size,
+        ),
+        (
             CALENDAR,
             json!({"mode": "year"}),
             "mode",
@@ -1091,12 +1113,14 @@ fn a_value_the_option_does_not_take_is_refused_where_it_is() {
 
 #[test]
 fn a_size_is_set_at_the_top_level_or_in_the_options_never_both() {
-    let (f, k) = only(with_options(BOARD, json!({"page": 10})));
-    assert_eq!(
-        k,
-        key(code::VIEW_OPTION_VALUE, "contacts", "/views/0/options/page")
-    );
-    assert!(f.message.contains("page is set twice"), "{}", f.message);
+    for page in [json!(10), json!({"phone": 10})] {
+        let (f, k) = only(with_options(BOARD, json!({"page": page})));
+        assert_eq!(
+            k,
+            key(code::VIEW_OPTION_VALUE, "contacts", "/views/0/options/page")
+        );
+        assert!(f.message.contains("page is set twice"), "{}", f.message);
+    }
     // A list takes no top-level page: that key's own refusal alone, not this one beside it.
     let (_, k) = only(edited(|m| {
         set(m, CONTACTS, "/views/3/page", json!(10));
@@ -1108,10 +1132,10 @@ fn a_size_is_set_at_the_top_level_or_in_the_options_never_both() {
 #[test]
 fn a_value_per_device_on_an_option_that_takes_one_value_is_refused_once() {
     for (view, name, value) in [
-        (LIST, "page", json!({"phone": 0, "watch": 1})),
         (LIST, "resize", json!({"all": true, "phone": false})),
-        (BOARD, "columns", json!({"phone": 5})),
         (CALENDAR, "mode", json!({"phone": "day"})),
+        // Its values are not judged beside it.
+        (CALENDAR, "mode", json!({"phone": "year", "watch": 1})),
     ] {
         let mut options = json!({});
         options[name] = value;
@@ -1156,7 +1180,7 @@ fn a_view_of_an_unknown_reserved_or_module_kind_gets_no_option_finding() {
 fn every_wrong_option_of_a_view_is_reported_and_none_loads() {
     let m = with_options(
         LIST,
-        json!({"lanes": 1, "page": {"phone": 1}, "resize": "no", "sticky_columns": {"tv": 1, "phone": 9}}),
+        json!({"lanes": 1, "page": {"phone": 0}, "presentation": "grid", "resize": {"phone": true}, "sticky_columns": {"tv": 1, "phone": 9}}),
     );
     let found: Vec<_> = run(m.clone())
         .into_iter()
@@ -1167,8 +1191,9 @@ fn every_wrong_option_of_a_view_is_reported_and_none_loads() {
         found,
         [
             (code::VIEW_OPTION, at("lanes")),
-            (code::VIEW_OPTION_DEVICES, at("page")),
-            (code::VIEW_OPTION_VALUE, at("resize")),
+            (code::VIEW_OPTION_VALUE, at("page/phone")),
+            (code::VIEW_OPTION_VALUE, at("presentation")),
+            (code::VIEW_OPTION_DEVICES, at("resize")),
             (code::VIEW_OPTION_VALUE, at("sticky_columns/phone")),
             (code::VIEW_OPTION_VALUE, at("sticky_columns/tv")),
         ]

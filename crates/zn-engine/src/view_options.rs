@@ -14,7 +14,9 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Deserializer};
 
 use crate::check::names::is_snake;
-use crate::manifest::{ALL, MAX_VIEW_PAGE, OptionScalar, OptionValue, distinct};
+use crate::manifest::{
+    ALL, MAX_VIEW_OPTION_TEXT, MAX_VIEW_PAGE, OptionScalar, OptionValue, distinct,
+};
 use crate::view_types::{ViewKey, ViewTypes};
 
 /// The file's text, as the SDK ships it.
@@ -72,6 +74,9 @@ pub struct ViewOption {
 pub enum OptionType {
     /// A whole number from `min` to `max`.
     Int { min: i64, max: i64 },
+    /// How many records or groups one page of a read holds: 1 to [`MAX_VIEW_PAGE`], the renderer's
+    /// bound, held here once for every size.
+    Size {},
     /// Braces, so serde refuses an unknown key beside `kind` here too.
     Bool {},
     /// One of `values`.
@@ -99,6 +104,7 @@ impl OptionType {
     pub fn accepts(&self, value: &OptionScalar) -> bool {
         match (self, value) {
             (Self::Int { min, max }, OptionScalar::Int(n)) => (min..=max).contains(&n),
+            (Self::Size {}, OptionScalar::Int(n)) => (1..=i64::from(MAX_VIEW_PAGE)).contains(n),
             (Self::Bool {}, OptionScalar::Bool(_)) => true,
             (Self::Enum { values }, OptionScalar::Text(text)) => values.contains(text),
             (Self::Name { max }, OptionScalar::Text(text)) => {
@@ -114,6 +120,7 @@ impl OptionType {
     pub fn describe(&self) -> String {
         match self {
             Self::Int { min, max } => format!("a whole number from {min} to {max}"),
+            Self::Size {} => format!("a whole number from 1 to {MAX_VIEW_PAGE}"),
             Self::Bool {} => "true or false".to_owned(),
             Self::Enum { values } => format!("one of {}", values.join(", ")),
             Self::Name { max } => format!(
@@ -236,19 +243,13 @@ fn judge(
                     "the value {value:?} is not of the form [a-z][a-z0-9_]*"
                 ));
             }
+            // A name is ASCII, so its bytes are its characters.
+            if values.iter().any(|v| v.len() > MAX_VIEW_OPTION_TEXT) {
+                return Err(too_long());
+            }
         }
+        OptionType::Name { max } if *max > MAX_VIEW_OPTION_TEXT => return Err(too_long()),
         _ => {}
-    }
-    // A size is a page of a read, so it runs to the renderer's bound and is the view's for every device.
-    let size = ViewKey::ALL.iter().any(|k| k.is_size() && k.name() == name);
-    let sized = OptionType::Int {
-        min: 1,
-        max: i64::from(MAX_VIEW_PAGE),
-    };
-    if size && (option.value != sized || option.devices) {
-        return Err(format!(
-            "a size is a whole number from 1 to {MAX_VIEW_PAGE}, the same on every device"
-        ));
     }
     let defaults: Vec<&OptionScalar> = match &option.default {
         OptionValue::General(value) => vec![value],
@@ -282,6 +283,11 @@ fn judge(
         ));
     }
     Ok(())
+}
+
+/// Why a type that takes a longer text than a manifest may hold is refused.
+fn too_long() -> String {
+    format!("it takes a text of more than {MAX_VIEW_OPTION_TEXT} characters")
 }
 
 /// The identifier form `[a-z][a-z0-9_]*`.

@@ -44,20 +44,6 @@ fn the_sdk_file_reads_and_is_read_once() {
 }
 
 #[test]
-fn every_page_of_a_read_runs_to_the_renderers_bound() {
-    // The list's group sizes have no top-level key, so the file's rule for sizes does not reach them.
-    let sized = OptionType::Int {
-        min: 1,
-        max: i64::from(MAX_VIEW_PAGE),
-    };
-    for name in ["page", "groups", "group_page"] {
-        let option = &table().kinds["list"][name];
-        assert_eq!(option.value, sized, "{name}");
-        assert!(!option.devices, "{name}");
-    }
-}
-
-#[test]
 fn an_unknown_missing_or_malformed_key_is_refused() {
     let sticky = |key: &'static str, value: Value| {
         move |v: &mut Value| v["kinds"]["list"]["sticky_columns"][key] = value
@@ -80,6 +66,11 @@ fn an_unknown_missing_or_malformed_key_is_refused() {
             "type",
             json!({"kind": "int", "min": 0, "max": 8, "step": 2}),
         ),
+    );
+    refused(
+        "a key of a size",
+        "unknown field `max`",
+        sticky("type", json!({"kind": "size", "max": 50})),
     );
     refused("a key of a bool", "unknown field `max`", |v| {
         v["kinds"]["list"]["resize"]["type"]["max"] = json!(1);
@@ -235,23 +226,35 @@ fn an_enums_values_have_the_form_of_a_name() {
 }
 
 #[test]
-fn a_size_has_the_renderers_bound_and_one_value() {
-    let says = "a size is a whole number from 1 to 10000, the same on every device";
-    for (key, value) in [
-        ("max", json!(9999)),
-        ("max", json!(10001)),
-        ("min", json!(0)),
-    ] {
-        refused(key, says, |v| {
-            v["kinds"]["board"]["lane_page"]["type"][key] = value;
-        });
+fn a_size_runs_to_the_renderers_bound_on_every_device() {
+    let page = |value: Value| move |v: &mut Value| v["kinds"]["board"]["page"]["default"] = value;
+    for ok in [json!(1), json!({"all": MAX_VIEW_PAGE, "phone": 1})] {
+        assert!(edited(page(ok.clone())).is_ok(), "{ok}");
     }
-    refused("per device", says, |v| {
-        v["kinds"]["timeline"]["rows"]["devices"] = json!(true);
-    });
-    refused("not a number", says, |v| {
-        v["kinds"]["board"]["page"]["type"] = json!({"kind": "bool"});
-    });
+    for bad in [
+        json!(0),
+        json!(MAX_VIEW_PAGE + 1),
+        json!({"all": 20, "phone": 0}),
+        json!("20"),
+    ] {
+        refused("a size", "is not a whole number from 1 to 10000", page(bad));
+    }
+}
+
+#[test]
+fn no_type_takes_a_longer_text_than_a_manifest_holds() {
+    let says = "it takes a text of more than 64 characters";
+    let name =
+        |max: usize| move |v: &mut Value| v["kinds"]["chart"]["type"]["type"]["max"] = json!(max);
+    assert!(edited(name(MAX_VIEW_OPTION_TEXT)).is_ok());
+    refused("a name", says, name(MAX_VIEW_OPTION_TEXT + 1));
+    let word = |n: usize| {
+        move |v: &mut Value| {
+            v["kinds"]["calendar"]["mode"]["type"]["values"] = json!(["month", "a".repeat(n)]);
+        }
+    };
+    assert!(edited(word(MAX_VIEW_OPTION_TEXT)).is_ok());
+    refused("a word", says, word(MAX_VIEW_OPTION_TEXT + 1));
 }
 
 #[test]
@@ -300,6 +303,8 @@ fn a_retired_option_names_one_in_use() {
 #[test]
 fn each_type_takes_its_own_values_alone() {
     let int = OptionType::Int { min: 0, max: 8 };
+    let size = OptionType::Size {};
+    let largest = i64::from(MAX_VIEW_PAGE);
     let choice = OptionType::Enum {
         values: vec!["day".into(), "week".into()],
     };
@@ -310,6 +315,10 @@ fn each_type_takes_its_own_values_alone() {
     assert!(int.accepts(&of(0)) && int.accepts(&of(8)));
     for bad in [of(-1), of(9), text("1"), yes.clone()] {
         assert!(!int.accepts(&bad), "{bad}");
+    }
+    assert!(size.accepts(&of(1)) && size.accepts(&of(largest)));
+    for bad in [of(0), of(largest + 1), text("1"), yes.clone()] {
+        assert!(!size.accepts(&bad), "{bad}");
     }
     assert!(OptionType::Bool {}.accepts(&yes));
     assert!(!OptionType::Bool {}.accepts(&text("true")) && !OptionType::Bool {}.accepts(&of(1)));
@@ -323,9 +332,10 @@ fn each_type_takes_its_own_values_alone() {
     }
     assert!(!name.accepts(&yes));
     assert_eq!(
-        [int, OptionType::Bool {}, choice, name].map(|t| t.describe()),
+        [int, size, OptionType::Bool {}, choice, name].map(|t| t.describe()),
         [
             "a whole number from 0 to 8",
+            "a whole number from 1 to 10000",
             "true or false",
             "one of day, week",
             "a name of at most 4 characters (lowercase letters, digits and _, a letter first)"

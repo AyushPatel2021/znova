@@ -96,3 +96,11 @@ fn an_option_written_twice_is_refused() {
         "{error}"
     );
 }
+
+#[test]
+fn a_message_quotes_a_text_up_to_the_bound() {
+    let shown = |n: usize| OptionScalar::Text("é".repeat(n)).to_string();
+    let longest = format!("\"{}\"", "é".repeat(MAX_VIEW_OPTION_TEXT));
+    assert_eq!(shown(MAX_VIEW_OPTION_TEXT), longest);
+    assert_eq!(shown(MAX_VIEW_OPTION_TEXT + 1), format!("{longest}..."));
+}
