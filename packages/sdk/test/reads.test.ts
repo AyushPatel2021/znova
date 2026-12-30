@@ -202,6 +202,29 @@ test("a record the run deleted leaves its lists at once, and remove() of it send
   assert.deepEqual(ops.at(-1)?.values, { tags: [71] }, "a list written later does not name the deleted record");
 });
 
+test("a list read between deletes loses each row once, also one whose id is past the safe integers", () => {
+  const big = 9007199254740993n;
+  const rows = { length: 1, cols: { id: BigInt64Array.from([1n]), lines: nested([0, 4], [7n, big, big - 1n, 9n], { qty: ["1", "2", "3", "4"] }) }, valid: {} } as unknown as Batch;
+  const reads = { lines: { k: "children", s: { qty: { k: "decimal" } } } } as unknown as records.Shape;
+  const set = records.action((o, c) => {
+    const a = o as Order;
+    const ids = () => a.lines.map((l) => l.id);
+    const [first, large] = a.lines;
+    a.lines.remove(large);
+    assert.deepEqual(ids(), [7n, big - 1n, 9n]);
+    assert.deepEqual(ids(), [7n, big - 1n, 9n]);
+    const made = a.lines.add({ qty: "5" });
+    (c as Ctx).delete("t:line", 9n);
+    assert.deepEqual(a.lines.map((l) => l["qty"]), ["1", "3", "5"]);
+    a.lines.remove(made);
+    a.lines.remove(first);
+    a.lines.remove(first);
+    assert.deepEqual(ids(), [big - 1n]);
+  }, false, "t:order", reads, FIELDS, rows, PARAMS);
+  const deletes = (set.ops as unknown as readonly { op: string; id: unknown }[]).filter((op) => op.op === "delete").map((op) => op.id);
+  assert.deepEqual(deletes, ["9007199254740993", "9", { tmp: "new1" }, "7"]);
+});
+
 test("a delete under another model with the same id takes no row out of a list", () => {
   run(([a], ctx) => {
     ctx.delete("t:contact", 7n);
@@ -220,15 +243,33 @@ test("a relation to a model the module does not see refuses every field but the 
   records.action((o, c) => {
     const a = o as { region: Rel | bigint; readonly areas: List };
     assert.equal(a.areas[0]?.id, 6n);
-    assert.throws(() => a.areas[0]?.["name"], /ZN-M052: name is read but not declared in uses \(only the id of this related record is\)/);
+    assert.throws(() => a.areas[0]?.["name"], /ZN-M052: name is read but not declared in uses \(only the id of this record is\)/);
     const read = (name: string) => () => (a.region as Rel)[name];
     assert.equal(read("id")(), 4n);
-    for (const name of ["name", "version"]) assert.throws(read(name), new RegExp(`ZN-M052: ${name} is read but not declared in uses \\(only the id of this related record is\\)`));
+    for (const name of ["name", "version"]) assert.throws(read(name), new RegExp(`ZN-M052: ${name} is read but not declared in uses \\(only the id of this record is\\)`));
     a.region = 5n;
     assert.equal(read("id")(), 5n);
     assert.throws(read("name"), /ZN-M052: name is read of a record this run linked by its id/);
     a.region = (c as Ctx).create("x:region", { name: "N" });
     assert.throws(read("name"), /ZN-M052: name of a record this run creates is not read through a reference/);
+    ran = true;
+  }, false, "t:order", reads, fields, rows, PARAMS);
+  assert.ok(ran);
+});
+
+test("a path ending in a system column refuses the other names too, also when the module does not see the model", () => {
+  // `uses: (o) => [o.region.id, o.areas.version]`: the glue gives shapes without a field, and no absent names.
+  const fields = { region: { k: "ref", t: "x:region", w: true }, areas: { k: "ref_many", t: "x:region", w: true } } as unknown as records.Shape;
+  const reads = { region: { k: "ref", s: {} }, areas: { k: "ref_many", s: { version: { k: "int" } } } } as unknown as records.Shape;
+  const rows = { length: 1, cols: { id: BigInt64Array.from([1n]), region: nested([0, 1], [4n]), areas: nested([0, 1], [6n], { version: BigInt64Array.from([2n]) }) }, valid: {} } as unknown as Batch;
+  let ran = false;
+  records.action((o) => {
+    const a = o as { region: Rel; readonly areas: List };
+    assert.equal(a.region.id, 4n);
+    assert.throws(() => a.region["name"], /ZN-M052: name is read but not declared in uses \(only the id of this record is\)/);
+    assert.throws(() => a.region["version"], /ZN-M052: version is read but not declared in uses/);
+    assert.deepEqual([a.areas[0]?.id, a.areas[0]?.["version"]], [6n, 2n]);
+    assert.throws(() => a.areas[0]?.["name"], /ZN-M052: name is read but not declared in uses$/);
     ran = true;
   }, false, "t:order", reads, fields, rows, PARAMS);
   assert.ok(ran);

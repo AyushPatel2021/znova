@@ -232,6 +232,7 @@ const NONE: readonly string[] = freeze([]);
  * leaves one out throws ZN-M052 on reading it, as for a field, never `undefined`.
  */
 export const SYSTEM_VALUES: readonly string[] = freeze(["version", "created_at", "updated_at", "created_by", "updated_by"]);
+const SYSTEM_NAMES = setOf(SYSTEM_VALUES);
 
 /** Compiled formulas, by formula and decimal library, and by money context when there is one. */
 const formulas = new WeakMapOf<FormulaJson, WeakMap<Decimal, Compiled>>();
@@ -365,13 +366,13 @@ export function rowClass(shape: Shape, absent: readonly string[] = NONE): RowCla
     defineProperty(proto, name, {
       __proto__: null,
       get() {
-        throw fail(CODE_READ, `${name} is read but not declared in uses`);
+        throw fail(CODE_READ, undeclared(name));
       },
     });
   }
   refuseSystem(proto, shape);
-  // Rows of a list loaded by id only, of a model the module may not see: `absent` cannot be relied on to name its fields.
-  if (shape === idOnly) refuseAll(proto, onlyId);
+  // No field but system columns: the module may not see the model, so `absent` cannot be relied on to name its fields.
+  if (onlySystem(fields)) refuseAll(proto, fields.length === 0 ? onlyId : undeclared);
   harden(Row);
   weakSet(byAbsent, absent, Row);
   return Row;
@@ -614,8 +615,8 @@ class Recorder {
   private lastWrite = -1;
   /** Index of the last delete op: what a delete may do is checked when it runs, by what its record holds then. */
   private lastDelete = -1;
-  /** The records this run deleted, by model: a stored one's id as decimal text, a created one's label, which no id equals. */
-  private readonly deleted = new MapOf<string, Set<string>>();
+  /** The records this run deleted, by model. */
+  private readonly deleted = new MapOf<string, Gone>();
   /** The fields of the action's model that are part of a unique key (the glue's `unique`). */
   private readonly unique: ReadonlySet<string>;
 
@@ -675,15 +676,17 @@ class Recorder {
     return handle;
   }
 
-  /** A `delete` op of record `id` of `model`: a stored one's id as decimal text, or a created one's label. */
-  remove(model: string, id: string | { readonly tmp: string }): void {
-    this.lastDelete = this.write({ op: "delete", model, id });
+  /** A `delete` op of record `id` of `model`: a stored one's id, or a created one's label. */
+  remove(model: string, id: bigint | { readonly tmp: string }): void {
+    this.lastDelete = this.write({ op: "delete", model, id: typeof id === "bigint" ? StringOf(id) : id });
     let gone = mapGet(this.deleted, model);
     if (gone === undefined) {
-      gone = new SetOf<string>();
+      gone = { ids: new SetOf<bigint>(), labels: new SetOf<string>(), count: 0 };
       mapSet(this.deleted, model, gone);
     }
-    setAdd(gone, typeof id === "string" ? id : id.tmp);
+    if (typeof id === "bigint") setAdd(gone.ids, id);
+    else setAdd(gone.labels, id.tmp);
+    gone.count += 1;
   }
 
   /** `ctx.after.mail(id, record, options)`: a `send_mail` op, checked as the server checks it (ZN-M108). */
@@ -850,7 +853,7 @@ class Recorder {
     const fix = "name its model: ctx.delete(model, record)";
     // An id alone would be taken for the action's model, as `ctx.open` takes it: a delete asks for the model.
     if (named === undefined && typeof record === "bigint") return bad(`the record is not one of the batch or one this run created, so ${fix}`);
-    this.remove(this.recordModel(record, named, fix, bad), typeof id === "object" ? (id as { readonly tmp: string }) : StringOf(id));
+    this.remove(this.recordModel(record, named, fix, bad), typeof id === "object" ? (id as { readonly tmp: string }) : BigIntOf(id as number | string));
   }
 
   /** Appends a create, update or delete op and returns its index. */
@@ -879,14 +882,9 @@ class Recorder {
     return !holds || (links && isArray(value));
   }
 
-  /** Whether this run deleted `record` of `model`: a stored record or one it created; false for anything else. */
-  isDeleted(model: string, record: unknown): boolean {
-    const gone = mapGet(this.deleted, model);
-    if (gone === undefined || typeof record !== "object" || record === null) return false;
-    const label = createdEntry(record)?.handle.tmp;
-    if (label !== undefined) return setHas(gone, label);
-    const id = storedId(record);
-    return id !== undefined && setHas(gone, StringOf(id));
+  /** What this run deleted of `model`, `undefined` while it deleted none: a list then needs no filter. */
+  goneOf(model: string): Gone | undefined {
+    return mapGet(this.deleted, model);
   }
 
   /** Index of the last create op whose label `value`, an encoded `ref` or `ref_many`, holds; -1 for none. */
@@ -1128,14 +1126,18 @@ function childList(parent: DraftBase, name: string, col: Col, rows: readonly unk
   const key = `\u0000${name}`;
   const own = writtenOf(parent);
   const rec = recorderOf(parent);
-  const added = hasOwn(own, key) ? (own[key] as object[]) : [];
-  put(own, key, added);
+  const state = hasOwn(own, key) ? (own[key] as ChildState) : { added: [], left: rows, seen: 0 };
+  put(own, key, state);
+  const added = state.added;
   const target = hasOwn(col, "t") ? (col.t ?? "") : "";
-  const list: unknown[] = [];
-  for (let i = 0; i < rows.length; i += 1) {
-    if (!rec.isDeleted(target, rows[i])) push(list, rows[i]);
+  const gone = rec.goneOf(target);
+  // Filtered again only after another delete, from what the last one left.
+  if (gone !== undefined && gone.count !== state.seen) {
+    state.left = without(state.left, gone);
+    state.seen = gone.count;
   }
-  for (let i = 0; i < added.length; i += 1) if (!rec.isDeleted(target, added[i])) push(list, added[i]);
+  const list = copyOf(state.left);
+  for (let i = 0; i < added.length; i += 1) if (!isGone(gone, added[i])) push(list, added[i]);
   const inverse = hasOwn(col, "inv") ? (col.inv ?? "") : "";
   defineProperty(list, "add", {
     __proto__: null,
@@ -1170,12 +1172,12 @@ function childList(parent: DraftBase, name: string, col: Col, rows: readonly unk
         let mine = false;
         for (let i = 0; i < added.length && !mine; i += 1) mine = createdEntry(added[i])?.handle === handle;
         if (!mine) throw notMine();
-        if (!rec.isDeleted(target, handle)) rec.remove(target, { tmp: handle.tmp });
+        if (!isGone(rec.goneOf(target), handle)) rec.remove(target, { tmp: handle.tmp });
         return;
       }
       if (loaded === undefined) throw fail(CODE_READ, `${name} is changed by remove but not declared in uses`);
       if (!isRowOf(row, rows)) throw notMine();
-      if (!rec.isDeleted(target, row)) rec.remove(target, StringOf(recordId(row)));
+      if (!isGone(rec.goneOf(target), row)) rec.remove(target, recordId(row));
     },
   });
   return freeze(list);
@@ -1191,9 +1193,8 @@ function refList(parent: DraftBase, name: string, col: Col, rows: readonly unkno
   const target = hasOwn(col, "t") ? (col.t ?? "") : "";
   const now = (): unknown[] => {
     const from = hasOwn(own, name) ? (own[name] as readonly unknown[]) : rows;
-    const out: unknown[] = [];
-    for (let i = 0; i < from.length; i += 1) if (!rec.isDeleted(target, from[i])) push(out, from[i]);
-    return out;
+    const gone = rec.goneOf(target);
+    return gone === undefined ? copyOf(from) : without(from, gone);
   };
   const list = now();
   const current = (): unknown[] => {
@@ -2121,7 +2122,52 @@ function refuseAll(proto: object, why: (name: string) => string): void {
   setPrototypeOf(proto, harden(new ProxyOf(getPrototypeOf(proto) as object, handler)));
 }
 
-/** Why a name of a related record loaded by its id only is refused. */
+/** Why a name of a record loaded by its id only is refused. */
 function onlyId(name: string): string {
-  return `${name} is read but not declared in uses (only the id of this related record is)`;
+  return `${name} is read but not declared in uses (only the id of this record is)`;
+}
+
+/** Why a name `uses` leaves out is refused. */
+function undeclared(name: string): string {
+  return `${name} is read but not declared in uses`;
+}
+
+/** Whether `fields`, the entries of a shape, hold nothing but system columns. */
+function onlySystem(fields: readonly (readonly [string, Col])[]): boolean {
+  for (let i = 0; i < fields.length; i += 1) {
+    if (!setHas(SYSTEM_NAMES, fields[i]?.[0] ?? "")) return false;
+  }
+  return true;
+}
+
+/** The records of one model a run deleted: the stored ones by id, those it created by label, and how many. */
+interface Gone {
+  readonly ids: Set<bigint>;
+  readonly labels: Set<string>;
+  count: number;
+}
+
+/** A draft's `children` list between reads: the rows `add` gave, and the loaded rows the first `seen` deletes left. */
+interface ChildState {
+  readonly added: object[];
+  left: readonly unknown[];
+  seen: number;
+}
+
+/** Whether `record` is one of `gone`: a stored record or one the run created; false for anything else. */
+function isGone(gone: Gone | undefined, record: unknown): boolean {
+  if (gone === undefined || typeof record !== "object" || record === null) return false;
+  // A loaded row first: it is the common case of a long list, and never one the run created.
+  if (isRecord(record)) return setHas(gone.ids, recordId(record));
+  const label = createdEntry(record)?.handle.tmp;
+  if (label !== undefined) return setHas(gone.labels, label);
+  const id = handleId(record);
+  return id !== undefined && setHas(gone.ids, id);
+}
+
+/** A copy of `list` less the records of `gone`. */
+function without(list: readonly unknown[], gone: Gone): unknown[] {
+  const out: unknown[] = [];
+  for (let i = 0; i < list.length; i += 1) if (!isGone(gone, list[i])) push(out, list[i]);
+  return out;
 }

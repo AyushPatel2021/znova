@@ -800,6 +800,7 @@ const NONE                    = freeze([]);
 
 
        const SYSTEM_VALUES                    = freeze(["version", "created_at", "updated_at", "created_by", "updated_by"]);
+const SYSTEM_NAMES = setOf(SYSTEM_VALUES);
 
 
 const formulas = new WeakMapOf                                         ();
@@ -933,13 +934,13 @@ function relation(name        , shape       , single         , shared         , 
     defineProperty(proto, name, {
       __proto__: null,
       get() {
-        throw fail(CODE_READ, `${name} is read but not declared in uses`);
+        throw fail(CODE_READ, undeclared(name));
       },
     });
   }
   refuseSystem(proto, shape);
 
-  if (shape === idOnly) refuseAll(proto, onlyId);
+  if (onlySystem(fields)) refuseAll(proto, fields.length === 0 ? onlyId : undeclared);
   harden(Row);
   weakSet(byAbsent, absent, Row);
   return Row;
@@ -1183,7 +1184,7 @@ class Recorder {
 
           lastDelete = -1;
 
-                   deleted = new MapOf                     ();
+                   deleted = new MapOf              ();
 
                    unique                     ;
 
@@ -1245,13 +1246,15 @@ class Recorder {
 
 
   remove(model        , id                                   )       {
-    this.lastDelete = this.write({ op: "delete", model, id });
+    this.lastDelete = this.write({ op: "delete", model, id: typeof id === "bigint" ? StringOf(id) : id });
     let gone = mapGet(this.deleted, model);
     if (gone === undefined) {
-      gone = new SetOf        ();
+      gone = { ids: new SetOf        (), labels: new SetOf        (), count: 0 };
       mapSet(this.deleted, model, gone);
     }
-    setAdd(gone, typeof id === "string" ? id : id.tmp);
+    if (typeof id === "bigint") setAdd(gone.ids, id);
+    else setAdd(gone.labels, id.tmp);
+    gone.count += 1;
   }
 
 
@@ -1418,7 +1421,7 @@ class Recorder {
     const fix = "name its model: ctx.delete(model, record)";
 
     if (named === undefined && typeof record === "bigint") return bad(`the record is not one of the batch or one this run created, so ${fix}`);
-    this.remove(this.recordModel(record, named, fix, bad), typeof id === "object" ? (id                            ) : StringOf(id));
+    this.remove(this.recordModel(record, named, fix, bad), typeof id === "object" ? (id                            ) : BigIntOf(id                   ));
   }
 
 
@@ -1448,13 +1451,8 @@ class Recorder {
   }
 
 
-  isDeleted(model        , record         )          {
-    const gone = mapGet(this.deleted, model);
-    if (gone === undefined || typeof record !== "object" || record === null) return false;
-    const label = createdEntry(record)?.handle.tmp;
-    if (label !== undefined) return setHas(gone, label);
-    const id = storedId(record);
-    return id !== undefined && setHas(gone, StringOf(id));
+  goneOf(model        )                   {
+    return mapGet(this.deleted, model);
   }
 
 
@@ -1696,14 +1694,18 @@ function childList(parent           , name        , col     , rows              
   const key = `\u0000${name}`;
   const own = writtenOf(parent);
   const rec = recorderOf(parent);
-  const added = hasOwn(own, key) ? (own[key]            ) : [];
-  put(own, key, added);
+  const state = hasOwn(own, key) ? (own[key]              ) : { added: [], left: rows, seen: 0 };
+  put(own, key, state);
+  const added = state.added;
   const target = hasOwn(col, "t") ? (col.t ?? "") : "";
-  const list            = [];
-  for (let i = 0; i < rows.length; i += 1) {
-    if (!rec.isDeleted(target, rows[i])) push(list, rows[i]);
+  const gone = rec.goneOf(target);
+
+  if (gone !== undefined && gone.count !== state.seen) {
+    state.left = without(state.left, gone);
+    state.seen = gone.count;
   }
-  for (let i = 0; i < added.length; i += 1) if (!rec.isDeleted(target, added[i])) push(list, added[i]);
+  const list = copyOf(state.left);
+  for (let i = 0; i < added.length; i += 1) if (!isGone(gone, added[i])) push(list, added[i]);
   const inverse = hasOwn(col, "inv") ? (col.inv ?? "") : "";
   defineProperty(list, "add", {
     __proto__: null,
@@ -1738,12 +1740,12 @@ function childList(parent           , name        , col     , rows              
         let mine = false;
         for (let i = 0; i < added.length && !mine; i += 1) mine = createdEntry(added[i])?.handle === handle;
         if (!mine) throw notMine();
-        if (!rec.isDeleted(target, handle)) rec.remove(target, { tmp: handle.tmp });
+        if (!isGone(rec.goneOf(target), handle)) rec.remove(target, { tmp: handle.tmp });
         return;
       }
       if (loaded === undefined) throw fail(CODE_READ, `${name} is changed by remove but not declared in uses`);
       if (!isRowOf(row, rows)) throw notMine();
-      if (!rec.isDeleted(target, row)) rec.remove(target, StringOf(recordId(row)));
+      if (!isGone(rec.goneOf(target), row)) rec.remove(target, recordId(row));
     },
   });
   return freeze(list);
@@ -1759,9 +1761,8 @@ function refList(parent           , name        , col     , rows                
   const target = hasOwn(col, "t") ? (col.t ?? "") : "";
   const now = ()            => {
     const from = hasOwn(own, name) ? (own[name]                      ) : rows;
-    const out            = [];
-    for (let i = 0; i < from.length; i += 1) if (!rec.isDeleted(target, from[i])) push(out, from[i]);
-    return out;
+    const gone = rec.goneOf(target);
+    return gone === undefined ? copyOf(from) : without(from, gone);
   };
   const list = now();
   const current = ()            => {
@@ -2691,7 +2692,52 @@ function refuseAll(proto        , why                          )       {
 
 
 function onlyId(name        )         {
-  return `${name} is read but not declared in uses (only the id of this related record is)`;
+  return `${name} is read but not declared in uses (only the id of this record is)`;
+}
+
+
+function undeclared(name        )         {
+  return `${name} is read but not declared in uses`;
+}
+
+
+function onlySystem(fields                                     )          {
+  for (let i = 0; i < fields.length; i += 1) {
+    if (!setHas(SYSTEM_NAMES, fields[i]?.[0] ?? "")) return false;
+  }
+  return true;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+function isGone(gone                  , record         )          {
+  if (gone === undefined || typeof record !== "object" || record === null) return false;
+
+  if (isRecord(record)) return setHas(gone.ids, recordId(record));
+  const label = createdEntry(record)?.handle.tmp;
+  if (label !== undefined) return setHas(gone.labels, label);
+  const id = handleId(record);
+  return id !== undefined && setHas(gone.ids, id);
+}
+
+
+function without(list                    , gone      )            {
+  const out            = [];
+  for (let i = 0; i < list.length; i += 1) if (!isGone(gone, list[i])) push(out, list[i]);
+  return out;
 }
 return __znHardener()({ MAX_ADDRESS, MAX_JSON_DEPTH, MAX_MAIL_EXTRA, MAX_MAIL_KEY, MAX_OPEN_FILTER_DEPTH, SYSTEM_VALUES, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest });
 })();
