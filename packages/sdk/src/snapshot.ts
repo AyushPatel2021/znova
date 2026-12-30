@@ -62,7 +62,7 @@ export const DEFINITION_LIMITS: DefinitionLimits = Object.freeze({ depth: 64, no
 
 /**
  * The highest each setting may be. `copy` recurses once per level and overflowed the stack near 3,100
- * levels (measured 2026-12-06 on Node 26.13.1, default stack); 1,000 leaves room for the frames of the
+ * levels (measured 2026-12-06 on Node 26.13.1, the same on 26.15.1, default stack); 1,000 leaves room for the frames of the
  * module code that called the define function.
  */
 export const MAX_DEFINITION_LIMITS: DefinitionLimits = Object.freeze({ depth: 1_000, nodes: 2 ** 31 - 1 });

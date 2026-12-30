@@ -3,7 +3,7 @@
 // their output is data the build checks before using.
 //
 // Confinement: Node's permission model (no grant beyond reading the copy, the SDK and the `typescript`
-// package whose scanner the logic bundle uses) with the flags that turn off what it does not guard
+// package whose scanner the logic bundle uses) with the flags that turn off what is not left to it
 // (`sandboxFlags`), an empty environment, `prlimit --as` on the address space (V8's heap flag does not cover ArrayBuffers) and a
 // core limit of 0, soft and hard (`prlimit.ts` `prlimitArgs`), a
 // wall-clock timeout, and caps on everything the child prints. Its result is accepted only with a valid
@@ -62,15 +62,16 @@ const PROBE = fileURLToPath(new URL("./probe.ts", import.meta.url));
  * The lowest Node the build runs on, the one in the repository's `.nvmrc` (a test checks they agree).
  * Node 26.8.2's permission model let module code open the sandbox's result channel (fd 3); 26.13.1 refuses.
  */
-export const MIN_NODE = "26.13.1";
+export const MIN_NODE = "26.15.1";
 /** How long the startup probe may take (it answers in about 0.1 s), and how much it may print on stdout or stderr (its report is under 200 bytes). */
 export const PROBE_TIMEOUT_MS = 10_000;
 export const PROBE_OUTPUT_BYTES = 4096;
 /** The routes to fd 3 `probe.ts` tries; each must come back "refused". */
 export const PROBE_ROUTES = ["pipe", "socket", "reopen", "tcp"] as const;
 /**
- * The built-ins the permission model does not guard, which `sandboxFlags` turns off: `probe.ts` must find each
- * one absent (`node:<name>`), so a Node on which a flag stops turning one off is refused.
+ * The built-ins `sandboxFlags` turns off: `probe.ts` must find each one absent (`node:<name>`), so a Node on
+ * which a flag stops turning one off is refused. The permission model did not guard `node:sqlite` before
+ * Node 26.15.1; it stays off, since an absent built-in needs no guard.
  */
 export const PROBE_ABSENT = ["sqlite"] as const;
 
@@ -79,8 +80,8 @@ export const PROBE_ABSENT = ["sqlite"] as const;
  * `typescript` package (`scan.ts`) only. Without a grant there are no file writes, child processes, workers,
  * addons, WASI, inspector, UDP or other network, and no report or heap snapshot written (`confinement.test.ts`,
  * "the permission model alone confines the sandbox", proves each with the in-process guards off). Two flags
- * turn off what the permission model does not guard: `--no-experimental-sqlite` removes `node:sqlite`, whose
- * file access it does not check (`PROBE_ABSENT`), and `--freeze-flags-after-init` fixes V8's flags once Node has
+ * turn off what is not left to the permission model: `--no-experimental-sqlite` removes `node:sqlite`, whose
+ * file access it did not check before Node 26.15.1 (`PROBE_ABSENT`), and `--freeze-flags-after-init` fixes V8's flags once Node has
  * started, so nothing can change the engine's settings later (a call that tries ends the process by a signal,
  * and the parent discards a signalled child). The list is threat class B of `docs/sandbox-threats.md`.
  */
@@ -315,7 +316,7 @@ function rebuild(error: SandboxError, shownPaths: (text: string) => string): Def
 
 // ── The Node pin, enforced before the first sandbox runs (rev40i) ──
 
-/** The version parts of `version` ("26.13.1", or "v26.13.1"); `undefined` unless it is three numbers. */
+/** The version parts of `version` ("26.15.1", or "v26.15.1"); `undefined` unless it is three numbers. */
 function versionParts(version: string): readonly [number, number, number] | undefined {
   const parts = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(version);
   return parts === null ? undefined : [Number(parts[1]), Number(parts[2]), Number(parts[3])];
@@ -423,7 +424,7 @@ export function probeSandbox(flags: readonly string[], options: ProbeOptions = {
       const open = PROBE_ROUTES.filter((route) => outcomes.get(route) !== "refused").map((route) => `${route}: ${String(outcomes.get(route) ?? "not reported")}`);
       if (open.length > 0) return reject(refuse(`does not refuse every route of its startup probe to fd 3 (${open.join(", ")})`));
       const present = PROBE_ABSENT.filter((name) => outcomes.get(name) !== "absent").map((name) => `${name}: ${String(outcomes.get(name) ?? "not reported")}`);
-      if (present.length > 0) return reject(refuse(`has a built-in its flags must turn off, which the permission model does not guard (${present.join(", ")})`));
+      if (present.length > 0) return reject(refuse(`has a built-in its flags must turn off (${present.join(", ")})`));
       resolve();
     });
   });
