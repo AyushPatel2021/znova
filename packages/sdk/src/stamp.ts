@@ -13,7 +13,7 @@
 //
 // Stamps live outside the module folder and outside the repository, in the cache folder
 // (`ZN_BUILD_CACHE`, `settings.ts`; by default `~/.cache/znova/zn-build`), in a folder per stamp format
-// (`v1/`, so checkouts on different SDK versions never remove each other's stamps), named by the
+// (`v4/`, so checkouts on different SDK versions never remove each other's stamps), named by the
 // SHA-256 of the module folder's real path: a checkout or a pull request cannot bring one, and CI, which
 // starts with no cache and sets it off, always builds and proves every byte. A cache folder another user
 // could write to is not used (`cacheUsable`). A stamp whose module folder is gone is removed by the next
@@ -40,10 +40,11 @@ import { COPY_BYTES, wholeSetting } from "./settings.ts";
 import { type BuildWarning, type Code, CODES } from "./errors.ts";
 import type { DefinitionLimits } from "./snapshot.ts";
 import { SCHEMAS } from "./template.ts";
+import { sdkNotice } from "./notice.ts";
 
 /** Bumped whenever what a stamp covers changes, so every older stamp misses. */
-export const STAMP_FORMAT = 3;
-/** The SDK package: its `src/` and `package.json`. */
+export const STAMP_FORMAT = 4;
+/** The SDK package: its `src/`, `package.json` and `NOTICE`. */
 const SDK_ROOT = fileURLToPath(new URL("..", import.meta.url));
 /** A temporary stamp file older than this is left over from a build that was stopped while writing it. */
 const LEFTOVER_MS = 60 * 60 * 1000;
@@ -71,8 +72,8 @@ export interface Stamp {
   readonly reads: readonly string[];
   /** Whether the build read its dependencies' manifests, whose check of copies on the module path a reuse repeats. */
   readonly readManifests: boolean;
-  /** SHA-256 of `dist/manifest.json`, `dist/logic.js`, `dist/generators.json` and `dist/sources.json` (null: none) and `schema.lock.json` as written. */
-  readonly outputs: { readonly manifest: string; readonly logic: string | null; readonly generators: string | null; readonly lock: string; readonly sources: string | null };
+  /** SHA-256 of `dist/manifest.json`, `dist/logic.js`, `dist/generators.json`, `dist/sources.json` and `dist/NOTICE` (null: none) and `schema.lock.json` as written. */
+  readonly outputs: { readonly manifest: string; readonly logic: string | null; readonly generators: string | null; readonly lock: string; readonly sources: string | null; readonly notice: string | null };
   /** What the build reported, replayed when the module is skipped. */
   readonly notes: readonly string[];
   readonly warnings: readonly BuildWarning[];
@@ -120,7 +121,7 @@ export function treeHash(dir: string, limit: number = wholeSetting(COPY_BYTES)):
 
 let sdkTree: string | undefined;
 
-/** SHA-256 of every file of the SDK package (`src/`, `package.json`), once per process. */
+/** SHA-256 of every file of the SDK package a build reads (`src/`, `package.json`, `NOTICE`), once per process. */
 function sdkHash(): string {
   if (sdkTree === undefined) {
     const hash = createHash("sha256");
@@ -135,6 +136,7 @@ function sdkHash(): string {
     };
     walk(join(SDK_ROOT, "src"), "src");
     hash.update(`f\0package.json\0${sha256Hex(readFileSync(join(SDK_ROOT, "package.json")))}\0`, "utf8");
+    hash.update(`f\0NOTICE\0${sha256Hex(sdkNotice())}\0`, "utf8");
     sdkTree = hash.digest("hex");
   }
   return sdkTree;
@@ -249,6 +251,7 @@ function stampOf(raw: unknown, dir: string): Stamp | undefined {
     (outputs["generators"] === null || hex(outputs["generators"])) &&
     hex(outputs["lock"]) &&
     (outputs["sources"] === null || hex(outputs["sources"])) &&
+    (outputs["notice"] === null || hex(outputs["notice"])) &&
     isStrings(s["notes"]) &&
     warningsOk;
   if (!ok) return undefined;
@@ -262,7 +265,7 @@ function stampOf(raw: unknown, dir: string): Stamp | undefined {
     depends: [...(s["depends"] as readonly string[])],
     reads: [...(s["reads"] as readonly string[])],
     readManifests: s["readManifests"] as boolean,
-    outputs: { manifest: outputs["manifest"] as string, logic: outputs["logic"] as string | null, generators: outputs["generators"] as string | null, lock: outputs["lock"] as string, sources: outputs["sources"] as string | null },
+    outputs: { manifest: outputs["manifest"] as string, logic: outputs["logic"] as string | null, generators: outputs["generators"] as string | null, lock: outputs["lock"] as string, sources: outputs["sources"] as string | null, notice: outputs["notice"] as string | null },
     notes: [...(s["notes"] as readonly string[])],
     warnings: list.map((w) => ({
       code: w["code"] as Code,
