@@ -2429,6 +2429,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   exactly; `crates/zn-server/tests/roundtrips.rs` holds a budget per route and fails on a route
   without one, on a count above or below its budget, or on a read of 100 records sending more than a
   read of one.
+- Rule 18, an index that serves its path (CI, `crates/zn-sql/tests/index_paths.rs`; decisions 5 "Indexes for
+  declared paths", *Leakproof comparisons*, #982): every condition of the query model over every `ColumnType`,
+  rendered by zn-sql and explained as the application role, has the column in its index condition, and the catalog
+  marks each comparison leakproof. `OPEN` lists the types still to fix with their issue (`numeric`), `NEVER` the ones
+  no index is planned for with the reason (`jsonb`, `int4[]`); an entry whose type reaches the index fails as stale.
+  A new column type, operator, condition or value kind does not compile there until it is placed.
 - Rule 20 (CI): the `perf` job runs every bench binary (`[[bench]] harness = false`, iterations as its
   argument: the count its crate declares under `[package.metadata.zn-bench.iterations]`, a positive integer,
   else the baseline's, else 10,000; a declared count and a baseline that disagree fail `check` before anything
@@ -2477,7 +2483,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   job's cargo cache, uploads it stripped for the run and, on `main`, caches it as `zn-bin-<hash>` (`upgrade_gate.py inputs`: the tree ids of what the binary is built from);
   `upgrade` takes the release before's (the first parent) from that cache after checking its stamp, else builds it.
   `upgrade_gate.py gate` then seeds `spec/upgrade/seed.json` and the fixture module `spec/upgrade/fixture/` through
-  the old binary and checks: nothing lost (`ROW_DROPS`), values kept (`VALUE_CHANGES`; `UPGRADE_RUN`, the sync key,
+  the old binary and checks: nothing lost (`ROW_DROPS`), values kept (numbers compared exactly, and the seed's nulls
+  read back as null; `VALUE_CHANGES`; `UPGRADE_RUN`, the sync key,
   may move on any release; a module whose manifest changed may move `MODULE_UPGRADE`'s columns, the audit head only
   of a tenant that moved a module and by exactly its new `module.install` records, one per tenant not held; a release
   recorded with no module upgrade may move the relax mark to it and contract the release before, its steps cleared,
