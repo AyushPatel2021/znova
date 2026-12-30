@@ -254,15 +254,49 @@ fn the_stored_computes_are_listed_by_table() {
     let stored = plan.stored_columns();
     assert_eq!(
         stored.get(&id("sales_order")),
-        Some(&HashSet::from([id("total")]))
+        Some(&HashMap::from([(
+            id("total"),
+            (handle(&reg, "sales:order"), 0)
+        )]))
     );
     assert_eq!(
         stored.get(&id("sales_order_line")),
-        Some(&HashSet::from([id("amount")]))
+        Some(&HashMap::from([(
+            id("amount"),
+            (handle(&reg, "sales:order_line"), 0)
+        )]))
     );
     // Only tables with a stored compute.
     assert_eq!(stored.len(), 2, "{stored:?}");
     assert!(Plan::default().stored_columns().is_empty());
+}
+
+#[test]
+fn every_stored_column_names_the_group_writing_it() {
+    for (what, reg) in every_registry() {
+        let plan = Plan::new(&reg);
+        let mut listed = 0;
+        for model in reg.models() {
+            for f in model.fields() {
+                let (Some(c), Some(column)) = (f.compute.as_ref().filter(|c| c.store), f.column())
+                else {
+                    continue;
+                };
+                listed += 1;
+                let &(m, g) = plan
+                    .stored_columns()
+                    .get(&model.table)
+                    .and_then(|columns| columns.get(column))
+                    .unwrap_or_else(|| panic!("{what}: {}.{} is not listed", model.id, f.name));
+                assert_eq!(m, model.handle(), "{what}");
+                let group = &plan.computes(m)[g];
+                assert!(group.fields.contains(&f.name), "{what}: {}", f.name);
+                assert_eq!(group.function, c.function, "{what}");
+            }
+        }
+        let held: usize = plan.stored_columns().values().map(HashMap::len).sum();
+        assert_eq!(held, listed, "{what}: nothing else is listed");
+    }
 }
 
 #[test]
@@ -761,9 +795,11 @@ fn the_bench_probes_walk_without_growing_a_list() {
     // the heap, so the `watch_reach` bench counted 2,085 to 2,171 instructions a walk on one binary
     // (#965). The work list never holds more than the groups reached (each is pushed once, when
     // first reached), so a reach and a list of watches within the room up front never grow.
-    let reg = scale::registry(2_000).unwrap_or_else(|e| panic!("{e}"));
+    // A walk is as large in a registry of 20 models as in one of 2,000
+    // (`upstream_does_not_grow_with_the_registry`).
+    let reg = scale::registry(20).unwrap_or_else(|e| panic!("{e}"));
     let plan = Plan::new(&reg);
-    for (m, g) in scale::probes(&reg, 2_000) {
+    for (m, g) in scale::probes(&reg, 20) {
         let up = plan.upstream(m, g);
         assert!(
             up.reached.len() <= WALK_ROOM,

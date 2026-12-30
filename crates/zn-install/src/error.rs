@@ -398,6 +398,14 @@ impl From<zn_logic::LogicFault> for InstallError {
                           delete jobs (a framework bug)"
                     .to_owned(),
             },
+            // Never on the install, which settles whole tenants, never a part of a write set.
+            zn_logic::LogicFault::Marked => Self::Value {
+                model: String::new(),
+                field: String::new(),
+                message: "a settle inside a mark refused an install write, which never settles \
+                          in parts (a framework bug)"
+                    .to_owned(),
+            },
         }
     }
 }

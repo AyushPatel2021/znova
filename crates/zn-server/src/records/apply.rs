@@ -28,7 +28,9 @@ use zn_engine::money::Write as MoneyWrite;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
 use zn_logic::plan::{FieldAt, Plan, Watch};
-use zn_logic::{Broken, Change, Create, Effects, LogicFault, NewRow, prepare};
+use zn_logic::{
+    Broken, Change, Create, Effects, LogicFault, NewRow, Only, delete_sets_off, prepare,
+};
 use zn_sql::query::{
     Agg, Aggregate, CmpOp, Cond, Delete, DeleteLinks, Dir, Fit, Insert, InsertLinks, KeepLinks,
     OrderBy, RowLock, Select, TableRef, Update, Value,
@@ -38,6 +40,7 @@ use zn_sql::{Ident, Tx};
 use super::attach::Attaching;
 use super::callers::{self, Written};
 use super::changes::{self, Changes, Links};
+use super::ops::Reads;
 use super::sequence;
 use super::user_audit::UserAudits;
 use super::values::from_json;
@@ -111,7 +114,7 @@ pub(crate) fn fault(e: LogicFault) -> ApiError {
                 ApiError::db(&error)
             }
         },
-        LogicFault::Value { .. } => ApiError::internal(&e.to_string()),
+        LogicFault::Value { .. } | LogicFault::Marked => ApiError::internal(&e.to_string()),
         // Over the logic input limit like `logic.memory` is over the memory limit: fewer records
         // fit (only rows the caller may read were counted).
         LogicFault::Budget { .. } => {
@@ -518,6 +521,8 @@ impl<'a> Writer<'a> {
         self.entering(model, None)?;
         // A record a delete job is deleting is not this delete's (docs/decisions.md 2.2).
         let rows = Cond::And(vec![self.guarded(model, scope, id), free_row(model)?]);
+        // Its rules are judged on the stored values the ops so far leave.
+        self.settle_reads(&[(model, &rows)]).await?;
         if !self.matches(model, rows.clone(), id).await? {
             return match self.delete_refusal(model, scope, id).await? {
                 Some(refused) => Err(refused),
@@ -1044,8 +1049,8 @@ impl Writer<'_> {
     /// operation that wrote it, its id) lies inside its scope, seen from inside the transaction: a
     /// caller cannot write a record out of its own reach. One statement per model and scope over
     /// all its ids (`id = ANY(...)`), whatever the number of records. A record gone by now counts
-    /// as out of scope, so a write set checks a record it deletes before that delete instead, unless
-    /// the scope reads a stored compute (`ops::apply`, #702). The same statement checks that neither
+    /// as out of scope, so a write set checks a record it deletes before that delete instead
+    /// (`ops::apply`, #702). The same statement checks that neither
     /// those records nor any record this write newly points at is being deleted by a delete job;
     /// when the count falls short, one more statement, on that path only, tells `409 ZN-H444` from
     /// a scope miss ([`Writer::being_deleted`]).
@@ -1060,32 +1065,10 @@ impl Writer<'_> {
     /// `ZN-H403`, `ZN-H444`, `ZN-H950`, a caller check that does not compile (`500`), database
     /// errors.
     pub async fn check_scopes(&self, written: &[Written<'_>]) -> Result<(), ApiError> {
-        self.check_scopes_and(written, &[]).await
-    }
-
-    /// [`Writer::check_scopes`] over `written`, judging in the same caller-check statement the caller
-    /// checks of `callers_only` too, rows whose scope waits for after the write
-    /// (`ops::check_before_delete`): no round trip of their own, and a scope refusal of `written`
-    /// still answers before any `ZN-H950`.
-    ///
-    /// # Errors
-    /// As [`Writer::check_scopes`].
-    pub async fn check_scopes_and(
-        &self,
-        written: &[Written<'_>],
-        callers_only: &[Written<'_>],
-    ) -> Result<(), ApiError> {
         let taken = self.take_targets();
         let targets = free_targets(&taken)?;
         every_target_checked(written.len(), &targets)?;
-        let joined: Vec<Written<'_>>;
-        let judged_rows = if callers_only.is_empty() {
-            written
-        } else {
-            joined = written.iter().chain(callers_only).copied().collect();
-            &joined
-        };
-        let judging = callers::failing(self.state, self.caller, judged_rows)?;
+        let judging = callers::failing(self.state, self.caller, written)?;
         let checks: Vec<(&Model, &Scope, i64)> =
             written.iter().map(|w| (w.model, w.scope, w.id)).collect();
         let judged = async {
@@ -1097,7 +1080,7 @@ impl Writer<'_> {
         let (scoped, judged) = tokio::join!(self.scopes_inside(&checks, &targets, &taken), judged);
         scoped?;
         if let (Some(statement), Some(found)) = (&judging, judged?)
-            && let Some(refused) = statement.refusal(&found, judged_rows)
+            && let Some(refused) = statement.refusal(&found, written)
         {
             return Err(refused);
         }
@@ -1139,26 +1122,6 @@ impl Writer<'_> {
             }
         }
         Ok(())
-    }
-
-    /// The caller-check half of [`Writer::check_scopes`] alone, for rows whose scope is judged
-    /// later: a row a write set deletes after creating or updating it, while its scope still waits
-    /// for after the write (`ops::check_before_delete`), when no row of the run is checked before the
-    /// delete ([`Writer::check_scopes_and`] judges them otherwise). Gone by then, the row would match
-    /// no check, so its caller checks are judged here, before the delete. One statement, only when a
-    /// check runs on one of `written`.
-    ///
-    /// # Errors
-    /// `ZN-H950`, a caller check that does not compile (`500`), database errors.
-    pub async fn check_callers(&self, written: &[Written<'_>]) -> Result<(), ApiError> {
-        let Some(statement) = callers::failing(self.state, self.caller, written)? else {
-            return Ok(());
-        };
-        let found = self.tx.failing(&statement.query).await?;
-        match statement.refusal(&found, written) {
-            Some(refused) => Err(refused),
-            None => Ok(()),
-        }
     }
 }
 
@@ -1211,6 +1174,9 @@ pub(crate) enum Ran {
     Unreadable,
     /// The transaction set its savepoints already ([`zn_sql::db::SAVEPOINTS`]).
     Savepoints,
+    /// The run's own deletes change a stored value its rule reads, so each delete is judged after
+    /// the one before it (known before anything was sent).
+    Unsettled,
 }
 
 /// The savepoint a run's locking read sets, so a run that goes op by op gives its locks back. A
@@ -1434,7 +1400,8 @@ impl Writer<'_> {
     /// ([`Writer::delete`]): fewer than two ids, a principal record (its credential goes with it), a
     /// model whose deletes reach its own rows (a reference of the model to the rows its deletes
     /// remove, a cascade back to it, a restricting reference among them, [`run_deletes`]), a scope or
-    /// guard that reads a table the deletes change, a row that is not there, no longer matches, or
+    /// guard that reads a table the deletes change, one that reads a stored compute the deletes set
+    /// off ([`Writer::deletes_change`]), a row that is not there, no longer matches, or
     /// that another transaction holds, or a delete that met fewer rows than the read locked
     /// ([`Writer::unwrite`]). Every id is distinct.
     ///
@@ -1458,6 +1425,11 @@ impl Writer<'_> {
         if reads_any(&filter, &written.iter().collect::<Vec<_>>()) {
             return Ok(Ran::Static);
         }
+        let read = self.stored_reads(&[(model, &filter)]);
+        if self.deletes_change(model, &read)? {
+            return Ok(Ran::Unsettled);
+        }
+        self.settle_read(&read).await?;
         if let Err(ran) = self.lock_run(model, &filter, ids, None).await? {
             return Ok(ran);
         }
@@ -2726,6 +2698,77 @@ impl Writer<'_> {
             .collect();
         self.effects
             .refit_update(model, &update.columns, &written, deferred);
+    }
+}
+
+// ── Stored values settled before a delete | docs/decisions.md 2.3 "Writes in runs" ──
+
+impl Writer<'_> {
+    /// Settles what the conditions `conds`, each on the rows of its model, read of the stored
+    /// computes, so what they judge next is what the ops so far leave: the due groups among those
+    /// writing a column they read and every group feeding one ([`zn_logic::plan::Plan::upstream`]);
+    /// every due group when a column cannot be placed. Everything else waits for
+    /// [`Writer::settle`]. Sends nothing when none of them is due. Never inside a run's mark.
+    ///
+    /// # Errors
+    /// Logic failures and database errors, as [`Writer::settle`] answers them.
+    pub async fn settle_reads(&mut self, conds: &[(&Model, &Cond)]) -> Result<(), ApiError> {
+        if !self.effects.due_any(Only::Every) {
+            return Ok(());
+        }
+        let read = self.stored_reads(conds);
+        self.settle_read(&read).await
+    }
+
+    /// What `conds` read of the stored computes.
+    fn stored_reads(&self, conds: &[(&Model, &Cond)]) -> Reads {
+        let stored = self.state.plan().stored_columns();
+        let mut read = Reads::default();
+        for (model, cond) in conds {
+            read.add(cond, &model.table, stored);
+        }
+        read
+    }
+
+    /// [`Writer::settle_reads`] for reads already collected.
+    async fn settle_read(&mut self, read: &Reads) -> Result<(), ApiError> {
+        if !self.effects.due_any(Only::Every) {
+            return Ok(());
+        }
+        let plan = self.state.plan();
+        let groups: BTreeSet<(ModelRef, usize)>;
+        let only = if read.unknown {
+            Only::Every
+        } else {
+            groups = read
+                .groups
+                .iter()
+                .flat_map(|&(m, g)| plan.upstream(m, g).reached)
+                .collect();
+            Only::Groups(&groups)
+        };
+        if !self.effects.due_any(only) {
+            return Ok(());
+        }
+        self.effects.settle_upstream(only).await.map_err(fault)?;
+        self.state.run_meter().settled(read.unknown);
+        Ok(())
+    }
+
+    /// Whether deleting rows of `model` can change a stored value of `read`: a delete sets off one
+    /// of the watches that make its groups, or any group feeding them, due. Counts as yes when a
+    /// column cannot be placed. Reads the plan alone.
+    fn deletes_change(&self, model: &Model, read: &Reads) -> Result<bool, ApiError> {
+        if read.unknown {
+            return Ok(true);
+        }
+        let plan = self.state.plan();
+        let watches: Vec<(ModelRef, &Watch)> = read
+            .groups
+            .iter()
+            .flat_map(|&(m, g)| plan.upstream(m, g).watches)
+            .collect();
+        delete_sets_off(plan, model.handle(), &watches).map_err(fault)
     }
 }
 

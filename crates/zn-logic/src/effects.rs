@@ -231,18 +231,7 @@ impl<'a> Effects<'a> {
         }
         let plan = self.plan;
         for watch in plan.watches(model) {
-            let applies = match change {
-                // A new row's own computes ran before the insert, except on what only the insert
-                // gives it (system columns: `id`, `created_at`, ...).
-                Change::Created => {
-                    !(watch.hops.is_empty()
-                        && matches!(watch.target, Target::Compute(_))
-                        && !watch.triggers.iter().any(|t| system_encoding(t).is_some()))
-                }
-                Change::Deleted => !watch.hops.is_empty(),
-                Change::Fields(fields) => fields.iter().any(|f| watch.triggers.contains(f)),
-            };
-            if !applies {
+            if !applies(watch, change) {
                 continue;
             }
             let owners = self.walk(watch, ids.iter().copied().collect()).await?;
@@ -353,13 +342,8 @@ impl<'a> Effects<'a> {
                     message: format!("a delete's walk answered tag {tag}, which it never asked"),
                 });
             };
-            match meaning {
-                Meaning::Deleted(m) => self.note(*m, &ids, &Change::Deleted).await?,
-                Meaning::Emptied(m, field) => {
-                    let field = BTreeSet::from([field.clone()]);
-                    self.note(*m, &ids, &Change::Fields(field)).await?;
-                }
-            }
+            let (m, change) = meaning.change();
+            self.note(m, &ids, &change).await?;
         }
         Ok(())
     }
@@ -490,11 +474,24 @@ impl<'a> Effects<'a> {
     /// A logic failure (frames mapped), a returned value that does not fit its field
     /// (`logic.contract`), computes that keep changing each other, or a database error.
     pub async fn settle(&mut self) -> Result<Vec<Broken>, LogicFault> {
+        self.settle_rounds(Only::Every, Refitting::Settled).await?;
+        self.refit_left().await?;
+        self.check_due().await
+    }
+
+    /// The recompute rounds of a settle over the groups of `only`: each round runs what is due of
+    /// them, and what their writes make due of them is the next round; every other group stays
+    /// due. `refitting` says what a recompute writing a currency does with the amounts it leaves.
+    async fn settle_rounds(
+        &mut self,
+        only: Only<'_>,
+        refitting: Refitting,
+    ) -> Result<(), LogicFault> {
         let mut rounds = 0;
         loop {
-            self.round = std::mem::take(&mut self.dues.computes);
+            self.round = self.dues.take_computes(only);
             let Some(((first_model, first_group), _)) = self.round.first_key_value() else {
-                break;
+                return Ok(());
             };
             rounds += 1;
             if rounds > MAX_ROUNDS {
@@ -521,7 +518,7 @@ impl<'a> Effects<'a> {
                 let mut pages = Pager::new(&ids, self.page);
                 while let Some(page) = pages.next() {
                     let live = self.existing(model, page).await?;
-                    match self.recompute(model, group, &live).await {
+                    match self.recompute(model, group, &live, refitting).await {
                         Ok((changed, refits)) => {
                             pages.done();
                             let columns: Vec<&Ident> = group
@@ -542,7 +539,10 @@ impl<'a> Effects<'a> {
                 }
             }
         }
-        self.refit_left().await?;
+    }
+
+    /// Checks every due logic constraint, in pages; returns the rows that break one.
+    async fn check_due(&mut self) -> Result<Vec<Broken>, LogicFault> {
         let mut broken = Vec::new();
         for ((m, c), ids) in std::mem::take(&mut self.dues.constraints) {
             let model = model_of(self.registry, m)?;
@@ -572,6 +572,7 @@ impl<'a> Effects<'a> {
         model: &Model,
         group: &Group,
         ids: &[i64],
+        refitting: Refitting,
     ) -> Result<(Vec<i64>, Vec<Refit>), PageFault> {
         let (columns, rows, current) = self
             .computed(model, group, ids)
@@ -580,7 +581,7 @@ impl<'a> Effects<'a> {
         if rows.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
-        self.write(model, group, columns, rows, &current)
+        self.write(model, group, columns, rows, &current, refitting)
             .await
             .map_err(PageFault::Written)
     }
@@ -652,25 +653,32 @@ impl<'a> Effects<'a> {
         columns: Vec<Ident>,
         rows: Vec<(i64, Vec<Option<Value>>)>,
         current: &HashMap<i64, Vec<Option<Value>>>,
+        refitting: Refitting,
     ) -> Result<(Vec<i64>, Vec<Refit>), LogicFault> {
         let changed: Vec<i64> = rows.iter().map(|r| r.0).collect();
         let (filter, targets) = self.free_refs(model, &columns, &rows, current)?;
         // Computed money goes through the fit in the same statement (docs/decisions.md 7.20 part 4).
         // A group writing a currency defers each amount it leaves out that this settle may still
-        // recompute, so its re-fit judges the value the recompute leaves (#940). The settle runs
-        // after every op of the write, so what is still to come is this write itself: the other
-        // fields of the group, which set off their watches once it is done (noted after it).
+        // recompute, so its re-fit judges the value the recompute leaves (#940). The last settle
+        // runs after every op of the write, so what is still to come is this write itself: the
+        // other fields of the group, which set off their watches once it is done (noted after it).
+        // A settle before the last op cannot tell what a later op writes, so it defers them all.
         let at = model.handle();
         let sets_off = |m: ModelRef, triggers: &BTreeSet<String>| {
             m == at && group.fields.iter().any(|f| triggers.contains(f))
         };
-        let (money, deferred) = zn_engine::money::fits_deferring(
-            self.registry,
-            model,
-            &columns,
-            zn_engine::money::Write::Update,
-            |f| self.may_recompute(at, &f.name, &changed, sets_off),
-        )
+        let (money, deferred) = match refitting {
+            Refitting::Settled => zn_engine::money::fits_deferring(
+                self.registry,
+                model,
+                &columns,
+                zn_engine::money::Write::Update,
+                |f| self.may_recompute(at, &f.name, &changed, sets_off),
+            ),
+            Refitting::Waiting => {
+                zn_engine::money::fits_deferring_every(self.registry, model, &columns)
+            }
+        }
         .map_err(|r| LogicFault::Value {
             model: model.id.clone(),
             field: String::new(),
@@ -863,6 +871,26 @@ impl<O: Ord + Copy> Dues<O> {
         if let Some(noted) = &mut self.noted {
             noted.extend(fresh.into_iter().map(|id| (target, owner, id)));
         }
+    }
+
+    /// Takes out the due computes of `only`; the others stay due.
+    fn take_computes(&mut self, only: Only<'_, O>) -> BTreeMap<(O, usize), BTreeSet<i64>> {
+        match only {
+            Only::Every => std::mem::take(&mut self.computes),
+            Only::Groups(groups) => groups
+                .iter()
+                .filter_map(|key| self.computes.remove_entry(key))
+                .collect(),
+        }
+    }
+
+    /// Whether a compute of `only` is due.
+    fn any(&self, only: Only<'_, O>) -> bool {
+        !self.computes.is_empty()
+            && match only {
+                Only::Every => true,
+                Only::Groups(groups) => groups.iter().any(|key| self.computes.contains_key(key)),
+            }
     }
 
     fn mark(&mut self) {
@@ -1216,7 +1244,8 @@ fn halves(fault: &PageFault, room: bool) -> bool {
         | LogicFault::Value { .. }
         | LogicFault::Deleting { .. }
         | LogicFault::Relied { .. }
-        | LogicFault::Money { .. } => false,
+        | LogicFault::Money { .. }
+        | LogicFault::Marked => false,
     }
 }
 
@@ -1814,6 +1843,113 @@ fn refit_rows(
     out
 }
 
+// ── A settle before a delete | docs/decisions.md 2.3 "Writes in runs" ──
+
+/// The compute groups a settle runs: every one, or those named, as (model, index in
+/// [`Plan::computes`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Only<'g, O = ModelRef> {
+    Every,
+    Groups(&'g BTreeSet<(O, usize)>),
+}
+
+// By hand: a derive would ask `O: Copy` for a reference.
+impl<O> Clone for Only<'_, O> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<O> Copy for Only<'_, O> {}
+
+/// What a recompute writing a currency does with the amounts it leaves out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refitting {
+    /// Every op of the write is done: re-fit now what no recompute may still change.
+    Settled,
+    /// Ops may still come: every re-fit waits for the last settle, which judges what is stored then.
+    Waiting,
+}
+
+impl Meaning {
+    /// The model of the rows under this tag and what the delete does to them.
+    fn change(&self) -> (ModelRef, Change) {
+        match self {
+            Self::Deleted(m) => (*m, Change::Deleted),
+            Self::Emptied(m, field) => (*m, Change::Fields(BTreeSet::from([field.clone()]))),
+        }
+    }
+}
+
+/// Whether `change` of rows of the model `watch` watches makes its owner rows due.
+fn applies(watch: &Watch, change: &Change) -> bool {
+    match change {
+        // A new row's own computes ran before the insert, except on what only the insert gives it
+        // (system columns: `id`, `created_at`, ...).
+        Change::Created => {
+            !(watch.hops.is_empty()
+                && matches!(watch.target, Target::Compute(_))
+                && !watch.triggers.iter().any(|t| system_encoding(t).is_some()))
+        }
+        Change::Deleted => !watch.hops.is_empty(),
+        Change::Fields(fields) => fields.iter().any(|f| watch.triggers.contains(f)),
+    }
+}
+
+/// Whether deleting rows of `model` can set off one of `watches` (each with the model it watches),
+/// by the rows it deletes, those the database deletes with them or the references it empties: the
+/// notes of [`Effects::deleting`], read from the plan alone. Then a delete can change a value those
+/// watches keep, so deletes whose rule reads it are judged one by one. In the size of what the
+/// delete reaches and of `watches`.
+///
+/// # Errors
+/// More models reached than a walk can number, or a name that is no column.
+pub fn delete_sets_off(
+    plan: &Plan,
+    model: ModelRef,
+    watches: &[(ModelRef, &Watch)],
+) -> Result<bool, LogicFault> {
+    if watches.is_empty() {
+        return Ok(false);
+    }
+    let (_, meanings) = reach_edges(plan, model)?;
+    let mut changes: HashMap<ModelRef, Vec<Change>> = HashMap::new();
+    for meaning in &meanings {
+        let (m, change) = meaning.change();
+        changes.entry(m).or_default().push(change);
+    }
+    Ok(watches.iter().any(|(at, watch)| {
+        changes
+            .get(at)
+            .is_some_and(|all| all.iter().any(|change| applies(watch, change)))
+    }))
+}
+
+impl Effects<'_> {
+    /// Whether a compute of `only` is due.
+    #[must_use]
+    pub fn due_any(&self, only: Only<'_>) -> bool {
+        self.dues.any(only)
+    }
+
+    /// Runs the due recomputes of `only` in the middle of a write, until none of them is due, so
+    /// what they store is what the ops so far leave. `only` must hold every group feeding one of
+    /// its own ([`Plan::upstream`]), or a value is settled on an input that is not. Everything
+    /// else waits for [`Effects::settle`]: the other groups, those these writes make due, every
+    /// logic constraint, and every money re-fit, since a later op may still write an amount that
+    /// fits. Pages, halving and limits are those of a settle.
+    ///
+    /// # Errors
+    /// As [`Effects::settle`]; [`LogicFault::Marked`] between [`Effects::mark`] and its end, with
+    /// nothing run.
+    pub async fn settle_upstream(&mut self, only: Only<'_>) -> Result<(), LogicFault> {
+        if self.dues.noted.is_some() {
+            return Err(LogicFault::Marked);
+        }
+        self.settle_rounds(only, Refitting::Waiting).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1903,6 +2039,71 @@ mod tests {
         // After keep, a later undo has nothing to take back.
         dues.undo();
         assert_eq!(dues.computes.len(), 2);
+    }
+
+    /// Between a mark and its end a settle of some groups is refused and takes nothing; after it,
+    /// it takes those groups and leaves the others and the constraints due. No model here has a
+    /// compute, so the settle itself sends nothing.
+    #[tokio::test]
+    async fn a_settle_of_some_groups_is_refused_inside_a_mark()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let t = zn_testkit::TestDb::new("logic_marked_settle", "SELECT 1;").await?;
+        let reg = walk_registry();
+        let plan = Plan::new(&reg);
+        let runtime = Arc::new(Runtime::empty());
+        let (line, part) = (walk_model(&reg, "line"), walk_model(&reg, "part"));
+        let tx = t.db().begin(zn_sql::query::TenantId(1)).await?;
+        let mut effects = Effects::new(&tx, &reg, &plan, &runtime, json!({}));
+        for (target, m) in [
+            (Target::Compute(0), line),
+            (Target::Compute(0), part),
+            (Target::Constraint(0), line),
+        ] {
+            effects.dues.add(target, m, BTreeSet::from([1]));
+        }
+        let lines = BTreeSet::from([(line, 0)]);
+        effects.mark();
+        for only in [Only::Every, Only::Groups(&lines)] {
+            assert_eq!(effects.settle_upstream(only).await, Err(LogicFault::Marked));
+        }
+        assert!(effects.due_any(Only::Groups(&lines)), "nothing taken");
+        effects.keep();
+        effects.settle_upstream(Only::Groups(&lines)).await?;
+        assert!(!effects.due_any(Only::Groups(&lines)));
+        assert_eq!(
+            effects.dues.computes,
+            BTreeMap::from([((part, 0), BTreeSet::from([1]))])
+        );
+        assert_eq!(effects.dues.constraints.len(), 1, "constraints wait");
+        effects.settle_upstream(Only::Every).await?;
+        assert!(!effects.due_any(Only::Every));
+        tx.commit().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_settle_of_some_groups_takes_only_theirs() {
+        let mut dues = dues_before_a_mark();
+        dues.add(Target::Compute(1), 3, BTreeSet::from([30]));
+        let named = BTreeSet::from([(1, 0), (4, 0)]);
+        let absent = BTreeSet::from([(1, 1), (4, 0)]);
+        assert!(dues.any(Only::Every) && dues.any(Only::Groups(&named)));
+        assert!(!dues.any(Only::Groups(&absent)));
+        assert!(dues.take_computes(Only::Groups(&absent)).is_empty());
+        assert_eq!(
+            dues.take_computes(Only::Groups(&named)),
+            BTreeMap::from([((1, 0), BTreeSet::from([10, 11]))])
+        );
+        assert!(!dues.any(Only::Groups(&named)), "taken");
+        // The other group and the constraints stay due.
+        let left = BTreeMap::from([((3, 1), BTreeSet::from([30]))]);
+        assert_eq!(dues.computes, left);
+        assert_eq!(
+            dues.constraints,
+            BTreeMap::from([((2, 2), BTreeSet::from([20]))])
+        );
+        assert_eq!(dues.take_computes(Only::Every), left);
+        assert!(!dues.any(Only::Every), "constraints are no computes");
     }
 
     // ── What a delete reaches ──
@@ -2022,6 +2223,49 @@ mod tests {
             assert!(edges.is_empty(), "{name}");
             assert_eq!(meanings, vec![Meaning::Deleted(walk_model(&reg, name))]);
         }
+        Ok(())
+    }
+
+    /// Which deletes set off a watch: of the rows a path passes through (not of the owner itself),
+    /// of rows the database deletes with the roots, or that empty a reference the watch reads.
+    #[test]
+    fn a_delete_sets_off_the_watches_on_what_it_deletes_or_empties() -> Result<(), LogicFault> {
+        let reg = walk_registry();
+        let plan = Plan::new(&reg);
+        let at = |name: &str| walk_model(&reg, name);
+        let hop = |from: &str, field: &str, to: &str| Hop {
+            from: at(from),
+            field: field.to_owned(),
+            to: at(to),
+        };
+        let watch = |owner: &str, hops: Vec<Hop>, trigger: &str| Watch {
+            owner: at(owner),
+            target: Target::Compute(0),
+            hops,
+            triggers: BTreeSet::from([trigger.to_owned()]),
+        };
+        // The owner's own title: gone with the owner, so no delete makes it due.
+        let own = watch("line", vec![], "title");
+        // A mark's line, on the mark itself: emptied when the line goes.
+        let emptied = watch("mark", vec![], "line");
+        // A part's parent's title, on the parts.
+        let parent = watch("part", vec![hop("part", "parent", "part")], "title");
+        let sets_off = |root: &str, on: &str, w: &Watch| {
+            delete_sets_off(&plan, at(root), &[(at("other"), &own), (at(on), w)])
+        };
+        for root in ["head", "line", "mark", "part", "other"] {
+            assert!(!sets_off(root, "line", &own)?, "{root}: own fields");
+            // Reached from the head through its lines.
+            let empties = matches!(root, "head" | "line");
+            assert_eq!(sets_off(root, "mark", &emptied)?, empties, "{root}");
+            // By its own rows, or cascading from its head or line.
+            let parts = matches!(root, "head" | "line" | "part");
+            assert_eq!(sets_off(root, "part", &parent)?, parts, "{root}");
+        }
+        // Another field than the one emptied is not set off.
+        let title = watch("mark", vec![], "title");
+        assert!(!sets_off("line", "mark", &title)?);
+        assert!(!delete_sets_off(&plan, at("head"), &[])?, "nothing watched");
         Ok(())
     }
 

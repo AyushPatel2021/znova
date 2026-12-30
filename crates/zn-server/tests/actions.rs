@@ -945,11 +945,10 @@ fn a_written_record_deleted_in_its_set_moves_its_check_before_the_delete() -> Re
     })?
 }
 
-/// A scope that reads a stored compute keeps its check for after the write: the compute an update
-/// makes due runs only when the set settles, so a check before the delete would read its old value.
-/// Here every update of a line must leave its amount (stored, quantity times price) under 100, and
-/// Alice raises a line's quantity so its amount becomes 2,000, then deletes the line: `ZN-H403`, and
-/// nothing is written.
+/// A scope that reads a stored compute is checked before the delete on its settled value: here every
+/// update of a line must leave its amount (stored, quantity times price) under 100, and Alice raises
+/// a line's quantity so its amount becomes 2,000, then deletes the line: `ZN-H403`, and nothing is
+/// written. Raised to 20, the update stays in its scope and the line is deleted.
 #[test]
 fn an_update_out_of_a_scope_on_a_stored_compute_is_refused_though_a_delete_follows() -> Result {
     zn_sql::block_on(async {
@@ -968,12 +967,13 @@ fn an_update_out_of_a_scope_on_a_stored_compute_is_refused_though_a_delete_follo
         let anchor = alice_order(&s, "K0").await?;
         let order = alice_order(&s, "K1").await?;
         let line = line_of(&s, order).await?;
-        let ops = json!([
-            { "op": "update", "model": "sales:order_line", "id": line.to_string(),
-              "values": { "quantity": "1000" } },
-            { "op": "delete", "model": "sales:order_line", "id": line.to_string() },
-        ]);
-        let answer = run_ops(&s, ALICE, anchor, &ops).await?;
+        let set = |quantity: &str| {
+            json!([
+                line_update(line, &json!({ "quantity": quantity })),
+                line_delete(line)
+            ])
+        };
+        let answer = run_ops(&s, ALICE, anchor, &set("1000")).await?;
         assert_eq!(
             err(&answer),
             (StatusCode::FORBIDDEN, "ZN-H403", None),
@@ -985,6 +985,9 @@ fn an_update_out_of_a_scope_on_a_stored_compute_is_refused_though_a_delete_follo
             (&read["record"]["quantity"], &read["record"]["amount"]),
             (&json!("1.0000"), &json!("2.00"))
         );
+        let (status, done) = run_ops(&s, ALICE, anchor, &set("10")).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert!(record(&s, "sales:order_line", line).await?.is_null());
         Ok(())
     })?
 }
@@ -1006,48 +1009,35 @@ async fn line_of(s: &Server, order: i64) -> Result<i64> {
         .ok_or("no line of the order")?)
 }
 
-/// A delete whose own scope reads a stored compute keeps the checks of the records it deletes for
-/// after the write: here a line may be deleted only while its amount is under 100 and its quantity
-/// at least 1,000, and its update scope is plain. Alice raises a line's quantity to 1,000 (its
-/// amount becomes 2,000 once the set settles), then deletes it: the delete would match on the new
-/// quantity and the old amount, so the update's check stays after the write and answers `ZN-H403`,
-/// and nothing is written.
+/// A delete whose own scope reads a stored compute is judged on its settled value also for a record
+/// the set wrote: a line may be deleted only while its amount is under 100 and its quantity at
+/// least 1,000, and its update scope is plain. Alice raises a line's quantity to 1,000 (its amount
+/// becomes 2,000), then deletes it: the update stands in its scope, so the delete answers, as one of
+/// a missing record, and nothing is written. At a price that keeps the amount at 10 both apply.
 #[test]
-fn a_delete_whose_scope_reads_a_stored_compute_keeps_the_check_after_the_write() -> Result {
+fn a_delete_whose_scope_reads_a_stored_compute_is_judged_on_the_settled_value() -> Result {
     zn_sql::block_on(async {
-        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
-            alice_deletes_patch(sales)?;
-            sales["rules"]
-                .as_array_mut()
-                .ok_or("no rules")?
-                .push(json!({
-                    "name": "bulk_small_lines", "model": "sales:order_line",
-                    "filter": { "and": [["amount", "<", "100"], ["quantity", ">=", "1000"]] },
-                    "ops": { "delete": true },
-                }));
-            Ok(())
-        })
-        .await?;
+        let bulk = json!({ "and": [["amount", "<", "100"], ["quantity", ">=", "1000"]] });
+        let s = delete_rule("sales:order_line", &bulk).await?;
         let anchor = alice_order(&s, "L0").await?;
-        let order = alice_order(&s, "L1").await?;
-        let line = line_of(&s, order).await?;
-        let ops = json!([
-            { "op": "update", "model": "sales:order_line", "id": line.to_string(),
-              "values": { "quantity": "1000" } },
-            { "op": "delete", "model": "sales:order_line", "id": line.to_string() },
-        ]);
-        let answer = run_ops(&s, ALICE, anchor, &ops).await?;
+        let (_, lines) = order_with(&s, "L1", &["2"]).await?;
+        let line = lines[0];
+        let set = |values: Json| json!([line_update(line, &values), line_delete(line)]);
+        let answer = run_ops(&s, ALICE, anchor, &set(json!({ "quantity": "1000" }))).await?;
         assert_eq!(
             err(&answer),
-            (StatusCode::FORBIDDEN, "ZN-H403", None),
+            (StatusCode::NOT_FOUND, "ZN-H406", None),
             "{answer:?}"
         );
-        let (status, read) = s.get(ACME, ALICE, "sales:order_line", line).await?;
-        assert_eq!(status, StatusCode::OK, "{read}");
+        let kept = record(&s, "sales:order_line", line).await?;
         assert_eq!(
-            (&read["record"]["quantity"], &read["record"]["amount"]),
+            (&kept["quantity"], &kept["amount"]),
             (&json!("1.0000"), &json!("2.00"))
         );
+        let cheap = json!({ "quantity": "1000", "price": "0.01" });
+        let (status, done) = run_ops(&s, ALICE, anchor, &set(cheap)).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert!(record(&s, "sales:order_line", line).await?.is_null());
         Ok(())
     })?
 }
@@ -1755,6 +1745,286 @@ fn the_duplicate_action_opens_the_copy_it_made() -> Result {
                 &json!("1.5000")
             )
         );
+        Ok(())
+    })?
+}
+
+// ── A delete judged on settled stored values | docs/decisions.md 2.3 "Writes in runs" ──
+
+/// The shop of [`alice_deletes`] with the delete rule `filter` on `model`.
+async fn delete_rule(model: &str, filter: &Json) -> Result<Server> {
+    common::shop::shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
+        alice_deletes_patch(sales)?;
+        sales["rules"]
+            .as_array_mut()
+            .ok_or("no rules")?
+            .push(json!({
+                "name": "deletable", "model": model, "filter": filter, "ops": { "delete": true },
+            }));
+        Ok(())
+    })
+    .await
+}
+
+/// An order of Alice with one line per price, and the ids of its lines in that order.
+async fn order_with(s: &Server, number: &str, prices: &[&str]) -> Result<(i64, Vec<i64>)> {
+    let lines: Vec<(&str, &str, &str)> = prices.iter().map(|p| ("Pen", "1", *p)).collect();
+    let id = s
+        .create(ACME, ALICE, "sales:order", &order(number, RICH, &lines))
+        .await?;
+    let body = json!({ "filter": ["order", "=", id] });
+    let (_, found) = s
+        .post(ACME, ALICE, "sales:order_line", "search", &body)
+        .await?;
+    let mut ids: Vec<i64> = found["records"]
+        .as_array()
+        .ok_or("no lines")?
+        .iter()
+        .filter_map(|l| l["id"].as_i64())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids.len(), prices.len(), "{found}");
+    Ok((id, ids))
+}
+
+fn line_update(id: i64, values: &Json) -> Json {
+    json!({ "op": "update", "model": "sales:order_line", "id": id.to_string(), "values": values })
+}
+
+fn line_delete(id: i64) -> Json {
+    json!({ "op": "delete", "model": "sales:order_line", "id": id.to_string() })
+}
+
+/// What Mia reads of record `id` of `model`, `null` when it is not there.
+async fn record(s: &Server, model: &str, id: i64) -> Result<Json> {
+    let (status, read) = s.get(ACME, MIA, model, id).await?;
+    Ok(if status.is_success() {
+        read["record"].clone()
+    } else {
+        Json::Null
+    })
+}
+
+/// A delete is judged on the stored values an earlier op of its set changes, though that op wrote
+/// other records: here an order may be deleted only while its total is under 100, and Alice raises
+/// a line of it first, two computes away (the line's amount, then the order's total). The delete
+/// answers as one of a missing record and nothing is written; raised less, both apply.
+#[test]
+fn a_delete_is_judged_on_the_stored_values_an_earlier_op_changes() -> Result {
+    zn_sql::block_on(async {
+        let s = delete_rule("sales:order", &json!(["total", "<", "100"])).await?;
+        let anchor = alice_order(&s, "S0").await?;
+        let (one, lines) = order_with(&s, "S1", &["2"]).await?;
+        let line = lines[0];
+        let set = |quantity: &str| {
+            json!([
+                line_update(line, &json!({ "quantity": quantity })),
+                delete_op(one)
+            ])
+        };
+        let answer = run_ops(&s, ALICE, anchor, &set("1000")).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::NOT_FOUND, "ZN-H406", None),
+            "{answer:?}"
+        );
+        let kept = record(&s, "sales:order_line", line).await?;
+        assert_eq!(
+            (&kept["quantity"], &kept["amount"]),
+            (&json!("1.0000"), &json!("2.00"))
+        );
+        assert_eq!(
+            record(&s, "sales:order", one).await?["total"],
+            json!("2.00")
+        );
+        let (status, done) = run_ops(&s, ALICE, anchor, &set("10")).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert!(!exists(&s, one).await?);
+        Ok(())
+    })?
+}
+
+/// The same through a related path: a line may be deleted only while its order's total is under
+/// 100, and an earlier op raises another line of that order.
+#[test]
+fn a_delete_rule_on_a_related_stored_value_is_judged_after_the_earlier_op() -> Result {
+    zn_sql::block_on(async {
+        let s = delete_rule("sales:order_line", &json!(["order.total", "<", "100"])).await?;
+        let anchor = alice_order(&s, "T0").await?;
+        let (one, lines) = order_with(&s, "T1", &["2", "3"]).await?;
+        let set = |quantity: &str| {
+            json!([
+                line_update(lines[0], &json!({ "quantity": quantity })),
+                line_delete(lines[1])
+            ])
+        };
+        let answer = run_ops(&s, ALICE, anchor, &set("1000")).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::NOT_FOUND, "ZN-H406", None),
+            "{answer:?}"
+        );
+        assert_eq!(
+            record(&s, "sales:order", one).await?["total"],
+            json!("5.00")
+        );
+        let (status, done) = run_ops(&s, ALICE, anchor, &set("10")).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(
+            record(&s, "sales:order", one).await?["total"],
+            json!("20.00")
+        );
+        Ok(())
+    })?
+}
+
+/// Deletes of one run that change the stored value their own rule reads are judged one by one: a
+/// line may be deleted only while its order's total is over 2, so of an order of two lines of 2.00
+/// only one may go, and the set deleting both is refused whole; of three lines two may go.
+#[test]
+fn a_run_of_deletes_changing_the_value_its_rule_reads_is_judged_one_by_one() -> Result {
+    zn_sql::block_on(async {
+        let s = delete_rule("sales:order_line", &json!(["order.total", ">", "2"])).await?;
+        let anchor = alice_order(&s, "U0").await?;
+        let (two, lines) = order_with(&s, "U1", &["2", "2"]).await?;
+        let set = json!([line_delete(lines[0]), line_delete(lines[1])]);
+        let answer = run_ops(&s, ALICE, anchor, &set).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::NOT_FOUND, "ZN-H406", None),
+            "{answer:?}"
+        );
+        assert_eq!(
+            record(&s, "sales:order", two).await?["total"],
+            json!("4.00")
+        );
+        assert!(!record(&s, "sales:order_line", lines[0]).await?.is_null());
+        let (three, lines) = order_with(&s, "U2", &["2", "2", "2"]).await?;
+        let set = json!([line_delete(lines[0]), line_delete(lines[1])]);
+        let before = s.state.run_meter().snapshot();
+        let (status, done) = run_ops(&s, ALICE, anchor, &set).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(
+            record(&s, "sales:order", three).await?["total"],
+            json!("2.00")
+        );
+        // Both ops of the run went alone, and one settle ran, between them.
+        let after = s.state.run_meter().snapshot();
+        assert_eq!(after.unsettled_ops, before.unsettled_ops + 2);
+        assert_eq!(after.settles_named, before.settles_named + 1);
+        assert_eq!(after.settles_every, 0);
+        Ok(())
+    })?
+}
+
+/// A record the set updated and a later delete of the same run beside it: the update's scope reads
+/// the order's total, which the run's own deletes lower, and is judged before the first of them, so
+/// the set applies; with the total in the delete rule too, the second delete is judged after the
+/// first and refused.
+#[test]
+fn a_written_records_scope_is_judged_before_the_runs_first_delete() -> Result {
+    zn_sql::block_on(async {
+        for (what, ops, refused) in [
+            ("the update alone", json!({ "update": true }), false),
+            ("both", json!({ "update": true, "delete": true }), true),
+        ] {
+            let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
+                alice_deletes_patch(sales)?;
+                sales["rules"]
+                    .as_array_mut()
+                    .ok_or("no rules")?
+                    .push(json!({
+                        "name": "of_worth", "model": "sales:order_line",
+                        "filter": ["order.total", ">", "2"], "ops": ops,
+                    }));
+                Ok(())
+            })
+            .await?;
+            let anchor = alice_order(&s, "V0").await?;
+            let (_, lines) = order_with(&s, "V1", &["2", "2"]).await?;
+            let set = json!([
+                line_update(lines[1], &json!({ "description": "Seen" })),
+                line_delete(lines[0]),
+                line_delete(lines[1]),
+            ]);
+            let answer = run_ops(&s, ALICE, anchor, &set).await?;
+            if refused {
+                assert_eq!(
+                    err(&answer),
+                    (StatusCode::NOT_FOUND, "ZN-H406", None),
+                    "{what}: {answer:?}"
+                );
+            } else {
+                assert_eq!(answer.0, StatusCode::OK, "{what}: {answer:?}");
+            }
+            for line in &lines {
+                let gone = record(&s, "sales:order_line", *line).await?.is_null();
+                assert_eq!(gone, !refused, "{what}");
+            }
+        }
+        Ok(())
+    })?
+}
+
+/// The statements of `ops` run as Alice, which must succeed.
+async fn sent(s: &Server, anchor: i64, ops: &Json) -> Result<u64> {
+    let (answer, counts) = zn_testkit::measure(run_ops(s, ALICE, anchor, ops)).await;
+    let (status, body) = answer?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(counts.statements)
+}
+
+/// The cost of a delete rule on a stored value (rule 17), against the same sets under a rule on a
+/// plain field: nothing while no compute it reads is due, though another is, and what the settle
+/// before the delete moves or adds once one is. Each pair of an update that makes it due and a
+/// delete settles once, so a set of many pairs grows by the same count per pair.
+#[test]
+fn a_delete_rule_on_a_stored_value_costs_statements_only_when_it_is_due() -> Result {
+    zn_sql::block_on(async {
+        let stored = delete_rule("sales:order_line", &json!(["amount", "<", "100"])).await?;
+        let plain = delete_rule("sales:order_line", &json!(["quantity", "<", "100"])).await?;
+        let mut counts = Vec::new();
+        for s in [&stored, &plain] {
+            let anchor = alice_order(s, "W0").await?;
+            let (_, a) = order_with(s, "W1", &["2"; 12]).await?;
+            let (_, b) = order_with(s, "W2", &["2"; 12]).await?;
+            let more = json!({ "quantity": "2" });
+            // Warm the caches and the runtime.
+            sent(
+                s,
+                anchor,
+                &json!([line_update(a[0], &more), line_delete(b[0])]),
+            )
+            .await?;
+            // The first delete makes the order's total due, which the rule does not read.
+            let other = json!([
+                line_delete(a[1]),
+                update_op(anchor, &json!({ "terms": "Between" })),
+                line_delete(b[1]),
+            ]);
+            // A run of deletes goes together under either rule.
+            let run = json!([line_delete(a[2]), line_delete(a[3]), line_delete(b[2])]);
+            let due = json!([line_update(a[4], &more), line_delete(b[3])]);
+            let pairs = |n: usize, from: usize| {
+                let ops: Vec<Json> = (from..from + n)
+                    .flat_map(|i| [line_update(a[5 + i], &more), line_delete(b[4 + i])])
+                    .collect();
+                json!(ops)
+            };
+            counts.push([
+                sent(s, anchor, &other).await?,
+                sent(s, anchor, &run).await?,
+                sent(s, anchor, &due).await?,
+                sent(s, anchor, &pairs(2, 0)).await?,
+                sent(s, anchor, &pairs(4, 2)).await?,
+            ]);
+            let settles = s.state.run_meter().snapshot();
+            assert_eq!(settles.settles_every, 0);
+            assert_eq!(settles.unsettled_ops, 0);
+        }
+        assert_eq!(counts[0], counts[1]);
+        assert_eq!(stored.state.run_meter().snapshot().settles_named, 8);
+        assert_eq!(plain.state.run_meter().snapshot().settles_named, 0);
         Ok(())
     })?
 }

@@ -67,39 +67,41 @@ pub struct Watch {
     pub triggers: BTreeSet<String>,
 }
 
-/// The logic of an installation, by model. Its maps hash with a fixed seed ([`Fixed`]): their keys
-/// are handles of the registry, never input, and a lookup costs the same in every process (#965).
+/// The logic of an installation, by model. Its maps hash with a fixed seed ([`FixedSeed`]): their
+/// keys come from the installed registry (handles and manifest field names), never request input,
+/// and a lookup costs the same in every process (#965).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plan {
-    computes: HashMap<ModelRef, Vec<Group>, Fixed>,
-    defaults: HashMap<ModelRef, Vec<Group>, Fixed>,
-    watches: HashMap<ModelRef, Vec<Watch>, Fixed>,
+    computes: HashMap<ModelRef, Vec<Group>, FixedSeed>,
+    defaults: HashMap<ModelRef, Vec<Group>, FixedSeed>,
+    watches: HashMap<ModelRef, Vec<Watch>, FixedSeed>,
     /// Stored formula computes by model: `(field, expression at ROOT_ALIAS)` in dependency order.
-    formulas: HashMap<ModelRef, Vec<(String, Expr)>, Fixed>,
+    formulas: HashMap<ModelRef, Vec<(String, Expr)>, FixedSeed>,
     /// Formulas that did not compile: never after a clean `zn check` (`ZN-F299`), kept so a caller
     /// can refuse to serve rather than skip one silently.
     formula_errors: Vec<CompileError>,
     /// The stored `ref` fields pointing at each model, for the walk of a delete.
-    incoming: HashMap<ModelRef, Vec<Incoming>, Fixed>,
+    incoming: HashMap<ModelRef, Vec<Incoming>, FixedSeed>,
     /// The stored computed columns of every model, by table ([`Plan::stored_columns`]).
     stored: StoredColumns,
     /// The models some `ref_many` field targets ([`Plan::linked`]).
-    linked: HashSet<ModelRef, Fixed>,
+    linked: HashSet<ModelRef, FixedSeed>,
     /// Per owner and target: the watches that make it due ([`Plan::watchers`]), in registry model
     /// order then watch order. Built once with the plan, from the watches alone.
-    watchers: HashMap<(ModelRef, Target), Vec<Watcher>, Fixed>,
+    watchers: HashMap<(ModelRef, Target), Vec<Watcher>, FixedSeed>,
     /// Every `ref` and `ref_many` field pointing at each model ([`Plan::referring`]).
-    referring: HashMap<ModelRef, Vec<FieldAt>, Fixed>,
+    referring: HashMap<ModelRef, Vec<FieldAt>, FixedSeed>,
 }
 
 /// The hasher of the plan's maps: std's `SipHash` with its fixed keys (`DefaultHasher::new`), so
 /// where a key lands, and with it what a lookup costs, is the same in every process. The random
-/// seed of `RandomState` guards maps keyed by input against collision floods; these are keyed by
-/// registry handles.
-pub type Fixed = BuildHasherDefault<DefaultHasher>;
+/// seed of `RandomState` guards maps keyed by input against collision floods; these keys come from the
+/// installed registry (handles and manifest field names), never request input.
+type FixedSeed = BuildHasherDefault<DefaultHasher>;
 
-/// Columns by table: [`Plan::stored_columns`].
-pub type StoredColumns = HashMap<Ident, HashSet<Ident>>;
+/// The stored computed columns by table, each with the compute group writing it (the model and the
+/// index in its [`Plan::computes`]): [`Plan::stored_columns`].
+pub type StoredColumns = HashMap<Ident, HashMap<Ident, (ModelRef, usize)>>;
 
 /// A field of a model: the model and the field's index in its `fields()`.
 pub type FieldAt = (ModelRef, usize);
@@ -362,24 +364,28 @@ impl Plan {
 
     // ── Stored computes by table (docs/decisions.md 2.3 "Writes in runs") ──
 
-    /// The stored computed columns of every model, by table: what the write path's scope check
-    /// before a delete must not read before the set settles. Built with the plan, so it changes
-    /// with the registry it was built from.
+    /// The stored computed columns of every model, by table, each with the group writing it: what
+    /// the write path settles before it judges a delete whose rules read one. Built with the plan,
+    /// so it changes with the registry it was built from.
     #[must_use]
     pub fn stored_columns(&self) -> &StoredColumns {
         &self.stored
     }
 
-    /// Records the stored computed columns of `model` under its table.
+    /// Records the stored computed columns of `model` under its table, group by group: its
+    /// computes are inserted before.
     fn add_stored(&mut self, model: &Model) {
-        for f in model.fields() {
-            if f.compute.as_ref().is_some_and(|c| c.store)
-                && let Some(column) = f.column()
-            {
-                self.stored
-                    .entry(model.table.clone())
-                    .or_default()
-                    .insert(column.clone());
+        let at = model.handle();
+        let groups = self.computes.get(&at).map_or(&[][..], Vec::as_slice);
+        if groups.is_empty() {
+            return;
+        }
+        let columns = self.stored.entry(model.table.clone()).or_default();
+        for (i, group) in groups.iter().enumerate() {
+            for name in &group.fields {
+                if let Some(column) = model.field(name).and_then(|f| f.column()) {
+                    columns.insert(column.clone(), (at, i));
+                }
             }
         }
     }
@@ -633,7 +639,7 @@ impl Plan {
         self.watchers.clear();
         // The group of each computed field of the model at hand (a field is in exactly one group,
         // `grouped`), one map for every model.
-        let mut by_field: HashMap<&str, usize, Fixed> = HashMap::default();
+        let mut by_field: HashMap<&str, usize, FixedSeed> = HashMap::default();
         for model in registry.models() {
             let at = model.handle();
             let Some(watches) = self.watches.get(&at) else {

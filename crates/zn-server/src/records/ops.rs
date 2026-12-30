@@ -8,7 +8,7 @@
 //! deletes, and records of other models, are not covered by `writes`).
 //! A breach of these rules is `logic.contract`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value as Json, json};
@@ -82,8 +82,8 @@ fn breach(o: &Origin<'_>, op: usize, message: impl Into<String>) -> ApiError {
 /// A record an earlier op of the set created or updated and a later op deletes is checked before
 /// the first delete of that op's run, as it stands then, and not again after the write
 /// ([`check_before_delete`]): its create or update answers `ZN-H403` in op order when it left the
-/// caller's scope, and a record it left in scope is deleted as the delete op alone would. A scope
-/// that reads a stored compute keeps its check for after the write (#702).
+/// caller's scope, and a record it left in scope is deleted as the delete op alone would. What a
+/// scope reads of stored computes is settled first ([`Writer::settle_reads`]).
 ///
 /// Consecutive updates of one model and field set, or deletes of one model, each record once, are
 /// applied together as a run of at most the pool's lock cap (`ZN_LOCK_CAP`), cut again where one
@@ -711,9 +711,11 @@ impl<'s> Run<'s> {
 }
 
 /// What the runs of the write path did since start (rule 20; read by `metrics.rs` as
-/// `zn_write_runs_total` and `zn_write_run_ops_alone_total`): runs written together, runs that
+/// `zn_write_runs_total`, `zn_write_run_ops_alone_total`, `zn_write_run_ops_unsettled_total` and
+/// `zn_write_settles_total`): runs written together, runs that
 /// went op by op after their checks, their locking read or their write, or because their
-/// transaction set its savepoints, by reason, and the ops a static reason sent op by op. Counts
+/// transaction set its savepoints, by reason, the ops a static reason sent op by op, and the
+/// settles before a delete. Counts
 /// only, never a tenant (rule 20); runs of one op are not counted.
 #[derive(Debug, Default)]
 pub struct RunMeter {
@@ -723,6 +725,9 @@ pub struct RunMeter {
     unreadable: AtomicU64,
     static_ops: AtomicU64,
     savepoints: AtomicU64,
+    unsettled_ops: AtomicU64,
+    settles_named: AtomicU64,
+    settles_every: AtomicU64,
 }
 
 /// A snapshot of [`RunMeter`].
@@ -742,6 +747,13 @@ pub struct RunStat {
     /// Runs sent op by op because their transaction set its savepoints already
     /// ([`zn_sql::db::SAVEPOINTS`]).
     pub savepoints: u64,
+    /// Ops of delete runs sent op by op because the run's own deletes change a stored value its
+    /// rule reads.
+    pub unsettled_ops: u64,
+    /// Settles before a delete of the computes its rules read ([`Writer::settle_reads`]).
+    pub settles_named: u64,
+    /// Those of every due compute, for a rule with a column the write path cannot place.
+    pub settles_every: u64,
 }
 
 impl RunMeter {
@@ -753,8 +765,19 @@ impl RunMeter {
             Ran::Unreadable => (&self.unreadable, 1),
             Ran::Static => (&self.static_ops, u64::try_from(ops).unwrap_or(u64::MAX)),
             Ran::Savepoints => (&self.savepoints, 1),
+            Ran::Unsettled => (&self.unsettled_ops, u64::try_from(ops).unwrap_or(u64::MAX)),
         };
         counter.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Counts one settle before a delete, of `every` due compute or of those its rules read.
+    pub(super) fn settled(&self, every: bool) {
+        let counter = if every {
+            &self.settles_every
+        } else {
+            &self.settles_named
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The counts since start.
@@ -767,6 +790,9 @@ impl RunMeter {
             unreadable: self.unreadable.load(Ordering::Relaxed),
             static_ops: self.static_ops.load(Ordering::Relaxed),
             savepoints: self.savepoints.load(Ordering::Relaxed),
+            unsettled_ops: self.unsettled_ops.load(Ordering::Relaxed),
+            settles_named: self.settles_named.load(Ordering::Relaxed),
+            settles_every: self.settles_every.load(Ordering::Relaxed),
         }
     }
 }
@@ -861,24 +887,17 @@ impl<'s> ScopeChecks<'s> {
     }
 }
 
-/// Checks, before the first delete of a run deleting the records `ids` of `model`, the scope of
-/// those an earlier op of the set created or updated, as they stand then, and takes them out of
-/// `checks`: a record deleted by the set is gone at the check after the write, which would count it
-/// out of scope although it was not, while a create or update that really left the caller's scope
-/// still answers `ZN-H403`, before the delete as in op order. What a delete earlier in the same run
-/// sets null or cascades is not seen; nor is any stored compute, which runs only at
-/// `Writer::settle`, after every op. So a check whose scope reads a stored computed column on any
-/// path ([`reads_stored`]) stays for after the write, where a deleted record still answers
-/// `ZN-H403`, and so does every check of the run when the delete's own scope (`delete_scope`)
-/// reads one, since the delete would then match on old values: a record never leaves its scope
-/// unchecked. The caller checks of every such record run before the delete in both cases: those
-/// whose scope stays for after the write ride the caller-check statement of the records checked
-/// now ([`Writer::check_scopes_and`]), so a scope refusal of those answers first, or, when every
-/// record waits, take one statement of their own ([`Writer::check_callers`]), sent only when a check
-/// runs on one; a waiting record's `ZN-H950` then answers before its own scope check after the
-/// write. One statement per model and scope, only when such a record is deleted (rule 17).
+/// Checks, before the first delete of a run deleting the records `ids` of `model`, the scope and
+/// the caller checks of those an earlier op of the set created or updated, as they stand then, and
+/// takes them out of `checks`: a record deleted by the set is gone at the check after the write,
+/// which would count it out of scope although it was not, while a create or update that really left
+/// the caller's scope still answers `ZN-H403`, before the delete as in op order. The stored computes
+/// those scopes and the delete's own (`delete_scope`) read are settled first
+/// ([`Writer::settle_reads`]), so each is judged on what the ops so far leave. What a delete earlier
+/// in the same run changes is not seen. One statement per model and scope, only when such a record
+/// is deleted (rule 17).
 async fn check_before_delete<'s>(
-    w: &Writer<'s>,
+    w: &mut Writer<'s>,
     model: &Model,
     delete_scope: &Scope,
     ids: impl IntoIterator<Item = i64>,
@@ -888,89 +907,94 @@ async fn check_before_delete<'s>(
     if taken.is_empty() {
         return Ok(());
     }
-    let stored = w.state.plan().stored_columns();
-    let deletes_on_stored = reads_stored(
-        &delete_scope.rows,
-        &mut vec![(ROOT_ALIAS, &model.table)],
-        stored,
-    );
-    let (mut due, mut later) = (Vec::new(), Vec::new());
-    for judged in taken {
-        if deletes_on_stored
-            || reads_stored(
-                &judged.scope.rows,
-                &mut vec![(ROOT_ALIAS, &judged.model.table)],
-                stored,
-            )
-        {
-            later.push(judged);
-        } else {
-            due.push(judged);
-        }
-    }
-    // The caller checks of a row whose scope waits run now all the same: gone after the delete, it
-    // would match no check (decisions 2.2 "Caller checks": they run before any delete of the call).
-    // With rows due they ride the scope check's caller-check statement, which reads the scopes
-    // first, so a scope refusal of a due row answers before `ZN-H950`; alone they take one statement.
-    {
-        let now: Vec<Written<'_>> = later
+    // Each scope once: the records of one op kind share theirs.
+    let mut reads: Vec<(&Model, &Cond)> = vec![(model, &delete_scope.rows)];
+    for judged in &taken {
+        let read = (judged.model, &judged.scope.rows);
+        if !reads
             .iter()
-            .filter(|j| !j.fires.is_empty())
-            .map(Judged::written)
-            .collect();
-        let due: Vec<Written<'_>> = due.iter().map(Judged::written).collect();
-        if due.is_empty() {
-            w.check_callers(&now).await?;
-        } else {
-            w.check_scopes_and(&due, &now).await?;
+            .any(|(m, rows)| m.handle() == read.0.handle() && *rows == read.1)
+        {
+            reads.push(read);
         }
     }
-    for mut judged in later {
-        judged.fires.clear();
-        checks.check(judged);
-    }
-    Ok(())
+    w.settle_reads(&reads).await?;
+    let written: Vec<Written<'_>> = taken.iter().map(Judged::written).collect();
+    w.check_scopes(&written).await
 }
 
-/// Whether `cond` reads a stored computed column (`stored`, by table) on any path: its own columns
-/// on the tables `aliases` name, and every related table its subqueries join. A column on an alias
-/// it cannot place counts as read, so a doubt keeps the check after the write. Linear in `cond`.
-fn reads_stored<'c>(
-    cond: &'c Cond,
-    aliases: &mut Vec<(&'c str, &'c Ident)>,
-    stored: &StoredColumns,
-) -> bool {
-    let read = |col: &Col, aliases: &[(&str, &Ident)]| {
-        aliases
+/// The stored computes a condition reads.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Reads {
+    /// The compute groups writing the columns it reads.
+    pub groups: BTreeSet<(ModelRef, usize)>,
+    /// Whether it names a column on an alias nothing places: it may read any of them.
+    pub unknown: bool,
+}
+
+impl Reads {
+    /// Adds what `cond` on the rows of `table` reads of the stored computes `stored` (by table), on
+    /// any path: its own columns and every related table its subqueries join. Linear in `cond`.
+    pub fn add(&mut self, cond: &Cond, table: &Ident, stored: &StoredColumns) {
+        self.walk(cond, &mut vec![(ROOT_ALIAS, table)], stored);
+    }
+
+    fn col(&mut self, col: &Col, aliases: &[(&str, &Ident)], stored: &StoredColumns) {
+        match aliases
             .iter()
             .rev()
             .find(|(alias, _)| *alias == col.alias.as_str())
-            .is_none_or(|(_, table)| stored.get(*table).is_some_and(|c| c.contains(&col.column)))
-    };
-    match cond {
-        Cond::True | Cond::False => false,
-        Cond::Cmp { col, .. }
-        | Cond::Local { col, .. }
-        | Cond::In { col, .. }
-        | Cond::IsNull { col, .. }
-        | Cond::Like { col, .. } => read(col, aliases),
-        Cond::Row { terms, .. } => terms.iter().any(|(col, _)| read(col, aliases)),
-        Cond::RowIn { cols, .. } => cols.iter().any(|col| read(col, aliases)),
-        // A delete job term counts as read whatever its columns: the stricter answer keeps the check.
-        Cond::Cascade(_) => true,
-        Cond::And(parts) | Cond::Or(parts) => {
-            parts.iter().any(|c| reads_stored(c, aliases, stored))
+        {
+            Some((_, table)) => self
+                .groups
+                .extend(stored.get(*table).and_then(|c| c.get(&col.column))),
+            None => self.unknown = true,
         }
-        Cond::Not(c) => reads_stored(c, aliases, stored),
-        Cond::Exists(e) => {
-            aliases.push((e.from.alias.as_str(), &e.from.table));
-            let reads = e
-                .join
-                .iter()
-                .any(|(inner, outer)| read(inner, aliases) || read(outer, aliases))
-                || reads_stored(&e.filter, aliases, stored);
-            aliases.pop();
-            reads
+    }
+
+    fn walk<'c>(
+        &mut self,
+        cond: &'c Cond,
+        aliases: &mut Vec<(&'c str, &'c Ident)>,
+        stored: &StoredColumns,
+    ) {
+        match cond {
+            Cond::True | Cond::False => {}
+            Cond::Cmp { col, .. }
+            | Cond::Local { col, .. }
+            | Cond::In { col, .. }
+            | Cond::IsNull { col, .. }
+            | Cond::Like { col, .. } => self.col(col, aliases, stored),
+            Cond::Row { terms, .. } => {
+                for (col, _) in terms {
+                    self.col(col, aliases, stored);
+                }
+            }
+            Cond::RowIn { cols, .. } => {
+                for col in cols {
+                    self.col(col, aliases, stored);
+                }
+            }
+            Cond::Cascade(term) => {
+                for col in term.cols() {
+                    self.col(col, aliases, stored);
+                }
+            }
+            Cond::And(parts) | Cond::Or(parts) => {
+                for part in parts {
+                    self.walk(part, aliases, stored);
+                }
+            }
+            Cond::Not(c) => self.walk(c, aliases, stored),
+            Cond::Exists(e) => {
+                aliases.push((e.from.alias.as_str(), &e.from.table));
+                for (inner, outer) in &e.join {
+                    self.col(inner, aliases, stored);
+                    self.col(outer, aliases, stored);
+                }
+                self.walk(&e.filter, aliases, stored);
+                aliases.pop();
+            }
         }
     }
 }
@@ -1028,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn a_scope_reads_a_stored_compute_on_any_path_or_where_it_cannot_tell() {
+    fn a_condition_names_the_stored_computes_it_reads_on_any_path() {
         use zn_sql::query::{CmpOp, Exists, TableRef};
         let id = |n: &str| Ident::new(n).unwrap_or_else(|e| panic!("{e:?}"));
         let col = |a: &str, c: &str| Col {
@@ -1040,11 +1064,21 @@ mod tests {
             op: CmpOp::Eq,
             value: Value::Bool(false),
         };
+        let (locked, score) = groups();
         let mut stored = StoredColumns::new();
-        stored.insert(id("shop_order"), HashSet::from([id("locked")]));
-        stored.insert(id("shop_contact"), HashSet::from([id("score")]));
+        stored.insert(id("shop_order"), HashMap::from([(id("locked"), locked)]));
+        stored.insert(id("shop_contact"), HashMap::from([(id("score"), score)]));
         let order = id("shop_order");
-        let reads = |cond: &Cond| reads_stored(cond, &mut vec![(ROOT_ALIAS, &order)], &stored);
+        let reads = |cond: &Cond| {
+            let mut reads = Reads::default();
+            reads.add(cond, &order, &stored);
+            reads
+        };
+        let none = Reads::default();
+        let of = |groups: &[(ModelRef, usize)]| Reads {
+            groups: groups.iter().copied().collect(),
+            unknown: false,
+        };
         let related = |join: (&str, &str), filter: Cond| {
             Cond::Exists(Box::new(Exists {
                 from: TableRef {
@@ -1055,23 +1089,40 @@ mod tests {
                 filter,
             }))
         };
-        assert!(!reads(&Cond::True) && !reads(&Cond::False));
-        assert!(reads(&cmp("t0", "locked")));
-        assert!(!reads(&cmp("t0", "stage")));
+        assert_eq!(reads(&Cond::True), none);
+        assert_eq!(reads(&Cond::False), none);
+        assert_eq!(reads(&cmp("t0", "locked")), of(&[locked]));
+        assert_eq!(reads(&cmp("t0", "stage")), none);
         // The same column name on another table is not that table's compute.
-        assert!(!reads(&cmp("t0", "score")));
-        // A column on an alias nothing names counts as read.
-        assert!(reads(&cmp("t9", "stage")));
+        assert_eq!(reads(&cmp("t0", "score")), none);
+        // A column on an alias nothing names may be any of them.
+        let unplaced = Reads {
+            groups: BTreeSet::new(),
+            unknown: true,
+        };
+        assert_eq!(reads(&cmp("t9", "stage")), unplaced);
         // Through a related table: its filter, or its join.
-        assert!(reads(&related(("id", "customer"), cmp("t1", "score"))));
-        assert!(!reads(&related(("id", "customer"), cmp("t1", "name"))));
-        assert!(reads(&related(("score", "customer"), Cond::True)));
-        assert!(reads(&related(("id", "locked"), Cond::True)));
+        assert_eq!(
+            reads(&related(("id", "customer"), cmp("t1", "score"))),
+            of(&[score])
+        );
+        assert_eq!(reads(&related(("id", "customer"), cmp("t1", "name"))), none);
+        assert_eq!(
+            reads(&related(("score", "customer"), Cond::True)),
+            of(&[score])
+        );
+        assert_eq!(reads(&related(("id", "locked"), Cond::True)), of(&[locked]));
         // The subquery's alias ends with it.
-        assert!(reads(&Cond::And(vec![
-            related(("id", "customer"), Cond::True),
-            cmp("t1", "name"),
-        ])));
+        assert_eq!(
+            reads(&Cond::And(vec![
+                related(("id", "customer"), cmp("t1", "score")),
+                cmp("t1", "name"),
+            ])),
+            Reads {
+                groups: BTreeSet::from([score]),
+                unknown: true,
+            }
+        );
         // Every other kind of condition, nested.
         let other = [
             Cond::In {
@@ -1102,22 +1153,48 @@ mod tests {
             },
         ];
         for cond in other {
-            assert!(reads(&Cond::Not(Box::new(Cond::Or(vec![
-                Cond::False,
-                cond
-            ])))));
+            let nested = Cond::Not(Box::new(Cond::Or(vec![Cond::False, cond])));
+            assert_eq!(reads(&nested), of(&[locked]));
         }
-        assert!(!reads(&Cond::Not(Box::new(Cond::Or(vec![
-            cmp("t0", "stage"),
-            Cond::Row {
-                terms: vec![(col("t0", "stage"), Value::Int(1))],
-                op: CmpOp::Gt,
-            },
-            Cond::RowIn {
-                cols: vec![col("t0", "stage")],
-                rows: vec![],
-            },
-        ])))));
+    }
+
+    /// A delete job term reads its row's id and its reference columns, like any condition.
+    #[test]
+    fn a_delete_job_term_names_the_stored_computes_of_its_columns() {
+        use zn_sql::query::{CascadeTerm, NotRelied};
+        let id = |n: &str| Ident::new(n).unwrap_or_else(|e| panic!("{e:?}"));
+        let (group, _) = groups();
+        let order = id("shop_order");
+        let stored = StoredColumns::from([(order.clone(), HashMap::from([(id("held"), group)]))]);
+        for (column, expected) in [("id", BTreeSet::new()), ("held", BTreeSet::from([group]))] {
+            let term = Cond::Cascade(Box::new(CascadeTerm::NotRelied(NotRelied {
+                table: order.clone(),
+                id: Col {
+                    alias: id(ROOT_ALIAS),
+                    column: id(column),
+                },
+                own_job: None,
+            })));
+            let mut reads = Reads::default();
+            reads.add(&term, &order, &stored);
+            assert_eq!(
+                reads,
+                Reads {
+                    groups: expected,
+                    unknown: false
+                },
+                "{column}"
+            );
+        }
+    }
+
+    /// Two compute groups of two models of the demo registry.
+    fn groups() -> ((ModelRef, usize), (ModelRef, usize)) {
+        let reg = crate::records::demo();
+        match reg.models() {
+            [a, b, ..] => ((a.handle(), 0), (b.handle(), 1)),
+            _ => panic!("two models"),
+        }
     }
 
     #[test]
@@ -1134,8 +1211,13 @@ mod tests {
             (Ran::Static, 2),
             (Ran::Savepoints, 6),
             (Ran::Savepoints, 2),
+            (Ran::Unsettled, 3),
+            (Ran::Unsettled, 5),
         ] {
             meter.record(ran, ops);
+        }
+        for every in [false, true, false] {
+            meter.settled(every);
         }
         assert_eq!(
             meter.snapshot(),
@@ -1146,30 +1228,10 @@ mod tests {
                 unreadable: 1,
                 static_ops: 9,
                 savepoints: 2,
+                unsettled_ops: 8,
+                settles_named: 2,
+                settles_every: 1,
             }
         );
-    }
-
-    /// A delete job term counts as reading a stored compute, even on columns that are none: the
-    /// stricter answer keeps the check after the write.
-    #[test]
-    fn a_delete_job_term_counts_as_reading_a_stored_compute() {
-        use zn_sql::query::{CascadeTerm, NotRelied};
-        let id = |n: &str| Ident::new(n).unwrap_or_else(|e| panic!("{e:?}"));
-        let stored = StoredColumns::new();
-        let order = id("shop_order");
-        let term = Cond::Cascade(Box::new(CascadeTerm::NotRelied(NotRelied {
-            table: id("shop_order"),
-            id: Col {
-                alias: id(ROOT_ALIAS),
-                column: id("id"),
-            },
-            own_job: None,
-        })));
-        assert!(reads_stored(
-            &term,
-            &mut vec![(ROOT_ALIAS, &order)],
-            &stored
-        ));
     }
 }
