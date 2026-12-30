@@ -267,7 +267,12 @@ znova/
                                   and the checked set `Targets`; its test reads the SDK's mirror
                                   `targets.ts`), `check/targets.rs` (`ZN-E564`, `E565`, run while the
                                   registry is built), `tests/targets.rs` (with the actions an extension
-                                  adds, `registry/actions.rs`)
+                                  adds, `registry/actions.rs`), view options (decisions 4.2 part 12):
+                                  `view_options.rs` (`ViewOptions`, the typed reader of the SDK's
+                                  `view-options.json`; its rules in `view_options/tests.rs`),
+                                  `manifest/view/option.rs` (`OptionValue`: a view's `options` as
+                                  written), `check/view_options.rs` (`ZN-E571`-`E574`, called by
+                                  `check/views.rs`), `ViewKind::options` in `view_types.rs`
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -688,7 +693,9 @@ znova/
                                   (`ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`; its start
                                   under its own `VIEW_START_MS`); the contract
                                   limits it shares with zn-engine's `manifest/view.rs` in
-                                  view-limits.ts; decisions 4.2 part 11; the element policy both sides
+                                  view-limits.ts; decisions 4.2 part 11; the options of each view kind
+                                  and the device classes, view-options.json, read in view-options.ts and
+                                  by zn-engine, decisions 4.2 part 12; the element policy both sides
                                   read, view-policy.json, and the template and patch types in
                                   manifest.ts, decisions 4.4), and
                                   mailboxes (mailbox.ts), the action targets (targets.ts, `TARGET_NAMES`

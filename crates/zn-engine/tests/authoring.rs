@@ -510,6 +510,17 @@ fn the_arguments_of_an_action_are_bounded_in_number() {
         at(on_model(65), code::ACTION_PARAMS),
         vec!["/models/1/actions/0/params".to_owned()]
     );
+    // Every argument past the bound is still checked: a repeated name is found beside it.
+    let mut repeated = on_model(65);
+    repeated[SALES]["models"][ORDER]["actions"][0]["params"][64]["name"] = json!("a0");
+    assert_eq!(
+        at(repeated.clone(), code::ACTION_PARAMS),
+        vec!["/models/1/actions/0/params".to_owned()]
+    );
+    assert_eq!(
+        at(repeated, code::ACTION_PARAM),
+        vec!["/models/1/actions/0/params/64/name".to_owned()]
+    );
     assert_eq!(
         at(on_extension(64), code::ACTION_PARAMS),
         Vec::<String>::new()

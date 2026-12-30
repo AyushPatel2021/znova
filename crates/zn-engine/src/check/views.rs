@@ -1,5 +1,6 @@
 //! Views against the registry (docs/decisions.md 4.2 part 11.5): the kind and its keys (`ZN-E517`),
-//! the default grouping (`ZN-E518`) and a generated view's name (`ZN-E519`). Run last in
+//! the default grouping (`ZN-E518`), a generated view's name (`ZN-E519`) and, in
+//! [`super::view_options`], the options (`ZN-E571`-`ZN-E574`, part 12). Run last in
 //! [`super::run`], so the registry load at install and at the server's start refuses the same
 //! (`ZN-H432` at start). The count, the ids and the model are checked when the views are stored
 //! (`registry::views`).
@@ -12,7 +13,7 @@
 //! VK6 (#605) each lift their refusal.
 
 use super::names::list;
-use super::{Finding, code};
+use super::{Finding, code, view_options};
 use crate::compile::group::{Ungroupable, term};
 use crate::manifest::{Bucket, FieldKind, GroupTerm, MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_PAGE};
 use crate::registry::{Field, Model, Registry, View};
@@ -44,6 +45,10 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
         // A kind that takes no grouping already refused it (`ZN-E517`): one cause, one code (11.7).
         if kind.takes(ViewKey::GroupBy) {
             c.grouping();
+        }
+        if !v.declared.options.is_empty() {
+            let table = crate::view_options::view_options();
+            view_options::check(table, kind, &v.declared, &v.origin, findings);
         }
     }
 }

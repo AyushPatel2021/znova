@@ -12,7 +12,7 @@ type Schema = boolean | { readonly [key: string]: unknown };
 export const KNOWN: ReadonlySet<string> = new Set([
   "$schema", "$id", "$ref", "$defs", "title", "description", "type", "enum", "const", "properties", "required",
   "additionalProperties", "items", "prefixItems", "minItems", "maxItems", "oneOf", "not", "pattern", "minLength", "maxLength",
-  "minimum", "maximum", "uniqueItems", "minProperties", "maxProperties",
+  "minimum", "maximum", "uniqueItems", "minProperties", "maxProperties", "propertyNames",
 ]);
 
 export class SchemaSet {
@@ -72,9 +72,9 @@ export class SchemaSet {
     if (Object.hasOwn(s, "const") && !same(s["const"], value)) fail(`expected ${JSON.stringify(s["const"])}`);
     if (typeof value === "string") {
       if (typeof s["pattern"] === "string" && !new RegExp(s["pattern"], "u").test(value)) fail(`${JSON.stringify(value)} does not match ${s["pattern"]}`);
-      // JSON Schema counts characters, not UTF-16 units: an emoji is one.
+      // A length counts characters (code points), as JSON Schema and the Rust side do.
       if (typeof s["minLength"] === "number" && Array.from(value).length < s["minLength"]) fail("too short");
-      if (typeof s["maxLength"] === "number" && Array.from(value).length > s["maxLength"]) fail(`longer than ${s["maxLength"]} characters`);
+      if (typeof s["maxLength"] === "number" && Array.from(value).length > s["maxLength"]) fail("too long");
     }
     if (typeof value === "number") {
       if (typeof s["minimum"] === "number" && value < s["minimum"]) fail(`below ${s["minimum"]}`);
@@ -98,6 +98,7 @@ export class SchemaSet {
       if (typeof s["minProperties"] === "number" && count < s["minProperties"]) fail(`fewer than ${s["minProperties"]} properties`);
       if (typeof s["maxProperties"] === "number" && count > s["maxProperties"]) fail(`more than ${s["maxProperties"]} properties`);
       for (const [key, item] of Object.entries(obj)) {
+        if (s["propertyNames"] !== undefined) this.#check(s["propertyNames"] as Schema, key, `${at}/${key}`, file, errors);
         const sub = Object.hasOwn(props, key) ? props[key] : (s["additionalProperties"] as Schema | undefined);
         if (sub !== undefined) this.#check(sub, item, `${at}/${key}`, file, errors);
       }

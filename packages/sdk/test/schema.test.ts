@@ -41,7 +41,7 @@ test("minLength and maxLength count characters, not UTF-16 units", async () => {
     const text = new SchemaSet(dir);
     for (const value of ["ab", "abc", "\u{1F600}\u{1F600}", "\u{1F600}\u{1F600}\u{1F600}"]) assert.deepEqual(text.validate("text.schema.json", value), [], value);
     for (const value of ["a", "\u{1F600}"]) assert.deepEqual(text.validate("text.schema.json", value), ["/: too short"], value);
-    assert.deepEqual(text.validate("text.schema.json", "abcd"), ["/: longer than 3 characters"]);
+    assert.deepEqual(text.validate("text.schema.json", "abcd"), ["/: too long"]);
   });
 });
 

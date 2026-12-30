@@ -21,6 +21,7 @@ import {
   MAX_VIEW_DEPTH,
   MAX_VIEW_ID_BYTES,
   MAX_VIEW_NODES,
+  MAX_VIEW_OPTION_TEXT,
   MAX_VIEW_PAGE,
   MAX_VIEW_PATCHES,
   MAX_VIEWS,
@@ -49,6 +50,7 @@ test("the SDK's view limits equal zn-engine's", () => {
   assert.equal(MAX_VIEW_DEPTH, rust(view, "MAX_VIEW_DEPTH"));
   assert.equal(MAX_GROUP_DEFAULT_TERMS, rust(view, "MAX_GROUP_DEFAULT_TERMS"));
   assert.equal(MAX_VIEW_PAGE, rust(view, "MAX_VIEW_PAGE"));
+  assert.equal(MAX_VIEW_OPTION_TEXT, rust(view, "MAX_VIEW_OPTION_TEXT"));
   assert.equal(MAX_VIEW_ATTR_BYTES, rust(view, "MAX_VIEW_ATTR_BYTES"));
   assert.equal(MAX_VIEW_ATTRS, rust(view, "MAX_VIEW_ATTRS"));
   assert.equal(MAX_VIEW_ID_BYTES, rust(view, "MAX_VIEW_ID_BYTES"));
@@ -109,6 +111,37 @@ test("the schema takes views as the engine writes them and refuses the rest", ()
   const many = Array.from({ length: MAX_VIEWS + 1 }, (_, i) => ({ id: `contacts:v${i}`, kind: "list", model: "contacts:contact" }));
   assert.deepEqual(schemas.validate("manifest.schema.json", withViews(many.slice(0, MAX_VIEWS))), []);
   assert.notEqual(schemas.validate("manifest.schema.json", withViews(many)).length, 0);
+});
+
+test("the schema takes a view's options in one form per value and refuses the rest", () => {
+  const schemas = new SchemaSet(SPEC);
+  const manifest = readJson(join(SPEC, "examples", "contacts", "dist/manifest.json")) as Record<string, unknown>;
+  const withOptions = (options: unknown): Record<string, unknown> => ({ ...manifest, views: [{ id: "contacts:contact_list", kind: "list", model: "contacts:contact", options }] });
+  const options: ViewJson["options"] = { page: 40, presentation: { all: "table", phone: "cards" }, resize: false, sticky_columns: { phone: 2 } };
+  assert.deepEqual(schemas.validate("manifest.schema.json", withOptions(options)), []);
+  // Which kind has which option, and its range, are zn check's, so any name and any scalar reach it.
+  assert.deepEqual(schemas.validate("manifest.schema.json", withOptions({ wide: -1 })), []);
+  // A text is counted in characters, not in UTF-16 units.
+  const longest = "\u{1f600}".repeat(MAX_VIEW_OPTION_TEXT);
+  assert.deepEqual(schemas.validate("manifest.schema.json", withOptions({ mode: longest, type: { phone: longest } })), []);
+  const bad: readonly unknown[] = [
+    {},
+    { page: {} },
+    { page: { all: 40 } },
+    { page: null },
+    { page: 1.5 },
+    { page: [40] },
+    { page: { phone: null } },
+    { page: { phone: { all: 1 } } },
+    { page: { Phone: 1 } },
+    { "sticky-columns": 1 },
+    { mode: `${longest}a` },
+    { type: { phone: `${longest}a` } },
+    40,
+  ];
+  for (const value of bad) {
+    assert.notEqual(schemas.validate("manifest.schema.json", withOptions(value)).length, 0, JSON.stringify(value));
+  }
 });
 
 test("the schema takes a disabled view file up to 70 bytes of name, in snake case", () => {

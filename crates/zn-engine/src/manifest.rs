@@ -32,14 +32,16 @@ pub use sequence::{
 };
 pub use template::{Brand, Partial, Report, ReportRecords, TemplatePatch};
 pub use view::grammar::{Grammar, GrammarError};
+pub(crate) use view::option::distinct;
+pub use view::option::{ALL, OptionScalar, OptionValue};
 pub use view::patch::{Op, OpKind, Place, ViewPatch};
 pub use view::policy::{Arity, DirectivePolicy, Grammars, ViewPolicy, view_policy};
 pub use view::template::{Directive, Element, Node};
 pub use view::{
     Axis, Bucket, GroupTerm, MAX_GROUP_DEFAULT_TERMS, MAX_MERGED_VIEW_DEPTH, MAX_MERGED_VIEW_NODES,
     MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS, MAX_VIEW_BYTES,
-    MAX_VIEW_DEPTH, MAX_VIEW_ID_BYTES, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEW_PATCHES, MAX_VIEWS,
-    View,
+    MAX_VIEW_DEPTH, MAX_VIEW_ID_BYTES, MAX_VIEW_NODES, MAX_VIEW_OPTION_TEXT, MAX_VIEW_PAGE,
+    MAX_VIEW_PATCHES, MAX_VIEWS, View,
 };
 
 use crate::filter::Filter;
