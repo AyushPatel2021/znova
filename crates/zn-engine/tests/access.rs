@@ -806,17 +806,16 @@ fn a_filter_logic_gives_is_capped_parsed_and_compiled_as_its_module_wrote_it() {
     );
     assert_eq!(
         run(json!(["owner", "in", [1, 2, 3]]), "contacts"),
-        Err(vec![(code::LIST_SIZE, String::new())])
+        Err(vec![(code::LIST_SIZE, "/2".to_owned())])
     );
     // Not a filter: the parser's code at its pointer.
     assert_eq!(
         run(json!({"and": [["owner", "~", 1]]}), "contacts"),
-        Err(vec![(code::FILTER_SYNTAX, "/and/0".to_owned())])
+        Err(vec![(code::FILTER_SYNTAX, "/and/0/1".to_owned())])
     );
-    // A path that does not exist is the compiler's refusal, at its pointer.
-    let unknown = run(json!(["nope", "=", 1]), "contacts");
-    assert!(
-        matches!(&unknown, Err(e) if e.len() == 1 && e[0].1.is_empty() && e[0].0.starts_with("ZN-")),
-        "{unknown:?}"
+    // A field that does not exist is the compiler's refusal, at its pointer.
+    assert_eq!(
+        run(json!(["nope", "=", 1]), "contacts"),
+        Err(vec![(code::UNKNOWN_FIELD, "/0".to_owned())])
     );
 }
