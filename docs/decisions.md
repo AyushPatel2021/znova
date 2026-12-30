@@ -1935,7 +1935,14 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   2026-12-30): the reader then takes an id and a filter together, so the host refuses that pair as an
   `open` that does not resolve (`ZN-L632`, like every other naming fault) instead of the reader refusing it
   as a shape breach (`ZN-L604`); `ZN-L604` stays for a value of the wrong JSON type or an unknown key.
-  Reason: the client must
+  The filter is not read-checked here (lead, 2026-12-30): one on a field the caller cannot read answers,
+  and the opened list refuses it as the record list does (`ZN-F201`), so the answer tells nothing the
+  caller's own read would not (a test pins both). A name module logic gives (a model, view, target, field
+  or mail, in `open` and in the write set's ops alike) is echoed in a refusal only up to the longest name
+  the registry holds, `zn_engine::registry::MAX_ID_BYTES` (128: a mail or schedule id, a 63-byte module
+  name, a colon and a 64-byte name part; every model id, field name, view id and target is shorter);
+  past it the refusal names its length only (`records::echoable`, one helper for both), so a long string
+  reaches no answer or log line. Reason: the client must
   never guess where a screen goes, and a declared set lets the answer choose by result without the client
   trusting it beyond what the module wrote at build time.
 
