@@ -1356,6 +1356,8 @@ def gate(args: argparse.Namespace) -> int:
 
     phase("the release before's upgrade stopped part way, finished by this release")
     failures += stopped_run(old_zn, new_zn, stop, old_tree, head, seed, work, port)
+    for f in failures:
+        log("FAIL " + f)  # now too: a later step may stop the gate before its list
 
     phase("the release before: migrate, tenants")
     old1.migrate("--contract", text=True)
@@ -1388,9 +1390,9 @@ def gate(args: argparse.Namespace) -> int:
     phase("rows and the snapshot before the upgrade")
     before = snapshot(up)
     framework = framework_tables({t: {"columns": v["columns"]} for t, v in before.items()}, manifests([head / "modules", head / FIXTURE / "2"]))
-    failures += rows_problems(before, framework, [tid[k] for k in framework_keys], tid[held_key])
-    if failures:
-        raise Fail("\n".join(failures))
+    problems = rows_problems(before, framework, [tid[k] for k in framework_keys], tid[held_key])
+    if problems:
+        raise Fail("\n".join(problems))
 
     phase("the upgrade: the head's roles and migrate (expand only)")
     up.script(head / "dev/initdb/01-roles.sql")
