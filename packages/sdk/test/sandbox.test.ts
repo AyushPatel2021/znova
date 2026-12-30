@@ -408,13 +408,13 @@ test("the pinned minimum Node is the one in .nvmrc and package.json", () => {
 });
 
 test("a Node older than the pin, or with an unreadable version, is refused (ZN-M036)", () => {
-  for (const older of ["26.8.2", "26.13.0", "25.99.99", "v26.12.9"]) {
-    assert.throws(() => requireNode(older), new RegExp(`ZN-M036: zn-build runs on Node ${older.replaceAll(".", "\\.")}, but needs Node 26\\.13\\.1 or later`), older);
+  for (const older of ["26.8.2", "26.13.1", "26.14.0", "26.15.0", "25.99.99", "v26.14.9"]) {
+    assert.throws(() => requireNode(older), new RegExp(`ZN-M036: zn-build runs on Node ${older.replaceAll(".", "\\.")}, but needs Node 26\\.15\\.1 or later`), older);
   }
-  for (const odd of ["", "26.13", "26.13.1-pre", "latest"]) {
+  for (const odd of ["", "26.15", "26.15.1-pre", "latest"]) {
     assert.throws(() => requireNode(odd), /ZN-M036: zn-build cannot read the Node version/, odd);
   }
-  for (const fine of [MIN_NODE, "26.13.2", "26.14.0", "27.0.0", "v100.0.0"]) requireNode(fine);
+  for (const fine of [MIN_NODE, "26.15.2", "26.16.0", "27.0.0", "v100.0.0"]) requireNode(fine);
   requireNode();
 });
 
@@ -423,12 +423,12 @@ test("the startup probe passes under the sandbox's flags and refuses a sandbox t
     await probeSandbox(sandboxFlags(dir));
     // A built-in the flags must turn off, left on: the probe finds it present.
     const sqlite = sandboxFlags(dir).filter((flag) => flag !== "--no-experimental-sqlite");
-    await assert.rejects(() => probeSandbox(sqlite), /ZN-M036: the build sandbox of Node [0-9.]+ has a built-in its flags must turn off, which the permission model does not guard \(sqlite: present\)/);
+    await assert.rejects(() => probeSandbox(sqlite), /ZN-M036: the build sandbox of Node [0-9.]+ has a built-in its flags must turn off \(sqlite: present\)/);
     // Without the permission model every route opens fd 3, as on Node 26.8.2 with it.
     const open = sandboxFlags(dir).filter((flag) => flag !== "--permission" && !flag.startsWith("--allow-fs-read="));
     await assert.rejects(
       () => probeSandbox(open, { found: "26.8.2" }),
-      /ZN-M036: the build sandbox of Node 26\.8\.2 does not refuse every route of its startup probe to fd 3 \(pipe: allowed, socket: allowed, reopen: allowed, tcp: allowed\); zn-build needs Node 26\.13\.1 or later/,
+      /ZN-M036: the build sandbox of Node 26\.8\.2 does not refuse every route of its startup probe to fd 3 \(pipe: allowed, socket: allowed, reopen: allowed, tcp: allowed\); zn-build needs Node 26\.15\.1 or later/,
     );
   });
 });
