@@ -276,6 +276,17 @@ test("a ref_many its uses does not declare reads after set(), and only then", ()
   assert.deepEqual(ops, [update("1", { tags: [3, 4] })]);
 });
 
+test("a change the action may not make is not read back, even when the action catches the refusal", () => {
+  const ops = run(([a]) => {
+    assert.throws(() => void (a.state = "done"), /ZN-M055: state is changed but not declared/);
+    assert.throws(() => a.tags.set([]), /ZN-M055: tags is changed but not declared/);
+    assert.throws(() => a.tags.add({ id: 5n }), /ZN-M055/);
+    assert.equal(a.state, "draft");
+    assert.equal(a.tags.length, 2);
+  }, { writes: ["note"] });
+  assert.deepEqual(ops, []);
+});
+
 // ── Creates without a shape ──
 
 test("a create tells a record by what it is, never by an id key: any other object is json, a list goes item by item", () => {

@@ -1588,8 +1588,9 @@ function draftClass(reads       , fields       )             {
         if (!writable(col)) throw fail(CODE_WRITE, `${name} is computed`);
         const rec = recorderOf(this);
         const json = encode(value, col, name, rec);
-        put(writtenOf(this), name, value);
+
         rec.update(recordId(this), name, json, col.k === "ref");
+        put(writtenOf(this), name, value);
       },
     });
   }
@@ -1703,9 +1704,8 @@ function refList(parent           , name        , col     , rows                
   const rec = recorderOf(parent);
   const write = (next           )       => {
 
-    const json = encode(next, col, name, rec);
+    rec.update(recordId(parent), name, encode(next, col, name, rec), true);
     put(own, name, linkedRows(next, rows, Linked));
-    rec.update(recordId(parent), name, json, true);
   };
 
   const key = (v         )         => {

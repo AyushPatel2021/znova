@@ -1020,8 +1020,9 @@ function draftClass(reads: Shape, fields: Shape): DraftClass {
         if (!writable(col)) throw fail(CODE_WRITE, `${name} is computed`);
         const rec = recorderOf(this);
         const json = encode(value, col, name, rec);
-        put(writtenOf(this), name, value);
+        // Recorded first: a change that is refused is not read back.
         rec.update(recordId(this), name, json, col.k === "ref");
+        put(writtenOf(this), name, value);
       },
     });
   }
@@ -1134,10 +1135,9 @@ function refList(parent: DraftBase, name: string, col: Col, rows: readonly unkno
   };
   const rec = recorderOf(parent);
   const write = (next: unknown[]): void => {
-    // Encoded first: a list with a value that is refused is not kept.
-    const json = encode(next, col, name, rec);
+    // Recorded first, as in a field's setter.
+    rec.update(recordId(parent), name, encode(next, col, name, rec), true);
     put(own, name, linkedRows(next, rows, Linked));
-    rec.update(recordId(parent), name, json, true);
   };
   /** One text per record: a created one's label (`new1`), else the id, which no label equals. */
   const key = (v: unknown): string => {
