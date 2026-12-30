@@ -109,6 +109,13 @@ test("ctx.open refuses a second call, an undeclared target, a record with a filt
   // The rest of a malformed call.
   refused((_, ctx) => ctx.open("t:order"), /give an object: \{ model\?, record\? or filter\?, view\?, target\? \}/);
   refused((_, ctx) => ctx.open({ model: 3 }), /model is a string/);
+  // A blank name is refused here, never left for the host to refuse as a broken contract (ZN-L604).
+  for (const key of ["model", "view", "target"]) {
+    for (const blank of ["", " ", "\t\n", "\u00a0\u0085\u3000"]) {
+      refused((_, ctx) => ctx.open({ [key]: blank }), new RegExp(`${key} is blank: give its name, or leave the key out`));
+      refused((_, ctx) => ctx.open({ record: 4n, [key]: blank }), new RegExp(`${key} is blank`));
+    }
+  }
   refused((_, ctx) => ctx.open({ screen: "x" }), /unknown key "screen": use model, record, filter, view or target/);
   refused((_, ctx) => ctx.open({ record: 4 }), /the record is a record of the batch, one this run created, or an id \(bigint\)/);
   refused((_, ctx) => ctx.open({ model: "t:order", record: ctx.create("t:invoice", {}) }), /the created record new1 is a t:invoice, not a t:order/);

@@ -1332,6 +1332,7 @@ class Recorder {
       else if (key === "filter") filter = value;
       else if (key === "model" || key === "view" || key === "target") {
         if (typeof value !== "string") return bad(`${key} is a string`);
+        if (exec(BLANK, value) !== null) return bad(`${key} is blank: give its name, or leave the key out`);
         if (key === "model") model = value;
         else if (key === "view") view = value;
         else target = value;
@@ -2219,6 +2220,9 @@ function decimalsOf(v         )         {
 
 
 const DEFAULT_TARGETS                    = freeze(["current"]);
+
+
+const BLANK = /^\p{White_Space}*$/u;
 
 
 

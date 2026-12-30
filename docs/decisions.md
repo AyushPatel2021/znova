@@ -1920,7 +1920,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   the one named (a record of the batch is of the action's model, a created one of its own; any other
   record, such as a related one or a child row, opens only under a model named, never the action's by
   default), a filter that is not plain JSON data or nests deeper than 125 levels (serde_json's stop on the
-  host's write set parse), and any other malformed call; it is thrown, so it answers 422 like any
+  host's write set parse), a blank (empty or all-whitespace) `model`, `view` or `target` (the host would
+  refuse it as a broken contract, `ZN-L604`, a 500), and any other malformed call; it is thrown, so it answers 422 like any
   `logic.error` (lead, 2026-12-30). Nothing is written. The glue gets the action's declared targets in one
   frozen options object beside `writes` and `sends`, and `ctx.open`'s `filter` is the filter JSON, since a
   condition made at run time cannot become a filter inside the bundle (typed builders: #961). A filter in `open`

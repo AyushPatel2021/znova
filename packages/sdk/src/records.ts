@@ -739,7 +739,7 @@ class Recorder {
 
   /**
    * `ctx.open(where)`: the write set's `open`, checked here as far as the run knows (ZN-L633: a second call, a
-   * target the action does not declare, a record with a filter, a filter that is not JSON data); the host checks
+   * blank name, a target the action does not declare, a record with a filter, a filter that is not JSON data); the host checks
    * the rest (ZN-L630 to ZN-L632). Each key is read once, so what is checked is what is written.
    */
   open(where: unknown): void {
@@ -764,6 +764,7 @@ class Recorder {
       else if (key === "filter") filter = value;
       else if (key === "model" || key === "view" || key === "target") {
         if (typeof value !== "string") return bad(`${key} is a string`);
+        if (exec(BLANK, value) !== null) return bad(`${key} is blank: give its name, or leave the key out`);
         if (key === "model") model = value;
         else if (key === "view") view = value;
         else target = value;
@@ -1651,6 +1652,9 @@ function decimalsOf(v: unknown): number {
 
 /** The targets of an action that declares none (decisions 4.5). */
 const DEFAULT_TARGETS: readonly string[] = freeze(["current"]);
+
+/** An empty or all-whitespace name, with whitespace as the host's write set reader counts it (Rust's `trim`). */
+const BLANK = /^\p{White_Space}*$/u;
 
 /**
  * The most levels of lists and objects a filter in `ctx.open` nests (the filter itself is level 1): the host parses
