@@ -2041,7 +2041,8 @@ fn a_delete_rule_on_a_stored_value_costs_statements_only_when_it_is_due() -> Res
 }
 
 /// The records of an action are deleted under its `when`, which is judged like a rule: the action
-/// runs only on orders under 100, and its set raises a line of the order before deleting it.
+/// runs only on orders of more than 2.00, and its set deletes a line of the order before the order
+/// itself, which leaves an order of two lines out of it and one of three in.
 #[test]
 fn a_when_on_a_stored_value_is_judged_at_the_delete() -> Result {
     zn_sql::block_on(async {
@@ -2052,30 +2053,26 @@ fn a_when_on_a_stored_value_is_judged_at_the_delete() -> Result {
                 .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
                 .and_then(|m| m["actions"].as_array_mut())
                 .and_then(|a| a.iter_mut().find(|a| a["name"] == "run_ops"))
-                .ok_or("no action run_ops")?["when"] = json!(["total", "<", "100"]);
+                .ok_or("no action run_ops")?["when"] = json!(["total", ">", "2"]);
             Ok(())
         })
         .await?;
-        let (one, lines) = order_with(&s, "X1", &["2"]).await?;
-        let set = |quantity: &str| {
-            json!([
-                line_update(lines[0], &json!({ "quantity": quantity })),
-                delete_op(one)
-            ])
-        };
-        let answer = run_ops(&s, ALICE, one, &set("1000")).await?;
+        let set = |line: i64, order: i64| json!([line_delete(line), delete_op(order)]);
+        let (two, lines) = order_with(&s, "X1", &["2", "2"]).await?;
+        let answer = run_ops(&s, ALICE, two, &set(lines[0], two)).await?;
         assert_eq!(
             err(&answer),
             (StatusCode::CONFLICT, "ZN-H427", None),
             "{answer:?}"
         );
         assert_eq!(
-            record(&s, "sales:order", one).await?["total"],
-            json!("2.00")
+            record(&s, "sales:order", two).await?["total"],
+            json!("4.00")
         );
-        let (status, done) = run_ops(&s, ALICE, one, &set("10")).await?;
+        let (three, lines) = order_with(&s, "X2", &["2", "2", "2"]).await?;
+        let (status, done) = run_ops(&s, ALICE, three, &set(lines[0], three)).await?;
         assert_eq!(status, StatusCode::OK, "{done}");
-        assert!(!exists(&s, one).await?);
+        assert!(!exists(&s, three).await?);
         Ok(())
     })?
 }
