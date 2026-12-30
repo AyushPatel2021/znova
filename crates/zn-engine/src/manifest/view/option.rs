@@ -1,12 +1,13 @@
 //! A view option as the manifest holds it (docs/decisions.md 4.2 part 12): `views[i].options`, option
 //! name to value, a value either one scalar for every device or an object from device class to scalar
 //! with the general one, when there is one, under [`ALL`]. One form per value, so a manifest round
-//! trips byte for byte: an empty object, `{"all": x}` alone and a class twice are refused, and so are
-//! nesting, `null` and a number that is not whole. What an option is and which values it takes are
+//! trips byte for byte: an empty object, `{"all": x}` alone, an option or a class twice are refused,
+//! and so are nesting, `null` and a number that is not whole. What an option is and which values it takes are
 //! `zn check`'s (`ZN-E571`-`ZN-E574`), read from [`crate::view_options`].
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::marker::PhantomData;
 
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -31,17 +32,6 @@ pub enum OptionValue {
     General(OptionScalar),
     /// `{"all": 1, "phone": 2}`: a value per device class, never empty and never [`ALL`] alone.
     Devices(BTreeMap<String, OptionScalar>),
-}
-
-impl OptionValue {
-    /// The value for every device a class value does not cover.
-    #[must_use]
-    pub fn general(&self) -> Option<&OptionScalar> {
-        match self {
-            Self::General(value) => Some(value),
-            Self::Devices(by_class) => by_class.get(ALL),
-        }
-    }
 }
 
 /// The value as a message shows it: `2`, `true`, `"cards"`.
@@ -120,16 +110,9 @@ impl<'de> Visitor<'de> for ValueVisitor {
         ScalarVisitor.visit_str(value).map(OptionValue::General)
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<OptionValue, A::Error> {
-        let mut by_class = BTreeMap::new();
-        while let Some((class, value)) = map.next_entry::<String, OptionScalar>()? {
-            if by_class.contains_key(&class) {
-                return Err(de::Error::custom(format_args!(
-                    "the device class {class:?} is written twice"
-                )));
-            }
-            by_class.insert(class, value);
-        }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<OptionValue, A::Error> {
+        let by_class: BTreeMap<String, OptionScalar> =
+            distinct(de::value::MapAccessDeserializer::new(map), "device class")?;
         if by_class.is_empty() {
             return Err(de::Error::custom("an option without a value is left out"));
         }
@@ -145,15 +128,54 @@ impl<'de> Visitor<'de> for ValueVisitor {
 /// A view's `options`, refused when written empty (they are left out instead).
 ///
 /// # Errors
-/// The map's own errors; an empty map.
+/// The map's own errors; an option written twice; an empty map.
 pub fn options<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<String, OptionValue>, D::Error> {
-    let map = BTreeMap::<String, OptionValue>::deserialize(deserializer)?;
+    let map: BTreeMap<String, OptionValue> = distinct(deserializer, "option")?;
     if map.is_empty() {
         return Err(de::Error::custom("empty options are left out of the view"));
     }
     Ok(map)
+}
+
+/// An object as a map, a key written twice refused as the `what` it names: serde's own map keeps the
+/// last value and drops the first without a word.
+pub(crate) fn distinct<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+    deserializer: D,
+    what: &'static str,
+) -> Result<BTreeMap<String, V>, D::Error> {
+    deserializer.deserialize_map(DistinctVisitor {
+        what,
+        value: PhantomData,
+    })
+}
+
+struct DistinctVisitor<V> {
+    what: &'static str,
+    value: PhantomData<V>,
+}
+
+impl<'de, V: Deserialize<'de>> Visitor<'de> for DistinctVisitor<V> {
+    type Value = BTreeMap<String, V>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "an object by {}", self.what)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut entries = BTreeMap::new();
+        while let Some((key, value)) = map.next_entry::<String, V>()? {
+            if entries.contains_key(&key) {
+                return Err(de::Error::custom(format_args!(
+                    "the {} {key:?} is written twice",
+                    self.what
+                )));
+            }
+            entries.insert(key, value);
+        }
+        Ok(entries)
+    }
 }
 
 #[cfg(test)]

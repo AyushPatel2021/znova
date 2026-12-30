@@ -11,10 +11,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::check::names::is_snake;
-use crate::manifest::{ALL, MAX_VIEW_PAGE, OptionScalar, OptionValue};
+use crate::manifest::{ALL, MAX_VIEW_PAGE, OptionScalar, OptionValue, distinct};
 use crate::view_types::{ViewKey, ViewTypes};
 
 /// The file's text, as the SDK ships it.
@@ -22,6 +22,10 @@ pub const VIEW_OPTIONS_JSON: &str = include_str!("../../../packages/sdk/src/view
 
 /// Device classes the file may declare: a value per class is written by hand on a view's root.
 pub const MAX_DEVICE_CLASSES: usize = 8;
+
+/// The attributes every view's root may have beside its kind keys (docs/decisions.md 4.2 part 11.2;
+/// the SDK's `ROOT_KEYS` in `view-files.ts`): no option takes one's name.
+const ROOT_ATTRIBUTES: [&str; 3] = ["model", "name", "label"];
 
 /// One kind's options by manifest name (`sticky_columns`, written `sticky-columns` on the root).
 pub type KindOptions = BTreeMap<String, ViewOption>;
@@ -32,6 +36,8 @@ pub type KindOptions = BTreeMap<String, ViewOption>;
 pub struct ViewOptions {
     /// Narrowest first; the last one has no width.
     pub devices: Vec<DeviceClass>,
+    /// A kind or an option written twice is refused, never the last one taken.
+    #[serde(deserialize_with = "kinds")]
     pub kinds: BTreeMap<String, KindOptions>,
 }
 
@@ -208,6 +214,14 @@ fn judge(
     if !is_snake(name) {
         return Err("not a snake_case name".to_owned());
     }
+    // On the root both would be one attribute. A size is an option already, so its key is no clash.
+    let taken = ROOT_ATTRIBUTES.contains(&name)
+        || ViewKey::ALL
+            .iter()
+            .any(|k| !k.is_size() && k.name() == name);
+    if taken {
+        return Err("the name of an attribute every root or a kind key has".to_owned());
+    }
     match &option.value {
         OptionType::Int { min, max } if min > max => {
             return Err(format!("min {min} is above max {max}"));
@@ -216,6 +230,11 @@ fn judge(
             let distinct: HashSet<&String> = values.iter().collect();
             if values.is_empty() || distinct.len() != values.len() {
                 return Err("an enum lists each of its values once, at least one".to_owned());
+            }
+            if let Some(value) = values.iter().find(|v| !is_name(v)) {
+                return Err(format!(
+                    "the value {value:?} is not of the form [a-z][a-z0-9_]*"
+                ));
             }
         }
         _ => {}
@@ -271,6 +290,19 @@ fn is_name(text: &str) -> bool {
         && text
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// The file's `kinds`, each kind once and each of its options once.
+fn kinds<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, KindOptions>, D::Error> {
+    #[derive(Deserialize)]
+    struct Options(#[serde(deserialize_with = "options")] KindOptions);
+    fn options<'de, D: Deserializer<'de>>(deserializer: D) -> Result<KindOptions, D::Error> {
+        distinct(deserializer, "option")
+    }
+    let kinds: BTreeMap<String, Options> = distinct(deserializer, "view kind")?;
+    Ok(kinds.into_iter().map(|(kind, o)| (kind, o.0)).collect())
 }
 
 #[cfg(test)]

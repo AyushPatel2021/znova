@@ -1,5 +1,3 @@
-use serde_json::json;
-
 use super::*;
 use crate::manifest::View;
 
@@ -78,16 +76,23 @@ fn every_other_form_of_a_value_is_refused() {
 }
 
 #[test]
-fn the_general_value_is_the_scalar_or_the_one_under_all() {
-    let general = |v: serde_json::Value| {
-        let value: OptionValue = serde_json::from_value(v).unwrap_or_else(|e| panic!("{e}"));
-        value.general().map(ToString::to_string)
-    };
-    assert_eq!(general(json!(7)), Some("7".to_owned()));
-    assert_eq!(general(json!(true)), Some("true".to_owned()));
-    assert_eq!(
-        general(json!({"all": "table", "phone": "cards"})),
-        Some("\"table\"".to_owned())
+fn an_option_written_twice_is_refused() {
+    // The same value twice too: one form per view, whatever the values.
+    for options in [
+        r#"{"page":5,"page":10}"#,
+        r#"{"page":5,"resize":true,"page":5}"#,
+    ] {
+        let error = serde_json::from_str::<View>(&view(options)).expect_err(options);
+        assert!(
+            error
+                .to_string()
+                .contains("the option \"page\" is written twice"),
+            "{options}: {error}"
+        );
+    }
+    let error = serde_json::from_str::<View>(&view("[]")).expect_err("a list");
+    assert!(
+        error.to_string().contains("expected an object by option"),
+        "{error}"
     );
-    assert_eq!(general(json!({"phone": "cards"})), None);
 }

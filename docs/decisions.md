@@ -8537,8 +8537,8 @@ by part 10. Nothing here is built.
   that comes with the views pipeline and its readers (the tree checks of 4 "Views": fields, widgets, actions and
   patch targets; patches; the client compile and the open item "Compiled client per module set"), as one more
   optional key, `template`, under 11.3's rule for new keys (written since 4.4 PR 3). Also not in VK1: a view's default order and filter
-  (#642), part 10's `mode`, `zoom` and `type` (options since part 12) and its measures (#627 build step 1, `ZN-E516`), the
-  declared-path indexes of `start` and `end` (VK4) and of a board's grouping (VK10), a screen's `views` (4.3 step
+  (#642), part 10's `mode`, `zoom` and `type` (options since part 12) and its measures (#627 build step 1,
+  `ZN-E516`), the declared-path indexes of `start` and `end` (VK4) and of a board's grouping (VK10), a screen's `views` (4.3 step
   5) and the part kinds (4.1 steps 2 and 3). Reason: one manifest change now for every root key already decided,
   and the tree once something reads it, so its shape is designed against its readers. The views pipeline is
   #710.
@@ -8702,12 +8702,12 @@ by part 10. Nothing here is built.
   ```
 
   `id`, `kind` and `model` are required; `label`, `group_by`, `page`, `columns`, `lanes`, `lane_page`, `rows`,
-  `start` and `end` are optional and written only when the author wrote them (the manifest holds what differs from
-  the default). `group_by` is the query model's `group_by` (part 2) as the read takes it, a field name for a plain
-  term and an object `{field, bucket?, axis?}` otherwise (`axis` only ever `columns`), so the client sends a view's
-  default as it stands (once VK2 and VK6 lift their refusals, 11.2). An object with neither `bucket` nor `axis`
-  (`{"field": "state"}`) is refused, so each term has one form and a manifest round trips byte for byte. Unknown
-  keys are refused, as everywhere in the manifest.
+  `start`, `end` and `options` (the kind's options, after `end`: part 12) are optional and written only when the
+  author wrote them (the manifest holds what differs from the default). `group_by` is the query model's `group_by`
+  (part 2) as the read takes it, a field name for a plain term and an object `{field, bucket?, axis?}` otherwise
+  (`axis` only ever `columns`), so the client sends a view's default as it stands (once VK2 and VK6 lift their
+  refusals, 11.2). An object with neither `bucket` nor `axis` (`{"field": "state"}`) is refused, so each term has
+  one form and a manifest round trips byte for byte. Unknown keys are refused, as everywhere in the manifest.
 - Rust: `crates/zn-engine/src/manifest/view.rs` holds `View`, `GroupTerm` (a name, or the object with the `Bucket`
   and `Axis` enums) and the constants `MAX_VIEWS`, `MAX_VIEW_BYTES`, `MAX_VIEW_NODES`, `MAX_VIEW_DEPTH`,
   `MAX_GROUP_DEFAULT_TERMS` and `MAX_VIEW_PAGE`; `Manifest.views` follows `patches`. A zn-server test keeps
@@ -8730,8 +8730,8 @@ by part 10. Nothing here is built.
   with that folder's version raised (5 "RO2 gate": every change to the fixture raises the version of each folder it
   touches). `/2` is the folder the gate's check 3 meets: the old server serves the head's `/2` after the new
   release's migrate, and only the new release serves `/3`. So a writer whose release before has no reader fails
-  check 3, and the rule needs no gate of its own. It holds for `views` now, and later for `template`, part 10's
-  keys and a screen's `views`. `spec/examples`, which the gate does not install, follow the same order, since
+  check 3, and the rule needs no gate of its own. It holds for `views` now, for part 12's
+  `options`, and later for `template` and a screen's `views`. `spec/examples`, which the gate does not install, follow the same order, since
   their writer comes after the reader.
 - **The same holds for a value an older release's check refuses.** `check/views.rs` runs in the registry load at
   the server's start (11.5, `ZN-H432`), so release N-1 stops serving once release N's modules hold a value N-1
@@ -8756,9 +8756,10 @@ by part 10. Nothing here is built.
   parts), `state` (`built`, or `reserved` with the step that builds it), `takes` (the kind keys it accepts),
   `needs` (the keys it requires), `defaults` (a size's value when the view sets none), `axis` (whether a group term
   may carry an axis), `shown` (how many group terms the kind shows: none, all, the first two, the first one, or
-  the first one as colours; part 2) and, since part 12, `options`. Names and entries are owned values, not a closed Rust enum, so a module's kind
-  is an entry like the framework's and no path that accepts a view matches over a fixed list of kinds. A module
-  declares only kinds named after itself (`ZN-E517` otherwise), so none takes a framework name or another module's.
+  the first one as colours; part 2) and `options` (the options the kind declares, from the file both sides read:
+  part 12). Names and entries are owned values, not a closed Rust enum, so a module's kind is an entry like the
+  framework's and no path that accepts a view matches over a fixed list of kinds. A module declares only kinds
+  named after itself (`ZN-E517` otherwise), so none takes a framework name or another module's.
   So 4.1 part 1's discussion kinds are `mail:timeline` and `mail:activities` (roots `<mail-timeline-view>` and
   `<mail-activities-view>`), and the mail timeline part never clashes with part 1's `timeline` kind of main view.
 - `version` is the kind's contract version, raised when its keys or their meaning change. The client's component
@@ -8975,9 +8976,12 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
 - **One file, both sides.** `packages/sdk/src/view-options.json` holds the device classes and each kind's options. The
   SDK reads it in `view-options.ts`; zn-engine reads the same bytes at compile time in `view_options.rs` (the
   `view-policy.json` precedent, 4.4 part 3), once per process. The Rust reader refuses a malformed file, and its tests
-  hold each rule: unknown keys, a kind the registry lacks, a name that is not snake case, `min` above `max`, an enum
-  that is empty or repeats a value, a default outside its type, a size with other bounds than 1 to `MAX_VIEW_PAGE`, a
-  retired option whose replacement is not an option in use of the kind.
+  hold each rule: unknown keys, a kind or an option written twice, a kind the registry lacks, a name that is not
+  snake case, a name every root or a kind key has already (`model`, `name`, `label`, `group_by`, `start`, `end`:
+  on the root both would be one attribute; the sizes are options, so theirs are free), `min` above `max`, an enum
+  that is empty, repeats a value or has one outside `[a-z][a-z0-9_]*` (so a value never holds the `,`, `:` or space
+  that separates values per device class on the root), a default outside its type, a size with other bounds than 1
+  to `MAX_VIEW_PAGE`, a retired option whose replacement is not an option in use of the kind.
 - **Device classes are data**, ordered from the narrowest: `{name, max_width?}` in CSS pixels, at most 8
   (`MAX_DEVICE_CLASSES`), the widths rising and only the last without one, so every width falls in exactly one class.
   Today `phone` to 599, `tablet` to 1023, `desktop` above. `all` never names a class.
@@ -9007,7 +9011,7 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
   when the author set none, so no manifest moves until a view writes one. A value is a scalar (a whole number, a
   boolean or a text), or an object from device class to scalar with the general value, when there is one, under `all`:
   `{"sticky_columns": {"all": 1, "phone": 2}}`. One form per value, as a group term has (11.3): an empty object, `all`
-  alone, a class twice, nesting, `null` and a number that is not whole are refused when the manifest is read. On the
+  alone, an option or a class twice, nesting, `null` and a number that is not whole are refused when the manifest is read. On the
   root the author will write `sticky-columns="1, phone: 2"` (PR 2).
 - **The registry.** `ViewKind.options` holds a kind's options, borrowed from the table, so a registry load copies none
   and a view without options costs nothing. The kinds that gained options (`list`, `board`, `calendar`, `timeline`,
@@ -9031,10 +9035,10 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
   the table no longer knows) is skipped, never an error, as part 10 treats a stale layout.
 - **Why a contract PR with its checks.** The key never sits on `main` unchecked, so `ZN-E571`-`ZN-E574` land with it.
   Its reader comes first and alone (11.3): no module on the module path writes `options` before a later pull request.
-- **Pull requests.** 1, the contract (Rust and the SDK's types; built, 2026-12-30). 2, TypeScript: zn-build writes `options` from the
-  root's attributes (`ZN-M225` an unknown attribute, replacing that clause of `ZN-E519`; `ZN-M226` a bad value;
-  `ZN-M227` a retired option, a warning) and the reader above, a pure function that imports the file as JSON, since the
-  client has no file system. 3, Rust: the registry takes its sizes and their defaults from the file and
+- **Pull requests.** 1, the contract (Rust and the SDK's types; built, 2026-12-30). 2, TypeScript: zn-build writes
+  `options` from the root's attributes (`ZN-M225` an unknown attribute, replacing that clause of `ZN-E519`;
+  `ZN-M226` a bad value; `ZN-M227` a retired option, a warning) and the reader above, a pure function that imports
+  the file as JSON, since the client has no file system. 3, Rust: the registry takes its sizes and their defaults from the file and
   `ViewKind::size` reads the options. 4, a second contract: the top-level sizes leave the manifest, the schema and
   `ZN-E517`, with a one-release upcast of installed views (section 5). 5, the layout keys (`prefer` `layout` and
   `device`), with the client. PR 2 and PR 3 may run beside each other; PR 4 follows both. A view patch cannot set a root

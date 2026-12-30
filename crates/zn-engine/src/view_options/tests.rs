@@ -154,6 +154,52 @@ fn a_kind_the_registry_lacks_and_a_malformed_name_are_refused() {
 }
 
 #[test]
+fn a_kind_or_an_option_written_twice_is_refused() {
+    // Raw text: a parsed value holds each key once already.
+    let twice = |what: &str, opening: &str, again: &str| {
+        assert_eq!(VIEW_OPTIONS_JSON.matches(opening).count(), 1, "{opening}");
+        let text = VIEW_OPTIONS_JSON.replacen(opening, &format!("{again}{opening}"), 1);
+        let error = read(&text).expect_err(what);
+        assert!(
+            error.contains(&format!("the {what} is written twice")),
+            "{what}: {error}"
+        );
+    };
+    twice(
+        "view kind \"calendar\"",
+        "\"calendar\": {",
+        "\"calendar\": {}, ",
+    );
+    twice(
+        "option \"resize\"",
+        "\"resize\": {",
+        "\"resize\": {\"type\": {\"kind\": \"bool\"}, \"default\": true, \"devices\": false, \"prefer\": \"none\"}, ",
+    );
+}
+
+#[test]
+fn an_option_never_takes_the_name_of_a_root_attribute() {
+    for name in ["model", "name", "label", "group_by", "start", "end"] {
+        refused(
+            name,
+            &format!("list {name:?}: the name of an attribute"),
+            |v| {
+                v["kinds"]["list"][name] = v["kinds"]["list"]["resize"].clone();
+            },
+        );
+    }
+    // The sizes are the attributes that are options too.
+    let sizes: Vec<_> = ViewKey::ALL.into_iter().filter(|k| k.is_size()).collect();
+    assert_eq!(sizes.len(), 5);
+    for size in sizes {
+        let ok = edited(|v| {
+            v["kinds"]["list"][size.name()] = v["kinds"]["list"]["page"].clone();
+        });
+        assert!(ok.is_ok(), "{ok:?}");
+    }
+}
+
+#[test]
 fn a_type_that_takes_nothing_or_repeats_itself_is_refused() {
     refused("min above max", "min 9 is above max 8", |v| {
         v["kinds"]["list"]["sticky_columns"]["type"]["min"] = json!(9);
@@ -163,6 +209,29 @@ fn a_type_that_takes_nothing_or_repeats_itself_is_refused() {
             v["kinds"]["calendar"]["mode"]["type"]["values"] = values;
         });
     }
+}
+
+#[test]
+fn an_enums_values_have_the_form_of_a_name() {
+    // Written on the root beside device classes (`phone: cards, table`), so no `,`, `:` or space.
+    for bad in [
+        "",
+        "Month",
+        "4_days",
+        "_day",
+        "two weeks",
+        "a,b",
+        "a:b",
+        "é",
+    ] {
+        refused(bad, &format!("the value {bad:?} is not of the form"), |v| {
+            v["kinds"]["calendar"]["mode"]["type"]["values"] = json!(["month", bad]);
+        });
+    }
+    let ok = edited(|v| {
+        v["kinds"]["calendar"]["mode"]["type"]["values"] = json!(["month", "days_4"]);
+    });
+    assert!(ok.is_ok(), "{ok:?}");
 }
 
 #[test]

@@ -1,9 +1,10 @@
 //! Views in the manifest (docs/decisions.md 4.2 part 11, VK1): each view's root declaration from
 //! `views/<name>.vue`, its id, kind, model, label, default grouping and kind keys, and its template
 //! tree (the root's children, [`template`], decisions 4.4 part 1), and its options ([`option`],
-//! decisions 4.2 part 12); the view patches of a module are in [`patch`]. The build reads the files (the SDK's `view-files.ts`); `zn check` checks the kinds,
-//! the fields and the visibility (`check::views`, the Rust half of VK1). The element policy both
-//! sides apply is read from the SDK's `view-policy.json` ([`policy`], decisions 4.4 part 3).
+//! decisions 4.2 part 12); the view patches of a module are in [`patch`]. The build reads the files
+//! (the SDK's `view-files.ts`); `zn check` checks the kinds, the fields and the visibility
+//! (`check::views`, the Rust half of VK1). The element policy both sides apply is read from the
+//! SDK's `view-policy.json` ([`policy`], decisions 4.4 part 3).
 //! `packages/sdk/src/manifest.ts` mirrors these types and `packages/sdk/src/view-limits.ts` copies
 //! the constants, compared by an SDK test.
 

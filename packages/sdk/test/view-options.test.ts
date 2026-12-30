@@ -57,8 +57,13 @@ test("the table holds each kind's options", () => {
 test("every option has the typed shape and defaults of its type", () => {
   const keys: Readonly<Record<OptionType["kind"], readonly string[]>> = { int: ["kind", "min", "max"], bool: ["kind"], enum: ["kind", "values"], name: ["kind", "max"] };
   const classes = VIEW_OPTIONS.devices.map((d) => d.name);
-  for (const { at, option } of OPTIONS) {
-    assert.deepEqual(Object.keys(option), ["type", "default", "devices", "prefer"], at);
+  for (const { at, kind, option } of OPTIONS) {
+    const { retired } = option;
+    assert.deepEqual(Object.keys(option), ["type", "default", "devices", "prefer", ...(retired === undefined ? [] : ["retired"])], at);
+    if (retired !== undefined) {
+      const by = VIEW_OPTIONS.kinds[kind]?.[retired];
+      assert.ok(by !== undefined && by.retired === undefined, `${at}: retired for ${retired}, an option in use`);
+    }
     assert.deepEqual(Object.keys(option.type), keys[option.type.kind], at);
     assert.equal(typeof option.devices, "boolean", at);
     assert.ok(["none", "session", "layout", "device"].includes(option.prefer), at);
