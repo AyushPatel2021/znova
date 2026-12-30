@@ -2721,9 +2721,9 @@ only wake a worker sooner.
   before it deletes the hold (`queue::tick_wait`, the tick's advisory lock in its waiting form, bounded by
   the install lane's lock timeout; a tick holds it for its two round trips, and none of its lock waits
   passes `TICK_LOCK_WAIT`): the wake then reads what that tick wrote, and a tick that starts meanwhile gives
-  up at once and writes nothing. *Statements:* a due tick stays 7 in 2 under every admission; a release one
-  statement and one round trip more, only for a tenant that has a hold; an unpark page one statement more in
-  the same round trip. *Reported:* `zn_jobs_firings_deferred_total{reason="stale"|"released"}`. *Rejected:*
+  up at once and writes nothing. *Statements:* a tick that fires stays 7 in 2 and one whose firing is refused
+  6 in 2 (no firings to send), whatever the refusal; a release one statement and one round trip more, only for
+  a tenant that has a hold; an unpark page one statement more in the same round trip. *Reported:* `zn_jobs_firings_deferred_total{reason="stale"|"released"}`. *Rejected:*
   the server waking the tenants that leave its held view, in one statement per refresh: the schedules are
   under row-level security, one tenant per transaction, and the reviewed cross-tenant functions return ids
   and counts only (rule 8); and a process that stops between the refresh and the wake loses it for good,
@@ -2980,8 +2980,10 @@ only wake a worker sooner.
     built concurrently, no data change): the third branch of the busy check and of a tick's firings probes
     `zn_job__parked_kind__ix (tenant_id, kind) WHERE state = 'parked'`. `zn_job__parked__ix (tenant_id)` alone
     would read every parked row of the tenant for a kind with none. Plan gate (`queue_plans.rs`, 100,000 parked
-    jobs of another kind): both read the new index, under 100 buffers, before the statistics know the parked jobs
-    and after, and no other reader's plan moves. The cost: parking a job writes one index entry more. The new
+    jobs of another kind): both read the new index, under 100 buffers, once the statistics know the parked jobs,
+    and no other reader's plan moves. Until then the planner expects one parked row and the two indexes cost
+    nearly the same, so it may take the older one and filter on the kind: measured 5 ms beside 30,000 parked
+    jobs of the tenant, against 0.06 ms with the new one. The cost: parking a job writes one index entry more. The new
     index leads with the tenant too, so it could serve the unpark and the parked listing as well; the older one
     goes in a later release, once their plans on it are measured.
     *The state index leaves* (2026-12-26, #595; framework migration `jobs-0009-drop-state-ix`, a contract

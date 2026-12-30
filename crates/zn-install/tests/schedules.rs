@@ -119,6 +119,8 @@ async fn held_with_a_missed_firing(
     Vec<zn_install::Module>,
 )> {
     let (t, executor) = database().await?;
+    // Both modules written, then the shop again with its schedule.
+    path.shop(Shop::V1)?;
     let mut with_schedule = shop(Shop::V1);
     with_schedule["schedules"] = json!([{
         "name": "tidy", "label": "Tidy", "help": "Tidies the items", "cron": "0 3 1 * *",

@@ -543,11 +543,13 @@ async fn after_refusal(
     assert_eq!(pass.tick_error, None);
     assert_eq!(pass.ticked.skipped, ["sales:nightly"], "{admit:?}");
     assert!(pass.ticked.enqueued.is_empty(), "{admit:?}");
-    // The visit of a refused firing: BEGIN with the tenant and the lock wait, the tick lock and the
-    // states, the new state and COMMIT, then the lease. The hold is read with the states.
+    // The same under every refusal, since the hold is read with the states. The tick is 6 in 2: BEGIN
+    // and the tenant with the lock wait, the tick lock and the states, then the new state and COMMIT
+    // (a due tick that fires sends one more, the firings: `budget.rs`, 7 in 2). The lease that follows
+    // is the 4 in 2 of an idle visit: BEGIN, the tenant and the lease, then COMMIT.
     zn_testkit::Budget {
         statements: 10,
-        round_trips: 3,
+        round_trips: 4,
     }
     .check(&format!("a refused firing under {admit:?}"), sent)?;
     let tx = t.db().begin(T1).await?;
