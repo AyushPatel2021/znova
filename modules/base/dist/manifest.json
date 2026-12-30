@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "base",
-    "version": "0.6.3",
+    "version": "0.6.4",
     "framework": "^0.1",
     "label": "Base",
     "summary": "Users, roles, companies, currencies, countries, languages and units of measure"
@@ -1097,7 +1097,7 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "a81a1cdcfa810473fe6d9be71a35cd3558f9856a21b4c144f9088224e436791c",
+    "sha256": "4015f5f841963aa62347f8caf4c0b533e09761d020555739ef3a9a024cec58f9",
     "exports": [
       "base$company$check$accent_format",
       "base$company$check$color_format",

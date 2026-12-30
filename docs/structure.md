@@ -664,7 +664,8 @@ znova/
                                   checks (caller.ts, decisions 2.2), field
                                   chains (chain.ts), conditions, formulas, roles, the filter AST, logic
                                   bundle and generated glue (`zn-build`, bundle.ts, glue.ts; its outputs
-                                  written whole into real folders only, outputs.ts), the records
+                                  written whole into real folders only, outputs.ts; the licence notice of
+                                  the SDK code in a bundle, notice.ts), the records
                                   runtime (records.ts, also `ctx.after.mail` and the `send_mail` op),
                                   mail definitions (mail.ts, the `mail/` layout in mail-files.ts),
                                   reports (report.ts), volume generators (decisions 7.26: `generator` and
@@ -844,7 +845,8 @@ modules/<name>/
                             sources.json when a declaration has a source position: each manifest
                             JSON pointer to its module file, line and column (spec/sources.schema.json),
                             outside the manifest, never part of its identity (decisions 4 "Source
-                            positions")
+                            positions"); NOTICE when logic.js holds SDK code: the SDK's licence
+                            notice, for that code only (decisions 9)
 ```
 
 **Shipped data** (`data/`, and `demo/` in the same format; agreed with the install executor,
@@ -1273,7 +1275,7 @@ records harden every definition, class and value they hand to module code), the 
 generates from what the definitions declared (`glue.ts`, typed by the dependencies' built manifests;
 the sandbox evaluates a stand-in with the same names), the bundle evaluated once to read its exports.
 The build prints every file it wrote (`wrote dist/manifest.json,
-dist/logic.js, dist/sources.json, schema.lock.json`) and fails when a named logic function is not exported (`ZN-M039`).
+dist/logic.js, dist/sources.json, dist/NOTICE, schema.lock.json`) and fails when a named logic function is not exported (`ZN-M039`).
 Then it checks the shipped records of every folder of the run (`data/`, `demo/`; section 3 "Shipped data")
 against the manifests without a database (`packages/sdk/src/data-check.ts`, decisions 5 "Shipped data"), and
 any finding fails it with one `zn-build: <file>: <problem>` line each: every file read without following a

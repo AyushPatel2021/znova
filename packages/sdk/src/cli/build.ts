@@ -48,6 +48,9 @@ manifest JSON pointer to its module file, line and column, read from the syntax 
 module files (defineModule, defineRoles, model and extend; spec/sources.schema.json). A table the build
 cannot trust is ZN-M205. Without any position the file is not written (and an old one is removed).
 
+Writes the SDK's licence notice to <module-dir>/dist/NOTICE when the bundle holds SDK code, which its
+first line then says. Any other module gets none (and an old one is removed).
+
   --rename OLD=NEW  keep the id (and the data) of a renamed model or field (one module folder only):
                       --rename crm:lead=crm:deal       a model, or a model this module extends
                       --rename crm:lead.fee=amount     a field (use the current model id)
@@ -225,6 +228,7 @@ export async function main(
         ...(result.logicPath === undefined ? [] : [result.logicPath]),
         ...(result.generatorsPath === undefined ? [] : [result.generatorsPath]),
         ...(result.sourcesPath === undefined ? [] : [result.sourcesPath]),
+        ...(result.noticePath === undefined ? [] : [result.noticePath]),
         ...(result.lockChanged ? [result.lockPath] : []),
       ];
       stdout(`${result.reused ? "unchanged" : "wrote"} ${written.map(shown).join(", ")}\n`);

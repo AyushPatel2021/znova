@@ -10,6 +10,7 @@ import { f, type Fields } from "../src/index.ts";
 import { chainDef, type FieldChain } from "../src/chain.ts";
 import type { ComputeOptions } from "../src/fields.ts";
 import { action, logic } from "../src/logic.ts";
+import { SDK_CODE_COMMENT } from "../src/notice.ts";
 import { defineModel, type ModelOptions, unique } from "../src/model.ts";
 import * as bundled from "../src/runtime.ts";
 import { build, MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
@@ -161,7 +162,7 @@ test("bundle positions map back to the TypeScript source", () => {
       const at = lines[file.line - 1 + i] ?? "";
       // A library opens its own scope on its first line; its exports are blanked.
       if (library && i === 0) {
-        const open = /^const __zn\w+ = \(\(\) => \{/.exec(at);
+        const open = /^(?:\/\* [^*]+ \*\/ )?const __zn\w+ = \(\(\) => \{/.exec(at);
         assert.ok(open !== null, at);
         return kept(at.slice(open[0].length), original, `${file.path}:1`);
       }
@@ -266,7 +267,7 @@ test("logic imports SDK libraries by value: the build inlines them in their own 
     assert.deepEqual(files.map((f) => f.path), ["@znova/sdk/harden", "@znova/sdk/decimal", "logic/math.ts", "logic/lead.ts"]);
     assert.equal(files[0]?.line, 1);
     // Each opens its scope on its first line, whose comment is blanked (decisions 4 "Comments blanked in library text").
-    assert.equal(text.split("\n")[0], "const __znHardener = (() => {");
+    assert.equal(text.split("\n")[0], `${SDK_CODE_COMMENT}const __znHardener = (() => {`);
     const decimalLine = files[1]?.line ?? 0;
     assert.equal(text.split("\n")[decimalLine - 1], "const { add, compare, div } = (() => {");
     assert.deepEqual(result.manifest.logic?.exports, ["half", "total"], "library functions are not exports");
