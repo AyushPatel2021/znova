@@ -2020,14 +2020,17 @@ fn more_than(stored: [u32; 5], plain: [u32; 5]) -> Vec<i64> {
 }
 
 /// A delete rule on a stored value of the deleted row itself costs what one on a plain field does
-/// (rule 17) while no op of the set can have changed that row's value, whatever else is due.
+/// (rule 17) while no op of the set can have changed that row's value, and one statement more per
+/// delete while that value is due for another row: whether the caller reads the deleted one, asked
+/// before anything depends on it. Nothing is settled.
 #[test]
 fn a_delete_rule_on_the_rows_own_stored_value_costs_what_a_plain_one_does() -> Result {
     zn_sql::block_on(async {
         let stored = delete_rule("sales:order_line", &json!(["amount", "<", "100"])).await?;
         let plain = delete_rule("sales:order_line", &json!(["quantity", "<", "100"])).await?;
         let (costs, plain) = (delete_costs(&stored).await?, delete_costs(&plain).await?);
-        assert_eq!(more_than(costs, plain), [0; 5], "{costs:?} {plain:?}");
+        let more = more_than(costs, plain);
+        assert_eq!(more, [0, 0, 1, 2, 4], "{costs:?} {plain:?}");
         let runs = stored.state.run_meter().snapshot();
         assert_eq!((runs.settles_named, runs.settles_every), (0, 0));
         assert_eq!(runs.unsettled_ops, 0);

@@ -1791,3 +1791,133 @@ fn a_settle_before_a_delete_stops_at_the_round_limit_like_the_one_at_the_end() -
         Ok(())
     })?
 }
+
+/// What the set `ops` answers, without the id its message names and the request's, the statements it
+/// sends and the settles it counts.
+async fn seen(s: &Server, ops: &Json, id: i64) -> Result<(StatusCode, Json, u32, u64)> {
+    let before = s.state.run_meter().snapshot().settles_named;
+    let (answer, counts) = measure(run(s, ops)).await;
+    let (status, mut body) = answer?;
+    if let Some(text) = body["message"].as_str() {
+        body["message"] = json!(text.replace(&format!("record {id} "), "record ? "));
+    }
+    body["request"] = Json::Null;
+    let settles = s.state.run_meter().snapshot().settles_named - before;
+    Ok((status, body, counts.statements, settles))
+}
+
+/// A line nobody has.
+const NO_LINE: i64 = 999_999;
+
+/// Line 2 is hidden from the caller, and the set itself makes the stored value its delete rule reads
+/// due: a delete of it answers as one of a line that is not there, with the same statements, alone
+/// and in a run of deletes, also when the settle would fail on it (its party is being deleted). The
+/// caller's own line answers for itself.
+#[test]
+fn a_hidden_record_whose_value_is_due_answers_like_a_missing_one() -> Result {
+    zn_sql::block_on(async {
+        let s = parties_ruled(&json!([
+            {
+                "name": "not_b", "model": "sales:order_line",
+                "filter": ["description", "!=", "B"], "ops": { "read": true },
+            },
+            {
+                "name": "with_party", "model": "sales:order_line",
+                "filter": { "and": [["party", "!=", null], ["description", "!=", "B"]] },
+                "ops": { "delete": true },
+            },
+        ]))
+        .await?;
+        let (status, body) = s.get(ACME, MIA, "sales:order_line", 2).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let line =
+            |id: i64| json!({ "op": "delete", "model": "sales:order_line", "id": id.to_string() });
+        let terms = op_update(1, &json!({ "terms": "2" }));
+        // Warm the caches and the runtime.
+        run(&s, &json!([terms, line(NO_LINE)])).await?;
+        for failing in [false, true] {
+            if failing {
+                freeze(&s, s.acme, "contacts_contact", &[2]).await?;
+            }
+            let hidden = seen(&s, &json!([terms, line(2)]), 2).await?;
+            let missing = seen(&s, &json!([terms, line(NO_LINE)]), NO_LINE).await?;
+            assert_eq!(hidden, missing, "alone, failing: {failing}");
+            assert_eq!(
+                (hidden.0, hidden.3),
+                (StatusCode::NOT_FOUND, 0),
+                "{hidden:?}"
+            );
+            assert_eq!(hidden.1["code"], json!("ZN-H406"));
+            // In a run the caller's own line goes first, or meets the failing settle.
+            let hidden = seen(&s, &json!([terms, line(1), line(2)]), 2).await?;
+            let missing = seen(&s, &json!([terms, line(1), line(NO_LINE)]), NO_LINE).await?;
+            assert_eq!(hidden, missing, "in a run, failing: {failing}");
+            let code = if failing { "ZN-H444" } else { "ZN-H406" };
+            assert_eq!(hidden.1["code"], json!(code), "{hidden:?}");
+            let own = run(&s, &json!([terms, line(1)])).await?;
+            if failing {
+                assert!(deleting(&own), "{own:?}");
+            } else {
+                assert_eq!(own.0, StatusCode::OK, "{own:?}");
+                s.owner(&format!(
+                    "INSERT INTO sales_order_line (id, tenant_id, \"order\", description, quantity,
+                       price, amount) OVERRIDING SYSTEM VALUE VALUES (1, {}, 1, 'A', 1, 5, 5);
+                     UPDATE sales_order SET terms = NULL WHERE id = 1;
+                     UPDATE sales_order_line SET party = NULL WHERE id = 2",
+                    s.acme.0
+                ))
+                .await?;
+            }
+        }
+        assert!(
+            holds(
+                &s,
+                "(SELECT count(*) = 2 FROM sales_order_line WHERE \"order\" = 1)"
+            )
+            .await,
+            "nothing else written"
+        );
+        Ok(())
+    })?
+}
+
+/// The read rule itself reads the due value: line 1 is readable until the set gives it a party, so
+/// the value is settled whatever the id before anyone asks whether the caller reads it, and a line
+/// that leaves the caller's sight answers like one that is not there, also when that settle fails.
+#[test]
+fn a_read_rule_on_a_due_value_is_settled_whatever_the_id() -> Result {
+    zn_sql::block_on(async {
+        let s = parties_ruled(&json!([
+            {
+                "name": "no_party_yet", "model": "sales:order_line",
+                "filter": ["party", "=", null], "ops": { "read": true },
+            },
+            {
+                "name": "with_party", "model": "sales:order_line",
+                "filter": ["party", "=", 1], "ops": { "delete": true },
+            },
+        ]))
+        .await?;
+        let (status, body) = s.get(ACME, MIA, "sales:order_line", 1).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let line =
+            |id: i64| json!({ "op": "delete", "model": "sales:order_line", "id": id.to_string() });
+        let terms = op_update(1, &json!({ "terms": "2" }));
+        run(&s, &json!([terms, line(NO_LINE)])).await?;
+        for failing in [false, true] {
+            if failing {
+                freeze(&s, s.acme, "contacts_contact", &[2]).await?;
+            }
+            let hidden = seen(&s, &json!([terms, line(1)]), 1).await?;
+            let missing = seen(&s, &json!([terms, line(NO_LINE)]), NO_LINE).await?;
+            assert_eq!(hidden, missing, "failing: {failing}");
+            let code = if failing { "ZN-H444" } else { "ZN-H406" };
+            assert_eq!(hidden.1["code"], json!(code), "{hidden:?}");
+            assert_eq!(hidden.3, 1, "one settle");
+        }
+        let kept =
+            "(SELECT count(*) = 2 FROM sales_order_line WHERE \"order\" = 1 AND party IS NULL)";
+        assert!(holds(&s, kept).await, "nothing written");
+        Ok(())
+    })?
+}

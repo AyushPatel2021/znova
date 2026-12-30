@@ -1443,7 +1443,8 @@ const WRITE_RUNS: Family = Family {
     help: "Runs of a write set (back-to-back updates or deletes of one model) by outcome: together \
            (one locking read and one write), skipped (another transaction held a row), mismatched \
            (a row gone or no longer matching, at the read or the write), unreadable (a value names a \
-           record the caller cannot read), savepoints (the transaction set its 64 savepoints); all \
+           record the caller cannot read, or a delete one while a stored value its rule reads is \
+           due), savepoints (the transaction set its 64 savepoints); all \
            but together then go op by op (decisions 2.3 \"Writes in runs\").",
 };
 const WRITE_RUN_OPS_ALONE: Family = Family {

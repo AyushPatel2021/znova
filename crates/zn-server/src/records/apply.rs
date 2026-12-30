@@ -522,7 +522,9 @@ impl<'a> Writer<'a> {
         // A record a delete job is deleting is not this delete's (docs/decisions.md 2.2).
         let rows = Cond::And(vec![self.guarded(model, scope, id), free_row(model)?]);
         // Its rules are judged on the stored values the ops so far leave.
-        self.settle_reads([(model, &rows, &[id][..])]).await?;
+        if !self.settle_delete(model, &rows, &[id]).await? {
+            return Ok(false);
+        }
         if !self.matches(model, rows.clone(), id).await? {
             return match self.delete_refusal(model, scope, id).await? {
                 Some(refused) => Err(refused),
@@ -683,19 +685,7 @@ impl<'a> Writer<'a> {
         let Some(m) = self.state.registry().get(model) else {
             return Err(ApiError::internal("model handle from another registry"));
         };
-        let rows = self
-            .tx
-            .select(&Select {
-                tenant: self.caller.tenant(),
-                from: root(m)?,
-                columns: vec![sys("id")?],
-                filter: Cond::And(vec![scope.rows, id_in(sys("id")?, ids)]),
-                order: vec![],
-                limit: None,
-                offset: None,
-            })
-            .await?;
-        Ok(rows.iter().filter_map(|r| int(r.first())).collect())
+        self.among(m, scope.rows, ids).await
     }
 
     /// Makes the links of `source` for `field` that the caller can see exactly `targets`: removes the
@@ -1171,6 +1161,8 @@ pub(crate) enum Ran {
     /// no longer matching (its scope or guard reads another table that changed in between).
     Mismatch,
     /// A value names a record the caller cannot read.
+    /// Also a run of deletes naming a record the caller cannot read, asked while a stored value its
+    /// rule reads is due ([`Writer::settle_delete`]).
     Unreadable,
     /// The transaction set its savepoints already ([`zn_sql::db::SAVEPOINTS`]).
     Savepoints,
@@ -1428,7 +1420,9 @@ impl Writer<'_> {
         if self.deletes_change(model, &filter)? {
             return Ok(Ran::Unsettled);
         }
-        self.settle_reads([(model, &filter, ids)]).await?;
+        if !self.settle_delete(model, &filter, ids).await? {
+            return Ok(Ran::Unreadable);
+        }
         if let Err(ran) = self.lock_run(model, &filter, ids, None).await? {
             return Ok(ran);
         }
@@ -2704,14 +2698,10 @@ impl Writer<'_> {
 
 impl Writer<'_> {
     /// Settles what the conditions `conds`, each on the rows of its model and judging the ids
-    /// beside it, read of the stored computes, so what they judge next is what the ops so far leave.
-    /// A column of the judged rows themselves counts only while the ops so far may still change it
-    /// for one of those ids ([`Effects::unsettled`]), one of a related row while its group or one
-    /// feeding it is due for any row: which rows a path reaches is known only by a statement. The
-    /// groups that count are settled with every group feeding one and what the currency of an amount
-    /// they write waits for ([`zn_logic::plan::Plan::settling`]); every due group when a column
-    /// cannot be placed. Everything else waits for [`Writer::settle`]. Sends nothing when none of
-    /// them is due, and does not even walk `conds` when nothing at all is. Never inside a run's mark.
+    /// beside it, read of the stored computes, so what they judge next is what the ops so far leave
+    /// ([`Writer::settle_read`]). The ids must be records the set itself wrote: what is settled
+    /// depends on them, which would tell an unreadable record from a missing one
+    /// ([`Writer::settle_delete`] asks first).
     ///
     /// # Errors
     /// Logic failures and database errors, as [`Writer::settle`] answers them.
@@ -2722,11 +2712,65 @@ impl Writer<'_> {
         if !self.effects.due_any(Only::Every) {
             return Ok(());
         }
-        let plan = self.state.plan();
+        let stored = self.state.plan().stored_columns();
         let mut read = Reads::default();
         for (model, cond, ids) in conds {
-            read.add(cond, &model.table, ids, plan.stored_columns());
+            read.add(cond, &model.table, ids, stored);
         }
+        self.settle_read(read).await
+    }
+
+    /// Settles what `filter`, the rule a delete of the records `ids` (each once) of `model` is judged
+    /// by, reads of the stored computes ([`Writer::settle_read`]); `false`, with nothing of it settled,
+    /// when the caller cannot read one of them, which then answers as a missing record. Whether a
+    /// value of the deleted row itself is due depends on that row, so the settle, its statements and
+    /// its failures would tell an unreadable record from a missing one (rule 19): while such a value
+    /// is due for any row, one statement asks first which of `ids` the caller reads, on the values
+    /// the ops so far leave, so what the read rule reads is settled before it, whatever the ids.
+    ///
+    /// # Errors
+    /// The caller's access errors; logic failures and database errors, as [`Writer::settle`]
+    /// answers them.
+    async fn settle_delete(
+        &mut self,
+        model: &Model,
+        filter: &Cond,
+        ids: &[i64],
+    ) -> Result<bool, ApiError> {
+        if !self.effects.due_any(Only::Every) {
+            return Ok(true);
+        }
+        let stored = self.state.plan().stored_columns();
+        let mut read = Reads::default();
+        read.add(filter, &model.table, ids, stored);
+        if !read.unknown && read.own.keys().any(|&group| self.due_upstream(group)) {
+            let caller = self.caller;
+            let Some(scope) = related_scope(self.state, caller, model.handle(), Operation::Read)?
+            else {
+                return Ok(false);
+            };
+            let mut rule = Reads::default();
+            rule.add(&scope.rows, &model.table, &[], stored);
+            rule.related
+                .extend(std::mem::take(&mut rule.own).into_keys());
+            self.settle_read(rule).await?;
+            if self.among(model, scope.rows, ids).await?.len() < ids.len() {
+                return Ok(false);
+            }
+        }
+        self.settle_read(read).await?;
+        Ok(true)
+    }
+
+    /// Settles the stored computes `read`. A column of the judged rows themselves counts only while
+    /// the ops so far may still change it for one of their ids ([`Effects::unsettled`]), one of a
+    /// related row while its group or one feeding it is due for any row: which rows a path reaches
+    /// is known only by a statement. The groups that count are settled with every group feeding one
+    /// and what the currency of an amount they write waits for
+    /// ([`zn_logic::plan::Plan::settling`]); every due group when a column cannot be placed.
+    /// Everything else waits for [`Writer::settle`]. Sends nothing when none of them is due. Never
+    /// inside a run's mark.
+    async fn settle_read(&mut self, read: Reads) -> Result<(), ApiError> {
         let groups: BTreeSet<(ModelRef, usize)>;
         let only = if read.unknown {
             Only::Every
@@ -2739,12 +2783,9 @@ impl Writer<'_> {
             let related = read
                 .related
                 .iter()
-                .filter(|&&(m, g)| {
-                    let fed = plan.upstream(m, g).reached;
-                    self.effects.due_any(Only::Groups(&fed))
-                })
-                .copied();
-            groups = plan.settling(own.chain(related));
+                .copied()
+                .filter(|&group| self.due_upstream(group));
+            groups = self.state.plan().settling(own.chain(related));
             if groups.is_empty() {
                 return Ok(());
             }
@@ -2752,6 +2793,12 @@ impl Writer<'_> {
         };
         self.state.run_meter().settled(read.unknown);
         self.effects.settle_upstream(only).await.map_err(fault)
+    }
+
+    /// Whether compute group `group` or one feeding it is due for any row.
+    fn due_upstream(&self, (model, group): (ModelRef, usize)) -> bool {
+        let fed = self.state.plan().upstream(model, group).reached;
+        self.effects.due_any(Only::Groups(&fed))
     }
 
     /// Whether deleting rows of `model` can change a stored value `filter` reads: a delete sets off
@@ -2771,6 +2818,23 @@ impl Writer<'_> {
             .flat_map(|&(m, g)| plan.upstream(m, g).watches)
             .collect();
         delete_sets_off(plan, model.handle(), &watches).map_err(fault)
+    }
+
+    /// Those of the records `ids` of `model` in `rows`, seen from inside the transaction.
+    async fn among(&self, model: &Model, rows: Cond, ids: &[i64]) -> Result<Vec<i64>, ApiError> {
+        let found = self
+            .tx
+            .select(&Select {
+                tenant: self.caller.tenant(),
+                from: root(model)?,
+                columns: vec![sys("id")?],
+                filter: Cond::And(vec![rows, id_in(sys("id")?, ids)]),
+                order: vec![],
+                limit: None,
+                offset: None,
+            })
+            .await?;
+        Ok(found.iter().filter_map(|r| int(r.first())).collect())
     }
 }
 

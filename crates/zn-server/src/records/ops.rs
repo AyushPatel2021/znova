@@ -740,7 +740,8 @@ pub struct RunStat {
     /// Runs whose locking read missed a row that is gone or no longer matches, or whose write met
     /// one no longer matching.
     pub mismatched: u64,
-    /// Runs with a value naming a record the caller cannot read.
+    /// Runs with a value naming a record the caller cannot read, or deleting one while a stored
+    /// value their rule reads is due.
     pub unreadable: u64,
     /// Ops of runs a static reason sent op by op (decisions 2.3 "Writes in runs").
     pub static_ops: u64,
