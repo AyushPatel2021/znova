@@ -72,7 +72,7 @@ test("model() refuses unknown sections and malformed entries", () => {
   assert.throws(() => model("t:order", { ...HEAD, fields: { number: NUMBER, lines: f.children("t:line", "Lines").help("Lines") } }), /ZN-M047/);
   const action = { label: "Go", help: "Goes", ai: "never" } as const;
   assert.throws(() => model("t:order", { ...HEAD, fields: { number: NUMBER }, actions: { go: action } as never }), /ZN-M047: action go of t:order needs exactly one of run and batch/);
-  const go = { ...action, run() {} };
+  const go = { ...action, run(): undefined {} };
   assert.throws(() => model("t:order", { ...HEAD, fields: { number: NUMBER }, actions: { go: { ...go, writes: ["nope"] } } as never }), /ZN-M047: writes of action go of t:order names "nope", which is not a field of the model/);
   assert.throws(() => model("t:order", { ...HEAD, fields: { number: NUMBER }, actions: { go: { ...go, writes: ["number", "number"] } } }), /names number twice/);
   assert.throws(() => model("t:order", { ...HEAD, fields: { number: NUMBER }, actions: { go: { ...go, writes: [] } } }), /ZN-M047: writes of action go of t:order is empty/);
@@ -222,7 +222,7 @@ test("an action's assignments become one update per record, and children adds be
 
 test("an action may set only writable fields, only those its writes list, and read only its uses", () => {
   const run = (body: (o: Record<string, unknown>) => void, writes?: readonly string[]): unknown =>
-    records.action((o: unknown) => body(o as Record<string, unknown>), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), PARAMS, writes === undefined ? undefined : { writes });
+    records.action((o: unknown) => void body(o as Record<string, unknown>), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), PARAMS, writes === undefined ? undefined : { writes });
   assert.throws(() => run((o) => (o["total"] = "1")), /ZN-M055: total is computed/);
   assert.throws(() => run((o) => (o["lines"] = [])), /ZN-M055: lines is a children field/);
   assert.throws(() => run((o) => (o["terms"] = "x"), ["state"]), /ZN-M055: terms is changed but not declared in the action's writes \(state\)/);
@@ -313,9 +313,9 @@ const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "
  * base the currency capability (decisions 7.20 part 2).
  */
 const RAISED_VERSIONS: Readonly<Record<string, readonly [string, string]>> = {
-  "examples-sales.json": ["0.2.0", "0.2.6"],
+  "examples-sales.json": ["0.2.0", "0.2.7"],
   "examples-sales_invoicing.json": ["0.1.0", "0.1.1"],
-  "modules-base.json": ["0.5.0", "0.6.4"],
+  "modules-base.json": ["0.5.0", "0.6.5"],
   "examples-contacts.json": ["0.1.0", "0.1.1"],
   "examples-base.json": ["0.2.0", "0.3.0"],
 };
@@ -556,7 +556,7 @@ test("a read one or two relations away that uses does not declare throws ZN-M052
 
 test("an action reading a children or ref_many list its uses does not declare throws ZN-M052; changing it needs no read", () => {
   const run = (body: (o: Record<string, unknown>) => unknown): unknown =>
-    records.action((o: unknown) => body(o as Record<string, unknown>), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), PARAMS);
+    records.action((o: unknown) => void body(o as Record<string, unknown>), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), PARAMS);
   assert.throws(() => run((o) => (o["lines"] as unknown[]).length), /ZN-M052: lines is read but not declared in uses/);
   assert.throws(() => run((o) => [...(o["lines"] as unknown[])]), /ZN-M052: lines is read/);
   const set = run((o) => (o["lines"] as { add(v: object): unknown }).add({ description: "Extra" }));
@@ -786,7 +786,7 @@ test("a child added with fields named model and tmp reads them as fields, and st
   const seen: unknown[] = [];
   type Lines = readonly Record<string, unknown>[] & { add(v: object): { model: string; tmp: string }; remove(r: object): void };
   const run = (body: (o: { lines: Lines }, ctx: { create(m: string, v: object): unknown }) => void): unknown =>
-    records.action((o: unknown, ctx: unknown) => body(o as { lines: Lines }, ctx as { create(m: string, v: object): unknown }), false, "t:order", { ...ORDER_READS, lines: { k: "children" } }, ORDER_FIELDS, orders(["draft"]), PARAMS);
+    records.action((o: unknown, ctx: unknown) => void body(o as { lines: Lines }, ctx as { create(m: string, v: object): unknown }), false, "t:order", { ...ORDER_READS, lines: { k: "children" } }, ORDER_FIELDS, orders(["draft"]), PARAMS);
   const set = run((o, ctx) => {
     const handle = o.lines.add({ model: "X1", tmp: "t1", description: "A" });
     const row = o.lines[0] ?? {};
@@ -803,8 +803,9 @@ test("a child added with fields named model and tmp reads them as fields, and st
       { op: "delete", model: "t:line", id: { tmp: "new1" } },
     ],
   });
-  // A plain object with the same keys is no created record.
-  assert.throws(() => run((_o, ctx) => ctx.create("t:note", { line: { model: "t:line", tmp: "new1" } })), /ZN-M055: line was given an object/);
+  // A plain object with the same keys is no created record: json, which the host refuses for a reference.
+  const plain = { model: "t:line", tmp: "new1" };
+  assert.deepEqual(run((_o, ctx) => ctx.create("t:note", { line: plain })), { ops: [{ op: "create", model: "t:note", tmp: "new1", values: { line: plain } }] });
 });
 
 test("a created record kept from one run is refused in another, even once that run made its own new1", () => {
@@ -819,7 +820,7 @@ test("a created record kept from one run is refused in another, even once that r
     row = o.lines[0];
   });
   for (const kept of [handle, row]) {
-    const refused = /ZN-M055: the created record new1 is not part of this run/;
+    const refused = /ZN-M055: (?:ctx\.delete: )?the created record new1 is not part of this run/;
     assert.throws(() => run((o, ctx) => { o.lines.add({ description: "B" }); ctx.create("t:note", { line: kept }); }), refused);
     assert.throws(() => run((o) => { o.lines.add({ description: "B" }); o.lines.remove(kept as object); }), refused);
     assert.throws(() => run((o, ctx) => { o.lines.add({ description: "B" }); ctx.delete(kept as object); }), refused);
@@ -827,8 +828,7 @@ test("a created record kept from one run is refused in another, even once that r
   }
 });
 
-test("a child list's remove reads the row's id once, so a getter cannot delete one id and hide another", () => {
-  type Lines = readonly Record<string, unknown>[] & { remove(r: object): void };
+test("a delete reads the record's id once, so a getter cannot pass the check with one id and delete another", () => {
   let reads = 0;
   const shifty = {
     get id(): unknown {
@@ -836,25 +836,20 @@ test("a child list's remove reads the row's id once, so a getter cannot delete o
       return reads === 1 ? 5n : 6n;
     },
   };
-  const set = records.action((o: unknown) => (o as { lines: Lines }).lines.remove(shifty), false, "t:order", { ...ORDER_READS, lines: { k: "children" } }, ORDER_FIELDS, orders(["draft"]), PARAMS);
+  const set = records.action((_o: unknown, ctx: unknown) => (ctx as { delete(m: string, r: object): void }).delete("t:line", shifty), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), PARAMS);
   assert.deepEqual(set, { ops: [{ op: "delete", model: "t:line", id: "5" }] });
   assert.equal(reads, 1);
 });
 
-test("a record's id that is not an id is refused by remove and by the child list, and a getter runs once", () => {
+test("a record's id that is not an id is refused by a delete and by the child list", () => {
   type Lines = readonly Record<string, unknown>[] & { remove(r: object): void };
-  const run = (body: (o: { lines: Lines }, ctx: { delete(r: object): void }) => void): unknown =>
-    records.action((o: unknown, ctx: unknown) => body(o as { lines: Lines }, ctx as { delete(r: object): void }), false, "t:order", { ...ORDER_READS, lines: { k: "children" } }, ORDER_FIELDS, orders(["draft"]), PARAMS);
-  const refused = /expected a record or an id, got /;
+  type Ctx = { delete(m: string, r: object): void };
+  const run = (body: (o: { lines: Lines }, ctx: Ctx) => void): unknown =>
+    records.action((o: unknown, ctx: unknown) => body(o as { lines: Lines }, ctx as Ctx), false, "t:order", { ...ORDER_READS, lines: { k: "children" } }, ORDER_FIELDS, orders(["draft"]), PARAMS);
   for (const id of ["five", 1.5, {}, null, undefined]) {
-    assert.throws(() => run((o) => o.lines.remove({ id })), refused, String(id));
-    assert.throws(() => run((_o, ctx) => ctx.delete({ id })), refused, String(id));
+    assert.throws(() => run((o) => o.lines.remove({ id })), /ZN-M055: lines\.remove\(\): the record is not one of this list/, String(id));
+    assert.throws(() => run((_o, ctx) => ctx.delete("t:line", { id })), /ZN-M055: ctx\.delete: the record is a record of the batch, one this run created, or an id/, String(id));
   }
-  assert.throws(() => run((o) => o.lines.remove({})), refused);
-  let reads = 0;
-  const once = { get id(): unknown { reads += 1; return reads === 1 ? 7n : "x"; } };
-  assert.deepEqual(run((_o, ctx) => ctx.delete(once)), { ops: [{ op: "delete", model: "t:order", id: "7" }] });
-  assert.equal(reads, 1);
 });
 
 // ── The user's companies above the inline bound | #325 ──
@@ -874,7 +869,7 @@ function paged(body: (o: Record<string, unknown>, ctx: ActionCtxLike) => void, c
   const sets: unknown[] = [];
   let params = companyParams(count, inline);
   for (;;) {
-    const set = records.action((o: unknown, ctx: unknown) => body(o as Record<string, unknown>, ctx as ActionCtxLike), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft", "draft"]), params) as { companiesNext?: string };
+    const set = records.action((o: unknown, ctx: unknown) => void body(o as Record<string, unknown>, ctx as ActionCtxLike), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft", "draft"]), params) as { companiesNext?: string };
     sets.push(set);
     if (set.companiesNext === undefined) return { calls: sets.length, sets };
     assert.equal(set.companiesNext, params.companiesNext, "the write set echoes the token it was given");
@@ -972,14 +967,14 @@ test("ctx.moreCompanies() with no next page is ZN-L620, and a host sending only 
   assert.throws(() => run(companyParams(3, 1000)), /ZN-L620: ctx\.moreCompanies\(\) asks for a next page of companies, and none follows/);
   assert.throws(() => run(companyParams(5001, 1000, "5000")), /ZN-L620/);
   const seen: unknown[] = [];
-  records.action((_o: unknown, ctx: unknown) => seen.push((ctx as ActionCtxLike).companiesCount, (ctx as ActionCtxLike).companiesNext), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), PARAMS);
+  records.action((_o: unknown, ctx: unknown) => void seen.push((ctx as ActionCtxLike).companiesCount, (ctx as ActionCtxLike).companiesNext), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), PARAMS);
   assert.deepEqual(seen, [1, null], "PARAMS lists one company and nothing more");
   // Params with none of the three keys (zn-runtime's conformance suite sends only `now`) read as before: no
   // companies, a count of 0 and no next page, never a throw; for a default and a check too.
   const bare: unknown[] = [];
   const none = { now: 1_700_000_000_000 } as unknown as Params;
   const look = (ctx: unknown): number => bare.push([(ctx as ActionCtxLike).companies, (ctx as ActionCtxLike).companiesCount, (ctx as ActionCtxLike).companiesNext]);
-  records.action((_o: unknown, ctx: unknown) => look(ctx), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), none);
+  records.action((_o: unknown, ctx: unknown) => void look(ctx), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), none);
   records.defaults((ctx: unknown) => (look(ctx), "x"), "terms", { k: "text" }, { length: 1, cols: {}, valid: {} } as unknown as Batch, none);
   records.check((_row: unknown, ctx: unknown) => (look(ctx), true), "m", undefined, ORDER_READS, orders(["draft"]), none);
   assert.deepEqual(bare, [
@@ -992,7 +987,7 @@ test("ctx.moreCompanies() with no next page is ZN-L620, and a host sending only 
 // ── Action targets and extension actions (decisions 4.5) ──
 
 test("an action's target is written as the manifest's targets, the default left out", () => {
-  const go = { label: "Go", help: "Goes", ai: "never", run() {} } as const;
+  const go = { label: "Go", help: "Goes", ai: "never", run(): undefined {} } as const;
   const m = model("t:order", {
     ...HEAD,
     fields: { number: NUMBER },
@@ -1058,7 +1053,7 @@ test("extend() adds actions: named for the target, run by the extending module, 
   ]);
   // The glue gets the targets the manifest does (#919 PR 2).
   assert.deepEqual(e.authored.entries, [{ kind: "action", model: "t:order", name: "open_invoice", uses: [], batch: false, writes: ["any_field_the_target_has"], targets: ["current", "pane"] }]);
-  const go = { label: "Go", help: "Goes", ai: "never", run() {} } as const;
+  const go = { label: "Go", help: "Goes", ai: "never", run(): undefined {} } as const;
   assert.throws(() => extend("t:order", { actions: { go: { ...go, roles: ["user"] } } }), /ZN-M047: action go of t:order names the role "user"\n {2}fix: name the roles of an extension's action by id: "<module>:user"/);
   assert.throws(() => extend("t:order", { actions: { go: { ...go, ai: "confirm", sends: ["sent"] } } }), /ZN-M108: sends of action go of t:order names the mail "sent"/);
   assert.throws(() => extend("t:order", { actions: { go: { ...go, target: "nope" } as never } }), /ZN-M221/);

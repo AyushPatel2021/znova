@@ -6656,7 +6656,7 @@ measured unless marked as a guess.
       private field too, and records, drafts and the record classes' prototypes are frozen, so a record
       owns no property and module code can add none (a `\u0000lines` defined first was read back as
       the relation before). Records cannot be wrapped: a getter called on a Proxy of a record or on an
-      object made with `Object.create(record)` throws a bare TypeError (the private-field brand check). A module that patches any of 47 built-ins at its top level (the array, string, `Set`,
+      object made with `Object.create(record)` throws a bare TypeError (the private-field brand check). A module that patches any of 55 built-ins at its top level (the array, string, `Set`,
       `Map` and `WeakMap` methods above, both iterators, `Object.keys`, `entries`, `freeze`, `hasOwn`,
       `JSON.stringify`, `Function.prototype.call`, `BigInt.prototype.toString`,
       `RegExp.prototype.test`, setters on `Object.prototype` for a field name, `to`, `cc`, `bcc`, `key`,
@@ -6877,9 +6877,40 @@ measured unless marked as a guess.
       announced), not part of this one.
     - Inside an action: related records of one path are one object per record (an identity map per
       call, so `a.customer === b.customer` when they are the same contact); a `children` list shows the
-      lines `.add()` gave and hides the ones `.remove()` took. Computed values (an order total over its
+      lines `.add()` gave and hides the ones `.remove()` took, and a `ref_many` list reads back what the run
+      wrote (an id as the loaded row of that id, else as a record known by its id), without `uses` too once
+      `.set()` gave the whole list. Computed values (an order total over its
       lines) are not recomputed inside the action: they are recomputed when the write set is applied
       (open item, section 11).
+    - What an action writes, and in which order (#977, #980; lead, 2026-12-30). *A record is told by what it
+      is*, a record of a batch, a related record's handle (both by a private field) or one the run created (the
+      weak map), never by an `id` key: a create of another model has no field kinds in the glue, and an `id` key
+      in a json value was taken for a reference. There any other object is json, and so is an item of a list that is no
+      record or id; a field whose kind the glue knows refuses it (`ZN-M055`), as the types always did. *Json is copied*
+      when it is written, so a later change to the object does not reach the op, and refused (`ZN-M055`) when JSON
+      cannot hold it: a record, a bigint, `undefined`, a class instance, or more than 123 levels (`MAX_JSON_DEPTH`, what
+      the host's parse of a write set reads). A record inside it would have been stored as `{}`. Not chosen: the shapes of every
+      visible model in the glue (a bundle that grows with its dependencies, for what the host checks anyway).
+      *Which record*: `ctx.delete(record)` takes a record of the batch or one the run created, and
+      `ctx.delete(model, record)` any other or an id, as `ctx.create(model, values)` and `ctx.open` name theirs; a named
+      model that disagrees with the record is `ZN-M055`. A child row alone was deleted as the action's own model.
+      `ctx.after.mail` names no model, so it takes such a record by its id only (`ZN-M108`). A `children`
+      list's `.remove()` takes a row of that list only, and ignores one it took before; undeclared in `uses`, the list
+      removes only what the run added. *Order*: a change joins its record's last update op, which saves a statement,
+      unless that moves it in front of a write it must follow; then it starts a new op. That is when a delete came since
+      (its scope is read when it runs, and a rule may read this record), or when any write came since and the value holds
+      a record created since (its label is not declared yet, `ZN-L604`), the op holds another value of the field (it
+      would be lost), or the field is part of a unique key of the model (two records trading a value would clash; the
+      glue passes those fields as `unique` in the action's options, less what `writes` leaves out). Two writes of a field
+      the op holds join all the same: the value it holds already, and a `ref_many` list (no label or delete since), as
+      links are written apart from the other updates and a loop adding tags to several records would else write every
+      list once per tag. A create in between orders nothing else, since its scope is checked after all ops. Known limit:
+      an update of another record of the batch reads its scope before it writes too, so a rule of the model that reads
+      another record of the same model (a parent's state) can see a change the code made after it; splitting there would
+      cost every action that goes over its records twice one update per record and pass. A mail in between orders
+      nothing: it is composed after the commit. The examples' actions write the same ops as before. *An action returns
+      nothing*: any result but `undefined` is `ZN-M055`, the type is `undefined | void` (so a body may be one call that
+      gives nothing), and an async or a generator function is refused at definition (`ZN-M047`).
     - Recorded lambdas (conditions, formulas, `uses`, and lambdas handed to `.any()` / `.sum()`) are
       read, never run: recording interprets the parse and runs no module code. The source is checked
       and parsed, fail closed, and the rule is built from the parse (`packages/sdk/src/interpret.ts`)

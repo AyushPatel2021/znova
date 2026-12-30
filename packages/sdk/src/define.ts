@@ -145,13 +145,20 @@ export interface SendOptions {
   readonly at?: number;
 }
 
+/** A record of the action's batch: only those have `set`, so a related record or a child row is none. */
+interface BatchRecord {
+  readonly id: bigint;
+  set(values: never): void;
+}
+
 /** Effects declared in an action, run after its transaction commits; a rolled-back action runs none. */
 export interface AfterCtx {
   /**
    * Send the mail `id` (listed in the action's `sends`) about `record`: a record of the batch, one this
-   * run created, or an id. Composed after commit as the caller (decisions 4 "Mail definitions").
+   * run created, or an id (`order.customer.id` for a mail about a related record). Composed after commit as
+   * the caller (decisions 4 "Mail definitions").
    */
-  mail(id: string, record: { readonly id: bigint } | Created | bigint, options?: SendOptions): void;
+  mail(id: string, record: BatchRecord | Created | bigint, options?: SendOptions): void;
   /** A job of this module or a dependency, enqueued in the action's transaction (not built yet: ZN-M053). */
   job(effect: Effect): void;
 }
@@ -188,7 +195,9 @@ export interface ActionCtx<P> extends CallCtx {
   /** Create a record of any model the module may write; `values` like `set`. */
   create<T extends string>(model: T, values: Values<FieldsOf<T>>): Created<T>;
   /** Delete a record of the batch or one created in this run. */
-  delete(record: { readonly id: bigint } | Created): void;
+  delete(record: BatchRecord | Created): void;
+  /** Delete any other record, naming its model: a related record, a child row or an id. */
+  delete<T extends string>(model: T, record: Row<FieldsOf<T>> | Draft<FieldsOf<T>> | Created<T> | bigint): void;
   /** Tell the caller something once the action has run. */
   message(text: string): void;
   /**
@@ -242,9 +251,10 @@ interface ActionBase<F, P> {
   readonly target?: Target | readonly [Target, ...Target[]];
 }
 
+/** An action returns nothing: a value or a promise is a type error, a call that gives nothing is a body (ZN-M055 at run time). */
 export type ActionEntry<F, P extends ChainFields = ChainFields> =
-  | (ActionBase<F, P> & { run(record: Draft<F>, ctx: ActionCtx<P>): void })
-  | (ActionBase<F, P> & { batch(records: readonly Draft<F>[], ctx: ActionCtx<P>): void });
+  | (ActionBase<F, P> & { run(record: Draft<F>, ctx: ActionCtx<P>): undefined | void })
+  | (ActionBase<F, P> & { batch(records: readonly Draft<F>[], ctx: ActionCtx<P>): undefined | void });
 
 export interface SuggestEntry<F> {
   readonly uses: Uses<F>;
@@ -569,6 +579,7 @@ function actionsOf(id: string, names: readonly string[] | undefined, actions: { 
     const batch = batchFn !== undefined;
     if ((run === undefined) === (batchFn === undefined)) throw fail(`action ${name} of ${id} needs exactly one of run and batch`);
     if (typeof (batch ? batchFn : run) !== "function") throw fail(`action ${name} of ${id}: ${batch ? "batch" : "run"} is not a function`);
+    plainFunction(`action ${name} of ${id}: ${batch ? "batch" : "run"}`, batch ? batchFn : run);
     const uses = usesLambda === undefined ? [] : recordPaths(`action ${name} of ${id}`, usesLambda, names);
     const writes = writesList === undefined ? undefined : writesOf(`action ${name} of ${id}`, writesList, names);
     const sends = sendsList === undefined ? undefined : sendsOf(`action ${name} of ${id}`, module, sendsList, ai);
@@ -834,4 +845,11 @@ function targetsOf(what: string, target: unknown): Target[] {
     out.push(name);
   }
   return out;
+}
+
+// ── What an action's function may be | #980 ──
+
+/** Refuses an async or a generator function: an action runs to its end in one call and returns nothing. */
+function plainFunction(what: string, fn: unknown): void {
+  if (Object.prototype.toString.call(fn) !== "[object Function]") throw fail(`${what} is an async or a generator function`, "write a plain function: an action has nothing to wait for, and returns nothing");
 }
