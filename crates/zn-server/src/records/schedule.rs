@@ -14,6 +14,8 @@
 //!   and the job retried); that write locks the row, so later writes of it need no check. Records the
 //!   page did not read go through the caller's scope only.
 //! - A schedule whose model is not installed fails `ZN-H405`, which no retry mends.
+//! - A write set that opens a screen (`open`) fails `ZN-L631` through `ZN-H423`: a run answers no
+//!   one, and no retry mends it (docs/decisions.md 2.2).
 
 use axum::http::StatusCode;
 use serde_json::Value as Json;
@@ -163,6 +165,8 @@ pub async fn run(
         module,
         function: &schedule.function,
         writes: ("", None),
+        // A schedule run answers no one, so an `open` in its set is refused (`ZN-L631`).
+        screen: None,
     };
     let mut checks = Vec::new();
     ops::apply(&mut w, &origin, &set, &mut checks).await?;

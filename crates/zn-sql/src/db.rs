@@ -1756,6 +1756,34 @@ impl Db {
     }
 }
 
+// ── The readable ones of listed ids of several tables (rule 17, #955) ──
+
+impl Db {
+    /// Of each table's listed ids, those whose rows pass its filter, with each row's number column
+    /// ([`crate::query::Listed`]): one statement that sets the tenant itself, a point read on a
+    /// reader (every branch picks its rows by id), whatever the tables and ids. Bounded by the
+    /// pool's answer budget like a [`crate::query::Read`]: three values per listed id.
+    ///
+    /// # Errors
+    /// `ZN-S332` above the answer budget and render errors (`ZN-S302` no table or a table without
+    /// ids), with nothing sent; as [`Db::select`]; `ZN-S322` for an answer of another shape.
+    pub async fn listed(
+        &self,
+        q: &crate::query::Listed,
+    ) -> Result<Vec<crate::query::ListedRow>, DbError> {
+        let asked = q.cells();
+        if asked > self.inner.answer_cells {
+            return Err(DbError::AnswerCells {
+                asked,
+                max: self.inner.answer_cells,
+            });
+        }
+        let st = render::listed(q)?;
+        let rows = self.rows(&st, Shape::Point).await?;
+        render::listed_rows(&rows, q.tables.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use serde_json::{Map, Value};
 
 use super::json::{no_extra, object, text};
-use super::{IdRef, WriteOp, WriteSet};
-use crate::error::LogicError;
+use super::{IdRef, Open, WriteOp, WriteSet};
+use crate::error::{LogicCode, LogicError};
 
 /// The largest integer a JavaScript number holds exactly (2^53 - 1); larger ids cross as decimal text.
 const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
@@ -32,8 +32,9 @@ pub const MAX_ADDRESS: usize = 254;
 ///
 /// # Errors
 /// `logic.contract` unless the value has the [`Expect::WriteSet`](super::Expect::WriteSet) shape, every
-/// `tmp` label is declared once, and every update or delete target names a stored id or the label of
-/// an earlier `create` of the same model.
+/// `tmp` label is declared once, every update or delete target names a stored id or the label of
+/// an earlier `create` of the same model, and an `open` has its shape ([`Open`]); `logic.open_unresolved`
+/// for an `open` whose id is malformed or whose filter is not filter JSON.
 pub fn write_set_from_json(value: Value) -> Result<WriteSet, LogicError> {
     let mut root = object(value, "an action result")?;
     let Some(Value::Array(ops)) = root.remove("ops") else {
@@ -53,13 +54,18 @@ pub fn write_set_from_json(value: Value) -> Result<WriteSet, LogicError> {
             ));
         }
     };
+    let open = root.remove("open").map(open).transpose()?;
     no_extra(&root, "an action result")?;
     let ops = ops
         .into_iter()
         .enumerate()
         .map(|(i, op)| write_op(op, i))
         .collect::<Result<Vec<_>, _>>()?;
-    let set = WriteSet { ops, messages };
+    let set = WriteSet {
+        ops,
+        messages,
+        open,
+    };
     let labels = declared(&set.ops)?;
     for (i, op) in set.ops.iter().enumerate() {
         if let WriteOp::Update { model, id, .. } | WriteOp::Delete { model, id } = op
@@ -387,6 +393,50 @@ fn write_op(value: Value, i: usize) -> Result<WriteOp, LogicError> {
     Ok(op)
 }
 
+// ── the screen an action's answer opens (docs/decisions.md 2.2, 4.5) | #919 ──
+
+/// A write set's `open`: an object of `model`, `view` and `target` strings, `id` an id or `{ "tmp":
+/// "<label>" }`, `filter` filter JSON (a group object or a `[path, op, value]` condition), each left
+/// out at will and nothing else (`logic.contract` otherwise). A malformed id or a filter that is not
+/// filter JSON names no screen: `logic.open_unresolved` (docs/decisions.md 2.2). The host judges what
+/// the rest names (`ZN-L630`-`ZN-L632`).
+fn open(value: Value) -> Result<Open, LogicError> {
+    let at = "`open`";
+    let mut obj = object(value, at)?;
+    let mut name = |key: &str| {
+        obj.remove(key)
+            .map(|v| text(Some(v), &format!("{at}: `{key}`")))
+            .transpose()
+    };
+    let (model, view, target) = (name("model")?, name("view")?, name("target")?);
+    let id = obj
+        .remove("id")
+        .map(|v| id_ref(&v, &format!("{at}: `id`")))
+        .transpose()
+        .map_err(|e| LogicError::new(LogicCode::OpenUnresolved, e.message))?;
+    let filter = match obj.remove("filter") {
+        None => None,
+        Some(f @ (Value::Object(_) | Value::Array(_))) => Some(f),
+        Some(_) => {
+            return Err(LogicError::new(
+                LogicCode::OpenUnresolved,
+                format!(
+                    "{at}: `filter` must be filter JSON, a group object or a [path, op, value] \
+                     condition"
+                ),
+            ));
+        }
+    };
+    no_extra(&obj, at)?;
+    Ok(Open {
+        model,
+        id,
+        filter,
+        view,
+        target,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -433,6 +483,7 @@ mod tests {
                     },
                 ],
                 messages: vec!["done".into()],
+                open: None,
             })
         );
         assert_eq!(
@@ -613,6 +664,7 @@ mod tests {
         let ws = WriteSet {
             ops: vec![create(None), create(Some("x")), create(Some("x"))],
             messages: Vec::new(),
+            open: None,
         };
         assert_eq!(ws.labels().resolve(3, "x", "a:b", "op 3"), Ok(1));
         assert_eq!(Labels::default(), WriteSet::default().labels());
@@ -813,6 +865,110 @@ mod tests {
             too_long.as_str(),
         ] {
             assert!(!is_address(bad), "{bad:?}");
+        }
+    }
+
+    // ── open (#919) ──
+
+    #[test]
+    fn an_open_is_read_with_its_shape_only() {
+        let ws = write_set_from_json(json!({
+            "ops": [{ "op": "create", "model": "a:b", "tmp": "x", "values": {} }],
+            "open": { "model": "a:b", "id": { "tmp": "x" }, "view": "a:b_form", "target": "pane" },
+        }));
+        assert_eq!(
+            ws.map(|w| w.open),
+            Ok(Some(Open {
+                model: Some("a:b".into()),
+                id: Some(IdRef::Tmp("x".into())),
+                filter: None,
+                view: Some("a:b_form".into()),
+                target: Some("pane".into()),
+            }))
+        );
+        // The host's to judge: an id with a filter, an undeclared label, a model or view unknown.
+        let both = write_set_from_json(json!({
+            "ops": [],
+            "open": { "id": "9007199254740993", "filter": ["state", "=", "draft"], "model": "nope" },
+        }));
+        assert_eq!(
+            both.map(|w| w.open),
+            Ok(Some(Open {
+                model: Some("nope".into()),
+                id: Some(IdRef::Id(9_007_199_254_740_993)),
+                filter: Some(json!(["state", "=", "draft"])),
+                view: None,
+                target: None,
+            }))
+        );
+        let grouped =
+            write_set_from_json(json!({ "ops": [], "open": { "filter": { "and": [] } } }));
+        assert_eq!(
+            grouped.map(|w| w.open.and_then(|o| o.filter)),
+            Ok(Some(json!({ "and": [] })))
+        );
+        let nothing = write_set_from_json(json!({ "ops": [], "open": {} }));
+        assert_eq!(
+            nothing.map(|w| w.open.map(|o| (o.model, o.id, o.filter, o.view, o.target))),
+            Ok(Some((None, None, None, None, None)))
+        );
+        assert_eq!(
+            write_set_from_json(json!({ "ops": [] })).map(|w| w.open),
+            Ok(None)
+        );
+    }
+
+    /// A shape breach is `logic.contract`; a malformed id or a filter that is not filter JSON names no
+    /// screen, `logic.open_unresolved`.
+    #[test]
+    fn an_open_of_another_shape_is_refused_with_its_code() {
+        for (open, expected) in [
+            (json!("a:b"), "`open` must be an object"),
+            (
+                json!({ "screen": "x" }),
+                "`open` has an unknown key \"screen\"",
+            ),
+            (
+                json!({ "model": 4 }),
+                "`open`: `model` must be a non-blank string",
+            ),
+            (
+                json!({ "view": "" }),
+                "`open`: `view` must be a non-blank string",
+            ),
+            (
+                json!({ "target": null }),
+                "`open`: `target` must be a non-blank string",
+            ),
+            (
+                json!({ "id": 0 }),
+                "`open`: `id`: an id must be a positive safe integer",
+            ),
+            (
+                json!({ "id": 9_007_199_254_740_992_i64 }),
+                "`open`: `id`: an id must be",
+            ),
+            (json!({ "id": { "tmp": 3 } }), "`open`: `id`: an id must be"),
+            (
+                json!({ "filter": "state = draft" }),
+                "`open`: `filter` must be filter JSON",
+            ),
+            (
+                json!({ "filter": null }),
+                "`open`: `filter` must be filter JSON",
+            ),
+        ] {
+            let read = write_set_from_json(json!({ "ops": [], "open": open.clone() }));
+            let unresolved = open.get("id").is_some() || open.get("filter").is_some();
+            let msg = if unresolved {
+                match read {
+                    Err(e) if e.code == LogicCode::OpenUnresolved => e.message,
+                    other => panic!("expected logic.open_unresolved, got {other:?}"),
+                }
+            } else {
+                contract_message(read)
+            };
+            assert!(msg.contains(expected), "{msg}");
         }
     }
 }

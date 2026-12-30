@@ -1195,3 +1195,8 @@ pub use cascade::{overlay_select, reliance};
 // Appended: bulk inserts (docs/decisions.md 7.26 part 6).
 mod bulk;
 pub use bulk::bulk_insert;
+
+// Appended: the readable ones of listed ids of several tables (#955).
+mod listed;
+pub use listed::listed;
+pub(crate) use listed::listed_rows;

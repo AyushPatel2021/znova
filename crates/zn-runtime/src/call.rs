@@ -149,6 +149,9 @@ pub struct WriteSet {
     pub ops: Vec<WriteOp>,
     /// Messages for the user, shown after the writes apply.
     pub messages: Vec<String>,
+    /// The screen the answer opens (`ctx.open`, docs/decisions.md 2.2 and 4.5), its shape checked:
+    /// the host judges it against the action's targets and the registry before any op applies.
+    pub open: Option<Open>,
 }
 
 /// A checked result.
@@ -158,6 +161,25 @@ pub enum Output {
     Violations(Vec<Violation>),
     WriteSet(WriteSet),
     Json(Value),
+}
+
+// ── the screen an action's answer opens (docs/decisions.md 2.2, 4.5) | #919 ──
+
+/// The screen a write set opens, as the logic gave it: shape only. Which of `id` and `filter` it may
+/// give together, whether the model, view and target exist and are allowed, and whether a `tmp`
+/// label is declared are the host's to judge (`ZN-L630`-`ZN-L632`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Open {
+    /// `<module>:<entity>`; `None`: the action's model.
+    pub model: Option<String>,
+    /// One record: a stored id or the record a `create` of the set makes.
+    pub id: Option<IdRef>,
+    /// A list narrowed by this filter JSON (the filter AST), compiled by the host.
+    pub filter: Option<Value>,
+    /// The view, `<module>:<name>`; `None`: the client picks.
+    pub view: Option<String>,
+    /// One of the action's declared targets; `None`: the client applies the declared order.
+    pub target: Option<String>,
 }
 
 #[cfg(test)]

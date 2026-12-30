@@ -53,6 +53,9 @@
 //! - `lineRate` (a line's currency and rate, its order's currency and 2 when its order's terms are
 //!   `double`, else 1) and `sales$order_line$compute$fee` (price times rate to two digits), for the
 //!   money test that adds those fields (`tests/money.rs`, #940).
+//! - `openSet`, which returns the write set its `set` argument holds as JSON text whole (its `open`
+//!   too), for the actions `tests/actions.rs` adds, and the schedule `open_page` (`openPage`, no
+//!   model), whose set opens a screen though a run has none (`tests/role_runs.rs`, #919).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -239,6 +242,12 @@ export function sales$order_line$compute$fee(batch) {
 export function sales$order_line$compute$copy(batch) {
   return __znRecords.formula({ op: "round", args: [{ field: "price" }], scale: 2 }, "copy", { k: "money" }, { price: { k: "decimal" } }, batch, __znDecimal);
 }
+export function openSet(batch, params) {
+  return JSON.parse(params.args.set);
+}
+export function openPage() {
+  return { ops: [], open: { model: "sales:order" } };
+}
 "#;
 
 fn example(module: &str) -> Result<Json> {
@@ -322,6 +331,8 @@ fn manifests_patched(patch: Patch<'_>) -> Result<(Vec<Manifest>, String)> {
         json!("handOver"),
         json!("runOps"),
         json!("runRange"),
+        json!("openSet"),
+        json!("openPage"),
     ]);
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     test_access(&mut sales)?;
@@ -518,6 +529,7 @@ fn test_schedules(sales: &mut Json) -> Result {
         schedule("note_order", "noteOrder", "sales:manager", false),
         schedule("own_expire", "expireQuotations", "sales:user", true),
         schedule("purge_drafts", "purgePage", "sales:manager", true),
+        schedule("open_page", "openPage", "sales:manager", false),
     ]);
     schedules.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     Ok(())

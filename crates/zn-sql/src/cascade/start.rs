@@ -55,19 +55,23 @@ pub struct Start<'a> {
 pub enum Started {
     /// The job, written with its roots and queue job.
     Job(i64),
-    /// The gate failed (Postgres holds other foreign keys than expected): no job written.
-    Gate,
-    /// The tenant holds [`Start::live`] live delete jobs already: no job written.
-    Full,
+    /// The gate failed (Postgres holds other foreign keys than expected): no job written. `dead`:
+    /// the tenant's dead jobs the statement refused.
+    Gate { dead: u64 },
+    /// The tenant holds [`Start::live`] live delete jobs already: no job written. `dead`: the
+    /// tenant's dead jobs the statement refused.
+    Full { dead: u64 },
 }
 
 impl Tx {
     /// Starts a delete job of the transaction's tenant: one statement. Its id, or why no job was
     /// written ([`Started`]): the gate failed, or the tenant holds [`Start::live`] live jobs. A
-    /// failed gate answers [`Started::Gate`] whatever the count. Every answer, [`Started::Gate`]
-    /// and [`Started::Full`] included, may have refused the tenant's dead jobs in the same
-    /// statement: the caller commits on each of them (and answers its refusal after), or those
-    /// refusals are lost and a cap filled with dead jobs stays full.
+    /// failed gate answers [`Started::Gate`] whatever the count. Every answer may have refused the
+    /// tenant's dead jobs in the same statement. On [`Started::Job`] the caller commits. On
+    /// [`Started::Gate`] and [`Started::Full`] it rolls back, so none of its earlier writes stand
+    /// beside a refusal (#954), and when `dead` is above 0 it sends
+    /// [`Tx::cascade_refuse_dead`] in a fresh transaction and commits that, or those refusals are
+    /// lost and a cap filled with dead jobs stays full.
     ///
     /// # Errors
     /// `ZN-S399` (nothing sent) without roots or with a `live` outside 1 to [`MAX_LIVE_JOBS`];
@@ -95,7 +99,9 @@ impl Tx {
                     Some(Value::Int(refused)),
                     Some(Value::Int(requeued)),
                 ],
-            ) => refused_too(self, [*refused, *requeued], Started::Gate),
+            ) => Ok(Started::Gate {
+                dead: kept(self, [*refused, *requeued])?,
+            }),
             Some(
                 [
                     None,
@@ -106,7 +112,9 @@ impl Tx {
                     Some(Value::Int(refused)),
                     Some(Value::Int(requeued)),
                 ],
-            ) => refused_too(self, [*refused, *requeued], Started::Full),
+            ) => Ok(Started::Full {
+                dead: kept(self, [*refused, *requeued])?,
+            }),
             Some(
                 [
                     Some(Value::Int(id)),
@@ -118,7 +126,8 @@ impl Tx {
                     Some(Value::Int(requeued)),
                 ],
             ) if usize::try_from(*n).ok() == Some(roots.len()) => {
-                refused_too(self, [*refused, *requeued], Started::Job(*id))
+                kept(self, [*refused, *requeued])?;
+                Ok(Started::Job(*id))
             }
             _ => Err(shape("a delete job's start")),
         }
@@ -206,10 +215,81 @@ pub const MAX_LIVE_JOBS: u32 = 1_000;
 
 // ── dead jobs refused at the start | #833 step 5b, review of #910 ──
 
-/// `answer`, keeping the start's refused dead jobs and their requeued queue jobs
-/// (`[refused, requeued]`) to count on `COMMIT` ([`Tx::keep_dead`]).
-fn refused_too(tx: &Tx, counts: [i64; 2], answer: Started) -> Result<Started, DbError> {
+/// Keeps the start's refused dead jobs and their requeued queue jobs (`[refused, requeued]`) to
+/// count on `COMMIT` ([`Tx::keep_dead`]); the number refused.
+fn kept(tx: &Tx, counts: [i64; 2]) -> Result<u64, DbError> {
     let n = |v: i64| u64::try_from(v).map_err(|_| shape("a delete job's start"));
-    tx.keep_dead([n(counts[0])?, n(counts[1])?, 0, 0]);
-    Ok(answer)
+    let refused = n(counts[0])?;
+    tx.keep_dead([refused, n(counts[1])?, 0, 0]);
+    Ok(refused)
+}
+
+// ── a refused start's dead refusals, alone in a fresh transaction | #954 ──
+
+/// What [`Tx::cascade_refuse_dead`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeadRefused {
+    /// The tenant's jobs refused for a dead (or purged) queue job before their point of no return.
+    pub refused: u64,
+    /// Of their queue jobs, those made `ready` again or enqueued anew.
+    pub requeued: u64,
+}
+
+impl Tx {
+    /// The start's dead refusal alone ([`super::job::dead_refusal`]): the tenant's delete jobs
+    /// before their point of no return whose queue job is dead or gone, at most the lock cap and
+    /// none another transaction holds, made `refused` at their clean-up's first step, their queue
+    /// jobs `ready` again with their attempts restarted (a purged one enqueued anew with
+    /// `max_attempts`). A start the gate or the live job cap refused had refused them in its own
+    /// statement; its caller rolls that transaction back, so its earlier writes never stand beside
+    /// a refusal, and sends this in a fresh one (#954). One statement; counted on `COMMIT` like the
+    /// start's ([`Tx::keep_dead`]).
+    ///
+    /// # Errors
+    /// As [`Tx::cascade_start`] (`ZN-S321`, `ZN-S322` for an answer of another shape).
+    pub async fn cascade_refuse_dead(&self, max_attempts: u32) -> Result<DeadRefused, DbError> {
+        let st = refuse_dead_statement(self.tenant().0, self.lock_cap(), max_attempts);
+        let rows = self.rows(self.tenant(), st).await?;
+        let Some([Some(Value::Int(refused)), Some(Value::Int(requeued))]) =
+            rows.first().map(Vec::as_slice)
+        else {
+            return Err(shape("a dead refusal"));
+        };
+        let refused = kept(self, [*refused, *requeued])?;
+        let requeued = u64::try_from(*requeued).map_err(|_| shape("a dead refusal"))?;
+        Ok(DeadRefused { refused, requeued })
+    }
+}
+
+/// `$1` the tenant, `$2` the lock cap, `$3` the refused cursor, `$4` the queue kind, `$5` a purged
+/// job's new queue row's attempts.
+fn refuse_dead_statement(
+    tenant: i64,
+    cap: u32,
+    max_attempts: u32,
+) -> Result<Statement, RenderError> {
+    let gone = cursor(&Cursor::Refused {
+        refusal: None,
+        clean: Clean::Work,
+    })?;
+    let dead = dead_refusal(&Refusal {
+        skip: "",
+        cap: 2,
+        gone: 3,
+        kind: 4,
+        attempts: "$5::int8",
+    });
+    Ok(Statement {
+        sql: format!(
+            "WITH {dead} SELECT (SELECT count(*) FROM r), \
+             (SELECT count(*) FROM rq) + (SELECT count(*) FROM ri)"
+        ),
+        params: vec![
+            int(tenant),
+            int(i64::from(cap)),
+            gone,
+            Some(Value::Text(JOB_KIND.to_owned())),
+            int(i64::from(max_attempts)),
+        ],
+    })
 }

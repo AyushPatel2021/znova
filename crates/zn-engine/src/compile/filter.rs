@@ -685,3 +685,29 @@ pub(crate) fn window_refused(pointer: &str, declared: bool) -> CompileError {
         fix: Some(fix.to_owned()),
     }
 }
+
+// ── a filter module logic gives at run time | docs/decisions.md 2.2 "Where an action's screen opens", #919 ──
+
+impl Compiler<'_> {
+    /// [`Compiler::filter`] for filter JSON module logic gives at run time (an action answer's
+    /// `open`): parsed (`ZN-F200`), held to the context's caller-filter caps (`ZN-F214`, `ZN-F215`,
+    /// [`super::Ctx::with_filter_limits`]), refused with a code and never cut, then compiled as
+    /// `declared_by` wrote it. No read check here: the caller's own read compiles it again as the
+    /// caller's filter when the screen opens (CLAUDE.md rule 9).
+    ///
+    /// # Errors
+    /// Every problem found, each with a code and a pointer into the filter.
+    pub fn logic_filter_json(
+        &mut self,
+        model: ModelRef,
+        filter: &serde_json::Value,
+        declared_by: &str,
+    ) -> Result<Cond, Vec<CompileError>> {
+        let parsed = super::limits::parse(filter)?;
+        let too_big = super::limits::check(&parsed, &self.ctx.filter_limits);
+        if !too_big.is_empty() {
+            return Err(too_big);
+        }
+        self.filter(model, &parsed, declared_by)
+    }
+}

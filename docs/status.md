@@ -150,6 +150,8 @@ generation and the page bound", "Dead queue jobs of refused and finished jobs, a
 stamps nothing passes its fence (#933), a walk page counts its sources so it sends at most 1 + e statements (#935), the
 hourly sweep's `cascade` part revisits dead delete-job queue jobs with a doubling backoff and at most
 `ZN_CASCADE_REVIVALS` revivals (#934), #936's items 1 to 5 and 7, and a test flake on a dropped lock holder (#946).
+A start the gate or the live job cap refuses rolls the caller's transaction back and keeps the dead jobs its statement
+refused by refusing them again alone in a fresh transaction, only when there were any (#954).
 Money and languages, the contract (MO0, #428; decisions 7.20): `capabilities.currency`, `scale: "currency"`
 (`FormulaScale`, `ResultScale::Currency`), `principal.language` and a module's source `language` in the manifest,
 the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E479` (`check/money.rs`,
@@ -168,7 +170,7 @@ stored before the fit (`Tx::recut`) and a bench of the cut's render (`zn-sql/cur
 formula compiler renders the currency cut and the mix check (`zn_engine::compile::formula`), and every write path asks
 `zn_engine::money::fits_deferring` which money its statement fits (`ZN-H873` for a currency's decimals named by an update,
 `ZN-H872` for decimals outside 0 to 18); an action's money argument is fitted in Rust (`zn_logic::money::fit`) to the
-decimals its currency argument's readable statement reads, and shipped data keeps a currency's own decimals
+decimals its currency argument's row holds, read with every `ref` argument of the action in one statement (#955), and shipped data keeps a currency's own decimals
 (`ZN-H877`, logged). The data half re-cuts money stored before the fit check on every data-half run
 (`zn_install::money`, in `SOURCES`, `SYNC_VERSION` raised), to be removed once every installation ran it. A switch
 re-fits computed amounts after the recomputes, and the stored-values step locks only the rows it re-cuts (#937,
@@ -218,10 +220,13 @@ Action targets (#919 PR 1; decisions 4.5, 2.2 "Actions an extension adds"): `ext
 `extensions[].actions`, run by the extending module's bundle, names unique on the model across modules); an action
 declares `targets` (`target` in the SDK), checked against the table `zn_engine::targets::TARGETS` and its SDK mirror
 `packages/sdk/src/targets.ts` (`ZN-E564`, `ZN-E565`, SDK `ZN-M221`, `ZN-M222`), left out `["current"]`, so no dist
-moved. PR 2's SDK half: `ctx.open` writes the write set's `open` with the action's declared targets (the glue's one
-options object), refusing a second call, an undeclared target, a record with a filter, a record
-whose model it cannot tell, or a filter that is not JSON data (`ZN-L633`, 422); the sales example's `duplicate` opens its copy. Next: PR 2's host half (`ZN-L630`-`ZN-L632`),
-PR 3 (the `action-button` `target`, `ZN-E566`), and typed run-time filters (#961).
+moved. PR 2a, the host: a write set's `open` is checked in the shared write path before its first op
+(`records/open.rs`; `ZN-L630`-`ZN-L632` through `ZN-H423`, a schedule's always refused) and answered with its label
+resolved, no statement added. PR 2b, the SDK: `ctx.open` writes the write set's `open` with the action's declared
+targets (the glue's one options object), refusing a second call, an undeclared target, a record with a filter, a
+record whose model it cannot tell, or a filter that is not JSON data (`ZN-L633`, 422); the sales example's
+`duplicate` opens its copy, end to end in `tests/actions.rs`. Next: PR 3 (the `action-button` `target`,
+`ZN-E566`) and typed run-time filters (#961).
 The server's outbound client (EG1, #943; decisions 7.2 "Shared bounds"): the start builds one `zn_egress::Egress`
 from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; out of range `ZN-H430` with `ZN-G819`,
 root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).

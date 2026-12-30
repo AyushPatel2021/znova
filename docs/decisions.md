@@ -1033,7 +1033,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   points at them; `sequence` numbers a record. `pii` stays: it keeps the argument out of logs. The host validates the caller's arguments before the call with the same validators as a
   record write and the JSON encoding of section 2.1 (an unknown name, a missing required one or a
   wrong value answers like an invalid write; a `ref` argument the caller cannot read answers not
-  found), fills omitted ones with their default or `null`, and passes them as `params.args`; the HTTP
+  found, at its own pointer and exactly as a missing one; every `ref` argument is read in one statement
+  after all values are checked, a branch per target model with its ids as one array and the currency
+  arguments' decimals composed in (`zn_sql::query::Listed`, #955), so the read never grows with the
+  arguments, and its size is fixed by the declared params, which a request cannot add to), fills omitted ones with their default or `null`, and passes them as `params.args`; the HTTP
   action endpoint takes them as `args` in the request body. `ai: confirm` shows them in the proposal,
   and `pii` arguments are kept out of logs like `pii` fields. Reason: actions such as cancelling with a
   reason or moving to a date need input the records do not hold; reusing the field kinds gives one
@@ -1478,10 +1481,20 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       transaction): +2 statements in one round trip inside the caller's transaction. The guard's verdict and a
       failed gate answer `503 ZN-H445`, the live job cap `503 ZN-H528`, both with `Retry-After: 1` and no job
       written. The guard's verdict is an `Err` (the transaction failed: the caller rolls back); a failed gate and
-      the cap are `Ok(Answer::Refused(error))`, which the caller COMMITS before it answers the error (rv910d):
-      the start's statement refuses the tenant's dead jobs on every answer, and rolled back those refusals would
-      be lost, so a cap filled with dead jobs would answer full for good. Every access decision is the caller's,
-      before it calls the start (D5).
+      the cap are `Ok(Answer::Refused(refused))`, which the caller settles before it answers the error
+      (`Refused::settle`, #954): its transaction is rolled back, so no earlier write of it (an action's earlier
+      ops, once 3c lets actions and schedules start jobs) is committed beside a `503`, and when the start's
+      statement refused the tenant's dead jobs (`Started::Gate { dead }`, `Started::Full { dead }`, the number
+      refused) they are refused again alone in a fresh transaction (`Tx::cascade_refuse_dead`, one statement,
+      the same parts as the start's), committed: rolled back with the caller's, those refusals would be lost and a
+      cap filled with dead jobs would answer full for good (rv910d). A savepoint cannot keep them apart, since
+      the refusal comes last. Chosen over leaving dead jobs to the hourly sweep (#934), which would let a cap
+      full of dead jobs refuse every start for up to an hour. Rule 17: no route sends a start yet; a refusal
+      costs its rollback (1 statement, 1 round trip, as the commit it replaces), and only when its statement
+      refused dead jobs the fresh transaction too (its opening, the refusal and the commit: 4 statements in 3
+      round trips), a rare path (a refused start beside a dead job), proven by `tests/cascade_job.rs`. A
+      failed fresh refusal is logged with its code and left to the next start, phase move or sweep; the answer
+      stays the `503`. Every access decision is the caller's, before it calls the start (D5).
     - *The handler* (`job.rs`, `zn_server::cascade::job::Delete`): the bulk kind `zn.cascade.delete`, registered
       with `Handlers::with_bulk` at `ZN_BULK_RUN_S` and `ZN_BULK_PAUSE_MS` (`AppState::bulk_pace`) and the
       server's admission check (`with_admission`, the due listing's: a held or suspended tenant writes no page
@@ -1553,8 +1566,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       second generation; the start refused while the install holds the edge lock and behind a foreign key the
       planner never made, writing nothing; the live job cap; what every model relies on equal to
       `pg_constraint`, and not after a table it reaches was renamed (a leaf included: the start refused, nothing
-      written) until it is renamed back; a start refused by the cap or the gate committing the dead jobs it
-      refused; each setting the job reads changing what it does (`ZN_BULK_PAUSE_MS` at 1 s: one page a pass,
+      written) until it is renamed back; a start refused by the cap or the gate rolling the caller's writes back (an earlier insert
+      gone) and refusing the dead jobs again alone in a fresh transaction, 5 statements in 4 round trips and
+      1 in 1 without dead jobs (#954); each setting the job reads changing what it does (`ZN_BULK_PAUSE_MS` at 1 s: one page a pass,
       the job not due again before the pause; `ZN_CASCADE_LIVE_JOBS` at 1 and at 2); a breaker-refused job cleared, its records writable, kept, then forgotten, and one whose worker
       stopped part way through its clean-up taken over by a new worker once the lease ran out; a dead job in
       `checking` letting the next delete through; the phase one job per tenant and behind the install's lock;
@@ -1916,7 +1930,7 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   that sees both (a bridge such as `sales_invoicing`); the owner cannot see the other model and must not
   depend on it.
 - **Where an action's screen opens** (owner, 2026-12-29; 4.5; the declaration built in #919 PR 1, the
-  answer's `open` in PR 2). An action may declare `targets`, an ordered set of the target names of 4.5
+  host's check of the answer's `open` in PR 2a, the SDK's `ctx.open` in PR 2b). An action may declare `targets`, an ordered set of the target names of 4.5
   (`target` in the SDK: one name or a list), the first its default; left out it is `["current"]`. It bounds
   every screen the action opens: its argument form, when it has `params`, and the screen its answer names.
   The function's result may carry `open: { model?, id? | filter?, view?, target? }` beside `ops` and
@@ -1937,10 +1951,32 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   frozen options object beside `writes` and `sends`, and `ctx.open`'s `filter` is the filter JSON, since a
   condition made at run time cannot become a filter inside the bundle (typed builders: #961). A filter in `open`
   meets the caller-filter caps at the answer and the read check of rule 9 when the list opens; `open` is
-  stored with a keyed answer like any answer body, inside `ZN_IDEMPOTENCY_ANSWER_BYTES`. A dry run checks it
-  and returns none; a keyed replay returns it. The host never reads the record it names (rule 9). No
-  statement is added. Until PR 2 the write set's reader refuses an `open` key as it refuses every unknown
-  key (`logic.contract`). Reason: the client must
+  stored with a keyed answer like any answer body, inside `ZN_IDEMPOTENCY_ANSWER_BYTES`. The dry run of the
+  proposal path (7.19), when it is built, checks it and returns none; a keyed replay returns it. The host
+  never reads the record it names (rule 9). No statement is added. Built (lead, 2026-12-30): the check runs
+  in the shared write path before the first op (`records/ops.rs` `apply`, `records/open.rs`), so every
+  caller gets it: an action passes its name and declared targets, a schedule passes none and is refused
+  (`ZN-L631`, for good). The write set's reader takes the shape only: an object of `model`, `view`,
+  `target`, `id` and `filter`, nothing else (`logic.contract`); a malformed id or a filter that is not
+  filter JSON is already `ZN-L632`. `filter` is the plain filter JSON of the record API (a group object or
+  a `[path, op, value]` condition), held to the caller-filter caps (`ZN-F214`, `ZN-F215`) and compiled as
+  the declaring module wrote it (`Compiler::logic_filter_json`), the refusal naming its codes and pointers
+  only, never a value. Any view the model offers (a written one the module sees, or a generated one) may
+  open, of any kind, for a record or a filter: the client picks how it shows it. The answer's `open` holds
+  `model` always (the action's model when the set names none), the id a `{ tmp }` label made, and the other
+  keys as given. zn-runtime's `Open` is a struct of optional keys, not an enum of record or list (lead,
+  2026-12-30): the reader then takes an id and a filter together, so the host refuses that pair as an
+  `open` that does not resolve (`ZN-L632`, like every other naming fault) instead of the reader refusing it
+  as a shape breach (`ZN-L604`); `ZN-L604` stays for a value of the wrong JSON type or an unknown key.
+  The filter is not read-checked here (lead, 2026-12-30): one on a field the caller cannot read answers,
+  and the opened list refuses it as the record list does (`ZN-F201`), so the answer tells nothing the
+  caller's own read would not (a test pins both). A model, view or target name in `open`, and a model,
+  field, mail or key outside `writes` that a write-set op names, is echoed in its refusal only up to the
+  longest name the registry holds, `zn_engine::registry::MAX_ID_BYTES` (128: a mail or schedule id, a
+  63-byte module name, a colon and a 64-byte name part; every model id, field name, view id and target is
+  shorter); past it the refusal names its length only (`records::echoable`, one helper for both). A `tmp`
+  label is not bounded by it yet: its refusal's message is cut at `LogicError`'s `MAX_MESSAGE` (1,024
+  bytes) for now. Reason: the client must
   never guess where a screen goes, and a declared set lets the answer choose by result without the client
   trusting it beyond what the module wrote at build time.
 
@@ -9823,10 +9859,11 @@ inbound hook), `ZN-L632` `logic.open_unresolved` (an `open` that does not resolv
 
 **8. Build order.** PR 1, alone (#919): `extend()` taking actions (2.2), the table, the manifest key and schema
 (with its SDK copy), `zn check` and the registry, the SDK's `target`, `ZN-E564`, `ZN-E565` and their mirrors
-`ZN-M221`, `ZN-M222`, this text. PR 2: the answer: zn-runtime's `open` shape, zn-server's check
-(`ZN-L630`-`ZN-L632`) for actions and every other write-set caller, dry runs and request keys, the glue's
-`ctx.open` and `ZN-L633`, the action's targets passed to its glue entry, the schema's action text naming `open`, a
-spec example using it. PR 3, beside PR 2: the `action-button` `target` prop, `ZN-E566` and `ZN-M223`. With the
+`ZN-M221`, `ZN-M222`, this text. PR 2, in two halves: 2a, the host: zn-runtime's `open` shape, zn-server's
+check (`ZN-L630`-`ZN-L632`) in the shared write path for actions and every other write-set caller (a schedule
+refused), request keys; 2b, the SDK: the glue's `ctx.open` and `ZN-L633`, the action's targets passed to its glue
+entry, the schema's action text naming `open`, a spec example using it, and the end-to-end test. Dry runs check
+`open` when the proposal path (7.19) is built. PR 3, beside PR 2: the `action-button` `target` prop, `ZN-E566` and `ZN-M223`. With the
 client: part 4. Each later trigger's design adds `targets` with part 2's check.
 
 **Section 12 concepts.** Apply: caching (registry and screen index, nothing per request); SQL transactions (a
@@ -10010,9 +10047,11 @@ election (nothing stored).
   MAXVALUE` fail (`ZN-S321`) and the run stop with the earlier tables flipped: the operator moves the counter below
   the bound (`setval`, after checking no id above it is still needed) and runs again.
   - *Framework tables:* `sql-0021-ids-always` (`zn_sql::ids`), appended last to `zn_server::migrate::lists`, flips a
-    frozen list of the 13 framework identity tables; `zn_job` and `zn_cascade` stay `ByDefault` until
-    `sql-0022-ids-always-jobs` (#754 PR B), a contract in the framework sense (jobs-0009 precedent): the release
-    before PR A inserts their ids without `OVERRIDING SYSTEM VALUE`, so they flip once PR A is the release before.
+    frozen list of the 13 framework identity tables; `zn_job` and `zn_cascade` are flipped a release later by
+    `sql-0022-ids-always-jobs` (`zn_sql::ids::JOB_TABLES`, appended right after it, #754 PR B), a contract in the
+    framework sense (jobs-0009 precedent): the release before PR A inserted their ids without `OVERRIDING SYSTEM
+    VALUE`, and PR A's delete job start and re-queue give them with it, so they flip once PR A is the release
+    before. A fresh install creates both generated always.
   - *Module tables:* each release records `zn_schema_release.ids_always` (`zn_sql::control::Release::ids_always`),
     added by `install-0010-ids` (R0: a constant default, metadata only), written true by every release this
     framework records; a release from before reads false (the default, also what an older framework's insert
@@ -10033,7 +10072,7 @@ election (nothing stored).
     state it finds (the flag is a column, not a key of the state; the first run of the gate failed check 3 with the
     flag in the state).
   - *Round trips:* requests unchanged (the cascade's start and re-queue add the clause, not a statement); an install
-    sends one statement per installed model table, once; the framework 13 statements, once (PR B: 2). No new
+    sends one statement per installed model table, once; the framework 13 statements, then 2, once each. No new
     setting: the waits use the DDL `lock_timeout` and the retries.
 - **Planner shapes at scale (audit 3, 2026-12-05; planned).**
   - *Sequence ranges* (owner, Q1; `cells` brief): every identity sequence is created in its cell's range
@@ -11902,7 +11941,7 @@ election (nothing stored).
   listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) is
   held too (MO2's money functions took `sql-0018-money`, since both designs picked 0017), and
   `sql-0019-role-rights` for the framework right grants (#822). `sql-0020-behind-tenants` is taken by #849, and
-  `sql-0021-ids-always` is taken by #754 PR A and `sql-0022-ids-always-jobs` is held for #754 PR B (ids generated
+  `sql-0021-ids-always` is taken by #754 PR A and `sql-0022-ids-always-jobs` by #754 PR B (ids generated
   always; they replace the held names `sql-0021-id-range` and `sql-0022-id-range-validate`).
   `sql-0023-cascade-walk` is taken by #833 step 5a, `sql-0024` is held for SQ3's period index (#454),
   `sql-0025-usage` for the usage tables (UM0, #510) and `sql-0014` and `sql-0015` stay held for #749,
@@ -23713,7 +23752,7 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   no money and keep none. The server answers `ZN-S361` as `422 ZN-H870` at `/values/<field>`, `ZN-S362` as `409
   ZN-H871`, `ZN-S365` as `422 ZN-H411` and `ZN-S363`/`ZN-S360` as `500`; a stored compute's refusal is
   `LogicFault::Money` with its field. An action's money argument is fitted in Rust (`zn_logic::money::fit`, the
-  `fit` vectors) to the decimals its currency argument's readable statement reads as one more column: a currency
+  `fit` vectors) to the decimals the arguments' one readable statement reads as one more column (#955): a currency
   argument is a `ref` argument, so an unreadable one answers exactly like a missing one (`404 ZN-H406` at
   `/args/<name>`, before any decimals are seen), a digit past them `422 ZN-H870` at `/args/<name>`, no decimals
   `422 ZN-H411`. Shipped data drops a shipment's decimals for an existing currency (`ZN-H877`, logged, counted as

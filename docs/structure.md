@@ -152,7 +152,9 @@ znova/
                                   makes (`caller.rs` `account_admin`, `records/apply.rs`
                                   `account_gate`, decisions 7.9 "Account administration",
                                   `tests/account_admin.rs`); the principal cache told about every
-                                  model a write touched (`tests/principal_cache.rs`);
+                                  model a write touched (`tests/principal_cache.rs`); the screen an
+                                  action's answer opens (`records/open.rs`, judged in `records/ops.rs`
+                                  `apply` before the first op, decisions 2.2; `tests/actions.rs`);
                                   `observe`: a `zn_obs` scope per request, HTTP metrics by route and
                                   class, the request line, `zn-request-id` and `"request"` in error
                                   answers (`tests/observe.rs`; the password route's own lines in
@@ -275,6 +277,10 @@ znova/
                                   the answer typed in `db/read.rs`; each group with its first
                                   records, `query::GroupedRead` rendered in `render/grouped.rs` and
                                   decoded in `db/read/grouped.rs` (`Db::grouped`, `tests/grouped.rs`);
+                                  of each table's listed ids those its filter passes,
+                                  `query::Listed` rendered in `render/listed.rs` and sent by
+                                  `Db::listed` (unit tests in `render/tests/listed.rs`, live
+                                  in `tests/listed.rs`);
                                   `render/adjust.rs`: `Adjust`, a
                                   stored sum moved by its owners' deltas; `render/failing.rs`:
                                   `query::Failing`, the first failing row of each caller check in
@@ -464,7 +470,8 @@ znova/
                                   live in `tests/bulk.rs`, the render bench `benches/bulk_insert.rs`
                                   and the measurement `examples/bulk_measure.rs`;
                                   `ids` (decisions 7.1 "Record ids are the framework's", #754: migration
-                                  `sql-0021-ids-always`, every framework identity `GENERATED ALWAYS`
+                                  `sql-0021-ids-always`, then `sql-0022-ids-always-jobs` for the
+                                  jobs' two tables, every framework identity `GENERATED ALWAYS`
                                   bounded by `ddl::ID_MAX`, 2^53 - 1; `DdlOp::IdentityAlways`), live
                                   in `tests/ids.rs`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;

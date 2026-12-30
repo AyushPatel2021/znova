@@ -766,3 +766,56 @@ fn a_window_counts_as_one_node_of_a_callers_filter() {
         Err(vec![(code::FILTER_SIZE, String::new())])
     );
 }
+
+#[test]
+fn a_filter_logic_gives_is_capped_parsed_and_compiled_as_its_module_wrote_it() {
+    use zn_engine::compile::FilterLimits;
+    let reg = registry();
+    let model = handle(&reg, "contacts:contact");
+    let ctx = ctx().with_filter_limits(FilterLimits {
+        nodes: 3,
+        list_values: 2,
+        values: 3,
+    });
+    let run = |filter: Json, module: &str| {
+        Compiler::new(&reg, &ctx)
+            .logic_filter_json(model, &filter, module)
+            .map(|_| ())
+            .map_err(|e| {
+                e.into_iter()
+                    .map(|e| (e.code, e.pointer))
+                    .collect::<Vec<_>>()
+            })
+    };
+    // At the caps: compiles, as the module wrote it (no caller read check here).
+    assert_eq!(run(json!(["owner", "in", [1, 2]]), "contacts"), Ok(()));
+    assert_eq!(
+        run(
+            json!({"or": [["owner", "=", 1], ["owner", "=", 2]]}),
+            "contacts"
+        ),
+        Ok(())
+    );
+    // One past each cap: refused with its code, never cut.
+    assert_eq!(
+        run(
+            json!({"or": [["owner", "=", 1], ["owner", "=", 2], ["owner", "=", 3]]}),
+            "contacts"
+        ),
+        Err(vec![(code::FILTER_SIZE, String::new())])
+    );
+    assert_eq!(
+        run(json!(["owner", "in", [1, 2, 3]]), "contacts"),
+        Err(vec![(code::LIST_SIZE, "/2".to_owned())])
+    );
+    // Not a filter: the parser's code at its pointer.
+    assert_eq!(
+        run(json!({"and": [["owner", "~", 1]]}), "contacts"),
+        Err(vec![(code::FILTER_SYNTAX, "/and/0/1".to_owned())])
+    );
+    // A field that does not exist is the compiler's refusal, at its pointer.
+    assert_eq!(
+        run(json!(["nope", "=", 1]), "contacts"),
+        Err(vec![(code::UNKNOWN_FIELD, "/0".to_owned())])
+    );
+}
