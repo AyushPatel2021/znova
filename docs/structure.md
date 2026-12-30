@@ -60,7 +60,9 @@ znova/
   spec/vectors/checks.json                                ● caller checks: refusals with their findings and the meaning per caller kind, Rust + TS + server (decisions 2.2)
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
-    zn-server/                  ● HTTP wiring only, no business logic: config from env, the framework-
+    zn-server/                  ● HTTP wiring only, no business logic: config from env (`config/egress.rs`:
+                                  `ZN_EGRESS_*`, the limits of the one `zn_egress::Egress` the state
+                                  holds from the start, `AppState::egress`), the framework-
                                   migration runner (control + auth + install + jobs lists), module install at startup through
                                   `zn-install` (`ZN_MODULE_PATH`), startup checks (control
                                   isolation, pool role) and the background session probe,
@@ -1417,6 +1419,39 @@ ZN_FILES_UNUSED_GRACE_S 86400 (3600..2592000;
 how long an upload may be attached to a
 record, also without a store) (all
 ZN-F245 out of range, decisions 7.8),
+the one outbound HTTP client, decisions 7.2
+"Shared bounds" (all ZN-H430 naming the
+variable with ZN-G819 out of range; an unset
+share takes its default capped by the setting
+it sits under, and the resolve hold is raised
+to the resolve timeout): ZN_EGRESS_RESOLVER_SLOTS 32
+(1..1024), ZN_EGRESS_RESOLVER_PER_TENANT 8
+(1..resolver slots), ZN_EGRESS_RESOLVER_WAIT_MS
+100 (1..10000), ZN_EGRESS_RESOLVE_TIMEOUT_MS
+5000 (1..60000), ZN_EGRESS_RESOLVE_HOLD_MS
+30000 (resolve timeout..600000),
+ZN_EGRESS_NEGATIVE_TTL_MS 60000 (1..3600000),
+ZN_EGRESS_NEGATIVE_ENTRIES 4096 (1..1000000),
+ZN_EGRESS_REQUESTS 256 (1..65536),
+ZN_EGRESS_REQUESTS_PER_TENANT 32 (1..requests),
+ZN_EGRESS_REQUESTS_PER_ORIGIN 64 (1..requests),
+ZN_EGRESS_REQUESTS_PER_TENANT_ORIGIN 16
+(1..requests per origin),
+ZN_EGRESS_ORIGIN_OPERATOR_RESERVE 8
+(0..requests per origin minus 1),
+ZN_EGRESS_REQUEST_WAIT_MS 1000 (1..60000),
+ZN_EGRESS_BODY_BYTES 536870912
+(1048576..68719476736),
+ZN_EGRESS_BODY_BYTES_PER_TENANT 268435456
+(1048576..body bytes), ZN_EGRESS_BODY_WAIT_MS
+2000 (1..60000), ZN_EGRESS_BREAKER_FAILURES 5
+(1..1000), ZN_EGRESS_BREAKER_CONNECT_FLOOR_MS
+1000 (1..60000), ZN_EGRESS_BREAKER_COOLDOWN_MS
+30000 (1..3600000), ZN_EGRESS_BREAKER_ENTRIES
+4096 (1..1000000), ZN_EGRESS_STREAM_WINDOW_BYTES
+262144 (65536..16777216, at most half of
+body bytes per tenant); the root certificates
+not loading refuses the start, ZN-G820,
 ZN_ACROSS_ROLE zn_across (the NOLOGIN owner of
 the cross-tenant functions; start refused,
 ZN-H497, unless it is fit),

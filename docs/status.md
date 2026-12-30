@@ -222,6 +222,9 @@ moved. PR 2's SDK half: `ctx.open` writes the write set's `open` with the action
 options object), refusing a second call, an undeclared target, a record with a filter or a filter that is not JSON
 data (`ZN-L633`, 422); the sales example's `duplicate` opens its copy. Next: PR 2's host half (`ZN-L630`-`ZN-L632`),
 PR 3 (the `action-button` `target`, `ZN-E566`), and typed run-time filters (#962).
+The server's outbound client (EG1, #943; decisions 7.2 "Shared bounds"): the start builds one `zn_egress::Egress`
+from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; out of range `ZN-H430` with `ZN-G819`,
+root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).
 
 ## Tooling, private research, release checklist
 
