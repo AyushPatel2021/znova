@@ -2256,11 +2256,11 @@ mod tests {
         for root in ["head", "line", "mark", "part", "other"] {
             assert!(!sets_off(root, "line", &own)?, "{root}: own fields");
             // Reached from the head through its lines.
-            let empties = matches!(root, "head" | "line");
-            assert_eq!(sets_off(root, "mark", &emptied)?, empties, "{root}");
+            let expected = matches!(root, "head" | "line");
+            assert_eq!(sets_off(root, "mark", &emptied)?, expected, "{root}");
             // By its own rows, or cascading from its head or line.
-            let parts = matches!(root, "head" | "line" | "part");
-            assert_eq!(sets_off(root, "part", &parent)?, parts, "{root}");
+            let expected = matches!(root, "head" | "line" | "part");
+            assert_eq!(sets_off(root, "part", &parent)?, expected, "{root}");
         }
         // Another field than the one emptied is not set off.
         let title = watch("mark", vec![], "title");
