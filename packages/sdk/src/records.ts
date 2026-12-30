@@ -179,10 +179,14 @@ function fail(code: string, message: string): Error {
 // it would run a setter module code put on `Object.prototype` (a forged frame), and a field named `f`,
 // `i`, `r` or `o` would collide with it. The readers are taken in the static blocks and live only here.
 let frameOf!: (record: RecordBase) => Frame;
+/** Whether `v` is a record of a batch, by its private field: never by a key it has. */
+let isRecord!: (v: object) => v is RecordBase;
 let rowOf!: (record: RecordBase) => number;
 let relationsOf!: (record: RecordBase) => Record<string, unknown>;
 let recorderOf!: (draft: DraftBase) => Recorder;
 let writtenOf!: (draft: DraftBase) => Record<string, unknown>;
+/** The id a related record's handle holds, `undefined` for any other object (`HandleBase`). */
+let handleId!: (v: object) => bigint | undefined;
 
 /** What every record instance holds: the batch level it reads and its row there. */
 class RecordBase {
@@ -198,6 +202,7 @@ class RecordBase {
     frameOf = (record) => record.#f;
     rowOf = (record) => record.#i;
     relationsOf = (record) => record.#rel;
+    isRecord = (v): v is RecordBase => #f in v;
   }
 }
 
@@ -596,8 +601,16 @@ class Recorder {
   /** This run, as `createdOf` names it. */
   readonly run: object = freeze({ __proto__: null });
   private labels = 0;
-  /** Index of the update op of each batch record, by id. */
+  /** Index of the update op a change to each batch record joins, by id: its last one (`joins`). */
   private readonly updates = new MapOf<string, number>();
+  /** Index of the create op of each record this run made, by its label. */
+  private readonly creates = new MapOf<string, number>();
+  /** Index of the last create, update or delete op: a mail is composed after the commit, so it orders nothing. */
+  private lastWrite = -1;
+  /** Index of the last delete op: what a delete may do is checked when it runs, by what its record holds then. */
+  private lastDelete = -1;
+  /** The fields of the action's model that are part of a unique key (the glue's `unique`). */
+  private readonly unique: ReadonlySet<string>;
 
   readonly model: string;
   /** The action's `writes`, when it declares them: the only fields of its records it may set. */
@@ -617,6 +630,7 @@ class Recorder {
     const writes = optionList(options, "writes");
     const sends = optionList(options, "sends");
     const targets = optionList(options, "targets") ?? DEFAULT_TARGETS;
+    this.unique = setOf(optionList(options, "unique") ?? NONE);
     this.model = model;
     this.writes = writes === undefined ? undefined : setOf(writes);
     this.sends = sends === undefined ? undefined : setOf(sends);
@@ -633,13 +647,13 @@ class Recorder {
     }
   }
 
-  update(id: bigint, name: string, value: unknown): void {
+  /** Records `name = value` on batch record `id`; `links`: the field is a `ref` or `ref_many`, so `value` may hold labels. */
+  update(id: bigint, name: string, value: unknown, links: boolean): void {
     this.allow(name);
     const key = StringOf(id);
     let at = mapGet(this.updates, key);
-    if (at === undefined) {
-      at = this.ops.length;
-      push(this.ops, { op: "update", model: this.model, id: key, values: {} });
+    if (at === undefined || !this.joins(at, name, value, links)) {
+      at = this.write({ op: "update", model: this.model, id: key, values: {} });
       mapSet(this.updates, key, at);
     }
     put((this.ops[at] as { values: Record<string, unknown> }).values, name, value);
@@ -648,20 +662,15 @@ class Recorder {
   create(model: string, values: Record<string, unknown>): CreatedHandle {
     this.labels += 1;
     const tmp = `new${StringOf(this.labels)}`;
-    push(this.ops, { op: "create", model, tmp, values });
+    mapSet(this.creates, tmp, this.write({ op: "create", model, tmp, values }));
     const handle: CreatedHandle = freeze({ model, tmp });
     weakSet(createdOf, handle, { run: this.run, handle });
     return handle;
   }
 
-  remove(model: string, target: { readonly id: bigint } | CreatedHandle): void {
-    const handle = createdHandle(target, this);
-    if (handle !== undefined) {
-      push(this.ops, { op: "delete", model: handle.model, id: { tmp: handle.tmp } });
-      return;
-    }
-    // Checked once, like a child list's remove: a string, a number or a getter in module code is not taken as it is.
-    push(this.ops, { op: "delete", model, id: StringOf(idOf(target, "remove")) });
+  /** A `delete` op of record `id` of `model`: a stored one's id as decimal text, or a created one's label. */
+  remove(model: string, id: string | { readonly tmp: string }): void {
+    this.lastDelete = this.write({ op: "delete", model, id });
   }
 
   /** `ctx.after.mail(id, record, options)`: a `send_mail` op, checked as the server checks it (ZN-M108). */
@@ -672,6 +681,8 @@ class Recorder {
     if (typeof id !== "string") return bad("give the mail id as a string, e.g. \"sales:quote_sent\"");
     if (this.sends === undefined || !setHas(this.sends, id)) return bad(`${id} is not in the action's sends (${listText(this.sendsList)})`);
     const target = this.recordRef(record, bad);
+    // The mail's own model is the host's to check; a record that says nothing of its model is refused here.
+    this.recordModel(record, undefined, "give its id if the mail is about it: ctx.after.mail(id, record.id)", bad);
     const op: { op: "send_mail"; mail: string; record: unknown; to?: string[]; cc?: string[]; bcc?: string[]; key?: string; at?: number } = { op: "send_mail", mail: id, record: target };
     if (options !== undefined) {
       if (typeof options !== "object" || options === null || isArray(options)) return bad("options is an object: { to?, cc?, bcc?, key?, at? }");
@@ -718,7 +729,7 @@ class Recorder {
 
   /**
    * The id a write set holds for `record`, a record of the batch, one this run created (`{ tmp }`) or an id
-   * (bigint); `bad` for anything else (`ctx.after.mail`, `ctx.open`).
+   * (bigint); `bad` for anything else (`ctx.after.mail`, `ctx.open`, `ctx.delete`).
    */
   private recordRef(record: unknown, bad: (why: string) => never): unknown {
     let target: unknown;
@@ -775,14 +786,14 @@ class Recorder {
     const out: Record<string, unknown> = {};
     if (record !== undefined) {
       const id = this.recordRef(record, bad);
-      put(out, "model", this.recordModel(record, model, bad));
+      put(out, "model", this.recordModel(record, model, "name its model: { model, record } (a related record or a child row opens under its own model, never the action's)", bad));
       put(out, "id", id);
     } else {
       put(out, "model", model ?? this.model);
     }
     if (filter !== undefined) {
       if (typeof filter !== "object" || filter === null) return bad("filter is the filter JSON: an object, or a [path, op, value] list");
-      put(out, "filter", plainJson(filter, "filter", bad, new SetOf<object>(), 1));
+      put(out, "filter", plainJson(filter, "filter", bad, new SetOf<object>(), 1, MAX_OPEN_FILTER_DEPTH));
     }
     if (view !== undefined) put(out, "view", view);
     if (target !== undefined) put(out, "target", target);
@@ -790,23 +801,81 @@ class Recorder {
   }
 
   /**
-   * The model `record` (already checked by `recordRef`) opens under, `model` the one `ctx.open` named: a record
-   * this run created opens under its own model and a record of this run's batch under the action's, which a named
-   * model must equal; an id under the named model or the action's. Any other record (a related record, a child
-   * row, a batch record of another run, an `{ id }` object) says nothing of its model, so it needs one named.
+   * The model of `record` (already checked by `recordRef`), `model` the one the call named: a record this run
+   * created is of its own model and a record of this run's batch of the action's, which a named model must equal;
+   * an id is of the named model or the action's. Any other record (a related record, a child row, a batch record
+   * of another run, an `{ id }` object) says nothing of its model, so it needs one named: `fix` says how.
    */
-  private recordModel(record: unknown, model: string | undefined, bad: (why: string) => never): string {
+  private recordModel(record: unknown, model: string | undefined, fix: string, bad: (why: string) => never): string {
     if (typeof record === "bigint") return model ?? this.model;
     const created = createdEntry(record);
     if (created !== undefined) {
-      if (model !== undefined && model !== created.handle.model) return bad(`the created record ${created.handle.tmp} is a ${created.handle.model}, not a ${model}`);
+      if (model !== undefined && model !== created.handle.model) return bad(`the created record ${created.handle.tmp} is a ${created.handle.model}, not ${modelText(model)}`);
       return created.handle.model;
     }
     if (draftRecorder(record) === this) {
-      if (model !== undefined && model !== this.model) return bad(`a record of the batch is a ${this.model}, not a ${model}`);
+      if (model !== undefined && model !== this.model) return bad(`a record of the batch is a ${this.model}, not ${modelText(model)}`);
       return this.model;
     }
-    return model ?? bad("the record is not one of the batch or one this run created, so name its model: { model, record } (a related record or a child row opens under its own model, never the action's)");
+    return model ?? bad(`the record is not one of the batch or one this run created, so ${fix}`);
+  }
+
+  // ── What a delete names, and the order of the writes | #977, #980 ──
+
+  /**
+   * `ctx.delete(record)` for a record of the batch or one this run created, `ctx.delete(model, record)` for any
+   * other: a related record or a child row holds only an id, which under the action's model names another record.
+   */
+  delete(first: unknown, second: unknown): void {
+    const bad = (why: string): never => {
+      throw fail(CODE_WRITE, `ctx.delete: ${why}`);
+    };
+    const named = typeof first === "string" ? first : undefined;
+    if (named === undefined && second !== undefined) return bad("give a record, or a model id and a record");
+    const record = named === undefined ? first : second;
+    const id = this.recordRef(record, bad);
+    const fix = "name its model: ctx.delete(model, record)";
+    // An id alone would be taken for the action's model, as `ctx.open` takes it: a delete asks for the model.
+    if (named === undefined && typeof record === "bigint") return bad(`the record is not one of the batch or one this run created, so ${fix}`);
+    this.remove(this.recordModel(record, named, fix, bad), typeof id === "object" ? (id as { readonly tmp: string }) : StringOf(id));
+  }
+
+  /** Appends a create, update or delete op and returns its index. */
+  private write(op: WriteOp): number {
+    const at = this.ops.length;
+    push(this.ops, op);
+    this.lastWrite = at;
+    return at;
+  }
+
+  /**
+   * Whether a change joins the record's update op at `at`, which saves a statement, instead of starting a new one.
+   * It joins unless that would move it in front of a write made since that it depends on or that depends on it: a
+   * delete came since (a rule may check it by this record), the value holds a record created since (its label is not
+   * declared yet at `at`), the op holds another value of the field (it would be lost), or the field is part of a
+   * unique key (two records may trade a value). The value the op holds already changes nothing, so it always joins;
+   * a `ref_many` list replaces the one the op holds, since links are written apart and a loop adding one link at a
+   * time would else write each list again for every link.
+   */
+  private joins(at: number, name: string, value: unknown, links: boolean): boolean {
+    if (this.lastWrite <= at) return true;
+    const held = (this.ops[at] as { values: Record<string, unknown> }).values;
+    const holds = hasOwn(held, name);
+    if (holds && (typeof value !== "object" || value === null) && held[name] === value) return true;
+    if (this.lastDelete > at || setHas(this.unique, name) || (links && this.lastLabel(value) > at)) return false;
+    return !holds || (links && isArray(value));
+  }
+
+  /** Index of the last create op whose label `value`, an encoded `ref` or `ref_many`, holds; -1 for none. */
+  private lastLabel(value: unknown): number {
+    if (typeof value !== "object" || value === null) return -1;
+    if (!isArray(value)) return mapGet(this.creates, (value as { readonly tmp: string }).tmp) ?? -1;
+    let last = -1;
+    for (let i = 0; i < value.length; i += 1) {
+      const at = this.lastLabel(value[i]);
+      if (at > last) last = at;
+    }
+    return last;
   }
 }
 
@@ -852,12 +921,18 @@ function utf8Length(s: string): number {
   return n;
 }
 
-/** A value as a write set holds it (decisions 2.1, the "In JSON" column). */
+/**
+ * A value as a write set holds it (decisions 2.1, the "In JSON" column). A record is told by what it is (a record of
+ * a batch, a related record's handle, one this run created), never by an `id` key. Without `col` (a create of
+ * another model, whose field kinds the glue does not know) any other object is json, and so is an item of a list
+ * that is no record or id. Json is copied (`plainJson`), so what a record inside it stands for is never lost and a
+ * later change to the object does not reach the op.
+ */
 function encode(v: unknown, col: Col | undefined, name: string, rec: Recorder): unknown {
   if (v === undefined) throw fail(CODE_WRITE, `${name} was given undefined; write null to clear it`);
   if (v === null) return null;
+  if (col?.k === "json") return jsonValue(v, name, new SetOf<object>(), 1);
   if (typeof v === "bigint") return isSafeInteger(NumberOf(v)) ? NumberOf(v) : StringOf(v);
-  if (col?.k === "json") return v;
   if (col?.k === "ref_many") {
     if (!isArray(v)) throw fail(CODE_WRITE, `${name} is a list of records`);
     const list = v as unknown[];
@@ -868,8 +943,20 @@ function encode(v: unknown, col: Col | undefined, name: string, rec: Recorder): 
   if (typeof v === "object") {
     const handle = createdHandle(v, rec);
     if (handle !== undefined) return { tmp: handle.tmp };
-    if ("id" in v) return encode((v as { id: unknown }).id, undefined, name, rec);
-    throw fail(CODE_WRITE, `${name} was given an object; give a value, a record or an id`);
+    const id = storedId(v);
+    if (id !== undefined) return encode(id, undefined, name, rec);
+    if (col !== undefined) throw fail(CODE_WRITE, `${name} was given an object; give a value, a record or an id`);
+    const onPath = new SetOf<object>();
+    if (!isArray(v)) return jsonValue(v, name, onPath, 1);
+    const list: readonly unknown[] = v;
+    const out: unknown[] = [];
+    setAdd(onPath, list);
+    for (let i = 0; i < list.length; i += 1) {
+      const item = list[i];
+      const plain = typeof item === "object" && item !== null && createdHandle(item, rec) === undefined && storedId(item) === undefined;
+      push(out, plain ? jsonValue(item, `${name}/${StringOf(i)}`, onPath, 2) : encode(item, undefined, name, rec));
+    }
+    return out;
   }
   return v;
 }
@@ -922,12 +1009,15 @@ function draftClass(reads: Shape, fields: Shape): DraftClass {
     const loaded = hasOwn(reads, name) ? reads[name] : undefined;
     const base = loaded === undefined ? undefined : getter(name, loaded);
     if (col.k === "children" || col.k === "ref_many") {
+      // A record the action links by its id is known by that id only.
+      const Linked = col.k === "ref_many" ? handleClass(targetFields(loaded)) : undefined;
       defineProperty(proto, name, {
         __proto__: null,
         get(this: DraftBase) {
           const rows = base === undefined ? [] : (reflectApply(base, this, []) as readonly unknown[]);
-          const list = col.k === "children" ? childList(this, name, col, rows) : refList(this, name, col, rows, base !== undefined);
-          return base === undefined ? unloaded(list, name) : list;
+          const list = Linked === undefined ? childList(this, name, col, rows, base !== undefined) : refList(this, name, col, rows, base !== undefined, Linked);
+          // `set()` gives a `ref_many` its whole list, so from then on it reads without `uses`.
+          return base === undefined && !(Linked !== undefined && hasOwn(writtenOf(this), name)) ? unloaded(list, name) : list;
         },
         set() {
           throw fail(CODE_WRITE, `${name} is a ${col.k} field: change it with ${col.k === "children" ? ".add() and .remove()" : ".add(), .remove() and .set()"}`);
@@ -939,7 +1029,8 @@ function draftClass(reads: Shape, fields: Shape): DraftClass {
       __proto__: null,
       get(this: DraftBase) {
         const own = writtenOf(this);
-        if (hasOwn(own, name)) return own[name];
+        // Json reads as a fresh copy, as a loaded value does: changing it changes nothing until it is assigned.
+        if (hasOwn(own, name)) return col.k === "json" ? jsonValue(own[name], name, new SetOf<object>(), 1) : own[name];
         if (base === undefined) throw fail(CODE_READ, `${name} is read but not declared in uses`);
         return reflectApply(base, this, []);
       },
@@ -947,8 +1038,9 @@ function draftClass(reads: Shape, fields: Shape): DraftClass {
         if (!writable(col)) throw fail(CODE_WRITE, `${name} is computed`);
         const rec = recorderOf(this);
         const json = encode(value, col, name, rec);
-        put(writtenOf(this), name, value);
-        rec.update(recordId(this), name, json);
+        // Recorded first: a change that is refused is not read back.
+        rec.update(recordId(this), name, json, col.k === "ref");
+        put(writtenOf(this), name, col.k === "json" ? json : value);
       },
     });
   }
@@ -980,19 +1072,22 @@ function draftClass(reads: Shape, fields: Shape): DraftClass {
 /** What `add` and `remove` changed on one `children` field of a draft, so later reads see it. */
 interface ChildChanges {
   readonly added: object[];
+  /** The loaded rows `remove` took, by id. */
   readonly removed: Set<bigint>;
+  /** The added rows `remove` took, by their record's handle. */
+  readonly dropped: Set<CreatedHandle>;
 }
 
 /**
  * A draft's `children` list: the loaded rows less those `remove` took, then those `add` gave (each the
  * values it was given, standing for the created record through `createdOf`; `add` returns the handle).
- * Each read is a fresh frozen list.
+ * Each read is a fresh frozen list. `remove` takes a row of this list only, and one it took before is ignored.
  */
-function childList(parent: DraftBase, name: string, col: Col, rows: readonly unknown[]): readonly unknown[] {
+function childList(parent: DraftBase, name: string, col: Col, rows: readonly unknown[], loaded: boolean): readonly unknown[] {
   const key = `\u0000${name}`;
   const own = writtenOf(parent);
   const rec = recorderOf(parent);
-  const changes = (hasOwn(own, key) ? (own[key] as ChildChanges) : undefined) ?? { added: [], removed: new SetOf<bigint>() };
+  const changes = (hasOwn(own, key) ? (own[key] as ChildChanges) : undefined) ?? { added: [], removed: new SetOf<bigint>(), dropped: new SetOf<CreatedHandle>() };
   put(own, key, changes);
   const list: unknown[] = [];
   for (let i = 0; i < rows.length; i += 1) {
@@ -1019,39 +1114,58 @@ function childList(parent: DraftBase, name: string, col: Col, rows: readonly unk
   });
   defineProperty(list, "remove", {
     __proto__: null,
-    value(row: { readonly id: bigint } | CreatedHandle) {
+    value(row: unknown) {
       rec.allow(name);
+      const notMine = (): Error => fail(CODE_WRITE, `${name}.remove(): the record is not one of this list; delete another record with ctx.delete(model, record)`);
       const handle = createdHandle(row, rec);
       if (handle !== undefined) {
-        rec.remove(target, handle);
+        if (setHas(changes.dropped, handle)) return;
         let at = -1;
         for (let i = 0; i < changes.added.length && at < 0; i += 1) if (createdEntry(changes.added[i])?.handle === handle) at = i;
-        if (at >= 0) splice(changes.added, at, 1);
-      } else {
-        // Read once: a getter in module code could delete one id and hide another from the list.
-        const id = idOf(row, `${name}.remove()`);
-        rec.remove(target, { id });
-        setAdd(changes.removed, id);
+        if (at < 0) throw notMine();
+        rec.remove(target, { tmp: handle.tmp });
+        splice(changes.added, at, 1);
+        setAdd(changes.dropped, handle);
+        return;
       }
+      if (!loaded) throw fail(CODE_READ, `${name} is changed by remove but not declared in uses`);
+      if (!isRowOf(row, rows)) throw notMine();
+      const id = recordId(row);
+      if (setHas(changes.removed, id)) return;
+      rec.remove(target, StringOf(id));
+      setAdd(changes.removed, id);
     },
   });
   return freeze(list);
 }
 
-function refList(parent: DraftBase, name: string, col: Col, rows: readonly unknown[], loaded: boolean): readonly unknown[] {
-  const list = copyOf(rows);
+/**
+ * A draft's `ref_many` list: the loaded rows, or what the run wrote once it did (`Linked` makes the record of an id
+ * that is no loaded row). Each read is a fresh frozen list.
+ */
+function refList(parent: DraftBase, name: string, col: Col, rows: readonly unknown[], loaded: boolean, Linked: HandleClass): readonly unknown[] {
   const own = writtenOf(parent);
+  const list = copyOf(hasOwn(own, name) ? (own[name] as readonly unknown[]) : rows);
   const current = (): unknown[] => {
     if (hasOwn(own, name)) return own[name] as unknown[];
     if (!loaded) throw fail(CODE_READ, `${name} is changed by add/remove but not declared in uses`);
     return copyOf(rows);
   };
+  const rec = recorderOf(parent);
   const write = (next: unknown[]): void => {
-    put(own, name, next);
-    const rec = recorderOf(parent);
-    rec.update(recordId(parent), name, encode(next, col, name, rec));
+    // Recorded first, as in a field's setter.
+    rec.update(recordId(parent), name, encode(next, col, name, rec), true);
+    put(own, name, linkedRows(next, rows, Linked));
   };
-  const key = (v: unknown): string => StringOf(idOf(v, name));
+  /** One text per record: a created one's label (`new1`), else the id, which no label equals. */
+  const key = (v: unknown): string => {
+    const handle = createdHandle(v, rec);
+    if (handle !== undefined) return handle.tmp;
+    if (typeof v !== "object" || v === null) return StringOf(idOf(v, name));
+    const id = storedId(v);
+    if (id === undefined) throw fail(CODE_WRITE, `${name} was given an object; give a value, a record or an id`);
+    return StringOf(id);
+  };
   defineProperty(list, "add", {
     __proto__: null,
     value(row: unknown) {
@@ -1092,8 +1206,8 @@ function actionCtx(params: Params, rec: Recorder): Record<string, unknown> {
       if (typeof model !== "string") throw fail(CODE_WRITE, "ctx.create(model, values) takes a model id");
       return rec.create(model, values(input, undefined, `ctx.create(${model})`, rec));
     },
-    delete(row: { readonly id: bigint } | CreatedHandle) {
-      rec.remove(rec.model, row);
+    delete(first: unknown, second: unknown) {
+      rec.delete(first, second);
     },
     message(text: unknown) {
       if (typeof text !== "string") throw fail(CODE_WRITE, "ctx.message takes text");
@@ -1138,9 +1252,9 @@ export function action(
   if (batchForm) {
     const rows: Base[] = [];
     for (let i = 0; i < batch.length; i += 1) push(rows, new Draft(batch, i, rec));
-    run(freeze(rows), ctx);
+    nothing(run(freeze(rows), ctx), "batch");
   } else {
-    for (let i = 0; i < batch.length; i += 1) run(new Draft(batch, i, rec), ctx);
+    for (let i = 0; i < batch.length; i += 1) nothing(run(new Draft(batch, i, rec), ctx), "run");
   }
   return rec.result();
 }
@@ -1155,6 +1269,22 @@ export function suggest(get: (row: unknown) => unknown, shape: Shape, batch: Bat
 
 // ── Handles (ZN-M052 one hop away) ──
 
+/** What every handle is: a related record's id, also in a private field, so a handle is told from an object with an `id`. */
+class HandleBase {
+  declare readonly id: bigint;
+  readonly #id: bigint;
+  constructor(id: bigint) {
+    this.#id = id;
+    // Defined, never assigned: a setter on Object.prototype named `id` would take it.
+    defineProperty(this, "id", { __proto__: null, value: id, enumerable: true });
+    freeze(this);
+  }
+  static {
+    handleId = (v) => (#id in v ? v.#id : undefined);
+  }
+}
+harden(HandleBase);
+
 type HandleClass = new (id: bigint) => { readonly id: bigint };
 const handleClasses = new WeakMapOf<readonly string[], HandleClass>();
 
@@ -1166,11 +1296,12 @@ const handleClasses = new WeakMapOf<readonly string[], HandleClass>();
 function handleClass(absent: readonly string[]): HandleClass {
   const found = weakGet(handleClasses, absent);
   if (found !== undefined) return found;
-  const Handle = function (this: object, id: bigint) {
-    // Defined, never assigned: a setter on Object.prototype named `id` would take it.
-    defineProperty(this, "id", { __proto__: null, value: id, enumerable: true });
-    freeze(this);
-  } as unknown as HandleClass;
+  const Handle: HandleClass = class extends HandleBase {
+    // Written out, as in `rowClass`.
+    constructor(id: bigint) {
+      super(id);
+    }
+  };
   const proto = Handle.prototype as object;
   for (let i = 0; i < absent.length; i += 1) {
     const name = absent[i] ?? "";
@@ -1191,8 +1322,8 @@ function handleClass(absent: readonly string[]): HandleClass {
 /**
  * A draft's `children` or `ref_many` list its `uses` does not declare: anything but `add`, `remove` and
  * `set` (its length, its rows, iterating) throws ZN-M052, never an empty list a check would pass on.
- * `children` `add` and `remove` need no read; `ref_many` `add` and `remove` start from the current list,
- * so they throw unless `set` ran first (`refList`).
+ * `children` `add` needs no read, and `remove` takes only what the run added; `ref_many` `add` and `remove`
+ * start from the current list, so they throw unless `set` ran first (`refList`), from when the list reads too.
  */
 function unloaded(list: readonly unknown[], name: string): readonly unknown[] {
   // A handler without a prototype: every trap it leaves out would be read from Object.prototype.
@@ -1663,6 +1794,12 @@ const BLANK = /^\p{White_Space}*$/u;
  */
 export const MAX_OPEN_FILTER_DEPTH = 125;
 
+/**
+ * The most levels of lists and objects a json value an action writes nests (the value itself is level 1): what the
+ * same parse reads less the four levels around it, the write set's root, its `ops`, the op and its `values`.
+ */
+export const MAX_JSON_DEPTH = 123;
+
 /** The recorder of `record` when it is an action draft, read from its private field (a proxy or any other object has none). */
 function draftRecorder(record: unknown): Recorder | undefined {
   if (typeof record !== "object" || record === null) return undefined;
@@ -1682,6 +1819,8 @@ export interface ActionOptions {
   readonly sends?: readonly string[];
   /** The targets `ctx.open` may name (left out: `current`, decisions 4.5). */
   readonly targets?: readonly string[];
+  /** The fields it may set that are part of a unique key of its model (left out: none): their writes keep their order. */
+  readonly unique?: readonly string[];
 }
 
 /**
@@ -1695,16 +1834,18 @@ function optionList(options: ActionOptions | undefined, key: keyof ActionOptions
 /**
  * A copy of `value` (at `at`, for the error texts) when it is plain JSON data: null, a boolean, a finite number, a
  * string, an array or an object literal (its prototype `Array.prototype`, `Object.prototype` or `null`) with string
- * keys, all the way down; `bad` otherwise, and for a value that holds itself (`onPath`, the objects being walked).
+ * keys, all the way down; `bad` otherwise, for a record (a created one's handle is a plain object too), for a value
+ * that holds itself (`onPath`, the objects being walked) and for one nested deeper than `most`.
  * Walked by index with the captured built-ins, each property read once, so the copy is what was checked.
  */
-function plainJson(value: unknown, at: string, bad: (why: string) => never, onPath: Set<object>, depth: number): unknown {
+function plainJson(value: unknown, at: string, bad: (why: string) => never, onPath: Set<object>, depth: number, most: number): unknown {
   if (value === null || typeof value === "string" || typeof value === "boolean") return value;
   if (typeof value === "number") return isFinite(value) ? value : bad(`${at} is ${StringOf(value)}, which JSON cannot hold`);
   if (typeof value === "bigint") return bad(`${at} is a bigint, which JSON cannot hold: write an id as a number or as its decimal text`);
   if (typeof value !== "object") return bad(`${at} is ${typeof value === "undefined" ? "undefined" : `a ${typeof value}`}, not JSON data`);
   if (setHas(onPath, value)) return bad(`${at} holds itself`);
-  if (depth > MAX_OPEN_FILTER_DEPTH) return bad(`${at} nests a list or an object deeper than ${StringOf(MAX_OPEN_FILTER_DEPTH)} levels, past what the host reads`);
+  if (depth > most) return bad(`${at} nests a list or an object deeper than ${StringOf(most)} levels, past what the host reads`);
+  if (createdEntry(value) !== undefined || storedId(value) !== undefined) return bad(`${at} is a record, not JSON data: write its id as a number or as its decimal text`);
   if (getOwnPropertySymbols(value).length > 0) return bad(`${at} has a symbol key, not JSON data`);
   const prototype: unknown = getPrototypeOf(value);
   setAdd(onPath, value);
@@ -1713,7 +1854,7 @@ function plainJson(value: unknown, at: string, bad: (why: string) => never, onPa
     if (prototype !== arrayPrototype) return bad(`${at} is not a plain array`);
     const list: readonly unknown[] = value;
     const copy: unknown[] = [];
-    for (let i = 0; i < list.length; i += 1) push(copy, plainJson(list[i], `${at}/${StringOf(i)}`, bad, onPath, depth + 1));
+    for (let i = 0; i < list.length; i += 1) push(copy, plainJson(list[i], `${at}/${StringOf(i)}`, bad, onPath, depth + 1, most));
     out = copy;
   } else {
     if (prototype !== objectPrototype && prototype !== null) return bad(`${at} is not a plain object`);
@@ -1722,10 +1863,72 @@ function plainJson(value: unknown, at: string, bad: (why: string) => never, onPa
     for (let i = 0; i < given.length; i += 1) {
       const pair = given[i];
       const key = pair?.[0] ?? "";
-      put(copy, key, plainJson(pair?.[1], `${at}.${key}`, bad, onPath, depth + 1));
+      put(copy, key, plainJson(pair?.[1], `${at}.${key}`, bad, onPath, depth + 1, most));
     }
     out = copy;
   }
   setDelete(onPath, value);
   return out;
+}
+
+// ── What a value stands for, and what an action returns | #977, #980 ──
+
+/** The id of the stored record `v` is (a record of a batch or a handle), `undefined` for any other object. */
+function storedId(v: object): bigint | undefined {
+  return isRecord(v) ? recordId(v) : handleId(v);
+}
+
+/** Whether `row` is one of `rows`, a loaded `children` list: a parent's rows are one run of their nested batch. */
+function isRowOf(row: unknown, rows: readonly unknown[]): row is RecordBase {
+  if (rows.length === 0 || typeof row !== "object" || row === null || !isRecord(row)) return false;
+  const first = rows[0] as RecordBase;
+  const at = rowOf(row) - rowOf(first);
+  return frameOf(row) === frameOf(first) && at >= 0 && at < rows.length;
+}
+
+/** The target's fields the glue names on relation `col`, loaded or not: a record known by its id only has none of them. */
+function targetFields(col: Col | undefined): readonly string[] {
+  if (col === undefined) return NONE;
+  const out = copyOf(hasOwn(col, "a") ? (col.a ?? NONE) : NONE);
+  const loaded = hasOwn(col, "s") && col.s !== undefined ? keys(col.s) : NONE;
+  for (let i = 0; i < loaded.length; i += 1) push(out, loaded[i] ?? "");
+  return freeze(out);
+}
+
+/** `list` as a `ref_many` reads it back: an id as the loaded row of that id, else as a record known by it. */
+function linkedRows(list: readonly unknown[], rows: readonly unknown[], Linked: HandleClass): readonly unknown[] {
+  let byId: Map<bigint, unknown> | undefined;
+  const out: unknown[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const v = list[i];
+    const id = typeof v === "bigint" ? v : typeof v === "number" && isSafeInteger(v) ? BigIntOf(v) : typeof v === "string" && exec(DIGITS, v) !== null ? BigIntOf(v) : undefined;
+    if (id === undefined) {
+      push(out, v);
+      continue;
+    }
+    if (byId === undefined) {
+      byId = new MapOf<bigint, unknown>();
+      for (let j = 0; j < rows.length; j += 1) mapSet(byId, recordId(rows[j] as RecordBase), rows[j]);
+    }
+    push(out, mapGet(byId, id) ?? new Linked(id));
+  }
+  return out;
+}
+
+/** Refuses what an action's `form` returned: it writes through its records and `ctx`, so a result would be lost unseen. */
+function nothing(result: unknown, form: "run" | "batch"): void {
+  if (result !== undefined) throw fail(CODE_WRITE, `${form} returned a value: an action returns nothing, it writes through its records and ctx`);
+}
+
+/** The copy of json value `v` (at `at`) a write set holds, at `depth` levels in; anything JSON cannot hold is ZN-M055. */
+function jsonValue(v: unknown, at: string, onPath: Set<object>, depth: number): unknown {
+  return plainJson(v, at, (why) => { throw fail(CODE_WRITE, why); }, onPath, depth, MAX_JSON_DEPTH);
+}
+
+/** A model id as `model()` takes it. */
+const MODEL_ID = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*:[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/;
+
+/** `model` for an error text: repeated only when it has the shape of a model id, else it may be a record's own text. */
+function modelText(model: string): string {
+  return exec(MODEL_ID, model) !== null ? `a ${model}` : "of the model named";
 }

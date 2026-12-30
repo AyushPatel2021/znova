@@ -36,7 +36,7 @@ import { requireReportFiles, withTemplateFiles } from "./template-files.ts";
 import { withViews } from "./view-files.ts";
 import { closeViewParser, type ViewParseCaps } from "./view-parse.ts";
 import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
-import { currencyOf, glue, hasCurrencyCuts, visibleFields, withCurrencyDepends } from "./glue.ts";
+import { currencyOf, glue, hasCurrencyCuts, visibleFields, withCurrencyDepends, uniqueFields } from "./glue.ts";
 import { removeCopy } from "./copy.ts";
 import { holdsSdkCode, NOTICE_FILE, noticeText } from "./notice.ts";
 import { checkOutputs, type Output, writeOutputs } from "./outputs.ts";
@@ -328,7 +328,7 @@ function glueOf(dir: string, reported: SandboxResult, modulePath: readonly strin
   if (behaviour.entries.length === 0) return "";
   const template = readTemplate(reported.template);
   const depends = manifests(dir, template.depends, modulePath, given);
-  return glue(template.json, behaviour, visibleFields(template.json, depends), currencyOf([...depends, template.json]));
+  return glue(template.json, behaviour, visibleFields(template.json, depends), currencyOf([...depends, template.json]), uniqueFields([...depends, template.json]));
 }
 
 /**

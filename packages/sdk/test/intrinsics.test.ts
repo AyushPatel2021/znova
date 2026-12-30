@@ -37,13 +37,25 @@ function refused(name: string, code: string): void {
 
 test("without a patch, every glue path gives its result: the write set, the refusals, the columns", () => {
   const ws = ok("action: writes, read-your-writes, children, ref_many, create, message, mail") as { ops: { op: string; values?: Record<string, unknown> }[]; messages: string[] };
-  assert.deepEqual(ws.ops.map((o) => o.op), ["update", "delete", "create", "create", "send_mail", "send_mail", "update", "delete", "create", "create", "send_mail", "send_mail"]);
-  // Two writes to one record merge into one update; reads see the writes and the list changes.
-  assert.deepEqual(ws.ops[0]?.values, { note: "1.00:2:2:2:5", amount: "1.00", tags: [11, 99] });
-  assert.deepEqual(ws.ops[4], { op: "send_mail", mail: "crm:sent", record: 1, to: ["a@b.example"], cc: ["é@c.example"], bcc: ["z@d.example"], key: "k1", at: 5 });
+  assert.deepEqual(ws.ops.map((o) => o.op), ["update", "delete", "create", "update", "create", "send_mail", "send_mail", "update", "delete", "create", "update", "create", "send_mail", "send_mail"]);
+  // Writes to one record merge into one update, a field written again after another op into a new one; reads see
+  // the writes and the list changes.
+  assert.deepEqual(ws.ops[0]?.values, { note: "1.00:2", amount: "1.00" });
+  assert.deepEqual(ws.ops[3]?.values, { note: "1.00:2:2:2:5", tags: [11, 99] });
+  assert.deepEqual(ws.ops[5], { op: "send_mail", mail: "crm:sent", record: 1, to: ["a@b.example"], cc: ["é@c.example"], bcc: ["z@d.example"], key: "k1", at: 5 });
   assert.deepEqual(ws.messages, ["hi", "hi"]);
   assert.deepEqual((ok("action: a child added, then removed") as { ops: { values?: unknown }[] }).ops[3]?.values, { note: "3" });
   assert.deepEqual((ok("action: ref_many set") as { ops: { values?: unknown }[] }).ops[0]?.values, { tags: [3, 4] });
+  assert.deepEqual((ok("action: records told by what they are, deletes, a unique field") as { ops: unknown[] }).ops, [
+    { op: "update", model: "crm:item", id: "1", values: { note: "x" } },
+    { op: "create", model: "crm:tag", tmp: "new1", values: { item: 1, parent: 5, line: 20, data: { id: 3 }, list: [1, { id: 4 }] } },
+    { op: "update", model: "crm:item", id: "1", values: { amount: "7.00", tags: [10, 11, { tmp: "new1" }] } },
+    { op: "delete", model: "crm:line", id: "20" },
+    { op: "delete", model: "crm:line", id: "21" },
+    { op: "delete", model: "crm:item", id: "2" },
+  ]);
+  refused("action: a delete of a child row without its model (ZN-M055)", "ZN-M055");
+  refused("action: a value returned (ZN-M055)", "ZN-M055");
   assert.deepEqual((ok("action: a batch run") as { ops: { values?: unknown }[] }).ops[1]?.values, { note: "row 1 of 2" });
   refused("action: a field writes leaves out (ZN-M055)", "ZN-M055");
   refused("action: ref_many set takes an array (ZN-M055)", "ZN-M055");
@@ -126,6 +138,7 @@ test("each patch module code could make before a glue call changes no result", (
     "Number.isFinite",
     "Set.prototype.delete",
     "Object.prototype value targets",
+    "Object.prototype value unique",
     "Object.prototype setter model",
     "Object.prototype setter open",
   ]);

@@ -2199,3 +2199,129 @@ fn a_written_records_check_on_a_stored_value_costs_what_a_plain_one_does() -> Re
         Ok(())
     })?
 }
+
+// ── What an action writes, end to end through the bundle's records runtime | #977, #980 ──
+
+/// The action `write_orders` (`writeOrders`, `sales:manager`) on orders with the test relation
+/// `labels` to tags; the manager may make tags and contacts and delete lines.
+fn write_patch(sales: &mut Json) -> Result {
+    let order = sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
+        .ok_or("no sales:order")?;
+    order["fields"]
+        .as_array_mut()
+        .ok_or("no fields")?
+        .push(json!({
+            "name": "labels", "stable_id": 90, "label": "Labels", "help": "Tags of the order",
+            "type": { "kind": "ref_many", "target": "contacts:tag" },
+        }));
+    order["actions"]
+        .as_array_mut()
+        .ok_or("no actions")?
+        .push(json!({
+            "name": "write_orders", "label": "Write orders", "help": "Writes two orders and what they link",
+            "function": "writeOrders", "ai": "never", "records": "many", "roles": ["sales:manager"],
+            "reads": ["labels", "lines", "number"],
+        }));
+    sales["access"].as_array_mut().ok_or("no access")?.extend([
+        json!({ "model": "contacts:tag", "role": "sales:manager", "read": true, "create": true }),
+        json!({ "model": "contacts:contact", "role": "sales:manager", "read": true, "create": true }),
+        json!({ "model": "sales:order_line", "role": "sales:manager", "read": true, "delete": true }),
+    ]);
+    Ok(())
+}
+
+/// The bundle's ops apply in the order the action wrote them, and each names the record it was given:
+/// a tag made after the order's first change is linked, two orders trade their unique numbers through
+/// a third, a line deleted under its own model takes no order with it, and a new contact keeps a json
+/// value that has an `id` and its link to the new tag.
+#[test]
+fn an_actions_writes_reach_the_records_they_name_in_the_order_written() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &write_patch).await?;
+        let lines = [("Pen", "1", "2"), ("Ink", "1", "3")];
+        let first = s
+            .create(ACME, ALICE, "sales:order", &order("A1", RICH, &lines))
+            .await?;
+        let second = alice_order(&s, "A2").await?;
+        let (_, before) = s
+            .post(
+                ACME,
+                ALICE,
+                "sales:order_line",
+                "search",
+                &json!({ "filter": ["order", "=", first] }),
+            )
+            .await?;
+        assert_eq!(
+            before["records"].as_array().map(Vec::len),
+            Some(2),
+            "{before}"
+        );
+
+        let answer = act(&s, MIA, "write_orders", &json!({ "ids": [first, second] })).await?;
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+        let created = answer.1["created"].as_array().ok_or("created")?;
+        let made = |model: &str| {
+            created
+                .iter()
+                .find(|c| c["model"] == model)
+                .and_then(|c| c["id"].as_i64())
+                .ok_or("not created")
+        };
+        let (tag, contact) = (made("contacts:tag")?, made("contacts:contact")?);
+
+        let (status, a) = s.get(ACME, MIA, "sales:order", first).await?;
+        assert_eq!(status, StatusCode::OK, "{a}");
+        let a = &a["record"];
+        assert_eq!(
+            (&a["number"], &a["terms"]),
+            (&json!("A2"), &json!("Net 30"))
+        );
+        assert_eq!(ids_of(&a["labels"]), [tag], "{a}");
+        let (status, b) = s.get(ACME, MIA, "sales:order", second).await?;
+        assert_eq!(status, StatusCode::OK, "{b}");
+        let b = &b["record"];
+        assert_eq!(
+            (&b["number"], &b["terms"]),
+            (&json!("A1"), &json!("Labels: 1"))
+        );
+
+        let (_, after) = s
+            .post(ACME, ALICE, "sales:order_line", "search", &json!({}))
+            .await?;
+        let left: Vec<&Json> = after["records"]
+            .as_array()
+            .ok_or("no lines")?
+            .iter()
+            .map(|l| &l["description"])
+            .collect();
+        assert_eq!(left.len(), 2, "one line of each order: {after}");
+
+        let (status, c) = s.get(ACME, MIA, "contacts:contact", contact).await?;
+        assert_eq!(status, StatusCode::OK, "{c}");
+        let c = &c["record"];
+        assert_eq!(
+            (&c["extra"]["id"], &c["extra"]["name"]),
+            (&json!(5), &json!("Kept"))
+        );
+        let (mut deep, mut levels) = (&c["extra"]["deep"], 1);
+        while let Some(next) = deep.get(0) {
+            (deep, levels) = (next, levels + 1);
+        }
+        assert_eq!((deep, levels), (&json!({}), 122), "the whole json value");
+        assert_eq!(ids_of(&c["tags"]), [tag], "{c}");
+        Ok(())
+    })?
+}
+
+/// The ids of a `ref_many` value as the API answers it: ids, or records with their display.
+fn ids_of(value: &Json) -> Vec<i64> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_i64().or_else(|| v["id"].as_i64()))
+        .collect()
+}

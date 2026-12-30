@@ -227,6 +227,7 @@ test("a record opens under its own model: a batch record or a created one under 
   refused((_, ctx) => ctx.open({ record: kept }), NAME);
   // A record of this run's batch is of the action's model; naming another is refused, naming it is the same.
   refused((os, ctx) => ctx.open({ model: "t:invoice", record: os[0] }), /a record of the batch is a t:order, not a t:invoice/);
+  refused((os, ctx) => ctx.open({ model: "SO-0001", record: os[0] }), /a record of the batch is a t:order, not of the model named$/);
   assert.deepEqual(run((os, ctx) => ctx.open({ model: "t:order", record: os[0] })), { ops: [], open: { model: "t:order", id: 4 } });
   // An id opens under the model named, else the action's.
   assert.deepEqual(run((_, ctx) => ctx.open({ model: "t:contact", record: 8n })), { ops: [], open: { model: "t:contact", id: 8 } });

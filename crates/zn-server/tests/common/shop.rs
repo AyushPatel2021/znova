@@ -65,6 +65,10 @@
 //! - `openSet`, which returns the write set its `set` argument holds as JSON text whole (its `open`
 //!   too), for the actions `tests/actions.rs` adds, and the schedule `open_page` (`openPage`, no
 //!   model), whose set opens a screen though a run has none (`tests/role_runs.rs`, #919).
+//! - `writeOrders`, an action of the bundle's own records runtime over two orders with the test
+//!   relation `labels` (`tests/actions.rs` adds it, #977): the first order links a tag made after its
+//!   first change, the two trade their numbers, the first loses its first line, and a contact is made
+//!   whose json value has an `id`, nests as deep as one may (123 levels) and changes after the call.
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -285,6 +289,27 @@ export function openSet(batch, params) {
 export function openPage() {
   return { ops: [], open: { model: "sales:order" } };
 }
+const __writeS = __znRecords.frozenJson("[{\"number\":{\"k\":\"string\"},\"lines\":{\"k\":\"children\"},\"labels\":{\"k\":\"ref_many\"}},{\"number\":{\"k\":\"string\",\"w\":true},\"terms\":{\"k\":\"text\",\"w\":true},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"labels\":{\"k\":\"ref_many\",\"w\":true,\"t\":\"contacts:tag\"}},{\"unique\":[\"number\"]}]");
+export function writeOrders(batch, params) {
+  return __znRecords.action((orders, ctx) => {
+    const [first, second] = orders;
+    const { number } = first;
+    const other = second.number;
+    first.terms = "Net 30";
+    const label = ctx.create("contacts:tag", { name: "Made" });
+    first.labels.add(label);
+    first.number = "Between";
+    second.number = number;
+    first.number = other;
+    second.terms = `Labels: ${first.labels.length}`;
+    ctx.delete("sales:order_line", first.lines[0]);
+    let deep = {};
+    for (let i = 2; i < 123; i += 1) deep = [deep];
+    const extra = { id: 5, name: "Kept", deep };
+    ctx.create("contacts:contact", { name: "Made", extra, tags: [label] });
+    extra.name = "Changed since";
+  }, true, "sales:order", __writeS[0], __writeS[1], batch, params, __writeS[2]);
+}
 "#;
 
 fn example(module: &str) -> Result<Json> {
@@ -370,6 +395,7 @@ fn manifests_patched(patch: Patch<'_>) -> Result<(Vec<Manifest>, String)> {
         json!("runRange"),
         json!("openSet"),
         json!("openPage"),
+        json!("writeOrders"),
     ]);
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     test_access(&mut sales)?;
