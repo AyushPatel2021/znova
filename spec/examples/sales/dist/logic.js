@@ -1618,7 +1618,14 @@ function draftClass(reads       , fields       )             {
       get(               ) {
         const own = writtenOf(this);
 
-        if (hasOwn(own, name)) return col.k === "json" ? jsonValue(own[name], name, new SetOf        (), 1) : own[name];
+        if (hasOwn(own, name)) {
+          if (col.k === "json") return jsonValue(own[name], name, new SetOf        (), 1);
+          if (col.k !== "ref") return own[name];
+
+          const record = readRef(own[name], loaded, base === undefined ? null : reflectApply(base, this, []));
+          put(own, name, record);
+          return record;
+        }
         if (base === undefined) throw fail(CODE_READ, `${name} is read but not declared in uses`);
         return reflectApply(base, this, []);
       },
@@ -1628,9 +1635,7 @@ function draftClass(reads       , fields       )             {
         const json = encode(value, col, name, rec);
 
         rec.update(recordId(this), name, json, col.k === "ref");
-
-        const before = col.k === "ref" && base !== undefined ? reflectApply(base, this, []) : null;
-        put(writtenOf(this), name, readBack(value, json, col.k, loaded, before));
+        put(writtenOf(this), name, col.k === "json" ? json : value);
       },
     });
   }
@@ -1705,7 +1710,7 @@ function childList(parent           , name        , col     , rows              
         const field = shape[i];
         const at = field?.[0] ?? "";
         if (at === inverse) put(own, at, parent);
-        else if (hasOwn(raw, at)) put(own, at, readBack(raw[at], given[at], field?.[1].k, field?.[1], null));
+        else if (hasOwn(raw, at)) put(own, at, readBack(raw[at], given[at], field?.[1]));
       }
       push(changes.added, createdRow({ run: rec.run, handle: created }, loaded, own));
       return created;
@@ -2543,13 +2548,10 @@ function idScalar(v         , name        )         {
 }
 
 
-
-
-
-function readBack(v         , json         , k                      , loaded                 , before         )          {
-  if (k === "json") return json;
-  if (k === "ref") return readRef(v, loaded, before);
-  if (k === "ref_many" && isArray(v)) return freeze(linkedRows(v, NONE, loaded));
+function readBack(v         , json         , loaded                 )          {
+  if (loaded?.k === "json") return json;
+  if (loaded?.k === "ref") return readRef(v, loaded, null);
+  if (loaded?.k === "ref_many" && isArray(v)) return freeze(linkedRows(v, NONE, loaded));
   return v;
 }
 
@@ -2628,6 +2630,8 @@ function createdClass(loaded                 )               {
     for (let i = 0; i < shape.length; i += 1) {
       const name = shape[i]?.[0] ?? "";
       const json = shape[i]?.[1].k === "json";
+
+      if (hasOwn(proto, name)) continue;
       defineProperty(proto, name, {
         __proto__: null,
         get(                 ) {
@@ -2673,6 +2677,7 @@ const OBJECT_MEMBERS                      = setOf(getOwnPropertyNames(objectProt
 
 
 function refuse(proto        , name        , why                          )       {
+  if (hasOwn(proto, name)) return;
   defineProperty(proto, name, {
     __proto__: null,
     get() {

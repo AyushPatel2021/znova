@@ -1050,7 +1050,14 @@ function draftClass(reads: Shape, fields: Shape): DraftClass {
       get(this: DraftBase) {
         const own = writtenOf(this);
         // Json reads as a fresh copy, as a loaded value does: changing it changes nothing until it is assigned.
-        if (hasOwn(own, name)) return col.k === "json" ? jsonValue(own[name], name, new SetOf<object>(), 1) : own[name];
+        if (hasOwn(own, name)) {
+          if (col.k === "json") return jsonValue(own[name], name, new SetOf<object>(), 1);
+          if (col.k !== "ref") return own[name];
+          // A reference reads as a record, whatever form it was given in: made on the first read, then the same one.
+          const record = readRef(own[name], loaded, base === undefined ? null : reflectApply(base, this, []));
+          put(own, name, record);
+          return record;
+        }
         if (base === undefined) throw fail(CODE_READ, `${name} is read but not declared in uses`);
         return reflectApply(base, this, []);
       },
@@ -1060,9 +1067,7 @@ function draftClass(reads: Shape, fields: Shape): DraftClass {
         const json = encode(value, col, name, rec);
         // Recorded first: a change that is refused is not read back.
         rec.update(recordId(this), name, json, col.k === "ref");
-        // A reference reads as a record from then on, whatever form it was given in.
-        const before = col.k === "ref" && base !== undefined ? reflectApply(base, this, []) : null;
-        put(writtenOf(this), name, readBack(value, json, col.k, loaded, before));
+        put(writtenOf(this), name, col.k === "json" ? json : value);
       },
     });
   }
@@ -1137,7 +1142,7 @@ function childList(parent: DraftBase, name: string, col: Col, rows: readonly unk
         const field = shape[i];
         const at = field?.[0] ?? "";
         if (at === inverse) put(own, at, parent);
-        else if (hasOwn(raw, at)) put(own, at, readBack(raw[at], given[at], field?.[1].k, field?.[1], null));
+        else if (hasOwn(raw, at)) put(own, at, readBack(raw[at], given[at], field?.[1]));
       }
       push(changes.added, createdRow({ run: rec.run, handle: created }, loaded, own));
       return created;
@@ -1974,14 +1979,11 @@ function idScalar(v: unknown, name: string): bigint {
   throw fail(CODE_WRITE, `${name} was given a ${typeof v === "string" ? "text" : typeof v} that is not an id: give a record or an id (a shipped key is no id)`);
 }
 
-/**
- * What a field reads after it was given `v` (`json`: as the write set holds it), of kind `k`; `loaded` is the field
- * as `uses` declares it, if it does, and `before` the record a `ref` was loaded with.
- */
-function readBack(v: unknown, json: unknown, k: Col["k"] | undefined, loaded: Col | undefined, before: unknown): unknown {
-  if (k === "json") return json;
-  if (k === "ref") return readRef(v, loaded, before);
-  if (k === "ref_many" && isArray(v)) return freeze(linkedRows(v, NONE, loaded));
+/** What field `loaded` of an added row reads after it was given `v` (`json`: as the write set holds it). */
+function readBack(v: unknown, json: unknown, loaded: Col | undefined): unknown {
+  if (loaded?.k === "json") return json;
+  if (loaded?.k === "ref") return readRef(v, loaded, null);
+  if (loaded?.k === "ref_many" && isArray(v)) return freeze(linkedRows(v, NONE, loaded));
   return v;
 }
 
@@ -2060,6 +2062,8 @@ function createdClass(loaded: Col | undefined): CreatedClass {
     for (let i = 0; i < shape.length; i += 1) {
       const name = shape[i]?.[0] ?? "";
       const json = shape[i]?.[1].k === "json";
+      // A system column is the save's, declared or not: refused above.
+      if (hasOwn(proto, name)) continue;
       defineProperty(proto, name, {
         __proto__: null,
         get(this: CreatedBase) {
@@ -2103,8 +2107,9 @@ function linkedClass(loaded: Col | undefined): HandleClass {
 /** The members of every object, listed as the library loads: a name put on `Object.prototype` later is none. */
 const OBJECT_MEMBERS: ReadonlySet<string> = setOf(getOwnPropertyNames(objectPrototype));
 
-/** Defines `name` on `proto` as a getter that throws ZN-M052 with `why`. */
+/** Defines `name` on `proto` as a getter that throws ZN-M052 with `why`, once: a declared system column is named twice. */
 function refuse(proto: object, name: string, why: (name: string) => string): void {
+  if (hasOwn(proto, name)) return;
   defineProperty(proto, name, {
     __proto__: null,
     get() {

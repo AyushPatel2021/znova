@@ -136,6 +136,22 @@ test("a value given to a new row reads as its field does: an id as a record, jso
   });
 });
 
+test("a system column uses declares through a relation is refused on a new or linked record as any other value", () => {
+  const stamped = { created_at: { k: "datetime" } };
+  const reads = { customer: { k: "ref", s: stamped }, lines: { k: "children", s: stamped } } as unknown as records.Shape;
+  const rows = { length: 1, cols: { id: BigInt64Array.from([1n]), customer: nested([0, 0], [], { created_at: Float64Array.from([]) }), lines: nested([0, 0], [], { created_at: Float64Array.from([]) }) }, valid: {} } as unknown as Batch;
+  let ran = false;
+  records.action((o) => {
+    const a = o as Order;
+    a.lines.add({});
+    a.customer = 9n;
+    assert.throws(() => a.lines[0]?.["created_at"], /ZN-M052: created_at of a record this run creates/);
+    assert.throws(() => (a.customer as Rel)["created_at"], /ZN-M052: created_at is read of a record this run linked/);
+    ran = true;
+  }, false, "t:order", reads, FIELDS, rows, PARAMS);
+  assert.ok(ran);
+});
+
 // ── Written references ──
 
 test("a written ref reads as a record: the loaded one of that id, the one given, or one known by its id only", () => {
@@ -147,6 +163,7 @@ test("a written ref reads as a record: the loaded one of that id, the one given,
     assert.equal(a.customer, loaded, "the id it was loaded with is the loaded record");
     a.set({ customer: "9" });
     assert.equal((a.customer as Rel).id, 9n);
+    assert.equal(a.customer, a.customer, "one object per write");
     for (const name of ["name", "phone", "version"]) assert.throws(() => (a.customer as Rel)[name], new RegExp(`ZN-M052: ${name} is read of a record this run linked by its id`));
     a.customer = ctx.create("t:contact", { name: "C" });
     for (const name of ["id", "name", "version"]) assert.throws(() => (a.customer as Rel)[name], new RegExp(`ZN-M052: ${name} of a record this run creates is not known`));
