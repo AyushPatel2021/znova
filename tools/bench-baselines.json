@@ -14,6 +14,16 @@
     "ir": 6916.4,
     "iterations": 10000
   },
+  "zn-logic/plan_build": {
+    "blocks": 144116.0,
+    "ir": 103699566.3,
+    "iterations": 3
+  },
+  "zn-logic/watch_reach": {
+    "blocks": 3.33,
+    "ir": 2560.8,
+    "iterations": 3000
+  },
   "zn-obs/render": {
     "blocks": 29.0,
     "ir": 1489925.4,

@@ -110,6 +110,9 @@ struct Inner {
     bulk_pace: OnceLock<zn_jobs::Pace>,
     /// What the delete jobs did, for the metrics.
     cascade_jobs: crate::cascade::job::Counters,
+    /// The process's one outbound HTTP client ([`AppState::set_egress`], built from `ZN_EGRESS_*`
+    /// at start); none until set.
+    egress: OnceLock<zn_egress::Egress>,
 }
 
 impl AppState {
@@ -186,6 +189,7 @@ impl AppState {
                 cascade_schema: OnceLock::new(),
                 bulk_pace: OnceLock::new(),
                 cascade_jobs: crate::cascade::job::Counters::default(),
+                egress: OnceLock::new(),
             }),
         }
     }
@@ -813,5 +817,25 @@ impl AppState {
             .inner
             .cascade_revivals
             .get_or_init(|| zn_sql::cascade::REVIVALS)
+    }
+}
+
+// ── the outbound HTTP client | #943 ──
+
+impl AppState {
+    /// Sets the process's one outbound HTTP client (built from `ZN_EGRESS_*`; docs/decisions.md 7.2
+    /// "Shared bounds"); call it before the first request. Only the first call counts: every
+    /// caller shares one client's budgets, failed-name cache and breakers.
+    pub fn set_egress(&self, egress: zn_egress::Egress) {
+        if self.inner.egress.set(egress).is_err() {
+            tracing::warn!("the egress client was already set; the later one is ignored");
+        }
+    }
+
+    /// The outbound HTTP client, once the start set it (a state a test or a CLI command built
+    /// without serving has none).
+    #[must_use]
+    pub fn egress(&self) -> Option<&zn_egress::Egress> {
+        self.inner.egress.get()
     }
 }

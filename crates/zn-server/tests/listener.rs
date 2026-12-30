@@ -727,6 +727,8 @@ impl Drop for Scratch {
     }
 }
 
+/// A real start applies its listener settings, and its egress client (#943) is set from
+/// `ZN_EGRESS_*` before the first request is served: a served request's scrape carries its series.
 #[test]
 fn the_start_applies_the_listener_settings() -> Result {
     zn_sql::block_on(async {
@@ -770,6 +772,7 @@ fn the_start_applies_the_listener_settings() -> Result {
             ("ZN_MAX_CONNECTIONS", "6".to_owned()),
             ("ZN_METRICS_MAX_CONNECTIONS", "3".to_owned()),
             ("ZN_IN_FLIGHT_PER_TENANT", "2".to_owned()),
+            ("ZN_EGRESS_REQUESTS", "100".to_owned()),
         ]
         .into_iter()
         .collect();
@@ -796,6 +799,16 @@ fn the_start_applies_the_listener_settings() -> Result {
             let mut slow = connect(&egress, api).await?;
             slow.write_all(b"GET /health/live HTTP/1.1\r\n").await?;
             let silent = closed_silently(&mut slow).await?;
+            // A request the API listener serves, before the scrape.
+            let mut live = connect(&egress, api).await?;
+            let served = exchange(
+                &mut live,
+                b"GET /health/live HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            .await?;
+            if !served.starts_with("HTTP/1.1 200") {
+                return Err(format!("the live probe was not served: {served}").into());
+            }
             let mut scrape = connect(&egress, operator).await?;
             let text = exchange(
                 &mut scrape,
@@ -816,6 +829,9 @@ fn the_start_applies_the_listener_settings() -> Result {
             "zn_http_connection_slots{listener=\"operator\"} 3",
             "zn_http_connections_total{listener=\"api\",event=\"header_timeout\"} 1",
             "zn_fair_permits{pool=\"requests_in_flight\"} 6",
+            // The server's egress client, from `ZN_EGRESS_REQUESTS`.
+            "zn_fair_permits{pool=\"egress_requests\"} 100",
+            "zn_egress_breakers{state=\"open\"} 0",
         ] {
             assert!(text.contains(series), "{series} in {text}");
         }
