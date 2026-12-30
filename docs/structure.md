@@ -2434,7 +2434,10 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   rendered by zn-sql and explained as the application role, has the column in its index condition, and the catalog
   marks each comparison leakproof. `OPEN` lists the types still to fix with their issue (`numeric`), `NEVER` the ones
   no index is planned for with the reason (`jsonb`, `int4[]`); an entry whose type reaches the index fails as stale.
-  A new column type, operator, condition or value kind does not compile there until it is placed.
+  A new column type, operator, condition or value kind does not compile there until it is placed. A column type gets a
+  row in `samples` (its rows as SQL, and two values when a query value binds to it); when its comparisons are not
+  leakproof it also gets an entry in `OPEN`, with an issue, or in `NEVER`, with the reason. An operator gets a row in
+  `ops` and its arm in `want`, a condition its arm in `want` and its case in `cases`, a value kind its arm in `column_of`.
 - Rule 20 (CI): the `perf` job runs every bench binary (`[[bench]] harness = false`, iterations as its
   argument: the count its crate declares under `[package.metadata.zn-bench.iterations]`, a positive integer,
   else the baseline's, else 10,000; a declared count and a baseline that disagree fail `check` before anything
