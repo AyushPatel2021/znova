@@ -1461,3 +1461,67 @@ fn a_keyed_action_replays_the_same_open() -> Result {
         Ok(())
     })?
 }
+
+/// The log lines of this test binary, captured once (the canary test below).
+fn open_logs() -> &'static (zn_obs::queue::Memory, Option<zn_server::logging::Logs>) {
+    static LOGS: std::sync::OnceLock<(zn_obs::queue::Memory, Option<zn_server::logging::Logs>)> =
+        std::sync::OnceLock::new();
+    LOGS.get_or_init(|| {
+        let memory = zn_obs::queue::Memory::default();
+        let started = zn_server::logging::start(
+            Some("info"),
+            tracing::Level::INFO,
+            zn_server::logging::Format::Json,
+            1 << 16,
+            64 << 20,
+            Box::new(memory.clone()),
+        );
+        assert!(started.is_ok(), "{started:?}");
+        (memory, started.ok())
+    })
+}
+
+/// A value in a refused `open`'s filter never reaches the answer or a log line (CLAUDE.md rule 19):
+/// the refusal names the filter's codes and pointers only. The happy path is asserted too: the
+/// refusal was logged, so the capture saw the line the canary would be in.
+#[test]
+fn a_refused_open_filter_value_reaches_no_answer_and_no_log() -> Result {
+    open_logs();
+    zn_sql::block_on(async {
+        let s = open_shop().await?;
+        let canary = format!("canary-{}-open", s.acme.0 * 7919 + 104_729);
+        for filter in [
+            json!(["no_such_field", "=", canary]),
+            json!({ "and": [["number", "like", canary], ["state", "in", [canary]]], "x": canary }),
+        ] {
+            let set = json!({ "ops": [], "open": { "filter": filter } });
+            let answer = open_with(&s, "open_set", &set).await?;
+            assert_eq!(
+                (err(&answer).0, err(&answer).1),
+                (StatusCode::INTERNAL_SERVER_ERROR, "ZN-H423"),
+                "{}",
+                answer.1
+            );
+            let message = answer.1["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("ZN-L632") && message.contains("ZN-F2"),
+                "{message}"
+            );
+            assert!(!answer.1.to_string().contains(&canary), "{}", answer.1);
+        }
+        let (memory, logs) = open_logs();
+        if let Some(l) = logs {
+            assert!(
+                l.flush(std::time::Duration::from_secs(5)),
+                "the log queue did not drain"
+            );
+        }
+        let text = memory.text();
+        assert!(
+            text.contains("module logic failed") && text.contains("ZN-L632"),
+            "the refusal was not logged"
+        );
+        assert!(!text.contains(&canary), "a filter value reached a log line");
+        Ok(())
+    })?
+}

@@ -1931,7 +1931,11 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   only, never a value. Any view the model offers (a written one the module sees, or a generated one) may
   open, of any kind, for a record or a filter: the client picks how it shows it. The answer's `open` holds
   `model` always (the action's model when the set names none), the id a `{ tmp }` label made, and the other
-  keys as given. Reason: the client must
+  keys as given. zn-runtime's `Open` is a struct of optional keys, not an enum of record or list (lead,
+  2026-12-30): the reader then takes an id and a filter together, so the host refuses that pair as an
+  `open` that does not resolve (`ZN-L632`, like every other naming fault) instead of the reader refusing it
+  as a shape breach (`ZN-L604`); `ZN-L604` stays for a value of the wrong JSON type or an unknown key.
+  Reason: the client must
   never guess where a screen goes, and a declared set lets the answer choose by result without the client
   trusting it beyond what the module wrote at build time.
 
