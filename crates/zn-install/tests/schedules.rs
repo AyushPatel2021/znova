@@ -249,7 +249,7 @@ async fn a_release_waits_for_the_tick_that_still_saw_the_hold() -> common::Resul
     let (released, ticked) = tokio::join!(release, behind_it);
     ticked?;
     released?;
-    assert!(zn_install::held(t.db(), &[T1]).await?.is_empty());
+    assert_eq!(zn_install::held(t.db(), &[T1]).await?, []);
     assert_eq!(tidy(t.db()).await?, (true, true), "the release woke it");
     Ok(())
 }
