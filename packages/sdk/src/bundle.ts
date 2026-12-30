@@ -23,6 +23,7 @@ import process from "node:process";
 
 import { CODES, DefinitionError } from "./errors.ts";
 import { HARDENER, hardenerPrelude, isModuleLibrary, loadLibrary, prelude } from "./libraries.ts";
+import { SDK_CODE_COMMENT } from "./notice.ts";
 import { BUNDLED } from "./runtime.ts";
 import type { LogicFileJson } from "./manifest.ts";
 import { findLoads, type Reexport } from "./scan.ts";
@@ -230,8 +231,9 @@ export function bundleLogic(dir: string, disabled: ReadonlySet<string> = new Set
   if (formulas && !wanted.some(([specifier]) => specifier === DECIMAL)) wanted.push([DECIMAL, []]);
   wanted.sort(([a], [b]) => (a < b ? -1 : 1));
   const sdk = [...new Set([...parsed.values()].flatMap((p) => p.sdk))].sort();
+  // The licence comment opens the same line, so a bundle holding SDK code says so and no line moves (notice.ts).
   // Once, before every library: each hardens what it returns, the runtime and records what they make.
-  if (wanted.length > 0 || sdk.length > 0 || glueText !== "") add(HARDENER, hardenerPrelude(stripQuietly));
+  if (wanted.length > 0 || sdk.length > 0 || glueText !== "") add(HARDENER, `${SDK_CODE_COMMENT}${hardenerPrelude(stripQuietly)}`);
   for (const [specifier, used] of wanted) {
     const library = loadLibrary(specifier, stripQuietly);
     for (const [file, name] of used) {

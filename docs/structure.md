@@ -669,7 +669,8 @@ znova/
                                   checks (caller.ts, decisions 2.2), field
                                   chains (chain.ts), conditions, formulas, roles, the filter AST, logic
                                   bundle and generated glue (`zn-build`, bundle.ts, glue.ts; its outputs
-                                  written whole into real folders only, outputs.ts), the records
+                                  written whole into real folders only, outputs.ts; the licence notice of
+                                  the SDK code in a bundle, notice.ts), the records
                                   runtime (records.ts, also `ctx.after.mail` and the `send_mail` op),
                                   mail definitions (mail.ts, the `mail/` layout in mail-files.ts),
                                   reports (report.ts), volume generators (decisions 7.26: `generator` and
@@ -851,7 +852,8 @@ modules/<name>/
                             sources.json when a declaration has a source position: each manifest
                             JSON pointer to its module file, line and column (spec/sources.schema.json),
                             outside the manifest, never part of its identity (decisions 4 "Source
-                            positions")
+                            positions"); NOTICE when logic.js holds SDK code: the SDK's licence
+                            notice, for that code only (decisions 9)
 ```
 
 **Shipped data** (`data/`, and `demo/` in the same format; agreed with the install executor,
@@ -1242,8 +1244,8 @@ package of `@vue/compiler-dom`'s resolved closure, by manifest hash and real pat
 manifests and lockfiles of the modules it reads) and whose files are what that build wrote is reused and printed as `unchanged`
 (`packages/sdk/src/stamp.ts`, decisions 4 "Build cache and parallel sandboxes"); the record of the last
 build lives in `ZN_BUILD_CACHE` (default `$XDG_CACHE_HOME/znova/zn-build`, else
-`~/.cache/znova/zn-build`; `off` for none; a stamp folder per format, `v3/` since the stamp covers
-`dist/sources.json` (`v2/` covered `dist/generators.json`), which also holds the data check's last clean check per set of folders
+`~/.cache/znova/zn-build`; `off` for none; a stamp folder per format, `v4/` since the stamp covers
+`dist/NOTICE` (`v3/` covered `dist/sources.json`, `v2/` `dist/generators.json`), which also holds the data check's last clean check per set of folders
 (`data-<hash>.json`, #779), and `compile/`, Node's compile cache of the SDK sources, a folder per checkout that
 the sandbox only reads, pruned after 30 idle days: decisions 4
 "The compile cache"), never in the
@@ -1280,7 +1282,7 @@ records harden every definition, class and value they hand to module code), the 
 generates from what the definitions declared (`glue.ts`, typed by the dependencies' built manifests;
 the sandbox evaluates a stand-in with the same names), the bundle evaluated once to read its exports.
 The build prints every file it wrote (`wrote dist/manifest.json,
-dist/logic.js, dist/sources.json, schema.lock.json`) and fails when a named logic function is not exported (`ZN-M039`).
+dist/logic.js, dist/sources.json, dist/NOTICE, schema.lock.json`) and fails when a named logic function is not exported (`ZN-M039`).
 Then it checks the shipped records of every folder of the run (`data/`, `demo/`; section 3 "Shipped data")
 against the manifests without a database (`packages/sdk/src/data-check.ts`, decisions 5 "Shipped data"), and
 any finding fails it with one `zn-build: <file>: <problem>` line each: every file read without following a
@@ -2527,8 +2529,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   repository variables (`GIT_DIR`, `GIT_INDEX_FILE` and kin, check_repo's `GIT_REPO_VARS`, which its self-test
   holds equal to the hook's list): in a worktree git exports them to hooks, and a self-test's temporary
   repositories once committed over a branch and set `core.bare` in the shared config. When a file under
-  `packages/sdk/src/`, `modules/`, `spec/examples/` or `spec/upgrade/` is staged it also rebuilds every set of
-  dists (modules, examples, the upgrade fixture's versions 1 to 3) with `zn-build --frozen` (the .nvmrc Node, loading nvm when PATH has another; about 2 s) and fails when a dist file
+  `packages/sdk/src/` (or `packages/sdk/NOTICE`), `modules/`, `spec/examples/` or `spec/upgrade/` is staged it also
+  rebuilds every set of dists (modules, examples, the upgrade fixture's versions 1 to 3) with `zn-build --frozen` (the .nvmrc Node, loading nvm when PATH has another; about 2 s) and fails when a dist file
   changed, went missing or is new but is not staged: the SDK glue is copied into every bundle and `--frozen` only
   freezes `schema.lock.json` (RO6). It assumes sources are staged as they are on disk. The fixture's version
   folders are listed first (`fixture_versions`): a folder that is gone, cannot be listed or holds no version fails

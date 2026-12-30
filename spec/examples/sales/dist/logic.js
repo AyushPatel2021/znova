@@ -1,4 +1,4 @@
-const __znHardener = (() => {
+/* Contains code from @znova/sdk, Apache-2.0, see NOTICE */ const __znHardener = (() => {
 
 
 

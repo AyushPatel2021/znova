@@ -227,6 +227,8 @@ targets (the glue's one options object), refusing a second call, an undeclared t
 record whose model it cannot tell, or a filter that is not JSON data (`ZN-L633`, 422); the sales example's
 `duplicate` opens its copy, end to end in `tests/actions.rs`. Next: PR 3 (the `action-button` `target`,
 `ZN-E566`) and typed run-time filters (#961).
+The SDK's licence notice in built modules (owner, 2026-12-30; decisions 9): a bundle holding SDK code opens with a
+one-line comment and `zn-build` writes `dist/NOTICE` from `packages/sdk/NOTICE`; base 0.6.4, the sales example 0.2.6.
 The server's outbound client (EG1, #943; decisions 7.2 "Shared bounds"): the start builds one `zn_egress::Egress`
 from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; out of range `ZN-H430` with `ZN-G819`,
 root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).

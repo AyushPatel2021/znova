@@ -97,14 +97,14 @@ if [ -n "$typed" ] || [ -n "$linted" ]; then
   (cd "$root" && pnpm --silent lint) || { echo "pre-commit: 'pnpm lint' failed (node_modules installed?)" >&2; exit 1; }
 fi
 # Built dists stay committed (routine RO6; the lesson repeated on 2026-12-20): the SDK glue, even a comment in it, is
-# copied into every bundle, and `--frozen` only freezes schema.lock.json, so a change under packages/sdk/src/,
-# modules/, spec/examples/ or spec/upgrade/ rebuilds every set of dists here and fails when one changed but is not
-# staged (the upgrade gate's fixture is one module in several versions, so it builds one version folder at a time, in
+# copied into every bundle, and `--frozen` only freezes schema.lock.json, so a change of packages/sdk/NOTICE
+# (copied into dist/NOTICE) or under packages/sdk/src/, modules/, spec/examples/ or spec/upgrade/ rebuilds every set
+# of dists here and fails when one changed but is not staged (the upgrade gate's fixture is one module in several versions, so it builds one version folder at a time, in
 # numeric order). CI's
 # `git status` check is the backstop. The build needs the .nvmrc Node.
 # The build reads the working tree and the check compares it with the index, so the gate assumes the sources are
 # staged as they are on disk (a partial `git add -p` of a source can pass or fail wrongly). Deletions count too.
-built="$(matched "the staged paths for the frozen build" -E '^(packages/sdk/src/|modules/|spec/examples/|spec/upgrade/)' <<<"$names")" || exit 1
+built="$(matched "the staged paths for the frozen build" -E '^(packages/sdk/src/|packages/sdk/NOTICE$|modules/|spec/examples/|spec/upgrade/)' <<<"$names")" || exit 1
 if [ -n "$built" ]; then
   use_pinned_node
   versions="$(fixture_versions "$root/spec/upgrade/fixture")" || exit 1
