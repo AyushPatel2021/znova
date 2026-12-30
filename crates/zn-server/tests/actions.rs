@@ -1690,27 +1690,23 @@ type Case = (
 
 // ── The SDK's `ctx.open` end to end: an action's answer opens what it made | #919 ──
 
-/// The sales example's numbering and readable companies: `duplicate` leaves the copy's number to its
-/// sequence, and reads and copies the order's company, so a salesperson runs it only once they read
-/// companies (an action with a path the caller cannot read is not found, `ZN-H424`).
-fn duplicate_patch(sales: &mut Json) -> Result {
-    common::shop::numbered_number(sales)?;
-    common::shop::companies_readable(sales)
-}
-
 /// The sales example's `duplicate` (targets `current` and `new`) copies Alice's order with its line,
 /// and its answer opens the copy: the bundle's `ctx.open({ record: copy })` writes the copy's label,
 /// and the host answers the id its create made, under the action's model and no target (`current`).
+/// Salespeople read companies here: `duplicate` reads and copies the order's company, and an action
+/// with a path the caller cannot read is not found (`ZN-H424`).
 #[test]
 fn the_duplicate_action_opens_the_copy_it_made() -> Result {
     zn_sql::block_on(async {
-        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &duplicate_patch).await?;
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &common::shop::companies_readable)
+            .await?;
         let original = s
             .create(
                 ACME,
                 ALICE,
                 "sales:order",
-                &json!({ "customer": RICH, "currency": CURRENCY, "salesperson": 1, "terms": "Net 30",
+                &json!({ "number": "D1", "customer": RICH, "currency": CURRENCY, "salesperson": 1,
+                         "terms": "Net 30",
                          "lines": [{ "description": "Pen", "quantity": "2", "price": "1.50" }] }),
             )
             .await?;
@@ -1734,6 +1730,30 @@ fn the_duplicate_action_opens_the_copy_it_made() -> Result {
                 &read["record"]["customer"]
             ),
             (&json!("draft"), &json!("Net 30"), &json!(RICH))
+        );
+        let line = created[1]["id"].as_i64().ok_or("line id")?;
+        assert_eq!(
+            created[1]["model"],
+            json!("sales:order_line"),
+            "{}",
+            answer.1
+        );
+        let (status, read) = s.get(ACME, ALICE, "sales:order_line", line).await?;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(
+            (
+                &read["record"]["order"],
+                &read["record"]["description"],
+                &read["record"]["quantity"],
+                &read["record"]["price"]
+            ),
+            // Decimals read at their scale of four.
+            (
+                &json!(copy),
+                &json!("Pen"),
+                &json!("2.0000"),
+                &json!("1.5000")
+            )
         );
         Ok(())
     })?

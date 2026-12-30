@@ -1967,7 +1967,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   keys as given. zn-runtime's `Open` is a struct of optional keys, not an enum of record or list (lead,
   2026-12-30): the reader then takes an id and a filter together, so the host refuses that pair as an
   `open` that does not resolve (`ZN-L632`, like every other naming fault) instead of the reader refusing it
-  as a shape breach (`ZN-L604`); `ZN-L604` stays for a value of the wrong JSON type or an unknown key.
+  as a shape breach (`ZN-L604`); `ZN-L604` stays for a value of the wrong JSON type, an unknown key or a
+  blank name.
   The filter is not read-checked here (lead, 2026-12-30): one on a field the caller cannot read answers,
   and the opened list refuses it as the record list does (`ZN-F201`), so the answer tells nothing the
   caller's own read would not (a test pins both). A model, view or target name in `open`, and a model,
