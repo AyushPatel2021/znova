@@ -2049,10 +2049,11 @@ fn a_delete_rule_on_a_related_stored_value_settles_it_before_each_delete() -> Re
         let (costs, plain) = (delete_costs(&stored).await?, delete_costs(&plain).await?);
         // A group run is five statements (the rows there, the load, the stored values, the write and
         // the walk on). The total of one order more; the run's three totals one by one, two more
-        // than together, and its ops one by one, five more; then per pair past the first the
-        // amount, its order's total and the total of the order whose line went.
+        // than together, and its ops one by one, five more. The pairs run the amount and the totals
+        // together before each delete and the last total at the end, two group runs per pair and
+        // one, where the plain rule leaves two for the end whatever the pairs.
         let more = more_than(costs, plain);
-        assert_eq!(more, [5, 15, 0, 15, 45], "{costs:?} {plain:?}");
+        assert_eq!(more, [5, 15, 5, 15, 35], "{costs:?} {plain:?}");
         let runs = stored.state.run_meter().snapshot();
         assert_eq!((runs.unsettled_ops, runs.settles_every), (3, 0));
         Ok(())
@@ -2060,8 +2061,9 @@ fn a_delete_rule_on_a_related_stored_value_settles_it_before_each_delete() -> Re
 }
 
 /// A delete of a line the caller cannot read answers as one of a line that is not there, with the
-/// same statements, also when stored values are settled before it: the settle follows from what the
-/// rule reads and what is due, never from the record.
+/// same statements, also when stored values are settled before it: a value of the row itself is
+/// settled only once the caller is known to read the row, and what is settled for a related path or
+/// for the read rule follows from what is due, never from the record.
 #[test]
 fn an_unreadable_record_answers_like_a_missing_one_after_a_settle() -> Result {
     zn_sql::block_on(async {

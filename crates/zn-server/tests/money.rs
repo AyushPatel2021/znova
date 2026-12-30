@@ -1552,9 +1552,9 @@ const BILLED: Patch<'static> = &|sales| {
     Ok(())
 };
 
-/// The same at the end of a set, with no delete in it: the amount waits for its currency whether
-/// its group comes first or the currency is due only once another compute has run, and one that
-/// does not fit the new currency is refused as ever.
+/// The same at the end of a set, with no delete in it: the amount runs after its currency whether
+/// its group is declared first or the currency is due only once another compute has run, and one
+/// that does not fit the new currency is refused as ever.
 #[test]
 fn an_amount_recomputes_after_the_currency_it_is_fitted_to() -> Result {
     for patch in [COPY_FIRST, BILLED] {
@@ -1601,7 +1601,7 @@ fn an_amount_recomputes_after_the_currency_it_is_fitted_to() -> Result {
 }
 
 /// [`LINE`] with `discount` and `net` (`lineNet`: `copy` less `discount`, refused below zero) on the
-/// line: a compute reading an amount that waits for its currency.
+/// line: a compute reading an amount in a computed currency.
 const NET: Patch<'static> = &|sales| {
     LINE(sales)?;
     let fields = sales["models"]
@@ -1627,10 +1627,10 @@ const NET: Patch<'static> = &|sales| {
     Ok(())
 };
 
-/// What reads an amount that waits for its currency waits with it: it never runs on the old amount
-/// beside the new values of the set, and is written once.
+/// What reads an amount in a computed currency runs after the amount, which runs after its currency:
+/// never on the old amount beside the new values of the set, and once.
 #[test]
-fn a_compute_reading_an_amount_waits_with_it_for_the_currency() -> Result {
+fn a_compute_reading_an_amount_runs_once_after_it_and_its_currency() -> Result {
     zn_sql::block_on(async {
         let s = shop_patched(1_000, NET).await?;
         s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'JPY', 0)")
@@ -1639,7 +1639,7 @@ fn a_compute_reading_an_amount_waits_with_it_for_the_currency() -> Result {
         let mut counts = Vec::new();
         // The first warms the caches. The discount makes the net due from the start, where on the old
         // copy of 10 it would fail (50) or be written twice (5); without one only the copy does. The
-        // last two keep the currency, so nothing waits.
+        // last two keep the currency.
         for (n, currency, discount, net) in [
             (0, CURRENCY, Some("5"), "95.00"),
             (1, CURRENCY, Some("50"), "50.00"),
@@ -1676,20 +1676,20 @@ fn a_compute_reading_an_amount_waits_with_it_for_the_currency() -> Result {
             );
             counts.push(wire.statements);
         }
-        // Due from the start, the net runs once more after the copy's write, reads that nothing
-        // changed and writes nothing (three statements), with a currency to wait for or without.
+        // Due from the start or only through the copy's write, the net runs once, with a new currency
+        // or without.
         let more = |due: usize, plain: usize| i64::from(counts[due]) - i64::from(counts[plain]);
         assert_eq!(
             [more(1, 3), more(2, 3), more(4, 5)],
-            [3, 3, 3],
-            "written once: {counts:?}"
+            [0, 0, 0],
+            "run once: {counts:?}"
         );
         Ok(())
     })?
 }
 
-/// A currency computed from the amount in it (its depends name the amount) runs after the amount,
-/// which does not wait for it: the write ends, with the amount re-fitted to the new currency.
+/// A currency computed from the amount in it (its depends name the amount) is a loop with it: they run
+/// together, the amount first, and the write ends, with the amount in the new currency.
 #[test]
 fn a_currency_an_amount_feeds_runs_after_it_and_the_write_ends() -> Result {
     zn_sql::block_on(async {

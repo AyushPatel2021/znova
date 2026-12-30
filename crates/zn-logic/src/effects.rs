@@ -28,7 +28,8 @@ use crate::plan::{Group, Hop, Plan, Target, Watch};
 use crate::runtime::Runtime;
 use crate::values;
 
-/// Recomputes after which a write gives up: computes that keep changing each other never settle.
+/// The runs in a row of the groups of one rank after which a write gives up: only computes in a loop
+/// run again, and those that keep changing each other never settle. Loops of one rank share the count.
 const MAX_ROUNDS: usize = 256;
 
 /// `ZN_CASCADE_INLINE`'s default: the rows a delete's walk reads and notes per page.
@@ -92,8 +93,8 @@ pub struct Effects<'a> {
     jobs: bool,
     /// Money re-fits a currency switch left for after the recomputes ([`Effects::refit_update`]).
     refits: Refits,
-    /// The groups of the settle's current round still to run, with their due ids: popped one at a
-    /// time, so [`Effects::may_recompute`] sees a group due later in the same round (#940).
+    /// The groups of the rank a settle runs that are still to run, with their due ids: popped one at
+    /// a time, so [`Effects::may_recompute`] sees a group due later in the same run (#940).
     round: BTreeMap<(ModelRef, usize), BTreeSet<i64>>,
 }
 
@@ -479,25 +480,29 @@ impl<'a> Effects<'a> {
         self.check_due().await
     }
 
-    /// The recompute rounds of a settle over the groups of `only`: each round runs what is due of
-    /// them, and what their writes make due of them is the next round; every other group stays
-    /// due. A group writing an amount waits for a later round while a group its currency depends on
-    /// is due in this one ([`Plan::currency_first`]), so the amount is fitted to the currency the
-    /// ops leave, never to one about to change; what the amount feeds waits with it ([`waiting`]).
+    /// The recomputes of a settle over the groups of `only`: what is due of the lowest rank runs,
+    /// what its writes make due is noted, and so on until nothing of `only` is due; every other
+    /// group stays due. Whatever can still change what a group reads, or the currency its amount is
+    /// fitted to, has a lower rank ([`Plan::rank`]), so a group runs after all of it and, outside a
+    /// loop, once. The groups of a loop run together, again and again until none of them is due.
     /// `refitting` says what a recompute writing a currency does with the amounts it leaves.
+    ///
+    /// The order is the plan's (rank, model, group, then ids ascending), the same for every write
+    /// whatever it has due. Two writes can still meet the rows of one model in either order when it
+    /// has groups of several ranks, or by what their ops locked before; that was so when the order
+    /// followed what was due, and Postgres ends such a deadlock.
     async fn settle_rounds(
         &mut self,
         only: Only<'_>,
         refitting: Refitting,
     ) -> Result<(), LogicFault> {
-        let mut rounds = 0;
-        loop {
-            self.round = self.dues.take_computes(only);
-            let Some(((first_model, first_group), _)) = self.round.first_key_value() else {
-                return Ok(());
-            };
-            rounds += 1;
-            if rounds > MAX_ROUNDS {
+        let plan = self.plan;
+        let mut runs = Runs::default();
+        while let Some((rank, due)) = self.dues.take_lowest(only, |(m, g)| plan.rank(m, g)) {
+            self.round = due;
+            if !runs.allow(rank)
+                && let Some(((first_model, first_group), _)) = self.round.first_key_value()
+            {
                 let model = model_of(self.registry, *first_model)?;
                 let group = self.plan.computes(*first_model).get(*first_group);
                 return Err(contract(
@@ -510,19 +515,8 @@ impl<'a> Effects<'a> {
                     "stored computes keep changing each other",
                 ));
             }
-            let held = waiting(
-                &self.round,
-                |(m, g)| self.plan.currency_first(m, g),
-                |(m, g)| self.plan.upstream(m, g).reached,
-            );
-            for key in held {
-                if let Some(ids) = self.round.remove(&key) {
-                    // Taken out of the dues for this round, so nothing is under its key.
-                    self.dues.computes.insert(key, ids);
-                }
-            }
-            // One round: everything due now, each model's groups in dependency order; what they
-            // change is due in the next round.
+            // Each model's groups in dependency order; what they change of this rank is due in its
+            // next run.
             while let Some(((m, g), ids)) = self.round.pop_first() {
                 let model = model_of(self.registry, m)?;
                 let Some(group) = self.plan.computes(m).get(g) else {
@@ -553,6 +547,7 @@ impl<'a> Effects<'a> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Checks every due logic constraint, in pages; returns the rows that break one.
@@ -852,6 +847,9 @@ impl<'a> Effects<'a> {
 
 // ── Notes taken back (a write run that goes op by op, docs/decisions.md 2.3 "Writes in runs") ──
 
+/// Due rows by the owner's compute group.
+type DueGroups<O> = BTreeMap<(O, usize), BTreeSet<i64>>;
+
 /// A row a note made due, with what it is due for.
 type Noted<O> = (Target, O, i64);
 
@@ -887,15 +885,33 @@ impl<O: Ord + Copy> Dues<O> {
         }
     }
 
-    /// Takes out the due computes of `only`; the others stay due.
-    fn take_computes(&mut self, only: Only<'_, O>) -> BTreeMap<(O, usize), BTreeSet<i64>> {
-        match only {
-            Only::Every => std::mem::take(&mut self.computes),
-            Only::Groups(groups) => groups
-                .iter()
-                .filter_map(|key| self.computes.remove_entry(key))
-                .collect(),
-        }
+    /// Takes out what is due of the lowest `rank` among the computes of `only`, with that rank; the
+    /// others stay due. `None` when none of `only` is due. Linear in the groups due.
+    fn take_lowest(
+        &mut self,
+        only: Only<'_, O>,
+        rank: impl Fn((O, usize)) -> usize,
+    ) -> Option<(usize, DueGroups<O>)> {
+        let due = |key: &(O, usize)| match only {
+            Only::Every => true,
+            Only::Groups(groups) => groups.contains(key),
+        };
+        let ranked = || {
+            self.computes
+                .keys()
+                .filter(|k| due(k))
+                .map(|&k| (rank(k), k))
+        };
+        let lowest = ranked().map(|(r, _)| r).min()?;
+        let keys: Vec<(O, usize)> = ranked()
+            .filter(|&(r, _)| r == lowest)
+            .map(|(_, k)| k)
+            .collect();
+        let taken = keys
+            .iter()
+            .filter_map(|key| self.computes.remove_entry(key))
+            .collect();
+        Some((lowest, taken))
     }
 
     /// Whether a compute of `only` is due.
@@ -1913,32 +1929,26 @@ impl Meaning {
     }
 }
 
-/// The groups of `round` that wait for a later one: those with a group of `first` (what may still
-/// change the currency of an amount they write) in this round, and those one of them feeds through
-/// any number of groups (`upstream`: a group and all that feeds it), or they would run on the old
-/// amount and again on the new one. None when every group would wait (amounts whose currencies
-/// wait for each other): then all of them run. `upstream` is asked only when one waits.
-fn waiting<'p, O: Ord + Copy + 'p>(
-    round: &BTreeMap<(O, usize), BTreeSet<i64>>,
-    first: impl Fn((O, usize)) -> Option<&'p BTreeSet<(O, usize)>>,
-    upstream: impl Fn((O, usize)) -> BTreeSet<(O, usize)>,
-) -> Vec<(O, usize)> {
-    let (held, others): (Vec<_>, Vec<_>) = round
-        .keys()
-        .copied()
-        .partition(|&key| first(key).is_some_and(|f| f.iter().any(|k| round.contains_key(k))));
-    if held.is_empty() {
-        return held;
+/// How often a settle ran the rank it is at, in a row. What a rank writes makes due only its own loops
+/// and higher ranks, so a rank left behind never comes back and the ranks need no total.
+#[derive(Debug, Default)]
+struct Runs {
+    rank: Option<usize>,
+    count: usize,
+}
+
+impl Runs {
+    /// Counts a run of `rank`; `false` when it is one more than [`MAX_ROUNDS`] in a row.
+    fn allow(&mut self, rank: usize) -> bool {
+        if self.rank != Some(rank) {
+            *self = Self {
+                rank: Some(rank),
+                count: 0,
+            };
+        }
+        self.count += 1;
+        self.count <= MAX_ROUNDS
     }
-    let fed = others.into_iter().filter(|&key| {
-        let feeding = upstream(key);
-        held.iter().any(|h| feeding.contains(h))
-    });
-    let all: Vec<(O, usize)> = held.iter().copied().chain(fed).collect();
-    if all.len() == round.len() {
-        return Vec::new();
-    }
-    all
 }
 
 /// Whether `change` of rows of the model `watch` watches makes its owner rows due.
@@ -1994,7 +2004,7 @@ impl Effects<'_> {
 
     /// Runs the due recomputes of `only` in the middle of a write, until none of them is due, so
     /// what they store is what the ops so far leave. `only` must hold every group feeding one of
-    /// its own and those the currency of an amount they write waits for ([`Plan::settling`]), or a
+    /// its own and those that may change the currency of an amount they write ([`Plan::settling`]), or a
     /// value is settled on an input, or an amount fitted to a currency, that is not. Everything
     /// else waits for [`Effects::settle`]: the other groups, those these writes make due, every
     /// logic constraint, and every money re-fit, since a later op may still write an amount that
@@ -2142,62 +2152,55 @@ mod tests {
         Ok(())
     }
 
+    /// Two long chains one after the other are no loop: only the runs of one rank in a row count.
     #[test]
-    fn an_amount_waits_while_its_currency_may_change_in_the_round() {
-        // Group 0 writes an amount whose currency group 1 computes, from what group (2, 0) writes.
-        let first = BTreeSet::from([(1, 1), (2, 0)]);
-        let waits = |due: &[(i32, usize)]| {
-            let round = due.iter().map(|&k| (k, BTreeSet::from([7]))).collect();
-            // Group (5, 0) reads the amount through (4, 0).
-            let upstream = |key| match key {
-                (4, 0) => BTreeSet::from([(4, 0), (1, 0)]),
-                (5, 0) => BTreeSet::from([(5, 0), (4, 0), (1, 0)]),
-                key => BTreeSet::from([key]),
-            };
-            waiting(&round, |key| (key == (1, 0)).then_some(&first), upstream)
-        };
-        assert_eq!(waits(&[(1, 0)]), [], "nothing before it is due");
-        assert_eq!(waits(&[(1, 0), (3, 0)]), [], "another group is no reason");
-        assert_eq!(waits(&[(1, 0), (1, 1)]), [(1, 0)], "its currency");
-        assert_eq!(waits(&[(1, 0), (2, 0)]), [(1, 0)], "what feeds it");
-        assert_eq!(waits(&[(1, 1), (2, 0)]), [], "the currency itself");
-        assert_eq!(waits(&[]), []);
-        // What the amount feeds waits with it, also through a group that is not due; without a
-        // currency due neither does.
-        assert_eq!(waits(&[(1, 0), (1, 1), (4, 0)]), [(1, 0), (4, 0)]);
-        assert_eq!(waits(&[(1, 0), (1, 1), (5, 0)]), [(1, 0), (5, 0)]);
-        assert_eq!(waits(&[(1, 0), (1, 1), (3, 0)]), [(1, 0)]);
-        assert_eq!(waits(&[(1, 0), (4, 0), (5, 0)]), []);
-        // Two groups each waiting for the other run together, or none ever would.
-        let each = [BTreeSet::from([(1, 1)]), BTreeSet::from([(1, 0)])];
-        let round = BTreeMap::from([((1, 0), BTreeSet::new()), ((1, 1), BTreeSet::new())]);
-        let alone = |key| BTreeSet::from([key]);
-        assert_eq!(waiting(&round, |(_, g)| each.get(g), alone), []);
+    fn a_settle_counts_the_runs_of_one_rank_in_a_row() {
+        let mut runs = Runs::default();
+        for rank in [0, 1, 4] {
+            for run in 1..=MAX_ROUNDS {
+                assert!(runs.allow(rank), "run {run} of rank {rank}");
+            }
+        }
+        assert!(!runs.allow(4), "one more is a loop that does not settle");
+        assert!(runs.allow(5));
     }
 
     #[test]
-    fn a_settle_of_some_groups_takes_only_theirs() {
+    fn a_settle_takes_the_lowest_rank_of_its_groups_and_leaves_the_rest() {
         let mut dues = dues_before_a_mark();
         dues.add(Target::Compute(1), 3, BTreeSet::from([30]));
-        let named = BTreeSet::from([(1, 0), (4, 0)]);
-        let absent = BTreeSet::from([(1, 1), (4, 0)]);
+        dues.add(Target::Compute(0), 4, BTreeSet::from([40]));
+        // Model 1 ranks last; the groups of 3 and 4 share a rank.
+        let rank = |(m, _)| usize::from(m == 1);
+        let named = BTreeSet::from([(1, 0), (4, 1)]);
+        let absent = BTreeSet::from([(1, 1), (4, 1)]);
         assert!(dues.any(Only::Every) && dues.any(Only::Groups(&named)));
         assert!(!dues.any(Only::Groups(&absent)));
-        assert!(dues.take_computes(Only::Groups(&absent)).is_empty());
+        assert_eq!(dues.take_lowest(Only::Groups(&absent), rank), None);
+        let shared = BTreeMap::from([
+            ((3, 1), BTreeSet::from([30])),
+            ((4, 0), BTreeSet::from([40])),
+        ]);
+        assert_eq!(dues.take_lowest(Only::Every, rank), Some((0, shared)));
+        // Only the named groups count, whatever ranks lower; the constraints stay due.
+        dues.add(Target::Compute(1), 3, BTreeSet::from([31]));
+        let last = BTreeMap::from([((1, 0), BTreeSet::from([10, 11]))]);
         assert_eq!(
-            dues.take_computes(Only::Groups(&named)),
-            BTreeMap::from([((1, 0), BTreeSet::from([10, 11]))])
+            dues.take_lowest(Only::Groups(&named), rank),
+            Some((1, last))
         );
         assert!(!dues.any(Only::Groups(&named)), "taken");
-        // The other group and the constraints stay due.
-        let left = BTreeMap::from([((3, 1), BTreeSet::from([30]))]);
-        assert_eq!(dues.computes, left);
+        assert_eq!(
+            dues.computes,
+            BTreeMap::from([((3, 1), BTreeSet::from([31]))])
+        );
         assert_eq!(
             dues.constraints,
             BTreeMap::from([((2, 2), BTreeSet::from([20]))])
         );
-        assert_eq!(dues.take_computes(Only::Every), left);
+        assert!(dues.take_lowest(Only::Every, rank).is_some());
         assert!(!dues.any(Only::Every), "constraints are no computes");
+        assert_eq!(dues.take_lowest(Only::Every, rank), None);
     }
 
     // ── What a delete reaches ──

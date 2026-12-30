@@ -4,7 +4,7 @@
 //!   modules may export the same name. A group's batch holds the union of its fields' `depends`, and
 //!   its result one column per field naming the function.
 //! - A model's stored computes run in dependency order: a group after the groups computing a field its
-//!   `depends` name on the same model.
+//!   `depends` name on the same model. A settle orders the groups of every model by [`Plan::rank`].
 //! - Every `depends` path of a stored compute or a logic constraint is watched at each model it passes
 //!   through: a change to the field the path reads next there (or, past a `children` hop, to the
 //!   inverse reference that ties a row to its parent) makes the owner rows reached by walking the path
@@ -91,8 +91,11 @@ pub struct Plan {
     watchers: HashMap<(ModelRef, Target), Vec<Watcher>, FixedSeed>,
     /// Every `ref` and `ref_many` field pointing at each model ([`Plan::referring`]).
     referring: HashMap<ModelRef, Vec<FieldAt>, FixedSeed>,
-    /// Per group writing an amount in a computed currency: what runs first ([`Plan::currency_first`]).
-    currency_first: HashMap<(ModelRef, usize), BTreeSet<(ModelRef, usize)>, FixedSeed>,
+    /// Per group writing an amount in a currency another group of its model computes: those groups.
+    /// Nearly always empty.
+    currencies: HashMap<(ModelRef, usize), Vec<usize>, FixedSeed>,
+    /// The rank of each of a model's compute groups ([`Plan::rank`]).
+    ranks: HashMap<ModelRef, Vec<usize>, FixedSeed>,
 }
 
 /// The hasher of the plan's maps: std's `SipHash` with its fixed keys (`DefaultHasher::new`), so
@@ -210,7 +213,7 @@ impl Plan {
             plan.add_referring(model);
         }
         plan.index_watchers(registry);
-        plan.index_currencies();
+        plan.index_ranks(registry);
         plan
     }
 
@@ -379,7 +382,7 @@ impl Plan {
     /// computes are inserted before. No stored compute can be missing, and so read as a plain
     /// column: [`Plan::new`] groups every field whose compute is stored, and [`grouped`] puts each
     /// field it picks in exactly one group. In the same pass, for a group writing an amount in a
-    /// currency another group computes, that group ([`Plan::index_currencies`] adds what feeds it).
+    /// currency another group computes, that group.
     fn add_stored(&mut self, model: &Model) {
         let at = model.handle();
         let groups = self.computes.get(&at).map_or(&[][..], Vec::as_slice);
@@ -402,10 +405,7 @@ impl Plan {
                     // Its own group writes both in one statement.
                     && c != i
                 {
-                    self.currency_first
-                        .entry((at, i))
-                        .or_default()
-                        .insert((at, c));
+                    self.currencies.entry((at, i)).or_default().push(c);
                 }
             }
         }
@@ -723,26 +723,25 @@ impl Plan {
     }
 }
 
-// ── The currency of a computed amount | docs/decisions.md 2.3 "Writes in runs" ──
+// ── The order a settle runs compute groups in | docs/decisions.md 2.3 "One settle order" ──
 
 impl Plan {
-    /// The groups that may still change the currency group `group` of `model` fits an amount to:
-    /// the group computing that currency and every group feeding it, unless `group` is one of them. A
-    /// settle runs them first. The amount's `depends` need not name its currency (`ZN-E473` asks it
-    /// of logic functions, not of formulas), so [`Plan::upstream`] may miss them. `None` for a
-    /// group writing no amount in a currency another group computes, nearly every one.
+    /// When a settle runs group `group` of `model`: after every group of a lower rank. A group whose
+    /// write can still change what this one reads, or the currency an amount it writes is fitted to,
+    /// has a lower rank, however many groups lie between, unless the two feed each other: the groups
+    /// of a loop share a rank. Groups of one rank that are in no loop together do not feed each other.
     #[must_use]
-    pub fn currency_first(
-        &self,
-        model: ModelRef,
-        group: usize,
-    ) -> Option<&BTreeSet<(ModelRef, usize)>> {
-        self.currency_first.get(&(model, group))
+    pub fn rank(&self, model: ModelRef, group: usize) -> usize {
+        self.ranks
+            .get(&model)
+            .and_then(|ranks| ranks.get(group))
+            .copied()
+            .unwrap_or_default()
     }
 
-    /// What settles `groups` alone: those groups, every group feeding one of them
-    /// ([`Plan::upstream`]), and for each amount among what they write the groups its currency
-    /// waits for ([`Plan::currency_first`]). In the size of what it answers.
+    /// What settles `groups` alone: those groups and every group that can still change what one of
+    /// them reads or the currency an amount it writes is fitted to, through any number of groups. In
+    /// the size of what it reaches.
     #[must_use]
     pub fn settling(
         &self,
@@ -751,36 +750,133 @@ impl Plan {
         let mut all = BTreeSet::new();
         let mut todo: Vec<(ModelRef, usize)> = groups.into_iter().collect();
         while let Some((model, group)) = todo.pop() {
-            // Reached before: what feeds it was reached with it.
-            if all.contains(&(model, group)) {
-                continue;
-            }
-            for (m, g) in self.upstream(model, group).reached {
-                if all.insert((m, g)) {
-                    todo.extend(self.currency_first(m, g).into_iter().flatten());
-                }
+            if all.insert((model, group)) {
+                todo.extend(self.before(model, group));
             }
         }
         all
     }
 
-    /// Adds to the currency groups [`Plan::add_stored`] found every group feeding one, from the
-    /// indexed watches; a currency the amount itself feeds is dropped, since it is computed from the
-    /// amount and so after it. In the size of what it finds: nothing without a computed currency.
-    fn index_currencies(&mut self) {
-        let mut found = std::mem::take(&mut self.currency_first);
-        for (key, first) in &mut found {
-            let writers = std::mem::take(first);
-            for (m, c) in writers {
-                let feeding = self.upstream(m, c).reached;
-                if !feeding.contains(key) {
-                    first.extend(feeding);
+    /// The groups whose write can change what group `group` of `model` stores: those feeding a watch
+    /// that makes it due, and the group computing the currency of an amount it writes. The amount's
+    /// `depends` need not name its currency (`ZN-E473` asks it of logic functions, not of formulas),
+    /// so the watches may miss that one. Some may come twice.
+    fn before(
+        &self,
+        model: ModelRef,
+        group: usize,
+    ) -> impl Iterator<Item = (ModelRef, usize)> + '_ {
+        let fed = self
+            .watchers(model, Target::Compute(group))
+            .iter()
+            .flat_map(|w| w.feeders.iter().map(|&i| (w.at, i)));
+        let currencies = self.currencies.get(&(model, group)).into_iter().flatten();
+        fed.chain(currencies.map(move |&c| (model, c)))
+    }
+
+    /// Ranks every compute group ([`Plan::rank`]) from the indexed watches and currencies: the
+    /// longest way to its loop, or to itself when it is in none ([`levels`]). Linear in the groups
+    /// and what comes before each.
+    fn index_ranks(&mut self, registry: &Registry) {
+        // The groups numbered model by model: where each model's start.
+        let mut starts: HashMap<ModelRef, usize, FixedSeed> =
+            HashMap::with_capacity_and_hasher(self.computes.len(), FixedSeed::default());
+        let mut groups = 0;
+        for model in registry.models() {
+            let count = self.computes(model.handle()).len();
+            if count > 0 {
+                starts.insert(model.handle(), groups);
+                groups += count;
+            }
+        }
+        let mut ends = Vec::with_capacity(groups);
+        let mut before = Vec::with_capacity(groups);
+        for model in registry.models() {
+            let at = model.handle();
+            for g in 0..self.computes(at).len() {
+                before.extend(
+                    self.before(at, g)
+                        .filter_map(|(m, i)| starts.get(&m).map(|start| start + i)),
+                );
+                ends.push(before.len());
+            }
+        }
+        let levels = levels(&ends, &before);
+        self.ranks = starts
+            .into_iter()
+            .map(|(m, start)| {
+                let end = start + self.computes(m).len();
+                (m, levels.get(start..end).unwrap_or_default().to_vec())
+            })
+            .collect();
+    }
+}
+
+/// The level of each node of a graph: the longest way to it, counted in strongly connected
+/// components, so the nodes of a loop share a level and every node before one of them, outside the
+/// loop, has a lower one. The nodes before node `n` are `before[ends[n - 1]..ends[n]]` (from 0 for
+/// the first). One depth-first walk (Tarjan's) against the edges finishes what comes before a loop
+/// before the loop itself; without recursion, so a long chain takes no stack. Linear in nodes and
+/// edges.
+fn levels(ends: &[usize], before: &[usize]) -> Vec<usize> {
+    const NEW: usize = usize::MAX;
+    let edges = |n: usize| (if n == 0 { 0 } else { ends[n - 1] })..ends[n];
+    let mut level = vec![NEW; ends.len()];
+    // When each node was first met, and the earliest met node of its loop it is known to reach.
+    let mut met = vec![NEW; ends.len()];
+    let mut low = vec![NEW; ends.len()];
+    let mut clock = 0;
+    // The nodes met whose loop is not finished, and the walk: each node with its edges left.
+    let mut open: Vec<usize> = Vec::new();
+    let mut walk: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+    for root in 0..ends.len() {
+        if met[root] != NEW {
+            continue;
+        }
+        let mut next = Some(root);
+        while next.is_some() || !walk.is_empty() {
+            if let Some(n) = next.take() {
+                (met[n], low[n]) = (clock, clock);
+                clock += 1;
+                open.push(n);
+                walk.push((n, edges(n)));
+            }
+            let Some((n, left)) = walk.last_mut() else {
+                break;
+            };
+            let n = *n;
+            if let Some(edge) = left.next() {
+                let b = before[edge];
+                if met[b] == NEW {
+                    next = Some(b);
+                } else if level[b] == NEW {
+                    low[n] = low[n].min(met[b]);
+                }
+                continue;
+            }
+            walk.pop();
+            if let Some(&(after, _)) = walk.last() {
+                low[after] = low[after].min(low[n]);
+            }
+            if low[n] == met[n] {
+                // The loop of `n` is what was met since it and is still open.
+                let from = open.iter().rposition(|&o| o == n).unwrap_or_default();
+                let own = open
+                    .iter()
+                    .skip(from)
+                    .flat_map(|&o| edges(o))
+                    .map(|edge| level[before[edge]])
+                    .filter(|&l| l != NEW)
+                    .map(|l| l + 1)
+                    .max()
+                    .unwrap_or_default();
+                for o in open.drain(from..) {
+                    level[o] = own;
                 }
             }
         }
-        found.retain(|_, first| !first.is_empty());
-        self.currency_first = found;
     }
+    level
 }
 
 #[cfg(test)]

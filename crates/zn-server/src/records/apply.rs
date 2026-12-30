@@ -2766,7 +2766,7 @@ impl Writer<'_> {
     /// the ops so far may still change it for one of their ids ([`Effects::unsettled`]), one of a
     /// related row while its group or one feeding it is due for any row: which rows a path reaches
     /// is known only by a statement. The groups that count are settled with every group feeding one
-    /// and what the currency of an amount they write waits for
+    /// and those that may change the currency of an amount they write
     /// ([`zn_logic::plan::Plan::settling`]); every due group when a column cannot be placed.
     /// Everything else waits for [`Writer::settle`]. Sends nothing when none of them is due. Never
     /// inside a run's mark.

@@ -62,6 +62,11 @@
 //!   never settles, for a test that adds that stored field (`tests/cascade.rs`), and
 //!   `jobTermsDelete`, which sets order 1's terms, deletes line 1 and then a line nobody has, for a
 //!   schedule a test adds (`tests/limits.rs`).
+//! - for the settle order (`tests/settle_order.rs`): `lineBill` (a line's `net`, refused under 50 in
+//!   currency 1), `dealt` (an order's lines, each as its currency and `copy`), `sizeOf` and `wholeOf`
+//!   (an order's `weight` with the `whole` of its `parts`, and that size: a loop of two), `shareOf`
+//!   (a line's order's `whole`), `pathOf` (an order's `weight` on top of its `parent`'s `path`), and
+//!   `lineFails` and `orderFails`, which throw when the order's terms are `both`.
 //! - `openSet`, which returns the write set its `set` argument holds as JSON text whole (its `open`
 //!   too), for the actions `tests/actions.rs` adds, and the schedule `open_page` (`openPage`, no
 //!   model), whose set opens a screen though a run has none (`tests/role_runs.rs`, #919).
@@ -282,6 +287,55 @@ export function sales$order_line$compute$fee(batch) {
 }
 export function sales$order_line$compute$copy(batch) {
   return __znRecords.formula({ op: "round", args: [{ field: "price" }], scale: 2 }, "copy", { k: "money" }, { price: { k: "decimal" } }, batch, __znDecimal);
+}
+const __billS = __znRecords.frozenJson("{\"net\":{\"k\":\"decimal\"},\"currency\":{\"k\":\"ref\"}}");
+export function lineBill(batch) {
+  return __znRecords.compute((r) => {
+    if (r.currency !== null && String(r.currency.id) === "1" && Number(r.net ?? 0) < 50) throw new Error("the bill is too small");
+    return r.net;
+  }, "bill", { k: "decimal" }, __billS, batch);
+}
+const __dealtS = __znRecords.frozenJson("{\"lines\":{\"k\":\"children\",\"s\":{\"copy\":{\"k\":\"money\"},\"currency\":{\"k\":\"ref\"}}}}");
+export function dealt(batch) {
+  return __znRecords.compute((r) => {
+    const parts = [];
+    for (const l of r.lines) parts.push(`${l.currency.id} ${Number(l.copy)}`);
+    return parts.join(", ");
+  }, "dealt", { k: "text" }, __dealtS, batch);
+}
+const __sizeS = __znRecords.frozenJson("{\"weight\":{\"k\":\"int\"},\"parts\":{\"k\":\"children\",\"s\":{\"whole\":{\"k\":\"int\"}}}}");
+export function sizeOf(batch) {
+  return __znRecords.compute((r) => {
+    let size = Number(r.weight ?? 0);
+    for (const p of r.parts) size += Number(p.whole ?? 0);
+    return size;
+  }, "size", { k: "int" }, __sizeS, batch);
+}
+const __wholeS = __znRecords.frozenJson("{\"size\":{\"k\":\"int\"}}");
+export function wholeOf(batch) {
+  return __znRecords.compute((r) => Number(r.size ?? 0), "whole", { k: "int" }, __wholeS, batch);
+}
+const __shareS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"whole\":{\"k\":\"int\"}}}}");
+export function shareOf(batch) {
+  return __znRecords.compute((r) => r.order === null ? null : Number(r.order.whole ?? 0), "share", { k: "int" }, __shareS, batch);
+}
+const __pathS = __znRecords.frozenJson("{\"weight\":{\"k\":\"int\"},\"parent\":{\"k\":\"ref\",\"s\":{\"path\":{\"k\":\"int\"}}}}");
+export function pathOf(batch) {
+  return __znRecords.compute((r) => Number(r.weight ?? 0) + (r.parent === null ? 0 : Number(r.parent.path ?? 0)), "path", { k: "int" }, __pathS, batch);
+}
+const __lineFailsS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"terms\":{\"k\":\"text\"}}}}");
+export function lineFails(batch) {
+  return __znRecords.compute((r) => {
+    if (r.order !== null && r.order.terms === "both") throw new Error("the line fails");
+    return null;
+  }, "line_fails", { k: "text" }, __lineFailsS, batch);
+}
+const __orderFailsS = __znRecords.frozenJson("{\"terms\":{\"k\":\"text\"},\"total\":{\"k\":\"money\"}}");
+export function orderFails(batch) {
+  return __znRecords.compute((r) => {
+    if (r.terms === "both") throw new Error("the order fails");
+    return null;
+  }, "order_fails", { k: "text" }, __orderFailsS, batch);
 }
 export function openSet(batch, params) {
   return JSON.parse(params.args.set);
