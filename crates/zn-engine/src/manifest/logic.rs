@@ -85,6 +85,10 @@ pub struct Action {
     pub targets: Option<Vec<String>>,
 }
 
+/// Most arguments one action may declare (`ZN-E194`, CLAUDE.md rule 18): as many as the paths of its
+/// `reads` list.
+pub const MAX_ACTION_PARAMS: usize = 64;
+
 /// One argument of an action: a value of a field kind, never stored in a record. Secrets, files and
 /// many-valued relations are not arguments (`zn check` refuses `file`, `ref_many` and `children`; there
 /// is no `secret` key), and no key acts on a field's stored value: no `sensitive`, `lookup`, `erase`,

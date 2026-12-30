@@ -486,6 +486,41 @@ fn a_logic_path_list_is_bounded_in_length_and_depth() {
 }
 
 #[test]
+fn the_arguments_of_an_action_are_bounded_in_number() {
+    let params = |n: usize| -> Json {
+        (0..n)
+            .map(|i| json!({"name": format!("a{i}"), "label": "Note", "help": "A note", "type": {"kind": "text"}, "pii": false}))
+            .collect()
+    };
+    let on_model = |n| {
+        let mut m = all_json();
+        m[SALES]["models"][ORDER]["actions"][0]["params"] = params(n);
+        m
+    };
+    let on_extension = |n| {
+        let mut m = all_json();
+        let mut action = m[SALES]["models"][ORDER]["actions"][0].clone();
+        action["name"] = json!("escalate");
+        action["params"] = params(n);
+        m[SALES_INVOICING]["extensions"][0]["actions"] = json!([action]);
+        m
+    };
+    assert_eq!(at(on_model(64), code::ACTION_PARAMS), Vec::<String>::new());
+    assert_eq!(
+        at(on_model(65), code::ACTION_PARAMS),
+        vec!["/models/1/actions/0/params".to_owned()]
+    );
+    assert_eq!(
+        at(on_extension(64), code::ACTION_PARAMS),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        at(on_extension(65), code::ACTION_PARAMS),
+        vec!["/extensions/0/actions/0/params".to_owned()]
+    );
+}
+
+#[test]
 fn an_empty_writes_list_is_refused_never_read_as_undeclared() {
     // Present but empty would otherwise mean "declares nothing", so the action could set any field.
     let m = confirm_writes(&json!([]));
