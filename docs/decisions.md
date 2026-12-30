@@ -761,7 +761,17 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   the scan, 2,561 through the index (`zn-logic/watch_reach`); a plan build 91.5M before, 103.7M with
   the index and `Plan::referring` built (`zn-logic/plan_build`): once per registry snapshot, the
   index is worth its 13 % there, and the quadratic search it drops grows a hundredfold at 20,000
-  models where the index grows tenfold (by reading, not measured at that size). A write notes its
+  models where the index grows tenfold (by reading, not measured at that size). The plan's maps hash
+  with std's fixed-key `SipHash` (`plan::Fixed`, `BuildHasherDefault<DefaultHasher>`), not a seed drawn
+  per process: their keys are registry handles, never input, so the flood guard of a random seed buys
+  nothing, and a fixed one makes what a lookup costs the same in every process. A walk's two lists
+  start with room for 16 (`WALK_ROOM`, a few hundred bytes): a list that grows calls `realloc`, which
+  glibc extends in place or moves by the chunk next to it, and that chunk is whatever the start-up left
+  there, so on one binary the walk counted 2,085 to 2,171 instructions by process (cachegrind: the
+  difference sat all in `_int_malloc` under `realloc`); with the room it calls neither, and a test keeps
+  the bench probes' reach within it. The `watch_reach` bench runs 200,000 walks: the registry it builds
+  first still hashes with per-process seeds, and its start-up count, a few hundred thousand apart
+  between runs, divides to about one instruction a walk (#965). A write notes its
   changes before (rows it is about to move or delete) and after; recomputes run to a fixed point
   (at most 256 rounds, else `logic.contract`), then logic constraints, all before commit. A
   recompute writes only the computed columns and leaves `version`, `updated_at` and `updated_by`

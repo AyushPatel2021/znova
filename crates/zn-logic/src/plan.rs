@@ -547,6 +547,10 @@ pub struct Incoming {
 
 // ── Who watches a group | #929 ──
 
+/// The groups waiting and the watches met that a walk of [`Plan::upstream`] makes room for before it
+/// starts (a few hundred bytes): the reach of a usual compute fits, a larger one grows past it.
+const WALK_ROOM: usize = 16;
+
 /// A watch seen from what it makes due: the model it watches, its index in [`Plan::watches`] of
 /// that model, and the groups of that model whose fields meet its triggers (their writes set it
 /// off), sorted, each once.
@@ -590,8 +594,12 @@ impl Plan {
         let start = (model, group);
         let mut reached = BTreeSet::from([start]);
         let mut feeds_itself = false;
-        let mut todo = vec![start];
-        let mut watches: Vec<(ModelRef, &Watch)> = Vec::new();
+        // Room for a usual walk up front: a list that grows calls `realloc`, which extends it in place
+        // or moves it by what lies next to it on the heap, and that differs per process; a walk that
+        // never grows costs the same in all (#965). `todo` never holds more than `reached`.
+        let mut todo = Vec::with_capacity(WALK_ROOM);
+        todo.push(start);
+        let mut watches: Vec<(ModelRef, &Watch)> = Vec::with_capacity(WALK_ROOM);
         while let Some((owner, g)) = todo.pop() {
             *visits += 1;
             for w in self.watchers(owner, Target::Compute(g)) {
