@@ -36,7 +36,7 @@ mod templates;
 // Appended: record rules writing user records (docs/decisions.md 7.9 "Account administration").
 mod accounts;
 // Appended: views against the registry (docs/decisions.md 4.2 part 11.5).
-mod views;
+pub(crate) mod views;
 // Appended: view trees, view patches and the merged trees (docs/decisions.md 4.4).
 mod view_patches;
 mod view_tree;

@@ -44,6 +44,27 @@ use crate::manifest::{
 };
 use crate::physical::{Catalog, FieldKey, ModelKey};
 
+/// The longest name or id the registry holds, in bytes: a mail, mailbox or schedule id, a module name
+/// at its limit ([`zn_sql::ident::MAX_IDENT_LEN`]), a colon and a name part of `MAX_MAIL_NAME` (64;
+/// a schedule's, `MAX_SCHEDULE_NAME`, is no longer). Every other name is shorter: a model id is its
+/// table's name (`<module>_<entity>`, at most 63), a field or module name at most 63, a view id a
+/// module name, a colon and a view name of at most 63 (one of 64 to 70 bytes is a generated view's
+/// name, whose `<module>:<entity>` is a model id), and a target a word of
+/// [`crate::targets::TARGETS`]. A host that would echo a name module logic gave refuses one past this
+/// without echoing it.
+pub const MAX_ID_BYTES: usize = zn_sql::ident::MAX_IDENT_LEN + 1 + mail::MAX_MAIL_NAME;
+
+const _: () = {
+    assert!(schedules::MAX_SCHEDULE_NAME <= mail::MAX_MAIL_NAME);
+    // A written view's name part is no longer than a mail's.
+    assert!(crate::check::views::NAME_MAX <= mail::MAX_MAIL_NAME);
+    let mut i = 0;
+    while i < crate::targets::TARGETS.len() {
+        assert!(crate::targets::TARGETS[i].name.len() <= MAX_ID_BYTES);
+        i += 1;
+    }
+};
+
 /// Where a resolved item was declared: its module and the JSON pointer into that module's manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {

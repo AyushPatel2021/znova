@@ -70,6 +70,9 @@ pub use callers::judge;
 // Appended: each group with its first records (docs/decisions.md 4.2 part 3, #602).
 mod grouped;
 
+// Appended: the screen an action's answer opens (docs/decisions.md 2.2, #919).
+mod open;
+
 use axum::Router;
 use axum::routing::{any, get, post};
 use zn_engine::compile::{Access, Compiler, ROOT_ALIAS, Scope};
@@ -268,6 +271,27 @@ impl zn_logic::load::Visible for Sees<'_> {
     }
 }
 
+// ── a name module logic gave, echoed in its refusal | #919 ──
+
+/// Whether a refusal may echo `name`, a model, field, view, mail or target name module logic gave:
+/// yes when no name the registry holds is longer ([`zn_engine::registry::MAX_ID_BYTES`]), so the
+/// name cannot be one of them. Otherwise the refusal's text, naming `what` and the length, never the
+/// name (CLAUDE.md rules 18 and 19): a module's long string reaches no answer and no log line.
+///
+/// # Errors
+/// The text, when `name` is longer than any registry name.
+pub(crate) fn echoable(what: &str, name: &str) -> Result<(), String> {
+    let max = zn_engine::registry::MAX_ID_BYTES;
+    if name.len() <= max {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what} of {} bytes, longer than any name the registry holds ({max})",
+            name.len()
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,5 +322,23 @@ mod tests {
         assert!(
             matches!(cond, Cond::In { values, negated: false, .. } if values == [Value::Int(3)])
         );
+    }
+
+    #[test]
+    fn a_name_past_the_longest_registry_name_is_refused_without_echo() {
+        let max = zn_engine::registry::MAX_ID_BYTES;
+        assert_eq!(
+            max, 128,
+            "a module name of 63, a colon and a mail name of 64"
+        );
+        assert_eq!(echoable("names a model", &"m".repeat(max)), Ok(()));
+        assert_eq!(echoable("names a model", ""), Ok(()));
+        let past = "q".repeat(max + 1);
+        let refused = echoable("names a model", &past).err().unwrap_or_default();
+        assert_eq!(
+            refused,
+            "names a model of 129 bytes, longer than any name the registry holds (128)"
+        );
+        assert!(!refused.contains("qq"), "{refused}");
     }
 }
