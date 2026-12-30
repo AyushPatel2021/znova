@@ -296,7 +296,7 @@ def self_test() -> None:
     good = {
         ".cargo/config.toml": '[registry]\nglobal-min-publish-age = "7 days"\n',
         "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.0"\n',
-        ".nvmrc": "26.13.1\n",
+        ".nvmrc": "26.15.1\n",
         "tools/bench-baselines.json": '{"environment": {"libc6": "1", "libc6-dbg": "1", "valgrind": "1"}}\n',
         "docs/error-codes.md": "| ZN-E101 | x |\n",
         "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n  zn-testkit/\n  zn-sql/\n  zn-server/\n"

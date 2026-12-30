@@ -2248,7 +2248,7 @@ toolkit with a status per concept; the reviewer agent checks rules 17-21.
 
 ## Tooling and release checklist: Tooling (this machine)
 
-- Node: the repo pins 26.13.1 in `.nvmrc` (`nvm use`); the machine default stays 26.8.2 because global CLIs live there.
+- Node: the repo pins 26.15.1 in `.nvmrc` (`nvm use`); the machine default stays 26.8.2 because global CLIs live there.
 - `.claude/settings.json` (committed) re-injects this file at session start and after every compaction,
   and regenerates `docs/generated/code-map.md` (`tools/code_map.py`): a per-file overview for agents.
 - Code navigation: the typescript-lsp and rust-analyzer-lsp plugins (local settings; rust-analyzer from the
