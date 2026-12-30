@@ -1404,7 +1404,7 @@ fn an_open_sends_no_statement() -> Result {
         .into_iter()
         .enumerate()
         {
-            let set = |n: usize| {
+            let set_of = |n: usize| {
                 let mut set = json!({ "ops": [create_op(&format!("C{i}{n}"), "o")] });
                 if let Some(open) = &open {
                     set["open"] = open.clone();
@@ -1412,8 +1412,8 @@ fn an_open_sends_no_statement() -> Result {
                 set
             };
             // The first call warms the caches; count the second.
-            open_with(&s, "open_set", &set(0)).await?;
-            let (answer, sent) = zn_testkit::measure(open_with(&s, "open_set", &set(1))).await;
+            open_with(&s, "open_set", &set_of(0)).await?;
+            let (answer, sent) = zn_testkit::measure(open_with(&s, "open_set", &set_of(1))).await;
             let answer = answer?;
             assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
             assert_eq!(answer.1.get("open").is_some(), open.is_some());
