@@ -9,7 +9,7 @@ import { sourceOf, splitAuthored, splitImports } from "../src/bundle.ts";
 import { f, type Fields } from "../src/index.ts";
 import { chainDef, type FieldChain } from "../src/chain.ts";
 import type { ComputeOptions } from "../src/fields.ts";
-import { action, logic } from "../src/logic.ts";
+import { action, logic, MAX_ACTION_PARAMS } from "../src/logic.ts";
 import { defineModel, type ModelOptions, unique } from "../src/model.ts";
 import * as bundled from "../src/runtime.ts";
 import { build, MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
@@ -514,4 +514,14 @@ test("runtime entry() answers the kept entry, and refuses a missing model, secti
     ["t950:item", "checks", "toString", "call", /keeps no checks\.toString with a function call/],
   ];
   for (const [id, section, name, call, message] of refused) assert.throws(() => bundled.entry(id, section, name, call), message, `${id} ${section}.${name}.${call}`);
+});
+
+test("an action declares at most MAX_ACTION_PARAMS arguments, as the manifest schema says", () => {
+  const params = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`a${i}`, field(f.text("Note").help("Note").pii(false))]));
+  const declare = (n: number) => action({ name: "annotate", label: "Annotate", help: "Annotates", function: "annotate", ai: "never", records: "one", params: params(n) });
+  assert.equal(MAX_ACTION_PARAMS, 64);
+  assert.equal(declare(64).json.params?.length, 64);
+  assert.throws(() => declare(65), /ZN-M047: action annotate declares 65 arguments, over the 64 one action may take/);
+  const schema = readJson(join(SPEC, "manifest.schema.json")) as { $defs: { action: { properties: { params: { maxItems?: unknown } } } } };
+  assert.equal(schema.$defs.action.properties.params.maxItems, MAX_ACTION_PARAMS, "spec/manifest.schema.json $defs.action.params");
 });

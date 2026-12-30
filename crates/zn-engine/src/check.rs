@@ -145,6 +145,7 @@ pub mod code {
     pub const DEV_BUILD: &str = "ZN-E186";
     // Action arguments.
     pub const ACTION_PARAM: &str = "ZN-E187";
+    pub const ACTION_PARAMS: &str = "ZN-E194";
     // Module schedules.
     pub const SCHEDULE_NAME: &str = "ZN-E188";
     pub const SCHEDULE_CRON: &str = "ZN-E189";

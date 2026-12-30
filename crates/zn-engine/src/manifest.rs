@@ -18,8 +18,8 @@ pub use formula::{
     Rounding, Scale, SumNode, SumOp, ValueNode,
 };
 pub use logic::{
-    Action, Ai, LOGIC_FILE, Logic, LogicFile, Param, Principal, PrincipalLanguage, Records,
-    Schedule,
+    Action, Ai, LOGIC_FILE, Logic, LogicFile, MAX_ACTION_PARAMS, Param, Principal,
+    PrincipalLanguage, Records, Schedule,
 };
 pub use mail::{
     Accept, MAX_MAIL_EXPIRES_S, MAX_MAIL_TO, Mail, MailFrom, MailRecords, Mailbox, Replies, Stream,

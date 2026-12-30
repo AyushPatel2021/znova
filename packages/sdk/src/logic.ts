@@ -167,9 +167,15 @@ export function principalJson(model: string, fields: Fields, options: PrincipalO
 /** Kinds an argument cannot have: logic never receives a file, and a list of records is not one value. */
 const NO_PARAM_KINDS: readonly string[] = ["file", "ref_many", "children"];
 
+/** Most arguments one action may declare, as `zn check` (`ZN-E194`) and the manifest schema hold it. */
+export const MAX_ACTION_PARAMS = 64;
+
 /** The `params` of action `action` as manifest entries, checked as far as one action allows. */
 function paramsJson(action: string, params: { readonly [name: string]: FieldDef }): ParamJson[] {
   const entries = Object.entries(params);
+  if (entries.length > MAX_ACTION_PARAMS) {
+    throw new DefinitionError(`action ${action} declares ${entries.length} arguments, over the ${MAX_ACTION_PARAMS} one action may take`, "take fewer arguments, or split the action", CODES.authoring);
+  }
   return entries.map(([name, def]): ParamJson => {
     const what = `argument ${name} of action ${action}`;
     requireColumnName(`argument of action ${action}`, what, name, def.type);

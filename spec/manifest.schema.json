@@ -418,7 +418,7 @@
         "records": { "description": "How many records it runs on; none is a model-level action with an empty batch.", "enum": ["one", "many", "none"] },
         "roles": { "description": "Any one of them may run it; empty means every role that reads the model.", "type": "array", "items": { "$ref": "#/$defs/qualified" } },
         "reads": { "description": "Field paths loaded into the batch besides id.", "$ref": "#/$defs/names" },
-        "params": { "description": "Arguments the caller gives, in display order; checked like field values and passed as params.args.", "type": "array", "items": { "$ref": "#/$defs/param" } },
+        "params": { "description": "Arguments the caller gives, in display order; checked like field values and passed as params.args.", "type": "array", "items": { "$ref": "#/$defs/param" }, "maxItems": 64 },
         "when": { "description": "The records the action applies to; the action is refused when a record of the batch does not match.", "$ref": "filter-ast.schema.json" },
         "writes": { "description": "The fields of the model the action sets, sorted; it may set no other on the model's records. Left out when not declared, never empty.", "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 },
         "sends": { "description": "The mails the action may send (ctx.after.mail), sorted; it may send no other. Left out when it sends none, never empty; an action that sends is never ai auto.", "type": "array", "items": { "$ref": "#/$defs/qualified" }, "minItems": 1 },
