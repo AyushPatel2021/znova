@@ -56,8 +56,8 @@ pub const MAX_ID_BYTES: usize = zn_sql::ident::MAX_IDENT_LEN + 1 + mail::MAX_MAI
 
 const _: () = {
     assert!(schedules::MAX_SCHEDULE_NAME <= mail::MAX_MAIL_NAME);
-    // A written view's name part (at most 63) is no longer than a mail's.
-    assert!(zn_sql::ident::MAX_IDENT_LEN <= mail::MAX_MAIL_NAME);
+    // A written view's name part is no longer than a mail's.
+    assert!(crate::check::views::NAME_MAX <= mail::MAX_MAIL_NAME);
     let mut i = 0;
     while i < crate::targets::TARGETS.len() {
         assert!(crate::targets::TARGETS[i].name.len() <= MAX_ID_BYTES);

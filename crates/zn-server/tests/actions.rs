@@ -1503,10 +1503,14 @@ fn a_refused_open_filter_value_reaches_no_answer_and_no_log() -> Result {
     zn_sql::block_on(async {
         let s = open_shop().await?;
         let canary = format!("canary-{}-open", s.acme.0 * 7919 + 104_729);
-        for filter in [
-            json!(["no_such_field", "=", canary]),
-            json!({ "and": [["number", "like", canary], ["state", "in", [canary]]], "x": canary }),
-            json!(["total", ">", canary]),
+        // Each filter with the code its refusal names: the path, the grammar, then the value stage.
+        for (filter, code) in [
+            (json!(["no_such_field", "=", canary]), "ZN-F201"),
+            (
+                json!({ "and": [["number", "like", canary], ["state", "in", [canary]]], "x": canary }),
+                "ZN-F200",
+            ),
+            (json!(["total", ">", canary]), "ZN-F204"),
         ] {
             let set = json!({ "ops": [], "open": { "filter": filter } });
             let answer = open_with(&s, "open_set", &set).await?;
@@ -1518,8 +1522,8 @@ fn a_refused_open_filter_value_reaches_no_answer_and_no_log() -> Result {
             );
             let message = answer.1["message"].as_str().unwrap_or_default();
             assert!(
-                message.contains("ZN-L632") && message.contains("ZN-F2"),
-                "{message}"
+                message.contains("ZN-L632") && message.contains(code),
+                "{code}: {message}"
             );
             assert!(!answer.1.to_string().contains(&canary), "{}", answer.1);
         }

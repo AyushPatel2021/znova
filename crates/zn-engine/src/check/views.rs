@@ -19,7 +19,7 @@ use crate::registry::{Field, Model, Registry, View};
 use crate::view_types::{KindState, ViewKey, ViewKind};
 
 /// The longest view name that is not a generated view's (11.1).
-const NAME_MAX: usize = 63;
+pub(crate) const NAME_MAX: usize = 63;
 
 /// The generated views' name suffixes and their kinds (11.4).
 const GENERATED: [(&str, &str); 3] = [("_list", "list"), ("_form", "form"), ("_search", "search")];
