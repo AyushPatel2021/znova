@@ -296,6 +296,39 @@ fn view_pointers_find_the_root_attribute_as_written() {
 }
 
 #[test]
+fn an_options_pointer_leads_to_the_options_attribute() {
+    let s = Scratch::new("locate-view-options");
+    let list = "<template>\n  <list-view\n    model=\"sales:order\"\n    sticky-columns=\"1, phone: 2\"\n    page=\"0\"\n    phone=\"x\"\n  >\n    <field name=\"number\" />\n  </list-view>\n</template>\n";
+    let views = s.path().join("views");
+    if let Err(e) = std::fs::create_dir_all(&views)
+        .and_then(|()| std::fs::write(views.join("order_list.vue"), list))
+    {
+        panic!("{e}");
+    }
+    let text = "{\"views\": [{\"id\": \"sales:order_list\"}]}";
+    let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    for (pointer, line) in [
+        ("/views/0/options/sticky_columns", 4),
+        // A device class is never taken for the attribute, even where one has its name.
+        ("/views/0/options/sticky_columns/phone", 4),
+        ("/views/0/options/page", 5),
+        // An option the file does not write, and the options as a whole: the root's line.
+        ("/views/0/options/group_page", 2),
+        ("/views/0/options/group_page/phone", 2),
+        ("/views/0/options", 2),
+    ] {
+        assert_eq!(
+            place(s.path(), &value, text, pointer),
+            Place {
+                file: "views/order_list.vue".to_owned(),
+                line: Some(line)
+            },
+            "{pointer}"
+        );
+    }
+}
+
+#[test]
 fn the_template_is_found_outside_script_and_style_and_single_quotes_count() {
     // A script block above the template whose text starts a line with `<template`, and a style
     // block likewise: neither is the template.
