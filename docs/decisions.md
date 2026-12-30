@@ -505,7 +505,9 @@ As built in `zn-runtime` (2026-11-21):
   `round(quantity x price, 2)` 13.4-14.0 to 9.1-9.6 ms, a sum over 5 lines each 30.7-32.6 to
   27.4-29.3 ms (the 50,000 line records dominate it), a nested formula of six operations 60.9-63.6 to
   25.7-27.1 ms; bytes allocated per batch 8.4-8.8 to 7.5-8.1 MiB, 28.7-29.0 to 25.7 MiB and 32.5-33.9
-  to 20.9-22.2 MiB. The text functions did not move (within noise). No bench in
+  to 20.9-22.2 MiB. The text functions did not move (within noise). Node 26.15.1
+  holds these: 26.13.1 and 26.15.1 in turns over twelve runs on the VM differ by at most 2 % on each of the three
+  (fastest of 30) and allocate the same within the runs' spread (2026-12-30, #972). No bench in
   `tools/bench-baselines.json` covers this path (they are zn-obs and zn-server benches), so no
   baseline changes; the gated number for QuickJS, where bundles run, is a zn-runtime bench over a
   built formula bundle (`docs/status.md`, Next).
