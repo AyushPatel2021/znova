@@ -2,17 +2,30 @@
 //! An argument is a value of a field kind, so it is checked like a field (name, texts, `pii`, kind
 //! options, default); on top of that it may not be a file or a many-valued relation, names are unique
 //! on the action, and a `money` argument's currency is a `ref` argument of the same action. A `ref`
-//! argument's target is resolved by the registry.
+//! argument's target is resolved by the registry. An action declares at most [`MAX_ACTION_PARAMS`]
+//! arguments.
 
 use std::collections::HashSet;
 
 use super::code;
 use super::local::Local;
 use super::names::list;
-use crate::manifest::{Action, Field, FieldKind, OnDelete, Param};
+use crate::manifest::{Action, Field, FieldKind, MAX_ACTION_PARAMS, OnDelete, Param};
 
 impl Local<'_> {
     pub(super) fn params(&mut self, action: &Action, at: &str) {
+        if action.params.len() > MAX_ACTION_PARAMS {
+            self.error(
+                code::ACTION_PARAMS,
+                format!("{at}/params"),
+                format!(
+                    "action {:?} declares {} arguments, over the {MAX_ACTION_PARAMS} one action may take",
+                    action.name,
+                    action.params.len()
+                ),
+                "take fewer arguments, or split the action",
+            );
+        }
         let mut names = HashSet::new();
         for (p, param) in action.params.iter().enumerate() {
             let pat = format!("{at}/params/{p}");
