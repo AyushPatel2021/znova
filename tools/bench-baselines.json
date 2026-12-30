@@ -21,7 +21,7 @@
   },
   "zn-logic/watch_reach": {
     "blocks": 3.33,
-    "ir": 2560.8,
+    "ir": 2464.8,
     "iterations": 3000
   },
   "zn-obs/render": {
