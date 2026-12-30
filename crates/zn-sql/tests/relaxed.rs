@@ -48,6 +48,7 @@ async fn migrated() -> Result<(TestDb, Migrator)> {
             control::migrator::release_numbered_column()?,
             control::migrator::release_sync_column()?,
             control::migrator::release_ids_column()?,
+            control::migrator::release_steps_column()?,
         ]
         .concat(),
     })
@@ -186,7 +187,7 @@ async fn the_mark_caps_the_trust_and_a_lowered_wait_keeps_the_one_before_as_the_
     let id = m
         .insert_release_marked(
             (ReleasePhase::Expanding, "sha", "key"),
-            serde_json::json!({}),
+            (serde_json::json!({}), serde_json::json!({"v": 1})),
             30_000,
         )
         .await?;
@@ -207,6 +208,26 @@ async fn the_mark_caps_the_trust_and_a_lowered_wait_keeps_the_one_before_as_the_
         Some((id, ReleasePhase::Expanded))
     );
     assert_eq!(m.latest_releases(3).await?, latest, "the same releases");
+    // The steps come back on every read and go once the release is contracted, on both writes.
+    let steps = || async { Ok::<_, zn_sql::DbError>(m.latest_releases(1).await?[0].steps.clone()) };
+    assert_eq!(steps().await?, Some(serde_json::json!({"v": 1})));
+    let held = m.latest_releases_held(1).await?.0;
+    assert_eq!(held.first(), latest.first(), "beside the lock too");
+    m.set_release_phase_marked(id, ReleasePhase::Contracted, id, 30_000)
+        .await?;
+    assert_eq!(steps().await?, None);
+    let second = m
+        .insert_release_marked(
+            (ReleasePhase::Expanding, "sha", "key"),
+            (serde_json::json!({}), serde_json::json!({"v": 1})),
+            30_000,
+        )
+        .await?;
+    m.set_release_phase(second, ReleasePhase::Expanded).await?;
+    assert_eq!(steps().await?, Some(serde_json::json!({"v": 1})));
+    m.set_release_phase(second, ReleasePhase::Contracted)
+        .await?;
+    assert_eq!(steps().await?, None);
 
     // The database's clock: a wait from now has not passed, none has.
     let from = m.database_clock().await?;

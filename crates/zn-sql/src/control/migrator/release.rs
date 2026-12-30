@@ -31,13 +31,15 @@ pub const FLAG_TABLE: &str = "zn_flag";
 pub const DEV: &str = "dev";
 
 const LATEST: &str = "SELECT \"id\", \"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\", \
-     \"ids_always\" \
+     \"ids_always\", \"steps\" \
      FROM \"zn_schema_release\" ORDER BY \"id\" DESC LIMIT $1::int8";
 const INSERT: &str = "INSERT INTO \"zn_schema_release\" \
      (\"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\", \"ids_always\") \
      VALUES ($1::text, $2::text, $3::jsonb, true, true) RETURNING \"id\"";
-const SET_PHASE: &str =
-    "UPDATE \"zn_schema_release\" SET \"phase\" = $2::text WHERE \"id\" = $1::int8";
+/// A contracted release has no step left to run, so its steps go with the phase.
+const SET_PHASE: &str = "UPDATE \"zn_schema_release\" SET \"phase\" = $2::text, \
+     \"steps\" = CASE WHEN $2::text = 'contracted' THEN NULL ELSE \"steps\" END \
+     WHERE \"id\" = $1::int8";
 const HAS_FLAG: &str = "SELECT EXISTS (SELECT 1 FROM \"zn_flag\" WHERE \"name\" = $1::text)";
 const SET_FLAG: &str =
     "INSERT INTO \"zn_flag\" (\"name\") VALUES ($1::text) ON CONFLICT (\"name\") DO NOTHING";
@@ -93,6 +95,12 @@ pub struct Release {
     /// an older framework recorded (the column's default). A column, not a key of `state`, so the
     /// release before still reads the state (`install-0010-ids`).
     pub ids_always: bool,
+    /// The steps of the release's plan as the install executor stored them, opaque here
+    /// (docs/decisions.md 5 "The install executor", #985): what a resumed run and a pending
+    /// contract run, whatever a newer planner would plan. `None` for a release an older framework
+    /// recorded and for a contracted one. A column, not a key of `state`, so the release before
+    /// still reads the state (`install-0013-steps`).
+    pub steps: Option<serde_json::Value>,
 }
 
 /// The ops creating `zn_schema_release` and `zn_flag`, owner only. The install executor's framework
@@ -181,7 +189,8 @@ impl Migrator {
         rows.iter().map(|row| release_of(row)).collect()
     }
 
-    /// Appends a release; returns its id.
+    /// Appends a release without its steps, as an older framework recorded one (a run records them,
+    /// [`Migrator::insert_release_marked`]); returns its id.
     ///
     /// # Errors
     /// `ZN-S321`; `ZN-S322` when no id comes back.
@@ -205,7 +214,7 @@ impl Migrator {
         }
     }
 
-    /// Moves release `id` to `phase`.
+    /// Moves release `id` to `phase`; a contracted one loses its steps ([`Release::steps`]).
     ///
     /// # Errors
     /// `ZN-S321`.
@@ -256,10 +265,10 @@ impl Migrator {
 }
 
 /// The columns of a release row, as [`release_of`] reads them.
-pub(super) const RELEASE_COLUMNS: usize = 6;
+pub(super) const RELEASE_COLUMNS: usize = 7;
 
-/// A release of its row's `id`, `phase`, `plan_sha256`, `state`, `numbered_indexes` and
-/// `ids_always` (also read beside the relaxed mark, `relaxed.rs`).
+/// A release of its row's `id`, `phase`, `plan_sha256`, `state`, `numbered_indexes`, `ids_always`
+/// and `steps` (also read beside the relaxed mark, `relaxed.rs`).
 pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
     match row {
         [
@@ -269,6 +278,7 @@ pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
             Some(Value::Json(state)),
             Some(Value::Bool(numbered)),
             Some(Value::Bool(ids)),
+            steps @ (None | Some(Value::Json(_))),
         ] => Ok(Release {
             id: *id,
             phase: ReleasePhase::parse(phase)
@@ -277,6 +287,10 @@ pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
             state: state.clone(),
             numbered_indexes: *numbered,
             ids_always: *ids,
+            steps: match steps {
+                Some(Value::Json(steps)) => Some(steps.clone()),
+                _ => None,
+            },
         }),
         _ => Err(DbError::Decode(
             "a release row has another shape".to_owned(),
@@ -300,7 +314,7 @@ impl Migrator {
     ) -> Result<(Vec<Release>, bool, bool), DbError> {
         let sql = format!(
             "SELECT \"r\".\"id\", \"r\".\"phase\", \"r\".\"plan_sha256\", \"r\".\"state\", \
-             \"r\".\"numbered_indexes\", \"r\".\"ids_always\", {}, {} \
+             \"r\".\"numbered_indexes\", \"r\".\"ids_always\", \"r\".\"steps\", {}, {} \
              FROM (SELECT 1) AS \"one\" LEFT JOIN LATERAL ({LATEST}) AS \"r\" ON true \
              ORDER BY \"r\".\"id\" DESC",
             super::instances::holds_lock(2),
@@ -360,22 +374,22 @@ pub fn release_numbered_column() -> Result<Vec<DdlOp>, IdentError> {
 
 // ── a release whose numbered builds were refused | docs/decisions.md 7.17 part 4 ──
 
-/// Marks an expanding release as an older framework's: its numbered indexes not built, its plan the
-/// one without those builds. Guarded, so only the expanding release that recorded them changes; a
+/// Marks an expanding release as an older framework's: its numbered indexes not built, its plan and
+/// its steps the ones without those builds. Guarded, so only the expanding release that recorded them changes; a
 /// release already marked with the same hash is only read, so the mark taken again (a run that
 /// stopped right after it) writes nothing and still answers true. One statement: the update, and
 /// the read on the snapshot before it.
 const MARK_OLDER: &str = "WITH \"m\" AS (UPDATE \"zn_schema_release\" SET \"numbered_indexes\" = false, \
-     \"plan_sha256\" = $2::text WHERE \"id\" = $1::int8 AND \"phase\" = 'expanding' \
-     AND \"numbered_indexes\" RETURNING 1) \
+     \"plan_sha256\" = $2::text, \"steps\" = $3::jsonb WHERE \"id\" = $1::int8 \
+     AND \"phase\" = 'expanding' AND \"numbered_indexes\" RETURNING 1) \
      SELECT EXISTS (SELECT 1 FROM \"m\") OR EXISTS (SELECT 1 FROM \"zn_schema_release\" \
      WHERE \"id\" = $1::int8 AND \"phase\" = 'expanding' AND NOT \"numbered_indexes\" \
      AND \"plan_sha256\" = $2::text)";
 
 impl Migrator {
     /// Records the expanding release `id` as one that does not build its installed numbered fields'
-    /// indexes, with `plan_sha256`, the hash of its plan without them, so the run finishes it and a
-    /// contract plans again to that hash, as for a release an older framework left (the rows of
+    /// indexes, with `plan_sha256`, the hash of its plan without them, and that plan's `steps`
+    /// ([`Release::steps`]), so the run finishes it and its contract runs without them (the rows of
     /// one tenant refused a build; docs/decisions.md 7.17 part 4). Returns whether the release is
     /// so marked: true when this call marked it, and also when it already was with this same hash
     /// (nothing is written then, so the mark is idempotent); false, with nothing changed, when `id`
@@ -383,8 +397,17 @@ impl Migrator {
     ///
     /// # Errors
     /// `ZN-S321`; `ZN-S322` when the answer is not one boolean.
-    pub async fn mark_release_older(&self, id: i64, plan_sha256: &str) -> Result<bool, DbError> {
-        let params = vec![Value::Int(id), Value::Text(plan_sha256.to_owned())];
+    pub async fn mark_release_older(
+        &self,
+        id: i64,
+        plan_sha256: &str,
+        steps: serde_json::Value,
+    ) -> Result<bool, DbError> {
+        let params = vec![
+            Value::Int(id),
+            Value::Text(plan_sha256.to_owned()),
+            Value::Json(steps),
+        ];
         let rows = run(&self.client, &stmt(MARK_OLDER, params)).await?;
         match rows.as_slice() {
             [row] => match row.as_slice() {
@@ -447,6 +470,30 @@ pub fn release_ids_column() -> Result<Vec<DdlOp>, IdentError> {
             ty: ColumnType::Boolean,
             not_null: true,
             default: Some(DefaultExpr::Value(ddl::Literal::Bool(false))),
+        },
+    }])
+}
+
+// ── the steps a release recorded | docs/decisions.md 5 "The install executor", #985 ──
+
+/// The column [`Release::steps`] reads.
+pub const STEPS_COLUMN: &str = "steps";
+
+/// The op adding [`STEPS_COLUMN`] to `zn_schema_release`: nullable `jsonb` with no default, so the
+/// add is metadata only (no rewrite, no backfill) and every release recorded before it reads as one
+/// without steps, which is planned again. The install executor's framework migration list holds it
+/// (`install-0013-steps`).
+///
+/// # Errors
+/// Never in practice: the names are fixed and valid.
+pub fn release_steps_column() -> Result<Vec<DdlOp>, IdentError> {
+    Ok(vec![DdlOp::AddColumn {
+        table: Ident::new(RELEASE_TABLE)?,
+        column: ddl::Column {
+            name: Ident::new(STEPS_COLUMN)?,
+            ty: ColumnType::Jsonb,
+            not_null: false,
+            default: None,
         },
     }])
 }

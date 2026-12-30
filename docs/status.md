@@ -234,6 +234,10 @@ model of a record that is not the batch's or the run's own, a change that must f
 op, a record is told by what it is and never by an `id` key, a `ref_many` takes created records and reads back what was
 written, `children` `.remove()` takes its own rows only, and an action returns nothing; end to end in `tests/actions.rs`;
 base 0.6.5, the sales example 0.2.7. Next: PR 2 of #980 (what reads back, and the types).
+A release runs the steps it recorded (#985; decisions 5 "The install executor", *The recorded steps*): `zn_schema_release.steps`
+(`install-0013-steps`, `zn_install::steps`) holds its plan's steps, so a later planner no longer strands a pending contract
+or a stopped upgrade; `zn plan` shows the pending contract, and the upgrade gate finishes a stopped run of the release
+before and runs the contract it left. #982, #987 and #906 build on it; an older `zn` planning on a newer database is #986.
 The server's outbound client (EG1, #943; decisions 7.2 "Shared bounds"): the start builds one `zn_egress::Egress`
 from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; out of range `ZN-H430` with `ZN-G819`,
 root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).

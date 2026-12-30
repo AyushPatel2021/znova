@@ -315,6 +315,7 @@ async fn recorded_before_path_indexes(t: &zn_testkit::TestDb, modules: &[Module]
         retired: &zn_install::source::retired(modules),
         app_role: &common::app_role()?,
         path_indexes: None,
+        path_indexes_recorded: None,
         older_files: false,
         numbered_held: true,
         ids: zn_schema::Ids::Held,
@@ -330,7 +331,8 @@ async fn recorded_before_path_indexes(t: &zn_testkit::TestDb, modules: &[Module]
         t,
         &format!(
             "DROP INDEX \"shop_item__price__px\"; UPDATE \"zn_schema_release\" SET \
-             \"state\" = \"state\" - 'path_indexes', \"plan_sha256\" = '{sha}' WHERE \"id\" = 1"
+             \"state\" = \"state\" - 'path_indexes', \"plan_sha256\" = '{sha}', \"steps\" = NULL \
+             WHERE \"id\" = 1"
         ),
     )
     .await
@@ -415,6 +417,7 @@ async fn a_release_an_older_framework_left_expanding_is_finished_without_them() 
         retired: &retired,
         app_role: &common::app_role()?,
         path_indexes: None,
+        path_indexes_recorded: None,
         older_files: false,
         numbered_held: true,
         ids: zn_schema::Ids::Held,

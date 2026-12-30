@@ -193,6 +193,8 @@ fn push(version: &mut SchemaVersion, release: [Option<Value>; 4]) -> Result<(), 
                 numbered_indexes: false,
                 // The same: `install-0010-ids` may be pending (decisions 5 "Ids generated always").
                 ids_always: false,
+                // The same: `install-0013-steps` may be pending, and a start runs no step.
+                steps: None,
             });
             Ok(())
         }

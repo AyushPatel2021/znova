@@ -176,3 +176,72 @@ fn migrate_json_reports_what_the_run_did_and_sent() -> Result {
         Ok(())
     })?
 }
+
+// ── the pending contract | #985 ──
+
+/// `zn plan` shows the release that waits for its contract, as it recorded its steps or planned
+/// again, or why it cannot run; nothing once it ran.
+#[test]
+fn plan_shows_the_contract_a_release_waits_for() -> Result {
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let at = |version: u8| -> Result<zn_cli::Env> {
+            let fixture = modules().join(format!("../spec/upgrade/fixture/{version}"));
+            let path = std::env::join_paths([modules(), fixture])?;
+            env(&db, std::path::Path::new(&path))
+        };
+        let (status, out, err) = zn(&["migrate", "--contract"], &at(1)?).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        let two = at(2)?;
+        let json = async || -> Result<Value> {
+            let (status, out, err) = zn(&["plan", "--json"], &two).await;
+            assert_eq!((status, err.as_str()), (0, ""), "{out}");
+            Ok(serde_json::from_str::<Value>(&out)?["pending_contract"].clone())
+        };
+        assert_eq!(json().await?, Value::Null, "release 1 is contracted");
+        let (status, out, err) = zn(&["migrate"], &two).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+
+        let recorded = json().await?;
+        assert_eq!(recorded["release"], 2, "{recorded}");
+        let steps = recorded["steps"].as_array().ok_or("steps")?.clone();
+        assert_eq!(steps.len(), 1, "{recorded}");
+        assert_eq!(steps[0]["phase"], "contract");
+        assert_eq!(steps[0]["stage"], "DropIndex");
+        assert_eq!(steps[0]["subject"], "upgrade_fixture:item.note");
+        assert_eq!(recorded["planned_again"], Value::Null, "{recorded}");
+        assert_eq!(recorded["refused"], Value::Null, "{recorded}");
+        let (_, out, _) = zn(&["plan"], &two).await;
+        assert!(
+            out.contains("pending contract of release 2: 1 step(s)\n  contract R"),
+            "{out}"
+        );
+
+        // Without its steps the release is planned again, to the same step.
+        let owner = zn_sql::admin::Admin::connect(db.owner_url()).await?;
+        owner
+            .script("UPDATE zn_schema_release SET steps = NULL WHERE id = 2")
+            .await?;
+        let again = json().await?;
+        assert_eq!(again["steps"], recorded["steps"], "{again}");
+        assert!(again["planned_again"].is_string(), "{again}");
+        let (_, out, _) = zn(&["plan"], &two).await;
+        assert!(out.contains("1 step(s), planned again: "), "{out}");
+
+        // Another hash: no run of this zn can contract it, and the plan says so.
+        owner
+            .script("UPDATE zn_schema_release SET plan_sha256 = repeat('0', 64) WHERE id = 2")
+            .await?;
+        let refused = json().await?;
+        assert_eq!(refused["steps"], serde_json::json!([]), "{refused}");
+        assert!(
+            refused["refused"]
+                .as_str()
+                .is_some_and(|t| t.contains("zn migrate --contract")),
+            "{refused}"
+        );
+        let (_, out, _) = zn(&["plan"], &two).await;
+        assert!(out.contains("release 2: cannot run: "), "{out}");
+        Ok(())
+    })?
+}

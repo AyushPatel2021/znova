@@ -43,6 +43,7 @@ pub mod roles;
 pub mod schema;
 pub mod shipped;
 pub mod source;
+mod steps;
 pub mod sync;
 pub mod tenant;
 
@@ -62,7 +63,7 @@ use zn_sql::query::TenantId;
 
 #[cfg(feature = "test-clock")]
 pub use apply::RelaxSleep;
-pub use apply::{Retry, plan_sha256};
+pub use apply::{PendingContract, Retry, plan_sha256};
 pub use cascade::{CascadeWait, CascadeWaits};
 pub use error::{InstallError, RelaxCause};
 pub use fit::{Behind, Fit, fit};
@@ -1163,26 +1164,56 @@ fn recordable(target: &[Manifest]) -> Result<(), InstallError> {
 // ── the installed numbered fields' indexes (docs/decisions.md 7.17 part 4, #573) ──
 
 impl Executor {
-    /// [`Executor::installed`] with whether the newest settled release was recorded by a framework
-    /// that builds the installed numbered fields' unique indexes
-    /// (`zn_sql::control::Release::numbered_indexes`), from one read of the releases: what `zn plan`
-    /// passes as `zn_schema::PlanInput::numbered_held`, as a run does; and how a plan from it makes
-    /// ids (`zn_schema::PlanInput::ids`, from `zn_sql::control::Release::ids_always`; decisions 5
-    /// "Ids generated always").
+    /// [`Executor::installed`] with what else `zn plan` needs to plan and show what a run would do
+    /// ([`Installed`]), from one read of the releases.
     ///
     /// # Errors
     /// `ZN-M080`, `ZN-M079`.
-    pub async fn installed_numbered(
-        &self,
-    ) -> Result<(State, bool, bool, zn_schema::Ids), InstallError> {
+    pub async fn installed_numbered(&self) -> Result<Installed, InstallError> {
         let m = self.migrator().await?;
         let releases = apply::releases(&m).await?;
         let dev = m
             .has_flag(DEV)
             .await
             .map_err(InstallError::db("reading the dev flag"))?;
-        let ids = apply::settled_ids(releases.ids.settled);
-        Ok((releases.state, dev, releases.numbered.settled, ids))
+        Ok(Installed {
+            dev,
+            numbered_held: releases.numbered.settled,
+            ids: apply::settled_ids(releases.ids.settled),
+            pending: apply::pending_contract(&releases, &self.app_role),
+            state: releases.state,
+        })
+    }
+}
+
+/// What is installed, as `zn plan` reads it ([`Executor::installed_numbered`]).
+#[derive(Debug)]
+pub struct Installed {
+    /// The newest settled release's state; empty on a fresh database.
+    pub state: State,
+    /// The database is flagged `dev`.
+    pub dev: bool,
+    /// The settled release was recorded by a framework that builds the installed numbered fields'
+    /// unique indexes (`zn_schema::PlanInput::numbered_held`).
+    pub numbered_held: bool,
+    /// How a plan from it makes ids (`zn_schema::PlanInput::ids`; decisions 5 "Ids generated
+    /// always").
+    pub ids: zn_schema::Ids,
+    /// The contract still waiting, which a new release runs first (#985).
+    pub pending: Option<PendingContract>,
+}
+
+impl Installed {
+    /// A database before its first install run.
+    #[must_use]
+    pub fn nothing() -> Self {
+        Self {
+            state: State::default(),
+            dev: false,
+            numbered_held: false,
+            ids: zn_schema::Ids::Adopt,
+            pending: None,
+        }
     }
 }
 

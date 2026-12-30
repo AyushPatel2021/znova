@@ -4,8 +4,9 @@
 //! column or link table of every stored field, by stable key).
 //!
 //! The catalog is kept here, not derived, because a renamed model keeps its table: the registry and the
-//! next plan resolve names through it. Contract steps are planned again from the previous release and
-//! this one's target and retired ids, so no DDL is ever stored.
+//! next plan resolve names through it. The steps of its plan are in a column of their own (`crate::steps`); a
+//! release without them is planned again from the previous release and this one's target and retired
+//! ids.
 
 use std::collections::BTreeSet;
 
