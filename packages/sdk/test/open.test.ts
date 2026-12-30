@@ -14,11 +14,16 @@ import type { ManifestJson } from "../src/manifest.ts";
 import * as records from "../src/records.ts";
 import { build, MODULE_TS, readJson, withScratch, writeModule } from "./helpers.ts";
 
-const READS = { state: { k: "enum" } } as const;
+const READS = { state: { k: "enum" }, customer: { k: "ref" } } as const;
 const FIELDS = { state: { k: "enum", w: true } } as const;
 const PARAMS = { now: 0, today: "2024-01-31", user: "7", company: "3", companies: ["3"], tenant: "1", args: {} } as unknown as Params;
-/** Orders 4 and 5. */
-const TWO = { length: 2, cols: { id: BigInt64Array.from([4n, 5n]), state: ["draft", "draft"] }, valid: {} } as unknown as Batch;
+/** Orders 4 and 5, of customers 8 and 9. */
+const TWO = { length: 2, cols: { id: BigInt64Array.from([4n, 5n]), state: ["draft", "draft"], customer: BigInt64Array.from([8n, 9n]) }, valid: {} } as unknown as Batch;
+
+interface Order {
+  readonly id: bigint;
+  readonly customer: { readonly id: bigint };
+}
 
 interface Ctx {
   open(where: unknown): void;
@@ -26,8 +31,8 @@ interface Ctx {
 }
 
 /** Runs one batch action over orders 4 and 5 of `t:order`, whose targets are `targets` (left out: none declared). */
-function run(body: (orders: readonly { readonly id: bigint }[], ctx: Ctx) => void, targets?: readonly string[]): unknown {
-  return records.action((rs: unknown, c: unknown) => body(rs as { id: bigint }[], c as Ctx), true, "t:order", READS, FIELDS, TWO, PARAMS, targets === undefined ? undefined : { targets });
+function run(body: (orders: readonly Order[], ctx: Ctx) => void, targets?: readonly string[]): unknown {
+  return records.action((rs: unknown, c: unknown) => body(rs as Order[], c as Ctx), true, "t:order", READS, FIELDS, TWO, PARAMS, targets === undefined ? undefined : { targets });
 }
 
 test("ctx.open writes open: the model always, a record's id, a created record's label, a filter, a view and a target", () => {
@@ -65,7 +70,7 @@ test("ctx.open writes open: the model always, a record's id, a created record's 
 });
 
 test("ctx.open refuses a second call, an undeclared target, a record with a filter and a filter that is not JSON data (ZN-L633)", () => {
-  const refused = (body: (orders: readonly { readonly id: bigint }[], ctx: Ctx) => void, message: RegExp, targets?: readonly string[]): void => {
+  const refused = (body: (orders: readonly Order[], ctx: Ctx) => void, message: RegExp, targets?: readonly string[]): void => {
     assert.throws(() => run(body, targets), (error: unknown) => {
       assert.ok(error instanceof Error);
       assert.match(error.message, /^ZN-L633: ctx\.open: /);
@@ -196,4 +201,47 @@ export const Lead = model("crm:lead", {
     assert.throws(() => bundle["crm$lead$action$copy"]?.(one, params("pane")), /^Error: ZN-L633: ctx\.open: target "pane" is not one of the action's targets \(current, new\)/);
     assert.deepEqual(bundle["crm$lead$action$list"]?.(one, PARAMS), { ops: [], open: { model: "crm:lead", filter: ["title", "=", "Roof"] } });
   });
+});
+
+test("a record opens under its own model: a batch record or a created one under theirs, any other only under the model named (ZN-L633)", () => {
+  const refused = (body: (orders: readonly Order[], ctx: Ctx) => void, message: RegExp): void =>
+    assert.throws(() => run(body), (error: unknown) => error instanceof Error && error.message.startsWith("ZN-L633: ctx.open: ") && message.test(error.message));
+  const NAME = /the record is not one of the batch or one this run created, so name its model: \{ model, record \}/;
+  // A related record carries only its id: opening it under the action's model would open another order.
+  refused((os, ctx) => ctx.open({ record: os[0]?.customer }), NAME);
+  assert.deepEqual(run((os, ctx) => ctx.open({ model: "t:contact", record: os[0]?.customer })), { ops: [], open: { model: "t:contact", id: 8 } });
+  // Any other object with an id, and a record of another run's batch, alike.
+  refused((_, ctx) => ctx.open({ record: { id: 4n } }), NAME);
+  assert.deepEqual(run((_, ctx) => ctx.open({ model: "t:line", record: { id: 4n } })), { ops: [], open: { model: "t:line", id: 4 } });
+  let kept: Order | undefined;
+  run((os) => {
+    kept = os[0];
+  });
+  refused((_, ctx) => ctx.open({ record: kept }), NAME);
+  // A record of this run's batch is of the action's model; naming another is refused, naming it is the same.
+  refused((os, ctx) => ctx.open({ model: "t:invoice", record: os[0] }), /a record of the batch is a t:order, not a t:invoice/);
+  assert.deepEqual(run((os, ctx) => ctx.open({ model: "t:order", record: os[0] })), { ops: [], open: { model: "t:order", id: 4 } });
+  // An id opens under the model named, else the action's.
+  assert.deepEqual(run((_, ctx) => ctx.open({ model: "t:contact", record: 8n })), { ops: [], open: { model: "t:contact", id: 8 } });
+});
+
+test("a filter nests at most MAX_OPEN_FILTER_DEPTH levels, what the host's write set parse reads (ZN-L633 past it)", () => {
+  assert.equal(records.MAX_OPEN_FILTER_DEPTH, 125);
+  const nested = (levels: number): unknown => {
+    let filter: unknown = ["state", "=", "draft"];
+    for (let i = 1; i < levels; i += 1) filter = { not: filter };
+    return filter;
+  };
+  const deepest = nested(records.MAX_OPEN_FILTER_DEPTH);
+  assert.deepEqual(run((_, ctx) => ctx.open({ filter: deepest })), { ops: [], open: { model: "t:order", filter: deepest } });
+  // The write set the host parses: its root and open, then the filter's levels, within serde_json's 127.
+  const text = JSON.stringify(run((_, ctx) => ctx.open({ filter: deepest })));
+  let depth = 0;
+  let most = 0;
+  for (const c of text) {
+    if (c === "{" || c === "[") most = Math.max(most, (depth += 1));
+    else if (c === "}" || c === "]") depth -= 1;
+  }
+  assert.equal(most, 127);
+  assert.throws(() => run((_, ctx) => ctx.open({ filter: nested(records.MAX_OPEN_FILTER_DEPTH + 1) })), /^Error: ZN-L633: ctx\.open: filter(\.not)+ nests a list or an object deeper than 125 levels, past what the host reads/);
 });

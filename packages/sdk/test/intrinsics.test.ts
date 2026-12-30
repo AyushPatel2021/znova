@@ -66,6 +66,7 @@ test("without a patch, every glue path gives its result: the write set, the refu
   // ctx.open (#919): the write set's `open`, the filter copied as given.
   assert.deepEqual((ok("open: a record, a view and a declared target") as { open: unknown }).open, { model: "crm:item", id: 1, view: "crm:item_form", target: "pane" });
   assert.deepEqual((ok("open: a created record") as { open: unknown }).open, { model: "crm:tag", id: { tmp: "new1" } });
+  assert.deepEqual((ok("open: a related record under its model") as { open: unknown }).open, { model: "crm:item", id: 5 });
   const part = ["note", "=", "x"];
   assert.deepEqual((ok("open: a filter, copied, a part met twice") as { open: unknown }).open, { model: "crm:item", filter: { and: [["amount", ">=", 2], { not: ["note", "in", ["a", null]] }, { or: [part, part] }] } });
   for (const name of Object.keys(baseline).filter((n) => n.startsWith("open: ") && n.endsWith("(ZN-L633)"))) refused(name, "ZN-L633");

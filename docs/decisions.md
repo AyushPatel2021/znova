@@ -1915,16 +1915,20 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   (`logic.open_target`); an `open` from a call that has no screen (a schedule, an automation, an inbound
   hook) is `ZN-L631` (`logic.open_no_screen`); one that does not resolve (a model or view the module does
   not see, a malformed id, an unknown label, an id with a filter, a filter the engine refuses) is `ZN-L632`
-  (`logic.open_unresolved`); the SDK glue refuses a second `ctx.open`, an undeclared target or a record with
-  a filter inside the engine with `ZN-L633` (`logic.open_call`), which is thrown, so it answers 422 like any
+  (`logic.open_unresolved`); the SDK glue refuses inside the engine with `ZN-L633` (`logic.open_call`) a
+  second `ctx.open` in a run, an undeclared target, a record with a filter, a record of another model than
+  the one named (a record of the batch is of the action's model, a created one of its own; any other
+  record, such as a related one or a child row, opens only under a model named, never the action's by
+  default), a filter that is not plain JSON data or nests deeper than 125 levels (serde_json's stop on the
+  host's write set parse), and any other malformed call; it is thrown, so it answers 422 like any
   `logic.error` (lead, 2026-12-30). Nothing is written. The glue gets the action's declared targets in one
   frozen options object beside `writes` and `sends`, and `ctx.open`'s `filter` is the filter JSON, since a
-  condition made at run time cannot become a filter inside the bundle (typed builders: #962). A filter in `open`
+  condition made at run time cannot become a filter inside the bundle (typed builders: #961). A filter in `open`
   meets the caller-filter caps at the answer and the read check of rule 9 when the list opens; `open` is
   stored with a keyed answer like any answer body, inside `ZN_IDEMPOTENCY_ANSWER_BYTES`. A dry run checks it
   and returns none; a keyed replay returns it. The host never reads the record it names (rule 9). No
   statement is added. Until PR 2 the write set's reader refuses an `open` key as it refuses every unknown
-  key (`logic.contract`), and the manifest schema's action text names no `open`. Reason: the client must
+  key (`logic.contract`). Reason: the client must
   never guess where a screen goes, and a declared set lets the answer choose by result without the client
   trusting it beyond what the module wrote at build time.
 
@@ -6471,7 +6475,8 @@ measured unless marked as a guess.
     characters; depth 32) and advisory only (stderr, no change to the manifest or the exit status).
   - Actions may assign (`order.state = "confirmed"`, `order.set({...})`, `order.lines.add({...})`,
     `ctx.create(...)`): recorded into the write set, applied by the host through the normal write path in
-    one transaction (still a proposal; AI-safe; all-or-nothing). Effects: jobs are enqueued inside that
+    one transaction (still a proposal; AI-safe; all-or-nothing). `ctx.open(...)` records the one screen the
+    answer opens, within the action's declared targets (2.2 "Where an action's screen opens"). Effects: jobs are enqueued inside that
     transaction and run after commit; mail and outbound calls go out through a job or the outbox (section
     3), never inside the transaction (`ctx.after` declares them).
   - Frontend and backend: the browser may propose, the server decides. Computes run on both sides; view

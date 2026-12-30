@@ -774,21 +774,38 @@ class Recorder {
     const out: Record<string, unknown> = {};
     if (record !== undefined) {
       const id = this.recordRef(record, bad);
-      // A record this run created opens under its own model, which a given model must name.
-      const created = createdEntry(record);
-      if (created !== undefined && model !== undefined && model !== created.handle.model) return bad(`the created record ${created.handle.tmp} is a ${created.handle.model}, not a ${model}`);
-      put(out, "model", created?.handle.model ?? model ?? this.model);
+      put(out, "model", this.recordModel(record, model, bad));
       put(out, "id", id);
     } else {
       put(out, "model", model ?? this.model);
     }
     if (filter !== undefined) {
       if (typeof filter !== "object" || filter === null) return bad("filter is the filter JSON: an object, or a [path, op, value] list");
-      put(out, "filter", plainJson(filter, "filter", bad, new SetOf<object>()));
+      put(out, "filter", plainJson(filter, "filter", bad, new SetOf<object>(), 1));
     }
     if (view !== undefined) put(out, "view", view);
     if (target !== undefined) put(out, "target", target);
     this.opened = out as OpenJson;
+  }
+
+  /**
+   * The model `record` (already checked by `recordRef`) opens under, `model` the one `ctx.open` named: a record
+   * this run created opens under its own model and a record of this run's batch under the action's, which a named
+   * model must equal; an id under the named model or the action's. Any other record (a related record, a child
+   * row, a batch record of another run, an `{ id }` object) says nothing of its model, so it needs one named.
+   */
+  private recordModel(record: unknown, model: string | undefined, bad: (why: string) => never): string {
+    if (typeof record === "bigint") return model ?? this.model;
+    const created = createdEntry(record);
+    if (created !== undefined) {
+      if (model !== undefined && model !== created.handle.model) return bad(`the created record ${created.handle.tmp} is a ${created.handle.model}, not a ${model}`);
+      return created.handle.model;
+    }
+    if (draftRecorder(record) === this) {
+      if (model !== undefined && model !== this.model) return bad(`a record of the batch is a ${this.model}, not a ${model}`);
+      return this.model;
+    }
+    return model ?? bad("the record is not one of the batch or one this run created, so name its model: { model, record } (a related record or a child row opens under its own model, never the action's)");
   }
 }
 
@@ -1635,6 +1652,24 @@ function decimalsOf(v: unknown): number {
 /** The targets of an action that declares none (decisions 4.5). */
 const DEFAULT_TARGETS: readonly string[] = freeze(["current"]);
 
+/**
+ * The most levels of lists and objects a filter in `ctx.open` nests (the filter itself is level 1): the host parses
+ * a write set with serde_json's recursion stop of 128 on, which reads at most 127 levels, and the write set's root
+ * and its `open` take two, so a deeper filter could never reach the host's checks (`zn-runtime` `quickjs/from_js.rs`).
+ */
+export const MAX_OPEN_FILTER_DEPTH = 125;
+
+/** The recorder of `record` when it is an action draft, read from its private field (a proxy or any other object has none). */
+function draftRecorder(record: unknown): Recorder | undefined {
+  if (typeof record !== "object" || record === null) return undefined;
+  try {
+    return recorderOf(record as DraftBase);
+  } catch {
+    // Reading a private field of an object that lacks it throws a TypeError, without running module code.
+    return undefined;
+  }
+}
+
 /** What an action declares besides its reads, as the glue passes it: each key only when the manifest has it. */
 export interface ActionOptions {
   /** The fields of its records it may set (left out: every writable one). */
@@ -1659,12 +1694,13 @@ function optionList(options: ActionOptions | undefined, key: keyof ActionOptions
  * keys, all the way down; `bad` otherwise, and for a value that holds itself (`onPath`, the objects being walked).
  * Walked by index with the captured built-ins, each property read once, so the copy is what was checked.
  */
-function plainJson(value: unknown, at: string, bad: (why: string) => never, onPath: Set<object>): unknown {
+function plainJson(value: unknown, at: string, bad: (why: string) => never, onPath: Set<object>, depth: number): unknown {
   if (value === null || typeof value === "string" || typeof value === "boolean") return value;
   if (typeof value === "number") return isFinite(value) ? value : bad(`${at} is ${StringOf(value)}, which JSON cannot hold`);
   if (typeof value === "bigint") return bad(`${at} is a bigint, which JSON cannot hold: write an id as a number or as its decimal text`);
   if (typeof value !== "object") return bad(`${at} is ${typeof value === "undefined" ? "undefined" : `a ${typeof value}`}, not JSON data`);
   if (setHas(onPath, value)) return bad(`${at} holds itself`);
+  if (depth > MAX_OPEN_FILTER_DEPTH) return bad(`${at} nests a list or an object deeper than ${StringOf(MAX_OPEN_FILTER_DEPTH)} levels, past what the host reads`);
   if (getOwnPropertySymbols(value).length > 0) return bad(`${at} has a symbol key, not JSON data`);
   const prototype: unknown = getPrototypeOf(value);
   setAdd(onPath, value);
@@ -1673,7 +1709,7 @@ function plainJson(value: unknown, at: string, bad: (why: string) => never, onPa
     if (prototype !== arrayPrototype) return bad(`${at} is not a plain array`);
     const list: readonly unknown[] = value;
     const copy: unknown[] = [];
-    for (let i = 0; i < list.length; i += 1) push(copy, plainJson(list[i], `${at}/${StringOf(i)}`, bad, onPath));
+    for (let i = 0; i < list.length; i += 1) push(copy, plainJson(list[i], `${at}/${StringOf(i)}`, bad, onPath, depth + 1));
     out = copy;
   } else {
     if (prototype !== objectPrototype && prototype !== null) return bad(`${at} is not a plain object`);
@@ -1682,7 +1718,7 @@ function plainJson(value: unknown, at: string, bad: (why: string) => never, onPa
     for (let i = 0; i < given.length; i += 1) {
       const pair = given[i];
       const key = pair?.[0] ?? "";
-      put(copy, key, plainJson(pair?.[1], `${at}.${key}`, bad, onPath));
+      put(copy, key, plainJson(pair?.[1], `${at}.${key}`, bad, onPath, depth + 1));
     }
     out = copy;
   }

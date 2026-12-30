@@ -203,6 +203,8 @@ const CALLS: Readonly<Record<string, () => unknown>> = {
   // Options without their own targets: an inherited list never widens them.
   "open: an action declaring writes but no targets opens at current only (ZN-L633)": () =>
     action((_, c) => (c as Ctx).open({ target: "pane" }), true, "crm:item", shape(READS), shape(FIELDS), batch(), PARAMS, frozenJson('{"writes":["note"]}') as { writes: readonly string[] }),
+  "open: a related record without its model (ZN-L633)": () => opens({ record: undefined }, false, (r) => r.parent),
+  "open: a related record under its model": () => opens({ model: "crm:item" }, false, (r) => r.parent),
   "open: a record with a filter (ZN-L633)": () => act((r, ctx) => ctx.open({ record: r, filter: ["note", "=", "x"] }), undefined, undefined, true),
   "open: a bigint in the filter (ZN-L633)": () => opens({ filter: ["parent", "=", 5n] }),
   "open: NaN in the filter (ZN-L633)": () => opens({ filter: ["amount", "=", Number.NaN] }),
@@ -216,11 +218,11 @@ const CALLS: Readonly<Record<string, () => unknown>> = {
   },
 };
 
-/** An action run per record whose first record opens `where`, naming itself as `record` when `record`. */
-function opens(where: Readonly<Record<string, unknown>>, record = false): unknown {
+/** An action run per record whose first record opens `where`, naming itself as `record` when `record`, or what `pick` takes from it. */
+function opens(where: Readonly<Record<string, unknown>>, record = false, pick?: (r: Draft) => unknown): unknown {
   let first = true;
   return act((r, ctx) => {
-    if (first) ctx.open(record ? { ...where, record: r } : where);
+    if (first) ctx.open(pick !== undefined ? { ...where, record: pick(r) } : record ? { ...where, record: r } : where);
     first = false;
   });
 }

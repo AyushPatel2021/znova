@@ -158,7 +158,10 @@ export interface AfterCtx {
 
 /** What `ctx.open` may name besides the record or the filter (decisions 2.2, 4.5). */
 interface OpenBase {
-  /** The model whose screen opens: by default the created record's model, else the action's own. */
+  /**
+   * The model whose screen opens. Left out: a created record's own model, else the action's. A record of the batch
+   * or a created record must be of the model named; any other record (a related record, a child row) needs it named.
+   */
   readonly model?: string;
   /** A view of that model, `<module>:<name>`; left out, the client picks one (decisions 4.3 part 6). */
   readonly view?: string;
@@ -168,8 +171,9 @@ interface OpenBase {
 
 /**
  * The one screen an action opens once it has run: a record (`record`: a record of the batch, one this run
- * created, or an id), the model's list under a filter (`filter`: the filter JSON, `["state", "=", "draft"]`), or
- * the model's list (neither). Never both.
+ * created, an id, or with `model` named a related record or a child row), the model's list under a filter
+ * (`filter`: the filter JSON, `["state", "=", "draft"]`, at most 125 levels deep), or the model's list (neither).
+ * Never both.
  */
 export type OpenScreen = OpenBase &
   (
@@ -197,8 +201,9 @@ export interface ActionCtx<P> extends CallCtx {
   readonly after: AfterCtx;
   /**
    * Open one screen once the action has run (decisions 4.5), at most once per run: a run over several records
-   * opens one screen, so open from `batch`. A second call, a target the action's `target` leaves out, or a
-   * record with a filter throws ZN-L633.
+   * opens one screen, so open from `batch`. A second call, a target the action's `target` leaves out, a record
+   * with a filter, a record of another model than the one named (or none named for a record that is not of the
+   * batch nor created by this run), or a filter that is not JSON data throws ZN-L633.
    */
   open(where: OpenScreen): void;
 }

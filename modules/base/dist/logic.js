@@ -1341,21 +1341,38 @@ class Recorder {
     const out                          = {};
     if (record !== undefined) {
       const id = this.recordRef(record, bad);
-
-      const created = createdEntry(record);
-      if (created !== undefined && model !== undefined && model !== created.handle.model) return bad(`the created record ${created.handle.tmp} is a ${created.handle.model}, not a ${model}`);
-      put(out, "model", created?.handle.model ?? model ?? this.model);
+      put(out, "model", this.recordModel(record, model, bad));
       put(out, "id", id);
     } else {
       put(out, "model", model ?? this.model);
     }
     if (filter !== undefined) {
       if (typeof filter !== "object" || filter === null) return bad("filter is the filter JSON: an object, or a [path, op, value] list");
-      put(out, "filter", plainJson(filter, "filter", bad, new SetOf        ()));
+      put(out, "filter", plainJson(filter, "filter", bad, new SetOf        (), 1));
     }
     if (view !== undefined) put(out, "view", view);
     if (target !== undefined) put(out, "target", target);
     this.opened = out            ;
+  }
+
+
+
+
+
+
+
+          recordModel(record         , model                    , bad                        )         {
+    if (typeof record === "bigint") return model ?? this.model;
+    const created = createdEntry(record);
+    if (created !== undefined) {
+      if (model !== undefined && model !== created.handle.model) return bad(`the created record ${created.handle.tmp} is a ${created.handle.model}, not a ${model}`);
+      return created.handle.model;
+    }
+    if (draftRecorder(record) === this) {
+      if (model !== undefined && model !== this.model) return bad(`a record of the batch is a ${this.model}, not a ${model}`);
+      return this.model;
+    }
+    return model ?? bad("the record is not one of the batch or one this run created, so name its model: { model, record } (a related record or a child row opens under its own model, never the action's)");
   }
 }
 
@@ -2207,6 +2224,24 @@ const DEFAULT_TARGETS                    = freeze(["current"]);
 
 
 
+       const MAX_OPEN_FILTER_DEPTH = 125;
+
+
+function draftRecorder(record         )                       {
+  if (typeof record !== "object" || record === null) return undefined;
+  try {
+    return recorderOf(record             );
+  } catch {
+
+    return undefined;
+  }
+}
+
+
+
+
+
+
 
 
 
@@ -2226,12 +2261,13 @@ function optionList(options                           , key                     
 
 
 
-function plainJson(value         , at        , bad                        , onPath             )          {
+function plainJson(value         , at        , bad                        , onPath             , depth        )          {
   if (value === null || typeof value === "string" || typeof value === "boolean") return value;
   if (typeof value === "number") return isFinite(value) ? value : bad(`${at} is ${StringOf(value)}, which JSON cannot hold`);
   if (typeof value === "bigint") return bad(`${at} is a bigint, which JSON cannot hold: write an id as a number or as its decimal text`);
   if (typeof value !== "object") return bad(`${at} is ${typeof value === "undefined" ? "undefined" : `a ${typeof value}`}, not JSON data`);
   if (setHas(onPath, value)) return bad(`${at} holds itself`);
+  if (depth > MAX_OPEN_FILTER_DEPTH) return bad(`${at} nests a list or an object deeper than ${StringOf(MAX_OPEN_FILTER_DEPTH)} levels, past what the host reads`);
   if (getOwnPropertySymbols(value).length > 0) return bad(`${at} has a symbol key, not JSON data`);
   const prototype          = getPrototypeOf(value);
   setAdd(onPath, value);
@@ -2240,7 +2276,7 @@ function plainJson(value         , at        , bad                        , onPa
     if (prototype !== arrayPrototype) return bad(`${at} is not a plain array`);
     const list                     = value;
     const copy            = [];
-    for (let i = 0; i < list.length; i += 1) push(copy, plainJson(list[i], `${at}/${StringOf(i)}`, bad, onPath));
+    for (let i = 0; i < list.length; i += 1) push(copy, plainJson(list[i], `${at}/${StringOf(i)}`, bad, onPath, depth + 1));
     out = copy;
   } else {
     if (prototype !== objectPrototype && prototype !== null) return bad(`${at} is not a plain object`);
@@ -2249,14 +2285,14 @@ function plainJson(value         , at        , bad                        , onPa
     for (let i = 0; i < given.length; i += 1) {
       const pair = given[i];
       const key = pair?.[0] ?? "";
-      put(copy, key, plainJson(pair?.[1], `${at}.${key}`, bad, onPath));
+      put(copy, key, plainJson(pair?.[1], `${at}.${key}`, bad, onPath, depth + 1));
     }
     out = copy;
   }
   setDelete(onPath, value);
   return out;
 }
-return __znHardener()({ MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, SYSTEM_VALUES, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest });
+return __znHardener()({ MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, MAX_OPEN_FILTER_DEPTH, SYSTEM_VALUES, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest });
 })();
 // Checks the reference data models share. Plain functions: model files import them, tests call them.
 
