@@ -17,6 +17,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, DefaultHasher};
 
 use zn_engine::compile::{CompileError, Compiler, ROOT_ALIAS};
 use zn_engine::manifest::{Constraint, FieldKind, OnDelete};
@@ -66,29 +67,36 @@ pub struct Watch {
     pub triggers: BTreeSet<String>,
 }
 
-/// The logic of an installation, by model.
+/// The logic of an installation, by model. Its maps hash with a fixed seed ([`Fixed`]): their keys
+/// are handles of the registry, never input, and a lookup costs the same in every process (#965).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plan {
-    computes: HashMap<ModelRef, Vec<Group>>,
-    defaults: HashMap<ModelRef, Vec<Group>>,
-    watches: HashMap<ModelRef, Vec<Watch>>,
+    computes: HashMap<ModelRef, Vec<Group>, Fixed>,
+    defaults: HashMap<ModelRef, Vec<Group>, Fixed>,
+    watches: HashMap<ModelRef, Vec<Watch>, Fixed>,
     /// Stored formula computes by model: `(field, expression at ROOT_ALIAS)` in dependency order.
-    formulas: HashMap<ModelRef, Vec<(String, Expr)>>,
+    formulas: HashMap<ModelRef, Vec<(String, Expr)>, Fixed>,
     /// Formulas that did not compile: never after a clean `zn check` (`ZN-F299`), kept so a caller
     /// can refuse to serve rather than skip one silently.
     formula_errors: Vec<CompileError>,
     /// The stored `ref` fields pointing at each model, for the walk of a delete.
-    incoming: HashMap<ModelRef, Vec<Incoming>>,
+    incoming: HashMap<ModelRef, Vec<Incoming>, Fixed>,
     /// The stored computed columns of every model, by table ([`Plan::stored_columns`]).
     stored: StoredColumns,
     /// The models some `ref_many` field targets ([`Plan::linked`]).
-    linked: HashSet<ModelRef>,
+    linked: HashSet<ModelRef, Fixed>,
     /// Per owner and target: the watches that make it due ([`Plan::watchers`]), in registry model
     /// order then watch order. Built once with the plan, from the watches alone.
-    watchers: HashMap<(ModelRef, Target), Vec<Watcher>>,
+    watchers: HashMap<(ModelRef, Target), Vec<Watcher>, Fixed>,
     /// Every `ref` and `ref_many` field pointing at each model ([`Plan::referring`]).
-    referring: HashMap<ModelRef, Vec<FieldAt>>,
+    referring: HashMap<ModelRef, Vec<FieldAt>, Fixed>,
 }
+
+/// The hasher of the plan's maps: std's `SipHash` with its fixed keys (`DefaultHasher::new`), so
+/// where a key lands, and with it what a lookup costs, is the same in every process. The random
+/// seed of `RandomState` guards maps keyed by input against collision floods; these are keyed by
+/// registry handles.
+pub type Fixed = BuildHasherDefault<DefaultHasher>;
 
 /// Columns by table: [`Plan::stored_columns`].
 pub type StoredColumns = HashMap<Ident, HashSet<Ident>>;
@@ -617,7 +625,7 @@ impl Plan {
         self.watchers.clear();
         // The group of each computed field of the model at hand (a field is in exactly one group,
         // `grouped`), one map for every model.
-        let mut by_field: HashMap<&str, usize> = HashMap::new();
+        let mut by_field: HashMap<&str, usize, Fixed> = HashMap::default();
         for model in registry.models() {
             let at = model.handle();
             let Some(watches) = self.watches.get(&at) else {

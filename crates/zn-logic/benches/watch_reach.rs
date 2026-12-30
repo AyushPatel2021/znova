@@ -5,7 +5,12 @@
 //! registry's size.
 //!
 //! `watch_reach <iterations>`: `tools/bench.py` runs it under valgrind with 0 and with N iterations
-//! and divides the difference by N, so building the registry and the plan cancels out.
+//! and divides the difference by N, so building the registry and the plan cancels out. Only nearly:
+//! the registry's maps hash with a seed drawn per process, so the start-up's count differs between
+//! the two runs by up to about a million instructions, which 3,000 iterations of a walk of about
+//! 2,500 left as a 12 % swing (#965). The crate declares 200,000 iterations, which divide it to a
+//! few instructions; the plan's own maps hash with a fixed seed, so the walk itself costs the same
+//! in every run.
 
 use std::hint::black_box;
 
