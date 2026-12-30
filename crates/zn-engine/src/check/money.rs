@@ -518,9 +518,13 @@ pub(super) fn mix_paths(
 fn rows_currencies(reg: &Registry, model: &Model, f: &Formula, paths: &mut Vec<String>) -> bool {
     match f {
         Formula::Field(_) | Formula::Value(_) => false,
-        Formula::Op(o) => o.args.iter().fold(false, |found, arg| {
-            rows_currencies(reg, model, arg, paths) || found
-        }),
+        Formula::Op(o) => {
+            let mut found = false;
+            for arg in &o.args {
+                found |= rows_currencies(reg, model, arg, paths);
+            }
+            found
+        }
         Formula::Sum(s) => {
             let currency = resolve(reg, model, &s.path)
                 .and_then(|relation| reg.get(relation.target?))
