@@ -154,8 +154,8 @@ export const SHADOW_BATCH_FOLDERS = CHECK_BATCH_FOLDERS.fallback;
 export const MAX_SHADOW_DEPTH = 1_000;
 /**
  * The memory a parser and its compiler need before their source, each (`prlimit --data`, `prlimit.ts`): 1 GiB.
- * Measured with the pinned Node and TypeScript: a parser of a few files uses about 340 MiB of data and its
- * compiler about 45 MiB, and a parser of 250 models of 30 fields (545 KB) passes under 512 MiB (decisions 4
+ * Measured with Node 26.13.1 and the pinned TypeScript: a parser of a few files uses about 340 MiB of data and
+ * its compiler about 45 MiB, and a parser of 250 models of 30 fields (545 KB) passes under 512 MiB (decisions 4
  * "The check's own bounds").
  */
 export const PARSER_MEMORY_BYTES = 1024 * 1024 * 1024;

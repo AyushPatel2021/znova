@@ -7056,8 +7056,9 @@ measured unless marked as a guess.
       takes by itself below the cap; the other half holds Node, code, buffers and the young space. The compiler
       gets `GOMEMLIMIT` at `COMPILER_MEMORY_SHARE` (85 %) of it, a soft limit that makes its collector work harder
       before the data limit stops it. Since each of the two may use the setting, the host needs about twice it
-      free (in `zn-build`'s help). Measured on the VM at load 9, the densest source we could write (nested
-      arrays of one-digit numbers, about 1.7 bytes per syntax node), 32 MB in 54 files at the default 5120 MiB:
+      free (in `zn-build`'s help). Measured with Node 26.13.1 on the VM at load 9, the densest source we could
+      write (nested arrays of one-digit numbers, about 1.7 bytes per syntax node), 32 MB in 54 files at the
+      default 5120 MiB:
       the parser peaked at 3611 MiB of data, the compiler at 2920 MiB, both under it, so 128 bytes per byte holds
       (the parser took 81 per byte above its 1 GiB). (2) The syntax trees took a time that grew with the square
       of the files: the parser opened every file as an editor opens one (`openFiles`), and the compiler placed
