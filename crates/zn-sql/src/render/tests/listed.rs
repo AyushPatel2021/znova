@@ -136,7 +136,7 @@ fn a_listed_answer_reads_each_row_or_refuses_its_shape() {
         ],
     ] {
         assert_eq!(
-            listed_rows(&[bad.clone()], 2).map_err(|e| e.code()),
+            listed_rows(std::slice::from_ref(&bad), 2).map_err(|e| e.code()),
             Err("ZN-S322"),
             "{bad:?}"
         );
