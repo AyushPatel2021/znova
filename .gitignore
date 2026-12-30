@@ -28,3 +28,5 @@ __pycache__/
 .generators.json.*.tmp
 .schema.lock.json.*.tmp
 .models.d.ts.*.tmp
+.sources.json.*.tmp
+.NOTICE.*.tmp
