@@ -544,14 +544,14 @@ fn a_released_tenants_firing_survives_a_view_that_still_holds_it() -> Result {
             "UPDATE zn_job_schedule SET next_at = now() - interval '1 minute' WHERE tenant_id = {}",
             acme.0
         );
-        let ticked = async || -> Result<zn_jobs::Ticked> {
+        let tick_once = async || -> Result<zn_jobs::Ticked> {
             let admit = common::jobs::admission(&state, &worker, acme).await?;
             Ok(worker.pass_admitted(acme, admit).await?.ticked)
         };
         // The first firing computed, then missed: really held, so the next regular firing.
-        ticked().await?;
+        tick_once().await?;
         sql.script(&due).await?;
-        assert_eq!(ticked().await?.skipped, ["demo:tidy"]);
+        assert_eq!(tick_once().await?.skipped, ["demo:tidy"]);
         let regular = "missed AND next_at > now() + interval '1 hour'";
         tidy(&sql, acme, regular, "missed while held").await?;
 
@@ -562,15 +562,15 @@ fn a_released_tenants_firing_survives_a_view_that_still_holds_it() -> Result {
         assert!(fixed.holds.is_empty(), "Acme is released");
         tidy(&sql, acme, "missed AND next_at <= now()", "woken").await?;
         sql.script(&due).await?;
-        assert_eq!(ticked().await?.skipped, ["demo:tidy"]);
+        assert_eq!(tick_once().await?.skipped, ["demo:tidy"]);
         let soon = "missed AND next_at > now() AND next_at <= now() + interval '60 seconds'";
         tidy(&sql, acme, soon, "put off, still marked").await?;
 
         // The view reads again: the firing runs once for the ones missed.
         zn_server::holds::refresh(&state, std::time::Duration::from_secs(10)).await?;
         sql.script(&due).await?;
-        let fired = ticked().await?;
-        assert_eq!(fired.skipped, Vec::<String>::new(), "{fired:?}");
+        let last = tick_once().await?;
+        assert_eq!(last.skipped, Vec::<String>::new(), "{last:?}");
         tidy(&sql, acme, &format!("NOT {regular} AND NOT missed"), "run").await?;
         sql.script(&format!(
             "DO $$ BEGIN IF (SELECT count(*) FROM zn_job WHERE tenant_id = {} \
