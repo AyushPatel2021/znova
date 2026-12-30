@@ -59,7 +59,7 @@
 //! - `writeOrders`, an action of the bundle's own records runtime over two orders with the test
 //!   relation `labels` (`tests/actions.rs` adds it, #977): the first order links a tag made after its
 //!   first change, the two trade their numbers, the first loses its first line, and a contact is made
-//!   whose json value has an `id`.
+//!   whose json value has an `id`, nests as deep as one may (123 levels) and changes after the call.
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -266,7 +266,11 @@ export function writeOrders(batch, params) {
     first.number = other;
     second.terms = `Labels: ${first.labels.length}`;
     ctx.delete("sales:order_line", first.lines[0]);
-    ctx.create("contacts:contact", { name: "Made", extra: { id: 5, name: "Kept" }, tags: [label] });
+    let deep = {};
+    for (let i = 2; i < 123; i += 1) deep = [deep];
+    const extra = { id: 5, name: "Kept", deep };
+    ctx.create("contacts:contact", { name: "Made", extra, tags: [label] });
+    extra.name = "Changed since";
   }, true, "sales:order", __writeS[0], __writeS[1], batch, params, __writeS[2]);
 }
 "#;

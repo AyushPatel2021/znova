@@ -1861,7 +1861,15 @@ fn an_actions_writes_reach_the_records_they_name_in_the_order_written() -> Resul
         let (status, c) = s.get(ACME, MIA, "contacts:contact", contact).await?;
         assert_eq!(status, StatusCode::OK, "{c}");
         let c = &c["record"];
-        assert_eq!(c["extra"], json!({ "id": 5, "name": "Kept" }));
+        assert_eq!(
+            (&c["extra"]["id"], &c["extra"]["name"]),
+            (&json!(5), &json!("Kept"))
+        );
+        let (mut deep, mut levels) = (&c["extra"]["deep"], 1);
+        while let Some(next) = deep.get(0) {
+            (deep, levels) = (next, levels + 1);
+        }
+        assert_eq!((deep, levels), (&json!({}), 122), "the whole json value");
         assert_eq!(ids_of(&c["tags"]), [tag], "{c}");
         Ok(())
     })?

@@ -607,6 +607,8 @@ class Recorder {
   private readonly creates = new MapOf<string, number>();
   /** Index of the last create, update or delete op: a mail is composed after the commit, so it orders nothing. */
   private lastWrite = -1;
+  /** Index of the last delete op: what a delete may do is checked when it runs, by what its record holds then. */
+  private lastDelete = -1;
   /** The fields of the action's model that are part of a unique key (the glue's `unique`). */
   private readonly unique: ReadonlySet<string>;
 
@@ -668,7 +670,7 @@ class Recorder {
 
   /** A `delete` op of record `id` of `model`: a stored one's id as decimal text, or a created one's label. */
   remove(model: string, id: string | { readonly tmp: string }): void {
-    this.write({ op: "delete", model, id });
+    this.lastDelete = this.write({ op: "delete", model, id });
   }
 
   /** `ctx.after.mail(id, record, options)`: a `send_mail` op, checked as the server checks it (ZN-M108). */
@@ -791,7 +793,7 @@ class Recorder {
     }
     if (filter !== undefined) {
       if (typeof filter !== "object" || filter === null) return bad("filter is the filter JSON: an object, or a [path, op, value] list");
-      put(out, "filter", plainJson(filter, "filter", bad, new SetOf<object>(), 1));
+      put(out, "filter", plainJson(filter, "filter", bad, new SetOf<object>(), 1, MAX_OPEN_FILTER_DEPTH));
     }
     if (view !== undefined) put(out, "view", view);
     if (target !== undefined) put(out, "target", target);
@@ -808,11 +810,11 @@ class Recorder {
     if (typeof record === "bigint") return model ?? this.model;
     const created = createdEntry(record);
     if (created !== undefined) {
-      if (model !== undefined && model !== created.handle.model) return bad(`the created record ${created.handle.tmp} is a ${created.handle.model}, not a ${model}`);
+      if (model !== undefined && model !== created.handle.model) return bad(`the created record ${created.handle.tmp} is a ${created.handle.model}, not ${modelText(model)}`);
       return created.handle.model;
     }
     if (draftRecorder(record) === this) {
-      if (model !== undefined && model !== this.model) return bad(`a record of the batch is a ${this.model}, not a ${model}`);
+      if (model !== undefined && model !== this.model) return bad(`a record of the batch is a ${this.model}, not ${modelText(model)}`);
       return this.model;
     }
     return model ?? bad(`the record is not one of the batch or one this run created, so ${fix}`);
@@ -848,14 +850,20 @@ class Recorder {
 
   /**
    * Whether a change joins the record's update op at `at`, which saves a statement, instead of starting a new one.
-   * It joins unless that would move it in front of a write made since that it depends on or that depends on it: the
-   * value holds a record created since (its label is not declared yet at `at`), the op holds the field already (the
-   * earlier value would be lost), or the field is part of a unique key (two records may trade a value).
+   * It joins unless that would move it in front of a write made since that it depends on or that depends on it: a
+   * delete came since (a rule may check it by this record), the value holds a record created since (its label is not
+   * declared yet at `at`), the op holds another value of the field (it would be lost), or the field is part of a
+   * unique key (two records may trade a value). The value the op holds already changes nothing, so it always joins;
+   * a `ref_many` list replaces the one the op holds, since links are written apart and a loop adding one link at a
+   * time would else write each list again for every link.
    */
   private joins(at: number, name: string, value: unknown, links: boolean): boolean {
     if (this.lastWrite <= at) return true;
-    if (setHas(this.unique, name) || hasOwn((this.ops[at] as { values: object }).values, name)) return false;
-    return !links || this.lastLabel(value) <= at;
+    const held = (this.ops[at] as { values: Record<string, unknown> }).values;
+    const holds = hasOwn(held, name);
+    if (holds && (typeof value !== "object" || value === null) && held[name] === value) return true;
+    if (this.lastDelete > at || setHas(this.unique, name) || (links && this.lastLabel(value) > at)) return false;
+    return !holds || (links && isArray(value));
   }
 
   /** Index of the last create op whose label `value`, an encoded `ref` or `ref_many`, holds; -1 for none. */
@@ -916,13 +924,15 @@ function utf8Length(s: string): number {
 /**
  * A value as a write set holds it (decisions 2.1, the "In JSON" column). A record is told by what it is (a record of
  * a batch, a related record's handle, one this run created), never by an `id` key. Without `col` (a create of
- * another model, whose field kinds the glue does not know) any other object is json, and a list goes item by item.
+ * another model, whose field kinds the glue does not know) any other object is json, and so is an item of a list
+ * that is no record or id. Json is copied (`plainJson`), so what a record inside it stands for is never lost and a
+ * later change to the object does not reach the op.
  */
 function encode(v: unknown, col: Col | undefined, name: string, rec: Recorder): unknown {
   if (v === undefined) throw fail(CODE_WRITE, `${name} was given undefined; write null to clear it`);
   if (v === null) return null;
+  if (col?.k === "json") return jsonValue(v, name, new SetOf<object>(), 1);
   if (typeof v === "bigint") return isSafeInteger(NumberOf(v)) ? NumberOf(v) : StringOf(v);
-  if (col?.k === "json") return v;
   if (col?.k === "ref_many") {
     if (!isArray(v)) throw fail(CODE_WRITE, `${name} is a list of records`);
     const list = v as unknown[];
@@ -936,9 +946,16 @@ function encode(v: unknown, col: Col | undefined, name: string, rec: Recorder): 
     const id = storedId(v);
     if (id !== undefined) return encode(id, undefined, name, rec);
     if (col !== undefined) throw fail(CODE_WRITE, `${name} was given an object; give a value, a record or an id`);
-    if (!isArray(v)) return v;
+    const onPath = new SetOf<object>();
+    if (!isArray(v)) return jsonValue(v, name, onPath, 1);
+    const list: readonly unknown[] = v;
     const out: unknown[] = [];
-    for (let i = 0; i < v.length; i += 1) push(out, encode(v[i], undefined, name, rec));
+    setAdd(onPath, list);
+    for (let i = 0; i < list.length; i += 1) {
+      const item = list[i];
+      const plain = typeof item === "object" && item !== null && createdHandle(item, rec) === undefined && storedId(item) === undefined;
+      push(out, plain ? jsonValue(item, `${name}/${StringOf(i)}`, onPath, 2) : encode(item, undefined, name, rec));
+    }
     return out;
   }
   return v;
@@ -1012,7 +1029,8 @@ function draftClass(reads: Shape, fields: Shape): DraftClass {
       __proto__: null,
       get(this: DraftBase) {
         const own = writtenOf(this);
-        if (hasOwn(own, name)) return own[name];
+        // Json reads as a fresh copy, as a loaded value does: changing it changes nothing until it is assigned.
+        if (hasOwn(own, name)) return col.k === "json" ? jsonValue(own[name], name, new SetOf<object>(), 1) : own[name];
         if (base === undefined) throw fail(CODE_READ, `${name} is read but not declared in uses`);
         return reflectApply(base, this, []);
       },
@@ -1022,7 +1040,7 @@ function draftClass(reads: Shape, fields: Shape): DraftClass {
         const json = encode(value, col, name, rec);
         // Recorded first: a change that is refused is not read back.
         rec.update(recordId(this), name, json, col.k === "ref");
-        put(writtenOf(this), name, value);
+        put(writtenOf(this), name, col.k === "json" ? json : value);
       },
     });
   }
@@ -1776,6 +1794,12 @@ const BLANK = /^\p{White_Space}*$/u;
  */
 export const MAX_OPEN_FILTER_DEPTH = 125;
 
+/**
+ * The most levels of lists and objects a json value an action writes nests (the value itself is level 1): what the
+ * same parse reads less the four levels around it, the write set's root, its `ops`, the op and its `values`.
+ */
+export const MAX_JSON_DEPTH = 123;
+
 /** The recorder of `record` when it is an action draft, read from its private field (a proxy or any other object has none). */
 function draftRecorder(record: unknown): Recorder | undefined {
   if (typeof record !== "object" || record === null) return undefined;
@@ -1810,16 +1834,18 @@ function optionList(options: ActionOptions | undefined, key: keyof ActionOptions
 /**
  * A copy of `value` (at `at`, for the error texts) when it is plain JSON data: null, a boolean, a finite number, a
  * string, an array or an object literal (its prototype `Array.prototype`, `Object.prototype` or `null`) with string
- * keys, all the way down; `bad` otherwise, and for a value that holds itself (`onPath`, the objects being walked).
+ * keys, all the way down; `bad` otherwise, for a record (a created one's handle is a plain object too), for a value
+ * that holds itself (`onPath`, the objects being walked) and for one nested deeper than `most`.
  * Walked by index with the captured built-ins, each property read once, so the copy is what was checked.
  */
-function plainJson(value: unknown, at: string, bad: (why: string) => never, onPath: Set<object>, depth: number): unknown {
+function plainJson(value: unknown, at: string, bad: (why: string) => never, onPath: Set<object>, depth: number, most: number): unknown {
   if (value === null || typeof value === "string" || typeof value === "boolean") return value;
   if (typeof value === "number") return isFinite(value) ? value : bad(`${at} is ${StringOf(value)}, which JSON cannot hold`);
   if (typeof value === "bigint") return bad(`${at} is a bigint, which JSON cannot hold: write an id as a number or as its decimal text`);
   if (typeof value !== "object") return bad(`${at} is ${typeof value === "undefined" ? "undefined" : `a ${typeof value}`}, not JSON data`);
   if (setHas(onPath, value)) return bad(`${at} holds itself`);
-  if (depth > MAX_OPEN_FILTER_DEPTH) return bad(`${at} nests a list or an object deeper than ${StringOf(MAX_OPEN_FILTER_DEPTH)} levels, past what the host reads`);
+  if (depth > most) return bad(`${at} nests a list or an object deeper than ${StringOf(most)} levels, past what the host reads`);
+  if (createdEntry(value) !== undefined || storedId(value) !== undefined) return bad(`${at} is a record, not JSON data: write its id as a number or as its decimal text`);
   if (getOwnPropertySymbols(value).length > 0) return bad(`${at} has a symbol key, not JSON data`);
   const prototype: unknown = getPrototypeOf(value);
   setAdd(onPath, value);
@@ -1828,7 +1854,7 @@ function plainJson(value: unknown, at: string, bad: (why: string) => never, onPa
     if (prototype !== arrayPrototype) return bad(`${at} is not a plain array`);
     const list: readonly unknown[] = value;
     const copy: unknown[] = [];
-    for (let i = 0; i < list.length; i += 1) push(copy, plainJson(list[i], `${at}/${StringOf(i)}`, bad, onPath, depth + 1));
+    for (let i = 0; i < list.length; i += 1) push(copy, plainJson(list[i], `${at}/${StringOf(i)}`, bad, onPath, depth + 1, most));
     out = copy;
   } else {
     if (prototype !== objectPrototype && prototype !== null) return bad(`${at} is not a plain object`);
@@ -1837,7 +1863,7 @@ function plainJson(value: unknown, at: string, bad: (why: string) => never, onPa
     for (let i = 0; i < given.length; i += 1) {
       const pair = given[i];
       const key = pair?.[0] ?? "";
-      put(copy, key, plainJson(pair?.[1], `${at}.${key}`, bad, onPath, depth + 1));
+      put(copy, key, plainJson(pair?.[1], `${at}.${key}`, bad, onPath, depth + 1, most));
     }
     out = copy;
   }
@@ -1892,4 +1918,17 @@ function linkedRows(list: readonly unknown[], rows: readonly unknown[], Linked: 
 /** Refuses what an action's `form` returned: it writes through its records and `ctx`, so a result would be lost unseen. */
 function nothing(result: unknown, form: "run" | "batch"): void {
   if (result !== undefined) throw fail(CODE_WRITE, `${form} returned a value: an action returns nothing, it writes through its records and ctx`);
+}
+
+/** The copy of json value `v` (at `at`) a write set holds, at `depth` levels in; anything JSON cannot hold is ZN-M055. */
+function jsonValue(v: unknown, at: string, onPath: Set<object>, depth: number): unknown {
+  return plainJson(v, at, (why) => { throw fail(CODE_WRITE, why); }, onPath, depth, MAX_JSON_DEPTH);
+}
+
+/** A model id as `model()` takes it. */
+const MODEL_ID = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*:[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/;
+
+/** `model` for an error text: repeated only when it has the shape of a model id, else it may be a record's own text. */
+function modelText(model: string): string {
+  return exec(MODEL_ID, model) !== null ? `a ${model}` : "of the model named";
 }

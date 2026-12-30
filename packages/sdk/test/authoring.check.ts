@@ -145,6 +145,13 @@ export const Wrong = model("test:wrong", {
     },
     // @ts-expect-error: an action returns nothing
     count: { label: "Count", help: "Returns a value", ai: "never", batch: (records) => records.length },
+    // A call that gives nothing is a body, and so is a function typed `void`.
+    say: { label: "Say", help: "Says it ran", ai: "never", batch: (_, ctx) => ctx.message("ran") },
+    each: { label: "Each", help: "Says it ran", ai: "never", run: (_, ctx): void => ctx.message("ran") },
+    // @ts-expect-error: an action returns nothing
+    maybe: { label: "Maybe", help: "Returns a value at times", ai: "never", run: (record) => (record.state === "draft" ? record.state : undefined) },
+    // @ts-expect-error: an action returns nothing, a promise included
+    wait: { label: "Wait", help: "Returns a promise", ai: "never", run: () => Promise.resolve() },
     // @ts-expect-error: an action is not async
     later: { label: "Later", help: "Waits", ai: "never", async run() {} },
   },

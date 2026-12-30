@@ -1176,6 +1176,8 @@ class Recorder {
 
           lastWrite = -1;
 
+          lastDelete = -1;
+
                    unique                     ;
 
            model        ;
@@ -1236,7 +1238,7 @@ class Recorder {
 
 
   remove(model        , id                                   )       {
-    this.write({ op: "delete", model, id });
+    this.lastDelete = this.write({ op: "delete", model, id });
   }
 
 
@@ -1359,7 +1361,7 @@ class Recorder {
     }
     if (filter !== undefined) {
       if (typeof filter !== "object" || filter === null) return bad("filter is the filter JSON: an object, or a [path, op, value] list");
-      put(out, "filter", plainJson(filter, "filter", bad, new SetOf        (), 1));
+      put(out, "filter", plainJson(filter, "filter", bad, new SetOf        (), 1, MAX_OPEN_FILTER_DEPTH));
     }
     if (view !== undefined) put(out, "view", view);
     if (target !== undefined) put(out, "target", target);
@@ -1376,11 +1378,11 @@ class Recorder {
     if (typeof record === "bigint") return model ?? this.model;
     const created = createdEntry(record);
     if (created !== undefined) {
-      if (model !== undefined && model !== created.handle.model) return bad(`the created record ${created.handle.tmp} is a ${created.handle.model}, not a ${model}`);
+      if (model !== undefined && model !== created.handle.model) return bad(`the created record ${created.handle.tmp} is a ${created.handle.model}, not ${modelText(model)}`);
       return created.handle.model;
     }
     if (draftRecorder(record) === this) {
-      if (model !== undefined && model !== this.model) return bad(`a record of the batch is a ${this.model}, not a ${model}`);
+      if (model !== undefined && model !== this.model) return bad(`a record of the batch is a ${this.model}, not ${modelText(model)}`);
       return this.model;
     }
     return model ?? bad(`the record is not one of the batch or one this run created, so ${fix}`);
@@ -1420,10 +1422,16 @@ class Recorder {
 
 
 
+
+
+
           joins(at        , name        , value         , links         )          {
     if (this.lastWrite <= at) return true;
-    if (setHas(this.unique, name) || hasOwn((this.ops[at]                      ).values, name)) return false;
-    return !links || this.lastLabel(value) <= at;
+    const held = (this.ops[at]                                       ).values;
+    const holds = hasOwn(held, name);
+    if (holds && (typeof value !== "object" || value === null) && held[name] === value) return true;
+    if (this.lastDelete > at || setHas(this.unique, name) || (links && this.lastLabel(value) > at)) return false;
+    return !holds || (links && isArray(value));
   }
 
 
@@ -1486,11 +1494,13 @@ function utf8Length(s        )         {
 
 
 
+
+
 function encode(v         , col                 , name        , rec          )          {
   if (v === undefined) throw fail(CODE_WRITE, `${name} was given undefined; write null to clear it`);
   if (v === null) return null;
+  if (col?.k === "json") return jsonValue(v, name, new SetOf        (), 1);
   if (typeof v === "bigint") return isSafeInteger(NumberOf(v)) ? NumberOf(v) : StringOf(v);
-  if (col?.k === "json") return v;
   if (col?.k === "ref_many") {
     if (!isArray(v)) throw fail(CODE_WRITE, `${name} is a list of records`);
     const list = v             ;
@@ -1504,9 +1514,16 @@ function encode(v         , col                 , name        , rec          )  
     const id = storedId(v);
     if (id !== undefined) return encode(id, undefined, name, rec);
     if (col !== undefined) throw fail(CODE_WRITE, `${name} was given an object; give a value, a record or an id`);
-    if (!isArray(v)) return v;
+    const onPath = new SetOf        ();
+    if (!isArray(v)) return jsonValue(v, name, onPath, 1);
+    const list                     = v;
     const out            = [];
-    for (let i = 0; i < v.length; i += 1) push(out, encode(v[i], undefined, name, rec));
+    setAdd(onPath, list);
+    for (let i = 0; i < list.length; i += 1) {
+      const item = list[i];
+      const plain = typeof item === "object" && item !== null && createdHandle(item, rec) === undefined && storedId(item) === undefined;
+      push(out, plain ? jsonValue(item, `${name}/${StringOf(i)}`, onPath, 2) : encode(item, undefined, name, rec));
+    }
     return out;
   }
   return v;
@@ -1580,7 +1597,8 @@ function draftClass(reads       , fields       )             {
       __proto__: null,
       get(               ) {
         const own = writtenOf(this);
-        if (hasOwn(own, name)) return own[name];
+
+        if (hasOwn(own, name)) return col.k === "json" ? jsonValue(own[name], name, new SetOf        (), 1) : own[name];
         if (base === undefined) throw fail(CODE_READ, `${name} is read but not declared in uses`);
         return reflectApply(base, this, []);
       },
@@ -1590,7 +1608,7 @@ function draftClass(reads       , fields       )             {
         const json = encode(value, col, name, rec);
 
         rec.update(recordId(this), name, json, col.k === "ref");
-        put(writtenOf(this), name, value);
+        put(writtenOf(this), name, col.k === "json" ? json : value);
       },
     });
   }
@@ -2345,6 +2363,12 @@ const BLANK = /^\p{White_Space}*$/u;
        const MAX_OPEN_FILTER_DEPTH = 125;
 
 
+
+
+
+       const MAX_JSON_DEPTH = 123;
+
+
 function draftRecorder(record         )                       {
   if (typeof record !== "object" || record === null) return undefined;
   try {
@@ -2381,13 +2405,15 @@ function optionList(options                           , key                     
 
 
 
-function plainJson(value         , at        , bad                        , onPath             , depth        )          {
+
+function plainJson(value         , at        , bad                        , onPath             , depth        , most        )          {
   if (value === null || typeof value === "string" || typeof value === "boolean") return value;
   if (typeof value === "number") return isFinite(value) ? value : bad(`${at} is ${StringOf(value)}, which JSON cannot hold`);
   if (typeof value === "bigint") return bad(`${at} is a bigint, which JSON cannot hold: write an id as a number or as its decimal text`);
   if (typeof value !== "object") return bad(`${at} is ${typeof value === "undefined" ? "undefined" : `a ${typeof value}`}, not JSON data`);
   if (setHas(onPath, value)) return bad(`${at} holds itself`);
-  if (depth > MAX_OPEN_FILTER_DEPTH) return bad(`${at} nests a list or an object deeper than ${StringOf(MAX_OPEN_FILTER_DEPTH)} levels, past what the host reads`);
+  if (depth > most) return bad(`${at} nests a list or an object deeper than ${StringOf(most)} levels, past what the host reads`);
+  if (createdEntry(value) !== undefined || storedId(value) !== undefined) return bad(`${at} is a record, not JSON data: write its id as a number or as its decimal text`);
   if (getOwnPropertySymbols(value).length > 0) return bad(`${at} has a symbol key, not JSON data`);
   const prototype          = getPrototypeOf(value);
   setAdd(onPath, value);
@@ -2396,7 +2422,7 @@ function plainJson(value         , at        , bad                        , onPa
     if (prototype !== arrayPrototype) return bad(`${at} is not a plain array`);
     const list                     = value;
     const copy            = [];
-    for (let i = 0; i < list.length; i += 1) push(copy, plainJson(list[i], `${at}/${StringOf(i)}`, bad, onPath, depth + 1));
+    for (let i = 0; i < list.length; i += 1) push(copy, plainJson(list[i], `${at}/${StringOf(i)}`, bad, onPath, depth + 1, most));
     out = copy;
   } else {
     if (prototype !== objectPrototype && prototype !== null) return bad(`${at} is not a plain object`);
@@ -2405,7 +2431,7 @@ function plainJson(value         , at        , bad                        , onPa
     for (let i = 0; i < given.length; i += 1) {
       const pair = given[i];
       const key = pair?.[0] ?? "";
-      put(copy, key, plainJson(pair?.[1], `${at}.${key}`, bad, onPath, depth + 1));
+      put(copy, key, plainJson(pair?.[1], `${at}.${key}`, bad, onPath, depth + 1, most));
     }
     out = copy;
   }
@@ -2461,7 +2487,20 @@ function linkedRows(list                    , rows                    , Linked  
 function nothing(result         , form                 )       {
   if (result !== undefined) throw fail(CODE_WRITE, `${form} returned a value: an action returns nothing, it writes through its records and ctx`);
 }
-return __znHardener()({ MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, MAX_OPEN_FILTER_DEPTH, SYSTEM_VALUES, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest });
+
+
+function jsonValue(v         , at        , onPath             , depth        )          {
+  return plainJson(v, at, (why) => { throw fail(CODE_WRITE, why); }, onPath, depth, MAX_JSON_DEPTH);
+}
+
+
+const MODEL_ID = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*:[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/;
+
+
+function modelText(model        )         {
+  return exec(MODEL_ID, model) !== null ? `a ${model}` : "of the model named";
+}
+return __znHardener()({ MAX_ADDRESS, MAX_JSON_DEPTH, MAX_MAIL_EXTRA, MAX_MAIL_KEY, MAX_OPEN_FILTER_DEPTH, SYSTEM_VALUES, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest });
 })();
                                        
 

@@ -115,6 +115,9 @@ test("ctx.delete refuses a named model that disagrees with the record, and what 
   for (const wrong of ["7", 7, null, undefined, { id: "7" }, {}]) {
     assert.throws(() => run((_, ctx) => ctx.delete("t:line", wrong)), /ZN-M055: ctx\.delete: the record is a record of the batch, one this run created, or an id \(bigint\)/);
   }
+  // A name that is no model id may be a record's text, so it is not repeated.
+  assert.throws(() => run(([a], ctx) => ctx.delete("SO-0001", a)), (e) => e instanceof Error && /ZN-M055: ctx\.delete: a record of the batch is a t:order, not of the model named/.test(e.message) && !e.message.includes("SO-0001"));
+  assert.throws(() => run((_, ctx) => ctx.delete("SO-0001", ctx.create("t:note", {}))), (e) => e instanceof Error && /the created record new1 is a t:note, not of the model named/.test(e.message) && !e.message.includes("SO-0001"));
   assert.throws(() => run(([a], ctx) => ctx.delete(a, "t:order")), /ZN-M055: ctx\.delete: give a record, or a model id and a record/);
 });
 
@@ -227,6 +230,71 @@ test("the glue passes an action the fields of its model's unique keys that it ma
   assert.deepEqual(options("t:order", {}, { module: { name: "x" } } as unknown as ManifestJson, [manifest]), { unique: ["code", "company"] });
 });
 
+test("a change made after a delete starts a new update, so a rule the delete is checked by reads what it read in the code", () => {
+  const gone = { op: "delete", model: "t:line", id: "7" };
+  assert.deepEqual(
+    run(([a]) => {
+      a.note = "x";
+      a.lines.remove(a.lines[0]);
+      a.state = "done";
+    }),
+    [update("1", { note: "x" }), gone, update("1", { state: "done" })],
+  );
+  assert.deepEqual(
+    run(([a, b], ctx) => {
+      a.tags.add(b.spare);
+      ctx.delete("t:line", 7n);
+      a.tags.add(74n);
+      ctx.create("t:note", {});
+      a.state = "done";
+    }),
+    [update("1", { tags: [70, 71, 73] }), gone, update("1", { tags: [70, 71, 73, 74], state: "done" }), create("t:note", "new1", {})],
+  );
+});
+
+test("a write of the value the update op already holds joins it, whatever came since", () => {
+  assert.deepEqual(
+    run(([a, b]) => {
+      a.set({ state: "done", rank: 1n, note: null, customer: 5n });
+      b.rank = 2n;
+      a.lines.remove(a.lines[0]);
+      a.set({ state: "done", rank: 1, note: null, customer: a.customer });
+    }, { unique: ["rank"] }),
+    [update("1", { state: "done", rank: 1, note: null, customer: 5 }), update("2", { rank: 2 }), { op: "delete", model: "t:line", id: "7" }],
+  );
+  // The value of the last op, not of an earlier one.
+  assert.deepEqual(
+    run(([a, b]) => {
+      a.state = "held";
+      b.state = "done";
+      a.state = "done";
+      b.state = "draft";
+      a.state = "held";
+    }).map((op) => [op.id, op.values]),
+    [["1", { state: "held" }], ["2", { state: "done" }], ["1", { state: "done" }], ["2", { state: "draft" }], ["1", { state: "held" }]],
+  );
+});
+
+test("a ref_many changed in a loop over the records stays one update per record", () => {
+  assert.deepEqual(
+    run(([a, b]) => {
+      for (const tag of [80n, 81n]) for (const order of [a, b]) order.tags.add(tag);
+    }),
+    [update("1", { tags: [70, 71, 80, 81] }), update("2", { tags: [80, 81] })],
+  );
+  // A record created before the op joins too; one created since does not.
+  assert.deepEqual(
+    run(([a, b], ctx) => {
+      const early = ctx.create("t:tag", {});
+      a.tags.set([]);
+      b.note = "x";
+      a.tags.add(early);
+      a.tags.add(ctx.create("t:tag", {}));
+    }),
+    [create("t:tag", "new1", {}), update("1", { tags: [{ tmp: "new1" }] }), update("2", { note: "x" }), create("t:tag", "new2", {}), update("1", { tags: [{ tmp: "new1" }, { tmp: "new2" }] })],
+  );
+});
+
 // ── ref_many ──
 
 test("a ref_many takes created records: added once, set, and removed", () => {
@@ -311,6 +379,82 @@ test("a reference the glue knows takes a record or an id, never an object that o
   assert.throws(() => run(([a]) => a.tags.set([{ id: 5n }])), refused("tags"));
   assert.throws(() => run(([a]) => a.tags.add({ id: 5n })), refused("tags"));
   assert.deepEqual(run(([a, b]) => void (a.customer = b.customer)), [update("1", { customer: 6 })]);
+});
+
+// ── Json values ──
+
+test("a json value is copied as plain JSON: a record, a bigint or a class instance inside is refused, in a create and in a change", () => {
+  type Make = (orders: readonly [Order, Order], ctx: Ctx) => unknown;
+  const refused: readonly (readonly [Make, RegExp])[] = [
+    [([a]) => ({ order: a }), /ZN-M055: payload\.order is a record, not JSON data/],
+    [([a]) => ({ who: a.customer }), /ZN-M055: payload\.who is a record, not JSON data/],
+    [([a]) => ({ rows: [{ row: a.lines[0] }] }), /ZN-M055: payload\.rows\/0\.row is a record, not JSON data/],
+    [([a], ctx) => ({ made: ctx.create("t:tag", {}), a }), /ZN-M055: payload\.made is a record, not JSON data/],
+    [() => ({ id: 5n }), /ZN-M055: payload\.id is a bigint, which JSON cannot hold/],
+    [() => ({ at: new Date(0) }), /ZN-M055: payload\.at is not a plain object/],
+    [() => new Map(), /ZN-M055: payload is not a plain object/],
+    [() => ({ n: Number.NaN }), /ZN-M055: payload\.n is NaN/],
+    [() => ({ gone: undefined }), /ZN-M055: payload\.gone is undefined, not JSON data/],
+    [() => ({ go() {} }), /ZN-M055: payload\.go is a function/],
+  ];
+  for (const [make, why] of refused) {
+    assert.throws(() => run((orders, ctx) => void ctx.create("x:log", { payload: make(orders, ctx) })), why);
+    assert.throws(() => run((orders, ctx) => void orders[0].lines.add({ payload: make(orders, ctx) })), why);
+    assert.throws(() => run((orders, ctx) => void (orders[0].payload = make(orders, ctx))), why);
+  }
+  // A field known to be json holds no record either; where the kind is not known, a record is a reference.
+  assert.throws(() => run(([a, b]) => void (a.payload = b)), /ZN-M055: payload is a record, not JSON data/);
+  assert.throws(() => run(([a, b]) => void (a.payload = [b])), /ZN-M055: payload\/0 is a record, not JSON data/);
+  assert.throws(() => run(([a], ctx) => void (a.payload = ctx.create("t:tag", {}))), /ZN-M055: payload is a record, not JSON data/);
+  assert.throws(() => run(([a]) => void (a.payload = 5n)), /ZN-M055: payload is a bigint/);
+  for (const value of [null, true, 1.5, "x", [], {}, [[1, { a: null }]]]) assert.deepEqual(run(([a]) => void (a.payload = value)), [update("1", { payload: value })]);
+});
+
+test("a later change to a json value reaches neither the op nor what the record reads back", () => {
+  const ops = run(([a], ctx) => {
+    const data = { list: [1], deep: { n: 1 } };
+    a.payload = data;
+    ctx.create("x:log", { payload: data, list: [data] });
+    data.list.push(2);
+    data.deep.n = 2;
+    const read = a.payload as typeof data;
+    assert.deepEqual(read, { list: [1], deep: { n: 1 } });
+    read.deep.n = 3;
+    assert.deepEqual(a.payload, { list: [1], deep: { n: 1 } });
+  });
+  const was = { list: [1], deep: { n: 1 } };
+  assert.deepEqual(ops, [update("1", { payload: was }), create("x:log", "new1", { payload: was, list: [was] })]);
+});
+
+test("a json value nests at most MAX_JSON_DEPTH levels, what the host's write set parse reads, and never holds itself", () => {
+  assert.equal(records.MAX_JSON_DEPTH, 123);
+  const nested = (levels: number): unknown => {
+    let value: unknown = {};
+    for (let i = 1; i < levels; i += 1) value = i % 2 === 0 ? { a: value } : [value];
+    return value;
+  };
+  const most = (ops: readonly Op[]): number => {
+    let depth = 0;
+    let top = 0;
+    for (const c of JSON.stringify({ ops })) {
+      if (c === "{" || c === "[") top = Math.max(top, (depth += 1));
+      else if (c === "}" || c === "]") depth -= 1;
+    }
+    return top;
+  };
+  const writers: readonly ((value: unknown) => readonly Op[])[] = [
+    (value) => run(([a]) => void (a.payload = value)),
+    (value) => run((_, ctx) => void ctx.create("x:log", { payload: value })),
+  ];
+  const itself: unknown[] = [];
+  itself.push({ itself });
+  for (const write of writers) {
+    assert.equal(most(write(nested(records.MAX_JSON_DEPTH))), 127);
+    assert.equal(most(write([nested(records.MAX_JSON_DEPTH - 1)])), 127);
+    assert.throws(() => write(nested(records.MAX_JSON_DEPTH + 1)), /ZN-M055: payload\S+ nests a list or an object deeper than 123 levels, past what the host reads/);
+    assert.throws(() => write([nested(records.MAX_JSON_DEPTH)]), /ZN-M055: payload\S+ nests a list or an object deeper than 123 levels/);
+    assert.throws(() => write(itself), /ZN-M055: payload\/0\.itself holds itself/);
+  }
 });
 
 // ── What an action returns ──

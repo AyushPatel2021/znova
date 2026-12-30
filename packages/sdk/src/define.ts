@@ -251,10 +251,10 @@ interface ActionBase<F, P> {
   readonly target?: Target | readonly [Target, ...Target[]];
 }
 
-/** An action returns nothing (`undefined`, so a value or a promise is a type error; ZN-M055 at run time). */
+/** An action returns nothing: a value or a promise is a type error, a call that gives nothing is a body (ZN-M055 at run time). */
 export type ActionEntry<F, P extends ChainFields = ChainFields> =
-  | (ActionBase<F, P> & { run(record: Draft<F>, ctx: ActionCtx<P>): undefined })
-  | (ActionBase<F, P> & { batch(records: readonly Draft<F>[], ctx: ActionCtx<P>): undefined });
+  | (ActionBase<F, P> & { run(record: Draft<F>, ctx: ActionCtx<P>): undefined | void })
+  | (ActionBase<F, P> & { batch(records: readonly Draft<F>[], ctx: ActionCtx<P>): undefined | void });
 
 export interface SuggestEntry<F> {
   readonly uses: Uses<F>;
