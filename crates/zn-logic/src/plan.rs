@@ -210,7 +210,7 @@ impl Plan {
             plan.add_referring(model);
         }
         plan.index_watchers(registry);
-        plan.index_currencies(registry);
+        plan.index_currencies();
         plan
     }
 
@@ -378,7 +378,8 @@ impl Plan {
     /// Records the stored computed columns of `model` under its table, group by group: its
     /// computes are inserted before. No stored compute can be missing, and so read as a plain
     /// column: [`Plan::new`] groups every field whose compute is stored, and [`grouped`] puts each
-    /// field it picks in exactly one group.
+    /// field it picks in exactly one group. In the same pass, for a group writing an amount in a
+    /// currency another group computes, that group ([`Plan::index_currencies`] adds what feeds it).
     fn add_stored(&mut self, model: &Model) {
         let at = model.handle();
         let groups = self.computes.get(&at).map_or(&[][..], Vec::as_slice);
@@ -388,8 +389,23 @@ impl Plan {
         let columns = self.stored.entry(model.table.clone()).or_default();
         for (i, group) in groups.iter().enumerate() {
             for name in &group.fields {
-                if let Some(column) = model.field(name).and_then(|f| f.column()) {
+                let Some(field) = model.field(name) else {
+                    continue;
+                };
+                if let Some(column) = field.column() {
                     columns.insert(column.clone(), (at, i));
+                }
+                if let FieldKind::Money { currency } = &field.kind
+                    && let Some(c) = groups
+                        .iter()
+                        .position(|g| g.fields.iter().any(|f| f == currency))
+                    // Its own group writes both in one statement.
+                    && c != i
+                {
+                    self.currency_first
+                        .entry((at, i))
+                        .or_default()
+                        .insert((at, c));
                 }
             }
         }
@@ -748,40 +764,16 @@ impl Plan {
         all
     }
 
-    /// Builds [`Plan::currency_first`] from the indexed watches. Linear in the computed fields: a
-    /// currency's group is searched only where a currency is a stored compute.
-    fn index_currencies(&mut self, registry: &Registry) {
-        let mut found = HashMap::default();
-        for model in registry.models() {
-            let at = model.handle();
-            let groups = self.computes(at);
-            for (i, group) in groups.iter().enumerate() {
-                let mut first = BTreeSet::new();
-                for name in &group.fields {
-                    let Some(FieldKind::Money { currency }) = model.field(name).map(|f| &f.kind)
-                    else {
-                        continue;
-                    };
-                    let computed = model
-                        .field(currency)
-                        .and_then(|f| f.compute.as_ref())
-                        .is_some_and(|c| c.store);
-                    if !computed {
-                        continue;
-                    }
-                    let writer = groups
-                        .iter()
-                        .position(|g| g.fields.iter().any(|f| f == currency));
-                    // Its own group writes both in one statement.
-                    if let Some(c) = writer.filter(|&c| c != i) {
-                        first.extend(self.upstream(at, c).reached);
-                    }
-                }
-                first.remove(&(at, i));
-                if !first.is_empty() {
-                    found.insert((at, i), first);
-                }
+    /// Adds to the currency groups [`Plan::add_stored`] found every group feeding one, from the
+    /// indexed watches. In the size of what it finds: nothing without a computed currency.
+    fn index_currencies(&mut self) {
+        let mut found = std::mem::take(&mut self.currency_first);
+        for (key, first) in &mut found {
+            let writers = std::mem::take(first);
+            for (m, c) in writers {
+                first.extend(self.upstream(m, c).reached);
             }
+            first.remove(key);
         }
         self.currency_first = found;
     }
