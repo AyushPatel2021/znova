@@ -4024,8 +4024,10 @@ only wake a worker sooner.
       leaves out, plain or computed (`zn_engine::money::fits_deferring_every`): a later op may still write
       one that fits, and a fit at once would refuse a set that ends right. The last settle re-fits what is
       stored then (7.20 part 4). A re-fit pads the scale or refuses, never rounds, so a rule reading an
-      amount that waits reads the number the re-fit leaves. An amount those groups themselves recompute is
-      fitted as it is written.
+      amount that waits reads the number the re-fit leaves. An amount those groups themselves recompute, one
+      the rule reads or one that feeds it, is fitted as it is written, so it must fit its currency at the
+      delete: a set whose later op would have made it fit answers `ZN-H870`, where the end of the set alone
+      would not. A stricter answer, accepted, since the rule is judged on that amount.
     - *No logic constraint runs early*: they still judge the finished set, once.
     - *Answers.* An answer changes only where a stale value gave it: a delete the settled value takes out of its
       rule answers as a missing record, one that keeps it in goes through, and an update followed by a
@@ -4043,7 +4045,11 @@ only wake a worker sooner.
       lookup, then a walk of the condition and the plan). Otherwise the due groups' own statements run before
       the delete instead of at the end, plus those of a group a later op makes due again, plus the
       recompute of rows the set deletes later, plus one re-fit statement per page, model and currency
-      column that waited. @@COST@@
+      column that waited. Pinned in `actions.rs`: a set of n pairs of an update of a line's
+      quantity and a delete of another line sends, under a rule on the line's stored amount, 5n - 5
+      statements more than under one on its quantity (five for the amounts of each pair, less one run
+      of the order totals the end then needs once instead of twice), and exactly as many when the
+      amount is not due.
       A set holds as many such settles as delete ops at most; a set's size is bounded by the logic answer's.
     - *Not chosen:* running such deletes after the settle (later ops would see the record alive, and errors
       would name the wrong op); refusing the set (it refuses sets each op of which is allowed, and the

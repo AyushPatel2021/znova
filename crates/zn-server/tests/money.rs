@@ -1209,11 +1209,13 @@ fn a_currency_settled_before_a_delete_leaves_its_amounts_to_the_end_of_the_set()
         s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'JPY', 0)")
             .await?;
         let jpy = currency_id(&s, "JPY").await?;
-        // An order of one line at 10.50, 10.50 paid on it, and another order whose line goes.
+        // An order of two units of one line at 10.50 (its total is whole), 10.50 paid on it, and
+        // another order whose line goes.
         let mut n = 0;
         let mut pair = async || {
             n += 1;
-            let id = one_order(&s, &format!("P{n}"), "10.5").await?;
+            let two = order(&format!("P{n}"), RICH, &[("Pens", "2", "10.5")]);
+            let id = s.create(ACME, ALICE, "sales:order", &two).await?;
             let gone = one_order(&s, &format!("Q{n}"), "1").await?;
             let line = the_line(&s, id).await?.0;
             let version = line_record(&s, line).await?["version"].clone();
@@ -1235,21 +1237,21 @@ fn a_currency_settled_before_a_delete_leaves_its_amounts_to_the_end_of_the_set()
         let delete = |line: i64| json!({"op": "delete", "model": "sales:order_line", "id": line.to_string()});
         // Both amounts written to fit after the delete: all apply.
         let (id, line, gone) = pair().await?;
-        let fitting = write(line, json!({"price": "1000", "paid": "1000"}));
+        let fitting = write(line, json!({"price": "100", "paid": "100"}));
         let set = json!([switch(id), delete(gone), fitting]);
         let (status, body) = run_ops(&s, id, &set).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
         let after = line_record(&s, line).await?;
         assert_eq!(
             (&after["currency"], &after["paid"], &after["copy"]),
-            (&json!(jpy), &json!("1000"), &json!("1000")),
+            (&json!(jpy), &json!("100"), &json!("100")),
             "{after}"
         );
         assert_eq!(s.state.run_meter().snapshot().settles_named, 1);
         // Either left at 10.50 is refused at the end, and nothing is written.
         for (what, values) in [
-            ("copy", json!({"paid": "1000"})),
-            ("paid", json!({"price": "1000"})),
+            ("copy", json!({"paid": "100"})),
+            ("paid", json!({"price": "100"})),
         ] {
             let (id, line, gone) = pair().await?;
             let set = json!([switch(id), delete(gone), write(line, values)]);
@@ -1268,6 +1270,55 @@ fn a_currency_settled_before_a_delete_leaves_its_amounts_to_the_end_of_the_set()
         let (id, line, _) = pair().await?;
         let refused = run_ops(&s, id, &json!([switch(id), delete(line)])).await?;
         assert_eq!(err(&refused).1, "ZN-H406", "{}", refused.1);
+        Ok(())
+    })?
+}
+
+/// [`LINE`] with lines deletable only by their stored currency and their computed `copy` in it.
+const JUDGED: Patch<'static> = &|sales| {
+    LINE(sales)?;
+    sales["rules"]
+        .as_array_mut()
+        .ok_or("no rules")?
+        .push(json!({
+            "name": "small_copy", "model": "sales:order_line",
+            "filter": { "and": [["currency", "=", CURRENCY], ["copy", "<", "100"]] },
+            "ops": { "delete": true },
+        }));
+    Ok(())
+};
+
+/// An amount the rule itself reads is computed at the delete, so it must fit its currency there,
+/// though a later op would make it fit: stricter than the end of the set, where the same ops
+/// without the delete between them are judged.
+#[test]
+fn an_amount_a_delete_rule_reads_must_fit_its_currency_at_the_delete() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(1_000, JUDGED).await?;
+        s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'JPY', 0)")
+            .await?;
+        let jpy = currency_id(&s, "JPY").await?;
+        let id = one_order(&s, "J1", "10.5").await?;
+        let line = the_line(&s, id).await?.0;
+        let other = one_order(&s, "J2", "1").await?;
+        let gone = the_line(&s, other).await?.0;
+        let price = |price: &str| {
+            json!({"op": "update", "model": "sales:order_line", "id": line.to_string(),
+                   "values": {"price": price}})
+        };
+        let switch = json!({"op": "update", "model": "sales:order", "id": id.to_string(),
+                            "values": {"currency": jpy}});
+        let delete = json!({"op": "delete", "model": "sales:order_line", "id": gone.to_string()});
+        let set = json!([switch, price("11.5"), delete, price("100")]);
+        let refused = run_ops(&s, id, &set).await?;
+        assert_eq!(err(&refused).1, "ZN-H870", "{}", refused.1);
+        assert!(refused.1.to_string().contains("copy"), "{}", refused.1);
+        assert_eq!(read_order(&s, id).await?["currency"], json!(CURRENCY));
+        line_record(&s, gone).await?;
+        let set = json!([switch, price("11.5"), price("100"), delete]);
+        let (status, body) = run_ops(&s, id, &set).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(line_record(&s, line).await?["copy"], json!("100"));
         Ok(())
     })?
 }

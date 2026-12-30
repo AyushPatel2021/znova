@@ -907,17 +907,8 @@ async fn check_before_delete<'s>(
     if taken.is_empty() {
         return Ok(());
     }
-    // Each scope once: the records of one op kind share theirs.
     let mut reads: Vec<(&Model, &Cond)> = vec![(model, &delete_scope.rows)];
-    for judged in &taken {
-        let read = (judged.model, &judged.scope.rows);
-        if !reads
-            .iter()
-            .any(|(m, rows)| m.handle() == read.0.handle() && *rows == read.1)
-        {
-            reads.push(read);
-        }
-    }
+    reads.extend(taken.iter().map(|j| (j.model, &j.scope.rows)));
     w.settle_reads(&reads).await?;
     let written: Vec<Written<'_>> = taken.iter().map(Judged::written).collect();
     w.check_scopes(&written).await

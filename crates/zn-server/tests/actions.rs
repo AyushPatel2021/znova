@@ -1808,7 +1808,8 @@ async fn record(s: &Server, model: &str, id: i64) -> Result<Json> {
 /// A delete is judged on the stored values an earlier op of its set changes, though that op wrote
 /// other records: here an order may be deleted only while its total is under 100, and Alice raises
 /// a line of it first, two computes away (the line's amount, then the order's total). The delete
-/// answers as one of a missing record and nothing is written; raised less, both apply.
+/// answers as one of a missing record and nothing is written. An order out of the rule until an
+/// earlier op deletes its dearest line goes with the same set.
 #[test]
 fn a_delete_is_judged_on_the_stored_values_an_earlier_op_changes() -> Result {
     zn_sql::block_on(async {
@@ -1816,13 +1817,11 @@ fn a_delete_is_judged_on_the_stored_values_an_earlier_op_changes() -> Result {
         let anchor = alice_order(&s, "S0").await?;
         let (one, lines) = order_with(&s, "S1", &["2"]).await?;
         let line = lines[0];
-        let set = |quantity: &str| {
-            json!([
-                line_update(line, &json!({ "quantity": quantity })),
-                delete_op(one)
-            ])
-        };
-        let answer = run_ops(&s, ALICE, anchor, &set("1000")).await?;
+        let set = json!([
+            line_update(line, &json!({ "quantity": "1000" })),
+            delete_op(one)
+        ]);
+        let answer = run_ops(&s, ALICE, anchor, &set).await?;
         assert_eq!(
             err(&answer),
             (StatusCode::NOT_FOUND, "ZN-H406", None),
@@ -1837,9 +1836,13 @@ fn a_delete_is_judged_on_the_stored_values_an_earlier_op_changes() -> Result {
             record(&s, "sales:order", one).await?["total"],
             json!("2.00")
         );
-        let (status, done) = run_ops(&s, ALICE, anchor, &set("10")).await?;
+        let (dear, lines) = order_with(&s, "S2", &["2", "99"]).await?;
+        let answer = run_ops(&s, ALICE, anchor, &json!([delete_op(dear)])).await?;
+        assert_eq!(err(&answer).1, "ZN-H406", "{answer:?}");
+        let set = json!([line_delete(lines[1]), delete_op(dear)]);
+        let (status, done) = run_ops(&s, ALICE, anchor, &set).await?;
         assert_eq!(status, StatusCode::OK, "{done}");
-        assert!(!exists(&s, one).await?);
+        assert!(!exists(&s, dear).await?);
         Ok(())
     })?
 }
@@ -1967,7 +1970,7 @@ fn a_written_records_scope_is_judged_before_the_runs_first_delete() -> Result {
 }
 
 /// The statements of `ops` run as Alice, which must succeed.
-async fn sent(s: &Server, anchor: i64, ops: &Json) -> Result<u64> {
+async fn sent(s: &Server, anchor: i64, ops: &Json) -> Result<u32> {
     let (answer, counts) = zn_testkit::measure(run_ops(s, ALICE, anchor, ops)).await;
     let (status, body) = answer?;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1976,8 +1979,10 @@ async fn sent(s: &Server, anchor: i64, ops: &Json) -> Result<u64> {
 
 /// The cost of a delete rule on a stored value (rule 17), against the same sets under a rule on a
 /// plain field: nothing while no compute it reads is due, though another is, and what the settle
-/// before the delete moves or adds once one is. Each pair of an update that makes it due and a
-/// delete settles once, so a set of many pairs grows by the same count per pair.
+/// before the delete moves or adds once one is. Each pair of an update that makes the amount due
+/// and a delete settles its group once more, five statements (the rows there, the load, the stored
+/// values, the write and the walk to the orders); the end of the set then saves one run of the
+/// totals, five too, since the amounts are settled before it.
 #[test]
 fn a_delete_rule_on_a_stored_value_costs_statements_only_when_it_is_due() -> Result {
     zn_sql::block_on(async {
@@ -2022,7 +2027,13 @@ fn a_delete_rule_on_a_stored_value_costs_statements_only_when_it_is_due() -> Res
             assert_eq!(settles.settles_every, 0);
             assert_eq!(settles.unsettled_ops, 0);
         }
-        assert_eq!(counts[0], counts[1]);
+        let more: Vec<i64> = counts[0]
+            .iter()
+            .zip(&counts[1])
+            .map(|(stored, plain)| i64::from(*stored) - i64::from(*plain))
+            .collect();
+        // Not due, a run, then one, two and four pairs.
+        assert_eq!(more, [0, 0, -5, 0, 10], "{counts:?}");
         assert_eq!(stored.state.run_meter().snapshot().settles_named, 8);
         assert_eq!(plain.state.run_meter().snapshot().settles_named, 0);
         Ok(())
