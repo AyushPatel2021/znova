@@ -2437,7 +2437,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   A new column type, operator, condition or value kind does not compile there until it is placed. A column type gets a
   row in `samples` (its rows as SQL, and two values when a query value binds to it); when its comparisons are not
   leakproof it also gets an entry in `OPEN`, with an issue, or in `NEVER`, with the reason. An operator gets a row in
-  `ops` and its arm in `want`, a condition its arm in `want` and its case in `cases`, a value kind its arm in `column_of`.
+  `ops` and its arm in `want`, a condition its row in `condition`, its arm in `want` and its case in `cases`, a value
+  kind its row in `value_kind`, its arm in `column_of` and a sample that holds it; a row without its case fails.
 - Rule 20 (CI): the `perf` job runs every bench binary (`[[bench]] harness = false`, iterations as its
   argument: the count its crate declares under `[package.metadata.zn-bench.iterations]`, a positive integer,
   else the baseline's, else 10,000; a declared count and a baseline that disagree fail `check` before anything

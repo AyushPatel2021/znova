@@ -10514,14 +10514,15 @@ election (nothing stored).
     leakproof (`bytea`); it comes in the next changes of #982, and until then a decimal or money path keeps its numeric
     index, which `zn check` counts as covered.
     *The gate*: `crates/zn-sql/tests/index_paths.rs` gives every `ColumnType` a table with the path's index and
-    explains, as the application role and under a custom and a generic plan, every condition of the query model on the
-    column, rendered by zn-sql. The column must be in `Index Cond`, unless its type is in `OPEN` (to fix, with the
-    issue) or `NEVER` (with the reason), and then it must not be, so an entry goes when it no longer holds. A type no
-    query value binds to (`bytea`, `int4[]`) is compared with another column only, as a statement does it. The lists
-    come from `match`es without `_`: a new type, operator, condition or value kind does not compile until it is placed.
-    The same statements run as the owner, which row-level security does not filter, must reach the index for every
-    type, so a miss is the comparison's and never the statement's; and the catalog's marks (`pg_proc.proleakproof`) are
-    checked for each operator and compare function, so a Postgres upgrade that changes one names it.
+    explains, as the application role, in the custom plan and in the generic one (`GENERIC_PLAN`), every condition of
+    the query model on the column, rendered by zn-sql. The column must be in `Index Cond`, unless its type is in `OPEN`
+    (to fix, with the issue) or `NEVER` (with the reason), and then it must not be, so an entry goes when it no longer
+    holds. A type no query value binds to (`bytea`, `int4[]`) is compared with another column only, as a statement does
+    it. The lists come from `match`es without `_`: a new type, operator, condition or value kind does not compile until
+    it is placed, and a condition or value kind placed without a case fails. The same statements run as the owner,
+    which row-level security does not filter, must reach the index for every type, so a miss is the comparison's and
+    never the statement's; and the catalog's marks (`pg_proc.proleakproof`) are checked for each operator and compare
+    function, so a Postgres upgrade that changes one names it.
   - *What the database holds* is recorded in the install state (`zn_install::State::path_indexes`,
     `CatalogChange::AddPathIndex`/`DropPathIndex`), never derived from the installed manifests, so a
     database installed before these indexes existed gets them on its next run, even with an unchanged
@@ -11708,10 +11709,11 @@ election (nothing stored).
     index on the item's note and `/2` and `/3` have one on the entry's kind instead (versions 0.1.3, 0.2.5 and
     0.3.5), so release `/2` builds an index in its expand and drops one in its contract. The item also has a decimal
     amount in all three versions (0.1.4, 0.2.6 and 0.3.6; #982), in the model's default order and in the range of a
-    record rule (`from_zero`), so two path indexes hold a number and every run upgrades them over seeded rows: no
-    value, 0, -2.5, 1.5, 1.50 and one longer than a float holds, in a moved tenant and in the held one. The rule is
-    the runner role's alone, so the administrator, who also holds the user role, reads every one of them back. *One
-    stopped run*
+    record rule (`from_zero`), so two path indexes hold a number. The seeds are no value, 0, -2.5, 1.5, 1.50 and one
+    longer than a float holds, in a moved tenant and in the held one. A run upgrades them over seeded rows, the held
+    tenant's and the null included, once the release before has the field too, so from the change after #982 PR 1 on;
+    in that one the new release writes the moved tenant's amounts after the upgrade. The rule hides nothing: the runner
+    role implies the user role, which has no rule, so every amount is read back. *One stopped run*
     (`stopped_run`), in a database of its own (`<prefix>_stop`), comes first: a table holds the name of the index
     `/2` builds, read from the two manifests, so the release before's run of `/2` must fail and leave its release
     `expanding`; without the table this release must finish it with the same modules, then contract it and move on

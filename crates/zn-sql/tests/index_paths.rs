@@ -5,13 +5,14 @@
 //! column with is rendered by zn-sql and explained as the application role: the column must be in `Index Cond`.
 //!
 //! A type, an operator, a condition or a value kind added to zn-sql does not compile here until it is placed: every
-//! list below comes from a `match` without `_`.
+//! list below comes from a `match` without `_`. One placed without a case fails
+//! `every_condition_and_value_kind_has_its_case`.
 mod common;
 
 use std::error::Error;
 
 use common::{col, id, table};
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 use zn_sql::ddl::{
     AppRole, Column, ColumnType, CreateTable, DdlOp, Index, PrimaryKey, TableColumn,
 };
@@ -62,6 +63,25 @@ macro_rules! every {
     };
 }
 
+/// The names of a type's variants and a function naming a value's, both from the same rows. The last row holds the
+/// variants that get no case, which have no name; the `match` has no `_`, so a new variant is put in one or the other.
+macro_rules! named {
+    ($(#[$doc:meta])* $names:ident, $name:ident: $of:ty {
+        $($variant:pat => $text:literal),+ ;
+        none: $none:pat $(,)?
+    }) => {
+        $(#[$doc])*
+        const $names: &[&str] = &[$($text),+];
+
+        fn $name(of: &$of) -> Option<&'static str> {
+            match of {
+                $($variant => Some($text),)+
+                $none => None,
+            }
+        }
+    };
+}
+
 every! {
     /// Every operator of a comparison.
     ops, op_name: CmpOp => CmpOp {
@@ -79,8 +99,8 @@ struct Sample {
     ty: ColumnType,
     /// The value of row `g` (from 1), as SQL.
     row: &'static str,
-    /// Two values some row holds; `None` for a type no [`Value`] binds to, whose column is compared only with
-    /// another column.
+    /// The values of rows 8 and 10, which are tenant 1's, the tenant the gate reads; `None` for a type no [`Value`]
+    /// binds to, whose column is compared only with another column.
     values: Option<[Value; 2]>,
 }
 
@@ -94,43 +114,43 @@ every! {
         ColumnType::Text => [sample(
             ColumnType::Text,
             "'v' || g",
-            Some(["v7", "v9"].map(|v| Value::Text(v.to_owned()))),
+            Some(["v8", "v10"].map(|v| Value::Text(v.to_owned()))),
         )],
         ColumnType::Boolean => [sample(
             ColumnType::Boolean,
-            "g % 2 = 0",
-            Some([false, true].map(Value::Bool)),
+            "g % 4 = 0",
+            Some([true, false].map(Value::Bool)),
         )],
-        ColumnType::Bigint => [sample(ColumnType::Bigint, "g", Some([7, 9].map(Value::Int)))],
+        ColumnType::Bigint => [sample(ColumnType::Bigint, "g", Some([8, 10].map(Value::Int)))],
         ColumnType::Numeric(_) => [
             sample(
                 ColumnType::Numeric(None),
                 "g + 0.5",
-                Some(["7.5", "9.5"].map(|v| Value::Decimal(v.to_owned()))),
+                Some(["8.5", "10.5"].map(|v| Value::Decimal(v.to_owned()))),
             ),
             sample(
                 ColumnType::Numeric(Some((12, 2))),
                 "g + 0.25",
-                Some(["7.25", "9.25"].map(|v| Value::Decimal(v.to_owned()))),
+                Some(["8.25", "10.25"].map(|v| Value::Decimal(v.to_owned()))),
             ),
         ],
         ColumnType::Date => [sample(
             ColumnType::Date,
             "date '2020-01-01' + g",
-            Some(["2020-01-08", "2020-01-10"].map(|v| Value::Date(v.to_owned()))),
+            Some(["2020-01-09", "2020-01-11"].map(|v| Value::Date(v.to_owned()))),
         )],
         ColumnType::Timestamptz => [sample(
             ColumnType::Timestamptz,
             "timestamptz '2020-01-01T00:00:00Z' + g * interval '1 hour'",
             Some(
-                ["2020-01-01T07:00:00Z", "2020-01-01T09:00:00Z"]
+                ["2020-01-01T08:00:00Z", "2020-01-01T10:00:00Z"]
                     .map(|v| Value::Timestamp(v.to_owned())),
             ),
         )],
         ColumnType::Jsonb => [sample(
             ColumnType::Jsonb,
             "to_jsonb(g)",
-            Some([7_i64, 9].map(|v| Value::Json(v.into()))),
+            Some([8_i64, 10].map(|v| Value::Json(v.into()))),
         )],
         ColumnType::Bytea => [sample(ColumnType::Bytea, "int8send(g)", None)],
         ColumnType::Int4Array => [sample(ColumnType::Int4Array, "ARRAY[g]", None)],
@@ -152,6 +172,38 @@ fn column_of(value: &Value) -> Option<ColumnType> {
     }
 }
 
+named! {
+    /// Every value kind a column is compared with.
+    VALUE_KINDS, value_kind: Value {
+        Value::Bool(_) => "Bool",
+        Value::Int(_) => "Int",
+        Value::Text(_) => "Text",
+        Value::Decimal(_) => "Decimal",
+        Value::Date(_) => "Date",
+        Value::Timestamp(_) => "Timestamp",
+        Value::Json(_) => "Json";
+        none: Value::Float(_),
+    }
+}
+
+named! {
+    /// Every condition that compares a column.
+    CONDITIONS, condition: Cond {
+        Cond::Cmp { .. } => "Cmp",
+        Cond::Row { .. } => "Row",
+        Cond::Local { .. } => "Local",
+        Cond::In { negated: false, .. } => "In",
+        Cond::In { negated: true, .. } => "In negated",
+        Cond::RowIn { .. } => "RowIn",
+        Cond::Exists(_) => "Exists",
+        Cond::IsNull { negated: false, .. } => "IsNull",
+        Cond::IsNull { negated: true, .. } => "IsNull negated",
+        Cond::Like { .. } => "Like";
+        // Made of other conditions, or the delete jobs' own statement, whose plans tests/cascade_job.rs holds.
+        none: Cond::True | Cond::False | Cond::And(_) | Cond::Or(_) | Cond::Not(_) | Cond::Cascade(_),
+    }
+}
+
 /// What an index gives a condition on its column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Want {
@@ -163,7 +215,7 @@ enum Want {
     Never,
 }
 
-/// No `_`: a new operator or condition is placed here, and a new condition gets its case in [`cases`].
+/// No `_`: a new operator or condition is placed here too.
 fn want(cond: &Cond) -> Want {
     match cond {
         Cond::Cmp { op, .. } | Cond::Row { op, .. } | Cond::Local { op, .. } => match op {
@@ -175,7 +227,7 @@ fn want(cond: &Cond) -> Want {
         Cond::IsNull { .. } => Want::NullTest,
         // `<> ALL`; and `LIKE`, whose function is not leakproof, a prefix included.
         Cond::In { negated: true, .. } | Cond::Like { .. } => Want::Never,
-        // Made of other conditions, or the delete jobs' own statement, whose plans tests/cascade_job.rs holds.
+        // Without a name in `condition`, so without a case.
         Cond::True | Cond::False | Cond::And(_) | Cond::Or(_) | Cond::Not(_) | Cond::Cascade(_) => {
             panic!("no comparison of a column: {cond:?}")
         }
@@ -218,7 +270,7 @@ fn cases(name: &str, sample: &Sample) -> Vec<(String, Cond)> {
         out.push((
             format!("Row {}", op_name(op)),
             Cond::Row {
-                terms: vec![(stored(), value.clone()), (col("p", "id"), Value::Int(7))],
+                terms: vec![(stored(), value.clone()), (col("p", "id"), Value::Int(8))],
                 op,
             },
         ));
@@ -251,8 +303,8 @@ fn cases(name: &str, sample: &Sample) -> Vec<(String, Cond)> {
         Cond::RowIn {
             cols: vec![stored(), col("p", "id")],
             rows: vec![
-                vec![value.clone(), Value::Int(7)],
-                vec![other.clone(), Value::Int(9)],
+                vec![value.clone(), Value::Int(8)],
+                vec![other.clone(), Value::Int(10)],
             ],
         },
     ));
@@ -261,7 +313,7 @@ fn cases(name: &str, sample: &Sample) -> Vec<(String, Cond)> {
             "Like".to_owned(),
             Cond::Like {
                 col: stored(),
-                pattern: "v7%".to_owned(),
+                pattern: "v8%".to_owned(),
                 case_insensitive: false,
                 negated: false,
             },
@@ -381,15 +433,46 @@ fn read(name: &str, filter: Cond) -> Result<Statement> {
     })?)
 }
 
-/// The plan of `st`, its parameters bound as the handle binds them.
-async fn plan(c: &Client, st: &Statement) -> Result<Vec<String>> {
-    let sql = format!("EXPLAIN (COSTS OFF) {}", st.sql);
-    let params = zn_sql::param::texts(&st.params);
-    Ok(c.query_typed(&sql, &zn_sql::param::typed(&params, &sql))
-        .await?
-        .iter()
-        .map(|r| r.try_get(0))
-        .collect::<std::result::Result<_, _>>()?)
+/// How Postgres plans a statement: for the values of one run, or once for every value, as a prepared statement gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Planned {
+    Custom,
+    Generic,
+}
+
+const PLANNED: [Planned; 2] = [Planned::Custom, Planned::Generic];
+
+/// The plan of `st`. `EXPLAIN` of a statement with bound parameters is the custom plan whatever `plan_cache_mode`
+/// says, so the generic one is asked for by name and sent without values. A generic plan shows the parameter and a
+/// custom one its value, which is checked: neither is ever read as the other.
+async fn plan(c: &Client, st: &Statement, planned: Planned) -> Result<Vec<String>> {
+    let lines: Vec<String> = match planned {
+        Planned::Custom => {
+            let sql = format!("EXPLAIN (COSTS OFF) {}", st.sql);
+            let params = zn_sql::param::texts(&st.params);
+            c.query_typed(&sql, &zn_sql::param::typed(&params, &sql))
+                .await?
+                .iter()
+                .map(|r| r.try_get(0))
+                .collect::<std::result::Result<_, _>>()?
+        }
+        Planned::Generic => c
+            .simple_query(&format!("EXPLAIN (GENERIC_PLAN, COSTS OFF) {}", st.sql))
+            .await?
+            .into_iter()
+            .filter_map(|m| match m {
+                SimpleQueryMessage::Row(r) => r.get(0).map(str::to_owned),
+                _ => None,
+            })
+            .collect(),
+    };
+    assert_eq!(
+        lines.iter().any(|l| l.contains("$1")),
+        planned == Planned::Generic,
+        "{planned:?} is not the plan explained:\n{}",
+        lines.join("\n")
+    );
+    Ok(lines)
 }
 
 /// Whether the plan has the path's column in an index condition.
@@ -417,11 +500,7 @@ fn exempt(ty: ColumnType) -> Option<(&'static str, &'static str)> {
 async fn every_comparison_of_a_type_is_an_index_condition_or_the_type_is_listed() -> Result {
     let paths = paths().await?;
     let mut problems = Vec::new();
-    for mode in ["force_custom_plan", "force_generic_plan"] {
-        paths
-            .app
-            .batch_execute(&format!("SET plan_cache_mode = {mode}"))
-            .await?;
+    for planned in PLANNED {
         for (name, sample) in &paths.tables {
             let listed = exempt(sample.ty);
             for (case, cond) in cases(name, sample) {
@@ -430,7 +509,7 @@ async fn every_comparison_of_a_type_is_an_index_condition_or_the_type_is_listed(
                     Want::NullTest => true,
                     Want::Never => false,
                 };
-                let plan = plan(&paths.app, &read(name, cond)?).await?;
+                let plan = plan(&paths.app, &read(name, cond)?, planned).await?;
                 if on_index(&plan) == expected {
                     continue;
                 }
@@ -447,7 +526,7 @@ async fn every_comparison_of_a_type_is_an_index_condition_or_the_type_is_listed(
                     (false, None) => "is an index condition now: place it in `want`".to_owned(),
                 };
                 problems.push(format!(
-                    "{:?}, {case}, {mode}: {why}\n{}",
+                    "{:?}, {case}, {planned:?}: {why}\n{}",
                     sample.ty,
                     plan.join("\n")
                 ));
@@ -476,17 +555,19 @@ async fn without_row_level_security_every_comparison_is_an_index_condition() -> 
         bypasses,
         "the test server's owner is a superuser (dev/compose.yaml, CI)"
     );
-    for (name, sample) in &paths.tables {
-        for (case, cond) in cases(name, sample) {
-            let expected = want(&cond) != Want::Never;
-            let plan = plan(&paths.owner, &read(name, cond)?).await?;
-            assert_eq!(
-                on_index(&plan),
-                expected,
-                "{:?}, {case}:\n{}",
-                sample.ty,
-                plan.join("\n")
-            );
+    for planned in PLANNED {
+        for (name, sample) in &paths.tables {
+            for (case, cond) in cases(name, sample) {
+                let expected = want(&cond) != Want::Never;
+                let plan = plan(&paths.owner, &read(name, cond)?, planned).await?;
+                assert_eq!(
+                    on_index(&plan),
+                    expected,
+                    "{:?}, {case}, {planned:?}:\n{}",
+                    sample.ty,
+                    plan.join("\n")
+                );
+            }
         }
     }
     Ok(())
@@ -566,5 +647,27 @@ fn the_lists_name_types_the_gate_explains() {
                 "{value:?}"
             );
         }
+    }
+}
+
+/// A condition or a value kind placed in its list is also explained: each name occurs among the cases of the samples.
+#[test]
+fn every_condition_and_value_kind_has_its_case() {
+    let samples = samples();
+    let conditions: Vec<_> = samples
+        .iter()
+        .flat_map(|s| cases("t", s))
+        .map(|(_, cond)| condition(&cond))
+        .collect();
+    for name in CONDITIONS {
+        assert!(conditions.contains(&Some(*name)), "{name} has no case");
+    }
+    let kinds: Vec<_> = samples
+        .iter()
+        .flat_map(|s| s.values.iter().flatten())
+        .map(value_kind)
+        .collect();
+    for name in VALUE_KINDS {
+        assert!(kinds.contains(&Some(*name)), "{name} has no sample");
     }
 }

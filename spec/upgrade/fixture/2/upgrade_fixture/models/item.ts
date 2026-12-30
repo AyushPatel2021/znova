@@ -27,8 +27,8 @@ export const Item = model("upgrade_fixture:item", {
   access: {
     can: { user: "all", runner: ["read"] },
     rules: {
-      /** The runner reads the amounts from zero up: a range on a decimal, so the rule's path is one too. The user role
-       *  has no rule, so the gate's administrator, who holds both, reads every item back. */
+      /** A range on a decimal, so the planner gives the rule's path an index. It hides nothing: the runner role implies
+       *  the user role, which has no rule, so both read every item. */
       from_zero: { roles: ["runner"], ops: ["read"], where: (i) => i.amount.gte("0") },
     },
   },
