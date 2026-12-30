@@ -34,6 +34,9 @@ use crate::caller::Caller;
 use crate::error::ApiError;
 use crate::state::AppState;
 
+/// The largest id a record holds (2^53 - 1, the identities' bound since #958).
+const MAX_SAFE_ID: i64 = (1 << 53) - 1;
+
 /// The screen a caller has: the action and its declared targets.
 pub struct Screen<'a> {
     pub action: &'a str,
@@ -114,6 +117,14 @@ pub(super) fn check(
             "`open` gives an id and a filter: give one record or one filter".to_owned(),
         ));
     }
+    // No record holds an id past 2^53 - 1 (#958), and the answer could not carry it exactly.
+    if let Some(IdRef::Id(id)) = &open.id
+        && *id > MAX_SAFE_ID
+    {
+        return Err(unresolved(
+            "`open` gives an id past 2^53 - 1, which no record holds".to_owned(),
+        ));
+    }
     if let Some(IdRef::Tmp(label)) = &open.id {
         set.labels()
             .resolve(set.ops.len(), label, model_id, "`open`: `id`")
@@ -183,7 +194,7 @@ fn offered(registry: &Registry, model: &Model, view: &str, from: &str) -> Result
             }
         }
         (None, Some(v)) if v.model == model.handle() => Err(format!(
-            "`open` names view {view:?}, which {:?} does not offer: its kind is not built",
+            "`open` names view {view:?}, which {:?} does not offer as a records, record or search view",
             model.id
         )),
         (None, Some(_)) => Err(format!(

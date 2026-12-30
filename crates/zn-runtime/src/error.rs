@@ -42,9 +42,10 @@ pub enum LogicCode {
     /// `ZN-L631 logic.open_no_screen`: a write set opens a screen from a call that has none (a
     /// schedule run).
     OpenNoScreen,
-    /// `ZN-L632 logic.open_unresolved`: an answer's `open` names a model or view the module does not
-    /// see, a view of another model, an undeclared label, an id with a filter, or a filter the engine
-    /// refuses.
+    /// `ZN-L632 logic.open_unresolved`: an answer's `open` has a malformed id or a filter that is not
+    /// filter JSON (found here), or names a model or view the module does not see, a view of another
+    /// model, an id past 2^53 - 1, an undeclared label, an id with a filter, or a filter the engine
+    /// refuses (found by the host).
     OpenUnresolved,
 }
 

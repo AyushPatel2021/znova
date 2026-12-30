@@ -1284,8 +1284,8 @@ fn an_action_answer_opens_the_screen_its_set_names() -> Result {
             answer.1["open"],
             json!({ "model": "sales:order", "id": made, "view": "sales:order_form" })
         );
-        // Order 4's company is not Alice's (contact 4, Hidden) and 999 does not exist: each answers
-        // as the order she just made, the opened screen's own read decides.
+        // Contact 4 (Hidden) has a company Alice does not work in and 999 does not exist: each
+        // answers as a contact she reads does, the opened screen's own read decides.
         let hidden = json!({ "ops": [], "open": { "model": "contacts:contact", "id": 4 } });
         let missing = json!({ "ops": [], "open": { "model": "contacts:contact", "id": "999" } });
         let readable = json!({ "ops": [], "open": { "model": "contacts:contact", "id": RICH } });
@@ -1364,6 +1364,12 @@ fn an_open_the_action_cannot_answer_is_refused_and_writes_nothing() -> Result {
                 json!({ "id": { "tmp": "nope" } }),
                 "ZN-L632",
                 "no create op",
+            ),
+            (
+                "open_set",
+                json!({ "id": "9007199254740992" }),
+                "ZN-L632",
+                "past 2^53 - 1",
             ),
         ];
         for (name, open, code, says) in cases {
