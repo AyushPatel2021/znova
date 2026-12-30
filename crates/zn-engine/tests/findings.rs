@@ -595,7 +595,7 @@ fn formula_findings(changes: &[(&str, Json)]) -> Vec<(&'static str, String)> {
             serde_json::from_value(formula.clone()).unwrap_or_else(|e| panic!("{formula}: {e}"));
         let field = record_field(&mut m, name);
         field["compute"]["formula"] = formula.clone();
-        field["compute"]["depends"] = json!(parsed.paths());
+        field["compute"]["depends"] = json!(derived(&parsed, field));
     }
     errors(m)
 }
@@ -830,7 +830,7 @@ fn a_stored_sum_reading_through_a_ref_is_warned_about() {
                 .unwrap_or_else(|e| panic!("{formula}: {e}"));
             let field = record_field(&mut m, name);
             field["compute"]["formula"] = formula.clone();
-            field["compute"]["depends"] = json!(parsed.paths());
+            field["compute"]["depends"] = json!(derived(&parsed, field));
         }
         check(&[manifest(m)])
             .into_iter()
@@ -913,7 +913,7 @@ fn errors_with(changes: &[(&str, Json)], virtual_fields: &[&str]) -> Vec<(&'stat
             serde_json::from_value(formula.clone()).unwrap_or_else(|e| panic!("{formula}: {e}"));
         let field = record_field(&mut m, name);
         field["compute"]["formula"] = formula.clone();
-        field["compute"]["depends"] = json!(parsed.paths());
+        field["compute"]["depends"] = json!(derived(&parsed, field));
     }
     errors(m)
 }
@@ -1112,4 +1112,17 @@ fn a_window_in_every_declared_filter_is_one_f219_at_its_pointer() {
             "{pointer}"
         );
     }
+}
+
+/// The `depends` the build derives for `formula` stored in the record's `field`: a sum of the lines'
+/// money compares their currency, and into money the record's (docs/decisions.md 7.20 part 5).
+fn derived(formula: &zn_engine::manifest::Formula, field: &Json) -> Vec<String> {
+    let mut paths = formula.paths();
+    if paths.iter().any(|p| p == "lines.charge") {
+        paths.push("lines.currency".to_owned());
+        if field["type"]["kind"] == "money" {
+            paths.push("currency".to_owned());
+        }
+    }
+    paths
 }

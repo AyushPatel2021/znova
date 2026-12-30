@@ -306,6 +306,26 @@ fn only_a_compute_past_the_deadline_or_the_memory_limit_becomes_a_page_limit_nam
         ),
         "{memory_three}"
     );
+    // A total over two currencies holds the tenant, naming the page; its code only in front counts.
+    let thrown = |text: &str| InstallError::Logic {
+        module: "sales".into(),
+        function: "total".into(),
+        error: zn_runtime::LogicError::new(LogicCode::Error, text),
+    };
+    match past_limit(thrown("ZN-H871: two currencies"), model, &page, rows) {
+        InstallError::ComputeRefused(refused) => {
+            assert_eq!(
+                (refused.model.as_str(), refused.rows),
+                (
+                    model.id.as_str(),
+                    page.ids.first().copied().zip(page.ids.last().copied())
+                )
+            );
+        }
+        e => panic!("{e}"),
+    }
+    let own = past_limit(thrown("not ZN-H871: another refusal"), model, &page, rows);
+    assert_eq!(own.code(), "ZN-M081");
     let other = past_limit(InstallError::Record("x".into()), model, &page, rows);
     assert_eq!(other.code(), "ZN-M079");
     let held = past_limit(logic(LogicCode::Timeout), model, &one_row(), rows);

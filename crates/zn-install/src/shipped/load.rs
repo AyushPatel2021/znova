@@ -33,7 +33,7 @@ use zn_sql::{DbError, Ident, Tx};
 use super::store::{self, New, Row};
 use super::value::{self, KeyRef, Shipped};
 use super::{File, Kind, Loaded, Record};
-use crate::error::InstallError;
+use crate::error::{InstallError, RefusedBy};
 use crate::record::now;
 use crate::retrying::retrying;
 use crate::tenant::Context;
@@ -1084,16 +1084,34 @@ fn limited(module: &str) -> impl FnOnce(LogicFault) -> InstallError + '_ {
 
 /// A failure of the data step's compute cascade: an integrity error (class `23`) writing the
 /// computed values of a model (the cascade's step is `writing <model>`) is `ZN-M160`, which holds
-/// the tenant; anything else as before.
+/// the tenant, and so is a total of the tenant's rows that mixes currencies (`ZN-H871`); anything
+/// else as before.
 fn settled(fault: LogicFault) -> InstallError {
     match fault {
         LogicFault::Db { step, error } if error.sqlstate().is_some_and(|s| s.starts_with("23")) => {
             InstallError::ComputeRefused(Box::new(crate::error::Refused {
                 model: step.strip_prefix("writing ").unwrap_or(&step).to_owned(),
                 rows: None,
-                error,
+                error: RefusedBy::Db(error),
             }))
         }
+        LogicFault::Logic {
+            module,
+            function,
+            error,
+        } => match RefusedBy::mixed(error) {
+            // The fault names no model: the function does (`order$compute$total`).
+            Ok(error) => InstallError::ComputeRefused(Box::new(crate::error::Refused {
+                model: format!("{module} {function}"),
+                rows: None,
+                error,
+            })),
+            Err(error) => InstallError::Logic {
+                module,
+                function,
+                error,
+            },
+        },
         other => other.into(),
     }
 }

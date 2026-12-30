@@ -1175,3 +1175,173 @@ fn a_settle_group_writing_a_currency_and_an_input_defers_the_amount_it_feeds() -
         Ok(())
     })?
 }
+
+// ── a total over lines in two currencies (docs/decisions.md 7.20 part 5) | #996 ──
+
+/// The examples with a line `cost`, money in the line's own `cost_in`, and the order's stored `costs`,
+/// their sum in the order's currency (`sales$order$compute$costs` in the test logic).
+const COSTS: Patch<'static> = &|sales| {
+    let mut fields_of = |model: &str, more: Vec<Json>| -> Result {
+        sales["models"]
+            .as_array_mut()
+            .and_then(|m| m.iter_mut().find(|m| m["id"] == model))
+            .ok_or("no such model")?["fields"]
+            .as_array_mut()
+            .ok_or("no fields")?
+            .extend(more);
+        Ok(())
+    };
+    fields_of(
+        "sales:order_line",
+        vec![
+            json!({"name": "cost_in", "stable_id": 90, "label": "Cost currency", "help": "What the cost is in",
+                   "type": {"kind": "ref", "target": "base:currency"}, "required": true}),
+            json!({"name": "cost", "stable_id": 91, "label": "Cost", "help": "What the line costs us",
+                   "type": {"kind": "money", "currency": "cost_in"}}),
+        ],
+    )?;
+    fields_of(
+        "sales:order",
+        vec![
+            json!({"name": "costs", "stable_id": 90, "label": "Costs", "help": "What the lines cost us",
+                   "type": {"kind": "money", "currency": "currency"}, "readonly": true,
+                   "compute": {
+                       "function": "sales$order$compute$costs", "store": true,
+                       "depends": ["lines.cost", "lines.cost_in", "currency"],
+                       "formula": {"op": "round", "scale": 2, "args": [
+                           {"op": "sum", "path": "lines", "of": {"field": "cost"}}]}}}),
+        ],
+    )?;
+    let exports = sales["logic"]["exports"]
+        .as_array_mut()
+        .ok_or("no exports")?;
+    exports.push(json!("sales$order$compute$costs"));
+    exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    Ok(())
+};
+
+/// The shop with [`COSTS`] and a second currency, and that currency's id.
+async fn costs_shop() -> Result<(Server, i64)> {
+    let s = shop_patched(1_000, COSTS).await?;
+    s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'USD', 2)")
+        .await?;
+    let usd = currency_id(&s, "USD").await?;
+    Ok((s, usd))
+}
+
+/// Sends an order with a line per `(cost, its currency)`.
+async fn costed(s: &Server, number: &str, costs: &[(Json, i64)]) -> Result<(StatusCode, Json)> {
+    let mut values = order(number, RICH, &vec![("Part", "1", "1"); costs.len()]);
+    for (i, (cost, currency)) in costs.iter().enumerate() {
+        values["lines"][i]["cost"] = cost.clone();
+        values["lines"][i]["cost_in"] = json!(currency);
+    }
+    let body = json!({ "values": values });
+    s.post(ACME, ALICE, "sales:order", "records", &body).await
+}
+
+/// The refusal of a mixed total: `422 ZN-H423`, the bundle's code in its text.
+fn assert_mixed(answer: &(StatusCode, Json), what: &str) {
+    let (status, code, _) = err(answer);
+    assert_eq!(
+        (status, code),
+        (StatusCode::UNPROCESSABLE_ENTITY, "ZN-H423"),
+        "{what}: {}",
+        answer.1
+    );
+    assert!(
+        answer.1.to_string().contains("ZN-H871"),
+        "{what}: {}",
+        answer.1
+    );
+}
+
+/// The ids of order `id`'s lines, in id order.
+async fn line_ids(s: &Server, id: i64) -> Result<Vec<i64>> {
+    let find = json!({"filter": ["order", "=", id], "fields": ["cost"]});
+    let (status, found) = s
+        .post(ACME, ALICE, "sales:order_line", "search", &find)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    let mut ids: Vec<i64> = found["records"]
+        .as_array()
+        .ok_or("no records")?
+        .iter()
+        .filter_map(|r| r["id"].as_i64())
+        .collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+#[test]
+fn a_total_over_two_currencies_is_refused_and_nothing_is_stored() -> Result {
+    zn_sql::block_on(async {
+        let (s, usd) = costs_shop().await?;
+        let count = async || -> Result<usize> {
+            let find = json!({"filter": ["number", "starts_with", "M"], "fields": ["number"]});
+            let (status, found) = s.post(ACME, ALICE, "sales:order", "search", &find).await?;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            Ok(found["records"].as_array().ok_or("no records")?.len())
+        };
+        // Two currencies, one that is not the order's, and a line in another currency with no cost:
+        // every line counts.
+        for (number, lines) in [
+            ("M1", vec![(json!("100"), CURRENCY), (json!("100"), usd)]),
+            ("M2", vec![(json!("100"), usd), (json!("100"), usd)]),
+            ("M3", vec![(json!("100"), CURRENCY), (Json::Null, usd)]),
+        ] {
+            assert_mixed(&costed(&s, number, &lines).await?, number);
+        }
+        assert_eq!(count().await?, 0, "nothing of a refused order is stored");
+        // One currency adds up.
+        let lines = [(json!("100"), CURRENCY), (json!("0.5"), CURRENCY)];
+        let (status, body) = costed(&s, "M4", &lines).await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["record"]["costs"], json!("100.50"), "{body}");
+        assert_eq!(count().await?, 1);
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_line_or_order_whose_currency_changes_is_checked() -> Result {
+    zn_sql::block_on(async {
+        let (s, usd) = costs_shop().await?;
+        let lines = [(json!("100"), CURRENCY), (json!("100"), CURRENCY)];
+        let (status, body) = costed(&s, "L1", &lines).await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["record"]["id"].as_i64().ok_or("no id")?;
+        let ids = line_ids(&s, id).await?;
+        let line = |i: usize| {
+            json!({"op": "update", "model": "sales:order_line", "id": ids[i].to_string(),
+                   "values": {"cost_in": usd}})
+        };
+        let own = json!({"op": "update", "model": "sales:order", "id": id.to_string(),
+                         "values": {"currency": usd}});
+        // One line's currency, no amount touched; the order's own; all but one line.
+        for (what, ops) in [
+            ("one line", json!([line(0)])),
+            ("the order", json!([own])),
+            ("the order and one line", json!([own, line(0)])),
+            ("both lines", json!([line(0), line(1)])),
+        ] {
+            assert_mixed(&run_ops(&s, id, &ops).await?, what);
+            let kept = read_order(&s, id).await?;
+            assert_eq!(
+                (&kept["currency"], &kept["costs"]),
+                (&json!(CURRENCY), &json!("200.00")),
+                "{what}"
+            );
+        }
+        // The order and every line in one write set: judged once all are written, in any order.
+        let (status, body) = run_ops(&s, id, &json!([line(0), own, line(1)])).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let order = read_order(&s, id).await?;
+        assert_eq!(
+            (&order["currency"], &order["costs"]),
+            (&json!(usd), &json!("200.00")),
+            "{order}"
+        );
+        Ok(())
+    })?
+}

@@ -7380,7 +7380,8 @@ measured unless marked as a guess.
     **Built, not wired (2026-12-29, #938).** No production code runs this SQL path, nor the delta recompute below:
     nothing outside tests reads `Plan::formulas`, every write sends `computed` empty, and `Recompute` and `Adjust`
     run only in tests and benches. Until it is wired, the bundle computes formulas and sums in the settle: each
-    child write recomputes the whole sum, and a mixed sum answers `422 ZN-H423` (`ZN-H871` in its message).
+    child write recomputes the whole sum, and a mixed sum answers `422 ZN-H423` (`ZN-H871` in its message; in a
+    built module since #996, 7.20 part 5 "Mixing, at run time").
   - Formula rounding modes and the shared vectors (2026-12-06, C1b part 1): `mul` with a `scale`, `div` and `round` take an optional `mode` (the six names of
     `@znova/sdk/decimal` `Rounding`), written into the manifest only when it is not `half_up`, so every
     manifest without one keeps its bytes and each formula has one form; the schema refuses it on `add`, `sub` and an exact `mul`, and an explicit `half_up` anywhere. SDK:
@@ -23338,7 +23339,9 @@ shipped with modules; screens format in the browser, documents and mail on the s
   versions (no owner approval needed, CLAUDE.md "Autopilot mode").
 - **Mixing, statically** (`ZN-E472`): a formula into a `money` or `decimal` target refuses money inputs of two
   different currency fields, and a money input reached through a `ref` path (it is in that record's currency).
-  `decimal` and `int` inputs carry no currency and mix freely.
+  `decimal` and `int` inputs carry no currency and mix freely. Into money, the rows of one relation also keep one
+  currency field, in one `sum` or in several (#996): the run-time check compares one per relation, so a second one
+  would go unchecked.
 - **Mixing, at run time** (`ZN-H871`): a `sum` of a child's money field checks, in the same statement, that the
   terms do not mix currencies. Into a money target every term's currency is the owner's: the `Recompute` renders
   `bool_and(term currency = owner currency)` beside the `sum` and calls `zn_money_mixed(owner)`, which raises
@@ -23348,7 +23351,17 @@ shipped with modules; screens format in the browser, documents and mail on the s
   `count(DISTINCT term currency) > 1` raises `ZNM02`; such a sum takes the full `Recompute`, never the delta path
   (a delta cannot see the other children's currencies). Zero statements more. A `sum` of a `decimal` term has no
   check. Both statement checks here are built but not wired (2026-12-29, #938): today the bundle refuses a mixed
-  sum, `422 ZN-H423` with `ZN-H871` in its message, and recomputes the whole sum on each child write. The delta
+  sum, `422 ZN-H423` with `ZN-H871` in its message, and recomputes the whole sum on each child write. A built module
+  does so since #996: before it, the build passed the evaluator only the decimals, so its check never ran. The build
+  now derives, for a stored formula into money or a decimal, what each `sum` of its rows' money compares: the rows'
+  currency (`lines.currency`), in the order the sums are read, and into money the record's own `currency`. These
+  paths are in `depends`, after the formula's own and before a cut's decimals, so a line that changes only its
+  currency, or an order that changes its own, recomputes and checks the total; `zn check` derives the same list
+  (`ZN-E230`). The money context holds only the keys that apply. They cost no statement: one small column per row of
+  a batch already read, and they count toward the 64 paths of `ZN-E236`. The check judges what the settle has written
+  when it computes the total, so a currency a line computes from its order must settle before it. An install that
+  meets a mixed stored total holds that tenant (`ZN-M160`, naming the model and the page's first and last id) and
+  carries on with the others, since only a person can say which currency is right. The delta
   path stays open for `sum(lines.amount).round("currency")`: a term in the owner's currency holds
   at most its decimals, so the cut changes nothing, which the currency check guarantees.
 - **SQL rendering of a currency cut.** `half_up` is `round(x, d)` and `down` `trunc(x, d)`, both taking an integer
@@ -23776,8 +23789,9 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   formula that cuts to the currency gets `{ decimals: "<ref>.<decimals field>" }` as its context and that path in
   its shape, and `finish` adds the path to its `depends`, last, unless the formula reads it already (it stays where
   it is), reading the dependencies' manifests only when a formula cuts to the currency. No capability, or a money
-  field whose reference does not reach the capability's model, is `ZN-E473` at the build. The glue passes no `terms`
-  yet: the children's currencies, their recompute trigger and the SQL check come with MO2. No shipped module cuts
+  field whose reference does not reach the capability's model, is `ZN-E473` at the build. The glue passed no `terms`
+  until #996, which derives them with their recompute trigger (part 5 "Mixing, at run time"); a decimal target's
+  context names no `currency`, and both evaluators check its rows without one; the SQL check came with MO2. No shipped module cuts
   to the currency before MO2 (`ZN-E470`/`ZN-E471` still refuse one), so no shipped depends change; `modules/base`
   0.6.1 and the sales example 0.2.3 only carry the new library in their bundles. zn-engine's `ZN-E230` comparison
   (`check/authoring.rs`, a formula's `depends` equal to `Formula::paths()`) must accept this derived list, the paths

@@ -2,7 +2,7 @@
 //! "Recompute pages"): a run records a tenant whose shipped records break a logic constraint
 //! (`ZN-M089`) or that the database refuses (`ZN-M090`), whose recompute page of one row still
 //! runs past the logic deadline or out of its memory limit (`ZN-M130`), or whose recomputed values
-//! the database refuses (`ZN-M160`), in `zn_tenant_hold` (see
+//! the database refuses or a total mixes currencies (`ZN-M160`), in `zn_tenant_hold` (see
 //! [`crate::schema`]) and carries on with the other tenants; the server refuses the held tenant's
 //! requests until a later run moves it to the target, which deletes the row.
 //!
@@ -37,7 +37,7 @@ pub struct Hold {
 pub(crate) const NUMBERS: &str = "ZN-H819";
 
 /// Whether `e`, failing one tenant's data steps, holds only that tenant: its shipped data or its
-/// recomputed values meet the tenant's own records, or one of its rows alone takes a compute past
+/// recomputed values meet the tenant's own records (a total over two currencies too), or one of its rows alone takes a compute past
 /// the logic deadline (a page of more rows is halved first, never held). Every other error stops
 /// the run.
 #[must_use]
@@ -825,7 +825,7 @@ mod tests {
         let computed = InstallError::ComputeRefused(Box::new(crate::error::Refused {
             model: "atlas:currency".into(),
             rows: None,
-            error: zn_sql::DbError::Connect("x".into()),
+            error: crate::error::RefusedBy::Db(zn_sql::DbError::Connect("x".into())),
         }));
         assert!(holds(&broken));
         assert!(holds(&refused));

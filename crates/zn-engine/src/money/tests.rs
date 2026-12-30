@@ -195,7 +195,8 @@ fn decimals_outside_0_to_18_are_found_on_the_currency_model_only() {
 }
 
 /// The formula fixture with `total` cutting the sum of its lines' charges to the currency, its
-/// depends as the build derives them (the cut reads `currency.decimals` last); `zn check` clean.
+/// depends as the build derives them (the sum compares the lines' currency with the record's, and the
+/// cut reads `currency.decimals` last); `zn check` clean.
 fn cut_total() -> Registry {
     let mut json: serde_json::Value =
         serde_json::from_str(include_str!("../../tests/fixtures/formulas.json")).unwrap();
@@ -208,7 +209,12 @@ fn cut_total() -> Registry {
     let sum = serde_json::json!({"op": "sum", "path": "lines", "of": {"field": "charge"}});
     total["compute"]["formula"] =
         serde_json::json!({"op": "round", "args": [sum], "scale": "currency"});
-    total["compute"]["depends"] = serde_json::json!(["lines.charge", "currency.decimals"]);
+    total["compute"]["depends"] = serde_json::json!([
+        "lines.charge",
+        "lines.currency",
+        "currency",
+        "currency.decimals"
+    ]);
     let manifest: Manifest = serde_json::from_value(json).unwrap();
     let (reg, findings) = crate::check::run(&[manifest], &Catalog::default());
     let errors: Vec<_> = findings

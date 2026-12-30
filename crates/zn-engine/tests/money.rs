@@ -658,7 +658,8 @@ fn a_module_language_is_a_tag_other_than_en() {
 
 /// `fixture` with `formula` as the compute of field `name` of model `model`, and its errors as
 /// `(code, pointer)`. `depends` as given, else derived as the build derives them: the formula's
-/// paths, and for a cut to the currency into money its currency's decimals last.
+/// paths, for a sum of the lines' `charge` their currency and into money the record's, and for a cut
+/// to the currency into money its currency's decimals last.
 fn compute_errors(
     mut m: Json,
     model: usize,
@@ -679,6 +680,10 @@ fn compute_errors(
     let slot = at(&mut m, &format!("/models/{model}/fields/{i}"));
     let depends = depends.unwrap_or_else(|| {
         let mut paths = parsed.paths();
+        if paths.iter().any(|p| p == "lines.charge") {
+            paths.push("lines.currency".to_owned());
+            paths.extend(slot["type"]["currency"].as_str().map(str::to_owned));
+        }
         if let (true, Some(currency), Some(decimals)) = (
             parsed.has_currency_cut(),
             slot["type"]["currency"].as_str(),
@@ -875,4 +880,90 @@ fn a_stored_money_compute_depends_on_its_currency() {
     );
     // Not stored, nothing is written, so nothing needs re-fitting.
     assert_eq!(computed_fee(&["quantity"], false), vec![]);
+}
+
+// ── A sum of money in more than one currency | #996 ──
+
+/// The errors of `formula` stored in the record's field `name` with these `depends`.
+fn sum_errors(name: &str, formula: &Json, depends: &[&str]) -> Vec<(&'static str, String)> {
+    let depends = depends.iter().map(|p| (*p).to_owned()).collect();
+    compute_errors(formulas_json(), RECORD, name, formula, Some(depends))
+}
+
+#[test]
+fn a_stored_sum_of_money_depends_on_the_currencies_it_compares() {
+    let into_money = formula_at(RECORD, "total").replace("/formula", "/depends");
+    let into_decimal = formula_at(RECORD, "taxed").replace("/formula", "/depends");
+    let charges = cut(sum("lines", "charge"), json!(2));
+    let derived = ["lines.charge", "lines.currency", "currency"];
+    assert_eq!(sum_errors("total", &charges, &derived), vec![]);
+    // A decimal target has no currency of its own.
+    assert_eq!(sum_errors("taxed", &charges, &derived[..2]), vec![]);
+    // One path left out, another order, or one too many: rebuild the module.
+    for wrong in [
+        &["lines.charge"][..],
+        &["lines.charge", "lines.currency"],
+        &["lines.charge", "currency"],
+        &["lines.charge", "currency", "lines.currency"],
+    ] {
+        assert_eq!(
+            sum_errors("total", &charges, wrong),
+            vec![(code::FORMULA, into_money.clone())],
+            "{wrong:?}"
+        );
+    }
+    for wrong in [&derived[..1], &derived[..]] {
+        assert_eq!(
+            sum_errors("taxed", &charges, wrong),
+            vec![(code::FORMULA, into_decimal.clone())],
+            "{wrong:?}"
+        );
+    }
+    // The decimals of a cut stay last.
+    let cut_last = [
+        "lines.charge",
+        "lines.currency",
+        "currency",
+        "currency.decimals",
+    ];
+    let rounded = cut(sum("lines", "charge"), json!("currency"));
+    assert_eq!(sum_errors("total", &rounded, &cut_last), vec![]);
+    // A sum of a decimal compares nothing.
+    let amounts = cut(sum("lines", "amount"), json!(2));
+    assert_eq!(sum_errors("total", &amounts, &["lines.amount"]), vec![]);
+}
+
+#[test]
+fn the_rows_of_one_relation_keep_one_currency_field() {
+    // `extra` is money of the lines in `other`, their second currency.
+    let mut m = formulas_json();
+    at(&mut m, &format!("/models/{LINE}/fields"))
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("no line fields"))
+        .extend([
+            json!({"name": "other", "stable_id": 90, "label": "Other currency", "help": "The currency of the extra",
+                   "type": {"kind": "ref", "target": "calc:currency"}, "required": true}),
+            json!({"name": "extra", "stable_id": 91, "label": "Extra", "help": "The extra",
+                   "type": {"kind": "money", "currency": "other"}}),
+        ]);
+    assert_eq!(errors(vec![m.clone()]), vec![]);
+    // The bundle compares one currency field per relation, so a second one would go unchecked.
+    let total = formula_at(RECORD, "total");
+    let two_sums = cut(add(sum("lines", "charge"), sum("lines", "extra")), json!(2));
+    let one_sum = cut(
+        json!({"op": "sum", "path": "lines", "of": add(field("charge"), field("extra"))}),
+        json!(2),
+    );
+    for (formula, place) in [
+        (&two_sums, "/args/0/args/1/of"),
+        (&one_sum, "/args/0/of/args/1"),
+    ] {
+        let depends = ["lines.charge", "lines.extra", "lines.currency", "currency"];
+        let depends = depends.map(str::to_owned).to_vec();
+        let found = compute_errors(m.clone(), RECORD, "total", formula, Some(depends));
+        assert!(
+            found.contains(&(code::MONEY_MIX, format!("{total}{place}"))),
+            "{found:?}"
+        );
+    }
 }

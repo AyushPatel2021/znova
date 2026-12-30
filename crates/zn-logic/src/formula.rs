@@ -331,7 +331,8 @@ pub const MAX_CURRENCY_DECIMALS: u16 = 18;
 pub struct Money<'a> {
     /// The path of the target currency's decimals (`currency.decimals`).
     pub decimals: &'a str,
-    /// The target's currency reference (`currency`); `None` checks no sum.
+    /// The target's currency reference (`currency`); without one no sum into money is checked, and a
+    /// decimal target has none: its rows share a currency.
     pub currency: Option<&'a str>,
     /// Each relation's currency reference on its rows (`("lines", "currency")`); a sum over a
     /// relation not listed is not checked.
@@ -393,10 +394,7 @@ fn mixes(f: &Formula, row: &impl RowSource, money: &Money<'_>) -> Result<(), Fau
         Formula::Field(_) | Formula::Value(_) => Ok(()),
         Formula::Op(o) => o.args.iter().try_for_each(|a| mixes(a, row, money)),
         Formula::Sum(s) => {
-            let (Some(owner), Some((_, currency))) = (
-                money.currency,
-                money.terms.iter().find(|(path, _)| *path == s.path),
-            ) else {
+            let Some((_, currency)) = money.terms.iter().find(|(path, _)| *path == s.path) else {
                 return Ok(());
             };
             if !reads_money(&s.of, &s.path, money.money) {
@@ -404,11 +402,14 @@ fn mixes(f: &Formula, row: &impl RowSource, money: &Money<'_>) -> Result<(), Fau
             }
             let children = row.rows(&s.path).iter().filter_map(|c| c.value(currency));
             let mixed = match money.into {
-                MoneyTarget::Money => row.value(owner).is_some_and(|mine| {
-                    children
-                        .into_iter()
-                        .any(|c| c.compare(&mine) != std::cmp::Ordering::Equal)
-                }),
+                MoneyTarget::Money => {
+                    let mine = money.currency.and_then(|owner| row.value(owner));
+                    mine.is_some_and(|mine| {
+                        children
+                            .into_iter()
+                            .any(|c| c.compare(&mine) != std::cmp::Ordering::Equal)
+                    })
+                }
                 MoneyTarget::Decimal => {
                     let mut first: Option<Dec> = None;
                     let mut two = false;

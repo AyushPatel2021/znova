@@ -5,8 +5,9 @@
 //! - `ZN-E472`: a formula into a `money` or `decimal` target reads money of two currencies (a `money`
 //!   target's own currency counts as one), or money through a `ref` path, at the second money input.
 //!   A child's money in a `sum` counts as the target's currency into money and as its own currency
-//!   field into a decimal (the run-time check holds the rest); money read inside a sum inside a sum
-//!   is refused there, since no check covers a grandchild's currency;
+//!   field into a decimal (the run-time check holds the rest), so into money too the rows of one
+//!   relation keep one currency field, the one that check compares; money read inside a sum inside a
+//!   sum is refused there, since no check covers a grandchild's currency;
 //! - `ZN-E473`: a `money` field's or argument's currency `ref` does not point at the currency model,
 //!   is not required, or no model declares the currency capability; or a stored money field computed
 //!   by a logic function does not depend on its currency, so a currency switch would keep its old
@@ -21,6 +22,7 @@
 //! written only for a finding.
 
 use super::{Finding, code};
+use crate::compile::money_read;
 use crate::manifest::{FieldKind, Formula, FormulaScale, Manifest};
 use crate::registry::{Field, Model, Registry, currency};
 
@@ -43,6 +45,7 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
                 field,
                 target,
                 seen: None,
+                rows: Vec::new(),
                 findings: &mut *findings,
             };
             walk.node(model, formula, None, &At::Root);
@@ -246,6 +249,8 @@ struct Walk<'r, 'f> {
     target: Target<'r>,
     /// The currency of the money read so far.
     seen: Option<Source<'r>>,
+    /// Into money, each relation whose rows' money was read, with that money's currency field.
+    rows: Vec<(String, &'r str)>,
     findings: &'f mut Vec<Finding>,
 }
 
@@ -306,6 +311,16 @@ impl<'r> Walk<'r, '_> {
                 "reads money through a reference, which is in that record's currency",
             );
             return;
+        }
+        if let (Target::Money(_), Some(sums)) = (self.target, sums) {
+            match self.rows.iter().find(|(path, _)| path == sums.path) {
+                None => self.rows.push((sums.path.to_owned(), currency)),
+                Some((_, first)) if *first == currency => {}
+                Some(_) => {
+                    self.mixed(at, "mixes money of two currencies");
+                    return;
+                }
+            }
         }
         let source = match (self.target, sums) {
             (Target::Money(_), Some(_)) => Source::Target,
@@ -471,6 +486,53 @@ fn computed_money(reg: &Registry, findings: &mut Vec<Finding>) {
                 )
                 .fix(format!("add {currency:?} (or {currency}.<field>) to its depends")),
             );
+        }
+    }
+}
+
+// ── What the run-time mix check reads (docs/decisions.md 7.20 part 5) | #996 ──
+
+/// Adds to `paths` what the mix check of `formula`, stored in `field`, compares: for each `sum` whose
+/// term reads its rows' money, their currency (`lines.currency`), in the order the sums are read, then
+/// into money the target's own. A path already listed stays where it is. The SDK's build derives the
+/// same list (`currencyReads` in glue.ts).
+pub(super) fn mix_paths(
+    reg: &Registry,
+    model: &Model,
+    field: &Field,
+    formula: &Formula,
+    paths: &mut Vec<String>,
+) {
+    let own = match &field.kind {
+        FieldKind::Money { currency } => Some(currency),
+        FieldKind::Decimal { .. } => None,
+        _ => return,
+    };
+    let found = rows_currencies(reg, model, formula, paths);
+    if let Some(own) = own.filter(|own| found && !paths.contains(own)) {
+        paths.push(own.clone());
+    }
+}
+
+/// The rows' part of [`mix_paths`]; whether a sum of `f` reads its rows' money.
+fn rows_currencies(reg: &Registry, model: &Model, f: &Formula, paths: &mut Vec<String>) -> bool {
+    match f {
+        Formula::Field(_) | Formula::Value(_) => false,
+        Formula::Op(o) => o.args.iter().fold(false, |found, arg| {
+            rows_currencies(reg, model, arg, paths) || found
+        }),
+        Formula::Sum(s) => {
+            let currency = resolve(reg, model, &s.path)
+                .and_then(|relation| reg.get(relation.target?))
+                .and_then(|rows| money_read(rows, &s.of));
+            let Some(currency) = currency else {
+                return false;
+            };
+            let path = format!("{}.{currency}", s.path);
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+            true
         }
     }
 }

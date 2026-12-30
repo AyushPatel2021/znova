@@ -53,7 +53,7 @@ use zn_sql::query::{CmpOp, Col, Cond, Dir, OrderBy, Select, TableRef, Update, Va
 use zn_sql::{Db, DbError, Ident, Opening};
 
 use crate::apply::Retry;
-use crate::error::{InstallError, PastLimit, Refused};
+use crate::error::{InstallError, PastLimit, Refused, RefusedBy};
 use crate::record;
 use crate::retrying::retrying_counted;
 
@@ -647,8 +647,9 @@ async fn one_page(
 }
 
 /// `e`, the error of a page's compute call, as `ZN-M130` when the call ran past the logic deadline
-/// (`logic.timeout`) or out of its memory limit (`logic.memory`), naming the page's rows; any other
-/// error unchanged. Both discard the runtime, and both usually mean the batch is too big for the
+/// (`logic.timeout`) or out of its memory limit (`logic.memory`), naming the page's rows; as
+/// `ZN-M160` when a total of the page mixes currencies (`ZN-H871`), which holds the tenant: its own
+/// rows need a person, and no other tenant waits for that; any other error unchanged. The first two discard the runtime, and both usually mean the batch is too big for the
 /// function, so both halve the page alike.
 fn past_limit(e: InstallError, model: &Model, page: &Page, rows: NonZeroU32) -> InstallError {
     match e {
@@ -671,6 +672,22 @@ fn past_limit(e: InstallError, model: &Model, page: &Page, rows: NonZeroU32) -> 
                 error,
             }))
         }
+        InstallError::Logic {
+            module,
+            function,
+            error,
+        } => match RefusedBy::mixed(error) {
+            Ok(error) => InstallError::ComputeRefused(Box::new(Refused {
+                model: model.id.clone(),
+                rows: page.ids.first().copied().zip(page.ids.last().copied()),
+                error,
+            })),
+            Err(error) => InstallError::Logic {
+                module,
+                function,
+                error,
+            },
+        },
         other => other,
     }
 }
@@ -1089,7 +1106,7 @@ fn refused(model: &Model, page: &Page) -> impl FnOnce(DbError) -> InstallError {
             InstallError::ComputeRefused(Box::new(Refused {
                 model,
                 rows: Some((first, last)),
-                error,
+                error: RefusedBy::Db(error),
             }))
         } else {
             InstallError::Db {

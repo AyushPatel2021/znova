@@ -63,6 +63,11 @@
 //!   second order's terms say what the run reads back: the lists after the writes, and the code each read
 //!   of a value it cannot know throws (#980).
 //!
+//! - the compute `sales$order$compute$costs`, the sum of the lines' `cost` to two digits as the build
+//!   writes it for money: its last argument is the currencies the sum compares
+//!   (`packages/sdk/test/money.test.ts` pins that form), for the money tests that add those fields
+//!   (`tests/money.rs`, #996).
+//!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
 //!
@@ -247,6 +252,10 @@ export function sales$order_line$compute$fee(batch) {
 }
 export function sales$order_line$compute$copy(batch) {
   return __znRecords.formula({ op: "round", args: [{ field: "price" }], scale: 2 }, "copy", { k: "money" }, { price: { k: "decimal" } }, batch, __znDecimal);
+}
+const __costsS = __znRecords.frozenJson("[{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"lines\",\"of\":{\"field\":\"cost\"}}],\"scale\":2},{\"k\":\"money\"},{\"lines\":{\"k\":\"children\",\"s\":{\"cost\":{\"k\":\"money\"},\"cost_in\":{\"k\":\"ref\"}}},\"currency\":{\"k\":\"ref\"}},{\"currency\":\"currency\",\"terms\":{\"lines\":\"cost_in\"},\"money\":[\"lines.cost\"],\"into\":\"money\"}]");
+export function sales$order$compute$costs(batch) {
+  return __znRecords.formula(__costsS[0], "costs", __costsS[1], __costsS[2], batch, __znDecimal, __costsS[3]);
 }
 export function openSet(batch, params) {
   return JSON.parse(params.args.set);

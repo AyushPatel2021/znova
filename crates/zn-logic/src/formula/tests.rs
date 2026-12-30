@@ -643,8 +643,8 @@ fn the_decimals_are_read_eagerly_and_only_for_a_cut() {
 }
 
 /// The mix check: every child counts, an empty currency never mixes, a sum of a decimal term is
-/// never checked, a relation without a currency reference is not either, and without the record's
-/// currency reference nothing is.
+/// never checked, a relation without a currency reference is not either, and into money nothing is
+/// without the record's currency reference.
 #[test]
 fn a_sum_of_childrens_money_is_checked_for_mixed_currencies() {
     let sum = |term: &str| parse(json!({"op": "sum", "path": "lines", "of": {"field": term}}));
@@ -704,6 +704,10 @@ fn a_sum_of_childrens_money_is_checked_for_mixed_currencies() {
     ]));
     assert!(eval_money(&sum("charge"), &nine, &into_decimal).is_ok());
     assert_eq!(eval_money(&sum("charge"), &other, &into_decimal), mixed);
+    // The context of a decimal names no currency of the record (the glue gives none): checked the same.
+    let no_owner = money(MoneyTarget::Decimal, lines, None);
+    assert!(eval_money(&sum("charge"), &nine, &no_owner).is_ok());
+    assert_eq!(eval_money(&sum("charge"), &other, &no_owner), mixed);
     // A record without a currency mixes nothing into money.
     let without = Rec::from_case(&json!({"row": {"currency": null},
         "children": {"lines": [{"row": {"charge": "1", "currency": "9"}}]}}));
