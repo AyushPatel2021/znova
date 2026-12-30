@@ -306,7 +306,7 @@ detail" (read the matching bullet before changing a gate or when one fails).
   `spec/` (or a root `tsconfig*.json`), or a type check input (the root or a package's `package.json`,
   `pnpm-lock.yaml`, `.nvmrc`, a built module's `dist/manifest.json`) is staged or deleted, `pnpm lint` on those
   same triggers and when any `.ts` or `.vue` file or `.oxlintrc.json` is staged, and, when a file under
-  `packages/sdk/src/`, `modules/`, `spec/examples/` or `spec/upgrade/` is staged, a rebuild of every set of dists with
+  `packages/sdk/src/` (or `packages/sdk/NOTICE`), `modules/`, `spec/examples/` or `spec/upgrade/` is staged, a rebuild of every set of dists with
   `zn-build --frozen` that fails when a dist file changed, went missing or is new but not staged, or when the upgrade
   fixture's versions cannot be listed or there are none (`pnpm build:upgrade` too). The self-tests run
   without git's repository variables (`GIT_REPO_VARS`). Every trigger matches through one helper (`matched`): a

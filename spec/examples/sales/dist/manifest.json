@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "sales",
-    "version": "0.2.5",
+    "version": "0.2.6",
     "framework": "^0.1",
     "label": "Sales",
     "summary": "Quotations and sales orders",
@@ -804,7 +804,7 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "50e8d2bb732d3393c38d8970a9f2e65057957519d6f82a12c1187d91ee70eeca",
+    "sha256": "49feb7912679652c212671216244ce33c8d9773d428f0f8e2ea04ab82fa9a296",
     "exports": [
       "expireQuotations",
       "sales$order$action$cancel",

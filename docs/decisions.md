@@ -6134,8 +6134,8 @@ measured unless marked as a guess.
   path names its version and patch), the definition limits, the parser), and every copy the build finds of
   the `dist/manifest.json` and `schema.lock.json` of each module it reads (its depends, the owners of the
   models it extends, the owners its lockfile's extensions name), in the order the build reads them.
-  Its `dist/manifest.json`, `dist/logic.js` and `dist/generators.json` (or their absence; the stamp format 2 since
-  7.26's generators) and `schema.lock.json` must also hash as that
+  Its `dist/manifest.json`, `dist/logic.js`, `dist/generators.json`, `dist/sources.json` and `dist/NOTICE` (or their
+  absence; the stamp format is 4 since the notice, section 9) and `schema.lock.json` must also hash as that
   build wrote them, and every module of the run it reads must be reused too: a module built in the run
   makes every module that reads it built as well (conservative: a dependency rebuilt to identical bytes
   still rebuilds its dependents; real changes almost always change the manifest its dependents read).
@@ -28645,6 +28645,22 @@ measurement asks for one).
   (`packages/sdk`) and the module interfaces, example modules and shared vectors (`spec`) are under Apache-2.0,
   each with its own `LICENSE` and `NOTICE`; SDK code a build copies into a module's `dist/` stays Apache-2.0
   wherever it lands, and the surface modules import from the planned `@znova/client` will be Apache-2.0 too.
+  A built module says so itself (owner, 2026-12-30; `packages/sdk/src/notice.ts`): a `dist/logic.js` that holds SDK
+  code opens with `/* Contains code from @znova/sdk, Apache-2.0, see NOTICE */`, and zn-build writes `dist/NOTICE`
+  beside it: a few lines saying that it covers only that code, then `packages/sdk/NOTICE` read at build time, never
+  a second copy of its text. A module without logic, or whose bundle is only its own files (no `@znova/sdk/` entry
+  in `logic.files`; the upgrade fixtures), gets neither, since the comment would be false there, and a build removes
+  a notice left from before. A module's own `NOTICE` at its root (`modules/base`: the CLDR data) is another file
+  about other material, neither read nor changed: merging the two would put the data's terms on the code. The
+  comment shares the hardener's line, so no bundle line moves, `logic.files` still starts on line 1 and the
+  runtime's source map needs no change; it is outside every function, so it is read once when the bundle is
+  compiled and never on a call. Rejected: a line of its own (every recorded line moves, and `ZN-E177` wants the
+  first file on line 1); the SDK's notice alone (its "this directory" would claim the whole `dist/`). The build
+  cache covers the file (`STAMP_FORMAT` 4, `outputs.notice`, and the SDK's `NOTICE` among the tools' files).
+  `zn-build --frozen` freezes only `schema.lock.json`: it rewrites a stale or missing `dist/NOTICE` like every dist
+  file. What fails is the `git status` check after it, in pre-commit and, for `modules` and `spec/upgrade`, in CI;
+  the examples are held by `examples.test.ts`, which compares every dist file. An unreadable `packages/sdk/NOTICE`
+  fails the build before that module is written.
   Customers keep their
   data and the modules they write. Third-party material keeps its own licence. No enforcement code. The
   licensor is the owner personally, the law India's, evaluation has no time limit (so module developers need

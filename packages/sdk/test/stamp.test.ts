@@ -505,7 +505,7 @@ test("the typescript package is a tool by its manifest and its real path; a miss
 /** A stamp of `dir` that reads back (`readStamp`), with made-up hashes. */
 function stampOf(dir: string): Stamp {
   const hex = "a".repeat(64);
-  return { format: STAMP_FORMAT, dir, own: hex, deps: hex, name: "one", depends: [], reads: [], readManifests: false, outputs: { manifest: hex, logic: null, generators: null, lock: hex, sources: null }, notes: [], warnings: [] };
+  return { format: STAMP_FORMAT, dir, own: hex, deps: hex, name: "one", depends: [], reads: [], readManifests: false, outputs: { manifest: hex, logic: null, generators: null, lock: hex, sources: null, notice: null }, notes: [], warnings: [] };
 }
 
 test("a stamp folder without CACHEDIR.TAG is not pruned; writing a stamp tags it whenever the tag is missing", async () => {
