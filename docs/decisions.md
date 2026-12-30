@@ -8160,7 +8160,8 @@ lists what the backend has and what is missing, each piece to get its own issue.
   capped count stays the ungrouped list's.
 - **A fixed number of cards** (owner, 2026-12-24): a board view sets `page`, the cards a column shows (20 by default,
   at most `ZN_RELATED_PAGE_MAX`), and `columns`, the groups of one group page (20 by default, at most `ZN_PAGE_MAX`);
-  a timeline view the same per row. More columns come from the group page's `next`. Never a refusal for size, never
+  a timeline view the same per row. On a phone a board column shows 10 by default, after the owner's design (lead,
+  2026-12-30; 4.2 part 12). More columns come from the group page's `next`. Never a refusal for size, never
   a silent cut (rule 18).
 - The answer budget: groups x (keys + measures + the count + (`records.limit` + 1) x one record's cells), counted
   and fitted like `page::fit` (3 "No data caps"): first a smaller uniform `records.limit` (every group cut by it
