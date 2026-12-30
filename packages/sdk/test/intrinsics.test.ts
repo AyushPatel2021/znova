@@ -58,12 +58,12 @@ test("without a patch, every glue path gives its result: the write set, the refu
   assert.deepEqual(read?.values?.note?.split(" | ").map((s) => s.slice(0, 60)), [
     "7",
     "ZN-M052: note is read of a record this run linked by its id: only its id is known, since the run loads records before the action starts",
-    "read none",
+    "ZN-M052: name is read of a record this run linked by its id: only its id is known, since the run loads records before the action starts",
     "new",
     "ZN-M052: id of a record this run creates is not known before it is saved: read only what the action gave it",
     "ZN-M052: scan is a file, which logic never receives",
     "ZN-M055: lines.add() was given a record, not field values: name each field to copy",
-    "ZN-M052: note of a record this run creates is not known before it is saved: read only what the action gave it",
+    "ZN-M052: note of a record this run creates is not read through a reference: use the value the action gave it",
     "ZN-M055: owner was given a text that is not an id: give a record or an id",
   ].map((s) => s.slice(0, 60)));
   refused("action: a delete of a child row without its model (ZN-M055)", "ZN-M055");

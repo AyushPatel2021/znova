@@ -804,7 +804,7 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "430364c4fb293e4525587e54ee1fc02e11e49e9d9a1ae4ab2a4b58baa51e5f6f",
+    "sha256": "829af59b1e6631182ad95498a8a7116a16ad1f9af29a9b1cf30911c99509edbc",
     "exports": [
       "expireQuotations",
       "sales$order$action$cancel",
@@ -836,19 +836,19 @@
       },
       {
         "path": "models/contacts_contact.ts",
-        "line": 2713
+        "line": 2698
       },
       {
         "path": "models/order.ts",
-        "line": 2728
+        "line": 2713
       },
       {
         "path": "models/order_line.ts",
-        "line": 2898
+        "line": 2883
       },
       {
         "path": "@znova/sdk/glue",
-        "line": 2927
+        "line": 2912
       }
     ]
   }

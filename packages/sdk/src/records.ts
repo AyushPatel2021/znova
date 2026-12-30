@@ -4,7 +4,7 @@
 // decisions 2.1 and 2.2.
 //
 // Records are instances of a class built once per call site from its shape (the paths `uses` declares,
-// with their kinds): prototype getters over the batch columns, no Proxy, nothing copied until a field is
+// with their kinds): prototype getters over the batch columns, no Proxy around one, nothing copied until a field is
 // read. Inside actions the class also has setters, which record into the write set (read your writes:
 // a field reads back what was assigned). Values follow decisions 2.1 ("Values in logic").
 //
@@ -147,7 +147,6 @@ const exec = uncurry(RegExp.prototype.exec) as (re: RegExp, text: string) => Reg
 const setAdd = uncurry(Set.prototype.add) as <T>(set: Set<T>, item: T) => Set<T>;
 const setHas = uncurry(Set.prototype.has) as <T>(set: ReadonlySet<T>, item: T) => boolean;
 const setDelete = uncurry(Set.prototype.delete) as <T>(set: Set<T>, item: T) => boolean;
-const splice = uncurry(Array.prototype.splice) as <T>(list: T[], start: number, count: number) => T[];
 const charCodeAt = uncurry(String.prototype.charCodeAt) as (text: string, at: number) => number;
 const ErrorOf = Error;
 const TypeErrorOf = TypeError;
@@ -266,12 +265,11 @@ function getter(name: string, col: Col): (this: Base) => unknown {
       };
     case "ref":
       if (sub === undefined) {
-        const Handle = handleClass(absent);
         return function (this: Base) {
           const f = frameOf(this);
           const i = rowOf(this);
           const c = f.cols[name] as BigInt64Array;
-          return valid(f.valid[name], i) ? handle(c, c[i] ?? 0n, Handle) : null;
+          return valid(f.valid[name], i) ? handle(c, c[i] ?? 0n) : null;
         };
       }
       return relation(name, sub, true, true, absent);
@@ -305,7 +303,7 @@ function identity<T extends object>(at: object, id: bigint, make: () => T): T {
 }
 
 /** A related record known only by id: one object per id read through column `at`. */
-function handle(at: object, id: bigint, Handle: HandleClass): { readonly id: bigint } {
+function handle(at: object, id: bigint): { readonly id: bigint } {
   return identity(at, id, () => new Handle(id));
 }
 
@@ -372,6 +370,8 @@ export function rowClass(shape: Shape, absent: readonly string[] = NONE): RowCla
     });
   }
   refuseSystem(proto, shape);
+  // Rows of a list loaded by id only, of a model the module may not see: `absent` cannot be relied on to name its fields.
+  if (shape === idOnly) refuseAll(proto, onlyId);
   harden(Row);
   weakSet(byAbsent, absent, Row);
   return Row;
@@ -444,7 +444,7 @@ function columnOf(name: string, col: Col, values: readonly unknown[]): ColumnsRe
     case "date": {
       const out = new Int32ArrayOf(n);
       return typed(out, (v, i) => {
-        if (typeof v !== "number" || !isInteger(v)) throw new TypeErrorOf(`${name}: expected days since 1970-01-01, got ${StringOf(v)}`);
+        if (typeof v !== "number" || !isInteger(v)) throw new TypeErrorOf(`${name}: expected days since 1970-01-01, a whole number`);
         if (v > MAX_DAY || v < MIN_DAY) throw new TypeErrorOf(`${name}: the value is outside the days a date holds`);
         out[i] = v;
       });
@@ -614,6 +614,8 @@ class Recorder {
   private lastWrite = -1;
   /** Index of the last delete op: what a delete may do is checked when it runs, by what its record holds then. */
   private lastDelete = -1;
+  /** The records this run deleted, by model: a stored one's id as decimal text, a created one's label, which no id equals. */
+  private readonly deleted = new MapOf<string, Set<string>>();
   /** The fields of the action's model that are part of a unique key (the glue's `unique`). */
   private readonly unique: ReadonlySet<string>;
 
@@ -676,6 +678,12 @@ class Recorder {
   /** A `delete` op of record `id` of `model`: a stored one's id as decimal text, or a created one's label. */
   remove(model: string, id: string | { readonly tmp: string }): void {
     this.lastDelete = this.write({ op: "delete", model, id });
+    let gone = mapGet(this.deleted, model);
+    if (gone === undefined) {
+      gone = new SetOf<string>();
+      mapSet(this.deleted, model, gone);
+    }
+    setAdd(gone, typeof id === "string" ? id : id.tmp);
   }
 
   /** `ctx.after.mail(id, record, options)`: a `send_mail` op, checked as the server checks it (ZN-M108). */
@@ -871,6 +879,16 @@ class Recorder {
     return !holds || (links && isArray(value));
   }
 
+  /** Whether this run deleted `record` of `model`: a stored record or one it created; false for anything else. */
+  isDeleted(model: string, record: unknown): boolean {
+    const gone = mapGet(this.deleted, model);
+    if (gone === undefined || typeof record !== "object" || record === null) return false;
+    const label = createdEntry(record)?.handle.tmp;
+    if (label !== undefined) return setHas(gone, label);
+    const id = storedId(record);
+    return id !== undefined && setHas(gone, StringOf(id));
+  }
+
   /** Index of the last create op whose label `value`, an encoded `ref` or `ref_many`, holds; -1 for none. */
   private lastLabel(value: unknown): number {
     if (typeof value !== "object" || value === null) return -1;
@@ -937,8 +955,6 @@ function encode(v: unknown, col: Col | undefined, name: string, rec: Recorder): 
   if (v === undefined) throw fail(CODE_WRITE, `${name} was given undefined; write null to clear it`);
   if (v === null) return null;
   if (col?.k === "json") return jsonValue(v, name, new SetOf<object>(), 1);
-  if (typeof v === "bigint") return isSafeInteger(NumberOf(v)) ? NumberOf(v) : StringOf(v);
-  if (col?.k === "ref" && typeof v !== "object") idScalar(v, name);
   if (col?.k === "ref_many") {
     if (!isArray(v)) throw fail(CODE_WRITE, `${name} is a list of records`);
     const list = v as unknown[];
@@ -946,6 +962,8 @@ function encode(v: unknown, col: Col | undefined, name: string, rec: Recorder): 
     for (let i = 0; i < list.length; i += 1) push(out, encode(list[i], REF, name, rec));
     return out;
   }
+  if (typeof v === "bigint") return isSafeInteger(NumberOf(v)) ? NumberOf(v) : StringOf(v);
+  if (col?.k === "ref" && typeof v !== "object") idScalar(v, name);
   if (typeof v === "object") {
     const handle = createdHandle(v, rec);
     if (handle !== undefined) return { tmp: handle.tmp };
@@ -967,7 +985,11 @@ function encode(v: unknown, col: Col | undefined, name: string, rec: Recorder): 
   return v;
 }
 
-function values(input: unknown, shape: Shape | undefined, what: string, rec: Recorder, raw?: Record<string, unknown>): Record<string, unknown> {
+/**
+ * Field values as a write set holds them; `raw` takes them as given. `kinds` holds the kinds known of some fields of
+ * another model (what `uses` declares of a list's rows), so a wrong value is refused here, by its field's name.
+ */
+function values(input: unknown, kinds: Shape | undefined, what: string, rec: Recorder, raw?: Record<string, unknown>): Record<string, unknown> {
   if (typeof input !== "object" || input === null) throw fail(CODE_WRITE, `${what} takes an object of field values`);
   noRecord(input, what);
   const out: Record<string, unknown> = {};
@@ -975,8 +997,7 @@ function values(input: unknown, shape: Shape | undefined, what: string, rec: Rec
   for (let i = 0; i < given.length; i += 1) {
     const pair = given[i];
     const name = pair?.[0] ?? "";
-    const col = shape !== undefined && hasOwn(shape, name) ? shape[name] : undefined;
-    if (shape !== undefined && (col === undefined || !writable(col))) throw fail(CODE_WRITE, `${what}: ${name} is not a writable field`);
+    const col = kinds !== undefined && hasOwn(kinds, name) ? kinds[name] : undefined;
     // Defined, never assigned: a key named `__proto__` stays a key, and no setter on Object.prototype runs.
     put(out, name, encode(pair?.[1], col, name, rec));
     if (raw !== undefined) put(raw, name, pair?.[1]);
@@ -1054,7 +1075,7 @@ function draftClass(reads: Shape, fields: Shape): DraftClass {
           if (col.k === "json") return jsonValue(own[name], name, new SetOf<object>(), 1);
           if (col.k !== "ref") return own[name];
           // A reference reads as a record, whatever form it was given in: made on the first read, then the same one.
-          const record = readRef(own[name], loaded, base === undefined ? null : reflectApply(base, this, []));
+          const record = readRef(own[name], base === undefined ? null : reflectApply(base, this, []));
           put(own, name, record);
           return record;
         }
@@ -1098,53 +1119,44 @@ function draftClass(reads: Shape, fields: Shape): DraftClass {
   return Draft;
 }
 
-/** What `add` and `remove` changed on one `children` field of a draft, so later reads see it. */
-interface ChildChanges {
-  readonly added: object[];
-  /** The loaded rows `remove` took, by id. */
-  readonly removed: Set<bigint>;
-  /** The added rows `remove` took, by their record's handle. */
-  readonly dropped: Set<CreatedHandle>;
-}
-
 /**
- * A draft's `children` list: the loaded rows less those `remove` took, then those `add` gave (each a record of
- * this run, reading what it was given of the fields `uses` declares: `createdClass`; `add` returns the handle).
- * Each read is a fresh frozen list. `remove` takes a row of this list only, and one it took before is ignored.
+ * A draft's `children` list: the loaded rows, then those `add` gave (each a record of this run, reading what it was
+ * given of the fields `uses` declares: `createdClass`; `add` returns the handle), less those the run deleted, here or
+ * with `ctx.delete`. Each read is a fresh frozen list. `remove` takes a row of this list only, and ignores a deleted one.
  */
 function childList(parent: DraftBase, name: string, col: Col, rows: readonly unknown[], loaded: Col | undefined): readonly unknown[] {
   const key = `\u0000${name}`;
   const own = writtenOf(parent);
   const rec = recorderOf(parent);
-  const changes = (hasOwn(own, key) ? (own[key] as ChildChanges) : undefined) ?? { added: [], removed: new SetOf<bigint>(), dropped: new SetOf<CreatedHandle>() };
-  put(own, key, changes);
+  const added = hasOwn(own, key) ? (own[key] as object[]) : [];
+  put(own, key, added);
+  const target = hasOwn(col, "t") ? (col.t ?? "") : "";
   const list: unknown[] = [];
   for (let i = 0; i < rows.length; i += 1) {
-    const row = rows[i];
-    // A row of the loaded batch always has an id: one without is refused, not left in the list.
-    if (!setHas(changes.removed, idOf(row, `${name} row`))) push(list, row);
+    if (!rec.isDeleted(target, rows[i])) push(list, rows[i]);
   }
-  for (let i = 0; i < changes.added.length; i += 1) push(list, changes.added[i]);
-  const target = hasOwn(col, "t") ? (col.t ?? "") : "";
+  for (let i = 0; i < added.length; i += 1) if (!rec.isDeleted(target, added[i])) push(list, added[i]);
   const inverse = hasOwn(col, "inv") ? (col.inv ?? "") : "";
   defineProperty(list, "add", {
     __proto__: null,
     value(input: unknown) {
       const raw: Record<string, unknown> = {};
-      const given = values(input, undefined, `${name}.add()`, rec, raw);
+      const kinds = loaded !== undefined && hasOwn(loaded, "s") ? loaded.s : undefined;
+      const given = values(input, kinds, `${name}.add()`, rec, raw);
       if (hasOwn(given, inverse)) throw fail(CODE_WRITE, `${name}.add(): ${inverse} is set by the parent`);
       rec.allow(name);
       put(given, inverse, encode(recordId(parent), undefined, inverse, rec));
-      const created = rec.create(target, given);
+      // Read back before the create is recorded: a refusal the action catches leaves no op.
       const own: Record<string, unknown> = {};
-      const shape = loaded !== undefined && hasOwn(loaded, "s") && loaded.s !== undefined ? entries(loaded.s) : [];
+      const shape = kinds === undefined ? [] : entries(kinds);
       for (let i = 0; i < shape.length; i += 1) {
         const field = shape[i];
         const at = field?.[0] ?? "";
         if (at === inverse) put(own, at, parent);
         else if (hasOwn(raw, at)) put(own, at, readBack(raw[at], given[at], field?.[1]));
       }
-      push(changes.added, createdRow({ run: rec.run, handle: created }, loaded, own));
+      const created = rec.create(target, given);
+      push(added, createdRow({ run: rec.run, handle: created }, new (createdClass(loaded))(own)));
       return created;
     },
   });
@@ -1155,21 +1167,15 @@ function childList(parent: DraftBase, name: string, col: Col, rows: readonly unk
       const notMine = (): Error => fail(CODE_WRITE, `${name}.remove(): the record is not one of this list; delete another record with ctx.delete(model, record)`);
       const handle = createdHandle(row, rec);
       if (handle !== undefined) {
-        if (setHas(changes.dropped, handle)) return;
-        let at = -1;
-        for (let i = 0; i < changes.added.length && at < 0; i += 1) if (createdEntry(changes.added[i])?.handle === handle) at = i;
-        if (at < 0) throw notMine();
-        rec.remove(target, { tmp: handle.tmp });
-        splice(changes.added, at, 1);
-        setAdd(changes.dropped, handle);
+        let mine = false;
+        for (let i = 0; i < added.length && !mine; i += 1) mine = createdEntry(added[i])?.handle === handle;
+        if (!mine) throw notMine();
+        if (!rec.isDeleted(target, handle)) rec.remove(target, { tmp: handle.tmp });
         return;
       }
       if (loaded === undefined) throw fail(CODE_READ, `${name} is changed by remove but not declared in uses`);
       if (!isRowOf(row, rows)) throw notMine();
-      const id = recordId(row);
-      if (setHas(changes.removed, id)) return;
-      rec.remove(target, StringOf(id));
-      setAdd(changes.removed, id);
+      if (!rec.isDeleted(target, row)) rec.remove(target, StringOf(recordId(row)));
     },
   });
   return freeze(list);
@@ -1177,21 +1183,27 @@ function childList(parent: DraftBase, name: string, col: Col, rows: readonly unk
 
 /**
  * A draft's `ref_many` list: the loaded rows (`loaded`, the field as `uses` declares it), or what the run wrote once
- * it did (`linkedRows`). Each read is a fresh frozen list.
+ * it did (`linkedRows`), less those it deleted. Each read is a fresh frozen list.
  */
 function refList(parent: DraftBase, name: string, col: Col, rows: readonly unknown[], loaded: Col | undefined): readonly unknown[] {
   const own = writtenOf(parent);
-  const list = copyOf(hasOwn(own, name) ? (own[name] as readonly unknown[]) : rows);
-  const current = (): unknown[] => {
-    if (hasOwn(own, name)) return own[name] as unknown[];
-    if (loaded === undefined) throw fail(CODE_READ, `${name} is changed by add/remove but not declared in uses`);
-    return copyOf(rows);
-  };
   const rec = recorderOf(parent);
+  const target = hasOwn(col, "t") ? (col.t ?? "") : "";
+  const now = (): unknown[] => {
+    const from = hasOwn(own, name) ? (own[name] as readonly unknown[]) : rows;
+    const out: unknown[] = [];
+    for (let i = 0; i < from.length; i += 1) if (!rec.isDeleted(target, from[i])) push(out, from[i]);
+    return out;
+  };
+  const list = now();
+  const current = (): unknown[] => {
+    if (loaded === undefined && !hasOwn(own, name)) throw fail(CODE_READ, `${name} is changed by add/remove but not declared in uses`);
+    return now();
+  };
   const write = (next: unknown[]): void => {
     // Recorded first, as in a field's setter.
     rec.update(recordId(parent), name, encode(next, col, name, rec), true);
-    put(own, name, linkedRows(next, rows, loaded));
+    put(own, name, linkedRows(next, rows));
   };
   /** One text per record: a created one's label (`new1`), else the id, which no label equals. */
   const key = (v: unknown): string => {
@@ -1321,39 +1333,18 @@ class HandleBase {
 }
 harden(HandleBase);
 
-type HandleClass = new (id: bigint) => { readonly id: bigint };
-const handleClasses = new WeakMapOf<readonly string[], HandleClass>();
-
 /**
- * The class of a related record loaded by id only (`uses: (o) => [o.customer]`): an own `id`, and a
- * getter throwing ZN-M052 for each of the target's fields in `absent`, so `o.customer.blocked` throws
- * instead of giving `undefined`.
+ * A related record loaded by id only (`uses: (o) => [o.customer]`): an own `id`, and ZN-M052 for every other name,
+ * so `o.customer.blocked` throws instead of giving `undefined`, also when the module does not see the target model.
  */
-function handleClass(absent: readonly string[]): HandleClass {
-  const found = weakGet(handleClasses, absent);
-  if (found !== undefined) return found;
-  const Handle: HandleClass = class extends HandleBase {
-    // Written out, as in `rowClass`.
-    constructor(id: bigint) {
-      super(id);
-    }
-  };
-  const proto = Handle.prototype as object;
-  for (let i = 0; i < absent.length; i += 1) {
-    const name = absent[i] ?? "";
-    if (name === "id") continue;
-    defineProperty(proto, name, {
-      __proto__: null,
-      get() {
-        throw fail(CODE_READ, `${name} is read but not declared in uses (only the id of this related record is)`);
-      },
-    });
+class Handle extends HandleBase {
+  // Written out, as in `rowClass`.
+  constructor(id: bigint) {
+    super(id);
   }
-  refuseSystem(proto, idOnly);
-  harden(Handle);
-  weakSet(handleClasses, absent, Handle);
-  return Handle;
 }
+refuseAll(Handle.prototype, onlyId);
+harden(Handle);
 
 /**
  * A draft's `children` or `ref_many` list its `uses` does not declare: anything but `add`, `remove` and
@@ -1922,8 +1913,8 @@ function isRowOf(row: unknown, rows: readonly unknown[]): row is RecordBase {
   return frameOf(row) === frameOf(first) && at >= 0 && at < rows.length;
 }
 
-/** `list` as a `ref_many` reads it back, each item as `readRef` gives it, an id of a loaded row as that row. */
-function linkedRows(list: readonly unknown[], rows: readonly unknown[], loaded: Col | undefined): readonly unknown[] {
+/** `list`, which `encode` took, as a `ref_many` reads it back: each item as `readRef` gives it, an id of a loaded row as that row. */
+function linkedRows(list: readonly unknown[], rows: readonly unknown[]): readonly unknown[] {
   let byId: Map<bigint, unknown> | undefined;
   const out: unknown[] = [];
   for (let i = 0; i < list.length; i += 1) {
@@ -1934,9 +1925,9 @@ function linkedRows(list: readonly unknown[], rows: readonly unknown[], loaded: 
         byId = new MapOf<bigint, unknown>();
         for (let j = 0; j < rows.length; j += 1) mapSet(byId, storedId(rows[j] as object) ?? 0n, rows[j]);
       }
-      row = mapGet(byId, idOf(v, "")) ?? null;
+      row = mapGet(byId, BigIntOf(v as bigint | number | string)) ?? null;
     }
-    push(out, readRef(v, loaded, row));
+    push(out, readRef(v, row));
   }
   return out;
 }
@@ -1990,29 +1981,28 @@ function idScalar(v: unknown, name: string): bigint {
 /** What field `loaded` of an added row reads after it was given `v` (`json`: as the write set holds it). */
 function readBack(v: unknown, json: unknown, loaded: Col | undefined): unknown {
   if (loaded?.k === "json") return json;
-  if (loaded?.k === "ref") return readRef(v, loaded, null);
-  if (loaded?.k === "ref_many" && isArray(v)) return freeze(linkedRows(v, NONE, loaded));
+  if (loaded?.k === "ref") return readRef(v, null);
+  if (loaded?.k === "ref_many" && isArray(v)) return freeze(linkedRows(v, NONE));
   return v;
 }
 
 /**
- * A reference as it reads once written: `before` when `v` is its id, else a record known by that id only; a record
- * given is that record, and one this run created reads as a record of this run (`createdClass`).
+ * A reference, which `encode` took, as it reads once written: `before` when `v` is its id, else a record known by that
+ * id only (`Linked`); a record given is that record, and one this run created reads as `Pending`.
  */
-function readRef(v: unknown, loaded: Col | undefined, before: unknown): unknown {
+function readRef(v: unknown, before: unknown): unknown {
   if (v === null || v === undefined) return null;
   if (typeof v === "object") {
     const entry = createdEntry(v);
-    return entry === undefined || isCreatedRow(v) ? v : createdRow(entry, loaded, {});
+    return entry === undefined || isCreatedRow(v) ? v : createdRow(entry, new Pending({}));
   }
-  const id = idOf(v, "");
+  const id = BigIntOf(v as bigint | number | string);
   if (typeof before === "object" && before !== null && storedId(before) === id) return before;
-  return new (linkedClass(loaded))(id);
+  return new Linked(id);
 }
 
-/** The row that stands for the created record of `entry`, reading `given`. */
-function createdRow(entry: CreatedEntry, loaded: Col | undefined, given: Readonly<Record<string, unknown>>): object {
-  const row = new (createdClass(loaded))(given);
+/** `row`, made the stand-in of the created record of `entry`. */
+function createdRow(entry: CreatedEntry, row: CreatedBase): object {
   weakSet(createdOf, row, entry);
   return row;
 }
@@ -2037,21 +2027,37 @@ harden(CreatedBase);
 
 type CreatedClass = new (given: Readonly<Record<string, unknown>>) => CreatedBase;
 const createdClasses = new WeakMapOf<Col, CreatedClass>();
-const linkedClasses = new WeakMapOf<Col, HandleClass>();
-/** The key of both for a relation `uses` does not declare: the glue names none of its target's fields. */
-const UNDECLARED: Col = freeze({ k: "ref" });
 
 const notKnown = (name: string): string => `${name} of a record this run creates is not known before it is saved: read only what the action gave it`;
-const notLoaded = (name: string): string => `${name} is read of a record this run linked by its id: only its id is known, since the run loads records before the action starts`;
+
+/** A record this run created, as a reference to it reads: the values it was given stay with the action, so every name is ZN-M052. */
+class Pending extends CreatedBase {
+  // Written out, as in `rowClass`.
+  constructor(given: Readonly<Record<string, unknown>>) {
+    super(given);
+  }
+}
+refuseAll(Pending.prototype, (name) => `${name} of a record this run creates is not read through a reference: use the value the action gave it, and what the save decides in a later run`);
+harden(Pending);
+
+/** A stored record the action linked by its id: its `id`, and ZN-M052 for every other name. */
+class Linked extends HandleBase {
+  // Written out, as in `rowClass`.
+  constructor(id: bigint) {
+    super(id);
+  }
+}
+refuseAll(Linked.prototype, (name) => `${name} is read of a record this run linked by its id: only its id is known, since the run loads records before the action starts`);
+harden(Linked);
 
 /**
- * The class of a record this run creates, as a `children` list or a written reference reads it: of the fields
- * `uses` declares on the relation (`loaded`), those the action gave. Its id, its computed values and any default
- * are the save's, so reading one throws ZN-M052, never `undefined`.
+ * The class of a row `add` gave a `children` list (`loaded`, as `uses` declares it): of the declared fields, those the
+ * action gave. Its id, its computed values and any default are the save's, so any other name is ZN-M052.
  */
 function createdClass(loaded: Col | undefined): CreatedClass {
-  const key = loaded ?? UNDECLARED;
-  const found = weakGet(createdClasses, key);
+  // A list `uses` does not declare is never read (`unloaded`).
+  if (loaded === undefined) return Pending;
+  const found = weakGet(createdClasses, loaded);
   if (found !== undefined) return found;
   const Row: CreatedClass = class extends CreatedBase {
     // Written out, as in `rowClass`.
@@ -2060,62 +2066,34 @@ function createdClass(loaded: Col | undefined): CreatedClass {
     }
   };
   const proto = Row.prototype as object;
-  if (loaded === undefined) refuseAll(proto, notKnown);
-  else {
-    refuse(proto, "id", notKnown);
-    for (let i = 0; i < SYSTEM_VALUES.length; i += 1) refuse(proto, SYSTEM_VALUES[i] ?? "", notKnown);
-    const absent = hasOwn(loaded, "a") ? (loaded.a ?? NONE) : NONE;
-    for (let i = 0; i < absent.length; i += 1) refuse(proto, absent[i] ?? "", (name) => `${name} is read but not declared in uses`);
-    const shape = hasOwn(loaded, "s") && loaded.s !== undefined ? entries(loaded.s) : [];
-    for (let i = 0; i < shape.length; i += 1) {
-      const name = shape[i]?.[0] ?? "";
-      const json = shape[i]?.[1].k === "json";
-      // A system column is the save's, declared or not: refused above.
-      if (hasOwn(proto, name)) continue;
-      defineProperty(proto, name, {
-        __proto__: null,
-        get(this: CreatedBase) {
-          const given = givenOf(this);
-          if (!hasOwn(given, name)) throw fail(CODE_READ, notKnown(name));
-          return json ? jsonValue(given[name], name, new SetOf<object>(), 1) : given[name];
-        },
-      });
-    }
+  const absent = hasOwn(loaded, "a") ? (loaded.a ?? NONE) : NONE;
+  for (let i = 0; i < absent.length; i += 1) refuse(proto, absent[i] ?? "", (name) => `${name} is read but not declared in uses`);
+  // A system column is the save's, declared or not.
+  for (let i = 0; i < SYSTEM_VALUES.length; i += 1) refuse(proto, SYSTEM_VALUES[i] ?? "", notKnown);
+  const shape = hasOwn(loaded, "s") && loaded.s !== undefined ? entries(loaded.s) : [];
+  for (let i = 0; i < shape.length; i += 1) {
+    const name = shape[i]?.[0] ?? "";
+    const json = shape[i]?.[1].k === "json";
+    if (hasOwn(proto, name)) continue;
+    defineProperty(proto, name, {
+      __proto__: null,
+      get(this: CreatedBase) {
+        const given = givenOf(this);
+        if (!hasOwn(given, name)) throw fail(CODE_READ, notKnown(name));
+        return json ? jsonValue(given[name], name, new SetOf<object>(), 1) : given[name];
+      },
+    });
   }
+  refuseAll(proto, notKnown);
   harden(Row);
-  weakSet(createdClasses, key, Row);
+  weakSet(createdClasses, loaded, Row);
   return Row;
-}
-
-/** The class of a stored record the action linked by its id (`loaded` as in `createdClass`): its `id`, and ZN-M052 for the rest. */
-function linkedClass(loaded: Col | undefined): HandleClass {
-  const key = loaded ?? UNDECLARED;
-  const found = weakGet(linkedClasses, key);
-  if (found !== undefined) return found;
-  const Linked: HandleClass = class extends HandleBase {
-    // Written out, as in `rowClass`.
-    constructor(id: bigint) {
-      super(id);
-    }
-  };
-  const proto = Linked.prototype as object;
-  if (loaded === undefined) refuseAll(proto, notLoaded);
-  else {
-    for (let i = 0; i < SYSTEM_VALUES.length; i += 1) refuse(proto, SYSTEM_VALUES[i] ?? "", notLoaded);
-    const absent = hasOwn(loaded, "a") ? (loaded.a ?? NONE) : NONE;
-    for (let i = 0; i < absent.length; i += 1) refuse(proto, absent[i] ?? "", notLoaded);
-    const shape = hasOwn(loaded, "s") && loaded.s !== undefined ? keys(loaded.s) : NONE;
-    for (let i = 0; i < shape.length; i += 1) refuse(proto, shape[i] ?? "", notLoaded);
-  }
-  harden(Linked);
-  weakSet(linkedClasses, key, Linked);
-  return Linked;
 }
 
 /** The members of every object, listed as the library loads: a name put on `Object.prototype` later is none. */
 const OBJECT_MEMBERS: ReadonlySet<string> = setOf(getOwnPropertyNames(objectPrototype));
 
-/** Defines `name` on `proto` as a getter that throws ZN-M052 with `why`, once: a declared system column is named twice. */
+/** Defines `name` on `proto` as a getter that throws ZN-M052 with `why`, unless it holds the name already. */
 function refuse(proto: object, name: string, why: (name: string) => string): void {
   if (hasOwn(proto, name)) return;
   defineProperty(proto, name, {
@@ -2127,8 +2105,10 @@ function refuse(proto: object, name: string, why: (name: string) => string): voi
 }
 
 /**
- * Makes every name `proto` and its objects do not hold throw ZN-M052 with `why`, for a relation whose fields the
- * glue does not name. What the language itself reads (a symbol, a member of every object, `toJSON`) stays.
+ * Makes every name `proto` and its objects do not hold throw ZN-M052 with `why`: the glue cannot name them all, since
+ * a module does not see every model its records refer to. What the language itself reads (a symbol, a member of every
+ * object, `toJSON`) stays. The proxy is a prototype of the SDK's own, its handler out of module code's reach, and is
+ * hardened first, so hardening the class makes no brand check (`harden.ts`).
  */
 function refuseAll(proto: object, why: (name: string) => string): void {
   const handler = {
@@ -2138,5 +2118,10 @@ function refuseAll(proto: object, why: (name: string) => string): void {
       throw fail(CODE_READ, why(key));
     },
   } as ProxyHandler<object>;
-  setPrototypeOf(proto, new ProxyOf(getPrototypeOf(proto) as object, handler));
+  setPrototypeOf(proto, harden(new ProxyOf(getPrototypeOf(proto) as object, handler)));
+}
+
+/** Why a name of a related record loaded by its id only is refused. */
+function onlyId(name: string): string {
+  return `${name} is read but not declared in uses (only the id of this related record is)`;
 }

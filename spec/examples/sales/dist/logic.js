@@ -715,7 +715,6 @@ const exec = uncurry(RegExp.prototype.exec)                                     
 const setAdd = uncurry(Set.prototype.add)                                       ;
 const setHas = uncurry(Set.prototype.has)                                                ;
 const setDelete = uncurry(Set.prototype.delete)                                        ;
-const splice = uncurry(Array.prototype.splice)                                                       ;
 const charCodeAt = uncurry(String.prototype.charCodeAt)                                        ;
 const ErrorOf = Error;
 const TypeErrorOf = TypeError;
@@ -834,12 +833,11 @@ function getter(name        , col     )                          {
       };
     case "ref":
       if (sub === undefined) {
-        const Handle = handleClass(absent);
         return function (          ) {
           const f = frameOf(this);
           const i = rowOf(this);
           const c = f.cols[name]                 ;
-          return valid(f.valid[name], i) ? handle(c, c[i] ?? 0n, Handle) : null;
+          return valid(f.valid[name], i) ? handle(c, c[i] ?? 0n) : null;
         };
       }
       return relation(name, sub, true, true, absent);
@@ -873,7 +871,7 @@ function identity                  (at        , id        , make         )    {
 }
 
 
-function handle(at        , id        , Handle             )                          {
+function handle(at        , id        )                          {
   return identity(at, id, () => new Handle(id));
 }
 
@@ -940,6 +938,8 @@ function relation(name        , shape       , single         , shared         , 
     });
   }
   refuseSystem(proto, shape);
+
+  if (shape === idOnly) refuseAll(proto, onlyId);
   harden(Row);
   weakSet(byAbsent, absent, Row);
   return Row;
@@ -1012,7 +1012,7 @@ function columnOf(name        , col     , values                    )           
     case "date": {
       const out = new Int32ArrayOf(n);
       return typed(out, (v, i) => {
-        if (typeof v !== "number" || !isInteger(v)) throw new TypeErrorOf(`${name}: expected days since 1970-01-01, got ${StringOf(v)}`);
+        if (typeof v !== "number" || !isInteger(v)) throw new TypeErrorOf(`${name}: expected days since 1970-01-01, a whole number`);
         if (v > MAX_DAY || v < MIN_DAY) throw new TypeErrorOf(`${name}: the value is outside the days a date holds`);
         out[i] = v;
       });
@@ -1183,6 +1183,8 @@ class Recorder {
 
           lastDelete = -1;
 
+                   deleted = new MapOf                     ();
+
                    unique                     ;
 
            model        ;
@@ -1244,6 +1246,12 @@ class Recorder {
 
   remove(model        , id                                   )       {
     this.lastDelete = this.write({ op: "delete", model, id });
+    let gone = mapGet(this.deleted, model);
+    if (gone === undefined) {
+      gone = new SetOf        ();
+      mapSet(this.deleted, model, gone);
+    }
+    setAdd(gone, typeof id === "string" ? id : id.tmp);
   }
 
 
@@ -1440,6 +1448,16 @@ class Recorder {
   }
 
 
+  isDeleted(model        , record         )          {
+    const gone = mapGet(this.deleted, model);
+    if (gone === undefined || typeof record !== "object" || record === null) return false;
+    const label = createdEntry(record)?.handle.tmp;
+    if (label !== undefined) return setHas(gone, label);
+    const id = storedId(record);
+    return id !== undefined && setHas(gone, StringOf(id));
+  }
+
+
           lastLabel(value         )         {
     if (typeof value !== "object" || value === null) return -1;
     if (!isArray(value)) return mapGet(this.creates, (value                            ).tmp) ?? -1;
@@ -1505,8 +1523,6 @@ function encode(v         , col                 , name        , rec          )  
   if (v === undefined) throw fail(CODE_WRITE, `${name} was given undefined; write null to clear it`);
   if (v === null) return null;
   if (col?.k === "json") return jsonValue(v, name, new SetOf        (), 1);
-  if (typeof v === "bigint") return isSafeInteger(NumberOf(v)) ? NumberOf(v) : StringOf(v);
-  if (col?.k === "ref" && typeof v !== "object") idScalar(v, name);
   if (col?.k === "ref_many") {
     if (!isArray(v)) throw fail(CODE_WRITE, `${name} is a list of records`);
     const list = v             ;
@@ -1514,6 +1530,8 @@ function encode(v         , col                 , name        , rec          )  
     for (let i = 0; i < list.length; i += 1) push(out, encode(list[i], REF, name, rec));
     return out;
   }
+  if (typeof v === "bigint") return isSafeInteger(NumberOf(v)) ? NumberOf(v) : StringOf(v);
+  if (col?.k === "ref" && typeof v !== "object") idScalar(v, name);
   if (typeof v === "object") {
     const handle = createdHandle(v, rec);
     if (handle !== undefined) return { tmp: handle.tmp };
@@ -1535,7 +1553,11 @@ function encode(v         , col                 , name        , rec          )  
   return v;
 }
 
-function values(input         , shape                   , what        , rec          , raw                          )                          {
+
+
+
+
+function values(input         , kinds                   , what        , rec          , raw                          )                          {
   if (typeof input !== "object" || input === null) throw fail(CODE_WRITE, `${what} takes an object of field values`);
   noRecord(input, what);
   const out                          = {};
@@ -1543,8 +1565,7 @@ function values(input         , shape                   , what        , rec     
   for (let i = 0; i < given.length; i += 1) {
     const pair = given[i];
     const name = pair?.[0] ?? "";
-    const col = shape !== undefined && hasOwn(shape, name) ? shape[name] : undefined;
-    if (shape !== undefined && (col === undefined || !writable(col))) throw fail(CODE_WRITE, `${what}: ${name} is not a writable field`);
+    const col = kinds !== undefined && hasOwn(kinds, name) ? kinds[name] : undefined;
 
     put(out, name, encode(pair?.[1], col, name, rec));
     if (raw !== undefined) put(raw, name, pair?.[1]);
@@ -1622,7 +1643,7 @@ function draftClass(reads       , fields       )             {
           if (col.k === "json") return jsonValue(own[name], name, new SetOf        (), 1);
           if (col.k !== "ref") return own[name];
 
-          const record = readRef(own[name], loaded, base === undefined ? null : reflectApply(base, this, []));
+          const record = readRef(own[name], base === undefined ? null : reflectApply(base, this, []));
           put(own, name, record);
           return record;
         }
@@ -1671,48 +1692,39 @@ function draftClass(reads       , fields       )             {
 
 
 
-
-
-
-
-
-
-
-
-
 function childList(parent           , name        , col     , rows                    , loaded                 )                     {
   const key = `\u0000${name}`;
   const own = writtenOf(parent);
   const rec = recorderOf(parent);
-  const changes = (hasOwn(own, key) ? (own[key]                ) : undefined) ?? { added: [], removed: new SetOf        (), dropped: new SetOf               () };
-  put(own, key, changes);
+  const added = hasOwn(own, key) ? (own[key]            ) : [];
+  put(own, key, added);
+  const target = hasOwn(col, "t") ? (col.t ?? "") : "";
   const list            = [];
   for (let i = 0; i < rows.length; i += 1) {
-    const row = rows[i];
-
-    if (!setHas(changes.removed, idOf(row, `${name} row`))) push(list, row);
+    if (!rec.isDeleted(target, rows[i])) push(list, rows[i]);
   }
-  for (let i = 0; i < changes.added.length; i += 1) push(list, changes.added[i]);
-  const target = hasOwn(col, "t") ? (col.t ?? "") : "";
+  for (let i = 0; i < added.length; i += 1) if (!rec.isDeleted(target, added[i])) push(list, added[i]);
   const inverse = hasOwn(col, "inv") ? (col.inv ?? "") : "";
   defineProperty(list, "add", {
     __proto__: null,
     value(input         ) {
       const raw                          = {};
-      const given = values(input, undefined, `${name}.add()`, rec, raw);
+      const kinds = loaded !== undefined && hasOwn(loaded, "s") ? loaded.s : undefined;
+      const given = values(input, kinds, `${name}.add()`, rec, raw);
       if (hasOwn(given, inverse)) throw fail(CODE_WRITE, `${name}.add(): ${inverse} is set by the parent`);
       rec.allow(name);
       put(given, inverse, encode(recordId(parent), undefined, inverse, rec));
-      const created = rec.create(target, given);
+
       const own                          = {};
-      const shape = loaded !== undefined && hasOwn(loaded, "s") && loaded.s !== undefined ? entries(loaded.s) : [];
+      const shape = kinds === undefined ? [] : entries(kinds);
       for (let i = 0; i < shape.length; i += 1) {
         const field = shape[i];
         const at = field?.[0] ?? "";
         if (at === inverse) put(own, at, parent);
         else if (hasOwn(raw, at)) put(own, at, readBack(raw[at], given[at], field?.[1]));
       }
-      push(changes.added, createdRow({ run: rec.run, handle: created }, loaded, own));
+      const created = rec.create(target, given);
+      push(added, createdRow({ run: rec.run, handle: created }, new (createdClass(loaded))(own)));
       return created;
     },
   });
@@ -1723,21 +1735,15 @@ function childList(parent           , name        , col     , rows              
       const notMine = ()        => fail(CODE_WRITE, `${name}.remove(): the record is not one of this list; delete another record with ctx.delete(model, record)`);
       const handle = createdHandle(row, rec);
       if (handle !== undefined) {
-        if (setHas(changes.dropped, handle)) return;
-        let at = -1;
-        for (let i = 0; i < changes.added.length && at < 0; i += 1) if (createdEntry(changes.added[i])?.handle === handle) at = i;
-        if (at < 0) throw notMine();
-        rec.remove(target, { tmp: handle.tmp });
-        splice(changes.added, at, 1);
-        setAdd(changes.dropped, handle);
+        let mine = false;
+        for (let i = 0; i < added.length && !mine; i += 1) mine = createdEntry(added[i])?.handle === handle;
+        if (!mine) throw notMine();
+        if (!rec.isDeleted(target, handle)) rec.remove(target, { tmp: handle.tmp });
         return;
       }
       if (loaded === undefined) throw fail(CODE_READ, `${name} is changed by remove but not declared in uses`);
       if (!isRowOf(row, rows)) throw notMine();
-      const id = recordId(row);
-      if (setHas(changes.removed, id)) return;
-      rec.remove(target, StringOf(id));
-      setAdd(changes.removed, id);
+      if (!rec.isDeleted(target, row)) rec.remove(target, StringOf(recordId(row)));
     },
   });
   return freeze(list);
@@ -1749,17 +1755,23 @@ function childList(parent           , name        , col     , rows              
 
 function refList(parent           , name        , col     , rows                    , loaded                 )                     {
   const own = writtenOf(parent);
-  const list = copyOf(hasOwn(own, name) ? (own[name]                      ) : rows);
-  const current = ()            => {
-    if (hasOwn(own, name)) return own[name]             ;
-    if (loaded === undefined) throw fail(CODE_READ, `${name} is changed by add/remove but not declared in uses`);
-    return copyOf(rows);
-  };
   const rec = recorderOf(parent);
+  const target = hasOwn(col, "t") ? (col.t ?? "") : "";
+  const now = ()            => {
+    const from = hasOwn(own, name) ? (own[name]                      ) : rows;
+    const out            = [];
+    for (let i = 0; i < from.length; i += 1) if (!rec.isDeleted(target, from[i])) push(out, from[i]);
+    return out;
+  };
+  const list = now();
+  const current = ()            => {
+    if (loaded === undefined && !hasOwn(own, name)) throw fail(CODE_READ, `${name} is changed by add/remove but not declared in uses`);
+    return now();
+  };
   const write = (next           )       => {
 
     rec.update(recordId(parent), name, encode(next, col, name, rec), true);
-    put(own, name, linkedRows(next, rows, loaded));
+    put(own, name, linkedRows(next, rows));
   };
 
   const key = (v         )         => {
@@ -1890,38 +1902,17 @@ class HandleBase {
 harden(HandleBase);
 
 
-const handleClasses = new WeakMapOf                                ();
 
 
 
+class Handle extends HandleBase {
 
-
-
-function handleClass(absent                   )              {
-  const found = weakGet(handleClasses, absent);
-  if (found !== undefined) return found;
-  const Handle              = class extends HandleBase {
-
-    constructor(id        ) {
-      super(id);
-    }
-  };
-  const proto = Handle.prototype          ;
-  for (let i = 0; i < absent.length; i += 1) {
-    const name = absent[i] ?? "";
-    if (name === "id") continue;
-    defineProperty(proto, name, {
-      __proto__: null,
-      get() {
-        throw fail(CODE_READ, `${name} is read but not declared in uses (only the id of this related record is)`);
-      },
-    });
+  constructor(id        ) {
+    super(id);
   }
-  refuseSystem(proto, idOnly);
-  harden(Handle);
-  weakSet(handleClasses, absent, Handle);
-  return Handle;
 }
+refuseAll(Handle.prototype, onlyId);
+harden(Handle);
 
 
 
@@ -2491,7 +2482,7 @@ function isRowOf(row         , rows                    )                    {
 }
 
 
-function linkedRows(list                    , rows                    , loaded                 )                     {
+function linkedRows(list                    , rows                    )                     {
   let byId                                  ;
   const out            = [];
   for (let i = 0; i < list.length; i += 1) {
@@ -2502,9 +2493,9 @@ function linkedRows(list                    , rows                    , loaded  
         byId = new MapOf                 ();
         for (let j = 0; j < rows.length; j += 1) mapSet(byId, storedId(rows[j]          ) ?? 0n, rows[j]);
       }
-      row = mapGet(byId, idOf(v, "")) ?? null;
+      row = mapGet(byId, BigIntOf(v                            )) ?? null;
     }
-    push(out, readRef(v, loaded, row));
+    push(out, readRef(v, row));
   }
   return out;
 }
@@ -2558,8 +2549,8 @@ function idScalar(v         , name        )         {
 
 function readBack(v         , json         , loaded                 )          {
   if (loaded?.k === "json") return json;
-  if (loaded?.k === "ref") return readRef(v, loaded, null);
-  if (loaded?.k === "ref_many" && isArray(v)) return freeze(linkedRows(v, NONE, loaded));
+  if (loaded?.k === "ref") return readRef(v, null);
+  if (loaded?.k === "ref_many" && isArray(v)) return freeze(linkedRows(v, NONE));
   return v;
 }
 
@@ -2567,20 +2558,19 @@ function readBack(v         , json         , loaded                 )          {
 
 
 
-function readRef(v         , loaded                 , before         )          {
+function readRef(v         , before         )          {
   if (v === null || v === undefined) return null;
   if (typeof v === "object") {
     const entry = createdEntry(v);
-    return entry === undefined || isCreatedRow(v) ? v : createdRow(entry, loaded, {});
+    return entry === undefined || isCreatedRow(v) ? v : createdRow(entry, new Pending({}));
   }
-  const id = idOf(v, "");
+  const id = BigIntOf(v                            );
   if (typeof before === "object" && before !== null && storedId(before) === id) return before;
-  return new (linkedClass(loaded))(id);
+  return new Linked(id);
 }
 
 
-function createdRow(entry              , loaded                 , given                                   )         {
-  const row = new (createdClass(loaded))(given);
+function createdRow(entry              , row             )         {
   weakSet(createdOf, row, entry);
   return row;
 }
@@ -2605,21 +2595,37 @@ harden(CreatedBase);
 
 
 const createdClasses = new WeakMapOf                   ();
-const linkedClasses = new WeakMapOf                  ();
-
-const UNDECLARED      = freeze({ k: "ref" });
 
 const notKnown = (name        )         => `${name} of a record this run creates is not known before it is saved: read only what the action gave it`;
-const notLoaded = (name        )         => `${name} is read of a record this run linked by its id: only its id is known, since the run loads records before the action starts`;
 
+
+class Pending extends CreatedBase {
+
+  constructor(given                                   ) {
+    super(given);
+  }
+}
+refuseAll(Pending.prototype, (name) => `${name} of a record this run creates is not read through a reference: use the value the action gave it, and what the save decides in a later run`);
+harden(Pending);
+
+
+class Linked extends HandleBase {
+
+  constructor(id        ) {
+    super(id);
+  }
+}
+refuseAll(Linked.prototype, (name) => `${name} is read of a record this run linked by its id: only its id is known, since the run loads records before the action starts`);
+harden(Linked);
 
 
 
 
 
 function createdClass(loaded                 )               {
-  const key = loaded ?? UNDECLARED;
-  const found = weakGet(createdClasses, key);
+
+  if (loaded === undefined) return Pending;
+  const found = weakGet(createdClasses, loaded);
   if (found !== undefined) return found;
   const Row               = class extends CreatedBase {
 
@@ -2628,56 +2634,28 @@ function createdClass(loaded                 )               {
     }
   };
   const proto = Row.prototype          ;
-  if (loaded === undefined) refuseAll(proto, notKnown);
-  else {
-    refuse(proto, "id", notKnown);
-    for (let i = 0; i < SYSTEM_VALUES.length; i += 1) refuse(proto, SYSTEM_VALUES[i] ?? "", notKnown);
-    const absent = hasOwn(loaded, "a") ? (loaded.a ?? NONE) : NONE;
-    for (let i = 0; i < absent.length; i += 1) refuse(proto, absent[i] ?? "", (name) => `${name} is read but not declared in uses`);
-    const shape = hasOwn(loaded, "s") && loaded.s !== undefined ? entries(loaded.s) : [];
-    for (let i = 0; i < shape.length; i += 1) {
-      const name = shape[i]?.[0] ?? "";
-      const json = shape[i]?.[1].k === "json";
+  const absent = hasOwn(loaded, "a") ? (loaded.a ?? NONE) : NONE;
+  for (let i = 0; i < absent.length; i += 1) refuse(proto, absent[i] ?? "", (name) => `${name} is read but not declared in uses`);
 
-      if (hasOwn(proto, name)) continue;
-      defineProperty(proto, name, {
-        __proto__: null,
-        get(                 ) {
-          const given = givenOf(this);
-          if (!hasOwn(given, name)) throw fail(CODE_READ, notKnown(name));
-          return json ? jsonValue(given[name], name, new SetOf        (), 1) : given[name];
-        },
-      });
-    }
+  for (let i = 0; i < SYSTEM_VALUES.length; i += 1) refuse(proto, SYSTEM_VALUES[i] ?? "", notKnown);
+  const shape = hasOwn(loaded, "s") && loaded.s !== undefined ? entries(loaded.s) : [];
+  for (let i = 0; i < shape.length; i += 1) {
+    const name = shape[i]?.[0] ?? "";
+    const json = shape[i]?.[1].k === "json";
+    if (hasOwn(proto, name)) continue;
+    defineProperty(proto, name, {
+      __proto__: null,
+      get(                 ) {
+        const given = givenOf(this);
+        if (!hasOwn(given, name)) throw fail(CODE_READ, notKnown(name));
+        return json ? jsonValue(given[name], name, new SetOf        (), 1) : given[name];
+      },
+    });
   }
+  refuseAll(proto, notKnown);
   harden(Row);
-  weakSet(createdClasses, key, Row);
+  weakSet(createdClasses, loaded, Row);
   return Row;
-}
-
-
-function linkedClass(loaded                 )              {
-  const key = loaded ?? UNDECLARED;
-  const found = weakGet(linkedClasses, key);
-  if (found !== undefined) return found;
-  const Linked              = class extends HandleBase {
-
-    constructor(id        ) {
-      super(id);
-    }
-  };
-  const proto = Linked.prototype          ;
-  if (loaded === undefined) refuseAll(proto, notLoaded);
-  else {
-    for (let i = 0; i < SYSTEM_VALUES.length; i += 1) refuse(proto, SYSTEM_VALUES[i] ?? "", notLoaded);
-    const absent = hasOwn(loaded, "a") ? (loaded.a ?? NONE) : NONE;
-    for (let i = 0; i < absent.length; i += 1) refuse(proto, absent[i] ?? "", notLoaded);
-    const shape = hasOwn(loaded, "s") && loaded.s !== undefined ? keys(loaded.s) : NONE;
-    for (let i = 0; i < shape.length; i += 1) refuse(proto, shape[i] ?? "", notLoaded);
-  }
-  harden(Linked);
-  weakSet(linkedClasses, key, Linked);
-  return Linked;
 }
 
 
@@ -2698,6 +2676,8 @@ function refuse(proto        , name        , why                          )     
 
 
 
+
+
 function refuseAll(proto        , why                          )       {
   const handler = {
     __proto__: null,
@@ -2706,7 +2686,12 @@ function refuseAll(proto        , why                          )       {
       throw fail(CODE_READ, why(key));
     },
   }                        ;
-  setPrototypeOf(proto, new ProxyOf(getPrototypeOf(proto)          , handler));
+  setPrototypeOf(proto, harden(new ProxyOf(getPrototypeOf(proto)          , handler)));
+}
+
+
+function onlyId(name        )         {
+  return `${name} is read but not declared in uses (only the id of this related record is)`;
 }
 return __znHardener()({ MAX_ADDRESS, MAX_JSON_DEPTH, MAX_MAIL_EXTRA, MAX_MAIL_KEY, MAX_OPEN_FILTER_DEPTH, SYSTEM_VALUES, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest });
 })();

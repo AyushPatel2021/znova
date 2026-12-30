@@ -188,8 +188,10 @@ const CALLS: Readonly<Record<string, () => unknown>> = {
     r.amount = "7.00";
     r.tags.add(made);
     r.tags.add(made);
-    ctx.delete("crm:line", r.lines[0]);
-    const second = r.lines[1];
+    // The list as it was: the delete takes the row out of the next read.
+    const lines = r.lines;
+    ctx.delete("crm:line", lines[0]);
+    const second = lines[1];
     r.lines.remove(second);
     r.lines.remove(second);
     ctx.delete(list[1]);

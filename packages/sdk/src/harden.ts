@@ -12,8 +12,8 @@
 // any object of the graph, its functions and their `prototype` objects included. What freezing cannot reach:
 // the contents of a `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `Date` or `ArrayBuffer` (refused, see the
 // brand checks below), and a Proxy, whose handler answers for it and which the realm gives no way to detect.
-// SDK graphs hold none of the latter (the field chains' proxies are the runtime's own, their handlers out of
-// reach), and a definition, which module code writes, is out of a compute's reach: the grammar refuses
+// The proxies SDK graphs hold are the runtime's own, their handlers out of reach (the field chains', and the
+// prototype that refuses a name a related record does not hold, `records.ts` `refuseAll`), and a definition, which module code writes, is out of a compute's reach: the grammar refuses
 // `this` and a function's own name, and strict code throws on `arguments.callee`, so no compute reaches its
 // own entry.
 //

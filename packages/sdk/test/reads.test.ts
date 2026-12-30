@@ -21,7 +21,7 @@ const FIELDS = {
   marks: { k: "ref_many", t: "t:tag", w: true },
   lines: { k: "children", t: "t:line", inv: "order", w: true },
 } as unknown as records.Shape;
-const LINE = { qty: { k: "decimal" }, total: { k: "decimal" }, item: { k: "ref", a: ["name"] }, data: { k: "json" }, order: { k: "ref", s: { state: { k: "enum" } } } };
+const LINE = { labels: { k: "ref_many", s: { name: { k: "string" } } }, qty: { k: "decimal" }, total: { k: "decimal" }, item: { k: "ref", a: ["name"] }, data: { k: "json" }, order: { k: "ref", s: { state: { k: "enum" } } } };
 const READS = {
   state: { k: "enum" },
   customer: { k: "ref", s: { name: { k: "string" } }, a: ["phone"] },
@@ -68,7 +68,7 @@ function batch(): Batch {
       state: ["draft", "draft"],
       customer: nested([0, 1, 2], [5n, 6n], { name: ["A", "B"] }),
       tags: nested([0, 1, 1], [70n], { name: ["red"] }),
-      lines: nested([0, 1, 1], [7n], { qty: ["2"], total: ["4.00"], item: BigInt64Array.from([30n]), data: ["{}"], order: nested([0, 1], [1n], { state: ["draft"] }) }),
+      lines: nested([0, 1, 1], [7n], { qty: ["2"], total: ["4.00"], labels: nested([0, 0], [], { name: [] }), item: BigInt64Array.from([30n]), data: ["{}"], order: nested([0, 1], [1n], { state: ["draft"] }) }),
     },
     valid: {},
   } as unknown as Batch;
@@ -152,7 +152,87 @@ test("a system column uses declares through a relation is refused on a new or li
   assert.ok(ran);
 });
 
+test("a value .add() cannot take is refused by its field's name before anything is written", () => {
+  const cases: readonly (readonly [object, RegExp])[] = [
+    [{ item: "base.eur" }, /^Error: ZN-M055: item was given a text that is not an id/],
+    [{ item: true }, /^Error: ZN-M055: item was given a boolean that is not an id/],
+    [{ item: { id: 5n } }, /^Error: ZN-M055: item was given an object/],
+    [{ labels: ["base.red"] }, /^Error: ZN-M055: labels was given a text that is not an id/],
+    [{ labels: 70n }, /^Error: ZN-M055: labels is a list of records/],
+  ];
+  for (const [values, why] of cases) {
+    const ops = run(([a]) => {
+      assert.throws(() => a.lines.add(values), why);
+      assert.equal(a.lines.length, 1);
+    });
+    assert.deepEqual(ops, [], "a caught refusal leaves no op");
+  }
+});
+
+test("a ref_many given to a new row reads back as records", () => {
+  const ops = run(([a], ctx) => {
+    a.lines.add({ labels: [70n, a.tags[0], ctx.create("t:tag", {})] });
+    const labels = a.lines[1]?.["labels"] as readonly Rel[];
+    assert.deepEqual(labels.slice(0, 2).map((t) => t.id), [70n, 70n]);
+    assert.equal(labels[1]?.["name"], "red");
+    assert.throws(() => labels[0]?.["name"], /ZN-M052: name is read of a record this run linked by its id/);
+    assert.throws(() => labels[2]?.id, /ZN-M052: id of a record this run creates/);
+  });
+  assert.deepEqual(ops[1]?.values, { labels: [70, 70, { tmp: "new1" }], order: 1 });
+});
+
+// ── Records the run deleted ──
+
+test("a record the run deleted leaves its lists at once, and remove() of it sends no second delete", () => {
+  const ops = run(([a], ctx) => {
+    const line = a.lines[0];
+    const made = a.lines.add({ qty: "1" });
+    ctx.delete(made);
+    assert.deepEqual(a.lines.map((l) => l.id), [7n]);
+    a.lines.remove(made);
+    ctx.delete("t:line", line);
+    assert.equal(a.lines.length, 0);
+    a.lines.remove(line);
+    ctx.delete("t:tag", 70n);
+    assert.equal(a.tags.length, 0);
+    a.tags.add(71n);
+    assert.deepEqual(a.tags.map((t) => t.id), [71n]);
+  });
+  assert.deepEqual(ops.filter((op) => op.op === "delete").map((op) => op.model), ["t:line", "t:line", "t:tag"]);
+  assert.deepEqual(ops.at(-1)?.values, { tags: [71] }, "a list written later does not name the deleted record");
+});
+
+test("a delete under another model with the same id takes no row out of a list", () => {
+  run(([a], ctx) => {
+    ctx.delete("t:contact", 7n);
+    ctx.delete("t:contact", 70n);
+    assert.deepEqual([a.lines.length, a.tags.length], [1, 1]);
+  });
+});
+
 // ── Written references ──
+
+test("a relation to a model the module does not see refuses every field but the id, loaded or written", () => {
+  const fields = { region: { k: "ref", t: "x:region", w: true }, areas: { k: "ref_many", t: "x:region", w: true } } as unknown as records.Shape;
+  const reads = { region: { k: "ref" }, areas: { k: "ref_many" } } as unknown as records.Shape;
+  const rows = { length: 1, cols: { id: BigInt64Array.from([1n]), region: BigInt64Array.from([4n]), areas: nested([0, 1], [6n]) }, valid: {} } as unknown as Batch;
+  let ran = false;
+  records.action((o, c) => {
+    const a = o as { region: Rel | bigint; readonly areas: List };
+    assert.equal(a.areas[0]?.id, 6n);
+    assert.throws(() => a.areas[0]?.["name"], /ZN-M052: name is read but not declared in uses \(only the id of this related record is\)/);
+    const read = (name: string) => () => (a.region as Rel)[name];
+    assert.equal(read("id")(), 4n);
+    for (const name of ["name", "version"]) assert.throws(read(name), new RegExp(`ZN-M052: ${name} is read but not declared in uses \\(only the id of this related record is\\)`));
+    a.region = 5n;
+    assert.equal(read("id")(), 5n);
+    assert.throws(read("name"), /ZN-M052: name is read of a record this run linked by its id/);
+    a.region = (c as Ctx).create("x:region", { name: "N" });
+    assert.throws(read("name"), /ZN-M052: name of a record this run creates is not read through a reference/);
+    ran = true;
+  }, false, "t:order", reads, fields, rows, PARAMS);
+  assert.ok(ran);
+});
 
 test("a written ref reads as a record: the loaded one of that id, the one given, or one known by its id only", () => {
   const ops = run(([a, b], ctx) => {
@@ -166,7 +246,7 @@ test("a written ref reads as a record: the loaded one of that id, the one given,
     assert.equal(a.customer, a.customer, "one object per write");
     for (const name of ["name", "phone", "version"]) assert.throws(() => (a.customer as Rel)[name], new RegExp(`ZN-M052: ${name} is read of a record this run linked by its id`));
     a.customer = ctx.create("t:contact", { name: "C" });
-    for (const name of ["id", "name", "version"]) assert.throws(() => (a.customer as Rel)[name], new RegExp(`ZN-M052: ${name} of a record this run creates is not known`));
+    for (const name of ["id", "name", "version"]) assert.throws(() => (a.customer as Rel)[name], new RegExp(`ZN-M052: ${name} of a record this run creates is not read through a reference: use the value the action gave it`));
     b.customer = a.customer;
     a.customer = null;
     assert.equal(a.customer, null);
@@ -184,7 +264,7 @@ test("a relation uses does not declare reads after it is written, its fields ref
     assert.equal(typeof String(Object.keys(linked)), "string");
     b.invoice = linked;
     a.invoice = ctx.create("t:invoice", {});
-    assert.throws(() => (a.invoice as unknown as Rel)["number"], /ZN-M052: number of a record this run creates is not known/);
+    assert.throws(() => (a.invoice as unknown as Rel)["number"], /ZN-M052: number of a record this run creates is not read through a reference/);
     a.marks.set([80n]);
     assert.throws(() => a.marks[0]?.["name"], /ZN-M052: name is read of a record this run linked by its id/);
   });
@@ -253,6 +333,7 @@ test("a compute out of its column's range is refused, never wrapped", () => {
   assert.deepEqual(of("int", -top), BigInt64Array.from([-top]));
   for (const value of [top, -top - 1n, String(top)]) assert.throws(() => of("int", value), /^TypeError: n: the value is outside the 64-bit whole numbers an int holds$/);
   assert.deepEqual(of("date", 2 ** 31 - 1), Int32Array.from([2 ** 31 - 1]));
+  assert.throws(() => of("date", "secret text"), /^TypeError: n: expected days since 1970-01-01, a whole number$/);
   for (const value of [2 ** 31, -(2 ** 31) - 1]) assert.throws(() => of("date", value), /^TypeError: n: the value is outside the days a date holds$/);
 });
 
