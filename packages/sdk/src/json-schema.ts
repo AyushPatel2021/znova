@@ -8,7 +8,8 @@ import { join } from "node:path";
 
 type Schema = boolean | { readonly [key: string]: unknown };
 
-const KNOWN = new Set([
+/** The keywords the reader checks; any other in a schema throws. */
+export const KNOWN: ReadonlySet<string> = new Set([
   "$schema", "$id", "$ref", "$defs", "title", "description", "type", "enum", "const", "properties", "required",
   "additionalProperties", "items", "prefixItems", "minItems", "maxItems", "oneOf", "not", "pattern", "minLength", "maxLength",
   "minimum", "maximum", "uniqueItems", "minProperties", "maxProperties", "propertyNames",
@@ -71,8 +72,8 @@ export class SchemaSet {
     if (Object.hasOwn(s, "const") && !same(s["const"], value)) fail(`expected ${JSON.stringify(s["const"])}`);
     if (typeof value === "string") {
       if (typeof s["pattern"] === "string" && !new RegExp(s["pattern"], "u").test(value)) fail(`${JSON.stringify(value)} does not match ${s["pattern"]}`);
-      if (typeof s["minLength"] === "number" && value.length < s["minLength"]) fail("too short");
       // A length counts characters (code points), as JSON Schema and the Rust side do.
+      if (typeof s["minLength"] === "number" && Array.from(value).length < s["minLength"]) fail("too short");
       if (typeof s["maxLength"] === "number" && Array.from(value).length > s["maxLength"]) fail("too long");
     }
     if (typeof value === "number") {

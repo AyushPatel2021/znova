@@ -110,7 +110,8 @@ export function shapeOf(visible: Visible, model: string, paths: readonly string[
 function writable(visible: Visible, model: string): Shape {
   const shape: Record<string, Col> = {};
   for (const f of visible.get(model)?.values() ?? []) {
-    if (f.type.kind !== "file") shape[f.name] = colOf(f, undefined, true);
+    // A file is named only to be refused: logic never receives one.
+    shape[f.name] = f.type.kind === "file" ? { k: "file" } : colOf(f, undefined, true);
   }
   return shape;
 }

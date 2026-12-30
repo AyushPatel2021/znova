@@ -313,9 +313,9 @@ const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "
  * base the currency capability (decisions 7.20 part 2).
  */
 const RAISED_VERSIONS: Readonly<Record<string, readonly [string, string]>> = {
-  "examples-sales.json": ["0.2.0", "0.2.7"],
+  "examples-sales.json": ["0.2.0", "0.2.8"],
   "examples-sales_invoicing.json": ["0.1.0", "0.1.1"],
-  "modules-base.json": ["0.5.0", "0.6.5"],
+  "modules-base.json": ["0.5.0", "0.6.6"],
   "examples-contacts.json": ["0.1.0", "0.1.1"],
   "examples-base.json": ["0.2.0", "0.3.0"],
 };
@@ -473,17 +473,25 @@ test("inside an action, one related record is one object, and children lists sho
   const batch = { length: 3, cols: { id: BigInt64Array.from([1n, 2n, 3n]), state: ["draft", "draft", "draft"], number: ["N1", "N2", "N3"], customer: customers, lines }, valid: {} } as unknown as Batch;
   const reads = { ...ORDER_READS, customer: { k: "ref", s: {} }, lines: { k: "children" } } as const;
   const seen: unknown[] = [];
+  // An added line has no id before the save: reading it is refused, never `undefined` (#980).
+  const idOrRefused = (l: { readonly id: bigint }): bigint | string => {
+    try {
+      return l.id;
+    } catch (error) {
+      return (error as Error).message.slice(0, 11);
+    }
+  };
   records.action(
     (rows: unknown) => {
-      const [a, b, c] = rows as { customer: unknown; lines: readonly { id?: bigint; tmp?: string }[] & { add(v: object): { tmp: string }; remove(r: object): void } }[];
+      const [a, b, c] = rows as { customer: unknown; lines: readonly { id: bigint }[] & { add(v: object): { tmp: string }; remove(r: object): void } }[];
       seen.push(a?.customer === b?.customer, a?.customer === c?.customer);
       const list = a?.lines;
       const first = list?.[0];
       const added = list?.add({ description: "Extra" });
       if (first !== undefined) a?.lines.remove(first);
-      seen.push(a?.lines.map((l) => l.id ?? `added ${String(added?.tmp)}`));
+      seen.push(a?.lines.map(idOrRefused));
       if (added !== undefined) a?.lines.remove(added);
-      seen.push(a?.lines.map((l) => l.id ?? `added ${String(added?.tmp)}`));
+      seen.push(a?.lines.map(idOrRefused));
     },
     true,
     "t:order",
@@ -492,7 +500,7 @@ test("inside an action, one related record is one object, and children lists sho
     batch,
     PARAMS,
   );
-  assert.deepEqual(seen, [true, false, [11n, "added new1"], [11n]]);
+  assert.deepEqual(seen, [true, false, [11n, "ZN-M052: id"], [11n]]);
 });
 
 // ── Undeclared reads through relations (ZN-M052), through a built bundle ──
@@ -785,17 +793,18 @@ test("the formula computes as before and the glue's data stays frozen", () => {
 test("a child added with fields named model and tmp reads them as fields, and stands for the created record", () => {
   const seen: unknown[] = [];
   type Lines = readonly Record<string, unknown>[] & { add(v: object): { model: string; tmp: string }; remove(r: object): void };
+  const lines = { k: "children", s: { model: { k: "string" }, tmp: { k: "string" }, description: { k: "string" } } } as const;
   const run = (body: (o: { lines: Lines }, ctx: { create(m: string, v: object): unknown }) => void): unknown =>
-    records.action((o: unknown, ctx: unknown) => void body(o as { lines: Lines }, ctx as { create(m: string, v: object): unknown }), false, "t:order", { ...ORDER_READS, lines: { k: "children" } }, ORDER_FIELDS, orders(["draft"]), PARAMS);
+    records.action((o: unknown, ctx: unknown) => void body(o as { lines: Lines }, ctx as { create(m: string, v: object): unknown }), false, "t:order", { ...ORDER_READS, lines }, ORDER_FIELDS, orders(["draft"]), PARAMS);
   const set = run((o, ctx) => {
     const handle = o.lines.add({ model: "X1", tmp: "t1", description: "A" });
     const row = o.lines[0] ?? {};
-    seen.push(row["model"], row["tmp"], Object.keys(row), handle.model, handle.tmp);
+    seen.push(row["model"], row["tmp"], row["description"], handle.model, handle.tmp);
     ctx.create("t:note", { line: row, also: handle });
     o.lines.remove(row);
     seen.push(o.lines.length);
   });
-  assert.deepEqual(seen, ["X1", "t1", ["model", "tmp", "description"], "t:line", "new1", 0]);
+  assert.deepEqual(seen, ["X1", "t1", "A", "t:line", "new1", 0]);
   assert.deepEqual(set, {
     ops: [
       { op: "create", model: "t:line", tmp: "new1", values: { model: "X1", tmp: "t1", description: "A", order: 1 } },
