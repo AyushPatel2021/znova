@@ -712,6 +712,8 @@ pub use job::{
 };
 pub use route::{Ahead, JobStatus};
 pub use start::{LIVE_JOBS, MAX_LIVE_JOBS, Start, Started};
+// Appended: a refused start's dead refusals in a fresh transaction (#954).
+pub use start::DeadRefused;
 
 /// `sql-0023-cascade-walk`: the walk's frontier index `zn_cascade_work__round__ix (tenant_id, job,
 /// round, model, id)` (built concurrently), so each level reads only its own rows, and the bound of

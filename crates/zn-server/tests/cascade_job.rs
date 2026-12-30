@@ -2,7 +2,8 @@
 //! start behind the edge guard, the gate and the live job cap; the handler walking a job's reach,
 //! fencing it and moving it into `checking` one job per tenant; the adoption of another release's
 //! job; a refused job's clean-up and retention, resumed by a new worker after a stop; a start
-//! refused by the cap or the gate committing the dead jobs it refused; the gate after a renamed
+//! refused by the cap or the gate rolling the caller's writes back and keeping the dead jobs it
+//! refused in a fresh transaction (#954); the gate after a renamed
 //! table; the jobs route. Jobs run through the server's own
 //! worker (`zn_server::jobs::worker`), one pass at a time; a job that waits is made due again by
 //! hand, so no test waits on a clock.
@@ -59,9 +60,9 @@ async fn item_with_notes(s: &Server, title: &str, notes: usize) -> Result<(i64, 
     Ok((item, ids))
 }
 
-/// Starts a delete job of items `ids` in ACME for user `starter`: committed when it started and
-/// when the gate or the cap refused it (the dead jobs its statement refused stand), rolled back on
-/// an error.
+/// Starts a delete job of items `ids` in ACME for user `starter`: committed when it started,
+/// settled when the gate or the cap refused it (rolled back, the dead jobs its statement refused
+/// refused again alone), rolled back on an error.
 async fn start(
     s: &Server,
     ids: &[i64],
@@ -79,10 +80,7 @@ async fn start(
             tx.commit().await?;
             Ok(Ok(id))
         }
-        Ok(Answer::Refused(e)) => {
-            tx.commit().await?;
-            Ok(Err(e))
-        }
+        Ok(Answer::Refused(r)) => Ok(Err(r.settle(&s.state, tx).await)),
         Err(e) => {
             tx.rollback().await?;
             Ok(Err(e))
@@ -1146,10 +1144,12 @@ async fn dead_job(s: &Server, id: i64, queue: Option<i64>) -> Result {
 }
 
 /// A start the live job cap or the gate refuses still refused the tenant's dead jobs in its
-/// statement; committed by the caller on those answers, the refusals stand (and are counted), so
-/// a cap filled with dead jobs frees itself.
+/// statement. Settled, the caller's transaction is rolled back, so an earlier write of it (an item
+/// it created) is not kept (#954), and the dead jobs are refused again alone in a fresh
+/// transaction: those refusals stand and are counted once, so a cap filled with dead jobs frees
+/// itself. A refusal with no dead job sends the rollback alone.
 #[test]
-fn a_refused_start_commits_the_dead_jobs_it_refused() -> Result {
+fn a_refused_start_keeps_its_dead_refusals_but_not_the_callers_writes() -> Result {
     zn_sql::block_on(async {
         let (s, _worker) = setup().await?;
         s.state.set_cascade_live_jobs(1);
@@ -1162,10 +1162,47 @@ fn a_refused_start_commits_the_dead_jobs_it_refused() -> Result {
         let (purged, buried) = (1_000_001, 1_000_002);
         dead_job(&s, purged, None).await?;
         let dead = s.db.db().cascade_refusals().dead;
-        refused(start(&s, &items[1..2], 7).await?, "ZN-H528");
+        let kept = count(&s, "demo_item").await?;
+        // An earlier write of the transaction, then the start the cap refuses.
+        let tx = s.db.db().begin(s.acme).await?;
+        tx.insert(&unkept_item(&s)?).await?;
+        let refusal = refused_in(&s, &tx, &items[1..2]).await?;
+        assert_eq!(
+            refusal.dead(),
+            1,
+            "the purged job, in the caller's transaction"
+        );
+        // The rollback, then the fresh transaction: its opening (two statements), the refusal, the
+        // commit, each its own round trip.
+        let (e, sent) = measure(refusal.settle(&s.state, tx)).await;
+        Budget {
+            statements: 5,
+            round_trips: 4,
+        }
+        .check("a refusal settled with a dead job", sent)?;
+        refused(Err(e), "ZN-H528");
+        assert_eq!(
+            count(&s, "demo_item").await?,
+            kept,
+            "the earlier write is gone"
+        );
         assert_eq!(live_row(&s, purged).await?.state, JobState::Refused);
-        assert_eq!(s.db.db().cascade_refusals().dead, dead + 1, "counted");
-        // A failed gate commits its refusals too.
+        assert_eq!(s.db.db().cascade_refusals().dead, dead + 1, "counted once");
+        // Nothing dead left: the rollback alone, and still nothing of the transaction kept.
+        let tx = s.db.db().begin(s.acme).await?;
+        tx.insert(&unkept_item(&s)?).await?;
+        let refusal = refused_in(&s, &tx, &items[1..2]).await?;
+        assert_eq!(refusal.dead(), 0);
+        let (e, sent) = measure(refusal.settle(&s.state, tx)).await;
+        Budget {
+            statements: 1,
+            round_trips: 1,
+        }
+        .check("a refusal settled with no dead job", sent)?;
+        refused(Err(e), "ZN-H528");
+        assert_eq!(count(&s, "demo_item").await?, kept);
+        assert_eq!(s.db.db().cascade_refusals().dead, dead + 1);
+        // A failed gate settles the same way.
         dead_job(&s, buried, Some(1_000_003)).await?;
         s.owner(
             "ALTER TABLE demo_note ADD CONSTRAINT demo_note__extra__fk \
@@ -1414,7 +1451,11 @@ async fn start_of(s: &Server, model: &str, ids: &[i64], starter: i64) -> Result<
             tx.commit().await?;
             Ok(id)
         }
-        Ok(Answer::Refused(e)) | Err(e) => {
+        Ok(Answer::Refused(r)) => {
+            let e = r.settle(&s.state, tx).await;
+            Err(format!("{} {}", e.code, e.message).into())
+        }
+        Err(e) => {
             tx.rollback().await?;
             Err(format!("{} {}", e.code, e.message).into())
         }
@@ -1825,4 +1866,43 @@ fn a_fence_start_on_a_job_no_longer_walking_fails_never() -> Result {
         );
         Ok(())
     })?
+}
+
+// ── a refused start leaves none of the caller's writes | #954 ──
+
+/// An item of ACME as a raw insert of the caller's transaction (the write a refused start must not
+/// let stand).
+fn unkept_item(s: &Server) -> Result<zn_sql::query::Insert> {
+    Ok(zn_sql::query::Insert {
+        tenant: s.acme,
+        table: ident("demo_item")?,
+        alias: ident("demo_item")?,
+        columns: vec![ident("title")?, ident("created_by")?],
+        computed: Vec::new(),
+        rows: vec![vec![
+            Some(Value::Text("Unkept".into())),
+            Some(Value::Int(7)),
+        ]],
+        returning: Vec::new(),
+        money: Vec::new(),
+    })
+}
+
+/// The start of a delete job of items `ids` in `tx`, which must be refused: its refusal.
+async fn refused_in(
+    s: &Server,
+    tx: &zn_sql::Tx,
+    ids: &[i64],
+) -> Result<zn_server::cascade::start::Refused> {
+    let root = s
+        .state
+        .registry()
+        .model("demo:item")
+        .ok_or("demo:item")?
+        .handle();
+    match zn_server::cascade::start::start(&s.state, tx, root, ids, Some(7)).await {
+        Ok(Answer::Refused(r)) => Ok(r),
+        Ok(Answer::Started(id)) => Err(format!("job {id} started").into()),
+        Err(e) => Err(format!("{} {}", e.code, e.message).into()),
+    }
 }

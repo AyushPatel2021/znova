@@ -150,6 +150,8 @@ generation and the page bound", "Dead queue jobs of refused and finished jobs, a
 stamps nothing passes its fence (#933), a walk page counts its sources so it sends at most 1 + e statements (#935), the
 hourly sweep's `cascade` part revisits dead delete-job queue jobs with a doubling backoff and at most
 `ZN_CASCADE_REVIVALS` revivals (#934), #936's items 1 to 5 and 7, and a test flake on a dropped lock holder (#946).
+A start the gate or the live job cap refuses rolls the caller's transaction back and keeps the dead jobs its statement
+refused by refusing them again alone in a fresh transaction, only when there were any (#954).
 Money and languages, the contract (MO0, #428; decisions 7.20): `capabilities.currency`, `scale: "currency"`
 (`FormulaScale`, `ResultScale::Currency`), `principal.language` and a module's source `language` in the manifest,
 the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E479` (`check/money.rs`,

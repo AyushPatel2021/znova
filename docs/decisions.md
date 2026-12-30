@@ -1470,10 +1470,20 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       transaction): +2 statements in one round trip inside the caller's transaction. The guard's verdict and a
       failed gate answer `503 ZN-H445`, the live job cap `503 ZN-H528`, both with `Retry-After: 1` and no job
       written. The guard's verdict is an `Err` (the transaction failed: the caller rolls back); a failed gate and
-      the cap are `Ok(Answer::Refused(error))`, which the caller COMMITS before it answers the error (rv910d):
-      the start's statement refuses the tenant's dead jobs on every answer, and rolled back those refusals would
-      be lost, so a cap filled with dead jobs would answer full for good. Every access decision is the caller's,
-      before it calls the start (D5).
+      the cap are `Ok(Answer::Refused(refused))`, which the caller settles before it answers the error
+      (`Refused::settle`, #954): its transaction is rolled back, so no earlier write of it (an action's earlier
+      ops, once 3c lets actions and schedules start jobs) is committed beside a `503`, and when the start's
+      statement refused the tenant's dead jobs (`Started::Gate { dead }`, `Started::Full { dead }`, the number
+      refused) they are refused again alone in a fresh transaction (`Tx::cascade_refuse_dead`, one statement,
+      the same parts as the start's), committed: rolled back with the caller's, those refusals would be lost and a
+      cap filled with dead jobs would answer full for good (rv910d). A savepoint cannot keep them apart, since
+      the refusal comes last. Chosen over leaving dead jobs to the hourly sweep (#934), which would let a cap
+      full of dead jobs refuse every start for up to an hour. Rule 17: no route sends a start yet; a refusal
+      costs its rollback (1 statement, 1 round trip, as the commit it replaces), and only when its statement
+      refused dead jobs the fresh transaction too (its opening, the refusal and the commit: 4 statements in 3
+      round trips), a rare path (a refused start beside a dead job), proven by `tests/cascade_job.rs`. A
+      failed fresh refusal is logged with its code and left to the next start, phase move or sweep; the answer
+      stays the `503`. Every access decision is the caller's, before it calls the start (D5).
     - *The handler* (`job.rs`, `zn_server::cascade::job::Delete`): the bulk kind `zn.cascade.delete`, registered
       with `Handlers::with_bulk` at `ZN_BULK_RUN_S` and `ZN_BULK_PAUSE_MS` (`AppState::bulk_pace`) and the
       server's admission check (`with_admission`, the due listing's: a held or suspended tenant writes no page
