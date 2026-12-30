@@ -194,7 +194,7 @@ fn offered(registry: &Registry, model: &Model, view: &str, from: &str) -> Result
             }
         }
         (None, Some(v)) if v.model == model.handle() => Err(format!(
-            "`open` names view {view:?}, which {:?} does not offer as a records, record or search view",
+            "`open` names view {view:?}, which is not a view {:?} offers (a part view, or a kind not built)",
             model.id
         )),
         (None, Some(_)) => Err(format!(
