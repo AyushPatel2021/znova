@@ -373,7 +373,9 @@ impl Plan {
     }
 
     /// Records the stored computed columns of `model` under its table, group by group: its
-    /// computes are inserted before.
+    /// computes are inserted before. No stored compute can be missing, and so read as a plain
+    /// column: [`Plan::new`] groups every field whose compute is stored, and [`grouped`] puts each
+    /// field it picks in exactly one group.
     fn add_stored(&mut self, model: &Model) {
         let at = model.handle();
         let groups = self.computes.get(&at).map_or(&[][..], Vec::as_slice);

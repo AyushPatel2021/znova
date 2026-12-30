@@ -1687,3 +1687,67 @@ fn a_settle_before_a_delete_stops_at_the_logic_deadline_like_the_one_at_the_end(
         Ok(())
     })?
 }
+
+/// Computes that never settle stop such a settle at the round limit, with the answer of the one at
+/// the end of the set.
+#[test]
+fn a_settle_before_a_delete_stops_at_the_round_limit_like_the_one_at_the_end() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &|sales: &mut Json| {
+            let exports = sales["logic"]["exports"]
+                .as_array_mut()
+                .ok_or("no exports")?;
+            exports.push(json!("turns"));
+            exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            sales["models"]
+                .as_array_mut()
+                .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order_line"))
+                .and_then(|m| m["fields"].as_array_mut())
+                .ok_or("no fields of sales:order_line")?
+                .push(json!({
+                    "name": "turn", "stable_id": 9, "label": "Turn", "help": "Always one more",
+                    "type": { "kind": "int" }, "readonly": true,
+                    "compute": { "function": "turns", "depends": ["order.terms", "order.lines.turn"],
+                                 "store": true },
+                }));
+            sales["rules"]
+                .as_array_mut()
+                .ok_or("no rules")?
+                .push(json!({
+                    "name": "unturned", "model": "sales:order_line", "filter": ["turn", "=", null],
+                    "ops": { "delete": true },
+                }));
+            Ok(())
+        })
+        .await?;
+        orders(&s).await?;
+        let a = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount)
+               VALUES ({a}, 1, 'A', 1, 5, 5)"
+        ))
+        .await?;
+        let terms = op_update(1, &json!({ "terms": "x" }));
+        let line = json!({ "op": "delete", "model": "sales:order_line", "id": "1" });
+        let end = run(&s, &json!([terms])).await?;
+        assert!(!end.0.is_success(), "{end:?}");
+        assert!(
+            end.1.to_string().contains("keep changing each other"),
+            "{}",
+            end.1
+        );
+        let before = run(&s, &json!([terms, line])).await?;
+        assert_eq!(err(&before), err(&end), "{before:?}");
+        assert_eq!(before.1["message"], end.1["message"]);
+        assert!(
+            holds(
+                &s,
+                "(SELECT turn IS NULL FROM sales_order_line WHERE id = 1) AND \
+                 (SELECT terms IS NULL FROM sales_order WHERE id = 1)"
+            )
+            .await,
+            "nothing written"
+        );
+        Ok(())
+    })?
+}

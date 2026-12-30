@@ -2039,3 +2039,81 @@ fn a_delete_rule_on_a_stored_value_costs_statements_only_when_it_is_due() -> Res
         Ok(())
     })?
 }
+
+/// The records of an action are deleted under its `when`, which is judged like a rule: the action
+/// runs only on orders under 100, and its set raises a line of the order before deleting it.
+#[test]
+fn a_when_on_a_stored_value_is_judged_at_the_delete() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
+            alice_deletes_patch(sales)?;
+            sales["models"]
+                .as_array_mut()
+                .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
+                .and_then(|m| m["actions"].as_array_mut())
+                .and_then(|a| a.iter_mut().find(|a| a["name"] == "run_ops"))
+                .ok_or("no action run_ops")?["when"] = json!(["total", "<", "100"]);
+            Ok(())
+        })
+        .await?;
+        let (one, lines) = order_with(&s, "X1", &["2"]).await?;
+        let set = |quantity: &str| {
+            json!([
+                line_update(lines[0], &json!({ "quantity": quantity })),
+                delete_op(one)
+            ])
+        };
+        let answer = run_ops(&s, ALICE, one, &set("1000")).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::CONFLICT, "ZN-H427", None),
+            "{answer:?}"
+        );
+        assert_eq!(
+            record(&s, "sales:order", one).await?["total"],
+            json!("2.00")
+        );
+        let (status, done) = run_ops(&s, ALICE, one, &set("10")).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert!(!exists(&s, one).await?);
+        Ok(())
+    })?
+}
+
+/// The check of a written record deleted in its set is one statement before the delete, whatever
+/// its scope reads (rule 17): it takes the place of the check after the write, or comes on top of
+/// it when another written record of the same scope stays. The same under a rule on a stored value,
+/// none of them due, as under one on a plain field.
+#[test]
+fn a_written_records_check_on_a_stored_value_costs_what_a_plain_one_does() -> Result {
+    zn_sql::block_on(async {
+        for field in ["amount", "quantity"] {
+            let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
+                alice_deletes_patch(sales)?;
+                sales["rules"]
+                    .as_array_mut()
+                    .ok_or("no rules")?
+                    .push(json!({
+                        "name": "small", "model": "sales:order_line",
+                        "filter": [field, "<", "100"], "ops": { "update": true, "delete": true },
+                    }));
+                Ok(())
+            })
+            .await?;
+            let anchor = alice_order(&s, "Y0").await?;
+            let (_, l) = order_with(&s, "Y1", &["2"; 12]).await?;
+            let seen = |id: i64| line_update(id, &json!({ "description": "Seen" }));
+            sent(&s, anchor, &json!([seen(l[0]), line_delete(l[0])])).await?;
+            let alone = sent(&s, anchor, &json!([seen(l[1]), line_delete(l[1])])).await?;
+            let other = sent(&s, anchor, &json!([seen(l[2]), line_delete(l[3])])).await?;
+            assert_eq!(alone, other, "{field}: in place of the one after the write");
+            let set = json!([seen(l[4]), seen(l[5]), line_delete(l[4])]);
+            let beside = sent(&s, anchor, &set).await?;
+            let set = json!([seen(l[6]), seen(l[7]), line_delete(l[8])]);
+            let others = sent(&s, anchor, &set).await?;
+            assert_eq!(beside, others + 1, "{field}: beside one that stays");
+            assert_eq!(s.state.run_meter().snapshot().settles_named, 0);
+        }
+        Ok(())
+    })?
+}

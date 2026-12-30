@@ -4042,7 +4042,11 @@ only wake a worker sooner.
       A failure of a recompute (a logic error, the deadline, `ZN-H444`, `ZN-H446`) answers at the delete
       with its usual code; it can now also come from a row a later op of the set deletes, which the end
       settle would have found gone: a stricter answer. Leaving such rows out was not chosen: the rule may read
-      them in op order, and which rows a rule reads is known only by a statement.
+      them in op order, and which rows a rule reads is known only by a statement. In the same way a recomputed
+      value is written at the delete, so what the write itself checks is checked on the value between two ops:
+      an amount that does not fit its currency there (`ZN-H870`, "Money waits for the end" above) and a
+      database rule on a computed column (a `check` or a unique index) refuse the set though a later op would
+      have put it right. Never looser: the end of the set checks the final values as before.
     - *What a run's check does not see* stays: the records the set wrote are judged before the run's
       first delete, on settled values, also when that run's deletes change what their scope reads; their
       own delete is then judged in its turn.
@@ -4057,6 +4061,10 @@ only wake a worker sooner.
       statements more than under one on its quantity (five for the amounts of each pair, less one run
       of the order totals the end then needs once instead of twice), and exactly as many when the
       amount is not due.
+      Accepted growth, not batched: such a set already goes run by run, since the update between two deletes
+      ends a run, and each delete must be judged on what the ops before it leave, so one settle for several
+      deletes would judge an earlier delete on a later op's value. Deletes next to each other share one
+      settle, unless they change what their own rule reads.
       A set holds as many such settles as delete ops at most; a set's size is bounded by the logic answer's.
     - *Not chosen:* running such deletes after the settle (later ops would see the record alive, and errors
       would name the wrong op); refusing the set (it refuses sets each op of which is allowed, and the
@@ -4069,8 +4077,10 @@ only wake a worker sooner.
       indexes (no new statement shape), rate limits (the set's size and the settle's own limits bound it),
       replicas (a primary write).
     - Tests: `actions.rs` (two computes away, a related path, a run changing its own value, a written
-      record judged before the run's first delete, the statement counts), `money.rs` (amounts waiting for
-      the end), `cascade.rs` (`ZN-H444`, `ZN-H446` and the deadline before a delete), unit tests of
+      record judged before the run's first delete, an action's `when`, the statement counts), `money.rs`
+      (amounts waiting for the end, amounts and a total that must fit at the delete), `cascade.rs` (`ZN-H444`,
+      `ZN-H446`, the deadline and the round limit before a delete), `limits.rs` (a schedule failing after such
+      a settle reports its halved pages), unit tests of
       `Reads`, `delete_sets_off`, `Dues::take_computes`, `fits_deferring_every` and the column map.
 - **Bulk jobs** (#833 part 3b step 5a, 2026-12-28, lead under autopilot, D2 and D7 of the step's design;
   `zn_jobs::BulkHandler`, `crates/zn-jobs/src/bulk.rs`). A job too big for one transaction (the delete job's walk,

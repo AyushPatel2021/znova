@@ -1329,3 +1329,58 @@ async fn line_record(s: &Server, id: i64) -> Result<Json> {
     assert_eq!(status, StatusCode::OK, "{body}");
     Ok(body["record"].clone())
 }
+
+/// The same for a value two computes away: an order may be deleted only while its total is small,
+/// and an order moves to a currency without decimals while its two lines, of 10.50 each, go to
+/// whole prices one before and one after a delete of another order. The total between them is
+/// 20.50, which its currency cannot hold, so the set is refused there; with the delete last the
+/// total is 20 and all of it applies.
+#[test]
+fn a_total_between_two_lines_must_fit_its_currency_at_a_delete_reading_it() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(1_000, &|sales| {
+            sales["rules"]
+                .as_array_mut()
+                .ok_or("no rules")?
+                .push(json!({
+                    "name": "small_order", "model": "sales:order",
+                    "filter": ["total", "<", "1000"], "ops": { "delete": true },
+                }));
+            Ok(())
+        })
+        .await?;
+        s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'JPY', 0)")
+            .await?;
+        let jpy = currency_id(&s, "JPY").await?;
+        let two = order("L1", RICH, &[("Pens", "1", "10.5"), ("Ink", "1", "10.5")]);
+        let id = s.create(ACME, ALICE, "sales:order", &two).await?;
+        let gone = one_order(&s, "L2", "1").await?;
+        let find = json!({"filter": ["order", "=", id], "fields": ["price"]});
+        let (status, found) = s
+            .post(ACME, ALICE, "sales:order_line", "search", &find)
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        let line = |at: usize| {
+            let line = found["records"][at]["id"].as_i64().unwrap_or_default();
+            json!({"op": "update", "model": "sales:order_line", "id": line.to_string(),
+                   "values": {"price": "10"}})
+        };
+        let switch = json!({"op": "update", "model": "sales:order", "id": id.to_string(),
+                            "values": {"currency": jpy}});
+        let delete = json!({"op": "delete", "model": "sales:order", "id": gone.to_string()});
+        let refused = run_ops(&s, id, &json!([switch, line(0), delete, line(1)])).await?;
+        assert_eq!(err(&refused).1, "ZN-H870", "{}", refused.1);
+        assert!(refused.1.to_string().contains("total"), "{}", refused.1);
+        let kept = read_order(&s, id).await?;
+        assert_eq!(
+            (&kept["currency"], &kept["total"]),
+            (&json!(CURRENCY), &json!("21.00"))
+        );
+        read_order(&s, gone).await?;
+        let set = json!([switch, line(0), line(1), delete]);
+        let (status, body) = run_ops(&s, id, &set).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(read_order(&s, id).await?["total"], json!("20"));
+        Ok(())
+    })?
+}

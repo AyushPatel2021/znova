@@ -53,6 +53,10 @@
 //! - `lineRate` (a line's currency and rate, its order's currency and 2 when its order's terms are
 //!   `double`, else 1) and `sales$order_line$compute$fee` (price times rate to two digits), for the
 //!   money test that adds those fields (`tests/money.rs`, #940).
+//! - the compute `turns`, one more than the highest `turn` among the lines of a line's order, so it
+//!   never settles, for a test that adds that stored field (`tests/cascade.rs`), and
+//!   `jobTermsDelete`, which sets order 1's terms, deletes line 1 and then a line nobody has, for a
+//!   schedule a test adds (`tests/limits.rs`).
 //! - `openSet`, which returns the write set its `set` argument holds as JSON text whole (its `open`
 //!   too), for the actions `tests/actions.rs` adds, and the schedule `open_page` (`openPage`, no
 //!   model), whose set opens a screen though a run has none (`tests/role_runs.rs`, #919).
@@ -204,6 +208,18 @@ export function balance(batch) {
 }
 export function jobTerms() {
   return { ops: [{ op: "update", model: "sales:order", id: "1", values: { terms: "By the job" } }] };
+}
+const __turnsS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"terms\":{\"k\":\"text\"},\"lines\":{\"k\":\"children\",\"s\":{\"turn\":{\"k\":\"int\"}}}}}}");
+export function turns(batch) {
+  return __znRecords.compute((r) => {
+    let top = 0;
+    if (r.order !== null) for (const l of r.order.lines) top = Math.max(top, Number(l.turn ?? 0));
+    return top + 1;
+  }, "turn", { k: "int" }, __turnsS, batch);
+}
+export function jobTermsDelete() {
+  const line = (id) => ({ op: "delete", model: "sales:order_line", id });
+  return { ops: jobTerms().ops.concat([line("1"), line("999999")]) };
 }
 export function lineFits() {
   return [];

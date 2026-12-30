@@ -907,9 +907,10 @@ async fn check_before_delete<'s>(
     if taken.is_empty() {
         return Ok(());
     }
-    let mut reads: Vec<(&Model, &Cond)> = vec![(model, &delete_scope.rows)];
-    reads.extend(taken.iter().map(|j| (j.model, &j.scope.rows)));
-    w.settle_reads(&reads).await?;
+    // Walked only when a compute is due.
+    let scopes = taken.iter().map(|j| (j.model, &j.scope.rows));
+    w.settle_reads(std::iter::once((model, &delete_scope.rows)).chain(scopes))
+        .await?;
     let written: Vec<Written<'_>> = taken.iter().map(Judged::written).collect();
     w.check_scopes(&written).await
 }

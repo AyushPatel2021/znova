@@ -522,7 +522,7 @@ impl<'a> Writer<'a> {
         // A record a delete job is deleting is not this delete's (docs/decisions.md 2.2).
         let rows = Cond::And(vec![self.guarded(model, scope, id), free_row(model)?]);
         // Its rules are judged on the stored values the ops so far leave.
-        self.settle_reads(&[(model, &rows)]).await?;
+        self.settle_reads([(model, &rows)]).await?;
         if !self.matches(model, rows.clone(), id).await? {
             return match self.delete_refusal(model, scope, id).await? {
                 Some(refused) => Err(refused),
@@ -1425,7 +1425,7 @@ impl Writer<'_> {
         if reads_any(&filter, &written.iter().collect::<Vec<_>>()) {
             return Ok(Ran::Static);
         }
-        let read = self.stored_reads(&[(model, &filter)]);
+        let read = self.stored_reads([(model, &filter)]);
         if self.deletes_change(model, &read)? {
             return Ok(Ran::Unsettled);
         }
@@ -2708,11 +2708,15 @@ impl Writer<'_> {
     /// computes, so what they judge next is what the ops so far leave: the due groups among those
     /// writing a column they read and every group feeding one ([`zn_logic::plan::Plan::upstream`]);
     /// every due group when a column cannot be placed. Everything else waits for
-    /// [`Writer::settle`]. Sends nothing when none of them is due. Never inside a run's mark.
+    /// [`Writer::settle`]. Sends nothing when none of them is due, and does not even walk `conds`
+    /// when nothing at all is. Never inside a run's mark.
     ///
     /// # Errors
     /// Logic failures and database errors, as [`Writer::settle`] answers them.
-    pub async fn settle_reads(&mut self, conds: &[(&Model, &Cond)]) -> Result<(), ApiError> {
+    pub async fn settle_reads<'c>(
+        &mut self,
+        conds: impl IntoIterator<Item = (&'c Model, &'c Cond)>,
+    ) -> Result<(), ApiError> {
         if !self.effects.due_any(Only::Every) {
             return Ok(());
         }
@@ -2721,7 +2725,7 @@ impl Writer<'_> {
     }
 
     /// What `conds` read of the stored computes.
-    fn stored_reads(&self, conds: &[(&Model, &Cond)]) -> Reads {
+    fn stored_reads<'c>(&self, conds: impl IntoIterator<Item = (&'c Model, &'c Cond)>) -> Reads {
         let stored = self.state.plan().stored_columns();
         let mut read = Reads::default();
         for (model, cond) in conds {
