@@ -10001,9 +10001,11 @@ election (nothing stored).
   MAXVALUE` fail (`ZN-S321`) and the run stop with the earlier tables flipped: the operator moves the counter below
   the bound (`setval`, after checking no id above it is still needed) and runs again.
   - *Framework tables:* `sql-0021-ids-always` (`zn_sql::ids`), appended last to `zn_server::migrate::lists`, flips a
-    frozen list of the 13 framework identity tables; `zn_job` and `zn_cascade` stay `ByDefault` until
-    `sql-0022-ids-always-jobs` (#754 PR B), a contract in the framework sense (jobs-0009 precedent): the release
-    before PR A inserts their ids without `OVERRIDING SYSTEM VALUE`, so they flip once PR A is the release before.
+    frozen list of the 13 framework identity tables; `zn_job` and `zn_cascade` are flipped a release later by
+    `sql-0022-ids-always-jobs` (`zn_sql::ids::JOB_TABLES`, appended right after it, #754 PR B), a contract in the
+    framework sense (jobs-0009 precedent): the release before PR A inserted their ids without `OVERRIDING SYSTEM
+    VALUE`, and PR A's delete job start and re-queue give them with it, so they flip once PR A is the release
+    before. A fresh install creates both generated always.
   - *Module tables:* each release records `zn_schema_release.ids_always` (`zn_sql::control::Release::ids_always`),
     added by `install-0010-ids` (R0: a constant default, metadata only), written true by every release this
     framework records; a release from before reads false (the default, also what an older framework's insert
@@ -10024,7 +10026,7 @@ election (nothing stored).
     state it finds (the flag is a column, not a key of the state; the first run of the gate failed check 3 with the
     flag in the state).
   - *Round trips:* requests unchanged (the cascade's start and re-queue add the clause, not a statement); an install
-    sends one statement per installed model table, once; the framework 13 statements, once (PR B: 2). No new
+    sends one statement per installed model table, once; the framework 13 statements, then 2, once each. No new
     setting: the waits use the DDL `lock_timeout` and the retries.
 - **Planner shapes at scale (audit 3, 2026-12-05; planned).**
   - *Sequence ranges* (owner, Q1; `cells` brief): every identity sequence is created in its cell's range
@@ -11893,7 +11895,7 @@ election (nothing stored).
   listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) is
   held too (MO2's money functions took `sql-0018-money`, since both designs picked 0017), and
   `sql-0019-role-rights` for the framework right grants (#822). `sql-0020-behind-tenants` is taken by #849, and
-  `sql-0021-ids-always` is taken by #754 PR A and `sql-0022-ids-always-jobs` is held for #754 PR B (ids generated
+  `sql-0021-ids-always` is taken by #754 PR A and `sql-0022-ids-always-jobs` by #754 PR B (ids generated
   always; they replace the held names `sql-0021-id-range` and `sql-0022-id-range-validate`).
   `sql-0023-cascade-walk` is taken by #833 step 5a, `sql-0024` is held for SQ3's period index (#454),
   `sql-0025-usage` for the usage tables (UM0, #510) and `sql-0014` and `sql-0015` stay held for #749,
