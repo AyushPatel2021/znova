@@ -55,6 +55,7 @@ interface Draft {
 }
 interface Ctx {
   create(model: string, values: unknown): unknown;
+  delete(first: unknown, second?: unknown): void;
   message(text: string): void;
   readonly after: { mail(id: unknown, record: unknown, options?: unknown): void };
   open(where: unknown): void;
@@ -154,6 +155,24 @@ const CALLS: Readonly<Record<string, () => unknown>> = {
     const list = rows as readonly Draft[];
     for (let i = 0; i < list.length; i += 1) (list[i] as Draft).note = `row ${String(i)} of ${String(list.length)}`;
   }, true, "crm:item", shape(READS), shape(FIELDS), batch(), PARAMS),
+  // #977, #980: what tells a record from json, which record a delete names, and which writes keep their order.
+  "action: records told by what they are, deletes, a unique field": () => action((rows, c) => {
+    const list = rows as readonly Draft[];
+    const r = list[0] as Draft;
+    const ctx = c as Ctx;
+    r.note = "x";
+    const made = ctx.create("crm:tag", { item: r, parent: r.parent, line: r.lines[0], data: { id: 3 }, list: [r, { id: 4 }] });
+    r.amount = "7.00";
+    r.tags.add(made);
+    r.tags.add(made);
+    ctx.delete("crm:line", r.lines[0]);
+    const second = r.lines[1];
+    r.lines.remove(second);
+    r.lines.remove(second);
+    ctx.delete(list[1]);
+  }, true, "crm:item", shape(READS), shape(FIELDS), batch(), PARAMS, frozenJson('{"unique":["amount"]}') as { unique: readonly string[] }),
+  "action: a delete of a child row without its model (ZN-M055)": () => act((r, ctx) => ctx.delete(r.lines[0])),
+  "action: a value returned (ZN-M055)": () => action(() => 1, false, "crm:item", shape(READS), shape(FIELDS), batch(), PARAMS),
   "action: a field writes leaves out (ZN-M055)": () => act((r) => { r.amount = "1.00"; }, ["note"]),
   "action: a computed field (ZN-M055)": () => act((r) => { (r as unknown as { total: unknown }).total = "1.00"; }),
   "mail: not in sends (ZN-M108)": () => mail(undefined, "crm:other"),
@@ -324,6 +343,7 @@ const PATCHES: Readonly<Record<string, () => () => void>> = {
   "Number.isFinite": () => method(Number, "isFinite", () => true),
   "Set.prototype.delete": () => method(Set.prototype, "delete", () => false),
   "Object.prototype value targets": () => swap(Object.prototype, "targets", { value: ["current", "pane", "new"], writable: true, enumerable: false }),
+  "Object.prototype value unique": () => swap(Object.prototype, "unique", { value: ["note"], writable: true, enumerable: false }),
   "Object.prototype setter model": () => swap(Object.prototype, "model", { set() {}, enumerable: false }),
   "Object.prototype setter open": () => swap(Object.prototype, "open", { set() {}, enumerable: false }),
 };

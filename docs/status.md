@@ -228,7 +228,12 @@ record whose model it cannot tell, or a filter that is not JSON data (`ZN-L633`,
 `duplicate` opens its copy, end to end in `tests/actions.rs`. Next: PR 3 (the `action-button` `target`,
 `ZN-E566`) and typed run-time filters (#961).
 The SDK's licence notice in built modules (owner, 2026-12-30; decisions 9): a bundle holding SDK code opens with a
-one-line comment and `zn-build` writes `dist/NOTICE` from `packages/sdk/NOTICE`; base 0.6.4, the sales example 0.2.6.
+one-line comment and `zn-build` writes `dist/NOTICE` from `packages/sdk/NOTICE`; since base 0.6.4 and the sales example 0.2.6.
+The records runtime's writes (#977, #980; decisions 4 "What an action writes, and in which order"): `ctx.delete` names the
+model of a record that is not the batch's or the run's own, a change that must follow another write starts a new update
+op, a record is told by what it is and never by an `id` key, a `ref_many` takes created records and reads back what was
+written, `children` `.remove()` takes its own rows only, and an action returns nothing; end to end in `tests/actions.rs`;
+base 0.6.5, the sales example 0.2.7. Next: PR 2 of #980 (what reads back, and the types).
 The server's outbound client (EG1, #943; decisions 7.2 "Shared bounds"): the start builds one `zn_egress::Egress`
 from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; out of range `ZN-H430` with `ZN-G819`,
 root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).

@@ -128,7 +128,7 @@ const SECTION: Readonly<Record<EntryJson["kind"], string>> = { compute: "compute
  * The glue of `behaviour` for module `manifest` (its template), its fields resolved through `visible`;
  * empty when the module has no entries.
  */
-export function glue(manifest: ManifestJson, behaviour: BehaviourJson, visible: Visible, currency: readonly CurrencyFields[] = []): string {
+export function glue(manifest: ManifestJson, behaviour: BehaviourJson, visible: Visible, currency: readonly CurrencyFields[] = [], unique: UniqueFields = NO_KEYS): string {
   if (behaviour.entries.length === 0) return "";
   const data: unknown[] = [];
   const at = (value: unknown): number => {
@@ -180,7 +180,9 @@ export function glue(manifest: ManifestJson, behaviour: BehaviourJson, visible: 
         const fields = at(writable(visible, entry.model));
         const run = entry.batch ? `(rs, c) => ${e}.batch(rs, c)` : `(r, c) => ${e}.run(r, c)`;
         // What the action declares besides its reads, as one frozen object holding only the declared keys (`records.ts` `ActionOptions`).
-        const declared = { ...(entry.writes === undefined ? {} : { writes: entry.writes }), ...(entry.sends === undefined ? {} : { sends: entry.sends }), ...(entry.targets === undefined ? {} : { targets: entry.targets }) };
+        // `unique` is the model's, not declared: the fields the action may set whose writes keep their order.
+        const keyed = (unique.get(entry.model) ?? []).filter((name) => entry.writes === undefined || entry.writes.includes(name));
+        const declared = { ...(entry.writes === undefined ? {} : { writes: entry.writes }), ...(entry.sends === undefined ? {} : { sends: entry.sends }), ...(entry.targets === undefined ? {} : { targets: entry.targets }), ...(keyed.length === 0 ? {} : { unique: keyed }) };
         const options = Object.keys(declared).length === 0 ? "" : `, __znS[${at(declared)}]`;
         fns.push(`export function ${fn}(batch, params) {\n  return __znRecords.action(${run}, ${String(entry.batch)}, ${model}, __znS[${reads}], __znS[${fields}], batch, params${options});\n}`);
         break;
@@ -320,6 +322,28 @@ function resolved(entries: readonly EntryJson[]): string {
     if (call === undefined) continue;
     const args = [entry.model, SECTION[entry.kind], entry.name, call].map((a) => JSON.stringify(a)).join(", ");
     out += `const ${entryName(index)} = __znRuntime.entry(${args});\n`;
+  }
+  return out;
+}
+
+// ── Fields of unique keys | #980 ──
+
+/** The fields that are part of a unique key, by model id, each list sorted. */
+export type UniqueFields = ReadonlyMap<string, readonly string[]>;
+
+const NO_KEYS: UniqueFields = new Map();
+
+/**
+ * The fields of every model of `manifests` (a module's and its direct dependencies') that a `unique` constraint
+ * holds: an action's writes of one keep their place among its other writes (`records.ts` `Recorder`).
+ */
+export function uniqueFields(manifests: readonly ManifestJson[]): UniqueFields {
+  const out = new Map<string, readonly string[]>();
+  for (const m of manifests) {
+    for (const model of m.models ?? []) {
+      const names = new Set((model.constraints ?? []).flatMap((c) => (c.kind === "unique" ? c.fields : [])));
+      if (names.size > 0) out.set(model.id, [...names].sort());
+    }
   }
   return out;
 }

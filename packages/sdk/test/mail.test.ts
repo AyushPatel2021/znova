@@ -505,14 +505,6 @@ test("the SDK's mail limits equal zn-engine's and zn-runtime's", () => {
   assert.equal(MAX_MAIL_NAME, rust("crates/zn-engine/src/registry/mail.rs", "MAX_MAIL_NAME"));
 });
 
-test("ctx.after.mail reads a record's id once, so a getter cannot pass the check with one value and send another", () => {
-  let reads = 0;
-  const shifty = {
-    get id(): unknown {
-      reads += 1;
-      return reads === 1 ? 9n : "1 OR 1=1";
-    },
-  };
-  assert.deepEqual(send((_, ctx) => ctx.after.mail("t:quote_sent", shifty)), { ops: [{ op: "send_mail", mail: "t:quote_sent", record: 9 }] });
-  assert.equal(reads, 1);
+test("ctx.after.mail refuses an object that only has an id: it says nothing of the model the mail is about", () => {
+  assert.throws(() => send((_, ctx) => ctx.after.mail("t:quote_sent", { id: 9n })), /ZN-M108: ctx\.after\.mail: the record is not one of the batch or one this run created, so give its id/);
 });

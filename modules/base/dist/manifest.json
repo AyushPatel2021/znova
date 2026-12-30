@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "base",
-    "version": "0.6.4",
+    "version": "0.6.5",
     "framework": "^0.1",
     "label": "Base",
     "summary": "Users, roles, companies, currencies, countries, languages and units of measure"
@@ -1097,7 +1097,7 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "4015f5f841963aa62347f8caf4c0b533e09761d020555739ef3a9a024cec58f9",
+    "sha256": "34f68e701cea73a15cfcb687b22662b6709c54e33d622df7651c07d68a8783a0",
     "exports": [
       "base$company$check$accent_format",
       "base$company$check$color_format",
@@ -1139,51 +1139,51 @@
       },
       {
         "path": "lib/checks.ts",
-        "line": 2301
+        "line": 2465
       },
       {
         "path": "lib/layout.ts",
-        "line": 2349
+        "line": 2513
       },
       {
         "path": "models/company.ts",
-        "line": 2628
-      },
-      {
-        "path": "models/country.ts",
-        "line": 2679
-      },
-      {
-        "path": "models/currency.ts",
-        "line": 2712
-      },
-      {
-        "path": "models/language.ts",
-        "line": 2753
-      },
-      {
-        "path": "models/role.ts",
         "line": 2792
       },
       {
-        "path": "models/unit.ts",
-        "line": 2815
+        "path": "models/country.ts",
+        "line": 2843
       },
       {
-        "path": "models/unit_category.ts",
+        "path": "models/currency.ts",
         "line": 2876
       },
       {
+        "path": "models/language.ts",
+        "line": 2917
+      },
+      {
+        "path": "models/role.ts",
+        "line": 2956
+      },
+      {
+        "path": "models/unit.ts",
+        "line": 2979
+      },
+      {
+        "path": "models/unit_category.ts",
+        "line": 3040
+      },
+      {
         "path": "models/user.ts",
-        "line": 2896
+        "line": 3060
       },
       {
         "path": "models/user_preference.ts",
-        "line": 2966
+        "line": 3130
       },
       {
         "path": "@znova/sdk/glue",
-        "line": 3013
+        "line": 3177
       }
     ]
   }

@@ -59,6 +59,28 @@ export const Order = model("test:order", {
         order.state = "confirmed";
       },
     },
+    clear: {
+      label: "Clear",
+      help: "Deletes the order's lines and the order",
+      ai: "never",
+      uses: (o) => [o.lines.amount],
+      run(order, ctx) {
+        for (const line of order.lines) {
+          ctx.delete("test:line", line);
+          // @ts-expect-error: a child row says nothing of its model: named, or it would be taken for an order
+          ctx.delete(line);
+          // @ts-expect-error: a mail is about a record of the batch, a created one or an id
+          ctx.after.mail("test:sent", line);
+          ctx.after.mail("test:sent", line.id);
+        }
+        ctx.delete("test:line", 7n);
+        // @ts-expect-error: an id alone names no model
+        ctx.delete(7n);
+        ctx.delete(ctx.create("test:line", { amount: "1" }));
+        ctx.after.mail("test:sent", order);
+        ctx.delete(order);
+      },
+    },
   },
   access: {
     can: { user: ["read", "update"], manager: "all" },
@@ -121,6 +143,10 @@ export const Wrong = model("test:wrong", {
         record.total = "1";
       },
     },
+    // @ts-expect-error: an action returns nothing
+    count: { label: "Count", help: "Returns a value", ai: "never", batch: (records) => records.length },
+    // @ts-expect-error: an action is not async
+    later: { label: "Later", help: "Waits", ai: "never", async run() {} },
   },
 });
 
