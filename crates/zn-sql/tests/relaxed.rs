@@ -48,6 +48,7 @@ async fn migrated() -> Result<(TestDb, Migrator)> {
             control::migrator::release_numbered_column()?,
             control::migrator::release_sync_column()?,
             control::migrator::release_ids_column()?,
+            control::migrator::release_steps_column()?,
         ]
         .concat(),
     })
@@ -186,7 +187,7 @@ async fn the_mark_caps_the_trust_and_a_lowered_wait_keeps_the_one_before_as_the_
     let id = m
         .insert_release_marked(
             (ReleasePhase::Expanding, "sha", "key"),
-            serde_json::json!({}),
+            (serde_json::json!({}), serde_json::json!({"v": 1})),
             30_000,
         )
         .await?;
@@ -461,5 +462,38 @@ async fn seen_on_the_run_session(t: &TestDb, m: &Migrator, from: &str) -> Result
     );
     other.unlock().await?;
     drop((older, current));
+    Ok(())
+}
+
+/// A release's steps come back on every read and go once it is contracted, on both writes of the
+/// phase (docs/decisions.md 5 "The recorded steps", #985).
+#[tokio::test]
+async fn a_releases_steps_come_back_until_it_is_contracted() -> Result {
+    let (_t, m) = migrated().await?;
+    let steps = || async { Ok::<_, zn_sql::DbError>(m.latest_releases(1).await?[0].steps.clone()) };
+    let record = || {
+        m.insert_release_marked(
+            (ReleasePhase::Expanding, "sha", "key"),
+            (serde_json::json!({}), serde_json::json!({"v": 1})),
+            30_000,
+        )
+    };
+    let kept = Some(serde_json::json!({"v": 1}));
+    let id = record().await?;
+    m.set_release_phase_marked(id, ReleasePhase::Expanded, id, 30_000)
+        .await?;
+    assert_eq!(steps().await?, kept);
+    let latest = m.latest_releases(1).await?;
+    assert_eq!(m.latest_releases_marked(1).await?.0, latest);
+    assert_eq!(m.latest_releases_held(1).await?.0, latest);
+    m.set_release_phase_marked(id, ReleasePhase::Contracted, id, 30_000)
+        .await?;
+    assert_eq!(steps().await?, None);
+    let second = record().await?;
+    m.set_release_phase(second, ReleasePhase::Expanded).await?;
+    assert_eq!(steps().await?, kept);
+    m.set_release_phase(second, ReleasePhase::Contracted)
+        .await?;
+    assert_eq!(steps().await?, None);
     Ok(())
 }

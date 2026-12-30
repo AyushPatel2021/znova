@@ -434,7 +434,8 @@ async fn a_database_with_a_hold_before_the_release_migration_upgrades_and_releas
             zn_install::schema::NUMBERED_MIGRATION,
             zn_sql::cascade::MIGRATION,
             zn_install::schema::RELEASE_SYNC_MIGRATION,
-            zn_install::schema::IDS_MIGRATION
+            zn_install::schema::IDS_MIGRATION,
+            zn_install::schema::STEPS_MIGRATION
         ]
     );
     // The held tenants' listing every run and `zn_install::held` read (the server's lists).

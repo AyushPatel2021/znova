@@ -1003,3 +1003,40 @@ fn north() -> Value {
     json!({"name": "north", "model": "demo:item", "ops": {"read": true},
            "filter": ["region", "=", "north"]})
 }
+
+/// A release recorded without its steps is planned again with the path indexes it recorded: one
+/// this planner wants and the release lacks is not created, one the release dropped is dropped
+/// though it is wanted now, and one it kept stays though nothing wants it (#985).
+#[test]
+fn a_plan_made_again_changes_only_the_path_indexes_the_release_recorded() {
+    let again = |installed: &[&str], recorded: &[&str]| {
+        let (installed, recorded) = (held(installed), held(recorded));
+        let (_, catalog) = plan(&full(), &full(), Some(&installed));
+        let plan = zn_schema::plan(&zn_schema::PlanInput {
+            installed: &full(),
+            catalog: &catalog,
+            target: &full(),
+            retired: &Retired::default(),
+            app_role: &common::app_role(),
+            path_indexes: Some(&installed),
+            path_indexes_recorded: Some(&recorded),
+            older_files: false,
+            numbered_held: true,
+            ids: zn_schema::Ids::Held,
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(paths_after(&plan, &installed), recorded);
+        plan.steps
+            .iter()
+            .map(|s| (s.phase, s.reason.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(again(&[], &[]), [], "six wanted, none recorded");
+    assert_eq!(again(&FULL, &FULL), []);
+    let made = again(&["quoted_on"], &["quoted_on", "region"]);
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert_eq!(made[0].0, Phase::Expand);
+    let gone = (Phase::Contract, "no declared path needs it".to_owned());
+    assert_eq!(again(&["quoted_on", "region"], &["region"]), [gone]);
+    assert_eq!(again(&["ordered_at"], &["ordered_at"]), [], "kept");
+}
