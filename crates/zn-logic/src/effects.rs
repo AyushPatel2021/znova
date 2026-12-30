@@ -481,7 +481,10 @@ impl<'a> Effects<'a> {
 
     /// The recompute rounds of a settle over the groups of `only`: each round runs what is due of
     /// them, and what their writes make due of them is the next round; every other group stays
-    /// due. `refitting` says what a recompute writing a currency does with the amounts it leaves.
+    /// due. A group writing an amount waits for a later round while a group its currency depends on
+    /// is due in this one ([`Plan::currency_first`]), so the amount is fitted to the currency the
+    /// ops leave, never to one about to change. `refitting` says what a recompute writing a
+    /// currency does with the amounts it leaves.
     async fn settle_rounds(
         &mut self,
         only: Only<'_>,
@@ -506,6 +509,12 @@ impl<'a> Effects<'a> {
                         .map_or("", String::as_str),
                     "stored computes keep changing each other",
                 ));
+            }
+            for key in waiting(&self.round, |(m, g)| self.plan.currency_first(m, g)) {
+                if let Some(ids) = self.round.remove(&key) {
+                    // Taken out of the dues for this round, so nothing is under its key.
+                    self.dues.computes.insert(key, ids);
+                }
             }
             // One round: everything due now, each model's groups in dependency order; what they
             // change is due in the next round.
@@ -1881,6 +1890,24 @@ impl Meaning {
     }
 }
 
+/// The groups of `round` that wait for a later one: those with a group of `first` (what may still
+/// change the currency of an amount they write) in this round. None when every group would wait (a
+/// currency computed from an amount in it): then all of them run.
+fn waiting<'p, O: Ord + Copy + 'p>(
+    round: &BTreeMap<(O, usize), BTreeSet<i64>>,
+    first: impl Fn((O, usize)) -> Option<&'p BTreeSet<(O, usize)>>,
+) -> Vec<(O, usize)> {
+    let held: Vec<(O, usize)> = round
+        .keys()
+        .filter(|&&key| first(key).is_some_and(|f| f.iter().any(|k| round.contains_key(k))))
+        .copied()
+        .collect();
+    if held.len() == round.len() {
+        return Vec::new();
+    }
+    held
+}
+
 /// Whether `change` of rows of the model `watch` watches makes its owner rows due.
 fn applies(watch: &Watch, change: &Change) -> bool {
     match change {
@@ -1934,7 +1961,8 @@ impl Effects<'_> {
 
     /// Runs the due recomputes of `only` in the middle of a write, until none of them is due, so
     /// what they store is what the ops so far leave. `only` must hold every group feeding one of
-    /// its own ([`Plan::upstream`]), or a value is settled on an input that is not. Everything
+    /// its own and those the currency of an amount they write waits for ([`Plan::settling`]), or a
+    /// value is settled on an input, or an amount fitted to a currency, that is not. Everything
     /// else waits for [`Effects::settle`]: the other groups, those these writes make due, every
     /// logic constraint, and every money re-fit, since a later op may still write an amount that
     /// fits. Pages, halving and limits are those of a settle.
@@ -2079,6 +2107,26 @@ mod tests {
         assert!(!effects.due_any(Only::Every));
         tx.commit().await?;
         Ok(())
+    }
+
+    #[test]
+    fn an_amount_waits_while_its_currency_may_change_in_the_round() {
+        // Group 0 writes an amount whose currency group 1 computes, from what group (2, 0) writes.
+        let first = BTreeSet::from([(1, 1), (2, 0)]);
+        let waits = |due: &[(i32, usize)]| {
+            let round = due.iter().map(|&k| (k, BTreeSet::from([7]))).collect();
+            waiting(&round, |key| (key == (1, 0)).then_some(&first))
+        };
+        assert_eq!(waits(&[(1, 0)]), [], "nothing before it is due");
+        assert_eq!(waits(&[(1, 0), (3, 0)]), [], "another group is no reason");
+        assert_eq!(waits(&[(1, 0), (1, 1)]), [(1, 0)], "its currency");
+        assert_eq!(waits(&[(1, 0), (2, 0)]), [(1, 0)], "what feeds it");
+        assert_eq!(waits(&[(1, 1), (2, 0)]), [], "the currency itself");
+        assert_eq!(waits(&[]), []);
+        // Two groups each waiting for the other run together, or none ever would.
+        let each = [BTreeSet::from([(1, 1)]), BTreeSet::from([(1, 0)])];
+        let round = BTreeMap::from([((1, 0), BTreeSet::new()), ((1, 1), BTreeSet::new())]);
+        assert_eq!(waiting(&round, |(_, g)| each.get(g)), []);
     }
 
     #[test]

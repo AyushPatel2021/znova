@@ -4013,8 +4013,9 @@ only wake a worker sooner.
       paths join (`ops::Reads`, linear in the condition), name the compute groups writing them
       (`Plan::stored_columns`, table to column to group). A value can be stale before its own group is due
       (what feeds it is due and not yet recomputed), so the settle takes those groups and every group
-      feeding one of them (`Plan::upstream`). No group outside that set feeds one inside it, so it settles
-      alone; every other group stays due for the end. A column whose table cannot be placed settles every
+      feeding one of them (`Plan::upstream`), and, once one of those is due, the groups the currency of an
+      amount they write waits for (`Plan::settling`, "A currency runs before the amounts in it" below). No group outside that set feeds one
+      inside it, so it settles alone; every other group stays due for the end. A column whose table cannot be placed settles every
       due group.
     - *Where.* Before the checks of the records the set wrote (`check_before_delete`, over their scopes
       and the delete's), before a run of deletes locks its rows (`delete_run`), and at the top of
@@ -4027,6 +4028,16 @@ only wake a worker sooner.
       of 2.00 together would judge both at 4.00. When the rows a delete removes, cascades to or empties
       set off a watch of the settled groups (`delete_sets_off`, from the plan alone, nothing sent), each
       delete is judged after the one before it.
+    - *A currency runs before the amounts in it.* A formula into money need not name its currency in its
+      `depends` (`ZN-E473` asks it of logic functions only), so `Plan::upstream` can miss the currency an amount
+      is fitted to, and a recompute wrote the new amount against a currency an earlier op had already changed:
+      a false `ZN-H870`. `Plan::currency_first`, built with the plan, names for a group writing an amount in a
+      computed currency the group computing that currency and every group feeding it. A settle before a delete
+      takes them in, and in every settle such a group waits for a later round while one of them is due in this
+      one (`waiting` in `effects.rs`), also at the end of a set, where the same refusal came when the amount was
+      declared before its currency or the currency was two computes away. If every due group would wait (a
+      currency computed from an amount in it), all of them run. No statement more: a group that waits runs once,
+      later. A due currency alone is no reason to settle, since it changes no value the rule reads.
     - *Money waits for the end.* A settle before the last op that writes a currency re-fits no amount it
       leaves out, plain or computed (`zn_engine::money::fits_deferring_every`): a later op may still write
       one that fits, and a fit at once would refuse a set that ends right. The last settle re-fits what is
@@ -4078,10 +4089,12 @@ only wake a worker sooner.
       replicas (a primary write).
     - Tests: `actions.rs` (two computes away, a related path, a run changing its own value, a written
       record judged before the run's first delete, an action's `when`, the statement counts), `money.rs`
-      (amounts waiting for the end, amounts and a total that must fit at the delete), `cascade.rs` (`ZN-H444`,
+      (amounts waiting for the end, amounts and a total that must fit at the delete, an amount after the
+      currency it is fitted to), `cascade.rs` (`ZN-H444`,
       `ZN-H446`, the deadline and the round limit before a delete), `limits.rs` (a schedule failing after such
       a settle reports its halved pages), unit tests of
-      `Reads`, `delete_sets_off`, `Dues::take_computes`, `fits_deferring_every` and the column map.
+      `Reads`, `delete_sets_off`, `Dues::take_computes`, `fits_deferring_every`, `currency_first`, `settling`,
+      `waiting` and the column map.
 - **Bulk jobs** (#833 part 3b step 5a, 2026-12-28, lead under autopilot, D2 and D7 of the step's design;
   `zn_jobs::BulkHandler`, `crates/zn-jobs/src/bulk.rs`). A job too big for one transaction (the delete job's walk,
   its check pass and its pages) keeps one queue row for its whole life and commits page by page inside one lease.
@@ -23790,7 +23803,8 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   it (`sum(lines.amount)`, `fee + fee`) waits when the same write may still recompute it (`Effects::may_recompute`:
   its group due for the row, a group whose change reaches it due for any row, or a later op of the write set
   setting off a watch of those groups; the plan alone, no statement, through `Plan::upstream`, linear in what it
-  reaches, #929; a group due later in the settle's current round counts too, #940), and is otherwise re-fitted in
+  reaches, #929; a group due later in the settle's current round counts too, #940; a recomputed amount itself
+  runs after its currency, 2.3 "A currency runs before the amounts in it"), and is otherwise re-fitted in
   the statement on its final value, answering `ZN-H870` when it does not fit, never kept mixed. The writer hands
   what waits to the settle after its statement succeeded (`Effects::refit_update`). The settle's own write of a
   group computing a currency defers the same way, what is

@@ -2706,8 +2706,9 @@ impl Writer<'_> {
 impl Writer<'_> {
     /// Settles what the conditions `conds`, each on the rows of its model, read of the stored
     /// computes, so what they judge next is what the ops so far leave: the due groups among those
-    /// writing a column they read and every group feeding one ([`zn_logic::plan::Plan::upstream`]);
-    /// every due group when a column cannot be placed. Everything else waits for
+    /// writing a column they read, every group feeding one and what the currency of an amount they
+    /// write waits for ([`zn_logic::plan::Plan::settling`]); every due group when a column cannot
+    /// be placed. Everything else waits for
     /// [`Writer::settle`]. Sends nothing when none of them is due, and does not even walk `conds`
     /// when nothing at all is. Never inside a run's mark.
     ///
@@ -2744,16 +2745,18 @@ impl Writer<'_> {
         let only = if read.unknown {
             Only::Every
         } else {
-            groups = read
+            // A due currency alone changes no value they read, so it is no reason to settle.
+            let fed: BTreeSet<(ModelRef, usize)> = read
                 .groups
                 .iter()
                 .flat_map(|&(m, g)| plan.upstream(m, g).reached)
                 .collect();
+            if !self.effects.due_any(Only::Groups(&fed)) {
+                return Ok(());
+            }
+            groups = plan.settling(read.groups.iter().copied());
             Only::Groups(&groups)
         };
-        if !self.effects.due_any(only) {
-            return Ok(());
-        }
         self.effects.settle_upstream(only).await.map_err(fault)?;
         self.state.run_meter().settled(read.unknown);
         Ok(())

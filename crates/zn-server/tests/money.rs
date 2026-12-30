@@ -1384,3 +1384,158 @@ fn a_total_between_two_lines_must_fit_its_currency_at_a_delete_reading_it() -> R
         Ok(())
     })?
 }
+
+/// [`LINE`] with lines deletable only by their computed `copy`, whose depends miss its currency.
+const COPIED: Patch<'static> = &|sales| {
+    LINE(sales)?;
+    sales["rules"]
+        .as_array_mut()
+        .ok_or("no rules")?
+        .push(json!({
+            "name": "small_copy", "model": "sales:order_line",
+            "filter": ["copy", "<", "100"], "ops": { "delete": true },
+        }));
+    Ok(())
+};
+
+/// An amount whose depends miss its computed currency is fitted to the currency the ops so far
+/// leave: a line in a currency without decimals moves to one with two and takes a price of 10.50,
+/// which fits, whether or not a delete whose rule reads the amount settles it in between.
+#[test]
+fn an_amount_is_fitted_to_the_currency_the_ops_before_a_delete_leave() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(1_000, COPIED).await?;
+        s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'JPY', 0)")
+            .await?;
+        let jpy = currency_id(&s, "JPY").await?;
+        for (n, price_first) in [(1, None), (2, Some(false)), (3, Some(true))] {
+            let two = order(&format!("C{n}"), RICH, &[("Pens", "2", "17")]);
+            let id = s.create(ACME, ALICE, "sales:order", &two).await?;
+            let ((status, body), _) = patch_counted(&s, id, json!({"currency": jpy})).await?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (line, before) = the_line(&s, id).await?;
+            assert_eq!(before["copy"], json!("17"), "{before}");
+            let other = one_order(&s, &format!("K{n}"), "1").await?;
+            let gone = the_line(&s, other).await?.0;
+            let mut ops = vec![
+                json!({"op": "update", "model": "sales:order", "id": id.to_string(),
+                       "values": {"currency": CURRENCY}}),
+                json!({"op": "update", "model": "sales:order_line", "id": line.to_string(),
+                       "values": {"price": "10.5"}}),
+            ];
+            if price_first == Some(true) {
+                ops.reverse();
+            }
+            if price_first.is_some() {
+                ops.push(json!({"op": "delete", "model": "sales:order_line",
+                                "id": gone.to_string()}));
+            }
+            let (status, body) = run_ops(&s, id, &json!(ops)).await?;
+            assert_eq!(status, StatusCode::OK, "{n}: {body}");
+            let (_, after) = the_line(&s, id).await?;
+            assert_eq!(
+                (&after["currency"], &after["copy"]),
+                (&json!(CURRENCY), &json!("10.50")),
+                "{n}: {after}"
+            );
+        }
+        Ok(())
+    })?
+}
+
+/// [`LINE`] with its `copy` declared before the line currency.
+const COPY_FIRST: Patch<'static> = &|sales| {
+    LINE(sales)?;
+    let fields = sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order_line"))
+        .and_then(|m| m["fields"].as_array_mut())
+        .ok_or("no fields of sales:order_line")?;
+    let copy = fields
+        .iter()
+        .position(|f| f["name"] == "copy")
+        .ok_or("no copy")?;
+    let copy = fields.remove(copy);
+    fields.insert(0, copy);
+    Ok(())
+};
+
+/// [`LINE`] with the line currency two computes away: the order's `billed` (`billedCurrency`, its
+/// currency), then the line's (`lineBilled`).
+const BILLED: Patch<'static> = &|sales| {
+    LINE(sales)?;
+    let model = |id: &'static str| move |m: &&mut Json| m["id"] == id;
+    let models = sales["models"].as_array_mut().ok_or("no models")?;
+    models
+        .iter_mut()
+        .find(model("sales:order"))
+        .and_then(|m| m["fields"].as_array_mut())
+        .ok_or("no fields of sales:order")?
+        .push(json!({
+            "name": "billed", "stable_id": 94, "label": "Billed in", "help": "The order's currency",
+            "type": { "kind": "ref", "target": "base:currency" }, "readonly": true,
+            "compute": { "function": "billedCurrency", "depends": ["currency"], "store": true },
+        }));
+    let currency = models
+        .iter_mut()
+        .find(model("sales:order_line"))
+        .and_then(|m| m["fields"].as_array_mut())
+        .and_then(|f| f.iter_mut().find(|f| f["name"] == "currency"))
+        .ok_or("no line currency")?;
+    currency["compute"] =
+        json!({ "function": "lineBilled", "depends": ["order.billed"], "store": true });
+    let exports = sales["logic"]["exports"]
+        .as_array_mut()
+        .ok_or("no exports")?;
+    exports.extend([json!("billedCurrency"), json!("lineBilled")]);
+    exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    Ok(())
+};
+
+/// The same at the end of a set, with no delete in it: the amount waits for its currency whether
+/// its group comes first or the currency is due only once another compute has run, and one that
+/// does not fit the new currency is refused as ever.
+#[test]
+fn an_amount_recomputes_after_the_currency_it_is_fitted_to() -> Result {
+    for patch in [COPY_FIRST, BILLED] {
+        zn_sql::block_on(async {
+            let s = shop_patched(1_000, patch).await?;
+            s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'JPY', 0)")
+                .await?;
+            let jpy = currency_id(&s, "JPY").await?;
+            let two = order("E1", RICH, &[("Pens", "2", "17")]);
+            let id = s.create(ACME, ALICE, "sales:order", &two).await?;
+            let line = the_line(&s, id).await?.0;
+            let set = |currency: i64, price: &str| {
+                json!([
+                    {"op": "update", "model": "sales:order", "id": id.to_string(),
+                     "values": {"currency": currency}},
+                    {"op": "update", "model": "sales:order_line", "id": line.to_string(),
+                     "values": {"price": price}},
+                ])
+            };
+            for (currency, price, copy) in [
+                (jpy, "18", Some("18")),
+                (CURRENCY, "10.5", Some("10.50")),
+                (jpy, "12.5", None),
+            ] {
+                let (status, body) = run_ops(&s, id, &set(currency, price)).await?;
+                let (_, after) = the_line(&s, id).await?;
+                if let Some(copy) = copy {
+                    assert_eq!(status, StatusCode::OK, "{price}: {body}");
+                    assert_eq!(
+                        (&after["currency"], &after["copy"]),
+                        (&json!(currency), &json!(copy)),
+                        "{price}"
+                    );
+                } else {
+                    assert!(body.to_string().contains("copy"), "{price}: {body}");
+                    assert_eq!(err(&(status, body)).1, "ZN-H870", "{price}");
+                    assert_eq!(after["copy"], json!("10.50"), "{price}: {after}");
+                }
+            }
+            Result::Ok(())
+        })??;
+    }
+    Ok(())
+}

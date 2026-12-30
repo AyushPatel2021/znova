@@ -813,3 +813,106 @@ fn the_bench_probes_walk_without_growing_a_list() {
         );
     }
 }
+
+/// The examples with a line `currency` computed from its order's stored `billed`, itself computed
+/// from the order's currency, and `fee`, a line formula in it whose depends name only the price,
+/// declared before that currency.
+fn with_a_computed_currency() -> Registry {
+    let read = |t: &str| -> serde_json::Value {
+        serde_json::from_str(t).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let mut sales = read(include_str!(
+        "../../../../spec/examples/sales/dist/manifest.json"
+    ));
+    let mut add = |model: &str, field: serde_json::Value| {
+        sales["models"]
+            .as_array_mut()
+            .and_then(|m| m.iter_mut().find(|m| m["id"] == model))
+            .and_then(|m| m["fields"].as_array_mut())
+            .unwrap_or_else(|| panic!("no {model}"))
+            .insert(0, field);
+    };
+    let currency = |name: &str, id: u32, depends: &str| {
+        serde_json::json!({
+            "name": name, "stable_id": id, "label": name, "help": name, "readonly": true,
+            "required": true,
+            "type": { "kind": "ref", "target": "base:currency" },
+            "compute": { "function": name, "depends": [depends], "store": true },
+        })
+    };
+    add("sales:order", currency("billed", 90, "currency"));
+    add("sales:order_line", currency("currency", 91, "order.billed"));
+    add(
+        "sales:order_line",
+        serde_json::json!({
+            "name": "fee", "stable_id": 92, "label": "Fee", "help": "Fee", "readonly": true,
+            "type": { "kind": "money", "currency": "currency" },
+            "compute": {
+                "function": "fee", "depends": ["price"], "store": true,
+                "formula": { "op": "round", "args": [{ "field": "price" }], "scale": 2 },
+            },
+        }),
+    );
+    if let Some(exports) = sales["logic"]["exports"].as_array_mut() {
+        exports.extend(["billed", "currency", "fee"].map(serde_json::Value::from));
+        exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    }
+    let manifests: Vec<Manifest> = [
+        read(include_str!(
+            "../../../../spec/examples/base/dist/manifest.json"
+        )),
+        read(include_str!(
+            "../../../../spec/examples/contacts/dist/manifest.json"
+        )),
+        sales,
+    ]
+    .into_iter()
+    .map(|m| serde_json::from_value(m).unwrap_or_else(|e| panic!("{e}")))
+    .collect();
+    Registry::load(&manifests, &Catalog::default()).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+#[test]
+fn an_amount_in_a_computed_currency_names_what_runs_before_it() {
+    let reg = with_a_computed_currency();
+    let plan = Plan::new(&reg);
+    let at = |model: &str, field: &str| {
+        let m = handle(&reg, model);
+        let g = plan
+            .computes(m)
+            .iter()
+            .position(|g| g.fields.iter().any(|f| f == field));
+        (m, g.unwrap_or_else(|| panic!("no group of {field}")))
+    };
+    let (fee, currency) = (
+        at("sales:order_line", "fee"),
+        at("sales:order_line", "currency"),
+    );
+    let billed = at("sales:order", "billed");
+    assert!(fee.1 < currency.1, "the declaration order alone is wrong");
+    // Its own depends miss the currency; the plan names it and what feeds it.
+    assert_eq!(plan.upstream(fee.0, fee.1).reached, BTreeSet::from([fee]));
+    let first = BTreeSet::from([currency, billed]);
+    assert_eq!(plan.currency_first(fee.0, fee.1), Some(&first));
+    assert_eq!(
+        plan.settling([fee]),
+        BTreeSet::from([fee, currency, billed])
+    );
+    // No other group writes an amount in a computed currency, and settling one is its upstream.
+    let total = at("sales:order", "total");
+    for (m, g) in [currency, billed, total] {
+        assert_eq!(plan.currency_first(m, g), None);
+        assert_eq!(plan.settling([(m, g)]), plan.upstream(m, g).reached);
+    }
+    assert_eq!(
+        plan.settling([total, fee]),
+        &plan.settling([total]) | &plan.settling([fee])
+    );
+    assert!(plan.settling([]).is_empty());
+}
+
+#[test]
+fn no_example_amount_waits_for_a_plain_currency() {
+    let plan = Plan::new(&registry());
+    assert!(plan.currency_first.is_empty());
+}

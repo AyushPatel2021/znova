@@ -91,6 +91,8 @@ pub struct Plan {
     watchers: HashMap<(ModelRef, Target), Vec<Watcher>, FixedSeed>,
     /// Every `ref` and `ref_many` field pointing at each model ([`Plan::referring`]).
     referring: HashMap<ModelRef, Vec<FieldAt>, FixedSeed>,
+    /// Per group writing an amount in a computed currency: what runs first ([`Plan::currency_first`]).
+    currency_first: HashMap<(ModelRef, usize), BTreeSet<(ModelRef, usize)>, FixedSeed>,
 }
 
 /// The hasher of the plan's maps: std's `SipHash` with its fixed keys (`DefaultHasher::new`), so
@@ -208,6 +210,7 @@ impl Plan {
             plan.add_referring(model);
         }
         plan.index_watchers(registry);
+        plan.index_currencies(registry);
         plan
     }
 
@@ -701,6 +704,86 @@ impl Plan {
                     .push((model.handle(), i));
             }
         }
+    }
+}
+
+// ── The currency of a computed amount | docs/decisions.md 2.3 "Writes in runs" ──
+
+impl Plan {
+    /// The groups that may still change the currency group `group` of `model` fits an amount to:
+    /// the group computing that currency and every group feeding it, without `group` itself. A
+    /// settle runs them first. The amount's `depends` need not name its currency (`ZN-E473` asks it
+    /// of logic functions, not of formulas), so [`Plan::upstream`] may miss them. `None` for a
+    /// group writing no amount in a currency another group computes, nearly every one.
+    #[must_use]
+    pub fn currency_first(
+        &self,
+        model: ModelRef,
+        group: usize,
+    ) -> Option<&BTreeSet<(ModelRef, usize)>> {
+        self.currency_first.get(&(model, group))
+    }
+
+    /// What settles `groups` alone: those groups, every group feeding one of them
+    /// ([`Plan::upstream`]), and for each amount among what they write the groups its currency
+    /// waits for ([`Plan::currency_first`]). In the size of what it answers.
+    #[must_use]
+    pub fn settling(
+        &self,
+        groups: impl IntoIterator<Item = (ModelRef, usize)>,
+    ) -> BTreeSet<(ModelRef, usize)> {
+        let mut all = BTreeSet::new();
+        let mut todo: Vec<(ModelRef, usize)> = groups.into_iter().collect();
+        while let Some((model, group)) = todo.pop() {
+            // Reached before: what feeds it was reached with it.
+            if all.contains(&(model, group)) {
+                continue;
+            }
+            for (m, g) in self.upstream(model, group).reached {
+                if all.insert((m, g)) {
+                    todo.extend(self.currency_first(m, g).into_iter().flatten());
+                }
+            }
+        }
+        all
+    }
+
+    /// Builds [`Plan::currency_first`] from the indexed watches. Linear in the computed fields: a
+    /// currency's group is searched only where a currency is a stored compute.
+    fn index_currencies(&mut self, registry: &Registry) {
+        let mut found = HashMap::default();
+        for model in registry.models() {
+            let at = model.handle();
+            let groups = self.computes(at);
+            for (i, group) in groups.iter().enumerate() {
+                let mut first = BTreeSet::new();
+                for name in &group.fields {
+                    let Some(FieldKind::Money { currency }) = model.field(name).map(|f| &f.kind)
+                    else {
+                        continue;
+                    };
+                    let computed = model
+                        .field(currency)
+                        .and_then(|f| f.compute.as_ref())
+                        .is_some_and(|c| c.store);
+                    if !computed {
+                        continue;
+                    }
+                    let writer = groups
+                        .iter()
+                        .position(|g| g.fields.iter().any(|f| f == currency));
+                    // Its own group writes both in one statement.
+                    if let Some(c) = writer.filter(|&c| c != i) {
+                        first.extend(self.upstream(at, c).reached);
+                    }
+                }
+                first.remove(&(at, i));
+                if !first.is_empty() {
+                    found.insert((at, i), first);
+                }
+            }
+        }
+        self.currency_first = found;
     }
 }
 

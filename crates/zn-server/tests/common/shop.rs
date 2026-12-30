@@ -50,6 +50,9 @@
 //!   line computes `lineCurrency` (its order's currency), `lineFlat` (10.5 when its description is
 //!   `cents`, else 17) and `sales$order_line$compute$copy` (its price rounded to two digits), for
 //!   the money tests that add those fields (`tests/money.rs`, #937, #940).
+//! - `billedCurrency` (an order's `billed`, its currency) and `lineBilled` (a line's currency, its
+//!   order's `billed`): a currency two computes away, for the money test that adds those fields
+//!   (`tests/money.rs`).
 //! - `lineRate` (a line's currency and rate, its order's currency and 2 when its order's terms are
 //!   `double`, else 1) and `sales$order_line$compute$fee` (price times rate to two digits), for the
 //!   money test that adds those fields (`tests/money.rs`, #940).
@@ -241,6 +244,14 @@ export function flatFee(batch) {
 const __lineCurrencyS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"currency\":{\"k\":\"ref\"}}}}");
 export function lineCurrency(batch) {
   return __znRecords.compute((r) => r.order === null ? null : r.order.currency, "currency", { k: "ref" }, __lineCurrencyS, batch);
+}
+const __billedS = __znRecords.frozenJson("{\"currency\":{\"k\":\"ref\"}}");
+export function billedCurrency(batch) {
+  return __znRecords.compute((r) => r.currency, "billed", { k: "ref" }, __billedS, batch);
+}
+const __lineBilledS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"billed\":{\"k\":\"ref\"}}}}");
+export function lineBilled(batch) {
+  return __znRecords.compute((r) => r.order === null ? null : r.order.billed, "currency", { k: "ref" }, __lineBilledS, batch);
 }
 const __lineFlatS = __znRecords.frozenJson("{\"currency\":{\"k\":\"ref\"},\"description\":{\"k\":\"text\"}}");
 export function lineFlat(batch) {
