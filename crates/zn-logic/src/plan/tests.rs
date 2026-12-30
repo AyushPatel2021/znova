@@ -939,15 +939,26 @@ fn an_amount_and_a_currency_it_feeds_share_a_rank() {
 /// other, on every registry of these tests.
 #[test]
 fn every_group_ranks_after_what_comes_before_it() {
-    for (what, reg) in every_registry() {
+    let with_currencies = [
+        (
+            "a computed currency",
+            with_a_computed_currency(&["order.billed"]),
+        ),
+        (
+            "a loop through a currency",
+            with_a_computed_currency(&["order.billed", "fee"]),
+        ),
+    ];
+    for (what, reg) in every_registry().into_iter().chain(with_currencies) {
         let plan = Plan::new(&reg);
         for model in reg.models() {
             let m = model.handle();
             for g in 0..plan.computes(m).len() {
-                let mut after_all = 0;
+                let (mut after_all, mut in_loop) = (0, false);
                 for (bm, bg) in plan.before(m, g) {
                     let loops = plan.settling([(bm, bg)]).contains(&(m, g));
                     let (before, own) = (plan.rank(bm, bg), plan.rank(m, g));
+                    in_loop |= loops;
                     if loops {
                         assert_eq!(before, own, "{what}: {} {g}", model.id);
                     } else {
@@ -955,7 +966,7 @@ fn every_group_ranks_after_what_comes_before_it() {
                         after_all = after_all.max(before + 1);
                     }
                 }
-                if !plan.upstream(m, g).feeds_itself {
+                if !in_loop {
                     assert_eq!(plan.rank(m, g), after_all, "{what}: the longest way");
                 }
             }

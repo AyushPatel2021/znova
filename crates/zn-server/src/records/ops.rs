@@ -740,8 +740,7 @@ pub struct RunStat {
     /// Runs whose locking read missed a row that is gone or no longer matches, or whose write met
     /// one no longer matching.
     pub mismatched: u64,
-    /// Runs with a value naming a record the caller cannot read, or deleting one while a stored
-    /// value their rule reads is due.
+    /// Runs with a value naming a record the caller cannot read.
     pub unreadable: u64,
     /// Ops of runs a static reason sent op by op (decisions 2.3 "Writes in runs").
     pub static_ops: u64,
@@ -943,6 +942,12 @@ impl Reads {
         }
         self.related.extend(found.related);
         self.unknown |= found.unknown;
+    }
+
+    /// Reads the judged rows' own values as a related row's: for whatever row they are due.
+    pub fn any_row(&mut self) {
+        self.related
+            .extend(std::mem::take(&mut self.own).into_keys());
     }
 
     fn col(&mut self, col: &Col, aliases: &[(&str, &Ident)], stored: &StoredColumns) {
@@ -1272,6 +1277,19 @@ mod tests {
             [a, b, ..] => ((a.handle(), 0), (b.handle(), 1)),
             _ => panic!("two models"),
         }
+    }
+
+    #[test]
+    fn reads_for_any_row_keep_every_group_and_no_id() {
+        let (a, b) = groups();
+        let mut read = Reads {
+            own: BTreeMap::from([(a, vec![1, 2])]),
+            related: BTreeSet::from([b]),
+            unknown: true,
+        };
+        read.any_row();
+        assert!(read.own.is_empty() && read.unknown);
+        assert_eq!(read.related, BTreeSet::from([a, b]));
     }
 
     #[test]

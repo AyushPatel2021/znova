@@ -4032,12 +4032,17 @@ only wake a worker sooner.
       row's own values is never refused by what is due of other rows only, and pays one statement for it (the
       next point).
     - *An unreadable record answers like a missing one* (rule 19; `Writer::settle_delete`). Whether the deleted
-      row's own value is due depends on that row, so the settle, its statements and its failures would tell a
-      hidden record from a missing one. While a stored value the rule reads of the row itself, or one feeding
-      it, is due for any row, one statement first asks which of the ids the caller reads. An id it does not read
-      answers as missing, with nothing of the rule settled; a run holding one goes op by op (`unreadable`). A
-      read rule that itself reads a due stored value is settled before that statement, whatever the ids. The
-      records the set itself wrote are not asked for in `check_before_delete`: the caller reached them already.
+      row's own value is due depends on that row, so a settle for it alone, its statements and its failures
+      would tell a hidden record from a missing one. While a stored value the rule reads of the row itself, or
+      one feeding it, is due for any row, one statement first asks which of the ids the caller reads. When it
+      reads them all, the settle is for those ids. When it does not read one, or has no read right on the model
+      at all, those values are settled as a related row's are, for whatever row they are due, and the delete rule
+      judges as always. A hidden id and a missing one then send the same statements, settle the same groups and
+      fail the same way, and a record the caller may delete without reading it (a delete scope holds the delete
+      rules only) stays deletable; answering such an id as missing at once refused deletes that work alone. A run
+      holding one is settled the same way, then locked and judged as any run. A read rule that itself reads a due
+      stored value is settled before that statement, whatever the ids. The records the set itself wrote are not
+      asked for in `check_before_delete`: the caller reached them already.
     - *Where.* Before the checks of the records the set wrote (`check_before_delete`, over their scopes
       and the delete's), before a run of deletes locks its rows (`delete_run`), and at the top of
       `Writer::delete`: a single delete, a run going op by op, an action, a schedule. A later path that
@@ -4130,14 +4135,14 @@ only wake a worker sooner.
     - Tests: `actions.rs` (two computes away, a related path, a run changing its own value, a written
       record judged before the run's first delete, an action's `when`, an unreadable record and a missing one
       alike after a settle, the statement counts), `money.rs` (amounts waiting for the end, amounts and a total
-      that must fit at the delete, an amount after the currency it is fitted to, what reads it run once after both), `settle_order.rs` (the
-      order each compute is written in, once each, a loop, a chain, which of two failures answers),
-      `cascade.rs` (a run judged on settled values, a hidden record whose value is due and a read rule on a due
-      value answering like a missing record, also when the settle fails, `ZN-H444`, `ZN-H446`, the deadline and the round limit
-      before a delete), `limits.rs` (a schedule failing after such
-      a settle reports its halved pages), unit tests of
-      `Reads`, `delete_sets_off`, `Dues::take_lowest`, `Runs`, `fits_deferring_every`, `Plan::rank`, `levels`,
-      `settling` and the column map.
+      that must fit at the delete, an amount after the currency it is fitted to, what reads it run once after
+      both), `settle_order.rs` (the order each compute is written in, once each, a loop, a chain, which of two
+      failures answers), `cascade.rs` (a run judged on settled values, a hidden record whose value is due and a
+      read rule on a due value answering like a missing record, also when the settle fails, a record the caller
+      may delete and not read, `ZN-H444`, `ZN-H446`, the deadline and the round limit before a delete),
+      `limits.rs` (a schedule failing after such a settle reports its halved pages), unit tests of `Reads`,
+      `delete_sets_off`, `Dues::take_lowest`, `Runs` (long chains one after the other are no
+      loop, tested on this counter alone), `fits_deferring_every`, `Plan::rank`, `levels`, `settling` and the column map.
 - **Bulk jobs** (#833 part 3b step 5a, 2026-12-28, lead under autopilot, D2 and D7 of the step's design;
   `zn_jobs::BulkHandler`, `crates/zn-jobs/src/bulk.rs`). A job too big for one transaction (the delete job's walk,
   its check pass and its pages) keeps one queue row for its whole life and commits page by page inside one lease.

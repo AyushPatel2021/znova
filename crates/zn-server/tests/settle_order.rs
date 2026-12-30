@@ -5,6 +5,8 @@
 //! computed column the settle writes, in order.
 mod common;
 
+use std::fmt::Write as _;
+
 use axum::http::StatusCode;
 use common::shop::{MIA, shop_patched};
 use common::{ACME, Result, Server, err};
@@ -58,10 +60,11 @@ async fn log(s: &Server, columns: &[(&str, &str)]) -> Result {
          BEGIN INSERT INTO settle_log (what, id) VALUES (TG_ARGV[0], NEW.id); RETURN NULL; END $f$;",
     );
     for (table, column) in columns {
-        sql.push_str(&format!(
+        write!(
+            sql,
             "CREATE TRIGGER wrote_{column} AFTER UPDATE OF \"{column}\" ON {table}
              FOR EACH ROW EXECUTE FUNCTION settle_wrote('{column}');"
-        ));
+        )?;
     }
     s.owner(&sql).await
 }

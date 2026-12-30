@@ -95,7 +95,9 @@ pub struct Plan {
     /// Nearly always empty.
     currencies: HashMap<(ModelRef, usize), Vec<usize>, FixedSeed>,
     /// The rank of each of a model's compute groups ([`Plan::rank`]).
-    ranks: HashMap<ModelRef, Vec<usize>, FixedSeed>,
+    ranks: Vec<usize>,
+    /// Where the ranks of a model's groups start in `ranks`; no entry without groups.
+    rank_starts: HashMap<ModelRef, usize, FixedSeed>,
 }
 
 /// The hasher of the plan's maps: std's `SipHash` with its fixed keys (`DefaultHasher::new`), so
@@ -732,9 +734,10 @@ impl Plan {
     /// of a loop share a rank. Groups of one rank that are in no loop together do not feed each other.
     #[must_use]
     pub fn rank(&self, model: ModelRef, group: usize) -> usize {
-        self.ranks
+        self.rank_starts
             .get(&model)
-            .and_then(|ranks| ranks.get(group))
+            .filter(|_| group < self.computes(model).len())
+            .and_then(|start| self.ranks.get(start + group))
             .copied()
             .unwrap_or_default()
     }
@@ -801,14 +804,8 @@ impl Plan {
                 ends.push(before.len());
             }
         }
-        let levels = levels(&ends, &before);
-        self.ranks = starts
-            .into_iter()
-            .map(|(m, start)| {
-                let end = start + self.computes(m).len();
-                (m, levels.get(start..end).unwrap_or_default().to_vec())
-            })
-            .collect();
+        self.ranks = levels(&ends, &before);
+        self.rank_starts = starts;
     }
 }
 

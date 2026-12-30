@@ -522,9 +522,7 @@ impl<'a> Writer<'a> {
         // A record a delete job is deleting is not this delete's (docs/decisions.md 2.2).
         let rows = Cond::And(vec![self.guarded(model, scope, id), free_row(model)?]);
         // Its rules are judged on the stored values the ops so far leave.
-        if !self.settle_delete(model, &rows, &[id]).await? {
-            return Ok(false);
-        }
+        self.settle_delete(model, &rows, &[id]).await?;
         if !self.matches(model, rows.clone(), id).await? {
             return match self.delete_refusal(model, scope, id).await? {
                 Some(refused) => Err(refused),
@@ -1161,8 +1159,6 @@ pub(crate) enum Ran {
     /// no longer matching (its scope or guard reads another table that changed in between).
     Mismatch,
     /// A value names a record the caller cannot read.
-    /// Also a run of deletes naming a record the caller cannot read, asked while a stored value its
-    /// rule reads is due ([`Writer::settle_delete`]).
     Unreadable,
     /// The transaction set its savepoints already ([`zn_sql::db::SAVEPOINTS`]).
     Savepoints,
@@ -1420,9 +1416,7 @@ impl Writer<'_> {
         if self.deletes_change(model, &filter)? {
             return Ok(Ran::Unsettled);
         }
-        if !self.settle_delete(model, &filter, ids).await? {
-            return Ok(Ran::Unreadable);
-        }
+        self.settle_delete(model, &filter, ids).await?;
         if let Err(ran) = self.lock_run(model, &filter, ids, None).await? {
             return Ok(ran);
         }
@@ -2721,12 +2715,14 @@ impl Writer<'_> {
     }
 
     /// Settles what `filter`, the rule a delete of the records `ids` (each once) of `model` is judged
-    /// by, reads of the stored computes ([`Writer::settle_read`]); `false`, with nothing of it settled,
-    /// when the caller cannot read one of them, which then answers as a missing record. Whether a
-    /// value of the deleted row itself is due depends on that row, so the settle, its statements and
-    /// its failures would tell an unreadable record from a missing one (rule 19): while such a value
-    /// is due for any row, one statement asks first which of `ids` the caller reads, on the values
-    /// the ops so far leave, so what the read rule reads is settled before it, whatever the ids.
+    /// by, reads of the stored computes ([`Writer::settle_read`]), so the rule then judges each as
+    /// always. Whether a value of the deleted row itself is due depends on that row, so a settle for
+    /// `ids` alone, its statements and its failures would tell a record the caller cannot read from a
+    /// missing one (rule 19). While such a value is due for any row, one statement asks first
+    /// which of `ids` the caller reads, on the values the ops so far leave: what the read rule reads
+    /// is settled before it, whatever the ids. Unless the caller reads them all, those values are
+    /// settled as a related row's are, for whatever row they are due, so an unreadable record and a
+    /// missing one set off the same, and one the caller may delete without reading it stays deletable.
     ///
     /// # Errors
     /// The caller's access errors; logic failures and database errors, as [`Writer::settle`]
@@ -2736,30 +2732,30 @@ impl Writer<'_> {
         model: &Model,
         filter: &Cond,
         ids: &[i64],
-    ) -> Result<bool, ApiError> {
+    ) -> Result<(), ApiError> {
         if !self.effects.due_any(Only::Every) {
-            return Ok(true);
+            return Ok(());
         }
         let stored = self.state.plan().stored_columns();
         let mut read = Reads::default();
         read.add(filter, &model.table, ids, stored);
         if !read.unknown && read.own.keys().any(|&group| self.due_upstream(group)) {
             let caller = self.caller;
-            let Some(scope) = related_scope(self.state, caller, model.handle(), Operation::Read)?
-            else {
-                return Ok(false);
+            let scope = related_scope(self.state, caller, model.handle(), Operation::Read)?;
+            let readable = if let Some(scope) = scope {
+                let mut rule = Reads::default();
+                rule.add(&scope.rows, &model.table, &[], stored);
+                rule.any_row();
+                self.settle_read(rule).await?;
+                self.among(model, scope.rows, ids).await?.len() == ids.len()
+            } else {
+                false
             };
-            let mut rule = Reads::default();
-            rule.add(&scope.rows, &model.table, &[], stored);
-            rule.related
-                .extend(std::mem::take(&mut rule.own).into_keys());
-            self.settle_read(rule).await?;
-            if self.among(model, scope.rows, ids).await?.len() < ids.len() {
-                return Ok(false);
+            if !readable {
+                read.any_row();
             }
         }
-        self.settle_read(read).await?;
-        Ok(true)
+        self.settle_read(read).await
     }
 
     /// Settles the stored computes `read`. A column of the judged rows themselves counts only while

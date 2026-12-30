@@ -2061,15 +2061,14 @@ fn a_delete_rule_on_a_related_stored_value_settles_it_before_each_delete() -> Re
 }
 
 /// A delete of a line the caller cannot read answers as one of a line that is not there, with the
-/// same statements, also when stored values are settled before it: a value of the row itself is
-/// settled only once the caller is known to read the row, and what is settled for a related path or
-/// for the read rule follows from what is due, never from the record.
+/// same statements, also when stored values are settled before it: unless the caller reads the
+/// row, what is settled follows from what the rules read and what is due, never from the record.
 #[test]
 fn an_unreadable_record_answers_like_a_missing_one_after_a_settle() -> Result {
     zn_sql::block_on(async {
-        for (filter, settles) in [
-            (json!(["order.total", "<", "1000"]), 1),
-            (json!(["amount", "<", "1000"]), 0),
+        for filter in [
+            json!(["order.total", "<", "1000"]),
+            json!(["amount", "<", "1000"]),
         ] {
             let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
                 alice_deletes_patch(sales)?;
@@ -2111,7 +2110,7 @@ fn an_unreadable_record_answers_like_a_missing_one_after_a_settle() -> Result {
                 let (status, mut body) = answer?;
                 assert_eq!(
                     s.state.run_meter().snapshot().settles_named,
-                    before + settles,
+                    before + 1,
                     "{filter}"
                 );
                 // The message names the id the caller sent, nothing else about the record.
