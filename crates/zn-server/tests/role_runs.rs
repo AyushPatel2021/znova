@@ -702,3 +702,23 @@ fn a_page_over_the_lock_cap_writes_two_runs() -> Result {
         Ok(())
     })?
 }
+
+/// A schedule run answers no one: a write set that opens a screen fails `ZN-L631` for good, before
+/// its first op (docs/decisions.md 2.2, #919).
+#[test]
+fn a_run_whose_set_opens_a_screen_fails_for_good() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let id = add(&s, &as_role("sales:open_page", "sales:manager")).await?;
+        assert_eq!(worker.pass(s.acme).await?.outcomes, [(id, Outcome::Buried)]);
+        let (state, error) = job(&s, id).await?;
+        assert_eq!(state, "dead");
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("ZN-H423") && e.contains("ZN-L631")),
+            "{error:?}"
+        );
+        Ok(())
+    })?
+}

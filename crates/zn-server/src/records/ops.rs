@@ -35,6 +35,9 @@ pub struct Applied {
     pub created: Vec<(String, i64)>,
     pub updated: Vec<(String, i64)>,
     pub deleted: Vec<(String, i64)>,
+    /// The screen the answer opens (`open`, [`super::open`]), its label resolved to the id its create
+    /// made; the caller puts it in its answer.
+    pub open: Option<Json>,
 }
 
 impl Applied {
@@ -54,12 +57,15 @@ impl Applied {
 
 /// Which action is writing, for the rules on its ops.
 pub struct Origin<'a> {
-    /// The module whose bundle ran the action (the model's owner).
+    /// The module whose bundle ran the function (the action's or schedule's declaring module, #932).
     pub module: &'a str,
     pub function: &'a str,
     /// The action's model and its declared `writes`; `None` declares nothing (an empty list is refused
     /// by `zn check`, and here it would allow no field, never any).
     pub writes: (&'a str, Option<&'a [String]>),
+    /// The screen the caller answers on, for the set's `open`; `None` refuses any `open`
+    /// (`ZN-L631`, a schedule run).
+    pub screen: Option<super::open::Screen<'a>>,
 }
 
 fn breach(o: &Origin<'_>, op: usize, message: impl Into<String>) -> ApiError {
@@ -97,10 +103,12 @@ pub async fn apply<'s>(
     set: &WriteSet,
     scopes: &mut Vec<Judged<'s>>,
 ) -> Result<Applied, ApiError> {
+    let state = w.state;
+    // Judged before the first op, so a refused `open` writes nothing (docs/decisions.md 2.2).
+    let open = super::open::check(state, w.caller, o, set)?;
     let labels = set.labels();
     let mut made: HashMap<String, i64> = HashMap::new();
     let mut applied = Applied::default();
-    let state = w.state;
     let cap = usize::try_from(w.tx.lock_cap()).unwrap_or(usize::MAX);
     let mut run: Option<Run<'s>> = None;
     let mut pending = ScopeChecks::default();
@@ -173,6 +181,7 @@ pub async fn apply<'s>(
         r.flush(w, checks, &mut applied).await?;
     }
     scopes.extend(pending.into_vec());
+    applied.open = open.map(|o| o.resolve(&made)).transpose()?;
     Ok(applied)
 }
 

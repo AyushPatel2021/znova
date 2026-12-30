@@ -218,7 +218,10 @@ Action targets (#919 PR 1; decisions 4.5, 2.2 "Actions an extension adds"): `ext
 `extensions[].actions`, run by the extending module's bundle, names unique on the model across modules); an action
 declares `targets` (`target` in the SDK), checked against the table `zn_engine::targets::TARGETS` and its SDK mirror
 `packages/sdk/src/targets.ts` (`ZN-E564`, `ZN-E565`, SDK `ZN-M221`, `ZN-M222`), left out `["current"]`, so no dist
-moved. Next: PR 2 (the answer's `open`, `ZN-L630`-`ZN-L633`) and PR 3 (the `action-button` `target`, `ZN-E566`).
+moved. PR 2a, the host: a write set's `open` is checked in the shared write path before its first op
+(`records/open.rs`; `ZN-L630`-`ZN-L632` through `ZN-H423`, a schedule's always refused) and answered with its label
+resolved, no statement added. Next: PR 2b (the SDK's `ctx.open`, `ZN-L633`, the end-to-end test) and PR 3 (the
+`action-button` `target`, `ZN-E566`).
 The server's outbound client (EG1, #943; decisions 7.2 "Shared bounds"): the start builds one `zn_egress::Egress`
 from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; out of range `ZN-H430` with `ZN-G819`,
 root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).

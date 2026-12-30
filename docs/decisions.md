@@ -1905,7 +1905,7 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   that sees both (a bridge such as `sales_invoicing`); the owner cannot see the other model and must not
   depend on it.
 - **Where an action's screen opens** (owner, 2026-12-29; 4.5; the declaration built in #919 PR 1, the
-  answer's `open` in PR 2). An action may declare `targets`, an ordered set of the target names of 4.5
+  host's check of the answer's `open` in PR 2a, the SDK's `ctx.open` in PR 2b). An action may declare `targets`, an ordered set of the target names of 4.5
   (`target` in the SDK: one name or a list), the first its default; left out it is `["current"]`. It bounds
   every screen the action opens: its argument form, when it has `params`, and the screen its answer names.
   The function's result may carry `open: { model?, id? | filter?, view?, target? }` beside `ops` and
@@ -1918,10 +1918,20 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   (`logic.open_unresolved`); the SDK glue refuses a second `ctx.open`, an undeclared target or a record with
   a filter inside the engine with `ZN-L633` (`logic.open_call`). Nothing is written. A filter in `open`
   meets the caller-filter caps at the answer and the read check of rule 9 when the list opens; `open` is
-  stored with a keyed answer like any answer body, inside `ZN_IDEMPOTENCY_ANSWER_BYTES`. A dry run checks it
-  and returns none; a keyed replay returns it. The host never reads the record it names (rule 9). No
-  statement is added. Until PR 2 the write set's reader refuses an `open` key as it refuses every unknown
-  key (`logic.contract`), and the manifest schema's action text names no `open`. Reason: the client must
+  stored with a keyed answer like any answer body, inside `ZN_IDEMPOTENCY_ANSWER_BYTES`. The dry run of the
+  proposal path (7.19), when it is built, checks it and returns none; a keyed replay returns it. The host
+  never reads the record it names (rule 9). No statement is added. Built (lead, 2026-12-30): the check runs
+  in the shared write path before the first op (`records/ops.rs` `apply`, `records/open.rs`), so every
+  caller gets it: an action passes its name and declared targets, a schedule passes none and is refused
+  (`ZN-L631`, for good). The write set's reader takes the shape only: an object of `model`, `view`,
+  `target`, `id` and `filter`, nothing else (`logic.contract`); a malformed id or a filter that is not
+  filter JSON is already `ZN-L632`. `filter` is the plain filter JSON of the record API (a group object or
+  a `[path, op, value]` condition), held to the caller-filter caps (`ZN-F214`, `ZN-F215`) and compiled as
+  the declaring module wrote it (`Compiler::logic_filter_json`), the refusal naming its codes and pointers
+  only, never a value. Any view the model offers (a written one the module sees, or a generated one) may
+  open, of any kind, for a record or a filter: the client picks how it shows it. The answer's `open` holds
+  `model` always (the action's model when the set names none), the id a `{ tmp }` label made, and the other
+  keys as given. Reason: the client must
   never guess where a screen goes, and a declared set lets the answer choose by result without the client
   trusting it beyond what the module wrote at build time.
 
@@ -9803,10 +9813,11 @@ inbound hook), `ZN-L632` `logic.open_unresolved` (an `open` that does not resolv
 
 **8. Build order.** PR 1, alone (#919): `extend()` taking actions (2.2), the table, the manifest key and schema
 (with its SDK copy), `zn check` and the registry, the SDK's `target`, `ZN-E564`, `ZN-E565` and their mirrors
-`ZN-M221`, `ZN-M222`, this text. PR 2: the answer: zn-runtime's `open` shape, zn-server's check
-(`ZN-L630`-`ZN-L632`) for actions and every other write-set caller, dry runs and request keys, the glue's
-`ctx.open` and `ZN-L633`, the action's targets passed to its glue entry, the schema's action text naming `open`, a
-spec example using it. PR 3, beside PR 2: the `action-button` `target` prop, `ZN-E566` and `ZN-M223`. With the
+`ZN-M221`, `ZN-M222`, this text. PR 2, in two halves: 2a, the host: zn-runtime's `open` shape, zn-server's
+check (`ZN-L630`-`ZN-L632`) in the shared write path for actions and every other write-set caller (a schedule
+refused), request keys; 2b, the SDK: the glue's `ctx.open` and `ZN-L633`, the action's targets passed to its glue
+entry, the schema's action text naming `open`, a spec example using it, and the end-to-end test. Dry runs check
+`open` when the proposal path (7.19) is built. PR 3, beside PR 2: the `action-button` `target` prop, `ZN-E566` and `ZN-M223`. With the
 client: part 4. Each later trigger's design adds `targets` with part 2's check.
 
 **Section 12 concepts.** Apply: caching (registry and screen index, nothing per request); SQL transactions (a

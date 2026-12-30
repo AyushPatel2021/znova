@@ -140,7 +140,14 @@ pub(crate) fn fault(e: LogicFault) -> ApiError {
                 | L::TenantBusy
                 | L::Late
                 | L::InputBudget => StatusCode::SERVICE_UNAVAILABLE,
-                L::Contract | L::NotFound | L::Load | L::Input => {
+                // An `open` the call cannot answer is a contract breach too (decisions 2.2, #919).
+                L::Contract
+                | L::NotFound
+                | L::Load
+                | L::Input
+                | L::OpenTarget
+                | L::OpenNoScreen
+                | L::OpenUnresolved => {
                     tracing::error!(module, function, error = %error, "module logic failed");
                     StatusCode::INTERNAL_SERVER_ERROR
                 }

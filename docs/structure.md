@@ -152,7 +152,9 @@ znova/
                                   makes (`caller.rs` `account_admin`, `records/apply.rs`
                                   `account_gate`, decisions 7.9 "Account administration",
                                   `tests/account_admin.rs`); the principal cache told about every
-                                  model a write touched (`tests/principal_cache.rs`);
+                                  model a write touched (`tests/principal_cache.rs`); the screen an
+                                  action's answer opens (`records/open.rs`, judged in `records/ops.rs`
+                                  `apply` before the first op, decisions 2.2; `tests/actions.rs`);
                                   `observe`: a `zn_obs` scope per request, HTTP metrics by route and
                                   class, the request line, `zn-request-id` and `"request"` in error
                                   answers (`tests/observe.rs`; the password route's own lines in

@@ -70,6 +70,9 @@ pub use callers::judge;
 // Appended: each group with its first records (docs/decisions.md 4.2 part 3, #602).
 mod grouped;
 
+// Appended: the screen an action's answer opens (docs/decisions.md 2.2, #919).
+mod open;
+
 use axum::Router;
 use axum::routing::{any, get, post};
 use zn_engine::compile::{Access, Compiler, ROOT_ALIAS, Scope};

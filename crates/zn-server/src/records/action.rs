@@ -48,6 +48,7 @@ use super::args::args;
 use super::callers::{Judged, Written};
 use super::changes;
 use super::key::{self, Keyed, Opened, Route};
+use super::open::Screen;
 use super::ops::{self, Origin};
 use super::values::ids;
 use super::write::rollback;
@@ -333,6 +334,10 @@ async fn execute(
         module,
         function: &action.function,
         writes: (&model.id, action.writes.as_deref()),
+        screen: Some(Screen {
+            action: &action.name,
+            targets: &action.targets,
+        }),
     };
     let applied = ops::apply(w, &origin, &set, &mut checks).await?;
     w.settle(None).await?;
@@ -343,6 +348,9 @@ async fn execute(
     answer["action"] = json!(action.name);
     answer["ai"] = json!(ai_name(action.ai));
     answer["messages"] = json!(set.messages);
+    if let Some(open) = applied.open {
+        answer["open"] = open;
+    }
     Ok(answer)
 }
 

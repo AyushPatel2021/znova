@@ -36,11 +36,22 @@ pub enum LogicCode {
     /// `ZN-L612 logic.input_budget`: the input batch is over [`crate::Limits::input_bytes`]: found
     /// by the host while it read the batch's records, or by the engine before the call.
     InputBudget,
+    /// `ZN-L630 logic.open_target`: an action's answer opens a screen at a target the action does
+    /// not declare (docs/decisions.md 2.2, 4.5); judged by the host before any op applies.
+    OpenTarget,
+    /// `ZN-L631 logic.open_no_screen`: a write set opens a screen from a call that has none (a
+    /// schedule run).
+    OpenNoScreen,
+    /// `ZN-L632 logic.open_unresolved`: an answer's `open` names a model or view the module does not
+    /// see, a view of another model, an undeclared label, an id with a filter, or a filter the engine
+    /// refuses.
+    OpenUnresolved,
 }
 
 impl LogicCode {
-    /// Every code, in numbering order.
-    pub const ALL: [Self; 12] = [
+    /// Every code, in numbering order (the numbers between are other rows of docs/error-codes.md: a
+    /// setting's, or the SDK glue's, raised as `logic.error`).
+    pub const ALL: [Self; 15] = [
         Self::Timeout,
         Self::Memory,
         Self::Error,
@@ -53,6 +64,9 @@ impl LogicCode {
         Self::TenantBusy,
         Self::Late,
         Self::InputBudget,
+        Self::OpenTarget,
+        Self::OpenNoScreen,
+        Self::OpenUnresolved,
     ];
 
     /// The stable `ZN-L6xx` code.
@@ -71,6 +85,9 @@ impl LogicCode {
             Self::TenantBusy => "ZN-L610",
             Self::Late => "ZN-L611",
             Self::InputBudget => "ZN-L612",
+            Self::OpenTarget => "ZN-L630",
+            Self::OpenNoScreen => "ZN-L631",
+            Self::OpenUnresolved => "ZN-L632",
         }
     }
 
@@ -90,6 +107,9 @@ impl LogicCode {
             Self::TenantBusy => "logic.tenant_busy",
             Self::Late => "logic.late",
             Self::InputBudget => "logic.input_budget",
+            Self::OpenTarget => "logic.open_target",
+            Self::OpenNoScreen => "logic.open_no_screen",
+            Self::OpenUnresolved => "logic.open_unresolved",
         }
     }
 }
@@ -269,12 +289,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codes_are_distinct_and_numbered() {
+    fn codes_are_distinct_ascending_and_each_in_its_row() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/error-codes.md");
+        let rows = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
         let mut seen = std::collections::HashSet::new();
-        for (i, code) in LogicCode::ALL.iter().enumerate() {
-            assert_eq!(code.code(), format!("ZN-L6{:02}", i + 1));
+        let mut last = 600;
+        for code in LogicCode::ALL {
+            let number: u32 = code
+                .code()
+                .strip_prefix("ZN-L")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("{}", code.code()));
+            assert!(number > last, "{} after ZN-L{last}", code.code());
+            last = number;
             assert!(code.name().starts_with("logic."));
             assert!(seen.insert(code.name()));
+            // Its row names both the code and the name, and is raised (not reserved).
+            let row = rows
+                .lines()
+                .find(|l| l.starts_with(&format!("| `{}` |", code.code())))
+                .unwrap_or_else(|| panic!("no row of {} in docs/error-codes.md", code.code()));
+            assert!(row.contains(code.name()), "{row}");
+            assert!(!row.to_lowercase().contains("reserved"), "{row}");
         }
     }
 

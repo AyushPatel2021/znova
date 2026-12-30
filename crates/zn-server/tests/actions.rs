@@ -1183,3 +1183,280 @@ fn an_extension_action_writes_read_only_fields_as_its_own_module_sees_them() -> 
         Ok(())
     })?
 }
+
+// ── The screen an action's answer opens | #919 ──
+
+/// The test actions `open_set` (targets `current`, `pane`) and `open_plain` (no targets, so
+/// `current` alone): both answer the write set their `set` argument holds as JSON text (`openSet`).
+fn open_patch(sales: &mut Json) -> Result {
+    let order = sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
+        .ok_or("no sales:order")?;
+    let action = |name: &str| {
+        json!({
+            "name": name, "label": name, "help": "Answers the write set it is given",
+            "function": "openSet", "ai": "never", "records": "none", "roles": ["sales:user"],
+            "params": [
+                { "name": "set", "label": "Set", "help": "The write set as JSON text",
+                  "type": { "kind": "text" }, "required": true, "pii": false },
+            ],
+        })
+    };
+    let mut targeted = action("open_set");
+    targeted["targets"] = json!(["current", "pane"]);
+    order["actions"]
+        .as_array_mut()
+        .ok_or("no actions")?
+        .extend([targeted, action("open_plain")]);
+    Ok(())
+}
+
+async fn open_shop() -> Result<Server> {
+    common::shop::shop_patched(zn_sql::db::LOCK_CAP, &open_patch).await
+}
+
+/// Alice runs action `name` answering the write set `set`.
+async fn open_with(s: &Server, name: &str, set: &Json) -> Result<(StatusCode, Json)> {
+    act(
+        s,
+        ALICE,
+        name,
+        &json!({ "args": { "set": set.to_string() } }),
+    )
+    .await
+}
+
+/// A create of an order Alice may make, declaring `tmp`.
+fn create_op(number: &str, tmp: &str) -> Json {
+    json!({ "op": "create", "model": "sales:order", "tmp": tmp, "values": {
+        "number": number, "customer": RICH.to_string(), "currency": CURRENCY.to_string(),
+    } })
+}
+
+/// The answer's `open` (docs/decisions.md 2.2): the action's model when the set names none, the
+/// keys as given otherwise, a label resolved to the id its create made. A target the action
+/// declares passes (`open_plain`'s `current` by default). The host never reads the record an `open`
+/// names, so one the caller cannot read answers exactly as one it reads (rule 19).
+#[test]
+fn an_action_answer_opens_the_screen_its_set_names() -> Result {
+    zn_sql::block_on(async {
+        let s = open_shop().await?;
+        let cases = [
+            ("open_set", json!({}), json!({ "model": "sales:order" })),
+            (
+                "open_set",
+                json!({ "view": "sales:order_list", "target": "pane",
+                        "filter": ["state", "=", "draft"] }),
+                json!({ "model": "sales:order", "view": "sales:order_list", "target": "pane",
+                        "filter": ["state", "=", "draft"] }),
+            ),
+            (
+                "open_set",
+                json!({ "model": "contacts:contact", "view": "contacts:contact_form",
+                        "filter": { "and": [["name", "=", "Rich"]] } }),
+                json!({ "model": "contacts:contact", "view": "contacts:contact_form",
+                        "filter": { "and": [["name", "=", "Rich"]] } }),
+            ),
+            (
+                "open_plain",
+                json!({ "target": "current", "view": "sales:order_list" }),
+                json!({ "model": "sales:order", "target": "current", "view": "sales:order_list" }),
+            ),
+        ];
+        for (name, open, expected) in cases {
+            let answer = open_with(&s, name, &json!({ "ops": [], "open": open })).await?;
+            assert_eq!(answer.0, StatusCode::OK, "{name} {open}: {}", answer.1);
+            assert_eq!(answer.1["open"], expected, "{name} {open}");
+        }
+        // A set that opens nothing answers no `open`.
+        let answer = open_with(&s, "open_set", &json!({ "ops": [] })).await?;
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+        assert!(answer.1.get("open").is_none(), "{}", answer.1);
+        // A label: the id the create made.
+        let set = json!({ "ops": [create_op("O1", "o")],
+                          "open": { "id": { "tmp": "o" }, "view": "sales:order_form" } });
+        let answer = open_with(&s, "open_set", &set).await?;
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+        let made = &answer.1["created"][0]["id"];
+        assert!(made.is_i64(), "{}", answer.1);
+        assert_eq!(
+            answer.1["open"],
+            json!({ "model": "sales:order", "id": made, "view": "sales:order_form" })
+        );
+        // Order 4's company is not Alice's (contact 4, Hidden) and 999 does not exist: each answers
+        // as the order she just made, the opened screen's own read decides.
+        let hidden = json!({ "ops": [], "open": { "model": "contacts:contact", "id": 4 } });
+        let missing = json!({ "ops": [], "open": { "model": "contacts:contact", "id": "999" } });
+        let readable = json!({ "ops": [], "open": { "model": "contacts:contact", "id": RICH } });
+        for (set, id) in [(hidden, 4), (missing, 999), (readable, RICH)] {
+            let answer = open_with(&s, "open_set", &set).await?;
+            assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+            assert_eq!(
+                answer.1["open"],
+                json!({ "model": "contacts:contact", "id": id })
+            );
+        }
+        Ok(())
+    })?
+}
+
+/// An `open` the action cannot answer is a module contract breach (`ZN-H423`, 500) and rolls back
+/// the create before it: a target the action does not declare (`ZN-L630`, an unknown word too), and
+/// a screen that does not resolve (`ZN-L632`). The message names the action, the words and the
+/// names, never a value of the set.
+#[test]
+fn an_open_the_action_cannot_answer_is_refused_and_writes_nothing() -> Result {
+    zn_sql::block_on(async {
+        let s = open_shop().await?;
+        let cases = [
+            ("open_set", json!({ "target": "new" }), "ZN-L630", "\"new\""),
+            (
+                "open_set",
+                json!({ "target": "sideways" }),
+                "ZN-L630",
+                "current, pane",
+            ),
+            (
+                "open_plain",
+                json!({ "target": "pane" }),
+                "ZN-L630",
+                "it declares current",
+            ),
+            (
+                "open_set",
+                json!({ "model": "other:thing" }),
+                "ZN-L632",
+                "not installed",
+            ),
+            (
+                "open_set",
+                json!({ "model": "contacts:contact", "view": "sales:order_list" }),
+                "ZN-L632",
+                "not a view of",
+            ),
+            (
+                "open_set",
+                json!({ "view": "sales:nothing" }),
+                "ZN-L632",
+                "does not exist",
+            ),
+            (
+                "open_set",
+                json!({ "id": 1, "filter": ["state", "=", "draft"] }),
+                "ZN-L632",
+                "an id and a filter",
+            ),
+            (
+                "open_set",
+                json!({ "filter": ["no_such_field", "=", "Kept-Private-7"] }),
+                "ZN-L632",
+                "ZN-F2",
+            ),
+            (
+                "open_set",
+                json!({ "model": "contacts:contact", "id": { "tmp": "o" } }),
+                "ZN-L632",
+                "a contacts:contact is expected",
+            ),
+            (
+                "open_set",
+                json!({ "id": { "tmp": "nope" } }),
+                "ZN-L632",
+                "no create op",
+            ),
+        ];
+        for (name, open, code, says) in cases {
+            let set = json!({ "ops": [create_op("R1", "o")], "open": open });
+            let answer = open_with(&s, name, &set).await?;
+            assert_eq!(
+                (err(&answer).0, err(&answer).1),
+                (StatusCode::INTERNAL_SERVER_ERROR, "ZN-H423"),
+                "{name} {open}: {}",
+                answer.1
+            );
+            let message = answer.1["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains(code) && message.contains(says),
+                "{name} {open}: {message}"
+            );
+            assert!(!message.contains("Kept-Private-7"), "{message}");
+            assert!(!message.contains("R1"), "{message}");
+        }
+        let (_, count) = s
+            .post(ACME, ALICE, "sales:order", "count", &json!({}))
+            .await?;
+        assert_eq!(count["count"], json!(0), "every create rolled back");
+        Ok(())
+    })?
+}
+
+/// `open` costs no statement (CLAUDE.md rule 17): the same set with and without it sends as many.
+#[test]
+fn an_open_sends_no_statement() -> Result {
+    zn_sql::block_on(async {
+        let s = open_shop().await?;
+        let mut counts = Vec::new();
+        for (i, open) in [
+            None,
+            Some(json!({ "id": { "tmp": "o" }, "view": "sales:order_form", "target": "pane" })),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let set = |n: usize| {
+                let mut set = json!({ "ops": [create_op(&format!("C{i}{n}"), "o")] });
+                if let Some(open) = &open {
+                    set["open"] = open.clone();
+                }
+                set
+            };
+            // The first call warms the caches; count the second.
+            open_with(&s, "open_set", &set(0)).await?;
+            let (answer, sent) = zn_testkit::measure(open_with(&s, "open_set", &set(1))).await;
+            let answer = answer?;
+            assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+            assert_eq!(answer.1.get("open").is_some(), open.is_some());
+            counts.push((sent.statements, sent.round_trips));
+        }
+        assert_eq!(counts[0], counts[1], "{counts:?}");
+        Ok(())
+    })?
+}
+
+/// A keyed action replays its answer whole, `open` included, and writes once.
+#[test]
+fn a_keyed_action_replays_the_same_open() -> Result {
+    zn_sql::block_on(async {
+        let s = open_shop().await?;
+        let set = json!({ "ops": [create_op("K1", "o")],
+                          "open": { "id": { "tmp": "o" }, "target": "pane" } });
+        let body = json!({ "args": { "set": set.to_string() } });
+        let call = || {
+            axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/api/v1/models/sales:order/actions/open_set")
+                .header(axum::http::header::HOST, ACME)
+                .header("x-test-user", ALICE)
+                .header("idempotency-key", "open-919")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+        };
+        let (status, _, first) = s.send(call()?).await?;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert!(first["open"]["id"].is_i64(), "{first}");
+        let (status, headers, again) = s.send(call()?).await?;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert!(
+            headers
+                .get("idempotent-replayed")
+                .is_some_and(|v| v == "true")
+        );
+        assert_eq!(again["open"], first["open"]);
+        let (_, count) = s
+            .post(ACME, ALICE, "sales:order", "count", &json!({}))
+            .await?;
+        assert_eq!(count["count"], json!(1));
+        Ok(())
+    })?
+}
