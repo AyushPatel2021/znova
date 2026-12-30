@@ -2091,3 +2091,101 @@ fn the_jobs_route_stays_within_its_budget() -> Result {
         Ok(())
     })?
 }
+
+// ── An action's arguments: every `ref` argument in one statement (rule 17, #955) ──
+
+/// The examples with an order `deposit` and the action `take_deposit` (`takeDeposit`, as in
+/// `tests/money.rs`) taking a money `amount` in its `currency` argument (required, `ZN-E473`) and an
+/// optional `customer`: two `ref` arguments to two models and one money argument.
+const ARGS: common::shop::Patch<'static> = &|sales| {
+    let order = sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
+        .ok_or("no sales:order")?;
+    order["fields"]
+        .as_array_mut()
+        .ok_or("no fields")?
+        .push(json!({
+            "name": "deposit", "stable_id": 90, "label": "Deposit", "help": "Paid up front",
+            "type": { "kind": "money", "currency": "currency" },
+        }));
+    order["actions"]
+        .as_array_mut()
+        .ok_or("no actions")?
+        .push(json!({
+            "name": "take_deposit", "label": "Take deposit", "help": "Records a deposit on each order",
+            "function": "takeDeposit", "ai": "never", "records": "many", "roles": ["sales:user"],
+            "writes": ["deposit", "terms"],
+            "params": [
+                { "name": "amount", "label": "Amount", "help": "The deposit",
+                  "type": { "kind": "money", "currency": "currency" } },
+                { "name": "currency", "label": "Currency", "help": "Its currency",
+                  "type": { "kind": "ref", "target": "base:currency" }, "required": true },
+                { "name": "customer", "label": "Customer", "help": "Who paid it",
+                  "type": { "kind": "ref", "target": "contacts:contact" } },
+            ],
+        }));
+    let exports = sales["logic"]["exports"]
+        .as_array_mut()
+        .ok_or("no exports")?;
+    exports.push(json!("takeDeposit"));
+    exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    Ok(())
+};
+
+/// The action with its currency argument alone, then with a second `ref` argument to another model
+/// and a money argument fitted to the currency's decimals: the same count, since every `ref`
+/// argument is read in one statement outside the transaction (a branch per model, the decimals in
+/// the currency's branch), whatever their number. A `ref` argument naming no record the caller
+/// reads stops at that statement.
+fn args_cases(id: i64) -> Vec<Case> {
+    vec![
+        post(
+            "an action with one ref argument",
+            ACTION,
+            budget(8, 7),
+            "actions/take_deposit",
+            json!({ "ids": [id], "args": { "currency": common::shop::CURRENCY } }),
+        ),
+        post(
+            "an action with two ref arguments and a money argument",
+            ACTION,
+            budget(8, 7),
+            "actions/take_deposit",
+            json!({ "ids": [id],
+                    "args": { "amount": "1.5", "currency": common::shop::CURRENCY,
+                              "customer": RICH } }),
+        ),
+        Case {
+            want: StatusCode::NOT_FOUND,
+            ..post(
+                "an action with a ref argument naming no record",
+                ACTION,
+                budget(1, 1),
+                "actions/take_deposit",
+                json!({ "ids": [id],
+                        "args": { "currency": common::shop::CURRENCY, "customer": 999 } }),
+            )
+        },
+    ]
+}
+
+#[test]
+fn an_actions_ref_arguments_are_one_statement() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, ARGS).await?;
+        // The warm-up: fills the host and time-zone caches and starts the module's runtime.
+        let id = s
+            .create(
+                ACME,
+                ALICE,
+                "sales:order",
+                &order("A1", RICH, &[("Pen", "1", "2")]),
+            )
+            .await?;
+        run(&s, &args_cases(id), false).await?;
+        let (_, read) = s.get(ACME, ALICE, "sales:order", id).await?;
+        assert_eq!(read["record"]["deposit"], json!("1.50"), "{read}");
+        Ok(())
+    })?
+}

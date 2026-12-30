@@ -1033,7 +1033,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   points at them; `sequence` numbers a record. `pii` stays: it keeps the argument out of logs. The host validates the caller's arguments before the call with the same validators as a
   record write and the JSON encoding of section 2.1 (an unknown name, a missing required one or a
   wrong value answers like an invalid write; a `ref` argument the caller cannot read answers not
-  found), fills omitted ones with their default or `null`, and passes them as `params.args`; the HTTP
+  found, at its own pointer and exactly as a missing one; every `ref` argument is read in one statement
+  after all values are checked, a branch per target model with its ids as one array and the currency
+  arguments' decimals composed in (`zn_sql::query::Listed`, #955), so the read never grows with the
+  arguments, and its size is fixed by the declared params, which a request cannot add to), fills omitted ones with their default or `null`, and passes them as `params.args`; the HTTP
   action endpoint takes them as `args` in the request body. `ai: confirm` shows them in the proposal,
   and `pii` arguments are kept out of logs like `pii` fields. Reason: actions such as cancelling with a
   reason or moving to a date need input the records do not hold; reusing the field kinds gives one
@@ -1478,10 +1481,20 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       transaction): +2 statements in one round trip inside the caller's transaction. The guard's verdict and a
       failed gate answer `503 ZN-H445`, the live job cap `503 ZN-H528`, both with `Retry-After: 1` and no job
       written. The guard's verdict is an `Err` (the transaction failed: the caller rolls back); a failed gate and
-      the cap are `Ok(Answer::Refused(error))`, which the caller COMMITS before it answers the error (rv910d):
-      the start's statement refuses the tenant's dead jobs on every answer, and rolled back those refusals would
-      be lost, so a cap filled with dead jobs would answer full for good. Every access decision is the caller's,
-      before it calls the start (D5).
+      the cap are `Ok(Answer::Refused(refused))`, which the caller settles before it answers the error
+      (`Refused::settle`, #954): its transaction is rolled back, so no earlier write of it (an action's earlier
+      ops, once 3c lets actions and schedules start jobs) is committed beside a `503`, and when the start's
+      statement refused the tenant's dead jobs (`Started::Gate { dead }`, `Started::Full { dead }`, the number
+      refused) they are refused again alone in a fresh transaction (`Tx::cascade_refuse_dead`, one statement,
+      the same parts as the start's), committed: rolled back with the caller's, those refusals would be lost and a
+      cap filled with dead jobs would answer full for good (rv910d). A savepoint cannot keep them apart, since
+      the refusal comes last. Chosen over leaving dead jobs to the hourly sweep (#934), which would let a cap
+      full of dead jobs refuse every start for up to an hour. Rule 17: no route sends a start yet; a refusal
+      costs its rollback (1 statement, 1 round trip, as the commit it replaces), and only when its statement
+      refused dead jobs the fresh transaction too (its opening, the refusal and the commit: 4 statements in 3
+      round trips), a rare path (a refused start beside a dead job), proven by `tests/cascade_job.rs`. A
+      failed fresh refusal is logged with its code and left to the next start, phase move or sweep; the answer
+      stays the `503`. Every access decision is the caller's, before it calls the start (D5).
     - *The handler* (`job.rs`, `zn_server::cascade::job::Delete`): the bulk kind `zn.cascade.delete`, registered
       with `Handlers::with_bulk` at `ZN_BULK_RUN_S` and `ZN_BULK_PAUSE_MS` (`AppState::bulk_pace`) and the
       server's admission check (`with_admission`, the due listing's: a held or suspended tenant writes no page
@@ -1553,8 +1566,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       second generation; the start refused while the install holds the edge lock and behind a foreign key the
       planner never made, writing nothing; the live job cap; what every model relies on equal to
       `pg_constraint`, and not after a table it reaches was renamed (a leaf included: the start refused, nothing
-      written) until it is renamed back; a start refused by the cap or the gate committing the dead jobs it
-      refused; each setting the job reads changing what it does (`ZN_BULK_PAUSE_MS` at 1 s: one page a pass,
+      written) until it is renamed back; a start refused by the cap or the gate rolling the caller's writes back (an earlier insert
+      gone) and refusing the dead jobs again alone in a fresh transaction, 5 statements in 4 round trips and
+      1 in 1 without dead jobs (#954); each setting the job reads changing what it does (`ZN_BULK_PAUSE_MS` at 1 s: one page a pass,
       the job not due again before the pause; `ZN_CASCADE_LIVE_JOBS` at 1 and at 2); a breaker-refused job cleared, its records writable, kept, then forgotten, and one whose worker
       stopped part way through its clean-up taken over by a new worker once the lease ran out; a dead job in
       `checking` letting the next delete through; the phase one job per tenant and behind the install's lock;
@@ -23706,7 +23720,7 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   no money and keep none. The server answers `ZN-S361` as `422 ZN-H870` at `/values/<field>`, `ZN-S362` as `409
   ZN-H871`, `ZN-S365` as `422 ZN-H411` and `ZN-S363`/`ZN-S360` as `500`; a stored compute's refusal is
   `LogicFault::Money` with its field. An action's money argument is fitted in Rust (`zn_logic::money::fit`, the
-  `fit` vectors) to the decimals its currency argument's readable statement reads as one more column: a currency
+  `fit` vectors) to the decimals the arguments' one readable statement reads as one more column (#955): a currency
   argument is a `ref` argument, so an unreadable one answers exactly like a missing one (`404 ZN-H406` at
   `/args/<name>`, before any decimals are seen), a digit past them `422 ZN-H870` at `/args/<name>`, no decimals
   `422 ZN-H411`. Shipped data drops a shipment's decimals for an existing currency (`ZN-H877`, logged, counted as
