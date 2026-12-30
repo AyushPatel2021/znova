@@ -41,16 +41,19 @@ export function holdsSdkCode(files: readonly { readonly path: string }[]): boole
   return files.some((file) => file.path.startsWith("@znova/sdk/"));
 }
 
-/**
- * The text of `dist/NOTICE`. Read by the build's own process only, never inside the sandbox. Without the SDK's notice
- * the build fails before it writes anything: a module never ships SDK code with part of its notice.
- */
-export function noticeText(): string {
-  let own: string;
+/** The SDK's notice, for `dist/NOTICE` and the build cache's tools hash (`stamp.ts`), which reads it first. */
+export function sdkNotice(): string {
   try {
-    own = readFileSync(SDK_NOTICE, "utf8");
+    return readFileSync(SDK_NOTICE, "utf8");
   } catch (error) {
     throw new Error(`the SDK's licence notice, which dist/NOTICE carries, could not be read: ${SDK_NOTICE} (${(error as Error).message}); the SDK package ships it: install it again`);
   }
-  return LEAD + own;
+}
+
+/**
+ * The text of `dist/NOTICE`. Read by the build's own process only, never inside the sandbox. Without the SDK's notice
+ * the build fails before it writes that module: a module never ships SDK code with part of its notice.
+ */
+export function noticeText(): string {
+  return LEAD + sdkNotice();
 }

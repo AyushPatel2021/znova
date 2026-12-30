@@ -151,4 +151,10 @@ test("the SDK's notice is one of the build cache's tools: another text builds ev
     return withSdkNotice(() => text, async () => toolsHash({ depth: 1, nodes: 1 }, undefined));
   };
   assert.notEqual(await hash("one"), await hash("two"));
+  // With the cache on, this hash reads the notice before the build does: the same clear error.
+  const { toolsHash } = (await import("../src/stamp.ts?notice=missing" as string)) as typeof import("../src/stamp.ts");
+  const missing = (): string => {
+    throw new Error("ENOENT: gone");
+  };
+  await assert.rejects(() => withSdkNotice(missing, async () => toolsHash({ depth: 1, nodes: 1 }, undefined)), /the SDK's licence notice, which dist\/NOTICE carries, could not be read/);
 });

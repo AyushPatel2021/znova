@@ -28658,8 +28658,9 @@ measurement asks for one).
   first file on line 1); the SDK's notice alone (its "this directory" would claim the whole `dist/`). The build
   cache covers the file (`STAMP_FORMAT` 4, `outputs.notice`, and the SDK's `NOTICE` among the tools' files).
   `zn-build --frozen` freezes only `schema.lock.json`: it rewrites a stale or missing `dist/NOTICE` like every dist
-  file, and the `git status` check after it, in CI and pre-commit, is what fails. An unreadable `packages/sdk/NOTICE`
-  fails the build before anything is written.
+  file. What fails is the `git status` check after it, in pre-commit and, for `modules` and `spec/upgrade`, in CI;
+  the examples are held by `examples.test.ts`, which compares every dist file. An unreadable `packages/sdk/NOTICE`
+  fails the build before that module is written.
   Customers keep their
   data and the modules they write. Third-party material keeps its own licence. No enforcement code. The
   licensor is the owner personally, the law India's, evaluation has no time limit (so module developers need

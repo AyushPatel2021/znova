@@ -13,7 +13,7 @@
 //
 // Stamps live outside the module folder and outside the repository, in the cache folder
 // (`ZN_BUILD_CACHE`, `settings.ts`; by default `~/.cache/znova/zn-build`), in a folder per stamp format
-// (`v1/`, so checkouts on different SDK versions never remove each other's stamps), named by the
+// (`v4/`, so checkouts on different SDK versions never remove each other's stamps), named by the
 // SHA-256 of the module folder's real path: a checkout or a pull request cannot bring one, and CI, which
 // starts with no cache and sets it off, always builds and proves every byte. A cache folder another user
 // could write to is not used (`cacheUsable`). A stamp whose module folder is gone is removed by the next
@@ -40,6 +40,7 @@ import { COPY_BYTES, wholeSetting } from "./settings.ts";
 import { type BuildWarning, type Code, CODES } from "./errors.ts";
 import type { DefinitionLimits } from "./snapshot.ts";
 import { SCHEMAS } from "./template.ts";
+import { sdkNotice } from "./notice.ts";
 
 /** Bumped whenever what a stamp covers changes, so every older stamp misses. */
 export const STAMP_FORMAT = 4;
@@ -134,7 +135,8 @@ function sdkHash(): string {
       }
     };
     walk(join(SDK_ROOT, "src"), "src");
-    for (const name of ["package.json", "NOTICE"]) hash.update(`f\0${name}\0${sha256Hex(readFileSync(join(SDK_ROOT, name)))}\0`, "utf8");
+    hash.update(`f\0package.json\0${sha256Hex(readFileSync(join(SDK_ROOT, "package.json")))}\0`, "utf8");
+    hash.update(`f\0NOTICE\0${sha256Hex(sdkNotice())}\0`, "utf8");
     sdkTree = hash.digest("hex");
   }
   return sdkTree;
