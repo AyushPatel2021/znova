@@ -73,7 +73,7 @@ pub fn monthly(s: &Server, worker: &Worker) -> Result<Worker> {
     let mut schedules = zn_server::jobs::schedules(s.state.registry())?;
     schedules.retain(|x| x.name == EXPIRE || x.name == zn_jobs::SWEEP_SCHEDULE);
     for schedule in schedules.iter_mut().filter(|x| x.name == EXPIRE) {
-        schedule.cron_text = cron.to_owned();
+        cron.clone_into(&mut schedule.cron_text);
         schedule.cron = zn_engine::cron::Cron::parse(cron).map_err(|e| e.to_string())?;
     }
     let config = quick();
