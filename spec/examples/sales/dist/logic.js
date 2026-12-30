@@ -645,6 +645,8 @@ const CODE_MAIL = "ZN-M108";
 const CODE_READ = "ZN-M052";
 const CODE_COMPANIES_PAGE = "ZN-L620";
 
+const CODE_OPEN = "ZN-L633";
+
 const CODE_NO_DECIMALS = "ZN-S360";
 
 const CODE_DECIMALS = "ZN-S363";
@@ -671,7 +673,9 @@ const ZERO = /^-?0(?:\.0*)?$/;
 
 
 
-const { freeze, hasOwn, entries, keys } = Object;
+const { freeze, hasOwn, entries, keys, getPrototypeOf, getOwnPropertySymbols } = Object;
+const objectPrototype = Object.prototype;
+const arrayPrototype = Array.prototype;
 
 
 
@@ -682,7 +686,7 @@ const { freeze, hasOwn, entries, keys } = Object;
 
 const defineProperty = Object.defineProperty                                                           ;
 const { isArray } = Array;
-const { isSafeInteger, isInteger } = Number;
+const { isSafeInteger, isInteger, isFinite } = Number;
 const { stringify, parse: parseJson } = JSON;
 const { get: reflectGet, apply: reflectApply } = Reflect;
 const BigIntOf = BigInt;
@@ -710,6 +714,7 @@ const slice = uncurry(String.prototype.slice)                                   
 const exec = uncurry(RegExp.prototype.exec)                                                        ;
 const setAdd = uncurry(Set.prototype.add)                                       ;
 const setHas = uncurry(Set.prototype.has)                                                ;
+const setDelete = uncurry(Set.prototype.delete)                                        ;
 const splice = uncurry(Array.prototype.splice)                                                       ;
 const charCodeAt = uncurry(String.prototype.charCodeAt)                                        ;
 const ErrorOf = Error;
@@ -1171,12 +1176,22 @@ class Recorder {
                    writesList                   ;
                    sendsList                   ;
 
-  constructor(model        , writes                    , sends                    ) {
+                   targets                     ;
+                   targetsList                   ;
+
+          opened                       = undefined;
+
+  constructor(model        , options                           ) {
+    const writes = optionList(options, "writes");
+    const sends = optionList(options, "sends");
+    const targets = optionList(options, "targets") ?? DEFAULT_TARGETS;
     this.model = model;
     this.writes = writes === undefined ? undefined : setOf(writes);
     this.sends = sends === undefined ? undefined : setOf(sends);
     this.writesList = writes ?? NONE;
     this.sendsList = sends ?? NONE;
+    this.targets = setOf(targets);
+    this.targetsList = targets;
   }
 
 
@@ -1224,20 +1239,7 @@ class Recorder {
     };
     if (typeof id !== "string") return bad("give the mail id as a string, e.g. \"sales:quote_sent\"");
     if (this.sends === undefined || !setHas(this.sends, id)) return bad(`${id} is not in the action's sends (${listText(this.sendsList)})`);
-    let target         ;
-    if (typeof record === "bigint") target = encode(record, undefined, "record", this);
-    else if (typeof record === "object" && record !== null) {
-      const entry = createdEntry(record);
-      if (entry !== undefined) {
-        if (entry.run !== this.run) return bad(`the created record ${entry.handle.tmp} is not part of this run`);
-        target = { tmp: entry.handle.tmp };
-      } else if ("id" in record) {
-
-        const recordId          = (record                   ).id;
-        if (typeof recordId === "bigint") target = encode(recordId, undefined, "record", this);
-      }
-    }
-    if (target === undefined) return bad("the record is a record of the batch, one this run created, or an id (bigint)");
+    const target = this.recordRef(record, bad);
     const op                                                                                                                              = { op: "send_mail", mail: id, record: target };
     if (options !== undefined) {
       if (typeof options !== "object" || options === null || isArray(options)) return bad("options is an object: { to?, cc?, bcc?, key?, at? }");
@@ -1276,7 +1278,103 @@ class Recorder {
 
   result()           {
     const set           = this.messages.length === 0 ? { ops: this.ops } : { ops: this.ops, messages: this.messages };
-    return this.companiesNext === undefined ? set : { ...set, companiesNext: this.companiesNext };
+    const paged = this.companiesNext === undefined ? set : { ...set, companiesNext: this.companiesNext };
+    return this.opened === undefined ? paged : { ...paged, open: this.opened };
+  }
+
+
+
+
+
+
+
+          recordRef(record         , bad                        )          {
+    let target         ;
+    if (typeof record === "bigint") target = encode(record, undefined, "record", this);
+    else if (typeof record === "object" && record !== null) {
+      const entry = createdEntry(record);
+      if (entry !== undefined) {
+        if (entry.run !== this.run) return bad(`the created record ${entry.handle.tmp} is not part of this run`);
+        target = { tmp: entry.handle.tmp };
+      } else if ("id" in record) {
+
+        const recordId          = (record                   ).id;
+        if (typeof recordId === "bigint") target = encode(recordId, undefined, "record", this);
+      }
+    }
+    return target === undefined ? bad("the record is a record of the batch, one this run created, or an id (bigint)") : target;
+  }
+
+
+
+
+
+
+  open(where         )       {
+    const bad = (why        )        => {
+      throw fail(CODE_OPEN, `ctx.open: ${why}`);
+    };
+    if (this.opened !== undefined) return bad("a run opens one screen, and this one already did (a run over several records opens one: open it from batch)");
+    if (typeof where !== "object" || where === null || isArray(where)) return bad("give an object: { model?, record? or filter?, view?, target? }");
+    let model                    ;
+    let view                    ;
+    let target                    ;
+    let record         ;
+    let filter         ;
+    const given = entries(where);
+    for (let i = 0; i < given.length; i += 1) {
+
+      const pair = given[i];
+      const key = pair?.[0] ?? "";
+      const value          = pair?.[1];
+      if (value === undefined) continue;
+      if (key === "record") record = value;
+      else if (key === "filter") filter = value;
+      else if (key === "model" || key === "view" || key === "target") {
+        if (typeof value !== "string") return bad(`${key} is a string`);
+        if (exec(BLANK, value) !== null) return bad(`${key} is blank: give its name, or leave the key out`);
+        if (key === "model") model = value;
+        else if (key === "view") view = value;
+        else target = value;
+      } else return bad(`unknown key ${stringify(key)}: use model, record, filter, view or target`);
+    }
+    if (target !== undefined && !setHas(this.targets, target)) return bad(`target ${stringify(target)} is not one of the action's targets (${listText(this.targetsList)})`);
+    if (record !== undefined && filter !== undefined) return bad("give a record or a filter, not both");
+    const out                          = {};
+    if (record !== undefined) {
+      const id = this.recordRef(record, bad);
+      put(out, "model", this.recordModel(record, model, bad));
+      put(out, "id", id);
+    } else {
+      put(out, "model", model ?? this.model);
+    }
+    if (filter !== undefined) {
+      if (typeof filter !== "object" || filter === null) return bad("filter is the filter JSON: an object, or a [path, op, value] list");
+      put(out, "filter", plainJson(filter, "filter", bad, new SetOf        (), 1));
+    }
+    if (view !== undefined) put(out, "view", view);
+    if (target !== undefined) put(out, "target", target);
+    this.opened = out            ;
+  }
+
+
+
+
+
+
+
+          recordModel(record         , model                    , bad                        )         {
+    if (typeof record === "bigint") return model ?? this.model;
+    const created = createdEntry(record);
+    if (created !== undefined) {
+      if (model !== undefined && model !== created.handle.model) return bad(`the created record ${created.handle.tmp} is a ${created.handle.model}, not a ${model}`);
+      return created.handle.model;
+    }
+    if (draftRecorder(record) === this) {
+      if (model !== undefined && model !== this.model) return bad(`a record of the batch is a ${this.model}, not a ${model}`);
+      return this.model;
+    }
+    return model ?? bad("the record is not one of the batch or one this run created, so name its model: { model, record } (a related record or a child row opens under its own model, never the action's)");
   }
 }
 
@@ -1582,8 +1680,14 @@ function actionCtx(params        , rec          )                          {
         throw fail("ZN-M053", "ctx.after.job effects are declared but not run yet: they need the jobs outbox");
       },
     }),
+    open(where         ) {
+      rec.open(where);
+    },
   });
 }
+
+
+
 
 
        function action(
@@ -1594,10 +1698,9 @@ function actionCtx(params        , rec          )                          {
   fields       ,
   batch       ,
   params        ,
-  writes                    ,
-  sends                    ,
+  options                ,
 )           {
-  const rec = new Recorder(model, writes, sends);
+  const rec = new Recorder(model, options);
   const Draft = draftClass(reads, fields);
   const ctx = actionCtx(params, rec);
   if (batchForm) {
@@ -2112,7 +2215,89 @@ function decimalsOf(v         )         {
   }
   return n;
 }
-return __znHardener()({ MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, SYSTEM_VALUES, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest });
+
+
+
+
+const DEFAULT_TARGETS                    = freeze(["current"]);
+
+
+const BLANK = /^\p{White_Space}*$/u;
+
+
+
+
+
+
+       const MAX_OPEN_FILTER_DEPTH = 125;
+
+
+function draftRecorder(record         )                       {
+  if (typeof record !== "object" || record === null) return undefined;
+  try {
+    return recorderOf(record             );
+  } catch {
+
+    return undefined;
+  }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+function optionList(options                           , key                     )                                {
+  return options !== undefined && hasOwn(options, key) ? options[key] : undefined;
+}
+
+
+
+
+
+
+
+function plainJson(value         , at        , bad                        , onPath             , depth        )          {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number") return isFinite(value) ? value : bad(`${at} is ${StringOf(value)}, which JSON cannot hold`);
+  if (typeof value === "bigint") return bad(`${at} is a bigint, which JSON cannot hold: write an id as a number or as its decimal text`);
+  if (typeof value !== "object") return bad(`${at} is ${typeof value === "undefined" ? "undefined" : `a ${typeof value}`}, not JSON data`);
+  if (setHas(onPath, value)) return bad(`${at} holds itself`);
+  if (depth > MAX_OPEN_FILTER_DEPTH) return bad(`${at} nests a list or an object deeper than ${StringOf(MAX_OPEN_FILTER_DEPTH)} levels, past what the host reads`);
+  if (getOwnPropertySymbols(value).length > 0) return bad(`${at} has a symbol key, not JSON data`);
+  const prototype          = getPrototypeOf(value);
+  setAdd(onPath, value);
+  let out                                     ;
+  if (isArray(value)) {
+    if (prototype !== arrayPrototype) return bad(`${at} is not a plain array`);
+    const list                     = value;
+    const copy            = [];
+    for (let i = 0; i < list.length; i += 1) push(copy, plainJson(list[i], `${at}/${StringOf(i)}`, bad, onPath, depth + 1));
+    out = copy;
+  } else {
+    if (prototype !== objectPrototype && prototype !== null) return bad(`${at} is not a plain object`);
+    const copy                          = {};
+    const given = entries(value);
+    for (let i = 0; i < given.length; i += 1) {
+      const pair = given[i];
+      const key = pair?.[0] ?? "";
+      put(copy, key, plainJson(pair?.[1], `${at}.${key}`, bad, onPath, depth + 1));
+    }
+    out = copy;
+  }
+  setDelete(onPath, value);
+  return out;
+}
+return __znHardener()({ MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, MAX_OPEN_FILTER_DEPTH, SYSTEM_VALUES, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest });
 })();
                                        
 
@@ -2259,6 +2444,21 @@ export const Order = model("sales:order", {
         order.cancel_reason = null;
       },
     },
+    /** A draft copy of the order and its lines, opened once made: in front by default, or in a dialog (decisions 4.5). */
+    duplicate: {
+      label: "Duplicate",
+      help: "Makes a quotation with the order's customer, terms and lines, and opens it",
+      ai: "confirm",
+      records: "one",
+      roles: ["user"],
+      target: ["current", "new"],
+      uses: (o) => [o.customer, o.currency, o.salesperson, o.company, o.terms, o.lines.description, o.lines.quantity, o.lines.price],
+      run(order, ctx) {
+        const copy = ctx.create("sales:order", { customer: order.customer, currency: order.currency, salesperson: order.salesperson, company: order.company, terms: order.terms });
+        for (const line of order.lines) ctx.create("sales:order_line", { order: copy, description: line.description, quantity: line.quantity, price: line.price });
+        ctx.open({ record: copy });
+      },
+    },
   },
 
   access: {
@@ -2313,13 +2513,14 @@ export const OrderLine = model("sales:order_line", {
     follow: "order",
   },
 });
-const __znS = __znRecords.frozenJson("[{\"k\":\"money\"},{\"lines\":{\"k\":\"children\",\"s\":{\"amount\":{\"k\":\"decimal\"}},\"a\":[\"description\",\"order\",\"price\",\"quantity\"]}},{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"lines\",\"of\":{\"field\":\"amount\"}}],\"scale\":2},{\"k\":\"date\"},{\"total\":{\"k\":\"money\"},\"customer\":{\"k\":\"ref\",\"s\":{\"credit_limit\":{\"k\":\"decimal\"}},\"a\":[\"birthday\",\"company\",\"email\",\"extra\",\"kind\",\"name\",\"notes\",\"orders\",\"owner\",\"parent\",\"people\",\"phone\",\"photo\",\"tags\",\"tax_number\",\"website\"]}},[\"cancel_reason\",\"company\",\"currency\",\"lines\",\"number\",\"ordered_at\",\"quoted_on\",\"salesperson\",\"state\",\"terms\"],{\"state\":{\"k\":\"enum\"},\"number\":{\"k\":\"string\"}},{\"number\":{\"k\":\"string\",\"w\":true},\"customer\":{\"k\":\"ref\",\"w\":true,\"t\":\"contacts:contact\"},\"state\":{\"k\":\"enum\",\"w\":true},\"ordered_at\":{\"k\":\"datetime\",\"w\":true},\"currency\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:currency\"},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"total\":{\"k\":\"money\"},\"salesperson\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:user\"},\"terms\":{\"k\":\"text\",\"w\":true},\"cancel_reason\":{\"k\":\"text\",\"w\":true},\"quoted_on\":{\"k\":\"date\",\"w\":true},\"company\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:company\"}},[\"ordered_at\",\"state\"],{\"state\":{\"k\":\"enum\"},\"number\":{\"k\":\"string\"}},{\"number\":{\"k\":\"string\",\"w\":true},\"customer\":{\"k\":\"ref\",\"w\":true,\"t\":\"contacts:contact\"},\"state\":{\"k\":\"enum\",\"w\":true},\"ordered_at\":{\"k\":\"datetime\",\"w\":true},\"currency\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:currency\"},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"total\":{\"k\":\"money\"},\"salesperson\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:user\"},\"terms\":{\"k\":\"text\",\"w\":true},\"cancel_reason\":{\"k\":\"text\",\"w\":true},\"quoted_on\":{\"k\":\"date\",\"w\":true},\"company\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:company\"}},[\"cancel_reason\",\"state\"],{\"quoted_on\":{\"k\":\"date\"},\"total\":{\"k\":\"money\"}},{\"number\":{\"k\":\"string\",\"w\":true},\"customer\":{\"k\":\"ref\",\"w\":true,\"t\":\"contacts:contact\"},\"state\":{\"k\":\"enum\",\"w\":true},\"ordered_at\":{\"k\":\"datetime\",\"w\":true},\"currency\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:currency\"},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"total\":{\"k\":\"money\"},\"salesperson\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:user\"},\"terms\":{\"k\":\"text\",\"w\":true},\"cancel_reason\":{\"k\":\"text\",\"w\":true},\"quoted_on\":{\"k\":\"date\",\"w\":true},\"company\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:company\"}},[\"sales:quote_sent\"],{},{\"number\":{\"k\":\"string\",\"w\":true},\"customer\":{\"k\":\"ref\",\"w\":true,\"t\":\"contacts:contact\"},\"state\":{\"k\":\"enum\",\"w\":true},\"ordered_at\":{\"k\":\"datetime\",\"w\":true},\"currency\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:currency\"},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"total\":{\"k\":\"money\"},\"salesperson\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:user\"},\"terms\":{\"k\":\"text\",\"w\":true},\"cancel_reason\":{\"k\":\"text\",\"w\":true},\"quoted_on\":{\"k\":\"date\",\"w\":true},\"company\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:company\"}},[\"cancel_reason\",\"state\"],{\"k\":\"decimal\"},{\"quantity\":{\"k\":\"decimal\"},\"price\":{\"k\":\"decimal\"}},{\"op\":\"mul\",\"args\":[{\"field\":\"quantity\"},{\"field\":\"price\"}],\"scale\":2}]");
+const __znS = __znRecords.frozenJson("[{\"k\":\"money\"},{\"lines\":{\"k\":\"children\",\"s\":{\"amount\":{\"k\":\"decimal\"}},\"a\":[\"description\",\"order\",\"price\",\"quantity\"]}},{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"lines\",\"of\":{\"field\":\"amount\"}}],\"scale\":2},{\"k\":\"date\"},{\"total\":{\"k\":\"money\"},\"customer\":{\"k\":\"ref\",\"s\":{\"credit_limit\":{\"k\":\"decimal\"}},\"a\":[\"birthday\",\"company\",\"email\",\"extra\",\"kind\",\"name\",\"notes\",\"orders\",\"owner\",\"parent\",\"people\",\"phone\",\"photo\",\"tags\",\"tax_number\",\"website\"]}},[\"cancel_reason\",\"company\",\"currency\",\"lines\",\"number\",\"ordered_at\",\"quoted_on\",\"salesperson\",\"state\",\"terms\"],{\"state\":{\"k\":\"enum\"},\"number\":{\"k\":\"string\"}},{\"number\":{\"k\":\"string\",\"w\":true},\"customer\":{\"k\":\"ref\",\"w\":true,\"t\":\"contacts:contact\"},\"state\":{\"k\":\"enum\",\"w\":true},\"ordered_at\":{\"k\":\"datetime\",\"w\":true},\"currency\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:currency\"},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"total\":{\"k\":\"money\"},\"salesperson\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:user\"},\"terms\":{\"k\":\"text\",\"w\":true},\"cancel_reason\":{\"k\":\"text\",\"w\":true},\"quoted_on\":{\"k\":\"date\",\"w\":true},\"company\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:company\"}},{\"writes\":[\"ordered_at\",\"state\"]},{\"state\":{\"k\":\"enum\"},\"number\":{\"k\":\"string\"}},{\"number\":{\"k\":\"string\",\"w\":true},\"customer\":{\"k\":\"ref\",\"w\":true,\"t\":\"contacts:contact\"},\"state\":{\"k\":\"enum\",\"w\":true},\"ordered_at\":{\"k\":\"datetime\",\"w\":true},\"currency\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:currency\"},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"total\":{\"k\":\"money\"},\"salesperson\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:user\"},\"terms\":{\"k\":\"text\",\"w\":true},\"cancel_reason\":{\"k\":\"text\",\"w\":true},\"quoted_on\":{\"k\":\"date\",\"w\":true},\"company\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:company\"}},{\"writes\":[\"cancel_reason\",\"state\"]},{\"quoted_on\":{\"k\":\"date\"},\"total\":{\"k\":\"money\"}},{\"number\":{\"k\":\"string\",\"w\":true},\"customer\":{\"k\":\"ref\",\"w\":true,\"t\":\"contacts:contact\"},\"state\":{\"k\":\"enum\",\"w\":true},\"ordered_at\":{\"k\":\"datetime\",\"w\":true},\"currency\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:currency\"},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"total\":{\"k\":\"money\"},\"salesperson\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:user\"},\"terms\":{\"k\":\"text\",\"w\":true},\"cancel_reason\":{\"k\":\"text\",\"w\":true},\"quoted_on\":{\"k\":\"date\",\"w\":true},\"company\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:company\"}},{\"sends\":[\"sales:quote_sent\"]},{},{\"number\":{\"k\":\"string\",\"w\":true},\"customer\":{\"k\":\"ref\",\"w\":true,\"t\":\"contacts:contact\"},\"state\":{\"k\":\"enum\",\"w\":true},\"ordered_at\":{\"k\":\"datetime\",\"w\":true},\"currency\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:currency\"},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"total\":{\"k\":\"money\"},\"salesperson\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:user\"},\"terms\":{\"k\":\"text\",\"w\":true},\"cancel_reason\":{\"k\":\"text\",\"w\":true},\"quoted_on\":{\"k\":\"date\",\"w\":true},\"company\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:company\"}},{\"writes\":[\"cancel_reason\",\"state\"]},{\"customer\":{\"k\":\"ref\",\"a\":[\"birthday\",\"company\",\"credit_limit\",\"email\",\"extra\",\"kind\",\"name\",\"notes\",\"orders\",\"owner\",\"parent\",\"people\",\"phone\",\"photo\",\"tags\",\"tax_number\",\"website\"]},\"currency\":{\"k\":\"ref\",\"a\":[\"code\",\"decimals\",\"rounding\"]},\"salesperson\":{\"k\":\"ref\",\"a\":[\"active\",\"companies\",\"company\",\"login\",\"name\",\"roles\",\"tz\"]},\"company\":{\"k\":\"ref\",\"a\":[\"name\"]},\"terms\":{\"k\":\"text\"},\"lines\":{\"k\":\"children\",\"s\":{\"description\":{\"k\":\"text\"},\"quantity\":{\"k\":\"decimal\"},\"price\":{\"k\":\"decimal\"}},\"a\":[\"amount\",\"order\"]}},{\"number\":{\"k\":\"string\",\"w\":true},\"customer\":{\"k\":\"ref\",\"w\":true,\"t\":\"contacts:contact\"},\"state\":{\"k\":\"enum\",\"w\":true},\"ordered_at\":{\"k\":\"datetime\",\"w\":true},\"currency\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:currency\"},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"total\":{\"k\":\"money\"},\"salesperson\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:user\"},\"terms\":{\"k\":\"text\",\"w\":true},\"cancel_reason\":{\"k\":\"text\",\"w\":true},\"quoted_on\":{\"k\":\"date\",\"w\":true},\"company\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:company\"}},{\"targets\":[\"current\",\"new\"]},{\"k\":\"decimal\"},{\"quantity\":{\"k\":\"decimal\"},\"price\":{\"k\":\"decimal\"}},{\"op\":\"mul\",\"args\":[{\"field\":\"quantity\"},{\"field\":\"price\"}],\"scale\":2}]");
 const __znE1 = __znRuntime.entry("sales:order", "defaults", "quoted_on", "get");
 const __znE2 = __znRuntime.entry("sales:order", "checks", "within_credit_limit", "test");
 const __znE3 = __znRuntime.entry("sales:order", "actions", "confirm", "batch");
 const __znE4 = __znRuntime.entry("sales:order", "actions", "cancel", "batch");
 const __znE5 = __znRuntime.entry("sales:order", "actions", "send_quote", "run");
 const __znE6 = __znRuntime.entry("sales:order", "actions", "reopen", "run");
+const __znE7 = __znRuntime.entry("sales:order", "actions", "duplicate", "run");
 export function sales$order$compute$total(batch) {
   return __znRecords.formula(__znS[2], "total", __znS[0], __znS[1], batch, __znDecimal);
 }
@@ -2336,11 +2537,14 @@ export function sales$order$action$cancel(batch, params) {
   return __znRecords.action((rs, c) => __znE4.batch(rs, c), true, "sales:order", __znS[9], __znS[10], batch, params, __znS[11]);
 }
 export function sales$order$action$send_quote(batch, params) {
-  return __znRecords.action((r, c) => __znE5.run(r, c), false, "sales:order", __znS[12], __znS[13], batch, params, undefined, __znS[14]);
+  return __znRecords.action((r, c) => __znE5.run(r, c), false, "sales:order", __znS[12], __znS[13], batch, params, __znS[14]);
 }
 export function sales$order$action$reopen(batch, params) {
   return __znRecords.action((r, c) => __znE6.run(r, c), false, "sales:order", __znS[15], __znS[16], batch, params, __znS[17]);
 }
+export function sales$order$action$duplicate(batch, params) {
+  return __znRecords.action((r, c) => __znE7.run(r, c), false, "sales:order", __znS[18], __znS[19], batch, params, __znS[20]);
+}
 export function sales$order_line$compute$amount(batch) {
-  return __znRecords.formula(__znS[20], "amount", __znS[18], __znS[19], batch, __znDecimal);
+  return __znRecords.formula(__znS[23], "amount", __znS[21], __znS[22], batch, __znDecimal);
 }

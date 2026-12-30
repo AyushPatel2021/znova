@@ -128,6 +128,21 @@ export const Order = model("sales:order", {
         order.cancel_reason = null;
       },
     },
+    /** A draft copy of the order and its lines, opened once made: in front by default, or in a dialog (decisions 4.5). */
+    duplicate: {
+      label: "Duplicate",
+      help: "Makes a quotation with the order's customer, terms and lines, and opens it",
+      ai: "confirm",
+      records: "one",
+      roles: ["user"],
+      target: ["current", "new"],
+      uses: (o) => [o.customer, o.currency, o.salesperson, o.company, o.terms, o.lines.description, o.lines.quantity, o.lines.price],
+      run(order, ctx) {
+        const copy = ctx.create("sales:order", { customer: order.customer, currency: order.currency, salesperson: order.salesperson, company: order.company, terms: order.terms });
+        for (const line of order.lines) ctx.create("sales:order_line", { order: copy, description: line.description, quantity: line.quantity, price: line.price });
+        ctx.open({ record: copy });
+      },
+    },
   },
 
   access: {

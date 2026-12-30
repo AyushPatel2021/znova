@@ -1687,3 +1687,74 @@ type Case = (
     fn(usize) -> String,
     &'static str,
 );
+
+// ── The SDK's `ctx.open` end to end: an action's answer opens what it made | #919 ──
+
+/// The sales example's `duplicate` (targets `current` and `new`) copies Alice's order with its line,
+/// and its answer opens the copy: the bundle's `ctx.open({ record: copy })` writes the copy's label,
+/// and the host answers the id its create made, under the action's model and no target (`current`).
+/// Salespeople read companies here: `duplicate` reads and copies the order's company, and an action
+/// with a path the caller cannot read is not found (`ZN-H424`).
+#[test]
+fn the_duplicate_action_opens_the_copy_it_made() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &common::shop::companies_readable)
+            .await?;
+        let original = s
+            .create(
+                ACME,
+                ALICE,
+                "sales:order",
+                &json!({ "number": "D1", "customer": RICH, "currency": CURRENCY, "salesperson": 1,
+                         "terms": "Net 30",
+                         "lines": [{ "description": "Pen", "quantity": "2", "price": "1.50" }] }),
+            )
+            .await?;
+        let answer = act(&s, ALICE, "duplicate", &json!({ "ids": [original] })).await?;
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+        let created = answer.1["created"].as_array().ok_or("created")?;
+        assert_eq!(created.len(), 2, "the copy and its line: {}", answer.1);
+        let copy = created[0]["id"].as_i64().ok_or("copy id")?;
+        assert_ne!(copy, original);
+        assert_eq!(
+            answer.1["open"],
+            json!({ "model": "sales:order", "id": copy })
+        );
+        // The screen it opens is the draft copy, which Alice reads with the original's terms and line.
+        let (status, read) = s.get(ACME, ALICE, "sales:order", copy).await?;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(
+            (
+                &read["record"]["state"],
+                &read["record"]["terms"],
+                &read["record"]["customer"]
+            ),
+            (&json!("draft"), &json!("Net 30"), &json!(RICH))
+        );
+        let line = created[1]["id"].as_i64().ok_or("line id")?;
+        assert_eq!(
+            created[1]["model"],
+            json!("sales:order_line"),
+            "{}",
+            answer.1
+        );
+        let (status, read) = s.get(ACME, ALICE, "sales:order_line", line).await?;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(
+            (
+                &read["record"]["order"],
+                &read["record"]["description"],
+                &read["record"]["quantity"],
+                &read["record"]["price"]
+            ),
+            // Decimals read at their scale of four.
+            (
+                &json!(copy),
+                &json!("Pen"),
+                &json!("2.0000"),
+                &json!("1.5000")
+            )
+        );
+        Ok(())
+    })?
+}

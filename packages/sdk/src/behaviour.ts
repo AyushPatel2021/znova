@@ -6,6 +6,7 @@
 import { CODES, DefinitionError, MODEL_ID, SNAKE } from "./errors.ts";
 import { CURRENCY_SCALE, type ManifestFormulaJson, type FormulaScale, MAX_FORMULA_SCALE, ROUNDINGS } from "./formula.ts";
 import type { Rounding } from "./decimal.ts";
+import { isTarget, type Target } from "./targets.ts";
 
 /** One per-record function of a section, and how the glue calls it. */
 export type EntryJson =
@@ -17,8 +18,11 @@ export type EntryJson =
   | { readonly kind: "default"; readonly model: string; readonly name: string }
   /** `checks.<name>` with `test` (per record) or `batch` (the rows together). */
   | { readonly kind: "check"; readonly model: string; readonly name: string; readonly uses: readonly string[]; readonly batch: boolean; readonly field?: string }
-  /** `actions.<name>` with `run` (per record) or `batch` (the records together). */
-  | { readonly kind: "action"; readonly model: string; readonly name: string; readonly uses: readonly string[]; readonly batch: boolean; readonly writes?: readonly string[]; readonly sends?: readonly string[] }
+  /**
+   * `actions.<name>` with `run` (per record) or `batch` (the records together); `targets` only when the
+   * manifest declares them (left out: `["current"]`, decisions 4.5), the only targets `ctx.open` may name.
+   */
+  | { readonly kind: "action"; readonly model: string; readonly name: string; readonly uses: readonly string[]; readonly batch: boolean; readonly writes?: readonly string[]; readonly sends?: readonly string[]; readonly targets?: readonly Target[] }
   /** `suggest.<field>`: proposals while a form is edited (held for the frontend; exported only). */
   | { readonly kind: "suggest"; readonly model: string; readonly name: string; readonly uses: readonly string[] };
 
@@ -91,7 +95,7 @@ export function readBehaviour(value: unknown): BehaviourJson {
         return { kind, model, name, uses: uses(), batch: flag(), ...(typeof field === "string" ? { field } : {}) };
       }
       case "action": {
-        allowed(["uses", "batch", "writes", "sends"]);
+        allowed(["uses", "batch", "writes", "sends", "targets"]);
         const names = (key: "writes" | "sends", pattern: RegExp): readonly string[] | undefined => {
           const raw = e[key];
           if (raw === undefined) return undefined;
@@ -100,7 +104,8 @@ export function readBehaviour(value: unknown): BehaviourJson {
         };
         const writes = names("writes", SNAKE);
         const sends = names("sends", MODEL_ID);
-        return { kind, model, name, uses: uses(), batch: flag(), ...(writes === undefined ? {} : { writes }), ...(sends === undefined ? {} : { sends }) };
+        const targets = targetsOf(e["targets"], `${at}.targets`, bad);
+        return { kind, model, name, uses: uses(), batch: flag(), ...(writes === undefined ? {} : { writes }), ...(sends === undefined ? {} : { sends }), ...(targets === undefined ? {} : { targets }) };
       }
     }
   });
@@ -150,4 +155,18 @@ export function readFormula(value: unknown, at: string, bad: (why: string) => ne
       return { op: "sum", path, of: readFormula(node["of"], `${at}.of`, bad, depth + 1) };
     }
   }
+}
+
+// ── Action targets in the glue | #919 ──
+
+/** An action entry's `targets`, as `actionsOf` writes them (decisions 4.5): a non-empty list of target names, each once. */
+function targetsOf(raw: unknown, at: string, bad: (why: string) => never): readonly Target[] | undefined {
+  if (raw === undefined) return undefined;
+  const list = Array.isArray(raw) && raw.length > 0 ? (raw as unknown[]) : bad(at);
+  const out: Target[] = [];
+  for (const [j, t] of list.entries()) {
+    if (!isTarget(t) || out.includes(t)) bad(`${at}/${j}`);
+    out.push(t);
+  }
+  return out;
 }

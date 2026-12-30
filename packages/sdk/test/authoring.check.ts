@@ -196,3 +196,36 @@ export const Extended = extend("test:line", {
     wrong: { label: "Wrong", help: "Reads nothing real", ai: "never", uses: (l) => [l.nope], run() {} },
   },
 });
+
+// ── ctx.open (#919, decisions 2.2): one record or one filter, a target of the six ──
+
+export const Opens = model("test:opens", {
+  label: "Opens",
+  help: "Screens an action opens, as the types check them",
+  fields: { state: f.enum("Status", { draft: "Draft" }).help("State") },
+  actions: {
+    copy: {
+      label: "Copy",
+      help: "Opens a copy",
+      ai: "never",
+      target: ["current", "new"],
+      batch(records, ctx) {
+        const first = records[0];
+        if (first !== undefined) ctx.open({ record: first, target: "new" });
+        ctx.open({ record: ctx.create("test:opens", { state: "draft" }), view: "test:opens_form" });
+        ctx.open({ record: 7n });
+        ctx.open({ model: "test:line", filter: ["amount", ">", "10"] });
+        ctx.open({ filter: { and: [["state", "=", "draft"], { not: ["state", "in", ["draft"]] }] } });
+        ctx.open({});
+        // @ts-expect-error: one record or one filter, never both
+        ctx.open({ record: 7n, filter: ["state", "=", "draft"] });
+        // @ts-expect-error: not a target
+        ctx.open({ target: "nope" });
+        // @ts-expect-error: a filter is the filter JSON, never a string
+        ctx.open({ filter: "state = draft" });
+        // @ts-expect-error: an id is a bigint, a record or a created record
+        ctx.open({ record: 7 });
+      },
+    },
+  },
+});

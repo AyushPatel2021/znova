@@ -17,7 +17,7 @@
 // record is frozen and keeps its state in private fields, so with its classes hardened nothing a compute
 // reaches from a record is a place an action could have stored a function (review of #119, round 3).
 
-import type { Batch, Column, ColumnsResult, Nested, Params, TextColumn, Violation, WriteOp, WriteSet } from "./logic-types.ts";
+import type { Batch, Column, ColumnsResult, Nested, OpenJson, Params, TextColumn, Violation, WriteOp, WriteSet } from "./logic-types.ts";
 import type { FormulaJson } from "./formula.ts";
 import type { Parsed, Rounding } from "./decimal.ts";
 import { hardener } from "./harden.ts";
@@ -76,6 +76,8 @@ const CODE_WRITE = "ZN-M055";
 const CODE_MAIL = "ZN-M108";
 const CODE_READ = "ZN-M052";
 const CODE_COMPANIES_PAGE = "ZN-L620";
+/** A malformed `ctx.open`: a second one in a run, an undeclared target, a record with a filter (decisions 2.2). */
+const CODE_OPEN = "ZN-L633";
 /** A cut to the currency evaluated without its decimals: the glue passes none (internal). */
 const CODE_NO_DECIMALS = "ZN-S360";
 /** A currency's decimals outside 0 to 18. */
@@ -103,7 +105,9 @@ const ZERO = /^-?0(?:\.0*)?$/;
 // own are read with `hasOwn`, and property descriptors have no prototype (`Bare`). Decisions 4 "Module code
 // cannot replace what the bundle's libraries call" says what stays open until the realm's intrinsics are
 // frozen.
-const { freeze, hasOwn, entries, keys } = Object;
+const { freeze, hasOwn, entries, keys, getPrototypeOf, getOwnPropertySymbols } = Object;
+const objectPrototype = Object.prototype;
+const arrayPrototype = Array.prototype;
 /**
  * A property descriptor without a prototype (`{ __proto__: null, get }`): defining a property reads its
  * `get`, `set`, `value`, `writable`, `enumerable` and `configurable` through the prototype chain, so a
@@ -114,7 +118,7 @@ interface Bare extends PropertyDescriptor {
 }
 const defineProperty = Object.defineProperty as <T>(target: T, key: PropertyKey, descriptor: Bare) => T;
 const { isArray } = Array;
-const { isSafeInteger, isInteger } = Number;
+const { isSafeInteger, isInteger, isFinite } = Number;
 const { stringify, parse: parseJson } = JSON;
 const { get: reflectGet, apply: reflectApply } = Reflect;
 const BigIntOf = BigInt;
@@ -142,6 +146,7 @@ const slice = uncurry(String.prototype.slice) as (text: string, start: number, e
 const exec = uncurry(RegExp.prototype.exec) as (re: RegExp, text: string) => RegExpExecArray | null;
 const setAdd = uncurry(Set.prototype.add) as <T>(set: Set<T>, item: T) => Set<T>;
 const setHas = uncurry(Set.prototype.has) as <T>(set: ReadonlySet<T>, item: T) => boolean;
+const setDelete = uncurry(Set.prototype.delete) as <T>(set: Set<T>, item: T) => boolean;
 const splice = uncurry(Array.prototype.splice) as <T>(list: T[], start: number, count: number) => T[];
 const charCodeAt = uncurry(String.prototype.charCodeAt) as (text: string, at: number) => number;
 const ErrorOf = Error;
@@ -602,13 +607,23 @@ class Recorder {
   /** The glue's lists of `writes` and `sends` as given, for the error texts. */
   private readonly writesList: readonly string[];
   private readonly sendsList: readonly string[];
+  /** The action's targets (`["current"]` when it declares none): the only ones `ctx.open` may name, and their list for the error texts. */
+  private readonly targets: ReadonlySet<string>;
+  private readonly targetsList: readonly string[];
+  /** The screen `ctx.open` named, once it did. */
+  private opened: OpenJson | undefined = undefined;
 
-  constructor(model: string, writes?: readonly string[], sends?: readonly string[]) {
+  constructor(model: string, options: ActionOptions | undefined) {
+    const writes = optionList(options, "writes");
+    const sends = optionList(options, "sends");
+    const targets = optionList(options, "targets") ?? DEFAULT_TARGETS;
     this.model = model;
     this.writes = writes === undefined ? undefined : setOf(writes);
     this.sends = sends === undefined ? undefined : setOf(sends);
     this.writesList = writes ?? NONE;
     this.sendsList = sends ?? NONE;
+    this.targets = setOf(targets);
+    this.targetsList = targets;
   }
 
   /** Refuses a change to field `name` of the batch's records that the action's `writes` leaves out. */
@@ -656,20 +671,7 @@ class Recorder {
     };
     if (typeof id !== "string") return bad("give the mail id as a string, e.g. \"sales:quote_sent\"");
     if (this.sends === undefined || !setHas(this.sends, id)) return bad(`${id} is not in the action's sends (${listText(this.sendsList)})`);
-    let target: unknown;
-    if (typeof record === "bigint") target = encode(record, undefined, "record", this);
-    else if (typeof record === "object" && record !== null) {
-      const entry = createdEntry(record);
-      if (entry !== undefined) {
-        if (entry.run !== this.run) return bad(`the created record ${entry.handle.tmp} is not part of this run`);
-        target = { tmp: entry.handle.tmp };
-      } else if ("id" in record) {
-        // Read once: a getter in module code could answer the check with a bigint and the encode with another value.
-        const recordId: unknown = (record as { id: unknown }).id;
-        if (typeof recordId === "bigint") target = encode(recordId, undefined, "record", this);
-      }
-    }
-    if (target === undefined) return bad("the record is a record of the batch, one this run created, or an id (bigint)");
+    const target = this.recordRef(record, bad);
     const op: { op: "send_mail"; mail: string; record: unknown; to?: string[]; cc?: string[]; bcc?: string[]; key?: string; at?: number } = { op: "send_mail", mail: id, record: target };
     if (options !== undefined) {
       if (typeof options !== "object" || options === null || isArray(options)) return bad("options is an object: { to?, cc?, bcc?, key?, at? }");
@@ -708,7 +710,103 @@ class Recorder {
 
   result(): WriteSet {
     const set: WriteSet = this.messages.length === 0 ? { ops: this.ops } : { ops: this.ops, messages: this.messages };
-    return this.companiesNext === undefined ? set : { ...set, companiesNext: this.companiesNext };
+    const paged = this.companiesNext === undefined ? set : { ...set, companiesNext: this.companiesNext };
+    return this.opened === undefined ? paged : { ...paged, open: this.opened };
+  }
+
+  // ── The screen an action opens (decisions 2.2, 4.5) | #919 ──
+
+  /**
+   * The id a write set holds for `record`, a record of the batch, one this run created (`{ tmp }`) or an id
+   * (bigint); `bad` for anything else (`ctx.after.mail`, `ctx.open`).
+   */
+  private recordRef(record: unknown, bad: (why: string) => never): unknown {
+    let target: unknown;
+    if (typeof record === "bigint") target = encode(record, undefined, "record", this);
+    else if (typeof record === "object" && record !== null) {
+      const entry = createdEntry(record);
+      if (entry !== undefined) {
+        if (entry.run !== this.run) return bad(`the created record ${entry.handle.tmp} is not part of this run`);
+        target = { tmp: entry.handle.tmp };
+      } else if ("id" in record) {
+        // Read once: a getter in module code could answer the check with a bigint and the encode with another value.
+        const recordId: unknown = (record as { id: unknown }).id;
+        if (typeof recordId === "bigint") target = encode(recordId, undefined, "record", this);
+      }
+    }
+    return target === undefined ? bad("the record is a record of the batch, one this run created, or an id (bigint)") : target;
+  }
+
+  /**
+   * `ctx.open(where)`: the write set's `open`, checked here as far as the run knows (ZN-L633: a second call, a
+   * blank name, a target the action does not declare, a record with a filter, a filter that is not JSON data); the host checks
+   * the rest (ZN-L630 to ZN-L632). Each key is read once, so what is checked is what is written.
+   */
+  open(where: unknown): void {
+    const bad = (why: string): never => {
+      throw fail(CODE_OPEN, `ctx.open: ${why}`);
+    };
+    if (this.opened !== undefined) return bad("a run opens one screen, and this one already did (a run over several records opens one: open it from batch)");
+    if (typeof where !== "object" || where === null || isArray(where)) return bad("give an object: { model?, record? or filter?, view?, target? }");
+    let model: string | undefined;
+    let view: string | undefined;
+    let target: string | undefined;
+    let record: unknown;
+    let filter: unknown;
+    const given = entries(where);
+    for (let i = 0; i < given.length; i += 1) {
+      // By index, never destructured or iterated (`rowClass`); a key left undefined counts as left out.
+      const pair = given[i];
+      const key = pair?.[0] ?? "";
+      const value: unknown = pair?.[1];
+      if (value === undefined) continue;
+      if (key === "record") record = value;
+      else if (key === "filter") filter = value;
+      else if (key === "model" || key === "view" || key === "target") {
+        if (typeof value !== "string") return bad(`${key} is a string`);
+        if (exec(BLANK, value) !== null) return bad(`${key} is blank: give its name, or leave the key out`);
+        if (key === "model") model = value;
+        else if (key === "view") view = value;
+        else target = value;
+      } else return bad(`unknown key ${stringify(key)}: use model, record, filter, view or target`);
+    }
+    if (target !== undefined && !setHas(this.targets, target)) return bad(`target ${stringify(target)} is not one of the action's targets (${listText(this.targetsList)})`);
+    if (record !== undefined && filter !== undefined) return bad("give a record or a filter, not both");
+    const out: Record<string, unknown> = {};
+    if (record !== undefined) {
+      const id = this.recordRef(record, bad);
+      put(out, "model", this.recordModel(record, model, bad));
+      put(out, "id", id);
+    } else {
+      put(out, "model", model ?? this.model);
+    }
+    if (filter !== undefined) {
+      if (typeof filter !== "object" || filter === null) return bad("filter is the filter JSON: an object, or a [path, op, value] list");
+      put(out, "filter", plainJson(filter, "filter", bad, new SetOf<object>(), 1));
+    }
+    if (view !== undefined) put(out, "view", view);
+    if (target !== undefined) put(out, "target", target);
+    this.opened = out as OpenJson;
+  }
+
+  /**
+   * The model `record` (already checked by `recordRef`) opens under, `model` the one `ctx.open` named: a record
+   * this run created opens under its own model and a record of this run's batch under the action's, which a named
+   * model must equal; an id under the named model or the action's. Any other record (a related record, a child
+   * row, a batch record of another run, an `{ id }` object) says nothing of its model, so it needs one named.
+   */
+  private recordModel(record: unknown, model: string | undefined, bad: (why: string) => never): string {
+    if (typeof record === "bigint") return model ?? this.model;
+    const created = createdEntry(record);
+    if (created !== undefined) {
+      if (model !== undefined && model !== created.handle.model) return bad(`the created record ${created.handle.tmp} is a ${created.handle.model}, not a ${model}`);
+      return created.handle.model;
+    }
+    if (draftRecorder(record) === this) {
+      if (model !== undefined && model !== this.model) return bad(`a record of the batch is a ${this.model}, not a ${model}`);
+      return this.model;
+    }
+    return model ?? bad("the record is not one of the batch or one this run created, so name its model: { model, record } (a related record or a child row opens under its own model, never the action's)");
   }
 }
 
@@ -1014,10 +1112,16 @@ function actionCtx(params: Params, rec: Recorder): Record<string, unknown> {
         throw fail("ZN-M053", "ctx.after.job effects are declared but not run yet: they need the jobs outbox");
       },
     }),
+    open(where: unknown) {
+      rec.open(where);
+    },
   });
 }
 
-/** `actions.<name>.run` per record (or `.batch` over all of them); the write set of the run. */
+/**
+ * `actions.<name>.run` per record (or `.batch` over all of them); the write set of the run. `options` holds what
+ * the action declares besides its reads, each key only when declared (the glue's one frozen object).
+ */
 export function action(
   run: (rows: unknown, ctx: unknown) => unknown,
   batchForm: boolean,
@@ -1026,10 +1130,9 @@ export function action(
   fields: Shape,
   batch: Batch,
   params: Params,
-  writes?: readonly string[],
-  sends?: readonly string[],
+  options?: ActionOptions,
 ): WriteSet {
-  const rec = new Recorder(model, writes, sends);
+  const rec = new Recorder(model, options);
   const Draft = draftClass(reads, fields);
   const ctx = actionCtx(params, rec);
   if (batchForm) {
@@ -1543,4 +1646,86 @@ function decimalsOf(v: unknown): number {
     throw fail(CODE_DECIMALS, `a currency's decimals are ${shown}, not a whole number from 0 to ${StringOf(MAX_CURRENCY_DECIMALS)}`);
   }
   return n;
+}
+
+// ── Action options and plain JSON data | #919 ──
+
+/** The targets of an action that declares none (decisions 4.5). */
+const DEFAULT_TARGETS: readonly string[] = freeze(["current"]);
+
+/** An empty or all-whitespace name, with whitespace as the host's write set reader counts it (Rust's `trim`). */
+const BLANK = /^\p{White_Space}*$/u;
+
+/**
+ * The most levels of lists and objects a filter in `ctx.open` nests (the filter itself is level 1): the host parses
+ * a write set with serde_json's recursion stop of 128 on, which reads at most 127 levels, and the write set's root
+ * and its `open` take two, so a deeper filter could never reach the host's checks (`zn-runtime` `quickjs/from_js.rs`).
+ */
+export const MAX_OPEN_FILTER_DEPTH = 125;
+
+/** The recorder of `record` when it is an action draft, read from its private field (a proxy or any other object has none). */
+function draftRecorder(record: unknown): Recorder | undefined {
+  if (typeof record !== "object" || record === null) return undefined;
+  try {
+    return recorderOf(record as DraftBase);
+  } catch {
+    // Reading a private field of an object that lacks it throws a TypeError, without running module code.
+    return undefined;
+  }
+}
+
+/** What an action declares besides its reads, as the glue passes it: each key only when the manifest has it. */
+export interface ActionOptions {
+  /** The fields of its records it may set (left out: every writable one). */
+  readonly writes?: readonly string[];
+  /** The mails `ctx.after.mail` may send (left out: none). */
+  readonly sends?: readonly string[];
+  /** The targets `ctx.open` may name (left out: `current`, decisions 4.5). */
+  readonly targets?: readonly string[];
+}
+
+/**
+ * The list `key` of `options`, read only when `options` owns it: module code could put the key on
+ * Object.prototype, and an inherited `targets` would widen what `ctx.open` may name.
+ */
+function optionList(options: ActionOptions | undefined, key: keyof ActionOptions): readonly string[] | undefined {
+  return options !== undefined && hasOwn(options, key) ? options[key] : undefined;
+}
+
+/**
+ * A copy of `value` (at `at`, for the error texts) when it is plain JSON data: null, a boolean, a finite number, a
+ * string, an array or an object literal (its prototype `Array.prototype`, `Object.prototype` or `null`) with string
+ * keys, all the way down; `bad` otherwise, and for a value that holds itself (`onPath`, the objects being walked).
+ * Walked by index with the captured built-ins, each property read once, so the copy is what was checked.
+ */
+function plainJson(value: unknown, at: string, bad: (why: string) => never, onPath: Set<object>, depth: number): unknown {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number") return isFinite(value) ? value : bad(`${at} is ${StringOf(value)}, which JSON cannot hold`);
+  if (typeof value === "bigint") return bad(`${at} is a bigint, which JSON cannot hold: write an id as a number or as its decimal text`);
+  if (typeof value !== "object") return bad(`${at} is ${typeof value === "undefined" ? "undefined" : `a ${typeof value}`}, not JSON data`);
+  if (setHas(onPath, value)) return bad(`${at} holds itself`);
+  if (depth > MAX_OPEN_FILTER_DEPTH) return bad(`${at} nests a list or an object deeper than ${StringOf(MAX_OPEN_FILTER_DEPTH)} levels, past what the host reads`);
+  if (getOwnPropertySymbols(value).length > 0) return bad(`${at} has a symbol key, not JSON data`);
+  const prototype: unknown = getPrototypeOf(value);
+  setAdd(onPath, value);
+  let out: unknown[] | Record<string, unknown>;
+  if (isArray(value)) {
+    if (prototype !== arrayPrototype) return bad(`${at} is not a plain array`);
+    const list: readonly unknown[] = value;
+    const copy: unknown[] = [];
+    for (let i = 0; i < list.length; i += 1) push(copy, plainJson(list[i], `${at}/${StringOf(i)}`, bad, onPath, depth + 1));
+    out = copy;
+  } else {
+    if (prototype !== objectPrototype && prototype !== null) return bad(`${at} is not a plain object`);
+    const copy: Record<string, unknown> = {};
+    const given = entries(value);
+    for (let i = 0; i < given.length; i += 1) {
+      const pair = given[i];
+      const key = pair?.[0] ?? "";
+      put(copy, key, plainJson(pair?.[1], `${at}.${key}`, bad, onPath, depth + 1));
+    }
+    out = copy;
+  }
+  setDelete(onPath, value);
+  return out;
 }

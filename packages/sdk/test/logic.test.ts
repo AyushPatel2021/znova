@@ -486,6 +486,7 @@ test("every call kind of the glue fails the build when recorded but not kept; a 
           return true;
         },
       );
+      assert.equal(existsSync(join(root, "dist/logic.js")), false, `${name}: no bundle is written`);
     }
     // A compute's get cannot differ: the purity check reads only a function written in the entry, before any module code runs.
     const compute = writeModule(join(dir, "compute-get"), {
@@ -493,6 +494,7 @@ test("every call kind of the glue fails the build when recorded but not kept; a 
       "models/item.ts": ITEM_950_ALL("").replace("get: (i) => (i.price ?? 0) + 1", "get: inBundle ? undefined : (i) => (i.price ?? 0) + 1"),
     });
     await assert.rejects(() => build({ dir: compute }), /ZN-M171: models\/item\.ts:\d+ has get of compute total that is not a function written in the entry/);
+    assert.equal(existsSync(join(compute, "dist/logic.js")), false, "compute-get: no bundle is written");
   });
 });
 

@@ -382,7 +382,7 @@ interface Ctx {
 
 /** Runs one action over order 4 whose `sends` lists `t:quote_sent`. */
 function send(body: (order: { readonly id: bigint }, ctx: Ctx) => void, sends: readonly string[] | undefined = ["t:quote_sent"]): unknown {
-  return records.action((o: unknown, c: unknown) => body(o as { id: bigint }, c as Ctx), false, "t:order", READS, FIELDS, ONE, PARAMS, undefined, sends);
+  return records.action((o: unknown, c: unknown) => body(o as { id: bigint }, c as Ctx), false, "t:order", READS, FIELDS, ONE, PARAMS, sends === undefined ? undefined : { sends });
 }
 
 function addresses(n: number): string[] {

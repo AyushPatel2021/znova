@@ -21,10 +21,10 @@ export { mailbox } from "./mailbox.ts";
 export type { InboundMail, Mailbox, MailboxCtx, MailboxDef } from "./mailbox.ts";
 export type { MailAccept, MailboxJson, MailFromJson, MailJson, MailStream, TimelineJson } from "./manifest.ts";
 export type { PrincipalOptions } from "./logic.ts";
-export type { Batch, Column, ColumnsResult, Id, Nested, Params, TextColumn, TmpRef, TypedColumn, Values, Violation, WriteOp, WriteSet } from "./logic-types.ts";
+export type { Batch, Column, ColumnsResult, Id, Nested, OpenJson, Params, TextColumn, TmpRef, TypedColumn, Values, Violation, WriteOp, WriteSet } from "./logic-types.ts";
 // The authoring contract (decisions 4 "Module authoring"): one file per model with sections.
 export { model, extend } from "./define.ts";
-export type { AccessSection, ActionCtx, ActionEntry, AfterCtx, SendOptions, AuthoredExtension, AuthoredModel, CallCtx, ChainFields, CheckEntry, ComputeEntry, DefaultEntry, Effect, ExtendSections, Failure, ModelSections, OpList, OpName, RuleEntry, SuggestEntry } from "./define.ts";
+export type { AccessSection, ActionCtx, ActionEntry, AfterCtx, SendOptions, AuthoredExtension, AuthoredModel, CallCtx, ChainFields, CheckEntry, ComputeEntry, DefaultEntry, Effect, ExtendSections, Failure, ModelSections, OpList, OpName, OpenScreen, RuleEntry, SuggestEntry } from "./define.ts";
 // FieldChain is a type only: chains are made by `f`, never with `new`.
 export type { FieldChain, Spec } from "./chain.ts";
 // Condition and Num are types only: their values are built by the recording, never with `new`.

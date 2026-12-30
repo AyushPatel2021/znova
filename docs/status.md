@@ -222,8 +222,11 @@ declares `targets` (`target` in the SDK), checked against the table `zn_engine::
 `packages/sdk/src/targets.ts` (`ZN-E564`, `ZN-E565`, SDK `ZN-M221`, `ZN-M222`), left out `["current"]`, so no dist
 moved. PR 2a, the host: a write set's `open` is checked in the shared write path before its first op
 (`records/open.rs`; `ZN-L630`-`ZN-L632` through `ZN-H423`, a schedule's always refused) and answered with its label
-resolved, no statement added. Next: PR 2b (the SDK's `ctx.open`, `ZN-L633`, the end-to-end test) and PR 3 (the
-`action-button` `target`, `ZN-E566`).
+resolved, no statement added. PR 2b, the SDK: `ctx.open` writes the write set's `open` with the action's declared
+targets (the glue's one options object), refusing a second call, an undeclared target, a record with a filter, a
+record whose model it cannot tell, or a filter that is not JSON data (`ZN-L633`, 422); the sales example's
+`duplicate` opens its copy, end to end in `tests/actions.rs`. Next: PR 3 (the `action-button` `target`,
+`ZN-E566`) and typed run-time filters (#961).
 The server's outbound client (EG1, #943; decisions 7.2 "Shared bounds"): the start builds one `zn_egress::Egress`
 from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; out of range `ZN-H430` with `ZN-G819`,
 root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).

@@ -222,7 +222,7 @@ test("an action's assignments become one update per record, and children adds be
 
 test("an action may set only writable fields, only those its writes list, and read only its uses", () => {
   const run = (body: (o: Record<string, unknown>) => void, writes?: readonly string[]): unknown =>
-    records.action((o: unknown) => body(o as Record<string, unknown>), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), PARAMS, writes);
+    records.action((o: unknown) => body(o as Record<string, unknown>), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), PARAMS, writes === undefined ? undefined : { writes });
   assert.throws(() => run((o) => (o["total"] = "1")), /ZN-M055: total is computed/);
   assert.throws(() => run((o) => (o["lines"] = [])), /ZN-M055: lines is a children field/);
   assert.throws(() => run((o) => (o["terms"] = "x"), ["state"]), /ZN-M055: terms is changed but not declared in the action's writes \(state\)/);
@@ -295,8 +295,8 @@ test("the typed registry lists every model's fields with their kinds", () => {
 // ── The manifests before the contract ──
 
 /** A manifest with what the contract changes on purpose taken out. */
-/** Actions the contract's examples added (`<model> <action>`): new behaviour, not a changed one. */
-const NEW_ACTIONS: ReadonlySet<string> = new Set(["sales:order reopen", "sales:order send_quote"]);
+/** Actions the contract's examples added (`<model> <action>`): new behaviour, not a changed one (`duplicate`: the screen an action opens, #919). */
+const NEW_ACTIONS: ReadonlySet<string> = new Set(["sales:order reopen", "sales:order send_quote", "sales:order duplicate"]);
 /** Fields the privacy contract's examples added (`<model> <field>`): a sensitive field with lookup; the sequences contract's order company, the number's scope; the brand fields of base's company (decisions 7.24, #554); and the decimals of the spec base's currency (decisions 7.20 part 2, #428). */
 const NEW_FIELDS: ReadonlySet<string> = new Set(["contacts:contact tax_number", "sales:order company", "base:company logo", "base:company color", "base:company accent", "base:currency decimals"]);
 /** Constraints added since (`<model> <constraint>`): the hex form of base's brand colours (#554), the layout store contract of base's preferences (#607), and the caller check of the contacts example (#783). */
@@ -309,13 +309,13 @@ const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "
  * sales example gained its views (decisions 4.2 part 11.3) and their templates, sales_invoicing its view patch
  * (decisions 4.4 part 11), modules/base its glue (#784) and then the currency capability and the principal's
  * language (decisions 7.20 parts 2 and 8, #428), modules/base and the sales example the money evaluator in their
- * bundle's formula library (decisions 7.20 part 5, #429) and then the glue resolving each entry once (#950), the contacts example its caller check (decisions 2.2), and the spec
+ * bundle's formula library (decisions 7.20 part 5, #429), then the glue resolving each entry once (#950), then the glue's `ctx.open` and the sales example's `duplicate` (#919), the contacts example its caller check (decisions 2.2), and the spec
  * base the currency capability (decisions 7.20 part 2).
  */
 const RAISED_VERSIONS: Readonly<Record<string, readonly [string, string]>> = {
-  "examples-sales.json": ["0.2.0", "0.2.4"],
+  "examples-sales.json": ["0.2.0", "0.2.5"],
   "examples-sales_invoicing.json": ["0.1.0", "0.1.1"],
-  "modules-base.json": ["0.5.0", "0.6.2"],
+  "modules-base.json": ["0.5.0", "0.6.3"],
   "examples-contacts.json": ["0.1.0", "0.1.1"],
   "examples-base.json": ["0.2.0", "0.3.0"],
 };
@@ -1056,7 +1056,8 @@ test("extend() adds actions: named for the target, run by the extending module, 
       targets: ["current", "pane"],
     },
   ]);
-  assert.deepEqual(e.authored.entries, [{ kind: "action", model: "t:order", name: "open_invoice", uses: [], batch: false, writes: ["any_field_the_target_has"] }]);
+  // The glue gets the targets the manifest does (#919 PR 2).
+  assert.deepEqual(e.authored.entries, [{ kind: "action", model: "t:order", name: "open_invoice", uses: [], batch: false, writes: ["any_field_the_target_has"], targets: ["current", "pane"] }]);
   const go = { label: "Go", help: "Goes", ai: "never", run() {} } as const;
   assert.throws(() => extend("t:order", { actions: { go: { ...go, roles: ["user"] } } }), /ZN-M047: action go of t:order names the role "user"\n {2}fix: name the roles of an extension's action by id: "<module>:user"/);
   assert.throws(() => extend("t:order", { actions: { go: { ...go, ai: "confirm", sends: ["sent"] } } }), /ZN-M108: sends of action go of t:order names the mail "sent"/);

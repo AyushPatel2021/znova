@@ -644,6 +644,8 @@ const CODE_MAIL = "ZN-M108";
 const CODE_READ = "ZN-M052";
 const CODE_COMPANIES_PAGE = "ZN-L620";
 
+const CODE_OPEN = "ZN-L633";
+
 const CODE_NO_DECIMALS = "ZN-S360";
 
 const CODE_DECIMALS = "ZN-S363";
@@ -670,7 +672,9 @@ const ZERO = /^-?0(?:\.0*)?$/;
 
 
 
-const { freeze, hasOwn, entries, keys } = Object;
+const { freeze, hasOwn, entries, keys, getPrototypeOf, getOwnPropertySymbols } = Object;
+const objectPrototype = Object.prototype;
+const arrayPrototype = Array.prototype;
 
 
 
@@ -681,7 +685,7 @@ const { freeze, hasOwn, entries, keys } = Object;
 
 const defineProperty = Object.defineProperty                                                           ;
 const { isArray } = Array;
-const { isSafeInteger, isInteger } = Number;
+const { isSafeInteger, isInteger, isFinite } = Number;
 const { stringify, parse: parseJson } = JSON;
 const { get: reflectGet, apply: reflectApply } = Reflect;
 const BigIntOf = BigInt;
@@ -709,6 +713,7 @@ const slice = uncurry(String.prototype.slice)                                   
 const exec = uncurry(RegExp.prototype.exec)                                                        ;
 const setAdd = uncurry(Set.prototype.add)                                       ;
 const setHas = uncurry(Set.prototype.has)                                                ;
+const setDelete = uncurry(Set.prototype.delete)                                        ;
 const splice = uncurry(Array.prototype.splice)                                                       ;
 const charCodeAt = uncurry(String.prototype.charCodeAt)                                        ;
 const ErrorOf = Error;
@@ -1170,12 +1175,22 @@ class Recorder {
                    writesList                   ;
                    sendsList                   ;
 
-  constructor(model        , writes                    , sends                    ) {
+                   targets                     ;
+                   targetsList                   ;
+
+          opened                       = undefined;
+
+  constructor(model        , options                           ) {
+    const writes = optionList(options, "writes");
+    const sends = optionList(options, "sends");
+    const targets = optionList(options, "targets") ?? DEFAULT_TARGETS;
     this.model = model;
     this.writes = writes === undefined ? undefined : setOf(writes);
     this.sends = sends === undefined ? undefined : setOf(sends);
     this.writesList = writes ?? NONE;
     this.sendsList = sends ?? NONE;
+    this.targets = setOf(targets);
+    this.targetsList = targets;
   }
 
 
@@ -1223,20 +1238,7 @@ class Recorder {
     };
     if (typeof id !== "string") return bad("give the mail id as a string, e.g. \"sales:quote_sent\"");
     if (this.sends === undefined || !setHas(this.sends, id)) return bad(`${id} is not in the action's sends (${listText(this.sendsList)})`);
-    let target         ;
-    if (typeof record === "bigint") target = encode(record, undefined, "record", this);
-    else if (typeof record === "object" && record !== null) {
-      const entry = createdEntry(record);
-      if (entry !== undefined) {
-        if (entry.run !== this.run) return bad(`the created record ${entry.handle.tmp} is not part of this run`);
-        target = { tmp: entry.handle.tmp };
-      } else if ("id" in record) {
-
-        const recordId          = (record                   ).id;
-        if (typeof recordId === "bigint") target = encode(recordId, undefined, "record", this);
-      }
-    }
-    if (target === undefined) return bad("the record is a record of the batch, one this run created, or an id (bigint)");
+    const target = this.recordRef(record, bad);
     const op                                                                                                                              = { op: "send_mail", mail: id, record: target };
     if (options !== undefined) {
       if (typeof options !== "object" || options === null || isArray(options)) return bad("options is an object: { to?, cc?, bcc?, key?, at? }");
@@ -1275,7 +1277,103 @@ class Recorder {
 
   result()           {
     const set           = this.messages.length === 0 ? { ops: this.ops } : { ops: this.ops, messages: this.messages };
-    return this.companiesNext === undefined ? set : { ...set, companiesNext: this.companiesNext };
+    const paged = this.companiesNext === undefined ? set : { ...set, companiesNext: this.companiesNext };
+    return this.opened === undefined ? paged : { ...paged, open: this.opened };
+  }
+
+
+
+
+
+
+
+          recordRef(record         , bad                        )          {
+    let target         ;
+    if (typeof record === "bigint") target = encode(record, undefined, "record", this);
+    else if (typeof record === "object" && record !== null) {
+      const entry = createdEntry(record);
+      if (entry !== undefined) {
+        if (entry.run !== this.run) return bad(`the created record ${entry.handle.tmp} is not part of this run`);
+        target = { tmp: entry.handle.tmp };
+      } else if ("id" in record) {
+
+        const recordId          = (record                   ).id;
+        if (typeof recordId === "bigint") target = encode(recordId, undefined, "record", this);
+      }
+    }
+    return target === undefined ? bad("the record is a record of the batch, one this run created, or an id (bigint)") : target;
+  }
+
+
+
+
+
+
+  open(where         )       {
+    const bad = (why        )        => {
+      throw fail(CODE_OPEN, `ctx.open: ${why}`);
+    };
+    if (this.opened !== undefined) return bad("a run opens one screen, and this one already did (a run over several records opens one: open it from batch)");
+    if (typeof where !== "object" || where === null || isArray(where)) return bad("give an object: { model?, record? or filter?, view?, target? }");
+    let model                    ;
+    let view                    ;
+    let target                    ;
+    let record         ;
+    let filter         ;
+    const given = entries(where);
+    for (let i = 0; i < given.length; i += 1) {
+
+      const pair = given[i];
+      const key = pair?.[0] ?? "";
+      const value          = pair?.[1];
+      if (value === undefined) continue;
+      if (key === "record") record = value;
+      else if (key === "filter") filter = value;
+      else if (key === "model" || key === "view" || key === "target") {
+        if (typeof value !== "string") return bad(`${key} is a string`);
+        if (exec(BLANK, value) !== null) return bad(`${key} is blank: give its name, or leave the key out`);
+        if (key === "model") model = value;
+        else if (key === "view") view = value;
+        else target = value;
+      } else return bad(`unknown key ${stringify(key)}: use model, record, filter, view or target`);
+    }
+    if (target !== undefined && !setHas(this.targets, target)) return bad(`target ${stringify(target)} is not one of the action's targets (${listText(this.targetsList)})`);
+    if (record !== undefined && filter !== undefined) return bad("give a record or a filter, not both");
+    const out                          = {};
+    if (record !== undefined) {
+      const id = this.recordRef(record, bad);
+      put(out, "model", this.recordModel(record, model, bad));
+      put(out, "id", id);
+    } else {
+      put(out, "model", model ?? this.model);
+    }
+    if (filter !== undefined) {
+      if (typeof filter !== "object" || filter === null) return bad("filter is the filter JSON: an object, or a [path, op, value] list");
+      put(out, "filter", plainJson(filter, "filter", bad, new SetOf        (), 1));
+    }
+    if (view !== undefined) put(out, "view", view);
+    if (target !== undefined) put(out, "target", target);
+    this.opened = out            ;
+  }
+
+
+
+
+
+
+
+          recordModel(record         , model                    , bad                        )         {
+    if (typeof record === "bigint") return model ?? this.model;
+    const created = createdEntry(record);
+    if (created !== undefined) {
+      if (model !== undefined && model !== created.handle.model) return bad(`the created record ${created.handle.tmp} is a ${created.handle.model}, not a ${model}`);
+      return created.handle.model;
+    }
+    if (draftRecorder(record) === this) {
+      if (model !== undefined && model !== this.model) return bad(`a record of the batch is a ${this.model}, not a ${model}`);
+      return this.model;
+    }
+    return model ?? bad("the record is not one of the batch or one this run created, so name its model: { model, record } (a related record or a child row opens under its own model, never the action's)");
   }
 }
 
@@ -1581,8 +1679,14 @@ function actionCtx(params        , rec          )                          {
         throw fail("ZN-M053", "ctx.after.job effects are declared but not run yet: they need the jobs outbox");
       },
     }),
+    open(where         ) {
+      rec.open(where);
+    },
   });
 }
+
+
+
 
 
        function action(
@@ -1593,10 +1697,9 @@ function actionCtx(params        , rec          )                          {
   fields       ,
   batch       ,
   params        ,
-  writes                    ,
-  sends                    ,
+  options                ,
 )           {
-  const rec = new Recorder(model, writes, sends);
+  const rec = new Recorder(model, options);
   const Draft = draftClass(reads, fields);
   const ctx = actionCtx(params, rec);
   if (batchForm) {
@@ -2111,7 +2214,89 @@ function decimalsOf(v         )         {
   }
   return n;
 }
-return __znHardener()({ MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, SYSTEM_VALUES, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest });
+
+
+
+
+const DEFAULT_TARGETS                    = freeze(["current"]);
+
+
+const BLANK = /^\p{White_Space}*$/u;
+
+
+
+
+
+
+       const MAX_OPEN_FILTER_DEPTH = 125;
+
+
+function draftRecorder(record         )                       {
+  if (typeof record !== "object" || record === null) return undefined;
+  try {
+    return recorderOf(record             );
+  } catch {
+
+    return undefined;
+  }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+function optionList(options                           , key                     )                                {
+  return options !== undefined && hasOwn(options, key) ? options[key] : undefined;
+}
+
+
+
+
+
+
+
+function plainJson(value         , at        , bad                        , onPath             , depth        )          {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number") return isFinite(value) ? value : bad(`${at} is ${StringOf(value)}, which JSON cannot hold`);
+  if (typeof value === "bigint") return bad(`${at} is a bigint, which JSON cannot hold: write an id as a number or as its decimal text`);
+  if (typeof value !== "object") return bad(`${at} is ${typeof value === "undefined" ? "undefined" : `a ${typeof value}`}, not JSON data`);
+  if (setHas(onPath, value)) return bad(`${at} holds itself`);
+  if (depth > MAX_OPEN_FILTER_DEPTH) return bad(`${at} nests a list or an object deeper than ${StringOf(MAX_OPEN_FILTER_DEPTH)} levels, past what the host reads`);
+  if (getOwnPropertySymbols(value).length > 0) return bad(`${at} has a symbol key, not JSON data`);
+  const prototype          = getPrototypeOf(value);
+  setAdd(onPath, value);
+  let out                                     ;
+  if (isArray(value)) {
+    if (prototype !== arrayPrototype) return bad(`${at} is not a plain array`);
+    const list                     = value;
+    const copy            = [];
+    for (let i = 0; i < list.length; i += 1) push(copy, plainJson(list[i], `${at}/${StringOf(i)}`, bad, onPath, depth + 1));
+    out = copy;
+  } else {
+    if (prototype !== objectPrototype && prototype !== null) return bad(`${at} is not a plain object`);
+    const copy                          = {};
+    const given = entries(value);
+    for (let i = 0; i < given.length; i += 1) {
+      const pair = given[i];
+      const key = pair?.[0] ?? "";
+      put(copy, key, plainJson(pair?.[1], `${at}.${key}`, bad, onPath, depth + 1));
+    }
+    out = copy;
+  }
+  setDelete(onPath, value);
+  return out;
+}
+return __znHardener()({ MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, MAX_OPEN_FILTER_DEPTH, SYSTEM_VALUES, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest });
 })();
 // Checks the reference data models share. Plain functions: model files import them, tests call them.
 

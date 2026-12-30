@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "sales",
-    "version": "0.2.4",
+    "version": "0.2.5",
     "framework": "^0.1",
     "label": "Sales",
     "summary": "Quotations and sales orders",
@@ -331,6 +331,31 @@
           "writes": [
             "cancel_reason",
             "state"
+          ]
+        },
+        {
+          "name": "duplicate",
+          "label": "Duplicate",
+          "help": "Makes a quotation with the order's customer, terms and lines, and opens it",
+          "function": "sales$order$action$duplicate",
+          "ai": "confirm",
+          "records": "one",
+          "roles": [
+            "sales:user"
+          ],
+          "reads": [
+            "customer",
+            "currency",
+            "salesperson",
+            "company",
+            "terms",
+            "lines.description",
+            "lines.quantity",
+            "lines.price"
+          ],
+          "targets": [
+            "current",
+            "new"
           ]
         }
       ]
@@ -779,11 +804,12 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "8fe9ff0db8fb491cc52c421f612f63babeb7d510dcaf723fb184389335b2ace9",
+    "sha256": "50e8d2bb732d3393c38d8970a9f2e65057957519d6f82a12c1187d91ee70eeca",
     "exports": [
       "expireQuotations",
       "sales$order$action$cancel",
       "sales$order$action$confirm",
+      "sales$order$action$duplicate",
       "sales$order$action$reopen",
       "sales$order$action$send_quote",
       "sales$order$check$within_credit_limit",
@@ -810,19 +836,19 @@
       },
       {
         "path": "models/contacts_contact.ts",
-        "line": 2117
+        "line": 2302
       },
       {
         "path": "models/order.ts",
-        "line": 2132
+        "line": 2317
       },
       {
         "path": "models/order_line.ts",
-        "line": 2287
+        "line": 2487
       },
       {
         "path": "@znova/sdk/glue",
-        "line": 2316
+        "line": 2516
       }
     ]
   }

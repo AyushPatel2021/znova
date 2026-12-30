@@ -1,7 +1,7 @@
 // Module code shares the logic bundle's realm and runs its top level before any glue call, so it can replace
 // a built-in the bundle's libraries would call (decisions 4 "Module code cannot replace what the bundle's
 // libraries call"). `fixtures/intrinsics.ts` runs every glue path (actions and their write sets, mail
-// options, checks, batch checks, computes, formulas, suggestions, the runtime's model registry, decimal
+// options, the screen an action opens, checks, batch checks, computes, formulas, suggestions, the runtime's model registry, decimal
 // errors) once, then again under each such patch alone, in a process of its own; every result must be the
 // same as without the patch.
 
@@ -63,6 +63,13 @@ test("without a patch, every glue path gives its result: the write set, the refu
   assert.deepEqual(ok("suggest"), ["2.50", "3.00"]);
   assert.deepEqual(ok("runtime: model, definition, twice"), { frozen: true, same: true, twice: true });
   assert.match((baseline["decimal: a bad rounding mode"] as { error: string }).error, /use half_up, half_even, down, up, floor, ceiling$/);
+  // ctx.open (#919): the write set's `open`, the filter copied as given.
+  assert.deepEqual((ok("open: a record, a view and a declared target") as { open: unknown }).open, { model: "crm:item", id: 1, view: "crm:item_form", target: "pane" });
+  assert.deepEqual((ok("open: a created record") as { open: unknown }).open, { model: "crm:tag", id: { tmp: "new1" } });
+  assert.deepEqual((ok("open: a related record under its model") as { open: unknown }).open, { model: "crm:item", id: 5 });
+  const part = ["note", "=", "x"];
+  assert.deepEqual((ok("open: a filter, copied, a part met twice") as { open: unknown }).open, { model: "crm:item", filter: { and: [["amount", ">=", 2], { not: ["note", "in", ["a", null]] }, { or: [part, part] }] } });
+  for (const name of Object.keys(baseline).filter((n) => n.startsWith("open: ") && n.endsWith("(ZN-L633)"))) refused(name, "ZN-L633");
 });
 
 test("each patch module code could make before a glue call changes no result", () => {
@@ -114,6 +121,13 @@ test("each patch module code could make before a glue call changes no result", (
     "String.prototype[Symbol.iterator]",
     "RegExp.prototype.test",
     "JSON.stringify",
+    "Object.getPrototypeOf",
+    "Object.getOwnPropertySymbols",
+    "Number.isFinite",
+    "Set.prototype.delete",
+    "Object.prototype value targets",
+    "Object.prototype setter model",
+    "Object.prototype setter open",
   ]);
   for (const run of report.runs) {
     const out = JSON.parse(run.out) as Readonly<Record<string, Result>>;

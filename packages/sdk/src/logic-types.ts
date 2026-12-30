@@ -8,6 +8,7 @@
 //   export function withinCredit(batch: Batch, params: Params): Violation[] { ... } a logic constraint
 //   export function confirmOrders(batch: Batch, params: Params): WriteSet { ... }  an action
 
+import type { FilterJson } from "./filter.ts";
 import type { Json } from "./manifest.ts";
 
 /**
@@ -154,4 +155,20 @@ export interface WriteSet {
    * messages of every call join one write set, applied once. Any other value is `ZN-L620`.
    */
   readonly companiesNext?: string;
+  /**
+   * The one screen the action opens once it has run (decisions 2.2 and 4.5): a record of `model` (`id`: an id
+   * or the `tmp` label of a create op of this write set), the model's list under `filter`, or the list (neither,
+   * never both); `view` a view of that model, `target` one of the action's declared targets. `model` left out
+   * is the action's own. Only an action's write set may hold it (ZN-L631).
+   */
+  readonly open?: OpenJson;
+}
+
+/** An action's `open` in its write set (`WriteSet.open`). */
+export interface OpenJson {
+  readonly model?: string;
+  readonly id?: Id;
+  readonly filter?: FilterJson;
+  readonly view?: string;
+  readonly target?: string;
 }
