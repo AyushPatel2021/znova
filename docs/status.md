@@ -228,7 +228,12 @@ record whose model it cannot tell, or a filter that is not JSON data (`ZN-L633`,
 `duplicate` opens its copy, end to end in `tests/actions.rs`. Next: PR 3 (the `action-button` `target`,
 `ZN-E566`) and typed run-time filters (#961).
 The SDK's licence notice in built modules (owner, 2026-12-30; decisions 9): a bundle holding SDK code opens with a
-one-line comment and `zn-build` writes `dist/NOTICE` from `packages/sdk/NOTICE`; base 0.6.4, the sales example 0.2.6.
+one-line comment and `zn-build` writes `dist/NOTICE` from `packages/sdk/NOTICE`; since base 0.6.4 and the sales example 0.2.6.
+The records runtime's writes (#977, #980; decisions 4 "What an action writes, and in which order"): `ctx.delete` names the
+model of a record that is not the batch's or the run's own, a change that must follow another write starts a new update
+op, a record is told by what it is and never by an `id` key, a `ref_many` takes created records and reads back what was
+written, `children` `.remove()` takes its own rows only, and an action returns nothing; end to end in `tests/actions.rs`;
+base 0.6.5, the sales example 0.2.7. Next: PR 2 of #980 (what reads back, and the types).
 The server's outbound client (EG1, #943; decisions 7.2 "Shared bounds"): the start builds one `zn_egress::Egress`
 from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; out of range `ZN-H430` with `ZN-G819`,
 root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).
@@ -297,6 +302,7 @@ date. Reports are kept in the private notes; this table is the public log.
 | 2026-12-29a | measured (main's CI green over the last 100 runs, wall p50 676 s, p90 789 s) | three agents: SQL, engine, jobs and install; server, auth, runtime and the CLI; TypeScript SDK, tools, CI and docs | one P1 (#920: the check parser's address space limit refuses 230 models of 30 fields); P2 #921; P3 batch #922; SQL, engine, jobs and install measured on 1M contacts, orders, lines and jobs with 5,100 tenants: no P1; #891 raised to P1 (a grouped list with no index for its records' order answers 503 at 8.0 s on 1M orders in 37 groups; 3.2 to 4.3 s with the fixes), more P3s in #922 (the phase move's two plan faults, 605 to 794 ms down to 91 to 129 ms); tenant isolation clean on 36 captured statements, FORCE RLS on 41 of 43 tenant tables (the other two are control tables the app role cannot read) |
 | 2026-12-29b | read-only area reviews, early (nothing built or run), counted toward the next review | two agents, one area each: the delete job (zn-server, zn-sql and zn-install cascade) after #927; money after #912; re-check of the 2026-12-28b and 2026-12-29a cascade items | delete job: one P1 (#933, a job whose first walk stamps nothing never leaves its fence), P2 #934 and #935, P3 batch #936; money: no P1, P2 #937 to #939, P3 batch #940; #933 to #935 and part of #936 merged in #948 |
 | 2026-12-30a | read-only code review (nothing built or run; CI timings over 30 runs) | three agents: SQL, engine, jobs and install; server, auth, runtime and the CLI; TypeScript SDK, CI, docs and security; re-check of the 2026-12-29a, 2026-12-28b and the 2026-12-29 area items | no P1; P2 #952 to #955; P3 batch #956; #272 closed |
+| 2026-12-30b | read-only topic reviews, early (nothing built or run), counted toward the next review | eight topics, each followed through every crate it touches: conditions and rules, install and upgrade, computed values, request keys and jobs, read and write rights, operations, files and sign-in, numbering | 27 issues filed (#985 to #1011), eight of them P1 (#985, #993, #994, #996, #997, #998, #1010, #1011), each read again in the code by the lead, none reproduced yet; the security ones kept private and queued as hardening; #320 closed (fixed earlier). Next measured review due by 2027-01-05 |
 
 Next review: measured, due by 2027-01-05. Reviews run on a clock (owner, 2026-12-29):
 read-only every 3 to 4 days and measured once a week, alternating, plus an early area review only when a large
