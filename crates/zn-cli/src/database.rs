@@ -678,7 +678,7 @@ mod tests {
             disabled: vec!["demo".to_owned()],
         };
         let mut out = Vec::new();
-        write_plan(&mut out, &[], &State::default(), true, &plan, "abc")?;
+        write_plan(&mut out, &[], (&State::default(), true), None, &plan, "abc")?;
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("framework migrations: up to date"), "{text}");
         assert!(text.contains("installed: nothing (dev database)"), "{text}");
@@ -688,7 +688,7 @@ mod tests {
         );
         assert!(text.contains("dev build: demo"), "{text}");
         assert!(!text.contains("--confirm-risk"), "{text}");
-        let v = plan_json(&["x"], false, true, &plan, "abc");
+        let v = plan_json(&["x"], (false, true), None, &plan, "abc");
         assert_eq!(v["framework_pending"], json!(["x"]));
         assert_eq!(v["risk"], "R0");
         assert_eq!(v["disabled"], json!(["demo"]));

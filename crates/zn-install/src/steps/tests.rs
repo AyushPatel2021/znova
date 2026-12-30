@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use serde_json::json;
 use zn_engine::manifest::Manifest;
+use zn_engine::physical::{FieldKey, ModelKey};
 use zn_schema::{Ids, PlanInput, Retired};
 use zn_sql::ddl::PrimaryKey;
 
@@ -30,6 +31,22 @@ fn fixture(name: &str) -> Vec<Manifest> {
     let path = repository("crates/zn-schema/tests/fixtures").join(name);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"));
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+/// The ids the fixture `upgrade.json` retires of `every_kind.json`.
+fn upgrade_retired() -> Retired {
+    let model = |stable_id| ModelKey {
+        module: "demo".to_owned(),
+        stable_id,
+    };
+    let mut retired = Retired::default();
+    retired.models.insert(model(7));
+    retired.fields.extend([3, 23].map(|stable_id| FieldKey {
+        model: model(2),
+        declared_by: "demo".to_owned(),
+        stable_id,
+    }));
+    retired
 }
 
 /// The built modules under `folders`.
@@ -105,7 +122,7 @@ fn plans() -> Vec<Plan> {
     ]);
     chain(&[
         (fixture("every_kind.json"), Retired::default()),
-        (fixture("upgrade.json"), Retired::default()),
+        (fixture("upgrade.json"), upgrade_retired()),
     ]);
     let before = item(
         &json!([
@@ -222,7 +239,7 @@ fn every_op_the_planner_emits_reads_back() {
 }
 
 #[test]
-fn every_type_default_check_and_action_reads_back() {
+fn every_type_and_default_reads_back() {
     let types = [
         ColumnType::Text,
         ColumnType::Boolean,
@@ -246,37 +263,8 @@ fn every_type_default_check_and_action_reads_back() {
         DefaultExpr::Now,
         DefaultExpr::SessionUser,
     ];
-    let c = || ident("c");
-    let checks = [
-        Check::MaxChars {
-            column: c(),
-            max: 9,
-        },
-        Check::OneOf {
-            column: c(),
-            values: vec![text("a"), text("b'")],
-        },
-        Check::Octets {
-            column: c(),
-            min: 1,
-            max: 2,
-        },
-        Check::AtLeast {
-            column: c(),
-            min: -1,
-        },
-        Check::Between {
-            column: c(),
-            min: 0,
-            max: i64::MAX,
-        },
-        Check::JsonOctets {
-            column: c(),
-            max: 7,
-        },
-    ];
     let column = |ty, default| Column {
-        name: c(),
+        name: ident("c"),
         ty,
         not_null: false,
         default,
@@ -314,7 +302,49 @@ fn every_type_default_check_and_action_reads_back() {
     };
     steps.extend(types.map(|ty| add(column(ty, None))));
     steps.extend(defaults.map(|d| add(column(ColumnType::Text, Some(d)))));
-    steps.extend(checks.map(|check| {
+    for (i, risk) in [Risk::R0, Risk::R1, Risk::R2, Risk::R3]
+        .into_iter()
+        .enumerate()
+    {
+        steps[i].risk = risk;
+    }
+    let plan = plan_of(steps);
+    assert_eq!(there_and_back(&plan), Ok(plan.steps));
+}
+
+#[test]
+fn every_check_and_delete_action_reads_back() {
+    let text = |s: &str| SqlText::new(s).unwrap_or_else(|| panic!("text"));
+    let c = || ident("c");
+    let checks = [
+        Check::MaxChars {
+            column: c(),
+            max: 9,
+        },
+        Check::OneOf {
+            column: c(),
+            values: vec![text("a"), text("b'")],
+        },
+        Check::Octets {
+            column: c(),
+            min: 1,
+            max: 2,
+        },
+        Check::AtLeast {
+            column: c(),
+            min: -1,
+        },
+        Check::Between {
+            column: c(),
+            min: 0,
+            max: i64::MAX,
+        },
+        Check::JsonOctets {
+            column: c(),
+            max: 7,
+        },
+    ];
+    let mut steps = Vec::from(checks.map(|check| {
         let op = DdlOp::AddCheck {
             table: ident("t"),
             check: NamedCheck {
@@ -342,12 +372,6 @@ fn every_type_default_check_and_action_reads_back() {
         });
         step(Stage::ForeignKey, op)
     }));
-    for (i, risk) in [Risk::R0, Risk::R1, Risk::R2, Risk::R3]
-        .into_iter()
-        .enumerate()
-    {
-        steps[i].risk = risk;
-    }
     let plan = plan_of(steps);
     assert_eq!(there_and_back(&plan), Ok(plan.steps));
 }

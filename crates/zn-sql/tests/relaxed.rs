@@ -208,26 +208,6 @@ async fn the_mark_caps_the_trust_and_a_lowered_wait_keeps_the_one_before_as_the_
         Some((id, ReleasePhase::Expanded))
     );
     assert_eq!(m.latest_releases(3).await?, latest, "the same releases");
-    // The steps come back on every read and go once the release is contracted, on both writes.
-    let steps = || async { Ok::<_, zn_sql::DbError>(m.latest_releases(1).await?[0].steps.clone()) };
-    assert_eq!(steps().await?, Some(serde_json::json!({"v": 1})));
-    let held = m.latest_releases_held(1).await?.0;
-    assert_eq!(held.first(), latest.first(), "beside the lock too");
-    m.set_release_phase_marked(id, ReleasePhase::Contracted, id, 30_000)
-        .await?;
-    assert_eq!(steps().await?, None);
-    let second = m
-        .insert_release_marked(
-            (ReleasePhase::Expanding, "sha", "key"),
-            (serde_json::json!({}), serde_json::json!({"v": 1})),
-            30_000,
-        )
-        .await?;
-    m.set_release_phase(second, ReleasePhase::Expanded).await?;
-    assert_eq!(steps().await?, Some(serde_json::json!({"v": 1})));
-    m.set_release_phase(second, ReleasePhase::Contracted)
-        .await?;
-    assert_eq!(steps().await?, None);
 
     // The database's clock: a wait from now has not passed, none has.
     let from = m.database_clock().await?;
@@ -482,5 +462,38 @@ async fn seen_on_the_run_session(t: &TestDb, m: &Migrator, from: &str) -> Result
     );
     other.unlock().await?;
     drop((older, current));
+    Ok(())
+}
+
+/// A release's steps come back on every read and go once it is contracted, on both writes of the
+/// phase (docs/decisions.md 5 "The recorded steps", #985).
+#[tokio::test]
+async fn a_releases_steps_come_back_until_it_is_contracted() -> Result {
+    let (_t, m) = migrated().await?;
+    let steps = || async { Ok::<_, zn_sql::DbError>(m.latest_releases(1).await?[0].steps.clone()) };
+    let record = || {
+        m.insert_release_marked(
+            (ReleasePhase::Expanding, "sha", "key"),
+            (serde_json::json!({}), serde_json::json!({"v": 1})),
+            30_000,
+        )
+    };
+    let kept = Some(serde_json::json!({"v": 1}));
+    let id = record().await?;
+    m.set_release_phase_marked(id, ReleasePhase::Expanded, id, 30_000)
+        .await?;
+    assert_eq!(steps().await?, kept);
+    let latest = m.latest_releases(1).await?;
+    assert_eq!(m.latest_releases_marked(1).await?.0, latest);
+    assert_eq!(m.latest_releases_held(1).await?.0, latest);
+    m.set_release_phase_marked(id, ReleasePhase::Contracted, id, 30_000)
+        .await?;
+    assert_eq!(steps().await?, None);
+    let second = record().await?;
+    m.set_release_phase(second, ReleasePhase::Expanded).await?;
+    assert_eq!(steps().await?, kept);
+    m.set_release_phase(second, ReleasePhase::Contracted)
+        .await?;
+    assert_eq!(steps().await?, None);
     Ok(())
 }
