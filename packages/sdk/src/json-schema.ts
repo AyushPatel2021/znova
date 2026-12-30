@@ -8,9 +8,10 @@ import { join } from "node:path";
 
 type Schema = boolean | { readonly [key: string]: unknown };
 
-const KNOWN = new Set([
+/** The keywords the reader checks; any other in a schema throws. */
+export const KNOWN: ReadonlySet<string> = new Set([
   "$schema", "$id", "$ref", "$defs", "title", "description", "type", "enum", "const", "properties", "required",
-  "additionalProperties", "items", "prefixItems", "minItems", "maxItems", "oneOf", "not", "pattern", "minLength",
+  "additionalProperties", "items", "prefixItems", "minItems", "maxItems", "oneOf", "not", "pattern", "minLength", "maxLength",
   "minimum", "maximum", "uniqueItems", "minProperties", "maxProperties",
 ]);
 
@@ -71,7 +72,9 @@ export class SchemaSet {
     if (Object.hasOwn(s, "const") && !same(s["const"], value)) fail(`expected ${JSON.stringify(s["const"])}`);
     if (typeof value === "string") {
       if (typeof s["pattern"] === "string" && !new RegExp(s["pattern"], "u").test(value)) fail(`${JSON.stringify(value)} does not match ${s["pattern"]}`);
-      if (typeof s["minLength"] === "number" && value.length < s["minLength"]) fail("too short");
+      // JSON Schema counts characters, not UTF-16 units: an emoji is one.
+      if (typeof s["minLength"] === "number" && Array.from(value).length < s["minLength"]) fail("too short");
+      if (typeof s["maxLength"] === "number" && Array.from(value).length > s["maxLength"]) fail(`longer than ${s["maxLength"]} characters`);
     }
     if (typeof value === "number") {
       if (typeof s["minimum"] === "number" && value < s["minimum"]) fail(`below ${s["minimum"]}`);

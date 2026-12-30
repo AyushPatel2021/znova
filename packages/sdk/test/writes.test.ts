@@ -303,14 +303,15 @@ test("a ref_many takes created records: added once, set, and removed", () => {
     const made = ctx.create("t:tag", {});
     a.tags.add(made);
     a.tags.add(made);
-    seen.push(a.tags.length, a.tags[2] === made);
+    a.tags.add(a.tags[2]);
+    seen.push(a.tags.length);
     a.tags.remove(70n);
     a.tags.set([made]);
     a.tags.add(71n);
     a.tags.remove(made);
     seen.push(a.tags.map((t) => t.id));
   });
-  assert.deepEqual(seen, [3, true, [71n]]);
+  assert.deepEqual(seen, [3, [71n]]);
   assert.deepEqual(ops, [create("t:tag", "new1", {}), update("1", { tags: [71] })]);
 });
 

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { OPS } from "../src/filter.ts";
 import { FIELD_KINDS } from "../src/manifest.ts";
-import { EXAMPLES, readJson, SPEC } from "./helpers.ts";
-import { SchemaSet } from "../src/json-schema.ts";
+import { EXAMPLES, readJson, SPEC, withScratch } from "./helpers.ts";
+import { KNOWN, SchemaSet } from "../src/json-schema.ts";
 
 const schemas = new SchemaSet(SPEC);
 
@@ -14,6 +15,34 @@ test("every example manifest matches manifest.schema.json", () => {
     const manifest = readJson(join(SPEC, "examples", name, "dist/manifest.json"));
     assert.deepEqual(schemas.validate("manifest.schema.json", manifest), [], name);
   }
+});
+
+test("the reader checks every keyword the schemas use, so no schema can use one it lacks", () => {
+  const used = new Set<string>();
+  const walk = (schema: unknown): void => {
+    if (typeof schema !== "object" || schema === null) return;
+    for (const [key, value] of Object.entries(schema)) {
+      used.add(key);
+      if (key === "properties" || key === "$defs") Object.values(value as object).forEach(walk);
+      else if (Array.isArray(value)) value.forEach(walk);
+      else if (key !== "const") walk(value);
+    }
+  };
+  const files = readdirSync(SPEC).filter((name) => name.endsWith(".schema.json"));
+  assert.ok(files.length >= 3);
+  for (const name of files) walk(readJson(join(SPEC, name)));
+  assert.ok(used.has("maxLength"));
+  assert.deepEqual([...used].filter((key) => !KNOWN.has(key)), []);
+});
+
+test("minLength and maxLength count characters, not UTF-16 units", async () => {
+  await withScratch(async (dir) => {
+    writeFileSync(join(dir, "text.schema.json"), JSON.stringify({ type: "string", minLength: 2, maxLength: 3 }));
+    const text = new SchemaSet(dir);
+    for (const value of ["ab", "abc", "\u{1F600}\u{1F600}", "\u{1F600}\u{1F600}\u{1F600}"]) assert.deepEqual(text.validate("text.schema.json", value), [], value);
+    for (const value of ["a", "\u{1F600}"]) assert.deepEqual(text.validate("text.schema.json", value), ["/: too short"], value);
+    assert.deepEqual(text.validate("text.schema.json", "abcd"), ["/: longer than 3 characters"]);
+  });
 });
 
 test("the schema rejects malformed manifests", () => {

@@ -526,7 +526,11 @@ Values in logic (contract, 2026-11-22). One table for every call that builds a b
 | `date` | `Int32Array`, days since 1970-01-01 | bitmap | integer days |
 | `datetime`, system `created_at`, `updated_at` | `Float64Array`, epoch milliseconds UTC, microseconds in the fraction | bitmap | number |
 | `ref_many`, `children`, and a `ref` the call declares a path through | nested batch: `offsets` (`Uint32Array`, length + 1) and a child batch holding `id` plus the declared sub-paths | never null; an empty relation (or null `ref`) owns no child rows | `ref_many`: the full id list; `children`: not writable |
-| `file` | not available to logic (`zn check` refuses the path) | | refused |
+| `file` | not available to logic (`zn check` refuses the path; reading or setting one on a record of an action throws, #980) | | refused |
+
+A compute or default that returns an `int` past 64 bits or a `date` past 32 is refused, never wrapped into the
+column; a `json` one returns plain JSON data, copied as an action's json is (a promise or a record would be stored
+as `{}`); and `get`, `test` and `batch` are plain functions (`ZN-M047` for an async or a generator one) (#980).
 
 - **Decimals and money cross as decimal strings.** Reason: `f64` cannot hold 0.1, and a scaled
   `BigInt64Array` caps money (Postgres `numeric` without scale) at 18 digits and wraps silently when
@@ -6656,7 +6660,7 @@ measured unless marked as a guess.
       private field too, and records, drafts and the record classes' prototypes are frozen, so a record
       owns no property and module code can add none (a `\u0000lines` defined first was read back as
       the relation before). Records cannot be wrapped: a getter called on a Proxy of a record or on an
-      object made with `Object.create(record)` throws a bare TypeError (the private-field brand check). A module that patches any of 55 built-ins at its top level (the array, string, `Set`,
+      object made with `Object.create(record)` throws a bare TypeError (the private-field brand check). A module that patches any of 56 built-ins at its top level (the array, string, `Set`,
       `Map` and `WeakMap` methods above, both iterators, `Object.keys`, `entries`, `freeze`, `hasOwn`,
       `JSON.stringify`, `Function.prototype.call`, `BigInt.prototype.toString`,
       `RegExp.prototype.test`, setters on `Object.prototype` for a field name, `to`, `cc`, `bcc`, `key`,
@@ -6879,7 +6883,19 @@ measured unless marked as a guess.
       call, so `a.customer === b.customer` when they are the same contact); a `children` list shows the
       lines `.add()` gave and hides the ones `.remove()` took, and a `ref_many` list reads back what the run
       wrote (an id as the loaded row of that id, else as a record known by its id), without `uses` too once
-      `.set()` gave the whole list. Computed values (an order total over its
+      `.set()` gave the whole list. *What the run cannot know throws* (#980; lead, 2026-12-30), `ZN-M052`, never
+      `undefined`, which a guard would pass on: the id, computed, system and not given fields of a record the run
+      creates (a row `.add()` gave reads the values it was given, of the fields `uses` declares), every field but the
+      id of a record the run linked by its id, and a file field (`{ "k": "file" }` in the glue; the types leave file
+      fields out). A written `ref` reads as a record too: the loaded one when the id is the same, the record given, else
+      one of those two. For a relation `uses` does not declare the glue names no target fields (the bundle would grow
+      with every relation of every model), so there any name throws. *A record is no field values*: it holds them behind
+      getters, so given to `.add()`, `ctx.create` or `.set()` it wrote nothing, and is now `ZN-M055`; its spread copies
+      nothing and no run-time check can see that, so the types refuse both (a brand on every record that `Values`
+      forbids). `.set({ tags })` gives a `ref_many` its list. *A text for a reference is an id in digits*: nothing
+      resolves a shipped key at run time (install and the CLI do, as `{ "$key" }`), so one is `ZN-M055` instead of a 500 from
+      the host; the type keeps `string`, since `ctx.user` and `ctx.company` are ids as text. A create of another model
+      knows no field kinds, so there the host still judges a text. Computed values (an order total over its
       lines) are not recomputed inside the action: they are recomputed when the write set is applied
       (open item, section 11).
     - What an action writes, and in which order (#977, #980; lead, 2026-12-30). *A record is told by what it

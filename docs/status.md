@@ -233,7 +233,10 @@ The records runtime's writes (#977, #980; decisions 4 "What an action writes, an
 model of a record that is not the batch's or the run's own, a change that must follow another write starts a new update
 op, a record is told by what it is and never by an `id` key, a `ref_many` takes created records and reads back what was
 written, `children` `.remove()` takes its own rows only, and an action returns nothing; end to end in `tests/actions.rs`;
-base 0.6.5, the sales example 0.2.7. Next: PR 2 of #980 (what reads back, and the types).
+since base
+0.6.5 and the sales example 0.2.7. What reads back, and the types (#980, #979): what a run cannot know throws `ZN-M052` instead of
+reading `undefined`, a record or a shipped key given as a value is refused, `.set()` writes a `ref_many`, computes are held
+to their column's range, and a module that declares its `language` builds; base 0.6.6, the sales example 0.2.8.
 The server's outbound client (EG1, #943; decisions 7.2 "Shared bounds"): the start builds one `zn_egress::Egress`
 from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; out of range `ZN-H430` with `ZN-G819`,
 root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).

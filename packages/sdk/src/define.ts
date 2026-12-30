@@ -504,6 +504,7 @@ function fieldDefs(
         compute = { function: fn, depends: formulaPaths(formula), ...(computed.store ? { store: true } : {}), formula };
       } else {
         if (typeof get !== "function") throw fail(`computes.${name} of ${owner} has neither get nor formula`, "write { uses, get(record) { ... } } or { formula: (o) => ... }");
+        plainFunction(`computes.${name} of ${owner}: get`, get);
         const uses = recordPaths(`computes.${name} of ${owner}`, usesLambda, names);
         if (uses.length === 0) throw fail(`computes.${name} of ${owner} uses no field`, "list the paths it reads; a change to one recomputes the record");
         entries.push({ kind: "compute", model: owner, name, uses });
@@ -514,6 +515,7 @@ function fieldDefs(
     let defaultFunction: string | undefined;
     if (fallback !== undefined) {
       if (typeof (fallback as { get?: unknown }).get !== "function") throw fail(`defaults.${name} of ${owner} has no get`, "write { get(ctx) { return ...; } }");
+      plainFunction(`defaults.${name} of ${owner}: get`, (fallback as { get?: unknown }).get);
       defaultFunction = functionFor(owner, "default", name);
       entries.push({ kind: "default", model: owner, name });
     }
@@ -550,6 +552,7 @@ function checksOf(id: string, chains: ChainFields, checks: { readonly [name: str
     } else {
       const batch = batchFn !== undefined;
       if (typeof (batch ? batchFn : test) !== "function") throw fail(`check ${name} of ${id}: ${batch ? "batch" : "test"} is not a function`);
+      plainFunction(`check ${name} of ${id}: ${batch ? "batch" : "test"}`, batch ? batchFn : test);
       const uses = recordPaths(`check ${name} of ${id}`, usesLambda, names);
       if (field !== undefined && (typeof field !== "string" || !names.includes(field))) throw fail(`check ${name} of ${id} points at ${String(field)}, which is not a field of ${id}`);
       entries.push({ kind: "check", model: id, name, uses, batch, ...(typeof field === "string" ? { field } : {}) });
@@ -579,7 +582,7 @@ function actionsOf(id: string, names: readonly string[] | undefined, actions: { 
     const batch = batchFn !== undefined;
     if ((run === undefined) === (batchFn === undefined)) throw fail(`action ${name} of ${id} needs exactly one of run and batch`);
     if (typeof (batch ? batchFn : run) !== "function") throw fail(`action ${name} of ${id}: ${batch ? "batch" : "run"} is not a function`);
-    plainFunction(`action ${name} of ${id}: ${batch ? "batch" : "run"}`, batch ? batchFn : run);
+    plainFunction(`action ${name} of ${id}: ${batch ? "batch" : "run"}`, batch ? batchFn : run, "write a plain function: an action has nothing to wait for, and returns nothing");
     const uses = usesLambda === undefined ? [] : recordPaths(`action ${name} of ${id}`, usesLambda, names);
     const writes = writesList === undefined ? undefined : writesOf(`action ${name} of ${id}`, writesList, names);
     const sends = sendsList === undefined ? undefined : sendsOf(`action ${name} of ${id}`, module, sendsList, ai);
@@ -849,7 +852,7 @@ function targetsOf(what: string, target: unknown): Target[] {
 
 // ── What an action's function may be | #980 ──
 
-/** Refuses an async or a generator function: an action runs to its end in one call and returns nothing. */
-function plainFunction(what: string, fn: unknown): void {
-  if (Object.prototype.toString.call(fn) !== "[object Function]") throw fail(`${what} is an async or a generator function`, "write a plain function: an action has nothing to wait for, and returns nothing");
+/** Refuses an async or a generator function: the engine takes what the one call gives, and runs nothing after it. */
+function plainFunction(what: string, fn: unknown, fix = "write a plain function: it has nothing to wait for, and its result is taken as it returns"): void {
+  if (Object.prototype.toString.call(fn) !== "[object Function]") throw fail(`${what} is an async or a generator function`, fix);
 }
