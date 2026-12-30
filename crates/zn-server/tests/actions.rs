@@ -1186,8 +1186,9 @@ fn an_extension_action_writes_read_only_fields_as_its_own_module_sees_them() -> 
 
 // ── The screen an action's answer opens | #919 ──
 
-/// The test actions `open_set` (targets `current`, `pane`) and `open_plain` (no targets, so
-/// `current` alone): both answer the write set their `set` argument holds as JSON text (`openSet`).
+/// The test actions `open_set` (targets `current`, `pane`), `open_plain` (no targets, so `current`
+/// alone) and `open_terms` (`writes: ["terms"]`): each answers the write set its `set` argument holds
+/// as JSON text (`openSet`).
 fn open_patch(sales: &mut Json) -> Result {
     let order = sales["models"]
         .as_array_mut()
@@ -1205,10 +1206,12 @@ fn open_patch(sales: &mut Json) -> Result {
     };
     let mut targeted = action("open_set");
     targeted["targets"] = json!(["current", "pane"]);
+    let mut terms = action("open_terms");
+    terms["writes"] = json!(["terms"]);
     order["actions"]
         .as_array_mut()
         .ok_or("no actions")?
-        .extend([targeted, action("open_plain")]);
+        .extend([targeted, action("open_plain"), terms]);
     Ok(())
 }
 
@@ -1398,7 +1401,8 @@ fn an_open_the_action_cannot_answer_is_refused_and_writes_nothing() -> Result {
     })?
 }
 
-/// `open` costs no statement (CLAUDE.md rule 17): the same set with and without it sends as many.
+/// `open` costs no statement (CLAUDE.md rule 17): the same set with and without it sends as many,
+/// a filter compiled in process included.
 #[test]
 fn an_open_sends_no_statement() -> Result {
     zn_sql::block_on(async {
@@ -1407,6 +1411,8 @@ fn an_open_sends_no_statement() -> Result {
         for (i, open) in [
             None,
             Some(json!({ "id": { "tmp": "o" }, "view": "sales:order_form", "target": "pane" })),
+            Some(json!({ "view": "sales:order_list",
+                         "filter": { "and": [["state", "=", "draft"], ["customer.name", "starts_with", "Ri"]] } })),
         ]
         .into_iter()
         .enumerate()
@@ -1426,7 +1432,7 @@ fn an_open_sends_no_statement() -> Result {
             assert_eq!(answer.1.get("open").is_some(), open.is_some());
             counts.push((sent.statements, sent.round_trips));
         }
-        assert_eq!(counts[0], counts[1], "{counts:?}");
+        assert!(counts.iter().all(|c| *c == counts[0]), "{counts:?}");
         Ok(())
     })?
 }
@@ -1488,7 +1494,8 @@ fn open_logs() -> &'static (zn_obs::queue::Memory, Option<zn_server::logging::Lo
 }
 
 /// A value in a refused `open`'s filter never reaches the answer or a log line (CLAUDE.md rule 19):
-/// the refusal names the filter's codes and pointers only. The happy path is asserted too: the
+/// the refusal names the filter's codes and pointers only, whether the path, the shape or the value
+/// (a text compared with a money field) is refused. The happy path is asserted too: the
 /// refusal was logged, so the capture saw the line the canary would be in.
 #[test]
 fn a_refused_open_filter_value_reaches_no_answer_and_no_log() -> Result {
@@ -1499,6 +1506,7 @@ fn a_refused_open_filter_value_reaches_no_answer_and_no_log() -> Result {
         for filter in [
             json!(["no_such_field", "=", canary]),
             json!({ "and": [["number", "like", canary], ["state", "in", [canary]]], "x": canary }),
+            json!(["total", ">", canary]),
         ] {
             let set = json!({ "ops": [], "open": { "filter": filter } });
             let answer = open_with(&s, "open_set", &set).await?;
@@ -1531,3 +1539,147 @@ fn a_refused_open_filter_value_reaches_no_answer_and_no_log() -> Result {
         Ok(())
     })?
 }
+
+/// Rule 9 is the opened screen's (docs/decisions.md 2.2): an `open` filter on a field Alice cannot
+/// read answers, as the declaring module wrote it, while the same filter on her record list is
+/// refused. `company.name` goes through `base:company`, which `sales:user` does not read.
+#[test]
+fn an_open_filter_on_an_unreadable_field_answers_and_the_list_refuses_it() -> Result {
+    zn_sql::block_on(async {
+        let s = open_shop().await?;
+        let filter = json!(["company.name", "=", "Acme"]);
+        let set = json!({ "ops": [], "open": { "filter": filter, "view": "sales:order_list" } });
+        let answer = open_with(&s, "open_set", &set).await?;
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+        assert_eq!(
+            answer.1["open"],
+            json!({ "model": "sales:order", "filter": filter, "view": "sales:order_list" })
+        );
+        let list = s
+            .post(
+                ACME,
+                ALICE,
+                "sales:order",
+                "search",
+                &json!({ "filter": filter }),
+            )
+            .await?;
+        assert_eq!(
+            (err(&list).0, err(&list).1),
+            (StatusCode::BAD_REQUEST, "ZN-F201"),
+            "{}",
+            list.1
+        );
+        Ok(())
+    })?
+}
+
+/// A name module logic gives (a model, field, view, mail or target) is echoed in its refusal up to
+/// the longest name the registry holds (`MAX_ID_BYTES`, 128) and never past it: one byte longer and
+/// the refusal names its length only (CLAUDE.md rules 18 and 19). Each refusal answers `ZN-H423`.
+#[test]
+fn a_refused_name_is_echoed_only_up_to_the_longest_registry_name() -> Result {
+    zn_sql::block_on(async {
+        let s = open_shop().await?;
+        let max = zn_engine::registry::MAX_ID_BYTES;
+        let update = |name: &str| {
+            let mut op = json!({ "op": "update", "model": "sales:order", "id": "1", "values": {} });
+            op["values"][name] = json!("x");
+            op
+        };
+        let cases: Vec<Case> = vec![
+            (
+                "open_set",
+                Box::new(|v| json!({ "ops": [], "open": { "target": v } })),
+                name_of,
+                "ZN-L630",
+            ),
+            (
+                "open_set",
+                Box::new(|v| json!({ "ops": [], "open": { "model": v } })),
+                id_of,
+                "ZN-L632",
+            ),
+            (
+                "open_set",
+                Box::new(|v| json!({ "ops": [], "open": { "view": v } })),
+                id_of,
+                "ZN-L632",
+            ),
+            (
+                "open_set",
+                Box::new(|v| json!({ "ops": [{ "op": "create", "model": v, "values": {} }] })),
+                id_of,
+                "ZN-L604",
+            ),
+            (
+                "open_set",
+                Box::new(|v| json!({ "ops": [create_with(v)] })),
+                name_of,
+                "ZN-L604",
+            ),
+            // `open_terms` writes only `terms`: another key is refused before the field is looked up.
+            (
+                "open_terms",
+                Box::new(move |v| json!({ "ops": [update(v)] })),
+                name_of,
+                "ZN-L604",
+            ),
+            (
+                "open_set",
+                Box::new(|v| json!({ "ops": [{ "op": "send_mail", "mail": v, "record": "1" }] })),
+                id_of,
+                "ZN-L604",
+            ),
+        ];
+        for (action, set, make, code) in &cases {
+            for (n, echoed) in [(max, true), (max + 1, false)] {
+                let value = make(n);
+                let answer = open_with(&s, action, &set(&value)).await?;
+                assert_eq!(
+                    (err(&answer).0, err(&answer).1),
+                    (StatusCode::INTERNAL_SERVER_ERROR, "ZN-H423"),
+                    "{action} {n}: {}",
+                    answer.1
+                );
+                let message = answer.1["message"].as_str().unwrap_or_default();
+                assert!(message.contains(code), "{action} {n}: {message}");
+                assert_eq!(message.contains(&value), echoed, "{action} {n}: {message}");
+                if !echoed {
+                    assert!(
+                        message
+                            .contains("129 bytes, longer than any name the registry holds (128)"),
+                        "{action} {n}: {message}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    })?
+}
+
+/// A create of an order Alice may make, also setting field `name`.
+fn create_with(name: &str) -> Json {
+    let mut op = create_op("E1", "o");
+    op["values"][name] = json!("x");
+    op
+}
+
+/// A model or view id of `n` bytes (at least 3).
+fn id_of(n: usize) -> String {
+    format!("x:{}", "y".repeat(n - 2))
+}
+
+/// A plain name of `n` bytes.
+fn name_of(n: usize) -> String {
+    "z".repeat(n)
+}
+
+/// An action, the write set it answers holding a name, how the name of `n` bytes is made, and the
+/// logic code its refusal carries.
+type Case = (
+    &'static str,
+    Box<dyn Fn(&str) -> Json>,
+    fn(usize) -> String,
+    &'static str,
+);

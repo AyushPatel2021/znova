@@ -320,6 +320,7 @@ impl Op<'_> {
             return Err(self.breach(format!("{name:?} is set by the framework")));
         }
         let Some(field) = model.field(name) else {
+            super::echoable("names a field", name).map_err(|e| self.breach(e))?;
             return Err(self.breach(format!("{:?} has no field {name:?}", model.id)));
         };
         let why = if !registry.sees(self.o.module, &field.origin.module) {
@@ -358,6 +359,7 @@ impl Op<'_> {
             | WriteOp::Delete { model, .. } => model,
             // Mail definitions are in the manifest; the host that queues the send comes with mail N1.
             WriteOp::SendMail { mail, .. } => {
+                super::echoable("sends a mail", mail).map_err(|e| Halt::of(self.breach(e)))?;
                 return Err(Halt::of(self.breach(format!(
                     "sends mail {mail:?}, but this server does not send mail yet"
                 ))));
@@ -365,6 +367,7 @@ impl Op<'_> {
         };
         let registry = state.registry();
         let Some(model) = registry.model(model_id) else {
+            super::echoable("names a model", model_id).map_err(|e| Halt::of(self.breach(e)))?;
             return Err(Halt::of(
                 self.breach(format!("{model_id:?} is not an installed model")),
             ));
@@ -399,6 +402,7 @@ impl Op<'_> {
                     && let Some(writes) = writes
                     && let Some(name) = values.keys().find(|k| !writes.contains(k))
                 {
+                    super::echoable("sets a field", name).map_err(|e| Halt::of(self.breach(e)))?;
                     return Err(Halt::of(self.breach(format!(
                         "sets {name:?}, which the action's writes do not list"
                     ))));

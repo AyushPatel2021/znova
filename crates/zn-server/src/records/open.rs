@@ -23,7 +23,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value as Json, json};
 use zn_engine::compile::Compiler;
-use zn_engine::registry::{Model, Registry};
+use zn_engine::registry::{Model, Offer, Registry};
 use zn_engine::targets::Targets;
 use zn_logic::LogicFault;
 use zn_runtime::{IdRef, LogicCode, LogicError, Open, WriteSet};
@@ -86,6 +86,8 @@ pub(super) fn check(
     if let Some(target) = &open.target
         && !screen.targets.allows(target)
     {
+        super::echoable("`open` names a target", target)
+            .map_err(|e| refused(o, LogicCode::OpenTarget, e))?;
         let declared: Vec<&str> = screen.targets.iter().collect();
         return Err(refused(
             o,
@@ -101,17 +103,7 @@ pub(super) fn check(
     let unresolved = |message: String| refused(o, LogicCode::OpenUnresolved, message);
     let registry = state.registry();
     let model_id = open.model.as_deref().unwrap_or(o.writes.0);
-    let Some(model) = registry.model(model_id) else {
-        return Err(unresolved(format!(
-            "`open` names model {model_id:?}, which is not installed"
-        )));
-    };
-    if !registry.sees(o.module, &model.origin.module) {
-        return Err(unresolved(format!(
-            "`open` names model {model_id:?} of {:?}, which {:?} does not depend on",
-            model.origin.module, o.module
-        )));
-    }
+    let model = seen(registry, model_id, o.module).map_err(unresolved)?;
     if open.id.is_some() && open.filter.is_some() {
         return Err(unresolved(
             "`open` gives an id and a filter: give one record or one filter".to_owned(),
@@ -157,6 +149,24 @@ pub(super) fn check(
     Ok(Some(checked(model, open)))
 }
 
+/// The model `model_id` when module `from` sees it; the refusal's text otherwise.
+fn seen<'r>(registry: &'r Registry, model_id: &str, from: &str) -> Result<&'r Model, String> {
+    let Some(model) = registry.model(model_id) else {
+        super::echoable("`open` names a model", model_id)?;
+        return Err(format!(
+            "`open` names model {model_id:?}, which is not installed"
+        ));
+    };
+    if registry.sees(from, &model.origin.module) {
+        Ok(model)
+    } else {
+        Err(format!(
+            "`open` names model {model_id:?} of {:?}, which {from:?} does not depend on",
+            model.origin.module
+        ))
+    }
+}
+
 /// The checked form of `open` on `model`.
 fn checked(model: &Model, open: &Open) -> Checked {
     Checked {
@@ -171,6 +181,7 @@ fn checked(model: &Model, open: &Open) -> Checked {
 /// Whether `view` is a view `model` offers (one a module wrote, or a generated one) that module
 /// `from` sees; the refusal's text otherwise. Any kind: the client picks how it shows it (4.3).
 fn offered(registry: &Registry, model: &Model, view: &str, from: &str) -> Result<(), String> {
+    super::echoable("`open` names a view", view)?;
     let offer = registry.offered(model.handle()).and_then(|o| {
         o.records
             .iter()
@@ -178,6 +189,19 @@ fn offered(registry: &Registry, model: &Model, view: &str, from: &str) -> Result
             .chain(&o.search)
             .find(|offer| offer.id == view)
     });
+    judged(registry, model, view, from, offer)
+}
+
+/// [`offered`]'s answer for `view` once its `offer` (if `model` offers it) is found. A view of the
+/// model it does not offer is a part view: the registry's load refuses every part kind today (they are
+/// reserved, `ZN-E517`), so only a later built part kind reaches that refusal.
+fn judged(
+    registry: &Registry,
+    model: &Model,
+    view: &str,
+    from: &str,
+    offer: Option<&Offer>,
+) -> Result<(), String> {
     match (offer, registry.view(view)) {
         (Some(offer), written) => {
             // A generated view is the model owner's, which the model check above already judged.
@@ -242,10 +266,12 @@ impl Checked {
 mod tests {
     use std::collections::HashMap;
 
-    use serde_json::json;
+    use serde_json::{Value as Json, json};
+    use zn_engine::manifest::Manifest;
+    use zn_engine::registry::{MAX_ID_BYTES, Model, Registry};
     use zn_runtime::IdRef;
 
-    use super::Checked;
+    use super::{Checked, judged, offered, seen};
 
     fn checked(id: Option<IdRef>) -> Checked {
         Checked {
@@ -289,5 +315,137 @@ mod tests {
         // A label no create made is a framework bug, never a module's answer.
         let lost = checked(Some(IdRef::Tmp("y".into()))).resolve(&labels);
         assert!(lost.is_err());
+    }
+
+    /// The spec examples, `sales` also writing `sales:customer_list`, a list of `contacts:contact`:
+    /// `contacts` and `invoicing` do not see `sales`, the `sales_invoicing` bridge sees both.
+    fn examples() -> Registry {
+        let texts = [
+            include_str!("../../../../spec/examples/base/dist/manifest.json"),
+            include_str!("../../../../spec/examples/contacts/dist/manifest.json"),
+            include_str!("../../../../spec/examples/sales/dist/manifest.json"),
+            include_str!("../../../../spec/examples/invoicing/dist/manifest.json"),
+            include_str!("../../../../spec/examples/sales_invoicing/dist/manifest.json"),
+        ];
+        let mut values: Vec<Json> = texts
+            .iter()
+            .map(|t| serde_json::from_str(t).unwrap_or_else(|e| panic!("{e}")))
+            .collect();
+        let views = values[2]["views"]
+            .as_array_mut()
+            .unwrap_or_else(|| panic!("sales has views"));
+        views.insert(
+            0,
+            json!({ "id": "sales:customer_list", "kind": "list", "model": "contacts:contact",
+                    "template": [{ "tag": "field", "line": 3, "attributes": { "name": "name" } }] }),
+        );
+        let manifests: Vec<Manifest> = values
+            .into_iter()
+            .map(|v| serde_json::from_value(v).unwrap_or_else(|e| panic!("{e}")))
+            .collect();
+        Registry::load(&manifests, &zn_engine::physical::Catalog::default())
+            .unwrap_or_else(|e| panic!("{e:#?}"))
+    }
+
+    fn model<'r>(registry: &'r Registry, id: &str) -> &'r Model {
+        registry
+            .model(id)
+            .unwrap_or_else(|| panic!("no model {id}"))
+    }
+
+    /// `open` names a model the declaring module sees: its own, or one of a module it depends on.
+    #[test]
+    fn an_open_names_only_a_model_its_module_sees() {
+        let reg = examples();
+        let id = |r: Result<&Model, String>| r.map(|m| m.id.clone());
+        assert_eq!(
+            id(seen(&reg, "sales:order", "sales")),
+            Ok("sales:order".into())
+        );
+        assert_eq!(
+            id(seen(&reg, "contacts:contact", "sales")),
+            Ok("contacts:contact".into())
+        );
+        for from in ["contacts", "invoicing"] {
+            assert_eq!(
+                id(seen(&reg, "sales:order", from)),
+                Err(format!(
+                    "`open` names model \"sales:order\" of \"sales\", which {from:?} does not depend on"
+                ))
+            );
+        }
+        assert_eq!(
+            id(seen(&reg, "other:thing", "sales")),
+            Err("`open` names model \"other:thing\", which is not installed".into())
+        );
+        // At the longest registry name the name is echoed; one byte past it, only its length.
+        let at = format!("a:{}", "b".repeat(MAX_ID_BYTES - 2));
+        let past = format!("{at}b");
+        let refused = id(seen(&reg, &at, "sales")).err().unwrap_or_default();
+        assert!(
+            refused.contains(&at) && refused.ends_with("is not installed"),
+            "{refused}"
+        );
+        let refused = id(seen(&reg, &past, "sales")).err().unwrap_or_default();
+        assert_eq!(
+            refused,
+            "`open` names a model of 129 bytes, longer than any name the registry holds (128)"
+        );
+    }
+
+    /// `open` names a view the model offers, written by a module the declaring module sees or
+    /// generated for the model's owner.
+    #[test]
+    fn an_open_names_only_a_view_the_model_offers_and_its_module_sees() {
+        let reg = examples();
+        let contact = model(&reg, "contacts:contact");
+        let order = model(&reg, "sales:order");
+        for from in ["sales", "sales_invoicing"] {
+            assert_eq!(offered(&reg, contact, "sales:customer_list", from), Ok(()));
+        }
+        // Written by sales, which invoicing does not depend on.
+        assert_eq!(
+            offered(&reg, contact, "sales:customer_list", "invoicing"),
+            Err("`open` names view \"sales:customer_list\" of \"sales\", which \"invoicing\" does not \
+                 depend on"
+                .into())
+        );
+        // Generated: the model owner's, which invoicing sees.
+        assert_eq!(
+            offered(&reg, contact, "contacts:contact_form", "invoicing"),
+            Ok(())
+        );
+        assert_eq!(
+            offered(&reg, order, "sales:customer_list", "sales"),
+            Err(
+                "`open` names view \"sales:customer_list\", which is not a view of \"sales:order\""
+                    .into()
+            )
+        );
+        assert_eq!(
+            offered(&reg, order, "sales:nothing", "sales"),
+            Err("`open` names view \"sales:nothing\", which does not exist".into())
+        );
+        // A view of the model it does not offer: a served registry holds none today (every part kind
+        // is reserved and refused at load), so the offer is left out by hand.
+        assert_eq!(
+            judged(&reg, order, "sales:order_list", "sales", None),
+            Err("`open` names view \"sales:order_list\", which is not a view \"sales:order\" offers \
+                 (a part view, or a kind not built)"
+                .into())
+        );
+        let at = format!("sales:{}", "v".repeat(MAX_ID_BYTES - 6));
+        let refused = offered(&reg, order, &at, "sales").err().unwrap_or_default();
+        assert!(
+            refused.contains(&at) && refused.ends_with("does not exist"),
+            "{refused}"
+        );
+        let refused = offered(&reg, order, &format!("{at}v"), "sales")
+            .err()
+            .unwrap_or_default();
+        assert_eq!(
+            refused,
+            "`open` names a view of 129 bytes, longer than any name the registry holds (128)"
+        );
     }
 }
