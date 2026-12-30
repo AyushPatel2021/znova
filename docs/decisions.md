@@ -1555,8 +1555,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       second generation; the start refused while the install holds the edge lock and behind a foreign key the
       planner never made, writing nothing; the live job cap; what every model relies on equal to
       `pg_constraint`, and not after a table it reaches was renamed (a leaf included: the start refused, nothing
-      written) until it is renamed back; a start refused by the cap or the gate committing the dead jobs it
-      refused; each setting the job reads changing what it does (`ZN_BULK_PAUSE_MS` at 1 s: one page a pass,
+      written) until it is renamed back; a start refused by the cap or the gate rolling the caller's writes back (an earlier insert
+      gone) and refusing the dead jobs again alone in a fresh transaction, 5 statements in 4 round trips and
+      1 in 1 without dead jobs (#954); each setting the job reads changing what it does (`ZN_BULK_PAUSE_MS` at 1 s: one page a pass,
       the job not due again before the pause; `ZN_CASCADE_LIVE_JOBS` at 1 and at 2); a breaker-refused job cleared, its records writable, kept, then forgotten, and one whose worker
       stopped part way through its clean-up taken over by a new worker once the lease ran out; a dead job in
       `checking` letting the next delete through; the phase one job per tenant and behind the install's lock;

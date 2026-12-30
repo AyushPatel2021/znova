@@ -155,7 +155,7 @@ fn names_currency(action: &Action, param: &str) -> bool {
         .any(|q| matches!(&q.kind, FieldKind::Money { currency } if currency == param))
 }
 
-/// The money argument `name`'s value `v` fitted to `decimals`, those its currency argument's
+/// The money argument `name`'s value `v` fitted to `decimals`, those the arguments' one
 /// readable statement returned (`None`: no currency argument, or a currency without decimals), with
 /// [`zn_logic::money::fit`], the check `zn_money_fit` makes on a write.
 ///

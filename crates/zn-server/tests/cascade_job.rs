@@ -1906,3 +1906,64 @@ async fn refused_in(
         Err(e) => Err(format!("{} {}", e.code, e.message).into()),
     }
 }
+
+/// A fresh dead refusal that fails changes nothing in the answer (`ZN-H528`, the 503 of the cap)
+/// and logs its code alone (rule 19): a trigger refuses every move of ACME's jobs to `refused` once
+/// a marker row exists, written after the start's own statement and before the settle, so only the
+/// fresh transaction meets it; its message holds a canary no answer or line may carry. The happy
+/// path is asserted beside it: the line was written, and the dead job is still left to the sweep.
+#[test]
+fn a_failed_fresh_dead_refusal_still_answers_the_cap_and_logs_only_its_code() -> Result {
+    capture();
+    zn_sql::block_on(async {
+        let (s, _worker) = setup().await?;
+        s.state.set_cascade_live_jobs(1);
+        let mut items = Vec::new();
+        for title in ["Lamp", "Desk"] {
+            items.push(item_with_notes(&s, title, 0).await?.0);
+        }
+        started(&s, &items[..1], 7).await?;
+        let purged = 1_000_011;
+        dead_job(&s, purged, None).await?;
+        let dead = s.db.db().cascade_refusals().dead;
+        let canary = ["canary", "refuse", "8d41e7"].join("-");
+        s.owner(&format!(
+            "CREATE TABLE zn_t_fail_refusal (tenant_id bigint PRIMARY KEY); \
+             CREATE FUNCTION zn_t_fail_refusal() RETURNS trigger LANGUAGE plpgsql \
+             SECURITY DEFINER SET search_path = public AS $f$ BEGIN \
+             IF EXISTS (SELECT 1 FROM zn_t_fail_refusal WHERE tenant_id = NEW.tenant_id) THEN \
+             RAISE EXCEPTION '{canary}'; END IF; RETURN NEW; END $f$; \
+             CREATE TRIGGER zn_t_fail_refusal BEFORE UPDATE ON zn_cascade FOR EACH ROW \
+             WHEN (NEW.state = 'refused') EXECUTE FUNCTION zn_t_fail_refusal();"
+        ))
+        .await?;
+        let tx = s.db.db().begin(s.acme).await?;
+        let refusal = refused_in(&s, &tx, &items[1..2]).await?;
+        assert_eq!(refusal.dead(), 1, "refused in the caller's transaction");
+        s.owner(&format!(
+            "INSERT INTO zn_t_fail_refusal VALUES ({})",
+            s.acme.0
+        ))
+        .await?;
+        let e = refusal.settle(&s.state, tx).await;
+        assert_eq!(e.code, "ZN-H528", "{}", e.message);
+        assert!(!e.message.contains(&canary), "{}", e.message);
+        assert_eq!(
+            live_row(&s, purged).await?.state,
+            JobState::Walking,
+            "left to the sweep"
+        );
+        assert_eq!(s.db.db().cascade_refusals().dead, dead, "nothing counted");
+        let text = log_text();
+        let line = text
+            .lines()
+            .find(|l| l.contains("dead refusals were not kept"))
+            .ok_or("the failed refusal was not logged")?;
+        assert!(line.contains("\"code\""), "{line}");
+        assert!(
+            !text.contains(&canary),
+            "the database's message reached a log line"
+        );
+        Ok(())
+    })?
+}

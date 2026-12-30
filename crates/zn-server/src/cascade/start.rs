@@ -145,12 +145,6 @@ fn full() -> ApiError {
 // ── a refused start: the caller's writes rolled back, the dead refusals kept alone | #954 ──
 
 impl Refused {
-    /// The error the refusal answers.
-    #[must_use]
-    pub fn error(&self) -> &ApiError {
-        &self.error
-    }
-
     /// The dead jobs the start's statement refused in the caller's transaction (they go with its
     /// rollback, and [`Refused::settle`] refuses them again alone).
     #[must_use]
