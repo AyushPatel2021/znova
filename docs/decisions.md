@@ -505,7 +505,9 @@ As built in `zn-runtime` (2026-11-21):
   `round(quantity x price, 2)` 13.4-14.0 to 9.1-9.6 ms, a sum over 5 lines each 30.7-32.6 to
   27.4-29.3 ms (the 50,000 line records dominate it), a nested formula of six operations 60.9-63.6 to
   25.7-27.1 ms; bytes allocated per batch 8.4-8.8 to 7.5-8.1 MiB, 28.7-29.0 to 25.7 MiB and 32.5-33.9
-  to 20.9-22.2 MiB. The text functions did not move (within noise). No bench in
+  to 20.9-22.2 MiB. The text functions did not move (within noise). Node 26.15.1
+  holds these: 26.13.1 and 26.15.1 in turns over twelve runs on the VM differ by at most 2 % on each of the three
+  (fastest of 30) and allocate the same within the runs' spread (2026-12-30, #972). No bench in
   `tools/bench-baselines.json` covers this path (they are zn-obs and zn-server benches), so no
   baseline changes; the gated number for QuickJS, where bundles run, is a zn-runtime bench over a
   built formula bundle (`docs/status.md`, Next).
@@ -6114,8 +6116,10 @@ measured unless marked as a guess.
   swapped for a link between the check and the open is not caught (Node has no `openat`); it needs a writer running
   beside the build, which module code in the sandbox cannot be. The permission model
   is Node's; a flaw in it is the residual risk, which is why third-party modules also run in their own
-  sandboxed runner at run time (section 7). The sandbox's Node flags also turn off the built-ins the permission
-  model does not guard (`--no-experimental-sqlite`, `--freeze-flags-after-init`; `sandbox.ts` `sandboxFlags`), the
+  sandboxed runner at run time (section 7). The sandbox's Node flags also turn off what is
+  not left to the permission model (`--no-experimental-sqlite`, `--freeze-flags-after-init`; `sandbox.ts`
+  `sandboxFlags`; the model did not guard `node:sqlite` before Node 26.15.1, and the flag stays since then because
+  an absent built-in needs no guard, #972), the
   startup probe refuses a Node on which `node:sqlite` is still there (`PROBE_ABSENT`), and the permission-model test
   covers them with the in-process guards off (#925). Both build sandboxes are held to the same threat list and
   finish line as the logic runtime (2.1 "The sandbox threat list and its finish line").
@@ -7030,7 +7034,7 @@ measured unless marked as a guess.
       16 modules of 14 models, while 500 models passed. The address space is not memory: V8 and Go reserve far
       more than they use and size what they reserve from the limit, so whether a source fit was chance, and no
       setting helped (the setting only capped the growth, and the printed fix named `ZN_BUILD_CHECK_MS`).
-      Measured with the pinned Node and TypeScript on the 2-processor VM, with nothing limiting the address
+      Measured with Node 26.13.1 and the pinned TypeScript on the 2-processor VM, with nothing limiting the address
       space: a parser of a few files uses about 340 MiB of data and its compiler 45 MiB; 250 models: 416 MiB and
       82 MiB, 157 MB resident, 9.4 GiB of address space; 500 models: 456 and 111 MiB; the 16 x 14 batch: 405 and
       74 MiB; a batch of 32 MB: 2050 MiB in the parser (1.7 GB resident, 11 GiB of address space) and 1529 MiB in
@@ -7073,8 +7077,9 @@ measured unless marked as a guess.
       takes by itself below the cap; the other half holds Node, code, buffers and the young space. The compiler
       gets `GOMEMLIMIT` at `COMPILER_MEMORY_SHARE` (85 %) of it, a soft limit that makes its collector work harder
       before the data limit stops it. Since each of the two may use the setting, the host needs about twice it
-      free (in `zn-build`'s help). Measured on the VM at load 9, the densest source we could write (nested
-      arrays of one-digit numbers, about 1.7 bytes per syntax node), 32 MB in 54 files at the default 5120 MiB:
+      free (in `zn-build`'s help). Measured with Node 26.13.1 on the VM at load 9, the densest source we could
+      write (nested arrays of one-digit numbers, about 1.7 bytes per syntax node), 32 MB in 54 files at the
+      default 5120 MiB:
       the parser peaked at 3611 MiB of data, the compiler at 2920 MiB, both under it, so 128 bytes per byte holds
       (the parser took 81 per byte above its 1 GiB). (2) The syntax trees took a time that grew with the square
       of the files: the parser opened every file as an editor opens one (`openFiles`), and the compiler placed
@@ -7258,7 +7263,7 @@ measured unless marked as a guess.
       `definitionLimits` option, else the environment (the `zn` CLI passes both variables through),
       sent to the sandbox with the request. Depth may be set to at most 1,000 (`MAX_DEFINITION_LIMITS`):
       the copy recurses once per level and overflowed the stack near 3,100 levels (Node 26.13.1, default
-      stack, 2026-12-06), and 1,000 leaves room for the module code's own frames; nodes to at most
+      stack, 2026-12-06; the same on 26.15.1), and 1,000 leaves room for the module code's own frames; nodes to at most
       2^31 - 1; a Proxy, also one around a function, is refused before
       any trap runs, and `deepFreeze` stops at the same depth and never freezes a Proxy.
       `defineModule` records its known keys only and refuses any other (ZN-M047), so a typo such as
