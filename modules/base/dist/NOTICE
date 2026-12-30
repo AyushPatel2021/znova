@@ -1,5 +1,5 @@
 logic.js in this folder contains code from @znova/sdk, under the Apache License, Version 2.0
-(http://www.apache.org/licenses/LICENSE-2.0). zn-build copied it in with its types and comments removed.
+(https://www.apache.org/licenses/LICENSE-2.0). zn-build copied it in with its types and comments removed.
 
 This notice covers that code only. The rest of the module is under its own license, and notices for other
 material it ships are in the module's own NOTICE file, when it has one.

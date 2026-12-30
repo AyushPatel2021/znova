@@ -2,7 +2,8 @@
 // only where the bundle holds SDK code, from the SDK's own NOTICE, on the bundle's first line so no position moves.
 
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import * as nodeModule from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -40,6 +41,7 @@ test("a bundle with SDK code opens with the comment, and dist/NOTICE carries the
     const notice = readFileSync(join(root, NOTICE_FILE), "utf8");
     assert.ok(notice.endsWith(`\n----\n\n${readFileSync(SDK_NOTICE, "utf8")}`), "the SDK's notice, unchanged, ends the file");
     assert.match(notice, /covers that code only/);
+    assert.match(notice, /Apache License, Version 2\.0\n\(https:\/\/www\.apache\.org\/licenses\/LICENSE-2\.0\)/, "the licence and where its text is");
     assert.equal(readFileSync(join(root, "NOTICE"), "utf8"), OWN_NOTICE, "the module's own notice is not touched");
   });
 });
@@ -104,4 +106,49 @@ test("every committed dist has the comment and the notice exactly when its bundl
     return holds;
   });
   assert.ok(holding.length > 1 && holding.length < built.length, "both kinds are committed");
+});
+
+/** Makes the named imports of `node:fs` follow a change of its default export (missing from the SDK's small Node types). */
+const { syncBuiltinESMExports } = nodeModule as unknown as { readonly syncBuiltinESMExports: () => void };
+
+/** Runs `run` while every read of the SDK's NOTICE in this process answers `answer`. */
+async function withSdkNotice<T>(answer: () => string, run: () => Promise<T>): Promise<T> {
+  const real = fs.readFileSync as (...args: readonly unknown[]) => unknown;
+  const patched = (...args: readonly unknown[]): unknown => (args[0] === SDK_NOTICE ? answer() : real(...args));
+  Object.assign(fs, { readFileSync: patched });
+  syncBuiltinESMExports();
+  try {
+    return await run();
+  } finally {
+    Object.assign(fs, { readFileSync: real });
+    syncBuiltinESMExports();
+  }
+}
+
+test("an SDK notice that cannot be read fails the build, which writes nothing", async () => {
+  await withScratch(async (dir) => {
+    const root = crm(dir, { "logic/lead.ts": WITH_LIBRARY });
+    await build({ dir: root });
+    const files = [LOGIC_FILE, NOTICE_FILE, "dist/manifest.json", "schema.lock.json"];
+    const read = (): string[] => files.map((file) => readFileSync(join(root, file), "utf8"));
+    const before = read();
+    writeFileSync(join(root, "logic/lead.ts"), WITH_LIBRARY.replace('"1"', '"2"'));
+    const missing = (): string => {
+      throw new Error("ENOENT: gone");
+    };
+    await assert.rejects(() => withSdkNotice(missing, () => build({ dir: root })), /the SDK's licence notice, which dist\/NOTICE carries, could not be read: .*NOTICE \(ENOENT: gone\)/);
+    assert.deepEqual(read(), before);
+    await build({ dir: root });
+    assert.notEqual(read()[0], before[0], "readable again, the same change builds");
+  });
+});
+
+test("the SDK's notice is one of the build cache's tools: another text builds every module again", async () => {
+  // A new instance of stamp.ts each time: it hashes the SDK's files once per process.
+  const hash = async (text: string): Promise<string> => {
+    const url = `../src/stamp.ts?notice=${encodeURIComponent(text)}`;
+    const { toolsHash } = (await import(url)) as typeof import("../src/stamp.ts");
+    return withSdkNotice(() => text, async () => toolsHash({ depth: 1, nodes: 1 }, undefined));
+  };
+  assert.notEqual(await hash("one"), await hash("two"));
 });

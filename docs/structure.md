@@ -1237,8 +1237,8 @@ package of `@vue/compiler-dom`'s resolved closure, by manifest hash and real pat
 manifests and lockfiles of the modules it reads) and whose files are what that build wrote is reused and printed as `unchanged`
 (`packages/sdk/src/stamp.ts`, decisions 4 "Build cache and parallel sandboxes"); the record of the last
 build lives in `ZN_BUILD_CACHE` (default `$XDG_CACHE_HOME/znova/zn-build`, else
-`~/.cache/znova/zn-build`; `off` for none; a stamp folder per format, `v3/` since the stamp covers
-`dist/sources.json` (`v2/` covered `dist/generators.json`), which also holds the data check's last clean check per set of folders
+`~/.cache/znova/zn-build`; `off` for none; a stamp folder per format, `v4/` since the stamp covers
+`dist/NOTICE` (`v3/` covered `dist/sources.json`, `v2/` `dist/generators.json`), which also holds the data check's last clean check per set of folders
 (`data-<hash>.json`, #779), and `compile/`, Node's compile cache of the SDK sources, a folder per checkout that
 the sandbox only reads, pruned after 30 idle days: decisions 4
 "The compile cache"), never in the
@@ -2522,7 +2522,7 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   repository variables (`GIT_DIR`, `GIT_INDEX_FILE` and kin, check_repo's `GIT_REPO_VARS`, which its self-test
   holds equal to the hook's list): in a worktree git exports them to hooks, and a self-test's temporary
   repositories once committed over a branch and set `core.bare` in the shared config. When a file under
-  `packages/sdk/src/`, `modules/`, `spec/examples/` or `spec/upgrade/` is staged it also rebuilds every set of
+  `packages/sdk/src/` (or `packages/sdk/NOTICE`), `modules/`, `spec/examples/` or `spec/upgrade/` is staged it also rebuilds every set of
   dists (modules, examples, the upgrade fixture's versions 1 to 3) with `zn-build --frozen` (the .nvmrc Node, loading nvm when PATH has another; about 2 s) and fails when a dist file
   changed, went missing or is new but is not staged: the SDK glue is copied into every bundle and `--frozen` only
   freezes `schema.lock.json` (RO6). It assumes sources are staged as they are on disk. The fixture's version

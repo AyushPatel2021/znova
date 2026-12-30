@@ -25,7 +25,7 @@ export const SDK_NOTICE = fileURLToPath(new URL("../NOTICE", import.meta.url));
  * the rest of a module is under the licence its author chose.
  */
 const LEAD = `logic.js in this folder contains code from @znova/sdk, under the Apache License, Version 2.0
-(http://www.apache.org/licenses/LICENSE-2.0). zn-build copied it in with its types and comments removed.
+(https://www.apache.org/licenses/LICENSE-2.0). zn-build copied it in with its types and comments removed.
 
 This notice covers that code only. The rest of the module is under its own license, and notices for other
 material it ships are in the module's own NOTICE file, when it has one.
@@ -41,7 +41,16 @@ export function holdsSdkCode(files: readonly { readonly path: string }[]): boole
   return files.some((file) => file.path.startsWith("@znova/sdk/"));
 }
 
-/** The text of `dist/NOTICE`. Read by the build's own process only, never inside the sandbox. */
+/**
+ * The text of `dist/NOTICE`. Read by the build's own process only, never inside the sandbox. Without the SDK's notice
+ * the build fails before it writes anything: a module never ships SDK code with part of its notice.
+ */
 export function noticeText(): string {
-  return LEAD + readFileSync(SDK_NOTICE, "utf8");
+  let own: string;
+  try {
+    own = readFileSync(SDK_NOTICE, "utf8");
+  } catch (error) {
+    throw new Error(`the SDK's licence notice, which dist/NOTICE carries, could not be read: ${SDK_NOTICE} (${(error as Error).message}); the SDK package ships it: install it again`);
+  }
+  return LEAD + own;
 }
