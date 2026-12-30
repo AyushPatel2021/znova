@@ -761,7 +761,18 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   the scan, 2,561 through the index (`zn-logic/watch_reach`); a plan build 91.5M before, 103.7M with
   the index and `Plan::referring` built (`zn-logic/plan_build`): once per registry snapshot, the
   index is worth its 13 % there, and the quadratic search it drops grows a hundredfold at 20,000
-  models where the index grows tenfold (by reading, not measured at that size). A write notes its
+  models where the index grows tenfold (by reading, not measured at that size). The plan's maps hash
+  with std's fixed-key `SipHash` (`plan::Fixed`, `BuildHasherDefault<DefaultHasher>`), not a seed drawn
+  per process: their keys are registry handles, never input, so the flood guard of a random seed buys
+  nothing, and a fixed one makes what a lookup costs the same in every process. A walk's two lists
+  start with room for 16 (`WALK_ROOM`, a few hundred bytes): a list that grows calls `realloc`, which
+  glibc extends in place or moves by the chunk next to it, and that chunk is whatever the start-up left
+  there, so on one binary the walk counted 2,085 to 2,171 instructions by process (cachegrind: the
+  difference sat all in `_int_malloc` under `realloc`); with the room it calls neither (2,176.5 a walk
+  and 3 heap blocks in CI, two runs 0.06 % apart, against 2,421.6 and 2,514.6 before), and a test keeps
+  the bench probes' reach within it. The `watch_reach` bench runs 200,000 walks: the registry it builds
+  first still hashes with per-process seeds, and its start-up count, a few hundred thousand apart
+  between runs, divides to about one instruction a walk (#965). A write notes its
   changes before (rows it is about to move or delete) and after; recomputes run to a fixed point
   (at most 256 rounds, else `logic.contract`), then logic constraints, all before commit. A
   recompute writes only the computed columns and leaves `version`, `updated_at` and `updated_by`
@@ -10012,9 +10023,11 @@ election (nothing stored).
   MAXVALUE` fail (`ZN-S321`) and the run stop with the earlier tables flipped: the operator moves the counter below
   the bound (`setval`, after checking no id above it is still needed) and runs again.
   - *Framework tables:* `sql-0021-ids-always` (`zn_sql::ids`), appended last to `zn_server::migrate::lists`, flips a
-    frozen list of the 13 framework identity tables; `zn_job` and `zn_cascade` stay `ByDefault` until
-    `sql-0022-ids-always-jobs` (#754 PR B), a contract in the framework sense (jobs-0009 precedent): the release
-    before PR A inserts their ids without `OVERRIDING SYSTEM VALUE`, so they flip once PR A is the release before.
+    frozen list of the 13 framework identity tables; `zn_job` and `zn_cascade` are flipped a release later by
+    `sql-0022-ids-always-jobs` (`zn_sql::ids::JOB_TABLES`, appended right after it, #754 PR B), a contract in the
+    framework sense (jobs-0009 precedent): the release before PR A inserted their ids without `OVERRIDING SYSTEM
+    VALUE`, and PR A's delete job start and re-queue give them with it, so they flip once PR A is the release
+    before. A fresh install creates both generated always.
   - *Module tables:* each release records `zn_schema_release.ids_always` (`zn_sql::control::Release::ids_always`),
     added by `install-0010-ids` (R0: a constant default, metadata only), written true by every release this
     framework records; a release from before reads false (the default, also what an older framework's insert
@@ -10035,7 +10048,7 @@ election (nothing stored).
     state it finds (the flag is a column, not a key of the state; the first run of the gate failed check 3 with the
     flag in the state).
   - *Round trips:* requests unchanged (the cascade's start and re-queue add the clause, not a statement); an install
-    sends one statement per installed model table, once; the framework 13 statements, once (PR B: 2). No new
+    sends one statement per installed model table, once; the framework 13 statements, then 2, once each. No new
     setting: the waits use the DDL `lock_timeout` and the retries.
 - **Planner shapes at scale (audit 3, 2026-12-05; planned).**
   - *Sequence ranges* (owner, Q1; `cells` brief): every identity sequence is created in its cell's range
@@ -11904,7 +11917,7 @@ election (nothing stored).
   listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) is
   held too (MO2's money functions took `sql-0018-money`, since both designs picked 0017), and
   `sql-0019-role-rights` for the framework right grants (#822). `sql-0020-behind-tenants` is taken by #849, and
-  `sql-0021-ids-always` is taken by #754 PR A and `sql-0022-ids-always-jobs` is held for #754 PR B (ids generated
+  `sql-0021-ids-always` is taken by #754 PR A and `sql-0022-ids-always-jobs` by #754 PR B (ids generated
   always; they replace the held names `sql-0021-id-range` and `sql-0022-id-range-validate`).
   `sql-0023-cascade-walk` is taken by #833 step 5a, `sql-0024` is held for SQ3's period index (#454),
   `sql-0025-usage` for the usage tables (UM0, #510) and `sql-0014` and `sql-0015` stay held for #749,

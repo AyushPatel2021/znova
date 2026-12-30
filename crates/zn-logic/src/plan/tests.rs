@@ -754,3 +754,26 @@ fn referring_lists_every_reference_and_link_to_a_model() {
     let contact = handle(&reg, "contacts:contact");
     assert_ne!(plan.referring(contact).len(), 0);
 }
+
+#[test]
+fn the_bench_probes_walk_without_growing_a_list() {
+    // A list that grows calls `realloc`, which extends in place or moves by what lies next to it on
+    // the heap, so the `watch_reach` bench counted 2,085 to 2,171 instructions a walk on one binary
+    // (#965). The work list never holds more than the groups reached (each is pushed once, when
+    // first reached), so a reach and a list of watches within the room up front never grow.
+    let reg = scale::registry(2_000).unwrap_or_else(|e| panic!("{e}"));
+    let plan = Plan::new(&reg);
+    for (m, g) in scale::probes(&reg, 2_000) {
+        let up = plan.upstream(m, g);
+        assert!(
+            up.reached.len() <= WALK_ROOM,
+            "{m:?} {g}: {}",
+            up.reached.len()
+        );
+        assert!(
+            up.watches.len() <= WALK_ROOM,
+            "{m:?} {g}: {}",
+            up.watches.len()
+        );
+    }
+}

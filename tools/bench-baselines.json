@@ -20,9 +20,9 @@
     "iterations": 3
   },
   "zn-logic/watch_reach": {
-    "blocks": 3.33,
-    "ir": 2464.8,
-    "iterations": 3000
+    "blocks": 3.0,
+    "ir": 2176.5,
+    "iterations": 200000
   },
   "zn-obs/render": {
     "blocks": 29.0,
