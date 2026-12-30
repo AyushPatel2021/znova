@@ -101,6 +101,8 @@ test("ctx.open refuses a second call, an undeclared target, a record with a filt
     [["total", ">", undefined], /filter\/2 is undefined, not JSON data/],
     [{ and: [() => true] }, /filter\.and\/0 is a function, not JSON data/],
     [["placed", ">", new Date(0)], /filter\/2 is not a plain object/],
+    // A key is shown only when it is a plain name: any other may be a record's own text.
+    [{ "ann@example.com": 1n }, /filter\.\* is a bigint/],
     [{ and: [], [Symbol("hidden")]: 1 }, /filter has a symbol key, not JSON data/],
     [loop, /filter\/2 holds itself/],
     ["state = draft", /filter is the filter JSON: an object, or a \[path, op, value\] list/],

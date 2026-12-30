@@ -251,9 +251,9 @@ test("a compute out of its column's range is refused, never wrapped", () => {
   const top = 2n ** 63n;
   assert.deepEqual(of("int", top - 1n), BigInt64Array.from([top - 1n]));
   assert.deepEqual(of("int", -top), BigInt64Array.from([-top]));
-  for (const value of [top, -top - 1n, String(top)]) assert.throws(() => of("int", value), /n: .* is outside the 64-bit whole numbers an int holds/);
+  for (const value of [top, -top - 1n, String(top)]) assert.throws(() => of("int", value), /^TypeError: n: the value is outside the 64-bit whole numbers an int holds$/);
   assert.deepEqual(of("date", 2 ** 31 - 1), Int32Array.from([2 ** 31 - 1]));
-  for (const value of [2 ** 31, -(2 ** 31) - 1]) assert.throws(() => of("date", value), /n: .* is outside the days a date holds/);
+  for (const value of [2 ** 31, -(2 ** 31) - 1]) assert.throws(() => of("date", value), /^TypeError: n: the value is outside the days a date holds$/);
 });
 
 test("a compute returns a value, never a promise: refused at definition, and as json at run time", () => {

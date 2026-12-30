@@ -6905,7 +6905,9 @@ measured unless marked as a guess.
       record or id; a field whose kind the glue knows refuses it (`ZN-M055`), as the types always did. *Json is copied*
       when it is written, so a later change to the object does not reach the op, and refused (`ZN-M055`) when JSON
       cannot hold it: a record, a bigint, `undefined`, a class instance, or more than 123 levels (`MAX_JSON_DEPTH`, what
-      the host's parse of a write set reads). A record inside it would have been stored as `{}`. Not chosen: the shapes of every
+      the host's parse of a write set reads). A record inside it would have been stored as `{}`. The error names the place by its
+      path, and a key only when it is a plain name (letters, digits and `_`, at most 63), else `*`, since a key can be a
+      record's own text; the filter of `ctx.open` the same. Not chosen: the shapes of every
       visible model in the glue (a bundle that grows with its dependencies, for what the host checks anyway).
       *Which record*: `ctx.delete(record)` takes a record of the batch or one the run created, and
       `ctx.delete(model, record)` any other or an id, as `ctx.create(model, values)` and `ctx.open` name theirs; a named
@@ -6920,10 +6922,12 @@ measured unless marked as a guess.
       glue passes those fields as `unique` in the action's options, less what `writes` leaves out). Two writes of a field
       the op holds join all the same: the value it holds already, and a `ref_many` list (no label or delete since), as
       links are written apart from the other updates and a loop adding tags to several records would else write every
-      list once per tag. A create in between orders nothing else, since its scope is checked after all ops. Known limit:
-      an update of another record of the batch reads its scope before it writes too, so a rule of the model that reads
-      another record of the same model (a parent's state) can see a change the code made after it; splitting there would
-      cost every action that goes over its records twice one update per record and pass. A mail in between orders
+      list once per tag. A create in between starts no new op, since its scope is checked after all ops. Known limits,
+      neither worth another split: (1) the stored records a create's values name are checked readable when its op runs, so
+      a change that joins an op in front of the create can take a record it names out of the caller's reach, and the
+      create is refused; (2) an update of another record of the batch reads its scope before it writes too, so a rule of
+      the model that reads another record of the same model (a parent's state) can see a change the code made after it;
+      splitting there would cost every action that goes over its records twice one update per record and pass. A mail in between orders
       nothing: it is composed after the commit. The examples' actions write the same ops as before. *An action returns
       nothing*: any result but `undefined` is `ZN-M055`, the type is `undefined | void` (so a body may be one call that
       gives nothing), and an async or a generator function is refused at definition (`ZN-M047`).

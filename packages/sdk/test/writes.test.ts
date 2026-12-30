@@ -411,6 +411,34 @@ test("a json value is copied as plain JSON: a record, a bigint or a class instan
   for (const value of [null, true, 1.5, "x", [], {}, [[1, { a: null }]]]) assert.deepEqual(run(([a]) => void (a.payload = value)), [update("1", { payload: value })]);
 });
 
+test("a refused json value is named by its path, a key shown only when it is a plain name: any other may be a record's own text", () => {
+  const bad = new Date(0);
+  const long = "k".repeat(64);
+  const cases: readonly (readonly [unknown, string])[] = [
+    [{ Line_2: { at: bad } }, "payload.Line_2.at"],
+    [{ [long.slice(1)]: bad }, `payload.${long.slice(1)}`],
+    [{ [long]: bad }, "payload.*"],
+    [{ "ann@example.com": [{ at: bad }] }, "payload.*/0.at"],
+    [{ "Ann Example": bad }, "payload.*"],
+    [{ "Zo\u00eb": bad }, "payload.*"],
+    [{ "a\n": bad }, "payload.*"],
+    [{ "": bad }, "payload.*"],
+  ];
+  const text = (body: () => unknown): string => {
+    try {
+      body();
+    } catch (error) {
+      return (error as Error).message;
+    }
+    return "nothing thrown";
+  };
+  for (const [value, path] of cases) {
+    const why = `ZN-M055: ${path} is not a plain object`;
+    assert.equal(text(() => run(([a]) => void (a.payload = value))), why);
+    assert.equal(text(() => run((_, ctx) => void ctx.create("x:log", { payload: value }))), why);
+  }
+});
+
 test("a later change to a json value reaches neither the op nor what the record reads back", () => {
   const ops = run(([a], ctx) => {
     const data = { list: [1], deep: { n: 1 } };

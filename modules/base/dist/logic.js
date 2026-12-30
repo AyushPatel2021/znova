@@ -997,7 +997,7 @@ function columnOf(name        , col     , values                    )           
       return typed(out, (v, i) => {
         const whole = idOf(v, name);
 
-        if (whole > MAX_INT || whole < MIN_INT) throw new TypeErrorOf(`${name}: ${StringOf(whole)} is outside the 64-bit whole numbers an int holds`);
+        if (whole > MAX_INT || whole < MIN_INT) throw new TypeErrorOf(`${name}: the value is outside the 64-bit whole numbers an int holds`);
         out[i] = whole;
       });
     }
@@ -1012,7 +1012,7 @@ function columnOf(name        , col     , values                    )           
       const out = new Int32ArrayOf(n);
       return typed(out, (v, i) => {
         if (typeof v !== "number" || !isInteger(v)) throw new TypeErrorOf(`${name}: expected days since 1970-01-01, got ${StringOf(v)}`);
-        if (v > MAX_DAY || v < MIN_DAY) throw new TypeErrorOf(`${name}: ${StringOf(v)} is outside the days a date holds`);
+        if (v > MAX_DAY || v < MIN_DAY) throw new TypeErrorOf(`${name}: the value is outside the days a date holds`);
         out[i] = v;
       });
     }
@@ -2466,7 +2466,7 @@ function plainJson(value         , at        , bad                        , onPa
     for (let i = 0; i < given.length; i += 1) {
       const pair = given[i];
       const key = pair?.[0] ?? "";
-      put(copy, key, plainJson(pair?.[1], `${at}.${key}`, bad, onPath, depth + 1, most));
+      put(copy, key, plainJson(pair?.[1], `${at}.${keyText(key)}`, bad, onPath, depth + 1, most));
     }
     out = copy;
   }
@@ -2524,6 +2524,14 @@ const MODEL_ID = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*:[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/
 
 function modelText(model        )         {
   return exec(MODEL_ID, model) !== null ? `a ${model}` : "of the model named";
+}
+
+
+const PLAIN_KEY = /^[A-Za-z0-9_]{1,63}$/;
+
+
+function keyText(key        )         {
+  return exec(PLAIN_KEY, key) !== null ? key : "*";
 }
 
 
