@@ -939,8 +939,9 @@ impl InstallError {
             ),
             Self::Unfinished { release } => write!(
                 f,
-                "release {release} stopped part way toward other modules; run the install of \
-                 those modules again to finish it first"
+                "release {release} stopped part way toward other modules, or toward these with other \
+                 retired ids or planned otherwise by the zn that recorded it; run the install of \
+                 those modules again to finish it first, with that zn when these are its modules"
             ),
             _ => Ok(()),
         }

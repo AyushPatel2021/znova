@@ -367,6 +367,7 @@ async fn schema_releases_and_flags_are_owner_only_records() -> Result {
             control::release_tables()?,
             control::migrator::release_numbered_column()?,
             control::migrator::release_ids_column()?,
+            control::migrator::release_steps_column()?,
         ]
         .concat(),
     })
@@ -407,6 +408,7 @@ async fn schema_releases_and_flags_are_owner_only_records() -> Result {
         ]
     );
     assert_eq!(latest[0].state, serde_json::json!({"n": 2}));
+    assert_eq!(latest[0].steps, None, "recorded without its steps");
     m.unlock().await?;
 
     let c = Control::connect(t.owner_url()).await?;
@@ -521,6 +523,7 @@ async fn every_relation_of_the_isolation_list_is_found_out() -> Result {
     let mut ops = control::release_tables()?;
     ops.extend(control::migrator::release_numbered_column()?);
     ops.extend(control::migrator::release_ids_column()?);
+    ops.extend(control::migrator::release_steps_column()?);
     ops.push(control::sync_table()?);
     ops.extend(control::changes::tenant_changes(&owner_role)?);
     ops.extend(zn_sql::secret::tables(&app_role, &owner_role)?);
@@ -1298,12 +1301,21 @@ async fn every_tenant_pages_by_id() -> Result {
 
 // ── a release whose numbered builds were refused | docs/decisions.md 7.17 part 4 ──
 
-/// Every release row, newest first: id, phase, plan hash and whether it built the numbered indexes.
-async fn releases(m: &Migrator) -> Result<Vec<(i64, control::ReleasePhase, String, bool)>> {
+/// A release row: id, phase, plan hash, whether it built the numbered indexes, and its steps.
+type Row = (
+    i64,
+    control::ReleasePhase,
+    String,
+    bool,
+    Option<serde_json::Value>,
+);
+
+/// Every release row, newest first.
+async fn releases(m: &Migrator) -> Result<Vec<Row>> {
     Ok(m.latest_releases(5)
         .await?
         .into_iter()
-        .map(|r| (r.id, r.phase, r.plan_sha256, r.numbered_indexes))
+        .map(|r| (r.id, r.phase, r.plan_sha256, r.numbered_indexes, r.steps))
         .collect())
 }
 
@@ -1328,6 +1340,7 @@ async fn a_release_marked_without_its_numbered_indexes_is_marked_once_and_again_
             control::release_tables()?,
             control::migrator::release_numbered_column()?,
             control::migrator::release_ids_column()?,
+            control::migrator::release_steps_column()?,
         ]
         .concat(),
     })
@@ -1350,13 +1363,15 @@ async fn a_release_marked_without_its_numbered_indexes_is_marked_once_and_again_
         )
         .await?;
     let before = releases(&m).await?;
+    let steps = |of: &str| serde_json::json!({"of": of});
     // Neither a settled release nor one that is not there is marked, and nothing is written.
-    assert!(!m.mark_release_older(settled, "c").await?);
-    assert!(!m.mark_release_older(expanding + 1, "c").await?);
+    assert!(!m.mark_release_older(settled, "c", steps("c")).await?);
+    assert!(!m.mark_release_older(expanding + 1, "c", steps("c")).await?);
     assert_eq!(releases(&m).await?, before);
     assert!(release_writes(&admin, 0).await);
-    // The expanding release is marked: its numbered indexes not built, the new hash recorded.
-    assert!(m.mark_release_older(expanding, "c").await?);
+    // The expanding release is marked: its numbered indexes not built, the new hash and steps
+    // recorded.
+    assert!(m.mark_release_older(expanding, "c", steps("c")).await?);
     let marked = releases(&m).await?;
     assert_eq!(
         marked,
@@ -1365,26 +1380,28 @@ async fn a_release_marked_without_its_numbered_indexes_is_marked_once_and_again_
                 expanding,
                 control::ReleasePhase::Expanding,
                 "c".to_owned(),
-                false
+                false,
+                Some(steps("c"))
             ),
             (
                 settled,
                 control::ReleasePhase::Expanded,
                 "a".to_owned(),
-                true
+                true,
+                None
             ),
         ]
     );
     assert!(release_writes(&admin, 1).await);
     // Again with the same hash (a run that stopped right after the mark): marked, nothing written.
-    assert!(m.mark_release_older(expanding, "c").await?);
+    assert!(m.mark_release_older(expanding, "c", steps("c")).await?);
     assert_eq!(releases(&m).await?, marked);
     assert!(
         release_writes(&admin, 1).await,
         "the mark again writes nothing"
     );
     // Another hash over a marked release is refused, and nothing changes.
-    assert!(!m.mark_release_older(expanding, "d").await?);
+    assert!(!m.mark_release_older(expanding, "d", steps("d")).await?);
     assert_eq!(releases(&m).await?, marked);
     assert!(release_writes(&admin, 1).await);
     m.unlock().await?;

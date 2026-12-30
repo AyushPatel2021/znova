@@ -10,8 +10,9 @@ use std::io::Write;
 
 use serde_json::{Value, json};
 use zn_engine::registry::Registry;
-use zn_install::{Executor, Module, Options, Outcome, State, Tenants};
-use zn_schema::{Phase, Plan, PlanInput};
+use zn_install::schema::RELEASE_MIGRATION;
+use zn_install::{Executor, Installed, Module, Options, Outcome, PendingContract, State, Tenants};
+use zn_schema::{Phase, Plan, PlanInput, Step};
 use zn_server::config::{Config, OwnerUrl};
 use zn_server::migrate;
 use zn_sql::control::{Control, Migrator};
@@ -135,15 +136,32 @@ pub async fn plan(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
         .into_iter()
         .map(|p| p.id)
         .collect();
-    // Before the install tables exist nothing is installed.
-    let (state, dev, numbered_held, ids) = if pending.iter().any(|id| id.starts_with("install-")) {
-        (State::default(), false, false, zn_schema::Ids::Adopt)
+    let installed = if !applied.iter().any(|id| id == RELEASE_MIGRATION) {
+        // Before the release table exists nothing is installed.
+        Installed::nothing()
+    } else if pending.iter().any(|id| id.starts_with("install-")) {
+        // The releases are there, but not every column they are read with.
+        if a.switch("json") {
+            writeln!(io.out, "{}", unknown_json(&pending))?;
+        } else {
+            write_framework(io.out, &pending)?;
+            writeln!(io.out, "installed: unknown: {UNKNOWN}")?;
+        }
+        return Ok(0);
     } else {
         let db = pool(&config).await?;
         let executor = Executor::new(owner, config.app_role.clone(), db);
         executor.installed_numbered().await?
     };
     let manifests: Vec<_> = modules.iter().map(|m| m.manifest.clone()).collect();
+    let Installed {
+        state,
+        dev,
+        numbered_held,
+        ids,
+        pending: contract,
+    } = installed;
+    let contract = contract.as_ref();
     let catalog = state.catalog()?;
     Registry::load(&manifests, &catalog).map_err(zn_install::InstallError::Manifests)?;
     let plan = zn_schema::plan(&PlanInput {
@@ -153,6 +171,7 @@ pub async fn plan(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
         retired: &zn_install::source::retired(&modules),
         app_role: &config.app_role,
         path_indexes: Some(&state.held_path_indexes()?),
+        path_indexes_recorded: None,
         older_files: false,
         numbered_held,
         ids,
@@ -160,10 +179,11 @@ pub async fn plan(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
     .map_err(zn_install::InstallError::Plan)?;
     let sha = zn_install::plan_sha256(&plan);
     if a.switch("json") {
-        let out = plan_json(&pending, !state.target.is_empty(), dev, &plan, &sha);
+        let installed = !state.target.is_empty();
+        let out = plan_json(&pending, (installed, dev), contract, &plan, &sha);
         writeln!(io.out, "{out}")?;
     } else {
-        write_plan(io.out, &pending, &state, dev, &plan, &sha)?;
+        write_plan(io.out, &pending, (&state, dev), contract, &plan, &sha)?;
     }
     Ok(0)
 }
@@ -177,20 +197,14 @@ fn phase_name(phase: Phase) -> &'static str {
 
 /// `zn plan --json`.
 #[must_use]
-pub fn plan_json(pending: &[&str], installed: bool, dev: bool, plan: &Plan, sha: &str) -> Value {
-    let steps: Vec<Value> = plan
-        .steps
-        .iter()
-        .map(|s| {
-            json!({
-                "phase": phase_name(s.phase),
-                "stage": format!("{:?}", s.stage),
-                "risk": format!("{:?}", s.risk),
-                "subject": s.subject,
-                "reason": s.reason,
-            })
-        })
-        .collect();
+pub fn plan_json(
+    pending: &[&str],
+    (installed, dev): (bool, bool),
+    contract: Option<&PendingContract>,
+    plan: &Plan,
+    sha: &str,
+) -> Value {
+    let steps: Vec<Value> = plan.steps.iter().map(step_json).collect();
     let warnings: Vec<Value> = plan
         .warnings
         .iter()
@@ -205,27 +219,20 @@ pub fn plan_json(pending: &[&str], installed: bool, dev: bool, plan: &Plan, sha:
         "steps": steps,
         "warnings": warnings,
         "disabled": plan.disabled,
+        "pending_contract": contract.map(contract_json),
+        "unknown": null,
     })
 }
 
 fn write_plan(
     out: &mut dyn Write,
     pending: &[&str],
-    state: &State,
-    dev: bool,
+    (state, dev): (&State, bool),
+    contract: Option<&PendingContract>,
     plan: &Plan,
     sha: &str,
 ) -> Result<(), CliError> {
-    if pending.is_empty() {
-        writeln!(out, "framework migrations: up to date")?;
-    } else {
-        writeln!(
-            out,
-            "framework migrations: {} pending ({})",
-            pending.len(),
-            pending.join(", ")
-        )?;
-    }
+    write_framework(out, pending)?;
     let installed: Vec<String> = state
         .target
         .iter()
@@ -241,6 +248,9 @@ fn write_plan(
         },
         if dev { " (dev database)" } else { "" }
     )?;
+    if let Some(contract) = contract {
+        write_contract(out, contract)?;
+    }
     writeln!(
         out,
         "schema plan: {} step(s), risk {:?}, sha256 {sha}",
@@ -576,6 +586,90 @@ fn cascade_wait_ms(a: &args::Args, config: &Config) -> Result<zn_install::Cascad
         })
 }
 
+// ── the pending contract | docs/decisions.md 5 "The install executor" (#985) ──
+
+fn step_json(s: &Step) -> Value {
+    json!({
+        "phase": phase_name(s.phase),
+        "stage": format!("{:?}", s.stage),
+        "risk": format!("{:?}", s.risk),
+        "subject": s.subject,
+        "reason": s.reason,
+    })
+}
+
+/// `pending_contract` of `zn plan --json`: the release that waits for it, its steps, why they are
+/// planned again (null: they run as recorded) and why no run of this zn can run them (null: one
+/// can).
+fn contract_json(c: &PendingContract) -> Value {
+    json!({
+        "release": c.release,
+        "steps": c.steps.iter().flatten().map(step_json).collect::<Vec<_>>(),
+        "planned_again": c.again,
+        "refused": c.steps.as_ref().err().map(ToString::to_string),
+    })
+}
+
+/// The pending contract, before the plan: a new release runs it first.
+fn write_contract(out: &mut dyn Write, c: &PendingContract) -> Result<(), CliError> {
+    let release = c.release;
+    match &c.steps {
+        Err(e) => writeln!(
+            out,
+            "pending contract of release {release}: cannot run: {e}"
+        )?,
+        Ok(steps) => {
+            let how = c
+                .again
+                .as_ref()
+                .map_or_else(String::new, |why| format!(", planned again: {why}"));
+            writeln!(
+                out,
+                "pending contract of release {release}: {} step(s){how}",
+                steps.len()
+            )?;
+            for step in steps {
+                writeln!(out, "  {}", step.note())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Why `zn plan` prints no plan on a database whose releases this `zn` cannot read yet.
+const UNKNOWN: &str = "the installed release and the contract it may still wait for cannot be read \
+                       until zn migrate has applied the framework migrations";
+
+/// `zn plan --json` when what is installed is unknown: the keys of [`plan_json`], null.
+fn unknown_json(pending: &[&str]) -> Value {
+    json!({
+        "framework_pending": pending,
+        "installed": null,
+        "dev": null,
+        "risk": null,
+        "sha256": null,
+        "steps": null,
+        "warnings": null,
+        "disabled": null,
+        "pending_contract": null,
+        "unknown": UNKNOWN,
+    })
+}
+
+fn write_framework(out: &mut dyn Write, pending: &[&str]) -> Result<(), CliError> {
+    if pending.is_empty() {
+        writeln!(out, "framework migrations: up to date")?;
+    } else {
+        writeln!(
+            out,
+            "framework migrations: {} pending ({})",
+            pending.len(),
+            pending.join(", ")
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,7 +714,7 @@ mod tests {
             disabled: vec!["demo".to_owned()],
         };
         let mut out = Vec::new();
-        write_plan(&mut out, &[], &State::default(), true, &plan, "abc")?;
+        write_plan(&mut out, &[], (&State::default(), true), None, &plan, "abc")?;
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("framework migrations: up to date"), "{text}");
         assert!(text.contains("installed: nothing (dev database)"), "{text}");
@@ -630,7 +724,7 @@ mod tests {
         );
         assert!(text.contains("dev build: demo"), "{text}");
         assert!(!text.contains("--confirm-risk"), "{text}");
-        let v = plan_json(&["x"], false, true, &plan, "abc");
+        let v = plan_json(&["x"], (false, true), None, &plan, "abc");
         assert_eq!(v["framework_pending"], json!(["x"]));
         assert_eq!(v["risk"], "R0");
         assert_eq!(v["disabled"], json!(["demo"]));

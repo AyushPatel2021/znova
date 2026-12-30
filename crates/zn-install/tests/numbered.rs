@@ -79,12 +79,12 @@ async fn installed_before(t: &zn_testkit::TestDb) -> Result {
     recorded_before(t).await
 }
 
-/// The newest release recorded as an older framework's (`numbered_indexes` false).
+/// The newest release recorded as an older framework's (`numbered_indexes` false, no steps).
 async fn recorded_before(t: &zn_testkit::TestDb) -> Result {
     Admin::connect(t.owner_url())
         .await?
         .script(
-            "UPDATE \"zn_schema_release\" SET \"numbered_indexes\" = false \
+            "UPDATE \"zn_schema_release\" SET \"numbered_indexes\" = false, \"steps\" = NULL \
              WHERE \"id\" = (SELECT max(\"id\") FROM \"zn_schema_release\")",
         )
         .await?;
@@ -355,6 +355,7 @@ async fn a_release_an_older_framework_left_expanding_is_finished_without_them() 
         retired: &retired,
         app_role: &common::app_role()?,
         path_indexes: Some(&state.held_path_indexes()?),
+        path_indexes_recorded: None,
         older_files: false,
         numbered_held: true,
         ids: zn_schema::Ids::Held,
@@ -625,6 +626,61 @@ async fn an_approval_carries_over_to_the_plan_without_the_refused_builds_and_the
     Ok(())
 }
 
+/// The steps the newest release recorded.
+async fn newest_steps(t: &zn_testkit::TestDb) -> Result<serde_json::Value> {
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    let newest = m.latest_releases(1).await?;
+    let steps = newest.first().and_then(|r| r.steps.clone());
+    Ok(steps.ok_or("no steps recorded")?)
+}
+
+/// How many builds of a numbered field's unique index recorded `steps` hold.
+fn numbered_builds(steps: &serde_json::Value) -> usize {
+    let steps = steps["steps"].as_array().map_or(&[][..], Vec::as_slice);
+    steps
+        .iter()
+        .filter(|s| s["op"]["kind"] == "create_partial_index")
+        .count()
+}
+
+/// The release whose builds were refused records its steps without them, so the next contract
+/// runs those; a new numbered field's build in the same release stays (#985).
+#[tokio::test]
+async fn a_refused_build_leaves_the_recorded_steps_and_a_new_fields_build_stays() -> Result {
+    let (t, executor, path) = repeating().await?;
+    let mut shop = common::shop(Shop::V2);
+    let numbered = |name: &str, id: u32| {
+        serde_json::json!({
+            "name": name, "stable_id": id, "label": "Number", "help": "Given at create",
+            "type": {"kind": "string", "max": 32}, "readonly": true, "pii": false,
+            "sequence": {"kind": "gapless", "format": "N{n:4}", "reset": "never", "scope": [],
+                "date": null, "assign": "create", "start": 1}
+        })
+    };
+    let fields = shop["models"][0]["fields"].as_array_mut();
+    fields
+        .ok_or("fields")?
+        .extend([numbered("number", 9), numbered("second", 10)]);
+    path.write(
+        &shop,
+        Some(common::LOGIC),
+        Some(&common::shop_lock(Shop::V2)),
+    )?;
+    let v2 = path.load()?;
+    let done = run(&executor, &v2).await?;
+    assert_eq!((done.release, done.contracted), (Some(2), None));
+    assert_eq!(held_counts(&done.held), [(1, 2), (2, 1)]);
+    let steps = newest_steps(&t).await?;
+    assert_eq!(steps["plan_sha256"], serde_json::json!(done.plan_sha256));
+    assert_eq!(numbered_builds(&steps), 1, "the new field's own");
+    let owner = Admin::connect(t.owner_url()).await?;
+    assert_eq!(index(&owner).await?, None);
+    owner
+        .script("SELECT 'shop_item__second__uq'::regclass")
+        .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_run_stopped_right_after_the_mark_ends_as_one_full_run() -> Result {
     let (full_t, full_executor, full_path) = repeating().await?;
@@ -657,7 +713,12 @@ async fn a_run_stopped_right_after_the_mark_ends_as_one_full_run() -> Result {
     assert_eq!((id, phase, built), (2, ReleasePhase::Expanding, false));
     // The mark again changes nothing and does not fail.
     let m = Migrator::connect(t.owner_url(), 2000).await?;
-    assert!(m.mark_release_older(id, &sha).await?);
+    let steps = newest_steps(&t).await?;
+    assert_eq!(steps["plan_sha256"], serde_json::json!(sha));
+    assert_eq!(numbered_builds(&steps), 0, "marked with the steps it runs");
+    let other = serde_json::json!({"v": 1});
+    assert!(m.mark_release_older(id, &sha, other).await?);
+    assert_eq!(newest_steps(&t).await?, steps);
     assert_eq!(release_rows(&t).await?, marked);
     owner
         .script("DROP TRIGGER t_stop ON zn_schema_release; DROP FUNCTION t_stop()")

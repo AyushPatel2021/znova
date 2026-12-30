@@ -61,6 +61,7 @@ async fn recorded_with_a_handle(t: &zn_testkit::TestDb, owner: &Admin, files: &[
         retired: &zn_install::source::retired(files),
         app_role: &common::app_role()?,
         path_indexes: Some(&std::collections::BTreeSet::new()),
+        path_indexes_recorded: None,
         older_files: true,
         numbered_held: true,
         ids: zn_schema::Ids::Held,
@@ -70,7 +71,7 @@ async fn recorded_with_a_handle(t: &zn_testkit::TestDb, owner: &Admin, files: &[
         .script(&format!(
             "UPDATE \"zn_schema_release\" SET \"state\" = \
              replace(\"state\"::text, '\"kind\": \"json\"', '\"kind\": \"file\"')::jsonb, \
-             \"plan_sha256\" = '{sha}' WHERE \"id\" = 1"
+             \"plan_sha256\" = '{sha}', \"steps\" = NULL WHERE \"id\" = 1"
         ))
         .await?;
     let m = Migrator::connect(t.owner_url(), 2000).await?;
@@ -172,6 +173,7 @@ async fn a_release_an_older_framework_left_expanding_keeps_its_file_handle() -> 
         retired: &retired,
         app_role: &common::app_role()?,
         path_indexes: Some(&std::collections::BTreeSet::new()),
+        path_indexes_recorded: None,
         older_files: true,
         numbered_held: true,
         ids: zn_schema::Ids::Held,

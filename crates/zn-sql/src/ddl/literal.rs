@@ -38,6 +38,19 @@ impl Json {
     pub fn text(&self) -> &SqlText {
         &self.0
     }
+
+    /// The value `text` spells, kept as `text` byte for byte: a value read back from where its
+    /// [`Json::text`] was stored renders as it did, which parsing and printing it again would not
+    /// promise (a number may print otherwise). `None` when `text` is not JSON or [`Json::new`]
+    /// refuses its value.
+    #[must_use]
+    pub fn from_text(text: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        if has_nul(&value) {
+            return None;
+        }
+        SqlText::new(text).map(Self)
+    }
 }
 
 fn has_nul(value: &serde_json::Value) -> bool {
