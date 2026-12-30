@@ -122,14 +122,11 @@ fn only_a_fresh_suspended_refusal_parks() -> Result {
         let control = stale(&s).await?;
         assert_eq!(
             admits(&s, &worker).await?,
-            [(s.acme, Admit::FrameworkOnly)],
+            [(s.acme, Admit::Unknown)],
             "no outage of the control connection parks anything"
         );
         assert_eq!(
-            worker
-                .pass_admitted(s.acme, Admit::FrameworkOnly)
-                .await?
-                .parked,
+            worker.pass_admitted(s.acme, Admit::Unknown).await?.parked,
             0
         );
         holds(&s, &format!("{} = 1", count(&s, "ready")), "still ready").await?;
@@ -174,7 +171,7 @@ fn a_held_tenant_is_not_parked() -> Result {
         ))
         .await?;
         zn_server::holds::refresh(&s.state, DEADLINE).await?;
-        assert_eq!(admits(&s, &worker).await?, [(s.acme, Admit::FrameworkOnly)]);
+        assert_eq!(admits(&s, &worker).await?, [(s.acme, Admit::Held)]);
         // Held and suspended: refused as suspended first, so parked.
         set_status(&s, "suspended").await?;
         zn_server::suspended::refresh(&s.state, DEADLINE).await?;
@@ -226,7 +223,8 @@ fn reactivate_unparks_jobs_and_they_run_in_run_at_order() -> Result {
         s.owner(&format!("GRANT SELECT ON zn_tenant TO \"{control}\""))
             .await?;
         // The next fresh read: the edge unparks without a listing, one page in one round trip
-        // (`BEGIN` with the tenant, the page, `COMMIT`), then the page that makes nothing ready.
+        // (`BEGIN` with the tenant, the page, the wake of its missed schedules, `COMMIT`), then the
+        // page that makes nothing ready.
         zn_server::suspended::refresh(&s.state, DEADLINE).await?;
         let (round, sent) = measure(unparking.round(&s.state)).await;
         let round = round.ok_or("fresh")??;
@@ -235,7 +233,7 @@ fn reactivate_unparks_jobs_and_they_run_in_run_at_order() -> Result {
             (None, 2, 2, 0)
         );
         Budget {
-            statements: 8,
+            statements: 10,
             round_trips: 2,
         }
         .check("an edge round", sent)?;
@@ -280,5 +278,52 @@ fn the_spawned_rounds_follow_each_fresh_read() -> Result {
         task.abort();
         assert!(ready, "the round after the read unparked the job");
         Ok(())
+    })?
+}
+
+// ── a reactivated tenant's missed firing | #994 ──
+
+/// A firing missed during a suspension is due again with the first unpark page after it, instead of
+/// waiting for the schedule's next regular time (a month here).
+#[test]
+fn a_reactivated_tenants_missed_firing_is_due_again() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        with_parking(&s).await?;
+        let worker = common::jobs::monthly(&s, &worker)?;
+        worker.pass(s.acme).await?;
+        let unparker = Unparker::new(worker.clone(), UnparkConfig::default())?;
+        let mut unparking = Unparking::new(unparker, &s.state);
+        unparking.round(&s.state).await.ok_or("fresh")??;
+        set_status(&s, "suspended").await?;
+        zn_server::suspended::refresh(&s.state, DEADLINE).await?;
+        unparking.round(&s.state).await.ok_or("fresh")??;
+        s.owner(&format!(
+            "UPDATE zn_job_schedule SET next_at = now() - interval '1 minute' WHERE tenant_id = {}",
+            s.acme.0
+        ))
+        .await?;
+        let pass = worker.pass_admitted(s.acme, Admit::Suspended).await?;
+        assert_eq!(pass.ticked.skipped, [EXPIRE]);
+        let expire = |what: &str| {
+            format!(
+                "(SELECT {what} FROM zn_job_schedule WHERE tenant_id = {} AND name = '{EXPIRE}')",
+                s.acme.0
+            )
+        };
+        holds(
+            &s,
+            &expire("missed AND next_at > now() + interval '1 hour'"),
+            "missed while suspended",
+        )
+        .await?;
+        set_status(&s, "active").await?;
+        zn_server::suspended::refresh(&s.state, DEADLINE).await?;
+        unparking.round(&s.state).await.ok_or("fresh")??;
+        holds(&s, &expire("missed AND next_at <= now()"), "due again").await?;
+        assert_eq!(admits(&s, &worker).await?, [(s.acme, Admit::All)]);
+        let pass = worker.pass(s.acme).await?;
+        assert_eq!(pass.ticked.enqueued.len(), 1, "{pass:?}");
+        holds(&s, &expire("NOT missed"), "the mark cleared").await
     })?
 }

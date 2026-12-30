@@ -402,10 +402,10 @@ async fn edge_rounds_unpark_a_page_a_statement_bounded_per_round() -> common::Re
         (first.listed, first.pages, first.jobs, first.pending),
         (None, 2, 20, 1)
     );
-    // Each page is its own transaction in one round trip: `BEGIN` with the tenant, the page and
-    // `COMMIT` (4 statements).
+    // Each page is its own transaction in one round trip: `BEGIN` with the tenant, the page, the
+    // wake of the schedules that missed a firing and `COMMIT` (5 statements).
     Budget {
-        statements: 8,
+        statements: 10,
         round_trips: 2,
     }
     .check("an edge round of two pages", sent)?;
@@ -577,5 +577,43 @@ async fn a_failed_pass_or_page_keeps_the_rest_pending_and_the_pass_backs_off() -
         "T1 all ready",
     )
     .await?;
+    Ok(())
+}
+
+// ── 5. a parked job covers its kind's firing | #994 ──
+
+/// A schedule whose kind still has a parked job fires nothing: the parked job runs once the tenant
+/// is admitted and stands for the firing, exactly as a ready one does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parked_job_counts_as_pending_for_its_kinds_firing() -> common::Result {
+    let t = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let schedule = zn_jobs::Schedule {
+        name: "test:nightly".into(),
+        cron_text: "* * * * *".into(),
+        cron: zn_engine::cron::Cron::parse("* * * * *").map_err(|e| e.to_string())?,
+        job: job(MODULE),
+    };
+    let schedules = std::slice::from_ref(&schedule);
+    for tenant in [T1, T2] {
+        zn_jobs::tick(t.db(), tenant, schedules).await?;
+    }
+    parked(&owner, T1, 1).await?;
+    owner
+        .script("UPDATE zn_job_schedule SET next_at = now() - interval '1 minute'")
+        .await?;
+    let covered = zn_jobs::tick(t.db(), T1, schedules).await?;
+    assert_eq!(covered.enqueued, Vec::<i64>::new(), "{covered:?}");
+    assert_eq!(covered.skipped, ["test:nightly"]);
+    // Another tenant's parked job covers nothing here.
+    let fired = zn_jobs::tick(t.db(), T2, schedules).await?;
+    assert_eq!(fired.enqueued.len(), 1, "{fired:?}");
+    let all = "(SELECT count(*) FROM zn_job WHERE tenant_id = 1) = 1";
+    holds(&owner, all, "no second job").await?;
+    // The one-statement check answers the same.
+    let tx = t.db().begin(T1).await?;
+    let kinds = [MODULE.to_owned(), UPKEEP.to_owned()];
+    assert_eq!(zn_sql::queue::busy_kinds(&tx, &kinds).await?, [MODULE]);
+    tx.rollback().await?;
     Ok(())
 }

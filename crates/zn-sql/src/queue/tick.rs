@@ -3,7 +3,8 @@
 //! the `COMMIT`, enqueues the firings whose kind has no job pending ([`firings_item`], the busy check
 //! and the insert in one statement), writes the new states ([`set_schedules_item`]) and moves the due
 //! states of schedules the worker does not run ([`defer_unknown_item`]). A failed tick's deferral is
-//! one wave too ([`defer_due_item`]).
+//! one wave too ([`defer_due_item`]). For a tenant the caller believes held the states come with
+//! whether the database still holds it ([`schedules_held_item`]).
 
 use std::collections::HashMap;
 
@@ -11,16 +12,17 @@ use serde_json::Value as Json;
 
 use super::{
     DEFER_DUE, DEFER_UNKNOWN, Enqueue, SCHEDULES, SET_SCHEDULES, ScheduleState, TICK, TICK_LOCK,
-    bound, cell_int, cell_text, decode, int, statement,
+    WAKE_MISSED, bound, cell_int, cell_text, decode, int, statement,
 };
 use crate::db::{Answer, Fixed, Row};
 use crate::error::DbError;
 use crate::query::{Statement, TenantId, Value};
 
 /// Adds every job of `$2` (as [`super::enqueue_all`]) whose kind has no job of the tenant `ready` or
-/// `running`, in one statement: the busy check reads, per distinct kind, one `LATERAL` probe with
-/// `LIMIT 1` on the ready index and on the few running rows (the probe of [`super::BUSY_KINDS`],
-/// never a scan of a backlog), and the insert skips the busy kinds. Both see the statement's one
+/// `running` or `parked` (a parked job runs once its tenant is admitted, so it covers the firing), in
+/// one statement: the busy check reads, per distinct kind, one `LATERAL` probe with `LIMIT 1` on the
+/// ready, the running-kind and the parked-kind index (the probe of [`super::BUSY_KINDS`], never a
+/// scan of a backlog), and the insert skips the busy kinds. Both see the statement's one
 /// snapshot, so a kind is busy exactly as it was before the firings. Answers a row per job added
 /// (its id, the kind NULL) and a row per busy kind (the kind, the id NULL). Public so the plan gate
 /// (`tests/queue_plans.rs`) explains exactly this text.
@@ -32,7 +34,9 @@ pub const FIRINGS: &str = "WITH x AS MATERIALIZED (SELECT * FROM jsonb_to_record
      WHERE q.\"tenant_id\" = $1::int8 AND q.\"state\" = 'ready' AND q.\"kind\" = k.\"kind\" \
      ORDER BY q.\"kind\", q.\"run_at\", q.\"id\" LIMIT 1) \
      UNION ALL (SELECT 1 FROM \"zn_job\" AS r WHERE r.\"tenant_id\" = $1::int8 \
-     AND r.\"state\" = 'running' AND r.\"kind\" = k.\"kind\" LIMIT 1)) AS p LIMIT 1) AS busy), \
+     AND r.\"state\" = 'running' AND r.\"kind\" = k.\"kind\" LIMIT 1) \
+     UNION ALL (SELECT 1 FROM \"zn_job\" AS s WHERE s.\"tenant_id\" = $1::int8 \
+     AND s.\"state\" = 'parked' AND s.\"kind\" = k.\"kind\" LIMIT 1)) AS p LIMIT 1) AS busy), \
      i AS (INSERT INTO \"zn_job\" (\"tenant_id\", \"kind\", \"payload\", \"run_as_user\", \
      \"run_as_role\", \"max_attempts\", \"run_at\", \"idempotency_key\") \
      SELECT $1::int8, x.\"kind\", coalesce(x.\"payload\", 'null'::jsonb), x.\"run_as_user\", \
@@ -245,6 +249,58 @@ fn rows_of<'a>(answer: Option<&'a Answer>, what: &str) -> Result<&'a [Row], DbEr
         Some(Answer::Rows(rows)) => Ok(rows),
         _ => Err(DbError::Decode(format!("the {what} answered no rows"))),
     }
+}
+
+// ── a held tenant's states, and whether the hold is still there | #994 ──
+
+/// Every schedule state of the tenant as [`SCHEDULES`] reads them, each row with whether the tenant
+/// has a hold row now ([`crate::across::HOLD_TABLE`], one probe of its primary key for the whole
+/// statement), so a tick for a tenant its worker's view calls held knows whether the hold ended
+/// since, in the read it sends anyway. The table is the install executor's: sent only for a tenant
+/// a hold view listed, so the table is there.
+const SCHEDULES_HELD: &str = "SELECT \"name\", \"cron\", floor(extract(epoch FROM \"next_at\"))::int8, \
+     \"missed\", EXISTS (SELECT 1 FROM \"zn_tenant_hold\" AS h WHERE h.\"tenant_id\" = $1::int8) \
+     FROM \"zn_job_schedule\" WHERE \"tenant_id\" = $1::int8";
+
+/// [`schedules_item`] with whether the tenant is still held ([`schedules_held_of`]).
+#[must_use]
+pub fn schedules_held_item(tenant: TenantId) -> Fixed {
+    let st = statement(SCHEDULES_HELD.to_owned(), bound(vec![int(tenant.0)]));
+    fixed(tenant, st, true, "schedule states of a held tenant")
+}
+
+/// The states a [`schedules_held_item`] read, and whether the tenant has a hold now (`true` for a
+/// tenant with no state: there is nothing to decide on).
+///
+/// # Errors
+/// `ZN-S322` when the answer is not the states' rows or one is malformed.
+pub fn schedules_held_of(answer: Option<&Answer>) -> Result<(Vec<ScheduleState>, bool), DbError> {
+    let rows = rows_of(answer, "schedule states of a held tenant")?;
+    let held = match rows.first().map(|r| r.get(4)) {
+        None => true,
+        Some(Some(Some(Value::Bool(held)))) => *held,
+        Some(_) => {
+            return Err(DbError::Decode(
+                "the schedule states came without the tenant's hold".into(),
+            ));
+        }
+    };
+    Ok((states(rows)?, held))
+}
+
+/// The missed schedules' wake ([`super::wake_missed`]) as a wave item answering a count.
+#[must_use]
+pub fn wake_missed_item(tenant: TenantId) -> Fixed {
+    fixed(
+        tenant,
+        wake_statement(tenant),
+        false,
+        "missed schedule wake",
+    )
+}
+
+pub(super) fn wake_statement(tenant: TenantId) -> Statement {
+    statement(WAKE_MISSED.to_owned(), bound(vec![int(tenant.0)]))
 }
 
 #[cfg(test)]

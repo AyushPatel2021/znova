@@ -2227,8 +2227,8 @@ only wake a worker sooner.
   statement more): `zn_jobs::Admit` gains `Suspended` (framework upkeep only, as `FrameworkOnly`, and
   `parks()`); zn-server's `admitted` answers it only when the suspended view is fresh and
   `tenant_admission` refuses the tenant as suspended (checked before held, so a tenant both suspended and
-  held parks). A stale view, a held tenant and every other refusal stay `FrameworkOnly` and park nothing,
-  so an outage of the control connection never parks anything. Under `Suspended` the lease's last
+  held parks). A stale view (`Unknown`), a held tenant (`Held`, both since #994, "Missed firings" below) and
+  every other refusal park nothing, so an outage of the control connection never parks anything. Under `Suspended` the lease's last
   parameter turns on two CTEs (`pk`, `pb`): per kind the worker knows and does not lease, ready rows in
   `(run_at, id)` order and running rows whose lease ran out **with attempts left**, up to
   `ZN_JOBS_BURY_PAGE` ready plus as many run-out running (two `UNION ALL` branches, `LIMIT $7` each),
@@ -2265,8 +2265,9 @@ only wake a worker sooner.
   can be queued twice, every reactivation needs a `zn jobs requeue`, the listing cost stays until the
   grace ends, and the burial cannot tell a suspended tenant from a stale view (every tenant framework
   only), so one long control outage would bury every tenant's module jobs. *Statements* (rule 17): the
-  due listing and the lease unchanged (1 each; a visit 4, `tests/budget.rs`); an edge round 4 per unpark
-  page (`BEGIN` with the tenant, the page, `COMMIT`; one round trip each), no listing; a full pass one
+  due listing and the lease unchanged (1 each; a visit 4, `tests/budget.rs`); an edge round 5 per unpark
+  page (`BEGIN` with the tenant, the page, the wake of its missed schedules since #994, `COMMIT`; one round
+  trip each), no listing; a full pass one
   listing statement per 10,000 tenants with parked jobs plus its unpark pages under the same bound; a
   round with nothing pending and no pass due sends nothing; idle with nothing parked, one empty listing
   per worker per pass. *Measured* (rule 20, Postgres 18 of `dev/compose.yaml`, `EXPLAIN (ANALYZE,
@@ -2697,9 +2698,40 @@ only wake a worker sooner.
   (`zn_sql::queue::wake_missed`, one statement, only on release), so the due listing finds the tenant
   and the next tick fires each of them once, however many firings were missed, and clears the mark.
   A suspended tenant made active again (no command does that yet; the operator edits the control
-  row) runs its missed firing at its next firing, folded into it. A marked schedule whose kind still
-  has a job pending on admission is skipped as usual and its mark cleared (the pending job covers
-  it).
+  row) is woken the same way by its first unpark page (`queue::wake_missed_item`, a second statement of
+  the page's own round trip; changed 2026-12-31, #994: it used to wait for its next regular firing, a
+  month for a monthly one). If the process stops between the read that admits it and that page, or a
+  worker whose view is older marks it again after the page, the firing still waits for its next regular
+  time, as before. A marked schedule whose kind still
+  has a job pending on admission, parked ones included, is skipped as usual and its mark cleared (the
+  pending job covers it).
+  *A refusal on an old view misses nothing* (2026-12-31, #994; rules 17, 18). The worker's views of the
+  suspended and the held tenants are seconds old. After an install run released a tenant, a tick on the
+  old view marked the firing the release had just woken as missed again and moved it to its next regular
+  time; on a view that could not be read, every due firing of every tenant was marked missed with nothing
+  left to wake it. `zn_jobs::Admit` now says why a tenant gets upkeep only: `Unknown` (a stale view),
+  `Held` (a fresh view that lists a hold), `Suspended`, and `FrameworkOnly` for any other refusal. Under
+  `Unknown` a refused firing is put off by `VIEW_RETRY` (30 s, plus up to as much jitter, so the tenants an
+  outage put off do not all come back in one second) with its mark left as it was. Under `Held` the tick
+  asks the database: its read of the states carries one more column, whether `zn_tenant_hold` holds the
+  tenant now (one probe of its primary key), and without a hold the firing is put off the same way; with
+  one it is missed as before. So the row still leaves the due listing on every tick, a stale view costs a
+  tick per due tenant about every 45 s, and no key repeats (a put-off firing's key is its new minute, later
+  than any firing made and before the next cron minute). A release waits for the tenant's running tick
+  before it deletes the hold (`queue::tick_wait`, the tick's advisory lock in its waiting form, bounded by
+  the install lane's lock timeout; a tick holds it for its two round trips, and none of its lock waits
+  passes `TICK_LOCK_WAIT`): the wake then reads what that tick wrote, and a tick that starts meanwhile gives
+  up at once and writes nothing. *Statements:* a due tick stays 7 in 2 under every admission; a release one
+  statement and one round trip more, only for a tenant that has a hold; an unpark page one statement more in
+  the same round trip. *Reported:* `zn_jobs_firings_deferred_total{reason="stale"|"released"}`. *Rejected:*
+  the server waking the tenants that leave its held view, in one statement per refresh: the schedules are
+  under row-level security, one tenant per transaction, and the reviewed cross-tenant functions return ids
+  and counts only (rule 8); and a process that stops between the refresh and the wake loses it for good,
+  since the next one starts with a view that never listed the hold, right when install runs restart servers.
+  Tested: zn-jobs `tests/schedules.rs` (each admission, the mark, the wait, the budget, the counter),
+  zn-server `tests/jobs.rs` (both stale views) and `tests/install.rs` (a real hold and a real release under
+  the old view), zn-install `tests/schedules.rs` (a release and a tick at once in both orders, and the
+  release's statements).
   Within one tenant, a grown share goes before new acquires (zn-fair, approved 2026-12-06), so a
   holder never waits behind a waiter that needs the holder's own slots. `Worker::wake` (in process
   today, a NATS subject later) only shortens the sleep: a lost wake-up delays a job by one poll at
@@ -2711,7 +2743,8 @@ only wake a worker sooner.
   schedule row of a listed tenant is moved past `now()` by the visit that follows). The due listing's
   schedule half rereads the oldest `scan` due rows, so a row left overdue takes a place in that window
   until something moves it. Every path that could leave one is closed: a visit ticks its tenant
-  (all schedules, admitted or not: a refused one is marked `missed`); a tick that fails moves the
+  (all schedules, admitted or not: a refused one is marked `missed` and moves to its next firing, or, on a
+  view that may be wrong, moves `VIEW_RETRY` ahead, #994); a tick that fails moves the
   tenant's due rows `TICK_RETRY` (60 s) ahead in a new transaction (a tick waits at most
   `TICK_LOCK_WAIT`, 2 s, for any lock, set in its `BEGIN`, so a held schedule row fails it with
   `55P03` well inside the visit's 10 s bound instead of the visit running out with the tick
@@ -2865,8 +2898,9 @@ only wake a worker sooner.
   missed three, and the next busy answer would be missed too. The wait for a delete job's reliance (`ZN-H446`)
   is judged before this rule and still spends no attempt.
 - **No pile-up, suspended tenants, shutdown** (2026-11-24): a due firing is skipped (and the schedule
-  moves on to its next firing) while a job of its kind is still `ready` or `running`, so a run slower
-  than its interval never queues up behind itself. A suspended tenant (control status other than
+  moves on to its next firing) while a job of its kind is still `ready`, `running` or `parked` (#994: a
+  parked job runs once the tenant is admitted, and a firing beside it was a second run of the same work), so
+  a run slower than its interval never queues up behind itself. A suspended tenant (control status other than
   `active`) gets framework work only: its sweep keeps running, its module schedules neither tick nor
   lease until it is active again. Since 2026-12-18 the worker reads suspension through
   `tenant_admission` like every channel (section 7.1 "Suspended tenants listed while serving"), so a
@@ -2942,6 +2976,14 @@ only wake a worker sooner.
     lease's plans and their gates are unchanged (the running kinds' walk and the expired branch keep
     `zn_job__kind_lease__ix`, whose `attempts` condition the new index lacks). The cost: a lease writes one index entry
     more (a finish leaves the partial index); the statements and their counts are unchanged.
+    *Parked jobs by kind* (2026-12-31, #994; framework migration `jobs-0014-parked-kind`, risk R1, one index
+    built concurrently, no data change): the third branch of the busy check and of a tick's firings probes
+    `zn_job__parked_kind__ix (tenant_id, kind) WHERE state = 'parked'`. `zn_job__parked__ix (tenant_id)` alone
+    would read every parked row of the tenant for a kind with none. Plan gate (`queue_plans.rs`, 100,000 parked
+    jobs of another kind): both read the new index, under 100 buffers, before the statistics know the parked jobs
+    and after, and no other reader's plan moves. The cost: parking a job writes one index entry more. The new
+    index leads with the tenant too, so it could serve the unpark and the parked listing as well; the older one
+    goes in a later release, once their plans on it are measured.
     *The state index leaves* (2026-12-26, #595; framework migration `jobs-0009-drop-state-ix`, a contract
     step, risk R1 (an index drop over existing rows, section 5 "Planner risk"): `DROP INDEX
     CONCURRENTLY IF EXISTS`, no rewrite, no data change, so `SYNC_VERSION` stays):
@@ -12454,7 +12496,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     The job worker fails closed instead (review 2026-12-19): while the held view is stale it runs
     framework work only, for every tenant, as it does on a stale suspended view. A job has no caller
     whose request fails on its own, so module work for a tenant held since would run unseen; the
-    framework's own work (sweeps, the change log) runs on. Proven in `tests/jobs.rs`.
+    framework's own work (sweeps, the change log) runs on. Proven in `tests/jobs.rs`. A firing due
+    meanwhile is put off by half a minute to a minute, never marked missed, and so is one refused on a view
+    that still lists a tenant released since (section 2.3 "Missed firings run once on admission", #994).
   - *An older binary beside a newer schema* (section 5 "Release N works against schema N-1 and
     N"): the start's across role check refuses any `SECURITY DEFINER` outside the binary's
     `ddl::DEFINERS` (`ZN-H497`), so release N-1 would refuse a schema where release N added a

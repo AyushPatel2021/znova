@@ -247,8 +247,10 @@ impl Unparker {
 
 impl Worker {
     /// Makes up to one burial page (`ZN_JOBS_BURY_PAGE`) of `tenant`'s parked jobs ready again in a
-    /// transaction of its own: `BEGIN`, the page and `COMMIT` in one round trip, within the visit
-    /// bound; how many it made ready (`zn_jobs_unparked_total`).
+    /// transaction of its own, and its schedules that missed a firing while it was not admitted due
+    /// now ([`queue::wake_missed_item`], #994; a second page finds none): `BEGIN`, the page, the wake
+    /// and `COMMIT` in one round trip, within the visit bound; how many jobs it made ready
+    /// (`zn_jobs_unparked_total`).
     ///
     /// # Errors
     /// `ZN-J701` when it failed, `ZN-J709` past the visit bound (the page rolled back or committed
@@ -257,6 +259,7 @@ impl Worker {
         let config = &self.inner.config;
         let mut wave = Wave::new();
         let at = wave.push(Item::Fixed(queue::unpark_item(tenant, config.bury_page)));
+        wave.push(Item::Fixed(queue::wake_missed_item(tenant)));
         let write = self
             .inner
             .db

@@ -67,6 +67,7 @@ async fn backlog() -> Result<(TestDb, Client)> {
         ops: zn_sql::queue::lease_indexes()?,
     })
     .await?;
+    m.apply(&parked_kind()?).await?;
     for entry in across::framework_migrations(&app, &across_role)? {
         m.apply(&entry).await?;
     }
@@ -838,6 +839,7 @@ async fn running_backlog() -> Result<(TestDb, Client)> {
         ops: zn_sql::queue::tables(&app)?,
     })
     .await?;
+    m.apply(&parked_kind()?).await?;
     let owner = Admin::connect(t.owner_url()).await?;
     loaded(
         &owner,
@@ -1166,6 +1168,8 @@ async fn no_statement_reads_the_state_index_and_its_drop_keeps_every_plan() -> R
         state_index_present(&c).await?,
         "the fixture holds the index"
     );
+    // The busy probes read parked jobs too, by their own index (#994).
+    m.apply(&parked_kind()?).await?;
     let modes = ["force_custom_plan", "force_generic_plan"];
     let mut before = Vec::new();
     for reader in readers() {
@@ -1342,8 +1346,8 @@ fn parked_readers() -> Vec<Reader> {
     ]
 }
 
-/// `jobs-0010-parked` moves no plan of the queue's readers (its index holds parked jobs only), and
-/// once parked jobs exist the unpark and the listing read its index, the parking lease the per-kind
+/// `jobs-0010-parked` moves no plan of the queue's readers (its index holds parked jobs only; the two
+/// that probe parked jobs by kind, [`reads_parked`], have their own test and index), and once parked jobs exist the unpark and the listing read its index, the parking lease the per-kind
 /// indexes, in both plan modes; the widened check refuses an unknown state still.
 #[tokio::test]
 async fn the_parked_index_serves_the_unpark_and_moves_no_other_plan() -> Result {
@@ -1355,7 +1359,7 @@ async fn the_parked_index_serves_the_unpark_and_moves_no_other_plan() -> Result 
     .await?;
     let modes = ["force_custom_plan", "force_generic_plan"];
     let mut before = Vec::new();
-    for reader in readers() {
+    for reader in readers().into_iter().filter(|r| !reads_parked(r)) {
         for mode in modes {
             before.push(plan_of(&c, &reader, mode).await?);
         }
@@ -1367,7 +1371,7 @@ async fn the_parked_index_serves_the_unpark_and_moves_no_other_plan() -> Result 
     .await?;
     m.unlock().await?;
     let mut after = Vec::new();
-    for reader in readers() {
+    for reader in readers().into_iter().filter(|r| !reads_parked(r)) {
         for mode in modes {
             after.push(plan_of(&c, &reader, mode).await?);
         }
@@ -1455,5 +1459,84 @@ async fn jobs_0010_validates_with_writers() -> Result {
         .await?
         .get(0);
     assert!(validated, "the check is validated");
+    Ok(())
+}
+
+// ── a parked job counts as pending: its probe reads its own index | #994 ──
+
+fn parked_kind() -> Result<FrameworkMigration> {
+    Ok(FrameworkMigration {
+        id: "jobs-0014-parked-kind",
+        ops: zn_sql::queue::parked_kind_index()?,
+    })
+}
+
+/// Whether `reader` is one of the two that probe the parked jobs of a kind.
+fn reads_parked(reader: &Reader) -> bool {
+    reader.sql == BUSY_KINDS || reader.sql == FIRINGS
+}
+
+/// Beside 100,000 parked jobs of one kind the busy check and a tick's firings probe a kind with none
+/// through `zn_job__parked_kind__ix`, before the statistics know the parked jobs and after, in both
+/// plan modes; a kind with parked jobs is busy; and the index moves no other reader's plan.
+#[tokio::test]
+async fn the_busy_and_firing_probes_never_walk_the_parked_jobs() -> Result {
+    let (_t, c, m) = every_state().await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0009-drop-state-ix",
+        ops: zn_sql::queue::state_index_drop()?,
+    })
+    .await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0010-parked",
+        ops: zn_sql::queue::parked_states()?,
+    })
+    .await?;
+    let modes = ["force_custom_plan", "force_generic_plan"];
+    let others = async || -> Result<Vec<String>> {
+        let mut plans = Vec::new();
+        for reader in readers().into_iter().filter(|r| !reads_parked(r)) {
+            for mode in modes {
+                plans.push(plan_of(&c, &reader, mode).await?);
+            }
+        }
+        Ok(plans)
+    };
+    let before = others().await?;
+    m.apply(&parked_kind()?).await?;
+    m.unlock().await?;
+    assert_eq!(before, others().await?, "a plan moved when the index came");
+    c.batch_execute(
+        "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, run_at) \
+         SELECT 1, 'aside', '{}', 3, 'parked', now() FROM generate_series(1, 100000)",
+    )
+    .await?;
+    for analyzed in [false, true] {
+        if analyzed {
+            c.batch_execute("VACUUM (ANALYZE) zn_job").await?;
+        }
+        for reader in readers().into_iter().filter(reads_parked) {
+            for mode in modes {
+                let plan = plan_of(&c, &reader, mode).await?;
+                assert!(
+                    plan.contains("zn_job__parked_kind__ix")
+                        && !plan.contains("Seq Scan on zn_job"),
+                    "{} ({mode}, analyzed {analyzed}):\n{plan}",
+                    reader.name
+                );
+            }
+        }
+        for sql in [
+            bound(BUSY_KINDS, 10, r#"["none"]"#, "[]"),
+            bound(BUSY_KINDS, 10, r#"["aside"]"#, "[]"),
+            firings("none"),
+            firings("aside"),
+        ] {
+            buffers(&c, &sql).await?;
+            let (read, plan) = buffers(&c, &sql).await?;
+            assert!(read < MOST, "read {read} buffers:\n{plan}");
+        }
+    }
+    assert_eq!(busy_of(&c, r#"["none", "aside"]"#).await?, ["aside"]);
     Ok(())
 }

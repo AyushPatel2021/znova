@@ -467,3 +467,117 @@ fn audit_log(config: &zn_server::config::Config) -> Result<Vec<zn_sql::ddl::Fram
         zn_sql::partition::Month::now(),
     )?)
 }
+
+// ── a released tenant keeps the firing it missed | #994 ──
+
+/// The demo module of `path` with a monthly schedule `demo:tidy`.
+fn with_monthly_schedule(path: &ModulePath) -> Result {
+    let file = path.0.join("demo/dist/manifest.json");
+    let mut demo: Json = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+    demo["schedules"] = serde_json::json!([{
+        "name": "tidy", "label": "Tidy", "help": "Tidies the items", "cron": "0 3 1 * *",
+        "function": "total", "run_as": "demo:manager"
+    }]);
+    std::fs::write(&file, serde_json::to_string(&demo)?)?;
+    Ok(())
+}
+
+/// Fails with `what` unless `condition` holds for the state of `demo:tidy` of `tenant`.
+async fn tidy(
+    owner: &zn_sql::admin::Admin,
+    tenant: zn_sql::query::TenantId,
+    condition: &str,
+    what: &str,
+) -> Result {
+    owner
+        .script(&format!(
+            "DO $$ BEGIN IF NOT (SELECT {condition} FROM zn_job_schedule WHERE tenant_id = {} \
+             AND name = 'demo:tidy') THEN RAISE EXCEPTION 'not so'; END IF; END $$",
+            tenant.0
+        ))
+        .await
+        .map_err(|e| format!("{what}: {e}").into())
+}
+
+/// A firing missed while a tenant is held survives the seconds in which the worker's view still
+/// calls the released tenant held: the install run's release wakes it, a tick on the old view puts
+/// it off instead of missing it again, and the first tick on the fresh view runs it, once. While
+/// the hold is really there the firing moves to its next regular time, as it always did.
+#[test]
+fn a_released_tenants_firing_survives_a_view_that_still_holds_it() -> Result {
+    zn_sql::block_on(async {
+        let db = TestDb::new("server", "SELECT 1").await?;
+        let path = module_path(&[])?;
+        with_monthly_schedule(&path)?;
+        let config = config(&db, &path.0)?;
+        zn_server::migrate::run(db.owner_url(), &zn_server::migrate::lists(&config)?).await?;
+        let control = Control::connect(&config.control_database_url).await?;
+        let acme = control.create_tenant("Acme").await?;
+        control.create_tenant("Beta").await?;
+        let first =
+            zn_server::startup::install(&config, &owner(&config)?, &control, db.db()).await?;
+        let mine = unit_by_hand(&db, &first.registry, acme, "KG").await?;
+        let data = path.0.join("demo/data");
+        std::fs::create_dir_all(&data)?;
+        let units = serde_json::json!({"format": 1, "model": "demo:unit",
+            "records": [{"key": "kg", "values": {"code": "KG"}}]});
+        std::fs::write(data.join("unit.json"), units.to_string())?;
+        let installed =
+            zn_server::startup::install(&config, &owner(&config)?, &control, db.db()).await?;
+        assert!(installed.holds.get(acme).is_some(), "Acme is held");
+
+        let state = zn_server::state::AppState::new(
+            db.db().clone(),
+            control.clone(),
+            installed.registry.clone(),
+            std::time::Duration::from_secs(30),
+            installed.holds.clone(),
+        );
+        let mut jobs = zn_sql::DbConfig::jobs(db.app_url(), 3);
+        jobs.waits.per_tenant = 2;
+        let pool = zn_sql::Db::connect(&jobs).await?;
+        let auth = zn_auth::AuthConfig::default();
+        let worker = zn_server::jobs::worker(&state, pool, auth, common::jobs::quick())?;
+        let sql = zn_sql::admin::Admin::connect(db.owner_url()).await?;
+        // The sweep due too, so Acme is listed whatever the view says of it.
+        let due = format!(
+            "UPDATE zn_job_schedule SET next_at = now() - interval '1 minute' WHERE tenant_id = {}",
+            acme.0
+        );
+        let ticked = async || -> Result<zn_jobs::Ticked> {
+            let admit = common::jobs::admission(&state, &worker, acme).await?;
+            Ok(worker.pass_admitted(acme, admit).await?.ticked)
+        };
+        // The first firing computed, then missed: really held, so the next regular firing.
+        ticked().await?;
+        sql.script(&due).await?;
+        assert_eq!(ticked().await?.skipped, ["demo:tidy"]);
+        let regular = "missed AND next_at > now() + interval '1 hour'";
+        tidy(&sql, acme, regular, "missed while held").await?;
+
+        // Released by the run that moves it; the worker's view does not know yet.
+        delete_unit(&db, &first.registry, acme, mine).await?;
+        let fixed =
+            zn_server::startup::install(&config, &owner(&config)?, &control, db.db()).await?;
+        assert!(fixed.holds.is_empty(), "Acme is released");
+        tidy(&sql, acme, "missed AND next_at <= now()", "woken").await?;
+        sql.script(&due).await?;
+        assert_eq!(ticked().await?.skipped, ["demo:tidy"]);
+        let soon = "missed AND next_at > now() AND next_at <= now() + interval '60 seconds'";
+        tidy(&sql, acme, soon, "put off, still marked").await?;
+
+        // The view reads again: the firing runs once for the ones missed.
+        zn_server::holds::refresh(&state, std::time::Duration::from_secs(10)).await?;
+        sql.script(&due).await?;
+        let fired = ticked().await?;
+        assert_eq!(fired.skipped, Vec::<String>::new(), "{fired:?}");
+        tidy(&sql, acme, &format!("NOT {regular} AND NOT missed"), "run").await?;
+        sql.script(&format!(
+            "DO $$ BEGIN IF (SELECT count(*) FROM zn_job WHERE tenant_id = {} \
+             AND kind = 'demo:tidy') <> 1 THEN RAISE EXCEPTION 'one job'; END IF; END $$",
+            acme.0
+        ))
+        .await?;
+        Ok(())
+    })?
+}

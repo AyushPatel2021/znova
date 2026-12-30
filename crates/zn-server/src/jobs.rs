@@ -417,8 +417,8 @@ impl Due for Admitted {
 }
 
 /// What the worker runs for `tenant`: everything, or framework work only while the admission check
-/// refuses it (a suspended tenant's other jobs parked, [`Admit::Suspended`], #753), and for every
-/// tenant while the suspended or the held view is stale (its refreshes
+/// refuses it (a suspended tenant's other jobs parked, [`Admit::Suspended`], #753; a held one
+/// [`Admit::Held`]), and for every tenant ([`Admit::Unknown`]: its firings put off, not missed) while the suspended or the held view is stale (its refreshes
 /// failed for [`crate::holds::STALE_INTERVALS`] intervals): the worker fails closed, as it did when
 /// it read the control table itself and a failed read stopped the poll, instead of running module
 /// work for a tenant suspended or held since (docs/decisions.md 7.1 "Suspended tenants listed while
@@ -430,7 +430,7 @@ fn admitted(state: &AppState, tenant: TenantId) -> Admit {
             code = crate::error::code::SUSPENDED_UNREAD,
             "framework jobs only: the suspended tenants could not be read"
         );
-        return Admit::FrameworkOnly;
+        return Admit::Unknown;
     }
     if state.hold_watch().stale() {
         tracing::debug!(
@@ -438,7 +438,7 @@ fn admitted(state: &AppState, tenant: TenantId) -> Admit {
             code = crate::error::code::HOLDS_UNREAD,
             "framework jobs only: the held tenants could not be read"
         );
-        return Admit::FrameworkOnly;
+        return Admit::Unknown;
     }
     match crate::admission::tenant_admission(state, tenant) {
         Ok(()) => Admit::All,
@@ -449,11 +449,11 @@ fn admitted(state: &AppState, tenant: TenantId) -> Admit {
                 "framework jobs only"
             );
             // Suspended on a fresh view (both checked above): its other jobs are parked (#753). A
-            // held tenant parks nothing: its release wakes it soon (decisions 2.3).
-            if matches!(refused, crate::admission::Refused::Suspended(_)) {
-                Admit::Suspended
-            } else {
-                Admit::FrameworkOnly
+            // held tenant parks nothing: its release wakes it soon (decisions 2.3), and the tick asks
+            // the database whether that release already came (#994).
+            match refused {
+                crate::admission::Refused::Suspended(_) => Admit::Suspended,
+                crate::admission::Refused::Held(_) => Admit::Held,
             }
         }
     }
