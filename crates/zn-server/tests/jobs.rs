@@ -856,3 +856,49 @@ fn enqueue_for_bounds_its_payload() -> Result {
         .await
     })?
 }
+
+// ── A page that loses a lock runs again | #993 ──
+
+/// A schedule's page that waits for a record past the lane's lock wait is tried again, its attempt
+/// counted, and does its work once the record is free: a busy record never buries a firing.
+#[test]
+fn a_schedule_page_that_loses_a_lock_runs_again() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let old = quotation(&s, "Q1", 40).await?;
+        worker.pass(s.acme).await?;
+        let holder = Admin::connect(s.db.owner_url()).await?;
+        holder
+            .script(&format!(
+                "BEGIN; SELECT id FROM sales_order WHERE id = {old} FOR UPDATE"
+            ))
+            .await?;
+        s.owner(&format!(
+            "UPDATE zn_job_schedule SET next_at = now() - interval '1 minute' WHERE name = '{EXPIRE}'"
+        ))
+        .await?;
+        let lost = worker.pass(s.acme).await?;
+        let [fired] = lost.ticked.enqueued.as_slice() else {
+            return Err(format!("one firing expected: {lost:?}").into());
+        };
+        let (state, error) = job(&s, *fired).await?;
+        assert_eq!(
+            lost.outcomes,
+            [(*fired, Outcome::Retried)],
+            "{state}: {error:?}"
+        );
+        assert_eq!(state, "ready", "{error:?}");
+        holds(
+            &s,
+            &format!("(SELECT attempts FROM zn_job WHERE id = {fired}) = 1"),
+            "the lost page spent one attempt",
+        )
+        .await?;
+        assert_eq!(record(&s, old).await?["state"], json!("draft"));
+        holder.script("ROLLBACK").await?;
+        let ran = worker.pass(s.acme).await?;
+        assert_eq!(ran.outcomes, [(*fired, Outcome::Done)]);
+        assert_eq!(record(&s, old).await?["state"], json!("cancelled"));
+        Ok(())
+    })?
+}

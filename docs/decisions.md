@@ -2856,7 +2856,14 @@ only wake a worker sooner.
   later writes of the same record are not re-checked (an update that moves it out of the filter does
   not refuse the next one), and records the page did not read go through the role's scope only. A failure is judged by its code: a version conflict, a record gone or changed, the
   database or the logic engine busy or out of time, and database faults retry; the logic throwing or
-  breaking the write-set rules, refused values, constraints and scope do not.
+  breaking the write-set rules, refused values, constraints and scope do not. *What a client may retry, a job
+  retries* (2026-12-31, #993): an answer that carries a time to try again (`DbError::retry_after`: every
+  connection busy, a lock wait `55P03`, a lost deadlock `40P01` or serialization `40001`, a statement past its
+  bound `57014`, answer memory, a delete's walk that did not settle) retries whatever its code, also for a page
+  of a delete job. Before, a page that waited 5 s for a record someone else was changing (`ZN-H454`) was buried
+  on its first attempt and the firing lost until the next one. A list of codes was rejected: it had already
+  missed three, and the next busy answer would be missed too. The wait for a delete job's reliance (`ZN-H446`)
+  is judged before this rule and still spends no attempt.
 - **No pile-up, suspended tenants, shutdown** (2026-11-24): a due firing is skipped (and the schedule
   moves on to its next firing) while a job of its kind is still `ready` or `running`, so a run slower
   than its interval never queues up behind itself. A suspended tenant (control status other than

@@ -252,9 +252,11 @@ impl Handler for ModuleSchedule {
 
 /// An answer of the write path as a job failure, by its code: what another transaction or a busy
 /// server caused is worth a retry (a version conflict, a record changed or gone since the page read
-/// it, the database or the logic engine out of reach or out of time, a database fault); anything the
-/// schedule itself got wrong is not (its logic threw or broke the write-set rules, a value, a
-/// constraint or the role's scope refused it).
+/// it, the database or the logic engine out of reach or out of time, a database fault), and so is
+/// every answer that tells a client when to try again ([`ApiError::retry_after`]: a busy pool, a lock
+/// wait, a lost deadlock or serialization, a statement past its bound; #993), so a job and a client
+/// never disagree on what may pass; anything the schedule itself got wrong is not (its logic threw
+/// or broke the write-set rules, a value, a constraint or the role's scope refused it).
 pub(crate) fn failure(e: &ApiError) -> Failure {
     use crate::error::code as c;
     let message = match (e.code, e.extra.as_deref()) {
@@ -280,7 +282,7 @@ pub(crate) fn failure(e: &ApiError) -> Failure {
         c::VERSION | c::NO_RECORD | c::UNAVAILABLE | c::TIMEOUT | c::INTERNAL => true,
         // `503` is the engine out of time, memory or threads; `422` threw, `500` broke the contract.
         c::LOGIC => e.status == axum::http::StatusCode::SERVICE_UNAVAILABLE,
-        _ => false,
+        _ => e.retry_after.is_some(),
     };
     if retry {
         Failure::Retry(message)
@@ -603,6 +605,34 @@ mod tests {
         }
         // A delete job's reliance: the page waits for the job, jittered, never a spent attempt.
         assert_eq!(judge(StatusCode::CONFLICT, c::RELIED), "later");
+    }
+
+    /// Whatever the database answers with a time to try again, a job tries again (#993): the same
+    /// rule as a client's `Retry-After`, whatever code the answer carries.
+    #[test]
+    fn what_a_client_may_retry_a_job_retries() {
+        let query = |state: &str| zn_sql::DbError::Query {
+            sqlstate: Some(state.to_owned()),
+            constraint: None,
+            message: "x".to_owned(),
+        };
+        let judge = |e: &zn_sql::DbError| match failure(&ApiError::db(e)) {
+            Failure::Retry(_) => "retry",
+            Failure::Never(_) => "never",
+            Failure::Later(_) => "later",
+        };
+        for state in ["55P03", "40P01", "40001", "57014"] {
+            assert_eq!(judge(&query(state)), "retry", "{state}");
+        }
+        let busy = zn_sql::DbError::Busy {
+            lane: zn_sql::Lane::Write,
+            waited_ms: 1,
+        };
+        assert_eq!(judge(&busy), "retry");
+        // A delete job's reliance carries one too and still waits, no attempt spent.
+        let mut relied = ApiError::new(StatusCode::CONFLICT, crate::error::code::RELIED, "x");
+        relied.retry_after = Some(Duration::from_secs(1));
+        assert!(matches!(failure(&relied), Failure::Later(_)));
     }
 
     #[test]
