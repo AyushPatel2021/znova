@@ -816,8 +816,8 @@ fn the_bench_probes_walk_without_growing_a_list() {
 
 /// The examples with a line `currency` computed from its order's stored `billed`, itself computed
 /// from the order's currency, and `fee`, a line formula in it whose depends name only the price,
-/// declared before that currency.
-fn with_a_computed_currency() -> Registry {
+/// declared before that currency. The line currency's own depends are `depends`.
+fn with_a_computed_currency(depends: &[&str]) -> Registry {
     let read = |t: &str| -> serde_json::Value {
         serde_json::from_str(t).unwrap_or_else(|e| panic!("{e}"))
     };
@@ -832,16 +832,16 @@ fn with_a_computed_currency() -> Registry {
             .unwrap_or_else(|| panic!("no {model}"))
             .insert(0, field);
     };
-    let currency = |name: &str, id: u32, depends: &str| {
+    let currency = |name: &str, id: u32, depends: &[&str]| {
         serde_json::json!({
             "name": name, "stable_id": id, "label": name, "help": name, "readonly": true,
             "required": true,
             "type": { "kind": "ref", "target": "base:currency" },
-            "compute": { "function": name, "depends": [depends], "store": true },
+            "compute": { "function": name, "depends": depends, "store": true },
         })
     };
-    add("sales:order", currency("billed", 90, "currency"));
-    add("sales:order_line", currency("currency", 91, "order.billed"));
+    add("sales:order", currency("billed", 90, &["currency"]));
+    add("sales:order_line", currency("currency", 91, depends));
     add(
         "sales:order_line",
         serde_json::json!({
@@ -874,7 +874,7 @@ fn with_a_computed_currency() -> Registry {
 
 #[test]
 fn an_amount_in_a_computed_currency_names_what_runs_before_it() {
-    let reg = with_a_computed_currency();
+    let reg = with_a_computed_currency(&["order.billed"]);
     let plan = Plan::new(&reg);
     let at = |model: &str, field: &str| {
         let m = handle(&reg, model);
@@ -915,4 +915,20 @@ fn an_amount_in_a_computed_currency_names_what_runs_before_it() {
 fn no_example_amount_waits_for_a_plain_currency() {
     let plan = Plan::new(&registry());
     assert!(plan.currency_first.is_empty());
+}
+
+/// A currency computed from the amount in it runs after the amount, so the amount never waits for
+/// it, or the currency would be computed from the old amount.
+#[test]
+fn an_amount_does_not_wait_for_a_currency_it_feeds() {
+    let reg = with_a_computed_currency(&["order.billed", "fee"]);
+    let plan = Plan::new(&reg);
+    assert!(plan.currency_first.is_empty(), "{:?}", plan.currency_first);
+    let line = handle(&reg, "sales:order_line");
+    let at = |field: &str| {
+        plan.computes(line)
+            .iter()
+            .position(|g| g.fields.iter().any(|f| f == field))
+    };
+    assert!(at("fee") < at("currency"), "the depends order them");
 }

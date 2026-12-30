@@ -522,7 +522,7 @@ impl<'a> Writer<'a> {
         // A record a delete job is deleting is not this delete's (docs/decisions.md 2.2).
         let rows = Cond::And(vec![self.guarded(model, scope, id), free_row(model)?]);
         // Its rules are judged on the stored values the ops so far leave.
-        self.settle_reads([(model, &rows)]).await?;
+        self.settle_reads([(model, &rows, &[id][..])]).await?;
         if !self.matches(model, rows.clone(), id).await? {
             return match self.delete_refusal(model, scope, id).await? {
                 Some(refused) => Err(refused),
@@ -1425,11 +1425,10 @@ impl Writer<'_> {
         if reads_any(&filter, &written.iter().collect::<Vec<_>>()) {
             return Ok(Ran::Static);
         }
-        let read = self.stored_reads([(model, &filter)]);
-        if self.deletes_change(model, &read)? {
+        if self.deletes_change(model, &filter)? {
             return Ok(Ran::Unsettled);
         }
-        self.settle_read(&read).await?;
+        self.settle_reads([(model, &filter, ids)]).await?;
         if let Err(ran) = self.lock_run(model, &filter, ids, None).await? {
             return Ok(ran);
         }
@@ -2704,75 +2703,71 @@ impl Writer<'_> {
 // ── Stored values settled before a delete | docs/decisions.md 2.3 "Writes in runs" ──
 
 impl Writer<'_> {
-    /// Settles what the conditions `conds`, each on the rows of its model, read of the stored
-    /// computes, so what they judge next is what the ops so far leave: the due groups among those
-    /// writing a column they read, every group feeding one and what the currency of an amount they
-    /// write waits for ([`zn_logic::plan::Plan::settling`]); every due group when a column cannot
-    /// be placed. Everything else waits for
-    /// [`Writer::settle`]. Sends nothing when none of them is due, and does not even walk `conds`
-    /// when nothing at all is. Never inside a run's mark.
+    /// Settles what the conditions `conds`, each on the rows of its model and judging the ids
+    /// beside it, read of the stored computes, so what they judge next is what the ops so far leave.
+    /// A column of the judged rows themselves counts only while the ops so far may still change it
+    /// for one of those ids ([`Effects::unsettled`]), one of a related row while its group or one
+    /// feeding it is due for any row: which rows a path reaches is known only by a statement. The
+    /// groups that count are settled with every group feeding one and what the currency of an amount
+    /// they write waits for ([`zn_logic::plan::Plan::settling`]); every due group when a column
+    /// cannot be placed. Everything else waits for [`Writer::settle`]. Sends nothing when none of
+    /// them is due, and does not even walk `conds` when nothing at all is. Never inside a run's mark.
     ///
     /// # Errors
     /// Logic failures and database errors, as [`Writer::settle`] answers them.
     pub async fn settle_reads<'c>(
         &mut self,
-        conds: impl IntoIterator<Item = (&'c Model, &'c Cond)>,
+        conds: impl IntoIterator<Item = (&'c Model, &'c Cond, &'c [i64])>,
     ) -> Result<(), ApiError> {
         if !self.effects.due_any(Only::Every) {
             return Ok(());
         }
-        let read = self.stored_reads(conds);
-        self.settle_read(&read).await
-    }
-
-    /// What `conds` read of the stored computes.
-    fn stored_reads<'c>(&self, conds: impl IntoIterator<Item = (&'c Model, &'c Cond)>) -> Reads {
-        let stored = self.state.plan().stored_columns();
-        let mut read = Reads::default();
-        for (model, cond) in conds {
-            read.add(cond, &model.table, stored);
-        }
-        read
-    }
-
-    /// [`Writer::settle_reads`] for reads already collected.
-    async fn settle_read(&mut self, read: &Reads) -> Result<(), ApiError> {
-        if !self.effects.due_any(Only::Every) {
-            return Ok(());
-        }
         let plan = self.state.plan();
+        let mut read = Reads::default();
+        for (model, cond, ids) in conds {
+            read.add(cond, &model.table, ids, plan.stored_columns());
+        }
         let groups: BTreeSet<(ModelRef, usize)>;
         let only = if read.unknown {
             Only::Every
         } else {
-            // A due currency alone changes no value they read, so it is no reason to settle.
-            let fed: BTreeSet<(ModelRef, usize)> = read
-                .groups
+            let own = read
+                .own
                 .iter()
-                .flat_map(|&(m, g)| plan.upstream(m, g).reached)
-                .collect();
-            if !self.effects.due_any(Only::Groups(&fed)) {
+                .filter(|&(&(m, g), ids)| self.effects.unsettled(m, g, ids))
+                .map(|(&key, _)| key);
+            let related = read
+                .related
+                .iter()
+                .filter(|&&(m, g)| {
+                    let fed = plan.upstream(m, g).reached;
+                    self.effects.due_any(Only::Groups(&fed))
+                })
+                .copied();
+            groups = plan.settling(own.chain(related));
+            if groups.is_empty() {
                 return Ok(());
             }
-            groups = plan.settling(read.groups.iter().copied());
             Only::Groups(&groups)
         };
-        self.effects.settle_upstream(only).await.map_err(fault)?;
         self.state.run_meter().settled(read.unknown);
-        Ok(())
+        self.effects.settle_upstream(only).await.map_err(fault)
     }
 
-    /// Whether deleting rows of `model` can change a stored value of `read`: a delete sets off one
-    /// of the watches that make its groups, or any group feeding them, due. Counts as yes when a
+    /// Whether deleting rows of `model` can change a stored value `filter` reads: a delete sets off
+    /// one of the watches that make its groups, or any group feeding them, due. Counts as yes when a
     /// column cannot be placed. Reads the plan alone.
-    fn deletes_change(&self, model: &Model, read: &Reads) -> Result<bool, ApiError> {
+    fn deletes_change(&self, model: &Model, filter: &Cond) -> Result<bool, ApiError> {
+        let plan = self.state.plan();
+        let mut read = Reads::default();
+        read.add(filter, &model.table, &[], plan.stored_columns());
         if read.unknown {
             return Ok(true);
         }
-        let plan = self.state.plan();
         let watches: Vec<(ModelRef, &Watch)> = read
-            .groups
-            .iter()
+            .own
+            .keys()
+            .chain(&read.related)
             .flat_map(|&(m, g)| plan.upstream(m, g).watches)
             .collect();
         delete_sets_off(plan, model.handle(), &watches).map_err(fault)

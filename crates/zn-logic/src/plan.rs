@@ -727,7 +727,7 @@ impl Plan {
 
 impl Plan {
     /// The groups that may still change the currency group `group` of `model` fits an amount to:
-    /// the group computing that currency and every group feeding it, without `group` itself. A
+    /// the group computing that currency and every group feeding it, unless `group` is one of them. A
     /// settle runs them first. The amount's `depends` need not name its currency (`ZN-E473` asks it
     /// of logic functions, not of formulas), so [`Plan::upstream`] may miss them. `None` for a
     /// group writing no amount in a currency another group computes, nearly every one.
@@ -765,16 +765,20 @@ impl Plan {
     }
 
     /// Adds to the currency groups [`Plan::add_stored`] found every group feeding one, from the
-    /// indexed watches. In the size of what it finds: nothing without a computed currency.
+    /// indexed watches; a currency the amount itself feeds is dropped, since it is computed from the
+    /// amount and so after it. In the size of what it finds: nothing without a computed currency.
     fn index_currencies(&mut self) {
         let mut found = std::mem::take(&mut self.currency_first);
         for (key, first) in &mut found {
             let writers = std::mem::take(first);
             for (m, c) in writers {
-                first.extend(self.upstream(m, c).reached);
+                let feeding = self.upstream(m, c).reached;
+                if !feeding.contains(key) {
+                    first.extend(feeding);
+                }
             }
-            first.remove(key);
         }
+        found.retain(|_, first| !first.is_empty());
         self.currency_first = found;
     }
 }

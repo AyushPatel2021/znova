@@ -50,6 +50,8 @@
 //!   line computes `lineCurrency` (its order's currency), `lineFlat` (10.5 when its description is
 //!   `cents`, else 17) and `sales$order_line$compute$copy` (its price rounded to two digits), for
 //!   the money tests that add those fields (`tests/money.rs`, #937, #940).
+//! - `lineNet` (a line's `copy` less its `discount`), which throws below zero, for the money tests
+//!   that add those fields (`tests/money.rs`).
 //! - `billedCurrency` (an order's `billed`, its currency) and `lineBilled` (a line's currency, its
 //!   order's `billed`): a currency two computes away, for the money test that adds those fields
 //!   (`tests/money.rs`).
@@ -244,6 +246,14 @@ export function flatFee(batch) {
 const __lineCurrencyS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"currency\":{\"k\":\"ref\"}}}}");
 export function lineCurrency(batch) {
   return __znRecords.compute((r) => r.order === null ? null : r.order.currency, "currency", { k: "ref" }, __lineCurrencyS, batch);
+}
+const __netS = __znRecords.frozenJson("{\"copy\":{\"k\":\"money\"},\"discount\":{\"k\":\"decimal\"}}");
+export function lineNet(batch) {
+  return __znRecords.compute((r) => {
+    const net = Number(r.copy ?? 0) - Number(r.discount ?? 0);
+    if (net < 0) throw new Error("the discount is over the copy");
+    return String(net);
+  }, "net", { k: "decimal" }, __netS, batch);
 }
 const __billedS = __znRecords.frozenJson("{\"currency\":{\"k\":\"ref\"}}");
 export function billedCurrency(batch) {

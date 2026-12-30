@@ -8,7 +8,7 @@
 //! deletes, and records of other models, are not covered by `writes`).
 //! A breach of these rules is `logic.contract`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value as Json, json};
@@ -908,8 +908,11 @@ async fn check_before_delete<'s>(
         return Ok(());
     }
     // Walked only when a compute is due.
-    let scopes = taken.iter().map(|j| (j.model, &j.scope.rows));
-    w.settle_reads(std::iter::once((model, &delete_scope.rows)).chain(scopes))
+    let deleted: Vec<i64> = taken.iter().map(|j| j.id).collect();
+    let scopes = taken
+        .iter()
+        .map(|j| (j.model, &j.scope.rows, std::slice::from_ref(&j.id)));
+    w.settle_reads(std::iter::once((model, &delete_scope.rows, &deleted[..])).chain(scopes))
         .await?;
     let written: Vec<Written<'_>> = taken.iter().map(Judged::written).collect();
     w.check_scopes(&written).await
@@ -918,29 +921,48 @@ async fn check_before_delete<'s>(
 /// The stored computes a condition reads.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Reads {
-    /// The compute groups writing the columns it reads.
-    pub groups: BTreeSet<(ModelRef, usize)>,
+    /// The compute groups writing the columns it reads of the judged rows themselves, each with the
+    /// ids of those rows.
+    pub own: BTreeMap<(ModelRef, usize), Vec<i64>>,
+    /// Those writing the columns it reads of related rows.
+    pub related: BTreeSet<(ModelRef, usize)>,
     /// Whether it names a column on an alias nothing places: it may read any of them.
     pub unknown: bool,
 }
 
 impl Reads {
-    /// Adds what `cond` on the rows of `table` reads of the stored computes `stored` (by table), on
-    /// any path: its own columns and every related table its subqueries join. Linear in `cond`.
-    pub fn add(&mut self, cond: &Cond, table: &Ident, stored: &StoredColumns) {
-        self.walk(cond, &mut vec![(ROOT_ALIAS, table)], stored);
+    /// Adds what `cond`, judging the rows `ids` of `table`, reads of the stored computes `stored`
+    /// (by table), on any path: its own columns and every related table its subqueries join. Linear
+    /// in `cond`, and in `ids` per own group read.
+    pub fn add(&mut self, cond: &Cond, table: &Ident, ids: &[i64], stored: &StoredColumns) {
+        let mut found = Self::default();
+        found.walk(cond, &mut vec![(ROOT_ALIAS, table)], stored);
+        for group in found.own.into_keys() {
+            self.own.entry(group).or_default().extend(ids);
+        }
+        self.related.extend(found.related);
+        self.unknown |= found.unknown;
     }
 
     fn col(&mut self, col: &Col, aliases: &[(&str, &Ident)], stored: &StoredColumns) {
-        match aliases
+        // The first alias is the judged row's own.
+        let Some(at) = aliases
             .iter()
-            .rev()
-            .find(|(alias, _)| *alias == col.alias.as_str())
-        {
-            Some((_, table)) => self
-                .groups
-                .extend(stored.get(*table).and_then(|c| c.get(&col.column))),
-            None => self.unknown = true,
+            .rposition(|(alias, _)| *alias == col.alias.as_str())
+        else {
+            self.unknown = true;
+            return;
+        };
+        let group = aliases
+            .get(at)
+            .and_then(|(_, table)| stored.get(*table))
+            .and_then(|c| c.get(&col.column));
+        if let Some(&group) = group {
+            if at == 0 {
+                self.own.entry(group).or_default();
+            } else {
+                self.related.insert(group);
+            }
         }
     }
 
@@ -1063,13 +1085,18 @@ mod tests {
         let order = id("shop_order");
         let reads = |cond: &Cond| {
             let mut reads = Reads::default();
-            reads.add(cond, &order, &stored);
+            reads.add(cond, &order, &[4, 7], &stored);
             reads
         };
         let none = Reads::default();
-        let of = |groups: &[(ModelRef, usize)]| Reads {
-            groups: groups.iter().copied().collect(),
-            unknown: false,
+        // Of the judged rows themselves, or of related ones.
+        let own = |group: (ModelRef, usize)| Reads {
+            own: BTreeMap::from([(group, vec![4, 7])]),
+            ..Reads::default()
+        };
+        let far = |group: (ModelRef, usize)| Reads {
+            related: BTreeSet::from([group]),
+            ..Reads::default()
         };
         let related = |join: (&str, &str), filter: Cond| {
             Cond::Exists(Box::new(Exists {
@@ -1083,27 +1110,45 @@ mod tests {
         };
         assert_eq!(reads(&Cond::True), none);
         assert_eq!(reads(&Cond::False), none);
-        assert_eq!(reads(&cmp("t0", "locked")), of(&[locked]));
+        assert_eq!(reads(&cmp("t0", "locked")), own(locked));
         assert_eq!(reads(&cmp("t0", "stage")), none);
         // The same column name on another table is not that table's compute.
         assert_eq!(reads(&cmp("t0", "score")), none);
         // A column on an alias nothing names may be any of them.
         let unplaced = Reads {
-            groups: BTreeSet::new(),
             unknown: true,
+            ..Reads::default()
         };
         assert_eq!(reads(&cmp("t9", "stage")), unplaced);
         // Through a related table: its filter, or its join.
         assert_eq!(
             reads(&related(("id", "customer"), cmp("t1", "score"))),
-            of(&[score])
+            far(score)
         );
         assert_eq!(reads(&related(("id", "customer"), cmp("t1", "name"))), none);
         assert_eq!(
             reads(&related(("score", "customer"), Cond::True)),
-            of(&[score])
+            far(score)
         );
-        assert_eq!(reads(&related(("id", "locked"), Cond::True)), of(&[locked]));
+        // The outer side of a join is a column of the judged row.
+        assert_eq!(reads(&related(("id", "locked"), Cond::True)), own(locked));
+        // Two conditions add up, each with the rows it judges.
+        let mut both = Reads::default();
+        for (cond, ids) in [
+            (cmp("t0", "locked"), &[1][..]),
+            (cmp("t0", "locked"), &[2][..]),
+            (related(("id", "customer"), cmp("t1", "score")), &[3][..]),
+        ] {
+            both.add(&cond, &order, ids, &stored);
+        }
+        assert_eq!(
+            both,
+            Reads {
+                own: BTreeMap::from([(locked, vec![1, 2])]),
+                related: BTreeSet::from([score]),
+                unknown: false,
+            }
+        );
         // The subquery's alias ends with it.
         assert_eq!(
             reads(&Cond::And(vec![
@@ -1111,8 +1156,8 @@ mod tests {
                 cmp("t1", "name"),
             ])),
             Reads {
-                groups: BTreeSet::from([score]),
                 unknown: true,
+                ..far(score)
             }
         );
         // Every other kind of condition, nested.
@@ -1146,7 +1191,7 @@ mod tests {
         ];
         for cond in other {
             let nested = Cond::Not(Box::new(Cond::Or(vec![Cond::False, cond])));
-            assert_eq!(reads(&nested), of(&[locked]));
+            assert_eq!(reads(&nested), own(locked));
         }
     }
 
@@ -1158,7 +1203,10 @@ mod tests {
         let (group, _) = groups();
         let order = id("shop_order");
         let stored = StoredColumns::from([(order.clone(), HashMap::from([(id("held"), group)]))]);
-        for (column, expected) in [("id", BTreeSet::new()), ("held", BTreeSet::from([group]))] {
+        for (column, expected) in [
+            ("id", BTreeMap::new()),
+            ("held", BTreeMap::from([(group, vec![4])])),
+        ] {
             let term = Cond::Cascade(Box::new(CascadeTerm::NotRelied(NotRelied {
                 table: order.clone(),
                 id: Col {
@@ -1168,12 +1216,12 @@ mod tests {
                 own_job: None,
             })));
             let mut reads = Reads::default();
-            reads.add(&term, &order, &stored);
+            reads.add(&term, &order, &[4], &stored);
             assert_eq!(
                 reads,
                 Reads {
-                    groups: expected,
-                    unknown: false
+                    own: expected,
+                    ..Reads::default()
                 },
                 "{column}"
             );

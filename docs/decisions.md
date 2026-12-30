@@ -3914,7 +3914,7 @@ only wake a worker sooner.
     `zn_write_run_ops_alone_total` counts the ops a static reason sent op by op, and
     `zn_write_run_ops_unsettled_total` those of delete runs whose own deletes change a stored value their
     rule reads. Runs of one op are not counted. `zn_write_settles_total{of}` counts the settles before a
-    delete (`read`: the computes its rules read and what feeds them; `every`: all that is due, for a
+    delete, also one that failed (`read`: the computes its rules read and what feeds them; `every`: all that is due, for a
     column the write path cannot place).
   - **Measured** (`zn_sql::meter`, before runs, then now): a schedule page of 100 updates 216
     statements in 211 round trips, now 19 in 11 (18 in 11 for one record: the savepoint is one
@@ -4015,10 +4015,16 @@ only wake a worker sooner.
       paths join (`ops::Reads`, linear in the condition), name the compute groups writing them
       (`Plan::stored_columns`, table to column to group). A value can be stale before its own group is due
       (what feeds it is due and not yet recomputed), so the settle takes those groups and every group
-      feeding one of them (`Plan::upstream`), and, once one of those is due, the groups the currency of an
-      amount they write waits for (`Plan::settling`, "A currency runs before the amounts in it" below). No group outside that set feeds one
-      inside it, so it settles alone; every other group stays due for the end. A column whose table cannot be placed settles every
-      due group.
+      feeding one of them (`Plan::upstream`), and the groups the currency of an amount they write waits for
+      (`Plan::settling`, "A currency runs before the amounts in it" below). No group outside that set feeds
+      one inside it, so it settles alone; every other group stays due for the end. A column whose table
+      cannot be placed settles every due group.
+    - *Only when the ops so far can have changed it.* A column of the judged rows themselves counts while its
+      group is due for one of them or a group feeding it is due for any row (`Effects::unsettled`, the test
+      `Effects::may_recompute` makes for a re-fit, no statement). A column of a related row counts while its
+      group or one feeding it is due for any row: which rows a path reaches is known only by a statement. A
+      due currency alone never counts, since it changes no value the rule reads. So a rule on the deleted
+      row's own values neither pays for nor is refused by what is due of other rows only.
     - *Where.* Before the checks of the records the set wrote (`check_before_delete`, over their scopes
       and the delete's), before a run of deletes locks its rows (`delete_run`), and at the top of
       `Writer::delete`: a single delete, a run going op by op, an action, a schedule. A later path that
@@ -4037,9 +4043,13 @@ only wake a worker sooner.
       computed currency the group computing that currency and every group feeding it. A settle before a delete
       takes them in, and in every settle such a group waits for a later round while one of them is due in this
       one (`waiting` in `effects.rs`), also at the end of a set, where the same refusal came when the amount was
-      declared before its currency or the currency was two computes away. If every due group would wait (a
-      currency computed from an amount in it), all of them run. No statement more: a group that waits runs once,
-      later. A due currency alone is no reason to settle, since it changes no value the rule reads.
+      declared before its currency or the currency was two computes away (#992). Every due group the amount
+      feeds, through any number of groups, waits with it: otherwise it would run on the old amount beside the
+      set's new values, could fail there, and would be written twice. So no statement more: what waits is
+      written once, later.
+      A currency computed from the amount in it is no reason to wait: it runs after the amount, as its
+      `depends` order them. If every due group would wait (amounts whose currencies wait for each other), all of
+      them run, so a round always runs something and the round limit still ends it.
     - *Money waits for the end.* A settle before the last op that writes a currency re-fits no amount it
       leaves out, plain or computed (`zn_engine::money::fits_deferring_every`): a later op may still write
       one that fits, and a fit at once would refuse a set that ends right. The last settle re-fits what is
@@ -4069,15 +4079,16 @@ only wake a worker sooner.
       lookup, then a walk of the condition and the plan). Otherwise the due groups' own statements run before
       the delete instead of at the end, plus those of a group a later op makes due again, plus the
       recompute of rows the set deletes later, plus one re-fit statement per page, model and currency
-      column that waited. Pinned in `actions.rs`: a set of n pairs of an update of a line's
-      quantity and a delete of another line sends, under a rule on the line's stored amount, 5n - 5
-      statements more than under one on its quantity (five for the amounts of each pair, less one run
-      of the order totals the end then needs once instead of twice), and exactly as many when the
-      amount is not due.
-      Accepted growth, not batched: such a set already goes run by run, since the update between two deletes
-      ends a run, and each delete must be judged on what the ops before it leave, so one settle for several
-      deletes would judge an earlier delete on a later op's value. Deletes next to each other share one
-      settle, unless they change what their own rule reads.
+      column that waited. A rule on the deleted row's own stored values costs exactly what one on a plain
+      field costs while no op of the set can have changed them, whatever else is due (pinned in `actions.rs`).
+      A rule on a related stored value pays for each delete after an op that made it due: under a rule on the
+      total of the line's order, n pairs of an update of a line's quantity and a delete of a line of another
+      order send 15(n - 1) statements more than under a rule on the order's number (per pair past the first,
+      five each for the updated amount, its order's total and the total of the order whose line went). Accepted,
+      not batched: which rows such a rule reads is known only by a statement, and each delete is judged on what
+      the ops before it leave, so one settle for several deletes would judge an earlier delete on a later op's
+      value.
+      Deletes next to each other share one settle, unless they change what their own rule reads.
       A set holds as many such settles as delete ops at most; a set's size is bounded by the logic answer's.
     - *Not chosen:* running such deletes after the settle (later ops would see the record alive, and errors
       would name the wrong op); refusing the set (it refuses sets each op of which is allowed, and the
@@ -4090,10 +4101,11 @@ only wake a worker sooner.
       indexes (no new statement shape), rate limits (the set's size and the settle's own limits bound it),
       replicas (a primary write).
     - Tests: `actions.rs` (two computes away, a related path, a run changing its own value, a written
-      record judged before the run's first delete, an action's `when`, the statement counts), `money.rs`
-      (amounts waiting for the end, amounts and a total that must fit at the delete, an amount after the
-      currency it is fitted to), `cascade.rs` (`ZN-H444`,
-      `ZN-H446`, the deadline and the round limit before a delete), `limits.rs` (a schedule failing after such
+      record judged before the run's first delete, an action's `when`, an unreadable record and a missing one
+      alike after a settle, the statement counts), `money.rs` (amounts waiting for the end, amounts and a total
+      that must fit at the delete, an amount after the currency it is fitted to, what reads it waiting with it),
+      `cascade.rs` (a run judged on settled values, `ZN-H444`, `ZN-H446`, the deadline and the round limit
+      before a delete), `limits.rs` (a schedule failing after such
       a settle reports its halved pages), unit tests of
       `Reads`, `delete_sets_off`, `Dues::take_computes`, `fits_deferring_every`, `currency_first`, `settling`,
       `waiting` and the column map.

@@ -483,7 +483,8 @@ impl<'a> Effects<'a> {
     /// them, and what their writes make due of them is the next round; every other group stays
     /// due. A group writing an amount waits for a later round while a group its currency depends on
     /// is due in this one ([`Plan::currency_first`]), so the amount is fitted to the currency the
-    /// ops leave, never to one about to change. `refitting` says what a recompute writing a
+    /// ops leave, never to one about to change; what the amount feeds waits with it ([`waiting`]).
+    /// `refitting` says what a recompute writing a
     /// currency does with the amounts it leaves.
     async fn settle_rounds(
         &mut self,
@@ -510,7 +511,12 @@ impl<'a> Effects<'a> {
                     "stored computes keep changing each other",
                 ));
             }
-            for key in waiting(&self.round, |(m, g)| self.plan.currency_first(m, g)) {
+            let held = waiting(
+                &self.round,
+                |(m, g)| self.plan.currency_first(m, g),
+                |(m, g)| self.plan.upstream(m, g).reached,
+            );
+            for key in held {
                 if let Some(ids) = self.round.remove(&key) {
                     // Taken out of the dues for this round, so nothing is under its key.
                     self.dues.computes.insert(key, ids);
@@ -1682,6 +1688,24 @@ impl Effects<'_> {
         else {
             return false;
         };
+        self.may_run(model, group, ids, coming)
+    }
+
+    /// Whether what the write did so far may still change what compute group `group` of `model`
+    /// stores for one of `ids`: [`Effects::may_recompute`] for a group, with no write to come.
+    #[must_use]
+    pub fn unsettled(&self, model: ModelRef, group: usize, ids: &[i64]) -> bool {
+        self.may_run(model, group, ids, |_, _| false)
+    }
+
+    /// [`Effects::may_recompute`] for compute group `group` of `model`.
+    fn may_run(
+        &self,
+        model: ModelRef,
+        group: usize,
+        ids: &[i64],
+        coming: impl Fn(ModelRef, &BTreeSet<String>) -> bool,
+    ) -> bool {
         let start = (model, group);
         let due_for = |key: (ModelRef, usize)| {
             [&self.dues.computes, &self.round]
@@ -1891,21 +1915,31 @@ impl Meaning {
 }
 
 /// The groups of `round` that wait for a later one: those with a group of `first` (what may still
-/// change the currency of an amount they write) in this round. None when every group would wait (a
-/// currency computed from an amount in it): then all of them run.
+/// change the currency of an amount they write) in this round, and those one of them feeds through
+/// any number of groups (`upstream`: a group and all that feeds it), or they would run on the old
+/// amount and again on the new one. None when every group would wait (amounts whose currencies
+/// wait for each other): then all of them run. `upstream` is asked only when one waits.
 fn waiting<'p, O: Ord + Copy + 'p>(
     round: &BTreeMap<(O, usize), BTreeSet<i64>>,
     first: impl Fn((O, usize)) -> Option<&'p BTreeSet<(O, usize)>>,
+    upstream: impl Fn((O, usize)) -> BTreeSet<(O, usize)>,
 ) -> Vec<(O, usize)> {
-    let held: Vec<(O, usize)> = round
+    let (held, others): (Vec<_>, Vec<_>) = round
         .keys()
-        .filter(|&&key| first(key).is_some_and(|f| f.iter().any(|k| round.contains_key(k))))
         .copied()
-        .collect();
-    if held.len() == round.len() {
+        .partition(|&key| first(key).is_some_and(|f| f.iter().any(|k| round.contains_key(k))));
+    if held.is_empty() {
+        return held;
+    }
+    let fed = others.into_iter().filter(|&key| {
+        let feeding = upstream(key);
+        held.iter().any(|h| feeding.contains(h))
+    });
+    let all: Vec<(O, usize)> = held.iter().copied().chain(fed).collect();
+    if all.len() == round.len() {
         return Vec::new();
     }
-    held
+    all
 }
 
 /// Whether `change` of rows of the model `watch` watches makes its owner rows due.
@@ -2115,7 +2149,13 @@ mod tests {
         let first = BTreeSet::from([(1, 1), (2, 0)]);
         let waits = |due: &[(i32, usize)]| {
             let round = due.iter().map(|&k| (k, BTreeSet::from([7]))).collect();
-            waiting(&round, |key| (key == (1, 0)).then_some(&first))
+            // Group (5, 0) reads the amount through (4, 0).
+            let upstream = |key| match key {
+                (4, 0) => BTreeSet::from([(4, 0), (1, 0)]),
+                (5, 0) => BTreeSet::from([(5, 0), (4, 0), (1, 0)]),
+                key => BTreeSet::from([key]),
+            };
+            waiting(&round, |key| (key == (1, 0)).then_some(&first), upstream)
         };
         assert_eq!(waits(&[(1, 0)]), [], "nothing before it is due");
         assert_eq!(waits(&[(1, 0), (3, 0)]), [], "another group is no reason");
@@ -2123,10 +2163,17 @@ mod tests {
         assert_eq!(waits(&[(1, 0), (2, 0)]), [(1, 0)], "what feeds it");
         assert_eq!(waits(&[(1, 1), (2, 0)]), [], "the currency itself");
         assert_eq!(waits(&[]), []);
+        // What the amount feeds waits with it, also through a group that is not due; without a
+        // currency due neither does.
+        assert_eq!(waits(&[(1, 0), (1, 1), (4, 0)]), [(1, 0), (4, 0)]);
+        assert_eq!(waits(&[(1, 0), (1, 1), (5, 0)]), [(1, 0), (5, 0)]);
+        assert_eq!(waits(&[(1, 0), (1, 1), (3, 0)]), [(1, 0)]);
+        assert_eq!(waits(&[(1, 0), (4, 0), (5, 0)]), []);
         // Two groups each waiting for the other run together, or none ever would.
         let each = [BTreeSet::from([(1, 1)]), BTreeSet::from([(1, 0)])];
         let round = BTreeMap::from([((1, 0), BTreeSet::new()), ((1, 1), BTreeSet::new())]);
-        assert_eq!(waiting(&round, |(_, g)| each.get(g)), []);
+        let alone = |key| BTreeSet::from([key]);
+        assert_eq!(waiting(&round, |(_, g)| each.get(g), alone), []);
     }
 
     #[test]

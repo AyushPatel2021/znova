@@ -1977,65 +1977,150 @@ async fn sent(s: &Server, anchor: i64, ops: &Json) -> Result<u32> {
     Ok(counts.statements)
 }
 
-/// The cost of a delete rule on a stored value (rule 17), against the same sets under a rule on a
-/// plain field: nothing while no compute it reads is due, though another is, and what the settle
-/// before the delete moves or adds once one is. Each pair of an update that makes the amount due
-/// and a delete settles its group once more, five statements (the rows there, the load, the stored
-/// values, the write and the walk to the orders); the end of the set then saves one run of the
-/// totals, five too, since the amounts are settled before it.
+/// What five sets of line updates and deletes send under a delete rule `filter` on the lines, as
+/// Alice: a delete after one that made its order's total due, a run of three, then one, two and
+/// four pairs of an update of a line of one order (its amount and that order's total due) and a
+/// delete of a line of another order.
+async fn delete_costs(s: &Server) -> Result<[u32; 5]> {
+    let anchor = alice_order(s, "W0").await?;
+    let (_, a) = order_with(s, "W1", &["2"; 12]).await?;
+    let (_, b) = order_with(s, "W2", &["2"; 12]).await?;
+    let more = json!({ "quantity": "2" });
+    // Warm the caches and the runtime.
+    let warm = json!([line_update(a[0], &more), line_delete(b[0])]);
+    sent(s, anchor, &warm).await?;
+    let other = json!([
+        line_delete(a[1]),
+        update_op(anchor, &json!({ "terms": "Between" })),
+        line_delete(b[1]),
+    ]);
+    let run = json!([line_delete(a[2]), line_delete(a[3]), line_delete(b[2])]);
+    let pairs = |n: usize, from: usize| {
+        let ops: Vec<Json> = (from..from + n)
+            .flat_map(|i| [line_update(a[4 + i], &more), line_delete(b[3 + i])])
+            .collect();
+        json!(ops)
+    };
+    Ok([
+        sent(s, anchor, &other).await?,
+        sent(s, anchor, &run).await?,
+        sent(s, anchor, &pairs(1, 0)).await?,
+        sent(s, anchor, &pairs(2, 1)).await?,
+        sent(s, anchor, &pairs(4, 3)).await?,
+    ])
+}
+
+/// `stored` less `plain`, set by set.
+fn more_than(stored: [u32; 5], plain: [u32; 5]) -> Vec<i64> {
+    stored
+        .iter()
+        .zip(&plain)
+        .map(|(s, p)| i64::from(*s) - i64::from(*p))
+        .collect()
+}
+
+/// A delete rule on a stored value of the deleted row itself costs what one on a plain field does
+/// (rule 17) while no op of the set can have changed that row's value, whatever else is due.
 #[test]
-fn a_delete_rule_on_a_stored_value_costs_statements_only_when_it_is_due() -> Result {
+fn a_delete_rule_on_the_rows_own_stored_value_costs_what_a_plain_one_does() -> Result {
     zn_sql::block_on(async {
         let stored = delete_rule("sales:order_line", &json!(["amount", "<", "100"])).await?;
         let plain = delete_rule("sales:order_line", &json!(["quantity", "<", "100"])).await?;
-        let mut counts = Vec::new();
-        for s in [&stored, &plain] {
-            let anchor = alice_order(s, "W0").await?;
-            let (_, a) = order_with(s, "W1", &["2"; 12]).await?;
-            let (_, b) = order_with(s, "W2", &["2"; 12]).await?;
-            let more = json!({ "quantity": "2" });
-            // Warm the caches and the runtime.
-            sent(
-                s,
-                anchor,
-                &json!([line_update(a[0], &more), line_delete(b[0])]),
-            )
+        let (costs, plain) = (delete_costs(&stored).await?, delete_costs(&plain).await?);
+        assert_eq!(more_than(costs, plain), [0; 5], "{costs:?} {plain:?}");
+        let runs = stored.state.run_meter().snapshot();
+        assert_eq!((runs.settles_named, runs.settles_every), (0, 0));
+        assert_eq!(runs.unsettled_ops, 0);
+        Ok(())
+    })?
+}
+
+/// Under a rule on a related stored value (the total of the line's order) each delete settles what
+/// is due of it, since which rows a path reaches is known only by a statement, and a run goes op by
+/// op, since its deletes change the total: the growth decisions 2.3 accepts.
+#[test]
+fn a_delete_rule_on_a_related_stored_value_settles_it_before_each_delete() -> Result {
+    zn_sql::block_on(async {
+        let stored = delete_rule("sales:order_line", &json!(["order.total", "<", "1000"])).await?;
+        let plain = delete_rule("sales:order_line", &json!(["order.number", "!=", "-"])).await?;
+        let (costs, plain) = (delete_costs(&stored).await?, delete_costs(&plain).await?);
+        // A group run is five statements (the rows there, the load, the stored values, the write and
+        // the walk on). The total of one order more; the run's three totals one by one, two more
+        // than together, and its ops one by one, five more; then per pair past the first the
+        // amount, its order's total and the total of the order whose line went.
+        let more = more_than(costs, plain);
+        assert_eq!(more, [5, 15, 0, 15, 45], "{costs:?} {plain:?}");
+        let runs = stored.state.run_meter().snapshot();
+        assert_eq!((runs.unsettled_ops, runs.settles_every), (3, 0));
+        Ok(())
+    })?
+}
+
+/// A delete of a line the caller cannot read answers as one of a line that is not there, with the
+/// same statements, also when stored values are settled before it: the settle follows from what the
+/// rule reads and what is due, never from the record.
+#[test]
+fn an_unreadable_record_answers_like_a_missing_one_after_a_settle() -> Result {
+    zn_sql::block_on(async {
+        for (filter, settles) in [
+            (json!(["order.total", "<", "1000"]), 1),
+            (json!(["amount", "<", "1000"]), 0),
+        ] {
+            let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
+                alice_deletes_patch(sales)?;
+                sales["rules"].as_array_mut().ok_or("no rules")?.extend([
+                    json!({
+                        "name": "deletable", "model": "sales:order_line", "filter": filter,
+                        "ops": { "delete": true },
+                    }),
+                    json!({
+                        "name": "own_lines", "model": "sales:order_line", "roles": ["sales:user"],
+                        "filter": ["order.salesperson", "=", { "$ctx": "user" }],
+                        "ops": { "read": true },
+                    }),
+                ]);
+                Ok(())
+            })
             .await?;
-            // The first delete makes the order's total due, which the rule does not read.
-            let other = json!([
-                line_delete(a[1]),
-                update_op(anchor, &json!({ "terms": "Between" })),
-                line_delete(b[1]),
-            ]);
-            // A run of deletes goes together under either rule.
-            let run = json!([line_delete(a[2]), line_delete(a[3]), line_delete(b[2])]);
-            let due = json!([line_update(a[4], &more), line_delete(b[3])]);
-            let pairs = |n: usize, from: usize| {
-                let ops: Vec<Json> = (from..from + n)
-                    .flat_map(|i| [line_update(a[5 + i], &more), line_delete(b[4 + i])])
-                    .collect();
-                json!(ops)
-            };
-            counts.push([
-                sent(s, anchor, &other).await?,
-                sent(s, anchor, &run).await?,
-                sent(s, anchor, &due).await?,
-                sent(s, anchor, &pairs(2, 0)).await?,
-                sent(s, anchor, &pairs(4, 2)).await?,
-            ]);
-            let settles = s.state.run_meter().snapshot();
-            assert_eq!(settles.settles_every, 0);
-            assert_eq!(settles.unsettled_ops, 0);
+            let anchor = alice_order(&s, "Z0").await?;
+            let (_, mine) = order_with(&s, "Z1", &["2"; 4]).await?;
+            let mut bobs = order("Z2", RICH, &[("Pen", "1", "2")]);
+            bobs["salesperson"] = json!(2);
+            let bobs = s.create(ACME, BOB, "sales:order", &bobs).await?;
+            let find = json!({ "filter": ["order", "=", bobs] });
+            let (_, found) = s
+                .post(ACME, BOB, "sales:order_line", "search", &find)
+                .await?;
+            let hidden = found["records"][0]["id"].as_i64().ok_or("no line")?;
+            let (status, body) = s.get(ACME, ALICE, "sales:order_line", hidden).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            let more = json!({ "quantity": "3" });
+            // Warm the caches and the runtime.
+            let warm = json!([line_update(mine[0], &more), line_delete(mine[1])]);
+            sent(&s, anchor, &warm).await?;
+            let mut answers = Vec::new();
+            for id in [hidden, 999_999] {
+                let before = s.state.run_meter().snapshot().settles_named;
+                let set = json!([line_update(mine[2], &more), line_delete(id)]);
+                let (answer, counts) = zn_testkit::measure(run_ops(&s, ALICE, anchor, &set)).await;
+                let (status, mut body) = answer?;
+                assert_eq!(
+                    s.state.run_meter().snapshot().settles_named,
+                    before + settles,
+                    "{filter}"
+                );
+                // The message names the id the caller sent, nothing else about the record.
+                assert_eq!(body["message"], json!(format!("record {id} is not found")));
+                body["message"] = Json::Null;
+                body["request"] = Json::Null;
+                answers.push((status, body, counts.statements));
+            }
+            assert_eq!(answers[0], answers[1], "{filter}");
+            assert_eq!(answers[0].0, StatusCode::NOT_FOUND, "{answers:?}");
+            assert_eq!(answers[0].1["code"], json!("ZN-H406"));
+            let kept = s.get(ACME, BOB, "sales:order_line", hidden).await?;
+            assert_eq!(kept.0, StatusCode::OK, "{}", kept.1);
         }
-        let more: Vec<i64> = counts[0]
-            .iter()
-            .zip(&counts[1])
-            .map(|(stored, plain)| i64::from(*stored) - i64::from(*plain))
-            .collect();
-        // Not due, a run, then one, two and four pairs.
-        assert_eq!(more, [0, 0, -5, 0, 10], "{counts:?}");
-        assert_eq!(stored.state.run_meter().snapshot().settles_named, 8);
-        assert_eq!(plain.state.run_meter().snapshot().settles_named, 0);
         Ok(())
     })?
 }

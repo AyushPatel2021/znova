@@ -1634,6 +1634,46 @@ fn a_settle_before_a_delete_meets_the_delete_jobs_like_the_one_at_the_end() -> R
     })?
 }
 
+/// A run of deletes is judged on settled values too: two lines may go only while they have no
+/// party, and the set gives them one first, so neither goes; judged on the old values both would,
+/// in one statement.
+#[test]
+fn a_run_of_deletes_settles_what_its_rule_reads_before_it_locks() -> Result {
+    zn_sql::block_on(async {
+        let s = parties_ruled(&json!([{
+            "name": "without_party", "model": "sales:order_line",
+            "filter": ["party", "=", null], "ops": { "delete": true },
+        }]))
+        .await?;
+        let line =
+            |id: i64| json!({ "op": "delete", "model": "sales:order_line", "id": id.to_string() });
+        let set = json!([op_update(1, &json!({ "terms": "2" })), line(1), line(2)]);
+        let refused = run(&s, &set).await?;
+        assert_eq!(
+            err(&refused),
+            (StatusCode::NOT_FOUND, "ZN-H406", None),
+            "{refused:?}"
+        );
+        assert!(
+            holds(
+                &s,
+                "(SELECT count(*) = 2 FROM sales_order_line WHERE \"order\" = 1 AND party IS NULL) \
+                 AND (SELECT terms IS NULL FROM sales_order WHERE id = 1)"
+            )
+            .await,
+            "nothing written"
+        );
+        // Without the update both go together, and nothing is settled.
+        let before = s.state.run_meter().snapshot();
+        let (status, body) = run(&s, &json!([line(1), line(2)])).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let after = s.state.run_meter().snapshot();
+        assert_eq!(after.together, before.together + 1);
+        assert_eq!(after.settles_named, before.settles_named);
+        Ok(())
+    })?
+}
+
 /// Logic that never returns stops such a settle at the logic deadline, with the answer of the one
 /// at the end of the set.
 #[test]
