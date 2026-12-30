@@ -1065,49 +1065,75 @@ mod tests {
         assert_eq!(empty.into_vec(), Vec::<&str>::new());
     }
 
-    #[test]
-    fn a_condition_names_the_stored_computes_it_reads_on_any_path() {
-        use zn_sql::query::{CmpOp, Exists, TableRef};
-        let id = |n: &str| Ident::new(n).unwrap_or_else(|e| panic!("{e:?}"));
-        let col = |a: &str, c: &str| Col {
-            alias: id(a),
-            column: id(c),
-        };
-        let cmp = |a: &str, c: &str| Cond::Cmp {
-            col: col(a, c),
-            op: CmpOp::Eq,
+    fn id(name: &str) -> Ident {
+        Ident::new(name).unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    fn col(alias: &str, column: &str) -> Col {
+        Col {
+            alias: id(alias),
+            column: id(column),
+        }
+    }
+
+    /// A condition on one column.
+    fn cmp(alias: &str, column: &str) -> Cond {
+        Cond::Cmp {
+            col: col(alias, column),
+            op: zn_sql::query::CmpOp::Eq,
             value: Value::Bool(false),
-        };
+        }
+    }
+
+    /// The orders' `locked` and the contacts' `score`, each written by one of [`groups`].
+    fn stored() -> StoredColumns {
         let (locked, score) = groups();
-        let mut stored = StoredColumns::new();
-        stored.insert(id("shop_order"), HashMap::from([(id("locked"), locked)]));
-        stored.insert(id("shop_contact"), HashMap::from([(id("score"), score)]));
-        let order = id("shop_order");
-        let reads = |cond: &Cond| {
-            let mut reads = Reads::default();
-            reads.add(cond, &order, &[4, 7], &stored);
-            reads
-        };
-        let none = Reads::default();
-        // Of the judged rows themselves, or of related ones.
-        let own = |group: (ModelRef, usize)| Reads {
+        StoredColumns::from([
+            (id("shop_order"), HashMap::from([(id("locked"), locked)])),
+            (id("shop_contact"), HashMap::from([(id("score"), score)])),
+        ])
+    }
+
+    /// What `cond` on the orders reads, judging the rows 4 and 7.
+    fn reads(cond: &Cond) -> Reads {
+        let mut reads = Reads::default();
+        reads.add(cond, &id("shop_order"), &[4, 7], &stored());
+        reads
+    }
+
+    /// Reads of `group` of the judged rows themselves.
+    fn own(group: (ModelRef, usize)) -> Reads {
+        Reads {
             own: BTreeMap::from([(group, vec![4, 7])]),
             ..Reads::default()
-        };
-        let far = |group: (ModelRef, usize)| Reads {
+        }
+    }
+
+    /// Reads of `group` of related rows.
+    fn far(group: (ModelRef, usize)) -> Reads {
+        Reads {
             related: BTreeSet::from([group]),
             ..Reads::default()
-        };
-        let related = |join: (&str, &str), filter: Cond| {
-            Cond::Exists(Box::new(Exists {
-                from: TableRef {
-                    table: id("shop_contact"),
-                    alias: id("t1"),
-                },
-                join: vec![(col("t1", join.0), col("t0", join.1))],
-                filter,
-            }))
-        };
+        }
+    }
+
+    /// A subquery on the contacts as `t1`, joined by (its column, the outer row's).
+    fn related(join: (&str, &str), filter: Cond) -> Cond {
+        use zn_sql::query::{Exists, TableRef};
+        Cond::Exists(Box::new(Exists {
+            from: TableRef {
+                table: id("shop_contact"),
+                alias: id("t1"),
+            },
+            join: vec![(col("t1", join.0), col("t0", join.1))],
+            filter,
+        }))
+    }
+
+    #[test]
+    fn a_condition_names_the_stored_computes_it_reads_on_any_path() {
+        let (locked, score) = groups();
+        let none = Reads::default();
         assert_eq!(reads(&Cond::True), none);
         assert_eq!(reads(&Cond::False), none);
         assert_eq!(reads(&cmp("t0", "locked")), own(locked));
@@ -1132,7 +1158,23 @@ mod tests {
         );
         // The outer side of a join is a column of the judged row.
         assert_eq!(reads(&related(("id", "locked"), Cond::True)), own(locked));
-        // Two conditions add up, each with the rows it judges.
+        // The subquery's alias ends with it.
+        assert_eq!(
+            reads(&Cond::And(vec![
+                related(("id", "customer"), cmp("t1", "score")),
+                cmp("t1", "name"),
+            ])),
+            Reads {
+                unknown: true,
+                ..far(score)
+            }
+        );
+    }
+
+    #[test]
+    fn conditions_add_up_each_with_the_rows_it_judges() {
+        let (locked, score) = groups();
+        let (order, stored) = (id("shop_order"), stored());
         let mut both = Reads::default();
         for (cond, ids) in [
             (cmp("t0", "locked"), &[1][..]),
@@ -1149,18 +1191,12 @@ mod tests {
                 unknown: false,
             }
         );
-        // The subquery's alias ends with it.
-        assert_eq!(
-            reads(&Cond::And(vec![
-                related(("id", "customer"), cmp("t1", "score")),
-                cmp("t1", "name"),
-            ])),
-            Reads {
-                unknown: true,
-                ..far(score)
-            }
-        );
-        // Every other kind of condition, nested.
+    }
+
+    #[test]
+    fn every_kind_of_condition_names_what_it_reads() {
+        use zn_sql::query::CmpOp;
+        let (locked, _) = groups();
         let other = [
             Cond::In {
                 col: col("t0", "locked"),

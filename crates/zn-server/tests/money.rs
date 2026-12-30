@@ -1660,7 +1660,7 @@ fn a_compute_reading_an_amount_waits_with_it_for_the_currency() -> Result {
                  "values": {"currency": currency}},
                 {"op": "update", "model": "sales:order_line", "id": line.to_string(), "values": values},
             ]);
-            let (answer, sent) = zn_testkit::measure(run_ops(&s, id, &set)).await;
+            let (answer, wire) = zn_testkit::measure(run_ops(&s, id, &set)).await;
             let (status, body) = answer?;
             assert_eq!(status, StatusCode::OK, "{discount:?}: {body}");
             let after = line_record(&s, line).await?;
@@ -1672,7 +1672,7 @@ fn a_compute_reading_an_amount_waits_with_it_for_the_currency() -> Result {
                 ),
                 "{after}"
             );
-            counts.push(sent.statements);
+            counts.push(wire.statements);
         }
         // Due from the start, the net runs once more after the copy's write, reads that nothing
         // changed and writes nothing (three statements), with a currency to wait for or without.
