@@ -34,7 +34,8 @@ harness = false
 name = "plan_build"
 harness = false
 
-# The iterations of a bench measured before its baseline exists (tools/bench.py): one plan build is heavy.
+# The iterations of each bench (tools/bench.py): one plan build is heavy; one watch reach is light beside a
+# start-up whose count moves per process, so many iterations divide that out (#965).
 [package.metadata.zn-bench.iterations]
-watch_reach = 3000
+watch_reach = 200000
 plan_build = 3
