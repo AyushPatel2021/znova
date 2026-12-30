@@ -10209,9 +10209,9 @@ election (nothing stored).
     framework records; a release from before reads false (the default, also what an older framework's insert
     leaves). A column, not a key of the install state, for the reason of `numbered_indexes` (7.17 part 4): the
     release before reads the state with `deny_unknown_fields`, so a new key would stop it serving the upgraded
-    database (RO2 check 3). `zn_schema::PlanInput::ids` says how a plan makes ids: `Ids::Older` (planning a
-    release recorded before without its steps again, its contract or its resumed expand: new tables by default, no flip, the
-    recorded hash, no `ZN-M079`), `Ids::Adopt` (the settled release lacks the flag: new tables always and one flip
+    database (RO2 check 3). `zn_schema::PlanInput::ids` says how a plan makes ids: `Ids::Older` (planning again a
+    release recorded before that has no steps, for its contract or its resumed expand: new tables by default, no
+    flip, the recorded hash, no `ZN-M079`), `Ids::Adopt` (the settled release lacks the flag: new tables always and one flip
     per installed model table of the target, stage `IdsAlways`, expand, R0, so an unchanged target gets them:
     `changes_alone`) and `Ids::Held` (new tables always only). A release an older binary records after the flips
     reads false, so the next run flips again, which changes nothing (the flip is idempotent).
@@ -10796,7 +10796,8 @@ election (nothing stored).
       `Stage::phase()`. A JSON default is stored as its text and a decimal as text, since jsonb rewrites numbers.
       The size is linear in models and fields, like `state`, with no cap.
     - *Reading them back.* Every name and value goes through the checked constructor it was made with, a stage takes
-      only its own kinds of op, stages never go backwards, and `steps.plan_sha256` must be the row's
+      only its own kinds of op, stages never go backwards (checked before they are stored too, `ZN-M079`, so a planner
+      change that puts an op in a new stage fails its first install), and `steps.plan_sha256` must be the row's
       `plan_sha256`. Steps made for another application role are refused (`ZN-M079`). Anything else (null, another
       `v`, an unknown kind, another hash) reads as not recorded: one warning with the release and the cause, then
       the release is planned again as before and must hash to its record (`ZN-M079`, or `ZN-M086` for a stopped
@@ -10819,7 +10820,10 @@ election (nothing stored).
     - *Rejected:* the script's text (SQL out of a table, against rule 14), and one switch per planner change (each
       forgotten one strands a database, which is what happened).
     - *Shown.* `zn plan` prints the release whose contract is pending with its steps, or that they are planned
-      again and why, or that no run of this `zn` can contract it (`pending_contract` in `--json`).
+      again and why, or that no run of this `zn` can contract it (`pending_contract` in `--json`). While the release
+      table exists but a column of it is still pending, as on the first upgrade to a `zn` that adds one, it says that
+      what is installed and the pending contract are unknown until `zn migrate` has applied the framework migrations
+      (null in `--json`, the reason in `unknown`), and prints no plan. It never says "nothing" there.
   - **Gates, before anything runs:** a dev build on a database not flagged `dev` is refused
     (`ZN-M070`); a plan whose risk is above `Options::allowed` (R1 by default, since the planner emits
     only R0 and R1) needs the SHA-256 of exactly that plan (`zn_install::plan_sha256`: of the expand
@@ -12149,7 +12153,9 @@ election (nothing stored).
   reservation is removed in the change that builds it. Grep `sql-00` in `crates/` and this file before choosing
   one. The same goes for zn-install ids (`install-00`): `install-0009-release-sync` is taken by #849 (section 5
   "A contract waits for every tenant of its release") and `install-0010-ids` by #754 PR A (section 5 "Ids generated
-  always"), so the next free one is `install-0011`.
+  always"); `install-0011` is held for #906, `install-0012` for #521, `install-0014` for the module identity and
+  `install-0015` for #982, and `install-0013-steps` is taken by #985 (section 5 "The install executor"), so the next
+  free one is `install-0016`.
 - **The delete job's walk (`sql-0023-cascade-walk`, 2026-12-28, #833 part 3b step 5a, lead under autopilot, D3 and
   D8; `zn_sql::cascade::walk_migrations`, appended to the cascade tenant migrations so the server applies it with
   them)**, risk R0, expand only, no new table (the upgrade gate's check 6 and its seed unchanged):

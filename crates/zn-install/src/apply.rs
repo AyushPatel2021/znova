@@ -212,7 +212,8 @@ pub(crate) struct Releases {
     /// The newest release whose expand steps all ran, and its state (empty on a fresh database).
     pub settled: Option<Release>,
     pub state: State,
-    /// The state of the release before `settled`, which its contract is planned from.
+    /// The state of the release before `settled`, which its contract is planned from when it
+    /// recorded no steps.
     pub before: State,
     /// A release whose expand steps stopped part way.
     pub expanding: Option<Expanding>,

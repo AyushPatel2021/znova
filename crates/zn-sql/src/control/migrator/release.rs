@@ -4,9 +4,9 @@
 //! Module tables are shared by every tenant of a database, so the schema is planned and applied once
 //! per database. Each applied plan appends one row to `zn_schema_release`: its phase (`expanding`
 //! before its expand steps run, `expanded` once they all ran, `contracted` once the contract steps ran
-//! too), the SHA-256 of its plan and
-//! the install executor's state (the installed manifests, the physical catalog, the target and the
-//! retired ids) as one JSON document this crate never looks into. The newest row is the installed
+//! too), the SHA-256 of its plan, the plan's steps until they all ran, and the install executor's
+//! state (the installed manifests, the physical catalog, the target and the retired ids), each of the
+//! two one JSON document this crate never looks into. The newest row is the installed
 //! schema. `zn_flag` holds named switches of the database; `dev` marks a dev database, the only kind a
 //! dev build (files switched off in `module.ts`) is ever applied to. Both are control tables: no
 //! tenant column, no row-level security, `REVOKE ALL FROM PUBLIC`, written by the owner only;

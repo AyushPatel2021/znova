@@ -44,23 +44,17 @@ pub(crate) struct NotRecorded(pub String);
 /// The stored form of the steps of `plan`, whose hash is `sha`.
 ///
 /// # Errors
-/// `ZN-M079` for an op the planner never emits, which has no stored form.
+/// `ZN-M079` for an op the planner never emits, which has no stored form, and for steps [`read`]
+/// would not take back ([`placed`]): stored, they would strand the release at the next planner
+/// change.
 pub(crate) fn to_json(plan: &Plan, sha: &str) -> Result<Value, InstallError> {
-    let steps = plan
-        .steps
-        .iter()
-        .map(|s| {
-            Ok(StoredStep {
-                stage: s.stage.into(),
-                risk: s.risk.into(),
-                subject: s.subject.clone(),
-                reason: s.reason.clone(),
-                op: StoredOp::of(&s.op).ok_or_else(|| {
-                    InstallError::Record(format!("the step {:?} has no stored form", s.note()))
-                })?,
-            })
-        })
-        .collect::<Result<_, InstallError>>()?;
+    let mut steps = Vec::with_capacity(plan.steps.len());
+    let mut last = None;
+    for s in &plan.steps {
+        steps.push(StoredStep::of(s)?);
+        placed(last, s.stage, &s.op, &s.subject).map_err(InstallError::Record)?;
+        last = Some(s.stage);
+    }
     let stored = Stored {
         v: VERSION,
         plan_sha256: sha.to_owned(),
@@ -93,18 +87,7 @@ pub(crate) fn read(sha: &str, stored: Option<&Value>) -> Result<Vec<Step>, NotRe
     for s in stored.steps {
         let stage = Stage::from(s.stage);
         let op = DdlOp::from(s.op);
-        if !takes(stage, &op) {
-            return Err(not(format!(
-                "the step of {:?} is of a kind its stage {stage:?} does not take",
-                s.subject
-            )));
-        }
-        if steps.last().is_some_and(|last| last.stage > stage) {
-            return Err(not(format!(
-                "the step of {:?} comes after a later stage than its own, {stage:?}",
-                s.subject
-            )));
-        }
+        placed(steps.last().map(|s| s.stage), stage, &op, &s.subject).map_err(not)?;
         steps.push(Step {
             op,
             stage,
@@ -141,6 +124,25 @@ pub(crate) fn same_role(release: i64, steps: &[Step], role: &AppRole) -> Result<
     }
 }
 
+/// Whether the step of `subject` may stand after one of the stage `last`: its stage takes its kind
+/// of op and is not an earlier one.
+///
+/// # Errors
+/// The cause, as text.
+fn placed(last: Option<Stage>, stage: Stage, op: &DdlOp, subject: &str) -> Result<(), String> {
+    if !takes(stage, op) {
+        return Err(format!(
+            "the step of {subject:?} is of a kind its stage {stage:?} does not take"
+        ));
+    }
+    if last.is_some_and(|last| last > stage) {
+        return Err(format!(
+            "the step of {subject:?} comes after a later stage than its own, {stage:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// Whether a step of `stage` may hold `op`: the kinds the planner emits in it. Every stage is
 /// named, so a new one does not compile until it names its kinds.
 fn takes(stage: Stage, op: &DdlOp) -> bool {
@@ -170,6 +172,9 @@ fn takes(stage: Stage, op: &DdlOp) -> bool {
 }
 
 // ── the stored form ──
+//
+// An optional value is always written, null or not. `Option::deserialize` refuses one left out, which
+// serde would else read as null: a comment without its column would go on the table.
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -332,6 +337,7 @@ enum StoredOp {
     SetDefault {
         table: Name,
         column: Name,
+        #[serde(deserialize_with = "Option::deserialize")]
         default: Option<StoredDefault>,
     },
     DropNotNull {
@@ -341,6 +347,7 @@ enum StoredOp {
     /// A null `column` comments the table.
     Comment {
         table: Name,
+        #[serde(deserialize_with = "Option::deserialize")]
         column: Option<Name>,
         text: Text,
     },
@@ -406,6 +413,7 @@ struct StoredColumn {
     #[serde(rename = "type")]
     ty: StoredType,
     not_null: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
     default: Option<StoredDefault>,
 }
 
@@ -473,6 +481,22 @@ struct StoredIndex {
 }
 
 // ── to the stored form ──
+
+impl StoredStep {
+    /// # Errors
+    /// `ZN-M079` for an op without a stored form.
+    fn of(s: &Step) -> Result<Self, InstallError> {
+        Ok(Self {
+            stage: s.stage.into(),
+            risk: s.risk.into(),
+            subject: s.subject.clone(),
+            reason: s.reason.clone(),
+            op: StoredOp::of(&s.op).ok_or_else(|| {
+                InstallError::Record(format!("the step {:?} has no stored form", s.note()))
+            })?,
+        })
+    }
+}
 
 impl StoredOp {
     /// The stored form of `op`; `None` for one the planner never emits (the framework's own

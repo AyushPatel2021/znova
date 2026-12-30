@@ -245,3 +245,63 @@ fn plan_shows_the_contract_a_release_waits_for() -> Result {
         Ok(())
     })?
 }
+
+/// A database with releases that still lacks a column of theirs (every upgrade to a `zn` that adds
+/// one): the plan says that what is installed is unknown, never "nothing", and the next `zn
+/// migrate` makes it known again.
+#[test]
+fn plan_says_unknown_while_a_release_column_is_pending() -> Result {
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let env = env(&db, &modules())?;
+        let (status, out, err) = zn(&["migrate"], &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        zn_sql::admin::Admin::connect(db.owner_url())
+            .await?
+            .script(
+                "ALTER TABLE zn_schema_release DROP COLUMN steps;\
+                 DELETE FROM zn_migration WHERE id = 'install-0013-steps'",
+            )
+            .await?;
+
+        let (status, out, err) = zn(&["plan"], &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        assert_eq!(
+            out,
+            "framework migrations: 1 pending (install-0013-steps)\n\
+             installed: unknown: the installed release and the contract it may still wait for \
+             cannot be read until zn migrate has applied the framework migrations\n"
+        );
+        let (status, out, err) = zn(&["plan", "--json"], &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        let unknown: Value = serde_json::from_str(&out)?;
+        assert_eq!(
+            unknown["framework_pending"],
+            serde_json::json!(["install-0013-steps"])
+        );
+        assert!(unknown["unknown"].is_string(), "{out}");
+
+        let (status, out, err) = zn(&["migrate"], &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        let (status, out, err) = zn(&["plan", "--json"], &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        let known: Value = serde_json::from_str(&out)?;
+        assert_eq!(known["installed"], true, "{out}");
+        assert_eq!(known["unknown"], Value::Null, "{out}");
+        // The two answers have the same keys, and the unknown one no value but its reason.
+        let keys = |v: &Value| -> Vec<String> {
+            v.as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        assert_eq!(keys(&unknown), keys(&known));
+        for key in keys(&known) {
+            if !["framework_pending", "unknown"].contains(&key.as_str()) {
+                assert_eq!(unknown[&key], Value::Null, "{key}");
+            }
+        }
+        Ok(())
+    })?
+}

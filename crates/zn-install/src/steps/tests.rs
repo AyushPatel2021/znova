@@ -191,6 +191,21 @@ fn stored(steps: Vec<Step>) -> (Value, String) {
     (doc, sha)
 }
 
+/// The document of `steps` without the checks of [`to_json`], as a damaged one could be.
+fn unchecked(steps: &[Step]) -> (Value, String) {
+    let sha = plan_sha256(&plan_of(steps.to_vec()));
+    let steps = steps
+        .iter()
+        .map(|s| StoredStep::of(s).unwrap_or_else(|e| panic!("{e}")))
+        .collect();
+    let doc = serde_json::to_value(Stored {
+        v: VERSION,
+        plan_sha256: sha.clone(),
+        steps,
+    });
+    (doc.unwrap_or_else(|e| panic!("{e}")), sha)
+}
+
 fn cause(sha: &str, doc: &Value) -> String {
     match read(sha, Some(doc)) {
         Err(NotRecorded(why)) => why,
@@ -444,6 +459,20 @@ fn an_unknown_kind_or_version_is_not_recorded() {
             json!({"kind": "drop_index", "name": "a", "more": 1}),
         ),
         ("/steps/0/op", json!({"kind": "drop_index"})),
+        // A null is written, so a key left out is damage, never a null.
+        (
+            "/steps/0/op",
+            json!({"kind": "comment", "table": "t", "text": "x"}),
+        ),
+        (
+            "/steps/0/op",
+            json!({"kind": "set_default", "table": "t", "column": "c"}),
+        ),
+        (
+            "/steps/0/op",
+            json!({"kind": "add_column", "table": "t",
+                   "column": {"name": "c", "type": "text", "not_null": false}}),
+        ),
         ("/steps/0", json!({"stage": "drop_index"})),
         ("/steps", json!(null)),
     ] {
@@ -494,7 +523,15 @@ fn a_step_out_of_its_stage_is_refused() {
         (Stage::Validate, drop(), false),
         (Stage::IdsAlways, drop(), false),
     ] {
-        let (doc, sha) = stored(vec![step(stage, op.clone())]);
+        // Refused before it is stored, too: it would never be read back.
+        let one = vec![step(stage, op.clone())];
+        let refused = to_json(&plan_of(one.clone()), "").err();
+        assert_eq!(
+            refused.as_ref().map(InstallError::code),
+            (!taken).then_some("ZN-M079"),
+            "{stage:?} {op:?}"
+        );
+        let (doc, sha) = unchecked(&one);
         match read(&sha, Some(&doc)) {
             Ok(steps) => assert!(taken, "{stage:?} took {steps:?}"),
             Err(NotRecorded(why)) => {
@@ -504,7 +541,10 @@ fn a_step_out_of_its_stage_is_refused() {
         }
     }
     // A stage never comes after a later one.
-    let (doc, sha) = stored(vec![drop_index(), step(Stage::DropDefault, set(None))]);
+    let back = vec![drop_index(), step(Stage::DropDefault, set(None))];
+    let refused = to_json(&plan_of(back.clone()), "").err();
+    assert_eq!(refused.as_ref().map(InstallError::code), Some("ZN-M079"));
+    let (doc, sha) = unchecked(&back);
     assert!(cause(&sha, &doc).contains("after a later stage"));
 }
 

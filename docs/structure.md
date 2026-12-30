@@ -992,7 +992,8 @@ zn test [dir] [--json]                          model, lib and logic tests in Qu
                                                 built bundle
 zn plan [--json]                                schema plan of ZN_MODULE_PATH, risk levels, SHA-256,
                                                 and the contract a release still waits for
-                                                (pending_contract in --json)
+                                                (pending_contract in --json); no plan while an
+                                                install migration is pending (unknown in --json)
 zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
            [--all-tenants] [--compute-ms N]     the production runner (a Job before the
            [--page-budget-ms N] [--lock-wait-ms N]

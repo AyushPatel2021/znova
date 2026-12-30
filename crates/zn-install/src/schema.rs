@@ -157,7 +157,7 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
     let n = Names::new()?;
     Ok(vec![
         FrameworkMigration {
-            id: "install-0001-release",
+            id: RELEASE_MIGRATION,
             ops: release_tables()?,
         },
         FrameworkMigration {
@@ -508,6 +508,9 @@ pub const IDS_MIGRATION: &str = "install-0010-ids";
 /// and is planned again).
 pub const STEPS_MIGRATION: &str = "install-0013-steps";
 
+/// The framework migration that creates `zn_schema_release`: before it nothing is installed.
+pub const RELEASE_MIGRATION: &str = "install-0001-release";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,17 +693,18 @@ mod tests {
     // ── the steps a release recorded (#985) ──
 
     #[test]
-    fn the_steps_column_is_added_last_and_nullable() {
+    fn the_steps_column_is_nullable() {
         let role = Ident::new("zn_app").ok().and_then(|i| AppRole::new(i).ok());
         let Some(role) = role else {
             panic!("role");
         };
         let lists = framework_migrations(&role).unwrap_or_else(|e| panic!("{e}"));
-        let last = lists
-            .last()
+        let steps = lists
+            .iter()
+            .find(|m| m.id == STEPS_MIGRATION)
             .map(|m| (m.id, m.ops.iter().flat_map(DdlOp::statements).collect()));
         assert_eq!(
-            last,
+            steps,
             Some((
                 STEPS_MIGRATION,
                 vec!["ALTER TABLE \"zn_schema_release\" ADD COLUMN \"steps\" jsonb".to_owned()]

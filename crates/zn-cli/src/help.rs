@@ -183,6 +183,9 @@ A release whose contract is still pending is shown first, with the steps the nex
 migrate --contract runs: as it recorded them, or planned again, with the reason; or why no run of
 this zn can run them. --json: pending_contract {release, steps, planned_again, refused}, null when
 none is pending.
+When an install migration is still to apply on a database that has releases, what is installed and
+the pending contract are unknown until zn migrate has applied it: no plan then. --json: every key
+but framework_pending is null and unknown holds the reason (null otherwise).
 Reads the configuration zn migrate reads (ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL,
 ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH): the migration ledger over ZN_ADMIN_DATABASE_URL, the
 installed release over ZN_DATABASE_URL. Writes nothing.

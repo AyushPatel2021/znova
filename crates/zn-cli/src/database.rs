@@ -10,6 +10,7 @@ use std::io::Write;
 
 use serde_json::{Value, json};
 use zn_engine::registry::Registry;
+use zn_install::schema::RELEASE_MIGRATION;
 use zn_install::{Executor, Installed, Module, Options, Outcome, PendingContract, State, Tenants};
 use zn_schema::{Phase, Plan, PlanInput, Step};
 use zn_server::config::{Config, OwnerUrl};
@@ -135,9 +136,18 @@ pub async fn plan(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
         .into_iter()
         .map(|p| p.id)
         .collect();
-    // Before the install tables exist nothing is installed.
-    let installed = if pending.iter().any(|id| id.starts_with("install-")) {
+    let installed = if !applied.iter().any(|id| id == RELEASE_MIGRATION) {
+        // Before the release table exists nothing is installed.
         Installed::nothing()
+    } else if pending.iter().any(|id| id.starts_with("install-")) {
+        // The releases are there, but not every column they are read with.
+        if a.switch("json") {
+            writeln!(io.out, "{}", unknown_json(&pending))?;
+        } else {
+            write_framework(io.out, &pending)?;
+            writeln!(io.out, "installed: unknown: {UNKNOWN}")?;
+        }
+        return Ok(0);
     } else {
         let db = pool(&config).await?;
         let executor = Executor::new(owner, config.app_role.clone(), db);
@@ -210,6 +220,7 @@ pub fn plan_json(
         "warnings": warnings,
         "disabled": plan.disabled,
         "pending_contract": contract.map(contract_json),
+        "unknown": null,
     })
 }
 
@@ -221,16 +232,7 @@ fn write_plan(
     plan: &Plan,
     sha: &str,
 ) -> Result<(), CliError> {
-    if pending.is_empty() {
-        writeln!(out, "framework migrations: up to date")?;
-    } else {
-        writeln!(
-            out,
-            "framework migrations: {} pending ({})",
-            pending.len(),
-            pending.join(", ")
-        )?;
-    }
+    write_framework(out, pending)?;
     let installed: Vec<String> = state
         .target
         .iter()
@@ -630,6 +632,40 @@ fn write_contract(out: &mut dyn Write, c: &PendingContract) -> Result<(), CliErr
                 writeln!(out, "  {}", step.note())?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Why `zn plan` prints no plan on a database whose releases this `zn` cannot read yet.
+const UNKNOWN: &str = "the installed release and the contract it may still wait for cannot be read \
+                       until zn migrate has applied the framework migrations";
+
+/// `zn plan --json` when what is installed is unknown: the keys of [`plan_json`], null.
+fn unknown_json(pending: &[&str]) -> Value {
+    json!({
+        "framework_pending": pending,
+        "installed": null,
+        "dev": null,
+        "risk": null,
+        "sha256": null,
+        "steps": null,
+        "warnings": null,
+        "disabled": null,
+        "pending_contract": null,
+        "unknown": UNKNOWN,
+    })
+}
+
+fn write_framework(out: &mut dyn Write, pending: &[&str]) -> Result<(), CliError> {
+    if pending.is_empty() {
+        writeln!(out, "framework migrations: up to date")?;
+    } else {
+        writeln!(
+            out,
+            "framework migrations: {} pending ({})",
+            pending.len(),
+            pending.join(", ")
+        )?;
     }
     Ok(())
 }
