@@ -3909,7 +3909,7 @@ only wake a worker sooner.
   - **Counted** (rule 20; `ops::RunMeter`, read by `metrics.rs` `WriteRuns`, no tenant label):
     `zn_write_runs_total{outcome}` counts runs written together (`together`) and runs that went op by
     op after their read (`skipped`, `mismatched`), their write (`mismatched`, a short write), their
-    reference check (`unreadable`) or because the transaction set its 64 savepoints (`savepoints`;
+    reference check, or a delete run's read check (`unreadable`), or because the transaction set its 64 savepoints (`savepoints`;
     counted with the static reasons before 2026-12-19);
     `zn_write_run_ops_alone_total` counts the ops a static reason sent op by op, and
     `zn_write_run_ops_unsettled_total` those of delete runs whose own deletes change a stored value their
@@ -4024,7 +4024,15 @@ only wake a worker sooner.
       `Effects::may_recompute` makes for a re-fit, no statement). A column of a related row counts while its
       group or one feeding it is due for any row: which rows a path reaches is known only by a statement. A
       due currency alone never counts, since it changes no value the rule reads. So a rule on the deleted
-      row's own values neither pays for nor is refused by what is due of other rows only.
+      row's own values is never refused by what is due of other rows only, and pays one statement for it (the
+      next point).
+    - *An unreadable record answers like a missing one* (rule 19; `Writer::settle_delete`). Whether the deleted
+      row's own value is due depends on that row, so the settle, its statements and its failures would tell a
+      hidden record from a missing one. While a stored value the rule reads of the row itself, or one feeding
+      it, is due for any row, one statement first asks which of the ids the caller reads. An id it does not read
+      answers as missing, with nothing of the rule settled; a run holding one goes op by op (`unreadable`). A
+      read rule that itself reads a due stored value is settled before that statement, whatever the ids. The
+      records the set itself wrote are not asked for in `check_before_delete`: the caller reached them already.
     - *Where.* Before the checks of the records the set wrote (`check_before_delete`, over their scopes
       and the delete's), before a run of deletes locks its rows (`delete_run`), and at the top of
       `Writer::delete`: a single delete, a run going op by op, an action, a schedule. A later path that
@@ -4079,8 +4087,9 @@ only wake a worker sooner.
       lookup, then a walk of the condition and the plan). Otherwise the due groups' own statements run before
       the delete instead of at the end, plus those of a group a later op makes due again, plus the
       recompute of rows the set deletes later, plus one re-fit statement per page, model and currency
-      column that waited. A rule on the deleted row's own stored values costs exactly what one on a plain
-      field costs while no op of the set can have changed them, whatever else is due (pinned in `actions.rs`).
+      column that waited. A rule on the deleted row's own stored values costs what one on a plain
+      field costs while no op of the set can have changed them, plus one statement per delete, or run of them,
+      while they are due for another row (whether the caller reads the deleted one; pinned in `actions.rs`).
       A rule on a related stored value pays for each delete after an op that made it due: under a rule on the
       total of the line's order, n pairs of an update of a line's quantity and a delete of a line of another
       order send 15(n - 1) statements more than under a rule on the order's number (per pair past the first,
@@ -4104,7 +4113,8 @@ only wake a worker sooner.
       record judged before the run's first delete, an action's `when`, an unreadable record and a missing one
       alike after a settle, the statement counts), `money.rs` (amounts waiting for the end, amounts and a total
       that must fit at the delete, an amount after the currency it is fitted to, what reads it waiting with it),
-      `cascade.rs` (a run judged on settled values, `ZN-H444`, `ZN-H446`, the deadline and the round limit
+      `cascade.rs` (a run judged on settled values, a hidden record whose value is due and a read rule on a due
+      value answering like a missing record, also when the settle fails, `ZN-H444`, `ZN-H446`, the deadline and the round limit
       before a delete), `limits.rs` (a schedule failing after such
       a settle reports its halved pages), unit tests of
       `Reads`, `delete_sets_off`, `Dues::take_computes`, `fits_deferring_every`, `currency_first`, `settling`,
