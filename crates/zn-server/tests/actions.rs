@@ -1384,8 +1384,9 @@ fn an_open_the_action_cannot_answer_is_refused_and_writes_nothing() -> Result {
             assert!(!message.contains("R1"), "{message}");
         }
         let (_, count) = s
-            .post(ACME, ALICE, "sales:order", "count", &json!({}))
+            .post(ACME, MIA, "sales:order", "count", &json!({}))
             .await?;
+        // Mia reads every order: none is left.
         assert_eq!(count["count"], json!(0), "every create rolled back");
         Ok(())
     })?
@@ -1454,7 +1455,7 @@ fn a_keyed_action_replays_the_same_open() -> Result {
         );
         assert_eq!(again["open"], first["open"]);
         let (_, count) = s
-            .post(ACME, ALICE, "sales:order", "count", &json!({}))
+            .post(ACME, MIA, "sales:order", "count", &json!({}))
             .await?;
         assert_eq!(count["count"], json!(1));
         Ok(())
