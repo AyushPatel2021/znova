@@ -317,7 +317,10 @@ impl<'r> Walk<'r, '_> {
                 None => self.rows.push((sums.path.to_owned(), currency)),
                 Some((_, first)) if *first == currency => {}
                 Some(_) => {
-                    self.mixed(at, "mixes money of two currencies");
+                    self.mixed(
+                        at,
+                        "reads one relation's money in two currency fields, and the run-time check compares one: sum this one into its own money field, then add that field",
+                    );
                     return;
                 }
             }

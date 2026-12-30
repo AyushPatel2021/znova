@@ -966,4 +966,24 @@ fn the_rows_of_one_relation_keep_one_currency_field() {
             "{found:?}"
         );
     }
+    // The way out: the second currency field summed into its own money field, whose own check covers
+    // it, and that field added on the record.
+    at(&mut m, "/models/0/fields")
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("no record fields"))
+        .push(json!({"name": "extras", "stable_id": 90, "label": "Extras", "help": "The lines' extras",
+            "type": {"kind": "money", "currency": "currency"}, "readonly": true,
+            "compute": {"function": "calc$record$compute$extras", "store": true,
+                "depends": ["lines.extra", "lines.other", "currency"],
+                "formula": cut(sum("lines", "extra"), json!(2))}}));
+    let exports = at(&mut m, "/logic/exports")
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("no exports"));
+    exports.push(json!("calc$record$compute$extras"));
+    exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    let both = cut(add(sum("lines", "charge"), field("extras")), json!(2));
+    let depends = ["lines.charge", "extras", "lines.currency", "currency"];
+    let depends = depends.map(str::to_owned).to_vec();
+    let found = compute_errors(m, RECORD, "total", &both, Some(depends));
+    assert_eq!(found, vec![]);
 }

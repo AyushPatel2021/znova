@@ -23392,7 +23392,10 @@ shipped with modules; screens format in the browser, documents and mail on the s
   different currency fields, and a money input reached through a `ref` path (it is in that record's currency).
   `decimal` and `int` inputs carry no currency and mix freely. Into money, the rows of one relation also keep one
   currency field, in one `sum` or in several (#996): the run-time check compares one per relation, so a second one
-  would go unchecked.
+  would go unchecked. For example a line with `cost` in `cost_in` and `fee` in `fee_in`: `o.lines.sum((l) =>
+  l.cost).plus(o.lines.sum((l) => l.fee))` into the order's money is refused at the second sum. The way out is a
+  field per currency field: `fees`, a stored money field of the order that sums `l.fee`, and the total `o.lines.sum((l)
+  => l.cost).plus(o.fees)`. Each sum is then checked against the order's currency on its own.
 - **Mixing, at run time** (`ZN-H871`): a `sum` of a child's money field checks, in the same statement, that the
   terms do not mix currencies. Into a money target every term's currency is the owner's: the `Recompute` renders
   `bool_and(term currency = owner currency)` beside the `sum` and calls `zn_money_mixed(owner)`, which raises
