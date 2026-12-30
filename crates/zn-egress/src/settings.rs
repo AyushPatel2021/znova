@@ -1,8 +1,8 @@
 //! The protection limits of one [`Egress`](crate::Egress): resolver slots, the failed-name cache,
 //! requests and body bytes in flight with their fair shares, and the circuit breaker (CLAUDE.md rule
 //! 18; docs/decisions.md 7.2 "Shared bounds"). Every limit is a named field with a documented
-//! default and a checked range; an out-of-range value is `ZN-G819` naming it. Operator settings: the
-//! first caller that builds an `Egress` exposes them as `ZN_EGRESS_*` (docs/status.md).
+//! default and a checked range; an out-of-range value is `ZN-G819` naming it. Operator settings:
+//! zn-server reads them as `ZN_EGRESS_*` (docs/structure.md section 7).
 
 use std::time::Duration;
 

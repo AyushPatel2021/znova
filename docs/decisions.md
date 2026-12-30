@@ -13931,8 +13931,11 @@ storage, mail relays and every later caller go through it. Codes `ZN-G801`-`ZN-G
   type, not `zn_sql::TenantId`: zn-sql's tests depend on zn-egress, so the reverse would be a cycle
   and would put the Postgres client in the network crate. The tenant is a field of every log line.
 - **Shared bounds** (audit2 E2, E3; CLAUDE.md rule 18), all in `Settings` with a checked range
-  (`ZN-G819` naming the setting) and a test at each edge, built with `Egress::with_settings`; nothing
-  constructs an `Egress` yet, so the first caller exposes them as `ZN_EGRESS_*` (docs/status.md):
+  (`ZN-G819` naming the setting) and a test at each edge, built with `Egress::with_settings`. The server
+  builds the process's one `Egress` at start from `ZN_EGRESS_*`, one variable per field (#943;
+  docs/structure.md section 7), held as `AppState::egress` and scraped as `EgressShares`; out of range is
+  `ZN-H430` naming the variable with `ZN-G819`, and an unset share takes its default capped by the setting
+  it sits under (as `ZN_FILES_UPLOADS_PER_TENANT` does), so lowering a total never forces every share:
   - *Resolver slots*: at most `resolver_slots` (32) lookups in flight, `resolver_per_tenant` (8) per
     tenant through `zn-fair`, `ZN-G822` after `resolver_wait` (100 ms). A lookup runs in its own task
     that holds its slot until the lookup really ends, at most `resolve_hold` (30 s, at least
@@ -28081,9 +28084,9 @@ measurement asks for one).
     draws and refusals (`zn_sequence_draws_total{kind}`, `zn_sequence_refused_total{reason}`; 7.17 part
     7), the job
     worker's job and effect slots, the tenant cache and holds, the log queue, the process, the per-channel
-    statement counters, the build. Known gaps (sources written, nothing to
-    read yet): `EgressShares` (`Egress::stats`: shares, failed names, breakers) waits for the server's
-    first `Egress`, which pushes it beside `metrics::sources`.
+    statement counters, the build, and the server's egress client (`EgressShares`, `Egress::stats`:
+    shares, failed names, breakers, stored secrets' opens and refusals), pushed by `metrics::sources`
+    from `AppState::egress`, which the start sets from `ZN_EGRESS_*` before it serves (#943).
   - JSON logs (`ZN_LOG_FORMAT=json`) through the line queue (`ZN_LOG_QUEUE`, `ZN_LOG_QUEUE_BYTES`), a
     second rule-11 line redacting any field named like a password, token, secret, authorization,
     cookie, credential or key, in any case; the text format applies the same rule (`text_fields`).

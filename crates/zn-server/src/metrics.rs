@@ -10,9 +10,9 @@
 //!   `Fair::new`: `crates/zn-jobs/src/worker.rs` -> pools `jobs` (`Worker::slots`) and `effects`
 //!   (`Worker::effects`).
 //! - [`EgressShares`]: `zn_egress::Egress::stats` (its fair shares, the failed-name cache, the
-//!   breakers). `Fair::new`: `crates/zn-egress/src/budget.rs` -> pools `egress_*` and `resolver`. The
-//!   server holds no `Egress` yet; the change that gives it one pushes this source beside
-//!   [`sources`].
+//!   breakers). `Fair::new`: `crates/zn-egress/src/budget.rs` -> pools `egress_*` and `resolver`.
+//!   Pushed by [`sources`] once the state holds the server's `Egress` (`AppState::egress`, built
+//!   from `ZN_EGRESS_*` at start).
 //! - [`Signin`]: `zn_auth::Auth::cache_stats` (the principal cache, with its unknown tokens),
 //!   `Auth::hash_stats` (the password-hashing slots: the `Hasher` of
 //!   `crates/zn-auth/src/password.rs`, whose `Fair::new` is pool `password_hash`) and
@@ -1222,6 +1222,9 @@ pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dy
     out.push(Box::new(Sequences(state.clone())));
     out.push(Box::new(CascadeRefusals { dbs }));
     out.push(Box::new(CascadeJobs(state.clone())));
+    if let Some(egress) = state.egress() {
+        out.push(Box::new(EgressShares(egress.clone())));
+    }
     out
 }
 

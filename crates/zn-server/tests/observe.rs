@@ -1398,3 +1398,38 @@ fn cascade_refusals_scraped(text: &str) {
         .collect();
     assert_eq!(lines.len(), want.len(), "{lines:?}");
 }
+
+// ── the server's egress client | #943 ──
+
+/// The egress families are scraped once the state holds the client, from the client the start set:
+/// a second one is ignored, so every caller shares one set of budgets.
+#[test]
+fn the_egress_client_is_scraped_once_set_and_set_once() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let permits = "zn_fair_permits{pool=\"egress_requests\"}";
+        let before = scrape(&s);
+        assert!(!before.contains(permits), "{before}");
+        assert!(s.state.egress().is_none());
+        let settings = zn_egress::Settings {
+            requests: 100,
+            ..zn_egress::Settings::default()
+        };
+        s.state
+            .set_egress(zn_egress::Egress::with_settings(settings)?);
+        s.state.set_egress(zn_egress::Egress::new()?);
+        let after = scrape(&s);
+        assert!(
+            (sample(&after, permits) - 100.0).abs() < f64::EPSILON,
+            "{after}"
+        );
+        for series in [
+            "zn_egress_breakers{state=\"open\"} 0",
+            "zn_egress_failed_name_lookups_total{result=\"miss\"} 0",
+            "zn_secret_opens_total 0",
+        ] {
+            assert!(after.contains(series), "{series}: {after}");
+        }
+        Ok(())
+    })?
+}

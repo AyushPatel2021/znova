@@ -6,6 +6,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+mod egress;
+
 use zn_auth::AuthConfig;
 use zn_engine::compile::INLINE_COMPANIES;
 use zn_runtime::PoolConfig;
@@ -399,6 +401,10 @@ pub struct Config {
     /// leaves it dead for an operator ([`zn_sql::cascade::Revive::cap`]; docs/decisions.md 2.2,
     /// #934).
     pub cascade_revivals: u32,
+    /// The outbound HTTP client's limits, `ZN_EGRESS_*` (every field of [`zn_egress::Settings`]
+    /// with its default and range, docs/structure.md section 7; out of range `ZN-H430` naming the
+    /// variable, with `ZN-G819`). The server builds its one `zn_egress::Egress` from them at start.
+    pub egress: zn_egress::Settings,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -550,6 +556,7 @@ impl fmt::Debug for Config {
             .field("jobs_relied_give_up", &self.jobs_relied_give_up)
             .field("cascade_live_jobs", &self.cascade_live_jobs)
             .field("cascade_revivals", &self.cascade_revivals)
+            .field("egress", &self.egress)
             .finish()
     }
 }
@@ -696,11 +703,9 @@ impl Config {
             jobs_relied_give_up: jobs_relied_give_up(&get)?,
             cascade_live_jobs: cascade_live_jobs(&get)?,
             cascade_revivals: cascade_revivals(&get)?,
+            egress: egress::egress(&get)?,
         };
-        config.relax_fits()?;
-        config.blocking_fits()?;
-        revivals_fit(&config)?;
-        aggregate_fits(&config).map(|()| config)
+        config.cross_checked()
     }
 
     /// The request pool these settings describe (`DbConfig::requests` with the `ZN_DB_*` values).
@@ -2841,6 +2846,16 @@ fn revivals_fit(config: &Config) -> Result<(), ConfigError> {
             keep.as_secs() / 3600
         ),
     ))
+}
+
+impl Config {
+    /// The checks across settings, once each setting was read within its own range.
+    fn cross_checked(self) -> Result<Self, ConfigError> {
+        self.relax_fits()?;
+        self.blocking_fits()?;
+        revivals_fit(&self)?;
+        aggregate_fits(&self).map(|()| self)
+    }
 }
 
 #[cfg(test)]
