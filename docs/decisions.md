@@ -8755,8 +8755,8 @@ by part 10. Nothing here is built.
   the kinds a screen shows its records in and the kind switcher offers; `record`: the form; `search`; `part`: 4.1's
   parts), `state` (`built`, or `reserved` with the step that builds it), `takes` (the kind keys it accepts),
   `needs` (the keys it requires), `defaults` (a size's value when the view sets none), `axis` (whether a group term
-  may carry an axis) and `shown` (how many group terms the kind shows: none, all, the first two, the first one, or
-  the first one as colours; part 2). Names and entries are owned values, not a closed Rust enum, so a module's kind
+  may carry an axis), `shown` (how many group terms the kind shows: none, all, the first two, the first one, or
+  the first one as colours; part 2) and, since part 12, `options`. Names and entries are owned values, not a closed Rust enum, so a module's kind
   is an entry like the framework's and no path that accepts a view matches over a fixed list of kinds. A module
   declares only kinds named after itself (`ZN-E517` otherwise), so none takes a framework name or another module's.
   So 4.1 part 1's discussion kinds are `mail:timeline` and `mail:activities` (roots `<mail-timeline-view>` and
