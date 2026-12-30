@@ -303,14 +303,15 @@ test("a ref_many takes created records: added once, set, and removed", () => {
     const made = ctx.create("t:tag", {});
     a.tags.add(made);
     a.tags.add(made);
-    seen.push(a.tags.length, a.tags[2] === made);
+    a.tags.add(a.tags[2]);
+    seen.push(a.tags.length);
     a.tags.remove(70n);
     a.tags.set([made]);
     a.tags.add(71n);
     a.tags.remove(made);
     seen.push(a.tags.map((t) => t.id));
   });
-  assert.deepEqual(seen, [3, true, [71n]]);
+  assert.deepEqual(seen, [3, [71n]]);
   assert.deepEqual(ops, [create("t:tag", "new1", {}), update("1", { tags: [71] })]);
 });
 
@@ -408,6 +409,34 @@ test("a json value is copied as plain JSON: a record, a bigint or a class instan
   assert.throws(() => run(([a], ctx) => void (a.payload = ctx.create("t:tag", {}))), /ZN-M055: payload is a record, not JSON data/);
   assert.throws(() => run(([a]) => void (a.payload = 5n)), /ZN-M055: payload is a bigint/);
   for (const value of [null, true, 1.5, "x", [], {}, [[1, { a: null }]]]) assert.deepEqual(run(([a]) => void (a.payload = value)), [update("1", { payload: value })]);
+});
+
+test("a refused json value is named by its path, a key shown only when it is a plain name: any other may be a record's own text", () => {
+  const bad = new Date(0);
+  const long = "k".repeat(64);
+  const cases: readonly (readonly [unknown, string])[] = [
+    [{ Line_2: { at: bad } }, "payload.Line_2.at"],
+    [{ [long.slice(1)]: bad }, `payload.${long.slice(1)}`],
+    [{ [long]: bad }, "payload.*"],
+    [{ "ann@example.com": [{ at: bad }] }, "payload.*/0.at"],
+    [{ "Ann Example": bad }, "payload.*"],
+    [{ "Zo\u00eb": bad }, "payload.*"],
+    [{ "a\n": bad }, "payload.*"],
+    [{ "": bad }, "payload.*"],
+  ];
+  const text = (body: () => unknown): string => {
+    try {
+      body();
+    } catch (error) {
+      return (error as Error).message;
+    }
+    return "nothing thrown";
+  };
+  for (const [value, path] of cases) {
+    const why = `ZN-M055: ${path} is not a plain object`;
+    assert.equal(text(() => run(([a]) => void (a.payload = value))), why);
+    assert.equal(text(() => run((_, ctx) => void ctx.create("x:log", { payload: value }))), why);
+  }
 });
 
 test("a later change to a json value reaches neither the op nor what the record reads back", () => {

@@ -24,7 +24,7 @@ const dec: Decimal = decimal;
 // ── The calls, each with fresh glue data (a record class or formula cached under one patch never serves another run) ──
 
 const READS = '{"amount":{"k":"decimal"},"parent":{"k":"ref"},"tags":{"k":"ref_many"},"lines":{"k":"children","s":{"label":{"k":"string"}}}}';
-const FIELDS = '{"amount":{"k":"decimal","w":true},"note":{"k":"string","w":true},"total":{"k":"decimal"},"tags":{"k":"ref_many","w":true,"t":"crm:tag"},"lines":{"k":"children","w":true,"t":"crm:line","inv":"item"}}';
+const FIELDS = '{"amount":{"k":"decimal","w":true},"note":{"k":"string","w":true},"total":{"k":"decimal"},"tags":{"k":"ref_many","w":true,"t":"crm:tag"},"lines":{"k":"children","w":true,"t":"crm:line","inv":"item"},"owner":{"k":"ref","w":true,"t":"crm:user"},"scan":{"k":"file"}}';
 
 function shape(text: string): Shape {
   return frozenJson(text) as Shape;
@@ -106,6 +106,29 @@ const CALLS: Readonly<Record<string, () => unknown>> = {
       r.lines.remove(made);
       r.note = String(r.lines.length);
     }),
+  "action: what was written reads back, and what the run cannot know is refused": () =>
+    act((r, ctx) => {
+      const d = r as Draft & { owner: Record<string, unknown>; scan: unknown };
+      const why = (read: () => unknown): string => {
+        try {
+          return `read ${String(read())}`;
+        } catch (error) {
+          return (error as Error).message;
+        }
+      };
+      d.owner = 7n as never;
+      r.tags.set([12n]);
+      r.lines.add({ label: "new" });
+      const added = r.lines[r.lines.length - 1] as Record<string, unknown>;
+      const linked = d.owner;
+      const seen = [String(linked["id"]), why(() => linked["note"]), why(() => (r.tags[0] as Record<string, unknown>)["name"] ?? "none"), String(added["label"]), why(() => added["id"]), why(() => d.scan), why(() => r.lines.add(added))];
+      d.owner = ctx.create("crm:user", { name: "x" }) as never;
+      seen[7] = why(() => d.owner["note"]);
+      seen[8] = why(() => (d.owner = "crm.key" as never));
+      let text = "";
+      for (let i = 0; i < seen.length; i += 1) text = `${text}${text === "" ? "" : " | "}${seen[i] ?? ""}`;
+      r.note = text;
+    }, ["amount", "note", "tags", "lines", "owner"], [], true),
   "action: ref_many set": () => act((r) => r.tags.set([3n, 4n])),
   "action: ref_many set takes an array (ZN-M055)": () => act((r) => r.tags.set(new Set([3n]))),
   // A record keeps its frame, row, recorder and writes in private fields: nothing module code can reach.
@@ -165,8 +188,10 @@ const CALLS: Readonly<Record<string, () => unknown>> = {
     r.amount = "7.00";
     r.tags.add(made);
     r.tags.add(made);
-    ctx.delete("crm:line", r.lines[0]);
-    const second = r.lines[1];
+    // The list as it was: the delete takes the row out of the next read.
+    const lines = r.lines;
+    ctx.delete("crm:line", lines[0]);
+    const second = lines[1];
     r.lines.remove(second);
     r.lines.remove(second);
     ctx.delete(list[1]);
@@ -340,6 +365,7 @@ const PATCHES: Readonly<Record<string, () => () => void>> = {
   // ctx.open (#919).
   "Object.getPrototypeOf": () => method(Object, "getPrototypeOf", () => Object.prototype),
   "Object.getOwnPropertySymbols": () => method(Object, "getOwnPropertySymbols", () => []),
+  "Object.setPrototypeOf": () => method(Object, "setPrototypeOf", <T>(o: T): T => o),
   "Number.isFinite": () => method(Number, "isFinite", () => true),
   "Set.prototype.delete": () => method(Set.prototype, "delete", () => false),
   "Object.prototype value targets": () => swap(Object.prototype, "targets", { value: ["current", "pane", "new"], writable: true, enumerable: false }),

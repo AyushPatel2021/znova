@@ -526,7 +526,12 @@ Values in logic (contract, 2026-11-22). One table for every call that builds a b
 | `date` | `Int32Array`, days since 1970-01-01 | bitmap | integer days |
 | `datetime`, system `created_at`, `updated_at` | `Float64Array`, epoch milliseconds UTC, microseconds in the fraction | bitmap | number |
 | `ref_many`, `children`, and a `ref` the call declares a path through | nested batch: `offsets` (`Uint32Array`, length + 1) and a child batch holding `id` plus the declared sub-paths | never null; an empty relation (or null `ref`) owns no child rows | `ref_many`: the full id list; `children`: not writable |
-| `file` | not available to logic (`zn check` refuses the path) | | refused |
+| `file` | not available to logic (`zn check` refuses the path; reading or setting one on a record of an action throws, #980) | | refused |
+
+A compute or default that returns an `int` past 64 bits or a `date` past 32 is refused, never wrapped into the
+column, and the error never holds the value; a `json` one returns plain JSON data, copied as an action's json is (a
+promise or a record would be stored as `{}`), so an object with an `undefined` value or a `Date`, which was stored
+without the key or as text before, is refused too; and `get`, `test` and `batch` are plain functions (`ZN-M047` for an async or a generator one) (#980).
 
 - **Decimals and money cross as decimal strings.** Reason: `f64` cannot hold 0.1, and a scaled
   `BigInt64Array` caps money (Postgres `numeric` without scale) at 18 digits and wraps silently when
@@ -6656,7 +6661,7 @@ measured unless marked as a guess.
       private field too, and records, drafts and the record classes' prototypes are frozen, so a record
       owns no property and module code can add none (a `\u0000lines` defined first was read back as
       the relation before). Records cannot be wrapped: a getter called on a Proxy of a record or on an
-      object made with `Object.create(record)` throws a bare TypeError (the private-field brand check). A module that patches any of 55 built-ins at its top level (the array, string, `Set`,
+      object made with `Object.create(record)` throws a bare TypeError (the private-field brand check). A module that patches any of 56 built-ins at its top level (the array, string, `Set`,
       `Map` and `WeakMap` methods above, both iterators, `Object.keys`, `entries`, `freeze`, `hasOwn`,
       `JSON.stringify`, `Function.prototype.call`, `BigInt.prototype.toString`,
       `RegExp.prototype.test`, setters on `Object.prototype` for a field name, `to`, `cc`, `bcc`, `key`,
@@ -6877,9 +6882,29 @@ measured unless marked as a guess.
       announced), not part of this one.
     - Inside an action: related records of one path are one object per record (an identity map per
       call, so `a.customer === b.customer` when they are the same contact); a `children` list shows the
-      lines `.add()` gave and hides the ones `.remove()` took, and a `ref_many` list reads back what the run
+      lines `.add()` gave, and a `ref_many` list reads back what the run
       wrote (an id as the loaded row of that id, else as a record known by its id), without `uses` too once
-      `.set()` gave the whole list. Computed values (an order total over its
+      `.set()` gave the whole list. A record the run deleted, by `.remove()` or `ctx.delete`, is out of both lists of
+      every record of the batch from the next read on, and a `.remove()` of it sends no second delete. *What the run
+      cannot know throws* (#980; lead, 2026-12-30), `ZN-M052`, never
+      `undefined`, which a guard would pass on: the id, computed, system and not given fields of a record the run
+      creates (a row `.add()` gave reads the values it was given, of the fields `uses` declares; through a reference to a
+      created record every name throws), every field but the
+      id of a record the run linked by its id, and a file field (`{ "k": "file" }` in the glue; the types leave file
+      fields out). A written `ref` reads as a record too: the loaded one when the id is the same, the record given, else
+      one of those two. These records, and any related record loaded by its id only, refuse every name they do not hold
+      (a Proxy as the prototype of their class, its handler out of module code's reach), never only the names the glue
+      lists: a module does not see every model its records refer to. Known limits, reads that are not
+      refused and may be stale: a child made with `ctx.create` is not in its parent's list (use `.add()`); a related
+      record that is itself in the batch reads as it was loaded, not with what the run wrote on it; and a reference to a
+      record the run deleted, and the lists of a related record, read as loaded. *A record is no field values*: it holds them behind
+      getters, so given to `.add()`, `ctx.create` or `.set()` it wrote nothing, and is now `ZN-M055`; its spread copies
+      nothing and no run-time check can see that, so the types refuse both (a brand on every record that `Values`
+      forbids). `.set({ tags })` gives a `ref_many` its list. *A text for a reference is an id in digits*: nothing
+      resolves a shipped key at run time (install and the CLI do, as `{ "$key" }`), so one is `ZN-M055` instead of a 500 from
+      the host; the type keeps `string`, since `ctx.user` and `ctx.company` are ids as text. `.add()` knows the kinds of the
+      fields `uses` declares on its rows, so it refuses a wrong value of those by the field's name, before the create is
+      recorded. For any other field of another model no kind is known, so there the host still judges a text. Computed values (an order total over its
       lines) are not recomputed inside the action: they are recomputed when the write set is applied
       (open item, section 11).
     - What an action writes, and in which order (#977, #980; lead, 2026-12-30). *A record is told by what it
@@ -6889,13 +6914,15 @@ measured unless marked as a guess.
       record or id; a field whose kind the glue knows refuses it (`ZN-M055`), as the types always did. *Json is copied*
       when it is written, so a later change to the object does not reach the op, and refused (`ZN-M055`) when JSON
       cannot hold it: a record, a bigint, `undefined`, a class instance, or more than 123 levels (`MAX_JSON_DEPTH`, what
-      the host's parse of a write set reads). A record inside it would have been stored as `{}`. Not chosen: the shapes of every
+      the host's parse of a write set reads). A record inside it would have been stored as `{}`. The error names the place by its
+      path, and a key only when it is a plain name (letters, digits and `_`, at most 63), else `*`, since a key can be a
+      record's own text; the filter of `ctx.open` the same. Not chosen: the shapes of every
       visible model in the glue (a bundle that grows with its dependencies, for what the host checks anyway).
       *Which record*: `ctx.delete(record)` takes a record of the batch or one the run created, and
       `ctx.delete(model, record)` any other or an id, as `ctx.create(model, values)` and `ctx.open` name theirs; a named
       model that disagrees with the record is `ZN-M055`. A child row alone was deleted as the action's own model.
       `ctx.after.mail` names no model, so it takes such a record by its id only (`ZN-M108`). A `children`
-      list's `.remove()` takes a row of that list only, and ignores one it took before; undeclared in `uses`, the list
+      list's `.remove()` takes a row of that list only, and ignores a row the run already deleted; undeclared in `uses`, the list
       removes only what the run added. *Order*: a change joins its record's last update op, which saves a statement,
       unless that moves it in front of a write it must follow; then it starts a new op. That is when a delete came since
       (its scope is read when it runs, and a rule may read this record), or when any write came since and the value holds
@@ -6904,10 +6931,12 @@ measured unless marked as a guess.
       glue passes those fields as `unique` in the action's options, less what `writes` leaves out). Two writes of a field
       the op holds join all the same: the value it holds already, and a `ref_many` list (no label or delete since), as
       links are written apart from the other updates and a loop adding tags to several records would else write every
-      list once per tag. A create in between orders nothing else, since its scope is checked after all ops. Known limit:
-      an update of another record of the batch reads its scope before it writes too, so a rule of the model that reads
-      another record of the same model (a parent's state) can see a change the code made after it; splitting there would
-      cost every action that goes over its records twice one update per record and pass. A mail in between orders
+      list once per tag. A create in between starts no new op, since its scope is checked after all ops. Known limits,
+      neither worth another split: (1) the stored records a create's values name are checked readable when its op runs, so
+      a change that joins an op in front of the create can take a record it names out of the caller's reach, and the
+      create is refused; (2) an update of another record of the batch reads its scope before it writes too, so a rule of
+      the model that reads another record of the same model (a parent's state) can see a change the code made after it;
+      splitting there would cost every action that goes over its records twice one update per record and pass. A mail in between orders
       nothing: it is composed after the commit. The examples' actions write the same ops as before. *An action returns
       nothing*: any result but `undefined` is `ZN-M055`, the type is `undefined | void` (so a body may be one call that
       gives nothing), and an async or a generator function is refused at definition (`ZN-M047`).
