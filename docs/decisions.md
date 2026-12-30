@@ -768,7 +768,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   start with room for 16 (`WALK_ROOM`, a few hundred bytes): a list that grows calls `realloc`, which
   glibc extends in place or moves by the chunk next to it, and that chunk is whatever the start-up left
   there, so on one binary the walk counted 2,085 to 2,171 instructions by process (cachegrind: the
-  difference sat all in `_int_malloc` under `realloc`); with the room it calls neither, and a test keeps
+  difference sat all in `_int_malloc` under `realloc`); with the room it calls neither (2,176.5 a walk
+  and 3 heap blocks in CI, two runs 0.06 % apart, against 2,421.6 and 2,514.6 before), and a test keeps
   the bench probes' reach within it. The `watch_reach` bench runs 200,000 walks: the registry it builds
   first still hashes with per-process seeds, and its start-up count, a few hundred thousand apart
   between runs, divides to about one instruction a walk (#965). A write notes its
