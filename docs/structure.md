@@ -277,6 +277,10 @@ znova/
                                   the answer typed in `db/read.rs`; each group with its first
                                   records, `query::GroupedRead` rendered in `render/grouped.rs` and
                                   decoded in `db/read/grouped.rs` (`Db::grouped`, `tests/grouped.rs`);
+                                  of each table's listed ids those its filter passes,
+                                  `query::Listed` rendered in `render/listed.rs` and sent by
+                                  `Db::listed` (unit tests in `render/tests/listed.rs`, live
+                                  in `tests/listed.rs`);
                                   `render/adjust.rs`: `Adjust`, a
                                   stored sum moved by its owners' deltas; `render/failing.rs`:
                                   `query::Failing`, the first failing row of each caller check in

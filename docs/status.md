@@ -150,6 +150,8 @@ generation and the page bound", "Dead queue jobs of refused and finished jobs, a
 stamps nothing passes its fence (#933), a walk page counts its sources so it sends at most 1 + e statements (#935), the
 hourly sweep's `cascade` part revisits dead delete-job queue jobs with a doubling backoff and at most
 `ZN_CASCADE_REVIVALS` revivals (#934), #936's items 1 to 5 and 7, and a test flake on a dropped lock holder (#946).
+A start the gate or the live job cap refuses rolls the caller's transaction back and keeps the dead jobs its statement
+refused by refusing them again alone in a fresh transaction, only when there were any (#954).
 Money and languages, the contract (MO0, #428; decisions 7.20): `capabilities.currency`, `scale: "currency"`
 (`FormulaScale`, `ResultScale::Currency`), `principal.language` and a module's source `language` in the manifest,
 the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E479` (`check/money.rs`,
@@ -168,7 +170,7 @@ stored before the fit (`Tx::recut`) and a bench of the cut's render (`zn-sql/cur
 formula compiler renders the currency cut and the mix check (`zn_engine::compile::formula`), and every write path asks
 `zn_engine::money::fits_deferring` which money its statement fits (`ZN-H873` for a currency's decimals named by an update,
 `ZN-H872` for decimals outside 0 to 18); an action's money argument is fitted in Rust (`zn_logic::money::fit`) to the
-decimals its currency argument's readable statement reads, and shipped data keeps a currency's own decimals
+decimals its currency argument's row holds, read with every `ref` argument of the action in one statement (#955), and shipped data keeps a currency's own decimals
 (`ZN-H877`, logged). The data half re-cuts money stored before the fit check on every data-half run
 (`zn_install::money`, in `SOURCES`, `SYNC_VERSION` raised), to be removed once every installation ran it. A switch
 re-fits computed amounts after the recomputes, and the stored-values step locks only the rows it re-cuts (#937,

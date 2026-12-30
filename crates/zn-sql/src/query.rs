@@ -1447,3 +1447,50 @@ pub enum Seek {
     /// by the group's count.
     None,
 }
+
+// ── The readable ones of listed ids of several tables, in one statement (rule 17, #955) ──
+
+/// One table of a [`Listed`]: of `ids`, the rows of `from` that pass `filter` (the caller's read
+/// scope on `from.alias`), each answered with its id and, when `number` names a column of
+/// `from.alias`, that column read as an integer (a currency's decimals).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListedTable {
+    pub from: TableRef,
+    pub filter: Cond,
+    /// At least one; a repeat answers its row once.
+    pub ids: Vec<i64>,
+    /// An integer column read with each row, or `None` for none.
+    pub number: Option<Col>,
+}
+
+/// Of each table's listed ids, those whose rows pass the table's filter, in one `SELECT`: a
+/// `UNION ALL` branch per table, its ids bound as one array, so the statement grows with the
+/// tables, never with the ids (rendered by [`crate::render::listed`]). The caller lists one table
+/// per model at most.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub tenant: TenantId,
+    pub tables: Vec<ListedTable>,
+}
+
+impl Listed {
+    /// The most values its answer can hold: three per listed id (its table's number, the id, the
+    /// number column). Saturates, so it only ever errs on the large side.
+    #[must_use]
+    pub fn cells(&self) -> u64 {
+        self.tables.iter().fold(0u64, |sum, t| {
+            let ids = u64::try_from(t.ids.len()).unwrap_or(u64::MAX);
+            sum.saturating_add(ids.saturating_mul(3))
+        })
+    }
+}
+
+/// A row a [`Listed`] read answers: one listed id whose row passes its table's filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListedRow {
+    /// The table's position in [`Listed::tables`].
+    pub table: usize,
+    pub id: i64,
+    /// The table's [`ListedTable::number`] of the row; `None` without one, or when it is null.
+    pub number: Option<i64>,
+}

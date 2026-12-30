@@ -2,7 +2,7 @@
 //! is fitted to its currency's decimals in the writing statement (padded, zeros past them dropped,
 //! `422 ZN-H870` for a digit past them), a currency change re-fits the amounts naming it, a
 //! currency's decimals stay within 0 to 18 (`422 ZN-H872`) and never change through a record write
-//! (`409 ZN-H873`), and an action's money argument is fitted to the decimals its currency argument's
+//! (`409 ZN-H873`), and an action's money argument is fitted to the decimals the arguments' one
 //! readable statement reads. Through the record API (the demo fixture's `demo:price` in a
 //! `demo:unit`), an action's write set, an action's arguments and a stored compute's result (the
 //! examples' orders), as `zn_app`.
