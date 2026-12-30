@@ -43,6 +43,8 @@ pub(crate) struct Planner<'a> {
     pub target: &'a [Manifest],
     /// The indexes for declared paths installed; `None` plans none (`PlanInput::path_indexes`).
     pub path_indexes: Option<&'a BTreeSet<PathIndex>>,
+    /// The ones the release planned again recorded (`PlanInput::path_indexes_recorded`).
+    pub path_indexes_recorded: Option<&'a BTreeSet<PathIndex>>,
     /// `file` fields as handles (`PlanInput::older_files`).
     pub older_files: bool,
     /// The installed numbered fields hold their unique index (`PlanInput::numbered_held`).
@@ -71,6 +73,7 @@ pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
         taken_columns: HashMap::new(),
         target: input.target,
         path_indexes: input.path_indexes,
+        path_indexes_recorded: input.path_indexes_recorded,
         older_files: input.older_files,
         numbered_held: input.numbered_held,
         ids: input.ids,

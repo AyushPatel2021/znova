@@ -112,6 +112,7 @@ fn planned_ddl_runs_on_postgres() -> Result {
                 retired,
                 app_role: &role,
                 path_indexes: Some(&held),
+                path_indexes_recorded: None,
                 older_files: false,
                 numbered_held: true,
                 ids: zn_schema::Ids::Held,

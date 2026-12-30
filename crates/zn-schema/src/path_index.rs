@@ -111,15 +111,17 @@ impl Planner<'_> {
             };
             wanted.insert(key, why);
         }
+        // A release planned again changes exactly the indexes it recorded, whatever this planner
+        // would want today (`PlanInput::path_indexes_recorded`).
+        let recorded = self.path_indexes_recorded;
         for (key, why) in &wanted {
-            if !installed.contains(key) {
+            if !installed.contains(key) && recorded.is_none_or(|r| r.contains(key)) {
                 self.create_path_index(key, why);
             }
         }
         for key in installed {
-            if !wanted.contains_key(key)
-                && let Some(bounded) = self.still_declared(key)
-            {
+            let kept = recorded.map_or_else(|| wanted.contains_key(key), |r| r.contains(key));
+            if !kept && let Some(bounded) = self.still_declared(key) {
                 self.drop_path_index(key, bounded);
             }
         }

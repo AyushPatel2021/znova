@@ -12,7 +12,8 @@ data, in CI.
 and this one's (`--new-zn`, the repository the tool runs from): the seed through the old record API,
 the framework part of the seed and the held tenant, the snapshot, the new migrate, then the six checks
 (nothing lost, values kept, both releases serve, a second run changes nothing, the same schema as a
-fresh install, new framework tables seeded). Each failure names its check. It talks to Postgres through `psql` and `pg_dump` (the
+fresh install, new framework tables seeded). Before them, in a database of its own, an upgrade the release before
+could not finish is finished by this one (`stopped_run`). Each failure names its check. It talks to Postgres through `psql` and `pg_dump` (the
 catalogue and row reads, with a statement timeout) and to `zn serve` over HTTP on 127.0.0.1 only.
 Passwords, tokens, secret values and file contents are made here at run time, kept in the work folder
 (mode 0700), and never printed. Standard library only.
@@ -225,6 +226,9 @@ MODULE_UPGRADE: dict[str, str] = {
 # unique indexes, #573): {"table.column": reason}. Left out of check 2 only when the upgrade recorded a
 # zn_schema_release row, and the mark must then name the newest one; check 4 still compares them.
 RELEASE_RECORD: dict[str, str] = {
+    "zn_schema_release.phase": "a run that records a release first runs the contract of the one before "
+    "(`release_phase_problem`: expanded to contracted only)",
+    "zn_schema_release.steps": "a contracted release's steps are cleared, nothing runs them again",
     "zn_relaxed_mark.release_id": "a run that records a release marks it as the newest",
     "zn_relaxed_mark.marked_at": "when that run marked it",
 }
@@ -930,6 +934,8 @@ def value_problems(before: dict, after: dict, held: dict | None = None,
                         and new.get("release_id") != releases[-1]:
                     out.append(f"check 2 (values kept): {t} row {k} marks release {new.get('release_id')}, not "
                                f"the newest the upgrade recorded ({releases[-1]})")
+            if t == "zn_schema_release" and releases:
+                out.extend(release_phase_problem(k, row, new))
             if t == "zn_module":
                 module = str(row.get("module"))
                 row_moved = moved if upgraded and module in upgraded else set()
@@ -1127,12 +1133,13 @@ def retired_names(head: Path, old_tree: Path) -> set[tuple[str, str]]:
     for lock in sorted((head / "modules").glob("*/schema.lock.json")):
         data = json.loads(lock.read_text(encoding="utf-8"))
         module = json.loads((lock.parent / "dist/manifest.json").read_text(encoding="utf-8"))["module"]["name"]
-        for sid in data.get("retired_models", []):
+        # A retired model or field is `{"name", "id"}` in the lockfile: the id counts, a name can be taken again.
+        for sid in (r["id"] for r in data.get("retired_models", [])):
             if (module, sid) in by_stable:
                 out.add((by_stable[(module, sid)].replace(":", "_"), ""))
         for model_id, entry in data.get("models", {}).items():
             fields = {f["stable_id"]: f["name"] for f in old.get(model_id, {}).get("fields", [])}
-            for sid in entry.get("retired_fields", []):
+            for sid in (r["id"] for r in entry.get("retired_fields", [])):
                 if sid in fields:
                     out.add((model_id.replace(":", "_"), fields[sid]))
     return out
@@ -1219,6 +1226,70 @@ def wait_for_jobs(pg: Pg, tenant_ids: list[str], seconds: int = 90) -> None:
     raise Fail(f"seed: the fixture's schedule ran no job in every framework tenant within {seconds} s")
 
 
+# ── the stopped run (decisions 5 "RO2 gate", #985) ──
+
+def new_index(before: list[Path], after: list[Path]) -> str | None:
+    """The name of an index the modules in `after` declare and those in `before` do not: a field's own index
+    (`index: true`) on a model both have; None when there is none. A wrong name shows: the run the gate stops with
+    it would not fail."""
+    old = manifests(before)
+    for model_id, model in sorted(manifests(after).items()):
+        had = {f["name"] for f in old.get(model_id, {}).get("fields", []) if f.get("index")}
+        for f in model["fields"]:
+            if model_id in old and f.get("index") and f["name"] not in had:
+                return f"{model_id.replace(':', '_')}__{f['name']}__ix"
+    return None
+
+
+def stopped_run(old_zn: Path, new_zn: Path, stop: Pg, old_tree: Path, head: Path, seed: dict, work: Path,
+                port: int) -> list[str]:
+    """The release before's upgrade stops part way, and this release finishes it with the same modules: it runs the
+    steps the stopped run recorded, whatever its own planner would plan now. Then this release's own modules
+    contract it and move on. A table that holds the name of an index of the upgrade stops the run."""
+    label = "the stopped upgrade:"
+    dirs = [fixture(old_tree, head, v) for v in (1, 2)]
+    name = new_index(dirs[:1], dirs[1:])
+    if name is None:  # the release before's own fixture builds no index in version 2
+        dirs = [head / FIXTURE / str(v) for v in (1, 2)]
+        name = new_index(dirs[:1], dirs[1:])
+    if name is None:
+        return [f"{label} fixture version 2 declares no index that version 1 has not, so nothing can stop its run"]
+
+    def zn(binary: Path, modules: Path, version: Path) -> Zn:
+        return Zn(binary, stop, [modules, version], work, port)
+
+    def newest() -> str:
+        return stop.query("SELECT phase FROM zn_schema_release ORDER BY id DESC LIMIT 1")[0][0]
+
+    stop.script(old_tree / "dev/initdb/01-roles.sql")
+    old1 = zn(old_zn, old_tree / "modules", dirs[0])
+    old1.migrate("--contract", text=True)
+    t = next(t for t in seed["tenants"] if not t.get("held"))
+    old1.run("tenant", "create", t["name"], "--host", t["host"], "--admin", f"admin@{t['host']}", "--admin-name",
+             f"{t['name']} Admin", "--company-values", json.dumps(t["company_values"]))
+    stop.query(f"CREATE TABLE {quote(name)} (x int)")
+    r = zn(old_zn, old_tree / "modules", dirs[1]).run("migrate", check=False)
+    if r.returncode == 0 or newest() != "expanding":
+        return [f"{label} the release before was not stopped by a table named {name}: exit {r.returncode}, its newest "
+                f"release is {newest()}, not expanding"]
+    log(f"  stopped at {name}: {(r.stderr.strip().splitlines() or ['no message'])[-1][:300]}")
+    stop.query(f"DROP TABLE {quote(name)}")
+    stop.script(head / "dev/initdb/01-roles.sql")
+    out = []
+    try:
+        zn(new_zn, old_tree / "modules", dirs[1]).migrate()
+        if newest() != "expanded":
+            out.append(f"{label} this release left it {newest()}, not expanded")
+        if name not in indexes(stop):
+            out.append(f"{label} this release did not build {name}")
+        zn(new_zn, head / "modules", head / FIXTURE / "2").migrate("--contract")
+        if newest() != "contracted":
+            out.append(f"{label} the newest release is {newest()} after a run with --contract")
+    except Fail as e:
+        out.append(f"{label} this release does not finish it: {e}")
+    return out
+
+
 def gate(args: argparse.Namespace) -> int:
     head = ROOT
     old_tree = Path(args.old_tree).resolve()
@@ -1239,7 +1310,8 @@ def gate(args: argparse.Namespace) -> int:
     server_pg = Pg(args.pg_host, args.pg_port, args.pg_user, "postgres", args.pg_container)
     up = admin_pg(server_pg, args.db_prefix + "_up")
     fresh = admin_pg(server_pg, args.db_prefix + "_fresh")
-    for db in (up, fresh):
+    stop = admin_pg(server_pg, args.db_prefix + "_stop")
+    for db in (up, fresh, stop):
         server_pg.query(f"DROP DATABASE IF EXISTS {db.dbname} WITH (FORCE)")
         server_pg.query(f"CREATE DATABASE {db.dbname}")
 
@@ -1276,11 +1348,18 @@ def gate(args: argparse.Namespace) -> int:
     state = State(work)
     failures: list[str] = []
 
-    phase("the release before: roles, migrate, tenants")
+    phase("the release before: roles and the key")
     up.script(old_tree / "dev/initdb/01-roles.sql")
     key = work / "master.key"
     if not key.exists():
         old1.run("secret", "keygen", str(key))
+
+    phase("the release before's upgrade stopped part way, finished by this release")
+    failures += stopped_run(old_zn, new_zn, stop, old_tree, head, seed, work, port)
+    for f in failures:
+        log("FAIL " + f)  # now too: a later step may stop the gate before its list
+
+    phase("the release before: migrate, tenants")
     old1.migrate("--contract", text=True)
     seed_tenants(old1, seed, state, old_models, Shipped(old_dirs))
     held_key = next(t["key"] for t in seed["tenants"] if t.get("held"))
@@ -1302,7 +1381,8 @@ def gate(args: argparse.Namespace) -> int:
         wait_for_jobs(up, [tid[k] for k in framework_keys])
 
     phase("the release before: fixture version 2 holds the held tenant, then its release")
-    out = old2.migrate("--contract", text=True)
+    # No `--contract`: its contract waits for this release's binary, which must run the steps as recorded (#985).
+    out = old2.migrate(text=True)
     if [int(tid[held_key])] != out["held"]:
         raise Fail(f"seed: fixture version 2 held {out['held']}, not only the held tenant {tid[held_key]}")
     old2.run("tenant", "release", seed_host(seed, held_key), "--reason", "upgrade gate: released before the upgrade")
@@ -1310,9 +1390,9 @@ def gate(args: argparse.Namespace) -> int:
     phase("rows and the snapshot before the upgrade")
     before = snapshot(up)
     framework = framework_tables({t: {"columns": v["columns"]} for t, v in before.items()}, manifests([head / "modules", head / FIXTURE / "2"]))
-    failures += rows_problems(before, framework, [tid[k] for k in framework_keys], tid[held_key])
-    if failures:
-        raise Fail("\n".join(failures))
+    problems = rows_problems(before, framework, [tid[k] for k in framework_keys], tid[held_key])
+    if problems:
+        raise Fail("\n".join(problems))
 
     phase("the upgrade: the head's roles and migrate (expand only)")
     up.script(head / "dev/initdb/01-roles.sql")
@@ -1534,6 +1614,18 @@ def recorded_releases(before: dict, after: dict) -> list:
     """The ids of the zn_schema_release rows the upgrade recorded, in order."""
     old = set(before.get("zn_schema_release", {"rows": {}})["rows"])
     return sorted(r.get("id") for k, r in after.get("zn_schema_release", {"rows": {}})["rows"].items() if k not in old)
+
+
+def release_phase_problem(key: str, before: dict, after: dict) -> list[str]:
+    """Check 2 on a release the upgrade found: it stays as it was, or goes from expanded to contracted with its
+    steps cleared."""
+    was, now = before.get("phase"), after.get("phase")
+    kept = was == now and before.get("steps") == after.get("steps")
+    if kept or (was == "expanded" and now == "contracted" and after.get("steps") is None):
+        return []
+    steps = "cleared" if after.get("steps") is None else "set"
+    return [f"check 2 (values kept): zn_schema_release row {key} went from {was} to {now} with its steps {steps}; "
+            "only expanded to contracted with the steps cleared is allowed"]
 
 
 def moved_modules(before: dict, after: dict) -> dict[str, set[str]]:
@@ -1907,6 +1999,44 @@ def self_test() -> None:
     assert release_rows(kept, kept) == (["check 2: the upgrade recorded no release"], []), "kept from the release before"
     assert release_rows(before_r, before_r)[1], "the newest, release 1, has no numbered indexes"
     assert release_rows({}, {})[1], "no release at all"
+    # The release before's row: contracted with its steps cleared once a newer release is recorded, else kept.
+    pr = {"columns": ["id", "phase", "steps"], "pk": ["id"]}
+    waits, done = {"id": 1, "phase": "expanded", "steps": {"v": 1}}, {"id": 1, "phase": "contracted", "steps": None}
+    pb = {"zn_schema_release": {**pr, "rows": {"[1]": waits}}}
+
+    def moved_to(row: dict, *more: int) -> list[str]:
+        return value_problems(pb, {"zn_schema_release": {**pr, "rows": {"[1]": row, **{f"[{n}]": {"id": n} for n in more}}}})
+
+    assert moved_to(done, 2) == [] and moved_to(waits, 2) == [] and moved_to(waits) == []
+    assert any("column phase changed" in p for p in moved_to(done)), "no release recorded, no contract"
+    for wrong_row in ({**done, "steps": {"v": 1}}, {**waits, "steps": {"v": 2}}, {**waits, "steps": None},
+                      {**waits, "phase": "expanding"}):
+        assert any("only expanded to contracted" in p for p in moved_to(wrong_row, 2)), wrong_row
+    # The table that stops the release before's run: a new index of a model both versions have.
+    with tempfile.TemporaryDirectory() as tmp:
+        for side, models_of in (("1", {"m:a": {"x": True, "y": False}}),
+                                ("2", {"m:a": {"x": True, "y": True}, "m:0": {"z": True}})):
+            (Path(tmp) / side / "m" / "dist").mkdir(parents=True)
+            (Path(tmp) / side / "m" / "dist" / "manifest.json").write_text(json.dumps({"models": [
+                {"id": m, "stable_id": 1, "fields": [{"name": n, "stable_id": 1, "index": i} for n, i in fields.items()]}
+                for m, fields in models_of.items()]}), encoding="utf-8")
+        one, two = [Path(tmp) / "1"], [Path(tmp) / "2"]
+        assert new_index(one, two) == "m_a__y__ix" and new_index(two, two) is None and new_index(two, one) is None
+    own = [ROOT / FIXTURE / str(v) for v in (1, 2)]
+    assert new_index(own[:1], own[1:]) and new_index(own[1:], own[:1]), "version 2 builds an index and drops one"
+    # Retired models and fields are `{name, id}` in the lockfile and come out as the release before names them.
+    with tempfile.TemporaryDirectory() as tmp:
+        head_m, old_m_dir = Path(tmp) / "head/modules/m", Path(tmp) / "old/modules/m"
+        for d in (head_m, old_m_dir):
+            (d / "dist").mkdir(parents=True)
+        (head_m / "dist/manifest.json").write_text('{"module": {"name": "m"}, "models": []}', encoding="utf-8")
+        (head_m / "schema.lock.json").write_text(json.dumps({
+            "models": {"m:a": {"id": 1, "fields": {"x": 1}, "retired_fields": [{"name": "late", "id": 2}, {"name": "never", "id": 9}]}},
+            "retired_models": [{"name": "m:gone", "id": 3}, {"name": "m:unknown", "id": 8}]}), encoding="utf-8")
+        (old_m_dir / "dist/manifest.json").write_text(json.dumps({"module": {"name": "m"}, "models": [
+            {"id": "m:a", "stable_id": 1, "fields": [{"name": "x", "stable_id": 1}, {"name": "old", "stable_id": 2}]},
+            {"id": "m:gone", "stable_id": 3, "fields": []}]}), encoding="utf-8")
+        assert retired_names(Path(tmp) / "head", Path(tmp) / "old") == {("m_a", "old"), ("m_gone", "")}
     # A manifest rewritten with other spacing or key order is no upgrade.
     with tempfile.TemporaryDirectory() as tmp:
         for side, text in (("a", '{"module": {"name": "m", "version": "1.0.0"}, "x": 1}'),

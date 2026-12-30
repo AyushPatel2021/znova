@@ -237,6 +237,10 @@ since base 0.6.5 and the sales example 0.2.7. What reads back, and the types (#9
 `ZN-M052` instead of reading `undefined`, a record or a shipped key given as a value is refused, `.set()` writes a
 `ref_many`, computes are held to their column's range, and a module that declares its `language` builds; base 0.6.6, the
 sales example 0.2.8.
+A release runs the steps it recorded (#985; decisions 5 "The install executor", *The recorded steps*): `zn_schema_release.steps`
+(`install-0013-steps`, `zn_install::steps`) holds its plan's steps, so a later planner no longer strands a pending contract
+or a stopped upgrade; `zn plan` shows the pending contract, and the upgrade gate finishes a stopped run of the release
+before and runs the contract it left. #982, #987 and #906 build on it; an older `zn` planning on a newer database is #986.
 The server's outbound client (EG1, #943; decisions 7.2 "Shared bounds"): the start builds one `zn_egress::Egress`
 from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; out of range `ZN-H430` with `ZN-G819`,
 root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).

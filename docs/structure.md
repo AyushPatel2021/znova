@@ -491,7 +491,9 @@ znova/
                                   nothing) (dev-dependency only)
     zn-install/                 ● module install/upgrade executor: modules from `ZN_MODULE_PATH`, bundle
                                   checks (SHA-256, trial load, exports), the schema plan applied once per
-                                  database (`zn_schema_release`, `zn_flag`), per tenant role records,
+                                  database (`zn_schema_release`, `zn_flag`), its steps recorded with
+                                  the release and run from there (`steps.rs`, `install-0013-steps`,
+                                  `tests/steps.rs`), per tenant role records,
                                   shipped data (`src/shipped/`: read, check, load, store, value; the
                                   `zn_module_data` table), recomputes and `zn_module` records; each of
                                   these transactions retried after a lost deadlock (`retrying.rs`); a
@@ -989,7 +991,10 @@ zn check [dir...] [--json]                      engine checks plus the bundle lo
                                                 every finding with code, file, line, fix
 zn test [dir] [--json]                          model, lib and logic tests in QuickJS against the
                                                 built bundle
-zn plan [--json]                                schema plan of ZN_MODULE_PATH, risk levels, SHA-256
+zn plan [--json]                                schema plan of ZN_MODULE_PATH, risk levels, SHA-256,
+                                                and the contract a release still waits for
+                                                (pending_contract in --json); no plan while an
+                                                install migration is pending (unknown in --json)
 zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
            [--all-tenants] [--compute-ms N]     the production runner (a Job before the
            [--page-budget-ms N] [--lock-wait-ms N]
@@ -2476,24 +2481,27 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   the old binary and checks: nothing lost (`ROW_DROPS`), values kept (`VALUE_CHANGES`; `UPGRADE_RUN`, the sync key,
   may move on any release; a module whose manifest changed may move `MODULE_UPGRADE`'s columns, the audit head only
   of a tenant that moved a module and by exactly its new `module.install` records, one per tenant not held; a release
-  recorded with no module upgrade may move the relax mark to it, `RELEASE_RECORD`; the recorded releases are logged and
+  recorded with no module upgrade may move the relax mark to it and contract the release before, its steps cleared,
+  `RELEASE_RECORD`; the recorded releases are logged and
   the newest must have `numbered_indexes` true), both releases serve (the held
   tenant answers 503 `ZN-H426`), a second run and an `--all-tenants` run change nothing (`RUN_BOOKKEEPING`), and the
-  schema equals a fresh install's. The log also names each path index the upgrade's expand built (`__px`, or a cut
+  schema equals a fresh install's. Two paths prove that a planner change strands no release (#985): the old binary leaves
+  the contract of its last release to this one, and in a third database a stopped old run is finished by this one
+  (`stopped_run`). The log also names each path index the upgrade's expand built (`__px`, or a cut
   name) with the rows its table held before. Every framework table must hold rows before the upgrade (`UNSEEDED`
   lists the ones no path of the old release can write), and check 6 holds a framework table the head adds to the
   same rule in its own pull request: the head writes the seed entries the old release could not (`deferred_part`)
   and each new table must then hold rows in both framework tenants or be in `UNSEEDED` (read after the held tenant's
   fix); an `UNSEEDED` table the seed now fills is logged so its entry goes in the next change, whose rows check then
   fails the entry as stale. Its `--self-test` (the `repo` job) proves each check fails on a changed value, a lost
-  row, a changed hold, a touched held tenant, a module upgrade's bookkeeping outside an upgraded module or tenant,
+  row, a changed hold, a touched held tenant, a release that moved otherwise than expanded to contracted, a module upgrade's bookkeeping outside an upgraded module or tenant,
   without its one record per tenant or with an audit head that moved past its records, a manifest that only changed
   its spacing, a second run that did work, a schema difference and a new framework table without rows; `seed-check`
   (same job) fails a seed naming a model or field the head lacks and a compiled-in file outside the cache inputs.
   `check_repo.py` fails a Rust file outside `PATHS` that builds framework migration steps. Run it locally with two
   binaries and a checkout of the release before: `python3 tools/upgrade_gate.py gate --old-zn <bin> --new-zn <bin>
   --old-tree <dir> --work <dir> --pg-container znova-dev-postgres-1 --db-prefix zn_t_<name>` (drops and creates
-  `<prefix>_up` and `<prefix>_fresh`). It is a required check of `main` (owner, 2026-12-29).
+  `<prefix>_up`, `<prefix>_fresh` and `<prefix>_stop`). It is a required check of `main` (owner, 2026-12-29).
 - `.githooks/pre-push` (routine RO6: pushing before clippy finished turned CI red twice): `cargo clippy
   --all-targets -- -D warnings` over the members the pushed commits change since they left `origin/main` (a
   file outside `crates/`, such as `docs/error-codes.md` or a spec example's `dist/`, counts for every member

@@ -105,6 +105,7 @@ pub fn run_with(
         retired,
         app_role: &app_role(),
         path_indexes,
+        path_indexes_recorded: None,
         older_files: false,
         numbered_held: true,
         ids: zn_schema::Ids::Held,

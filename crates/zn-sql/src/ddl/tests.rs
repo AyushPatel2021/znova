@@ -56,6 +56,11 @@ fn literals_are_checked() {
     assert_eq!(text("x").as_str(), "x");
     assert!(Json::new(&json!({"a": ["\u{0}"]})).is_none());
     assert!(Json::new(&json!({"a\u{0}": 1})).is_none());
+    // Read back from its text, it stays that text; a text `new` refuses is refused.
+    let from = |s: &str| Json::from_text(s).map(|j| j.text().as_str().to_owned());
+    assert_eq!(from("{\"a\":1.10}").as_deref(), Some("{\"a\":1.10}"));
+    assert_eq!(from("{\"a\":\"\\u0000\"}"), None);
+    assert_eq!(from("{\"a\":"), None);
     assert_eq!(
         Json::new(&json!({"a": [1, true, null, "s"]}))
             .expect("valid")
