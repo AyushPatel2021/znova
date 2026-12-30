@@ -8,14 +8,14 @@ use zn_engine::check::{Finding, Severity};
 use zn_engine::manifest::{Constraint, Manifest};
 use zn_engine::physical::{Catalog, FieldKey, LINK_TARGET, ModelKey, ObjectKind, object_name};
 use zn_sql::Ident;
-use zn_sql::ddl::{AppRole, CommentOn, CreateTable, DdlOp, PrimaryKey, TENANT_COLUMN};
+use zn_sql::ddl::{AppRole, CommentOn, CreateTable, DdlOp, Generated, PrimaryKey, TENANT_COLUMN};
 
 use crate::code;
 use crate::column::{Storage, storage, system_columns};
 use crate::inventory::{Inventory, ModelEntry};
 use crate::plan::{
-    CatalogChange, LOCK_TIMEOUT_MS, PathIndex, Plan, PlanError, PlanInput, Retired, Risk, Stage,
-    Step,
+    CatalogChange, Ids, LOCK_TIMEOUT_MS, PathIndex, Plan, PlanError, PlanInput, Retired, Risk,
+    Stage, Step,
 };
 
 pub(crate) struct Planner<'a> {
@@ -47,6 +47,8 @@ pub(crate) struct Planner<'a> {
     pub older_files: bool,
     /// The installed numbered fields hold their unique index (`PlanInput::numbered_held`).
     pub numbered_held: bool,
+    /// How id columns are made (`PlanInput::ids`).
+    pub ids: Ids,
 }
 
 pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
@@ -71,6 +73,7 @@ pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
         path_indexes: input.path_indexes,
         older_files: input.older_files,
         numbered_held: input.numbered_held,
+        ids: input.ids,
     };
     planner
         .findings
@@ -86,6 +89,7 @@ pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
     planner.constraints();
     planner.path_indexes();
     planner.sequences();
+    planner.ids_always();
     planner.finish()
 }
 
@@ -244,7 +248,7 @@ impl Planner<'_> {
         let Some((pk, seq)) = self.take_model_table(&table, &what, entry.module, &pointer) else {
             return;
         };
-        let columns = match system_columns(seq) {
+        let columns = match system_columns(seq, self.ids.generated()) {
             Ok(columns) => columns,
             Err(message) => return self.invalid_name(message, entry.module, &pointer),
         };
@@ -368,5 +372,57 @@ impl Planner<'_> {
             subject,
             "help text",
         );
+    }
+}
+
+// ── ids generated always | docs/decisions.md 5 "Ids generated always" (#754) ──
+
+impl Ids {
+    /// How a table this plan creates makes its id.
+    pub(crate) fn generated(self) -> Generated {
+        match self {
+            Self::Older => Generated::ByDefault,
+            Self::Adopt | Self::Held => Generated::Always,
+        }
+    }
+}
+
+impl Planner<'_> {
+    /// Under [`Ids::Adopt`], one [`DdlOp::IdentityAlways`] step per installed model (in stable key
+    /// order): its table's id made generated always, bounded at 2^53-1. Metadata only, R0,
+    /// idempotent. Every installed model but one an earlier release retired: also one whose file is
+    /// disabled (kept as installed, so once enabled again it writes rows under a release that says
+    /// its ids are always) and one this plan retires (harmless, its table stays). A model retired
+    /// before and link tables get none: nothing writes a row there (a link table has no id).
+    fn ids_always(&mut self) {
+        if self.ids != Ids::Adopt {
+            return;
+        }
+        let installed: Vec<(Ident, String)> = self
+            .old
+            .models
+            .iter()
+            .filter(|(key, _)| !self.retired.models.contains(*key))
+            .filter_map(|(key, entry)| {
+                let table = self.tables.get(key)?;
+                Some((table.clone(), entry.model.id.clone()))
+            })
+            .collect();
+        let Some(id) = self.ident(Ident::new("id"), "", "", "id column") else {
+            return;
+        };
+        for (table, subject) in installed {
+            let op = DdlOp::IdentityAlways {
+                table: table.clone(),
+                column: id.clone(),
+            };
+            self.step(
+                Stage::IdsAlways,
+                &table,
+                op,
+                &subject,
+                "id generated always",
+            );
+        }
     }
 }

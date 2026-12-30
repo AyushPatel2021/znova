@@ -366,6 +366,7 @@ async fn schema_releases_and_flags_are_owner_only_records() -> Result {
         ops: [
             control::release_tables()?,
             control::migrator::release_numbered_column()?,
+            control::migrator::release_ids_column()?,
         ]
         .concat(),
     })
@@ -519,6 +520,7 @@ async fn every_relation_of_the_isolation_list_is_found_out() -> Result {
     // Every control relation zn-sql creates, as the server's lists create them.
     let mut ops = control::release_tables()?;
     ops.extend(control::migrator::release_numbered_column()?);
+    ops.extend(control::migrator::release_ids_column()?);
     ops.push(control::sync_table()?);
     ops.extend(control::changes::tenant_changes(&owner_role)?);
     ops.extend(zn_sql::secret::tables(&app_role, &owner_role)?);
@@ -1325,6 +1327,7 @@ async fn a_release_marked_without_its_numbered_indexes_is_marked_once_and_again_
         ops: [
             control::release_tables()?,
             control::migrator::release_numbered_column()?,
+            control::migrator::release_ids_column()?,
         ]
         .concat(),
     })

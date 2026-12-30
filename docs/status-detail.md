@@ -167,7 +167,8 @@ a finished item moves to `docs/status-history.md`.
 14. **D3: external calls in a business flow** (decided; decisions 2.3 "External calls in a business flow" and 4
     "Call definitions"; codes `ZN-G870`-`G879`, `ZN-E310`-`E319` (`E310`-`E314` assigned by the contract),
     `ZN-M140`-`M144` (`M140` assigned), `ZN-J722`-`J729` (`J722`-`J725` assigned)). Build order:
-    (1) the contract, PR #14; (2) one `Egress` in the server from `ZN_EGRESS_*` settings, with the shares wired;
+    (1) the contract, PR #14; (2) one `Egress` in the server from `ZN_EGRESS_*` settings, with the shares wired
+    (built in #943: `AppState::egress`, `crates/zn-server/src/config/egress.rs`);
     (3) gates G1 (egress refuses a call inside an open transaction; jobs join a `zn_obs` scope first) and G3 (the
     check_repo allowlist of crates and files that may use `zn_egress`, which must list zn-secret's `attach.rs`
     and zn-server's `metrics.rs`); (4) the `zn.call` and `zn.call_as` kinds
@@ -2019,6 +2020,11 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    suspended tenants keep it (next firing, `missed`); four paths still leave rows overdue: a tenant at
    its share is never ticked; a failed tick; a cron with no next firing, or a schedule the worker does
    not know; more than `scan` rows due at once.
+   Ids generated always (#754, decisions 7.1 "Record ids are the framework's" and 5 "Ids generated always"):
+   PR A made every identity column `GENERATED ALWAYS` bounded at 2^53-1, the framework tables by
+   `sql-0021-ids-always` and every installed model table by the next plan (the release column `ids_always`, `install-0010-ids`), all
+   but `zn_job` and `zn_cascade` (proofs: zn-sql, zn-install and zn-server `tests/ids.rs`); PR B
+   (`sql-0022-ids-always-jobs`) flips those two once PR A is the release before.
 
 ## Background 11: Data is never capped (rule 18)
 

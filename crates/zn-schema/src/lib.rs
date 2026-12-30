@@ -24,7 +24,7 @@ mod retire;
 pub use record::installed_after;
 
 pub use plan::{
-    CatalogChange, DESC_MARK, LOCK_TIMEOUT_MS, PathColumn, PathIndex, Phase, Plan, PlanError,
+    CatalogChange, DESC_MARK, Ids, LOCK_TIMEOUT_MS, PathColumn, PathIndex, Phase, Plan, PlanError,
     PlanInput, Retired, Risk, Stage, Step,
 };
 

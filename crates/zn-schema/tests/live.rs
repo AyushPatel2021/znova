@@ -114,6 +114,7 @@ fn planned_ddl_runs_on_postgres() -> Result {
                 path_indexes: Some(&held),
                 older_files: false,
                 numbered_held: true,
+                ids: zn_schema::Ids::Held,
             })
             .map_err(|e| e.to_string())
         };

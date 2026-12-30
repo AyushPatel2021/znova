@@ -286,7 +286,8 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_dependency_exceptions(files, cwd) + check_test_stdout(files, cwd)
                 + check_note_dates(files, cwd, staged, base) + check_schema_copies(files, cwd)
                 + check_status_review(files, cwd, staged, base) + check_dist_versions(files, cwd, staged, base)
-                + check_migration_ids(files, cwd) + check_test_output(files, cwd))
+                + check_migration_ids(files, cwd) + check_test_output(files, cwd)
+                + check_overriding(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -613,6 +614,7 @@ def self_test() -> None:
     dist_versions_self_test()
     migration_ids_self_test()
     test_output_self_test()
+    overriding_self_test()
     print("check_repo self-test passed")
 
 
@@ -6453,6 +6455,114 @@ def test_output_self_test() -> None:
         # The default list names this repository's files: another tree (these fixtures) has none of them stale.
         INDEX_TEXT.pop(root, None)
         assert check_test_output(git("ls-files", cwd=root).splitlines(), root) == []
+
+# ── ids generated always | docs/decisions.md 7.1 "Record ids are the framework's" (#754) ──
+
+# Every id column is generated always, so outside test code (a member's tests/, benches/ and examples/, an inline
+# `#[cfg(test)] mod`, or a file of one) no Rust string literal of a member's src/ (plain, raw, byte or C, a line
+# continuation read as a space, any case) writes an id past it: `OVERRIDING SYSTEM VALUE` only in the files of
+# OVERRIDING_ALLOWED, each with its reason, and `OVERRIDING USER VALUE` (which silently drops the id given) and
+# `COPY ... FROM` (which ignores ALWAYS) nowhere. An entry whose file is gone or holds no such literal is stale.
+OVERRIDING_SYSTEM = re.compile(r"\bOVERRIDING\s+SYSTEM\s+VALUE\b", re.I)
+OVERRIDING_NEVER = re.compile(r"\bOVERRIDING\s+USER\s+VALUE\b|\bCOPY\b[^;]*?\bFROM\s+(?:STDIN\b|PROGRAM\b|')", re.I | re.S)
+OVERRIDING_ALLOWED = {
+    "crates/zn-sql/src/cascade/start.rs": "a delete job's start draws the job's and its queue row's ids from their "
+                                          "tables' own counters first (each row points at the other), then inserts them",
+    "crates/zn-sql/src/cascade/job.rs": "a lost delete job is queued again with a queue id drawn from zn_job's own "
+                                        "counter",
+}
+OVERRIDING = "writes an id past a column generated always (docs/decisions.md 7.1 \"Record ids are the framework's\")"
+
+
+def check_overriding(files: list[str], cwd: Path, allowed: dict[str, str] | None = None) -> list[str]:
+    if allowed is None:
+        allowed, listed = OVERRIDING_ALLOWED, "tools/check_repo.py" in files
+    else:
+        listed = True
+    errors, used = [], set()
+    for f, (text, test_lines) in sorted(rust_non_test(files, cwd, "src").items()):
+        for start, _, kind, body in rust_tokens(text):
+            if kind != "string" or body is None:
+                continue
+            line = text.count("\n", 0, start) + 1
+            if line in test_lines:
+                continue
+            sql = " ".join(re.sub(r"\\\n\s*", " ", body).replace("\\n", " ").split())
+            for m in OVERRIDING_NEVER.finditer(sql):
+                errors.append(f"{f}:{line}: {' '.join(m.group(0).split()[:3])} {OVERRIDING}: never outside tests")
+            if OVERRIDING_SYSTEM.search(sql):
+                used.add(f)
+                if f not in allowed:
+                    errors.append(f"{f}:{line}: OVERRIDING SYSTEM VALUE {OVERRIDING}: only a file of "
+                                  "tools/check_repo.py OVERRIDING_ALLOWED, with its reason")
+    for f in sorted(allowed):
+        if not allowed[f].strip():
+            errors.append(f"OVERRIDING_ALLOWED: {f} has no reason")
+        elif listed and f not in used:
+            errors.append(f"OVERRIDING_ALLOWED: {f} is stale (gone, or no OVERRIDING SYSTEM VALUE outside tests); "
+                          "drop the entry")
+    return errors
+
+
+def overriding_self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        tree = {
+            "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n',
+            "crates/zn-a/Cargo.toml": '[package]\nname = "zn-a"\n',
+            "crates/zn-a/src/lib.rs": 'const OK: &str = "INSERT INTO t (a) VALUES ($1)";\n'
+                                      '// INSERT INTO t OVERRIDING SYSTEM VALUE in a comment\n'
+                                      'const COPY_TEXT: &str = "copy from the left pane";\n'
+                                      '#[cfg(test)]\nmod t;\n#[cfg(test)]\nmod tests {\n'
+                                      '    const F: &str = "INSERT INTO t OVERRIDING SYSTEM VALUE VALUES (1)";\n}\n',
+            "crates/zn-a/src/t.rs": 'const F: &str = "COPY t FROM STDIN";\n',
+            "crates/zn-a/src/start.rs": 'const S: &str = "INSERT INTO t (id) OVERRIDING SYSTEM VALUE VALUES ($1)";\n',
+            "crates/zn-a/tests/a.rs": 'const F: &str = "INSERT INTO t OVERRIDING SYSTEM VALUE VALUES (1)";\n',
+            "crates/zn-a/benches/b.rs": 'const F: &str = "COPY t FROM STDIN";\n',
+        }
+        allowed = {"crates/zn-a/src/start.rs": "draws its ids from the table's counter"}
+
+        def found(changes: dict[str, str], allow: dict[str, str] | None = None) -> list[str]:
+            for path, text in {**tree, **changes}.items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(text)
+            git("add", "-A", cwd=root)
+            INDEX_TEXT.pop(root, None)
+            return check_overriding(git("ls-files", cwd=root).splitlines(), root, allowed if allow is None else allow)
+
+        assert found({}) == [], found({})
+        cases = {
+            # Any case, split over a line continuation, in a raw string.
+            'const S: &str = "insert into t overriding \\\n    system value values (1)";\n': "OVERRIDING SYSTEM VALUE",
+            'const S: &str = r#"MERGE INTO t USING s ON true WHEN NOT MATCHED THEN INSERT (id) '
+            'OVERRIDING SYSTEM VALUE VALUES (1)"#;\n': "OVERRIDING SYSTEM VALUE",
+            'const S: &str = "INSERT INTO t (id) OVERRIDING USER VALUE VALUES (1)";\n': "OVERRIDING USER VALUE",
+            'const S: &str = "COPY t (id) FROM STDIN";\n': "COPY t (id)",
+            "const S: &str = \"copy t from '/x.csv'\";\n": "copy t from",
+            'const S: &str = "COPY t FROM PROGRAM \'cat\'";\n': "COPY t FROM",
+        }
+        for text, said in cases.items():
+            got = found({"crates/zn-a/src/w.rs": text})
+            assert len(got) == 1 and got[0].startswith("crates/zn-a/src/w.rs:1: ") and said in got[0], (text, got)
+        (root / "crates/zn-a/src/w.rs").unlink()
+        # An allowed file may say OVERRIDING SYSTEM VALUE, never the others.
+        never = 'const S: &str = "INSERT INTO t OVERRIDING USER VALUE VALUES (1)";\n'
+        got = found({"crates/zn-a/src/start.rs": tree["crates/zn-a/src/start.rs"] + never})
+        assert len(got) == 1 and "start.rs:2: " in got[0] and "OVERRIDING USER VALUE" in got[0], got
+        # An entry needs its reason, and is stale once its file says it no more (or is gone).
+        assert found({}, {**allowed, "crates/zn-a/src/start.rs": " "}) == [
+            "OVERRIDING_ALLOWED: crates/zn-a/src/start.rs has no reason"], found({}, {"crates/zn-a/src/start.rs": " "})
+        got = found({"crates/zn-a/src/start.rs": "fn x() {}\n"}, {**allowed, "crates/zn-a/src/gone.rs": "r"})
+        assert got == ["OVERRIDING_ALLOWED: crates/zn-a/src/gone.rs is stale (gone, or no OVERRIDING SYSTEM VALUE "
+                       "outside tests); drop the entry",
+                       "OVERRIDING_ALLOWED: crates/zn-a/src/start.rs is stale (gone, or no OVERRIDING SYSTEM VALUE "
+                       "outside tests); drop the entry"], got
+        # The default list names this repository's files: another tree (these fixtures) has none of them stale.
+        INDEX_TEXT.pop(root, None)
+        got = check_overriding(git("ls-files", cwd=root).splitlines(), root)
+        assert got == [], got
+
 
 if __name__ == "__main__":
     sys.exit(main())

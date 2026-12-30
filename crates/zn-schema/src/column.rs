@@ -5,7 +5,8 @@ use zn_engine::manifest::{Field, FieldKind};
 use zn_engine::physical::SYSTEM_COLUMNS;
 use zn_sql::Ident;
 use zn_sql::ddl::{
-    Column, ColumnType, Decimal, DefaultExpr, Identity, Json, Literal, SqlText, TableColumn,
+    Column, ColumnType, Decimal, DefaultExpr, Generated, Identity, Json, Literal, SqlText,
+    TableColumn,
 };
 
 mod calendar;
@@ -176,7 +177,10 @@ fn decimal(value: &Value) -> Result<Decimal, String> {
 /// # Errors
 /// A system column without a definition here, or an invalid name: both are framework bugs, which a
 /// test rules out.
-pub(crate) fn system_columns(sequence: Ident) -> Result<Vec<TableColumn>, String> {
+pub(crate) fn system_columns(
+    sequence: Ident,
+    generated: Generated,
+) -> Result<Vec<TableColumn>, String> {
     let mut sequence = Some(sequence);
     SYSTEM_COLUMNS
         .iter()
@@ -196,6 +200,7 @@ pub(crate) fn system_columns(sequence: Ident) -> Result<Vec<TableColumn>, String
                     column: ident.clone(),
                     sequence: sequence.take().ok_or("system column id appears twice")?,
                     start: 1,
+                    generated,
                 }),
                 "version" => plain(
                     ColumnType::Bigint,

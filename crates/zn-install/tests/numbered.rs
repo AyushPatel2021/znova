@@ -58,7 +58,7 @@ async fn tenants(t: &zn_testkit::TestDb, n: u32) -> Result {
     Admin::connect(t.owner_url())
         .await?
         .script(&format!(
-            "INSERT INTO zn_tenant (id, name) SELECT i, 't' || i FROM generate_series(1, {n}) AS i \
+            "INSERT INTO zn_tenant (id, name) OVERRIDING SYSTEM VALUE SELECT i, 't' || i FROM generate_series(1, {n}) AS i \
              ON CONFLICT (id) DO NOTHING; \
              SELECT setval(pg_get_serial_sequence('zn_tenant', 'id'), \
              (SELECT max(id) FROM zn_tenant)); \
@@ -357,6 +357,7 @@ async fn a_release_an_older_framework_left_expanding_is_finished_without_them() 
         path_indexes: Some(&state.held_path_indexes()?),
         older_files: false,
         numbered_held: true,
+        ids: zn_schema::Ids::Held,
     })?;
     let recorded = state.next(&target, &retired, &older.catalog);
     let sha = zn_install::plan_sha256(&older);

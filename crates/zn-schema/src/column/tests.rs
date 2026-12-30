@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 use zn_engine::manifest::{Field, FieldKind};
 use zn_engine::physical::SYSTEM_COLUMNS;
 use zn_sql::Ident;
-use zn_sql::ddl::{ColumnType, DefaultExpr, Literal, TableColumn};
+use zn_sql::ddl::{ColumnType, DefaultExpr, Generated, Literal, TableColumn};
 
 use super::{Storage, decimal_range, default_literal, storage, system_columns};
 
@@ -251,7 +251,8 @@ fn invalid_defaults_say_why() {
 #[test]
 fn system_columns_follow_the_contract() {
     let sequence = Ident::new("crm_tag__id__seq").expect("valid");
-    let columns = system_columns(sequence.clone()).expect("every system column is defined");
+    let columns = system_columns(sequence.clone(), Generated::Always)
+        .expect("every system column is defined");
     let names: Vec<&str> = columns
         .iter()
         .map(|c| match c {
@@ -264,6 +265,13 @@ fn system_columns_follow_the_contract() {
         panic!("id is the identity column");
     };
     assert_eq!((&id.sequence, id.start), (&sequence, 1));
+    assert_eq!(id.generated, Generated::Always, "as asked (#754)");
+    let older = system_columns(sequence.clone(), Generated::ByDefault)
+        .expect("every system column is defined");
+    assert!(
+        matches!(&older[1], TableColumn::Identity(i) if i.generated == Generated::ByDefault),
+        "an older plan's table, as asked"
+    );
     let plain = |i: usize| match &columns[i] {
         TableColumn::Plain(column) => column.clone(),
         TableColumn::Identity(_) => panic!("column {i} is plain"),
@@ -284,7 +292,7 @@ fn the_sort_nullability_of_system_columns_is_what_the_table_declares() {
     // sort it `NULLS FIRST` (docs/decisions.md section 3 "Tie-break and nulls of a descending order").
     use zn_engine::registry::{SortColumn, never_null};
     let sequence = Ident::new("crm_tag__id__seq").expect("valid");
-    for c in system_columns(sequence).expect("every system column is defined") {
+    for c in system_columns(sequence, Generated::Always).expect("every system column is defined") {
         let (name, not_null) = match &c {
             TableColumn::Plain(column) => (column.name.as_str(), column.not_null),
             TableColumn::Identity(identity) => (identity.column.as_str(), true),

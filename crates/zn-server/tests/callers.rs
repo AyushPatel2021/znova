@@ -452,7 +452,7 @@ fn every_meaning_vector_judges_the_same_on_the_write_paths_statement() -> Result
         .await?;
         let t = s.acme.0;
         s.owner(&format!(
-            "INSERT INTO base_company (tenant_id, id, name) VALUES
+            "INSERT INTO base_company (tenant_id, id, name) OVERRIDING SYSTEM VALUE VALUES
                ({t}, 3, 'Three'), ({t}, 4, 'Four'), ({t}, 9, 'Nine')"
         ))
         .await?;
@@ -495,7 +495,7 @@ fn every_meaning_vector_judges_the_same_on_the_write_paths_statement() -> Result
                     .map_or("NULL".to_owned(), |v| v.to_string())
             };
             s.owner(&format!(
-                "INSERT INTO sales_vector (tenant_id, id, name, company, owner) \
+                "INSERT INTO sales_vector (tenant_id, id, name, company, owner) OVERRIDING SYSTEM VALUE \
                  VALUES ({t}, {id}, 'Vector', {}, {})",
                 value("company"),
                 value("owner")
@@ -548,8 +548,8 @@ async fn user_of(
     }
     let links: Vec<String> = user.2.iter().map(|c| format!("({t}, {id}, {c})")).collect();
     s.owner(&format!(
-        "INSERT INTO base_company (tenant_id, id, name) VALUES {} ON CONFLICT DO NOTHING;
-         INSERT INTO base_user (tenant_id, id, name, login, active, company) VALUES
+        "INSERT INTO base_company (tenant_id, id, name) OVERRIDING SYSTEM VALUE VALUES {} ON CONFLICT DO NOTHING;
+         INSERT INTO base_user (tenant_id, id, name, login, active, company) OVERRIDING SYSTEM VALUE VALUES
            ({t}, {id}, 'User {id}', 'user{id}@example.org', true, {company});
          INSERT INTO base_user__companies (tenant_id, source, target) VALUES {}",
         rows(&|c| format!("({t}, {c}, 'Company {c}')")),

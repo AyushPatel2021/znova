@@ -191,6 +191,8 @@ fn push(version: &mut SchemaVersion, release: [Option<Value>; 4]) -> Result<(), 
                 // Not read on the control role: a start that does not migrate plans nothing, and the
                 // column may not exist yet while `install-0008-numbered` is pending.
                 numbered_indexes: false,
+                // The same: `install-0010-ids` may be pending (decisions 5 "Ids generated always").
+                ids_always: false,
             });
             Ok(())
         }

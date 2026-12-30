@@ -25,3 +25,16 @@ zn-testkit = { path = "../zn-testkit" }
 [[bench]]
 name = "currency_cut"
 harness = false
+
+[[bench]]
+name = "watch_reach"
+harness = false
+
+[[bench]]
+name = "plan_build"
+harness = false
+
+# The iterations of a bench measured before its baseline exists (tools/bench.py): one plan build is heavy.
+[package.metadata.zn-bench.iterations]
+watch_reach = 3000
+plan_build = 3
