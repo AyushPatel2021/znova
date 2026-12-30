@@ -105,3 +105,17 @@ async fn a_listed_read_over_the_cell_bound_is_refused_before_it_is_sent() -> Res
     assert_eq!(Db::connect(&c).await?.listed(&q).await?.len(), 2);
     Ok(())
 }
+
+/// One table alone, the action with one `ref` argument: its read is fenced like every scoped read,
+/// so the policy's tenant term never runs before the tenant is set.
+#[tokio::test]
+async fn one_table_alone_answers_its_rows() -> Result {
+    let t = TestDb::new("sql", &numbered()).await?;
+    for (keep, want) in [(0, vec![(0, 1, None)]), (1, vec![(0, 1, Some(10))])] {
+        let mut q = groups_and_items(1, vec![1, 2], vec![1]);
+        let table = q.tables.remove(keep);
+        q.tables = vec![table];
+        assert_eq!(sorted(t.db().listed(&q).await?), want, "{keep}");
+    }
+    Ok(())
+}

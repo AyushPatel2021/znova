@@ -42,7 +42,7 @@ fn a_listed_read_is_one_scoped_select_a_branch_per_table() {
             r#"AND "r"."id" = ANY($2::int8[]) AND "r"."code" IS DISTINCT FROM $3::text) UNION ALL "#,
             r#"(SELECT 1::int8 AS "c0", "r"."id" AS "c1", NULL::int8 AS "c2" "#,
             r#"FROM "demo_item" AS "r" WHERE "zn$t"."t" IS NOT NULL AND "r"."tenant_id" = $1::int8 "#,
-            r#"AND "r"."id" = ANY($4::int8[]))) AS "zn$q""#,
+            r#"AND "r"."id" = ANY($4::int8[])) OFFSET 0) AS "zn$q""#,
         )
     );
     let text = |s: &str| Some(Value::Text(s.into()));

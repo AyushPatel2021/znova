@@ -6,8 +6,8 @@
 //! CROSS JOIN LATERAL ((SELECT 0::int8 AS "c0", "r"."id" AS "c1", "r"."decimals"::int8 AS "c2"
 //!   FROM "base_currency" AS "r" WHERE "zn$t"."t" IS NOT NULL AND "r"."tenant_id" = $1::int8
 //!   AND "r"."id" = ANY($2::int8[]) AND <scope>)
-//! UNION ALL (SELECT 1::int8, "r"."id", NULL::int8 FROM ... AND "r"."id" = ANY($3::int8[]) ...))
-//! AS "zn$q"
+//! UNION ALL (SELECT 1::int8, "r"."id", NULL::int8 FROM ... AND "r"."id" = ANY($3::int8[]) ...)
+//! OFFSET 0) AS "zn$q"
 //! ```
 //!
 //! Each branch reaches its rows by the table's key `(tenant_id, id)` and binds its ids as one array,
@@ -38,6 +38,10 @@ pub fn listed(q: &Listed) -> Result<Statement, RenderError> {
         }
         branch(&mut w, k, t)?;
     }
+    // The optimisation fence of every scoped read: without it a lone branch is pulled up, and the
+    // policy's tenant term, made equal to the branch's own tenant term, becomes a one-time filter
+    // run before `set_config`, so the read answers nothing.
+    w.push(" OFFSET 0");
     close(&mut w, true);
     w.finish()
 }
