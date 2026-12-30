@@ -13,6 +13,8 @@ export const MAX_VIEW_DEPTH = 32;
 export const MAX_GROUP_DEFAULT_TERMS = 8;
 /** The largest size a view may set (`page`, `columns`, `lanes`, `lane-page`, `rows`). */
 export const MAX_VIEW_PAGE = 10_000;
+/** Characters of a view option's text value (part 12). */
+export const MAX_VIEW_OPTION_TEXT = 64;
 /** Bytes of one attribute value, directive expression or interpolation's expression (decisions 4.4 part 2). */
 export const MAX_VIEW_ATTR_BYTES = 4096;
 /** Attributes and directives of one element, a `set` op's keys included. */

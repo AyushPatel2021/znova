@@ -438,7 +438,10 @@ fn examples_cover_the_privacy_contract() {
 /// write (decisions 4.2 part 11.3), and its top-level keys include `views` between `patches` and `logic`.
 #[test]
 fn the_schema_lists_the_rust_view_keys() {
-    use zn_engine::manifest::{Axis, Bucket, GroupTerm, Node, View};
+    use std::collections::BTreeMap;
+    use zn_engine::manifest::{
+        Axis, Bucket, GroupTerm, MAX_VIEW_OPTION_TEXT, Node, OptionScalar, OptionValue, View,
+    };
     let schema = read_json(&spec().join("manifest.schema.json"));
     let keys = |v: &Value| -> Vec<String> {
         let mut k: Vec<String> = v
@@ -464,6 +467,10 @@ fn the_schema_lists_the_rust_view_keys() {
         rows: Some(1),
         start: Some("quoted_on".into()),
         end: Some("closed_on".into()),
+        options: BTreeMap::from([(
+            "page".to_owned(),
+            OptionValue::General(OptionScalar::Int(5)),
+        )]),
         template: vec![Node::Text {
             text: "Total".into(),
             line: 2,
@@ -475,6 +482,10 @@ fn the_schema_lists_the_rust_view_keys() {
         keys(&written),
         "manifest.schema.json view keys differ from manifest::View"
     );
+    let option = &schema["$defs"]["view_option"]["oneOf"];
+    for text in [&option[0], &option[1]["additionalProperties"]] {
+        assert_eq!(text["maxLength"], json!(MAX_VIEW_OPTION_TEXT));
+    }
     let term = &schema["$defs"]["group_term"]["oneOf"][1]["properties"];
     assert_eq!(
         keys(term),
