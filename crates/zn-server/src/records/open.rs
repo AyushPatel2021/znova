@@ -5,8 +5,9 @@
 //! so a caller with no screen (a schedule run, and any later caller that fills
 //! [`super::ops::Origin::screen`] with `None`) refuses alike. Each refusal is a module contract
 //! breach that answers through `ZN-H423` (500) and rolls the transaction back, naming only the
-//! action, the target words, the model, view and label names and a filter's code and pointer, never
-//! a record value, a filter value or an argument:
+//! action, the target words, the model, view and label names (a target, model or view longer than any
+//! registry name by its length only, [`super::echoable`]) and a filter's code and pointer, never a
+//! record value, a filter value or an argument:
 //!
 //! - `ZN-L631 logic.open_no_screen`: an `open` from a call with no screen.
 //! - `ZN-L630 logic.open_target`: a `target` the action does not declare (an unknown word included).
