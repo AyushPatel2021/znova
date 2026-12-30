@@ -2227,7 +2227,7 @@ fn write_patch(sales: &mut Json) -> Result {
         .push(json!({
             "name": "write_orders", "label": "Write orders", "help": "Writes two orders and what they link",
             "function": "writeOrders", "ai": "never", "records": "many", "roles": ["sales:manager"],
-            "reads": ["labels", "lines", "number"],
+            "reads": ["customer", "labels", "lines", "number"],
         }));
     sales["access"].as_array_mut().ok_or("no access")?.extend([
         json!({ "model": "contacts:tag", "role": "sales:manager", "read": true, "create": true }),
@@ -2290,7 +2290,10 @@ fn an_actions_writes_reach_the_records_they_name_in_the_order_written() -> Resul
         let b = &b["record"];
         assert_eq!(
             (&b["number"], &b["terms"]),
-            (&json!("A1"), &json!("Labels: 1"))
+            (
+                &json!("A1"),
+                &json!("Labels: 1, lines: 1, ZN-M052 ZN-M052 ZN-M052")
+            )
         );
 
         let (_, after) = s

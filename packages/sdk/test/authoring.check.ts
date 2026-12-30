@@ -157,6 +157,45 @@ export const Wrong = model("test:wrong", {
   },
 });
 
+// ── What a record is not (#980): field values, or a holder of its files ──
+
+export const Copies = model("test:copies", {
+  label: "Copies",
+  help: "Copies a record field by field",
+  fields: {
+    note: f.text("Note").help("Note"),
+    scan: f.file("Scan").help("Scan"),
+    parent: f.ref("test:copies", "Parent").help("Parent"),
+    owner: f.ref("base:user", "Owner").help("Owner"),
+    tags: f.refMany("test:tag", "Tags").help("Tags"),
+  },
+  checks: {
+    // @ts-expect-error: logic never receives a file
+    signed: { uses: (o) => [o.note], test: (o) => o.scan !== null, message: "x" },
+  },
+  actions: {
+    copy: {
+      label: "Copy",
+      help: "Copies its fields",
+      ai: "never",
+      run(record, ctx) {
+        ctx.create("test:copies", { note: record.note, parent: record, owner: ctx.user });
+        record.set({ note: "x", tags: [7n, "8", ctx.create("test:tag", {})] });
+        // @ts-expect-error: a record is no field values
+        ctx.create("test:copies", record);
+        // @ts-expect-error: a record spreads to nothing
+        ctx.create("test:copies", { ...record, note: "x" });
+        // @ts-expect-error: a record spreads to nothing
+        record.set({ ...record, note: "x" });
+        // @ts-expect-error: logic never receives a file
+        ctx.message(String(record.scan));
+        // @ts-expect-error: nor writes one
+        record.set({ scan: 5n });
+      },
+    },
+  },
+});
+
 // ── Privacy declarations (decisions 7.11): `.pii({...})` options typed by the kind, `.subject()` on refs ──
 
 export const Private = model("test:private", {

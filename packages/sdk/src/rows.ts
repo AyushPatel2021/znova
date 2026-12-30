@@ -22,6 +22,19 @@ import type { Json } from "./manifest.ts";
 export interface Models {}
 
 declare const looseKey: unique symbol;
+declare const recordKey: unique symbol;
+
+/** What every record is, for the types only, so a record or its spread (which copies nothing) is no field values. */
+interface IsRecord {
+  readonly [recordKey]: true;
+}
+
+interface NoRecord {
+  readonly [recordKey]?: never;
+}
+
+/** The fields of `F` logic receives: every one but a file. */
+type LogicNames<F> = { [K in Names<F>]: SpecOf<F[K]>["kind"] extends "file" ? never : K }[Names<F>];
 
 /**
  * A model whose shape the types do not know (not in the registry yet: build the module once). Branded,
@@ -69,8 +82,11 @@ export type FieldValue<S extends Spec> = S["kind"] extends "ref_many" | "childre
  */
 type SystemValues = { readonly [K in Exclude<SystemColumnName, "id">]: ((typeof SYSTEM_COLUMN_CLASSES)[K] extends "datetime" ? number : bigint) | null };
 
-/** A record as computes, checks and suggestions read it: read-only. */
-export type Row<F> = F extends LooseModel ? { readonly [name: string]: unknown; readonly id: bigint } : { readonly [K in Names<F>]: FieldValue<SpecOf<F[K]>> } & SystemValues & { readonly id: bigint };
+/**
+ * A record as computes, checks and suggestions read it: read-only, without its file fields. It holds its values
+ * behind getters, so `{ ...record }` copies nothing: name each field to copy.
+ */
+export type Row<F> = IsRecord & (F extends LooseModel ? { readonly [name: string]: unknown; readonly id: bigint } : { readonly [K in LogicNames<F>]: FieldValue<SpecOf<F[K]>> } & SystemValues & { readonly id: bigint });
 
 // ── Actions: records that record writes ──
 
@@ -81,11 +97,14 @@ export interface Created<T extends string = string> {
   readonly tmp: string;
 }
 
-/** What a `ref` may be set to: a record, a created record, an id, a shipped key (`"base.eur"`) or nothing. */
+/**
+ * What a `ref` may be set to: a record, a created record or an id, also as decimal text (`ctx.user`). A shipped key
+ * (`"base.eur"`) is no id: nothing resolves one at run time, and any text but digits is ZN-M055.
+ */
 export type RefInput<T extends string = string> = Row<FieldsOf<T>> | Draft<FieldsOf<T>> | Created<T> | bigint | number | string;
 
 // Read-only fields are read-only for users; actions write them (the host applies an action's ops as logic).
-type Writable<F> = { [K in Names<F>]: SpecOf<F[K]>["computed"] extends true ? never : K }[Names<F>];
+type Writable<F> = { [K in LogicNames<F>]: SpecOf<F[K]>["computed"] extends true ? never : K }[LogicNames<F>];
 
 /** The value a write may give a field of spec `S`. */
 export type InputOf<S extends Spec> = Spec extends S
@@ -99,7 +118,7 @@ export type InputOf<S extends Spec> = Spec extends S
         : ValueOf<S> | (S["required"] extends true ? never : null);
 
 /** Field values for `set` and creates. */
-export type Values<F> = F extends LooseModel ? { readonly [name: string]: unknown } : { readonly [K in Writable<F>]?: InputOf<SpecOf<F[K]>> };
+export type Values<F> = NoRecord & (F extends LooseModel ? { readonly [name: string]: unknown } : { readonly [K in Writable<F>]?: InputOf<SpecOf<F[K]>> });
 
 /** The records of a `children` field inside an action: add creates one, remove deletes it. */
 export interface ChildList<T extends string> extends ReadonlyArray<Row<FieldsOf<T>>> {
@@ -126,10 +145,10 @@ type DraftValue<S extends Spec> = Spec extends S
  * A record inside an action: assigning a writable field records an update (`order.state =
  * "confirmed"`), reading it back gives the new value. Computed and read-only fields are read-only here.
  */
-export type Draft<F> = F extends LooseModel ? { [name: string]: unknown; readonly id: bigint; set(values: { readonly [name: string]: unknown }): void } : DraftOf<F>;
+export type Draft<F> = IsRecord & (F extends LooseModel ? { [name: string]: unknown; readonly id: bigint; set(values: NoRecord & { readonly [name: string]: unknown }): void } : DraftOf<F>);
 
 type DraftOf<F> = { -readonly [K in Writable<F>]: DraftValue<SpecOf<F[K]>> } & {
-  readonly [K in Exclude<Names<F>, Writable<F>>]: DraftValue<SpecOf<F[K]>>;
+  readonly [K in Exclude<LogicNames<F>, Writable<F>>]: DraftValue<SpecOf<F[K]>>;
 } & SystemValues & {
   readonly id: bigint;
   /** Several fields at once. */

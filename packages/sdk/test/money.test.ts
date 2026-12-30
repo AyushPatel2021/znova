@@ -19,7 +19,7 @@ import * as decimal from "../src/decimal.ts";
 import * as records from "../src/records.ts";
 import type { FormulaMoney } from "../src/records.ts";
 import { defineModule, MAX_LANGUAGE_TAG } from "../src/module.ts";
-import { build, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
+import { build, MODEL_TS, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
 // The record is typed `any` on purpose: these lambdas are about the recorded form, not the typed API.
 type O = any;
@@ -122,6 +122,15 @@ test("a module's source language is a tag other than en", () => {
   for (const tag of ["EN", "pt_BR", "pt-br", "sr-latn", "fr-", "de-1", long, 7]) {
     assert.throws(() => defineModule(def(tag)), /ZN-M047: language of crm is .*, not a BCP 47 language tag/, String(tag));
   }
+});
+
+test("a module that declares its source language builds, and its manifest holds it (#979)", async () => {
+  await withScratch(async (dir) => {
+    const french = MODULE_TS("crm").replace('"name":"crm"', '"name":"crm","language":"fr"');
+    assert.match(french, /"language":"fr"/);
+    const built = await build({ dir: writeModule(join(dir, "crm"), { "module.ts": french, "models/lead.ts": MODEL_TS("crm:lead", ["name"]) }) });
+    assert.equal(built.manifest.module.language, "fr");
+  });
 });
 
 // `defineModel` and `unique`, internal since #400, are what `model()` builds on; they take manifest fields.
