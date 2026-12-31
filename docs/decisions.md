@@ -1792,8 +1792,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
   - *When it runs.* On every created row. On an update or a write-set op, only for rows whose op sets a field
     the condition names: the verdict depends on who writes, and judging untouched fields again would stop a
     colleague with fewer companies from editing a note. A field is set when the op names it, even with the value
-    it already holds, so no old value is read (lead, 2026-12-26). System columns count when the write path sets
-    them: `created_by` and `created_at` on a create, `version`, `updated_at` and `updated_by` on every update, so
+    it already holds, so no old value is read (lead, 2026-12-26). The series date an update may fill counts too
+    (7.17 part 2, #1010): an op that sets the `when` field to a numbering value sets the date. System columns
+    count when the write path sets them: `created_by` and `created_at` on a create, `version`, `updated_at` and `updated_by` on every update, so
     a check naming `updated_by` runs on every update. A relation delta that sets a child's inverse field sets it on the
     child. Shipped data, demo data, generators and the install's recomputes have no caller, so caller checks
     never run there. Every channel with a caller (UI, API, import, AI proposals, actions, jobs) runs them
@@ -21272,7 +21273,8 @@ time zone.
   sets `<date> = COALESCE(<date>, <today>)` on the rows it leaves at a `when` value whose number is still null (a
   `CASE` in its `SET`, so other rows keep their date), so the fill is an
   ordinary value of the caller's own statement, written before the recomputes. A stored compute that reads the date
-  (a due date 30 days on, a period label) therefore sees the filled value in the same transaction, and the change
+  (a due date 30 days on, a period label) therefore sees the filled value in the same transaction ("As built",
+  "What reads a filled date", #1010), and the change
   log, the version and realtime see the fill as one more field of that write (part 3 "What the draw writes"). Chosen
   over refusing the write: a quotation saved without a date can still be confirmed, and the record then shows the
   date its number's period came from, so an auditor never sees `ORD-2612-0001` beside an empty date or a date in
@@ -21864,6 +21866,28 @@ counts, the measured contention, the names of the functions and settings it adde
   a second run plans nothing); consistency (what the releases record is the planner's only input); limits and timeouts (each count statement bounded, pages of
   500 tenants, two round trips each); scale (O(tenants) only on this failure path, the concurrent build never
   blocks writers); cache, queue, shard, replication: none.
+- What reads a filled date (#1010; lead, 2026-12-31). The write names the date it may fill as a field it wrote,
+  so everything that reads it runs; before, a due date computed from it stayed empty for good.
+  - *An update* (the record API, an op of a write set, a run, shipped data) that sets the `when` field to one of
+    its values adds the field's `date` to the names it notes (`Model::filled_dates`): stored computes, logic
+    constraints, a later op's part in a money re-fit (7.20 part 4) and the caller checks (2.2) all follow. Whether
+    the date was null is known only to the statement, so a record that kept its date is recomputed to the values it
+    has and writes nothing. In a run one record at a `when` value names the date for all of them.
+  - *A create* gives the date before its stored computes run, inside `zn_logic::prepare`, after the function
+    defaults: a default of the date wins, and a default of the `when` field makes the row due. A row that gives no
+    number, draws at this insert and has no date gets the day `Tx::today` reads with the expression the insert fills
+    with, never a time zone rule in Rust; `now()` is fixed in a transaction, so both agree. So a required computed
+    date, or a compute that refuses an empty one, works on a create straight into the numbered state. Constraints,
+    caller checks and other models' computes run after the insert and read the stored date. The insert's own fill
+    stays: it keeps a value and fills the rest. Refused: noting the filled rows after the insert (a required value
+    would have failed already, and every relation would be walked twice).
+  - *Statements* (rule 17): none where nothing reads the date. A create whose own stored computes read it: one,
+    for the day, once per transaction whatever the number of creates. A confirm whose date a caller check reads: that
+    check's one. Else the recompute that was missing. A bulk confirm goes op by op when a logic path from
+    the date passes the model twice (2.3 "Writes in runs"), as for any written field.
+  - Shipped data records only what the module ships, so a filled date stays the tenant's own. Values left stale
+    before this change are not repaired: they heal when an input changes. No `SYNC_VERSION` raise by hand:
+    `load.rs` is one of the sources its key hashes.
 - Repeated numbers name their tenants, and hold them (2026-12-25, lead under autopilot; hardening). (1) Built:
   the run logs each tenant whose rows repeat numbers with its count (a warning with the tenant id, the field and
   the count, never a value), from the same per-tenant read (`Migrator::numbered_duplicates` returns the tenants

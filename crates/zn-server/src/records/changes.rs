@@ -48,6 +48,18 @@ impl Changes<'_> {
             .map(|f| f.name.clone())
             .collect()
     }
+
+    /// The series dates of `model` this update may fill ([`Model::filled_dates`]), which the caller
+    /// did not write: they change with it, so what reads them must run.
+    pub fn filled_dates<'m>(&self, model: &'m Model) -> impl Iterator<Item = &'m str> {
+        model.filled_dates(|name| {
+            let at = self.fields.iter().position(|f| f.name == name)?;
+            match self.values.get(at) {
+                Some(Some(Value::Text(key))) => Some(key.as_str()),
+                _ => None,
+            }
+        })
+    }
 }
 
 fn not_writable(pointer: String, message: impl Into<String>) -> ApiError {

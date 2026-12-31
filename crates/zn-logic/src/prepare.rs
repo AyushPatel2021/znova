@@ -1,14 +1,15 @@
-//! A create's logic before the insert (docs/decisions.md 2.2): function defaults, then stored
-//! computes, over every row created together. A function default gives a row its value only where
+//! A create's logic before the insert (docs/decisions.md 2.2): function defaults, then the series
+//! dates the insert would fill ([`fill_dates`]), then stored computes, over every row created together. A function default gives a row its value only where
 //! the row omitted the field (an explicit null stays null); computes run in dependency order on the
 //! values the rows will be inserted with, a `ref` path read through the row it names.
 
 use std::sync::Arc;
 
 use serde_json::{Value as Json, json};
-use zn_engine::registry::{Model, Registry};
+use zn_engine::registry::{Field, Model, Registry};
 use zn_runtime::{Batch, Call, Expect, Output};
 use zn_sql::Tx;
+use zn_sql::query::Value;
 
 use crate::effects::{returned, specs};
 use crate::error::LogicFault;
@@ -55,12 +56,19 @@ async fn columns(
     }
 }
 
-/// Fills `rows` of `model` with their function defaults and stored computes.
+/// Fills `rows` of `model` with their function defaults, the series dates their computes read and
+/// their stored computes. `today` keeps the tenant's day once read, for the other creates of the
+/// same transaction.
 ///
 /// # Errors
 /// A logic failure (frames mapped), a returned value that does not fit its field (`logic.contract`),
 /// or a database error reading what a `ref` path names.
-pub async fn prepare(c: &Create<'_>, model: &Model, rows: &mut [NewRow]) -> Result<(), LogicFault> {
+pub async fn prepare(
+    c: &Create<'_>,
+    model: &Model,
+    rows: &mut [NewRow],
+    today: &mut Option<Value>,
+) -> Result<(), LogicFault> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -72,6 +80,7 @@ pub async fn prepare(c: &Create<'_>, model: &Model, rows: &mut [NewRow]) -> Resu
             }
         }
     }
+    fill_dates(c, model, rows, today).await?;
     for group in c.plan.computes(model.handle()) {
         let tree = Tree::of(group.depends.iter().map(String::as_str));
         let loader = Loader {
@@ -90,4 +99,55 @@ pub async fn prepare(c: &Create<'_>, model: &Model, rows: &mut [NewRow]) -> Resu
         }
     }
     Ok(())
+}
+
+/// Gives each of `rows` that draws a number at its insert, and has no series date yet, the tenant's
+/// today as that date, where a stored compute of `model` reads it: the insert fills a null date itself
+/// (docs/decisions.md 7.17 part 2), after the computes ran. After the function defaults, so one of the
+/// date or of the `when` field wins. The day is read once per transaction (`today`), by the expression
+/// the insert fills with, and only when a row needs it: a model whose computes read no series date sends
+/// nothing.
+async fn fill_dates(
+    c: &Create<'_>,
+    model: &Model,
+    rows: &mut [NewRow],
+    today: &mut Option<Value>,
+) -> Result<(), LogicFault> {
+    for field in model.fields() {
+        let Some(date) = field.sequence_date() else {
+            continue;
+        };
+        let read = c
+            .plan
+            .computes(model.handle())
+            .iter()
+            .any(|g| g.depends.iter().any(|d| d == date));
+        if !read {
+            continue;
+        }
+        for row in rows.iter_mut().filter(|row| undated(field, date, row)) {
+            let day = if let Some(day) = today {
+                day.clone()
+            } else {
+                let day = c.tx.today().await.map_err(LogicFault::db(
+                    "reading the tenant's today for a series date",
+                ))?;
+                today.insert(day).clone()
+            };
+            row.values.insert(date.to_owned(), Some(day));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `row` draws a number of `field` at its insert (it gives none) and leaves the series date
+/// `date` null.
+fn undated(field: &Field, date: &str, row: &NewRow) -> bool {
+    let held = |name: &str| row.values.get(name).and_then(Option::as_ref);
+    held(&field.name).is_none()
+        && held(date).is_none()
+        && field.sequence_draws(|when| match held(when) {
+            Some(Value::Text(key)) => Some(key.as_str()),
+            _ => None,
+        })
 }

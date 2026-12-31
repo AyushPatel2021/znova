@@ -1023,7 +1023,7 @@ impl Reads {
 
 /// The writes of `set` by op, for [`Writer::coming_from`]: an op naming a model that is not
 /// installed, or sending mail, writes nothing (the first stops the set).
-fn coming(registry: &Registry, set: &WriteSet) -> Coming {
+pub(super) fn coming(registry: &Registry, set: &WriteSet) -> Coming {
     let mut coming = Coming::default();
     for (i, op) in set.ops.iter().enumerate() {
         match op {
@@ -1034,7 +1034,9 @@ fn coming(registry: &Registry, set: &WriteSet) -> Coming {
             }
             WriteOp::Update { model, values, .. } => {
                 if let Some(m) = registry.model(model) {
-                    coming.fields(i, m.handle(), values.keys());
+                    let dates = m.filled_dates(|name| values.get(name).and_then(Json::as_str));
+                    let names = values.keys().map(String::as_str);
+                    coming.fields(i, m.handle(), names.chain(dates));
                 }
             }
             WriteOp::SendMail { .. } => {}

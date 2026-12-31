@@ -239,6 +239,9 @@ pub(crate) struct Writer<'a> {
     /// [`Writer::coming`]): whether a currency switch's re-fit of a computed amount waits for the
     /// recomputes (docs/decisions.md 7.20 part 4, #912).
     coming: Coming,
+    /// The tenant's today, once a create of this write read it for a series date
+    /// ([`zn_logic::prepare`], docs/decisions.md 7.17 part 2).
+    today: Option<Value>,
 }
 
 /// A row this write created, with its values as sent, where the request gave it.
@@ -279,6 +282,7 @@ impl<'a> Writer<'a> {
             meter,
             targets: Mutex::new(BTreeMap::new()),
             coming: Coming::default(),
+            today: None,
         }
     }
 
@@ -313,7 +317,9 @@ impl<'a> Writer<'a> {
             params: &self.params,
             jobs: true,
         };
-        prepare(&create, model, &mut rows).await.map_err(fault)?;
+        prepare(&create, model, &mut rows, &mut self.today)
+            .await
+            .map_err(fault)?;
         let (numbered, due, fills) = self.numbering_rows(model, &drafts, &mut rows)?;
         // Only the references the request supplied were read-checked: those are checked with the
         // scopes and may be named; the ones the create's defaults or computes set are checked inside
@@ -416,10 +422,7 @@ impl<'a> Writer<'a> {
             return Err(conflict(id));
         }
         self.point_at_changed(model, &refs, &was.refs, &changes.values)?;
-        // The server bumps these on every update; computes may read them.
-        let mut written = changes.names();
-        written.extend(["version", "updated_at", "updated_by"].map(String::from));
-        let names = Change::Fields(written);
+        let names = Change::Fields(run_names(model, &[(id, &changes)]));
         self.effects
             .note(model.handle(), &[id], &names)
             .await
@@ -1171,10 +1174,18 @@ pub(crate) enum Ran {
 /// transaction sets at most [`zn_sql::db::SAVEPOINTS`]; its later runs go op by op.
 const RUN_SAVEPOINT: &str = "zn_run";
 
-/// The fields an update run notes for logic: its own and the three the server bumps.
-fn run_names(changes: &Changes<'_>) -> BTreeSet<String> {
-    let mut written = changes.names();
+/// The fields the update of `rows` of `model` (all writing the same fields) notes for logic: their
+/// own, the three the server bumps, which computes may read, and the series dates it may fill on any
+/// of them ([`Changes::filled_dates`]).
+fn run_names(model: &Model, rows: &[RunRow<'_, '_>]) -> BTreeSet<String> {
+    let mut written = rows.first().map(|(_, c)| c.names()).unwrap_or_default();
     written.extend(["version", "updated_at", "updated_by"].map(String::from));
+    // Only a model numbered with a date is asked row by row.
+    if model.fields().iter().any(|f| f.sequence_date().is_some()) {
+        for (_, changes) in rows {
+            written.extend(changes.filled_dates(model).map(str::to_owned));
+        }
+    }
     written
 }
 
@@ -1229,7 +1240,7 @@ impl Writer<'_> {
             || walks_back_twice(
                 self.state.plan().watches(model.handle()),
                 model.handle(),
-                &run_names(first),
+                &run_names(model, rows),
             )
             || sequence::numbered(model)?
                 .iter()
@@ -1340,7 +1351,7 @@ impl Writer<'_> {
             Ok(versions) => versions,
             Err(ran) => return Ok(ran),
         };
-        let names = Change::Fields(run_names(first));
+        let names = Change::Fields(run_names(model, rows));
         self.effects.mark();
         self.effects
             .note(model.handle(), &ids, &names)
@@ -2614,10 +2625,10 @@ impl<M: std::hash::Hash + Eq + Copy> Coming<M> {
 
     /// Op `op` writes `fields` of rows of `model`, and with them the columns every update sets
     /// (`version`, `updated_at`, `updated_by`), which computes may read too.
-    pub fn fields<'f>(&mut self, op: usize, model: M, fields: impl Iterator<Item = &'f String>) {
+    pub fn fields<'f>(&mut self, op: usize, model: M, fields: impl Iterator<Item = &'f str>) {
         let (_, last) = self.last.entry(model).or_default();
         for f in fields {
-            last.insert(f.clone(), op);
+            last.insert(f.to_owned(), op);
         }
         for f in ["version", "updated_at", "updated_by"] {
             last.insert(f.to_owned(), op);
@@ -3355,14 +3366,13 @@ mod tests {
     #[test]
     fn what_comes_after_an_op_sets_off_only_the_watches_it_reaches() {
         let mut coming: super::Coming<u8> = super::Coming::default();
-        let fields = |f: &[&str]| f.iter().map(|&f| f.to_owned()).collect::<Vec<_>>();
         let triggers = |t: &[&str]| {
             t.iter()
                 .map(|&t| t.to_owned())
                 .collect::<std::collections::BTreeSet<_>>()
         };
-        coming.fields(0, 1, fields(&["currency"]).iter());
-        coming.fields(1, 2, fields(&["price"]).iter());
+        coming.fields(0, 1, ["currency"].into_iter());
+        coming.fields(1, 2, ["price"].into_iter());
         coming.rows(2, 3);
         // Nothing comes before the set's first write is placed.
         assert!(!coming.sets_off(2, &triggers(&["price"])));
@@ -3583,5 +3593,45 @@ mod tests {
         // The chain's four tables and their four link tables.
         assert_eq!(small.len(), 8, "{small:?}");
         assert_eq!(large.len(), 8, "{large:?}");
+    }
+
+    /// An op that puts a record at a `when` value may fill its series date, so what reads that date
+    /// is still to come before it; an op writing another value fills nothing (#1010).
+    #[test]
+    fn a_later_op_that_numbers_a_record_may_write_its_date() {
+        let registry = demo_with(
+            "demo:task",
+            &serde_json::json!([
+                { "name": "phase", "stable_id": 90, "label": "Phase", "help": "Phase",
+                  "type": { "kind": "enum", "values": [
+                      { "key": "open", "label": "Open" }, { "key": "filed", "label": "Filed" }] } },
+                { "name": "filed_on", "stable_id": 91, "label": "Filed on", "help": "Its day",
+                  "type": { "kind": "date" }, "pii": false },
+                { "name": "file_number", "stable_id": 92, "label": "File number", "help": "Its number",
+                  "type": { "kind": "string", "max": 40 }, "readonly": true, "pii": false,
+                  "sequence": { "kind": "gapless", "format": "F{year}-{n:3}", "reset": "year",
+                                "scope": [], "date": "filed_on",
+                                "assign": { "when": { "phase": ["filed"] } }, "start": 1 } },
+            ]),
+        );
+        let task = registry
+            .model("demo:task")
+            .unwrap_or_else(|| panic!("demo:task"))
+            .handle();
+        let triggers = std::collections::BTreeSet::from(["filed_on".to_owned()]);
+        for (phase, fills) in [("filed", true), ("open", false)] {
+            let values = serde_json::json!({ "phase": phase });
+            let set = zn_runtime::WriteSet {
+                ops: vec![zn_runtime::WriteOp::Update {
+                    model: "demo:task".to_owned(),
+                    id: zn_runtime::IdRef::Id(1),
+                    values: values.as_object().cloned().unwrap_or_default(),
+                }],
+                ..zn_runtime::WriteSet::default()
+            };
+            let mut coming = crate::records::ops::coming(&registry, &set);
+            coming.from = Some(0);
+            assert_eq!(coming.sets_off(task, &triggers), fills, "{phase}");
+        }
     }
 }

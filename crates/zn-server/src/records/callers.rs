@@ -3,8 +3,8 @@
 //! inside the write's transaction ([`Failing`]), and the answer `422 ZN-H950`.
 //!
 //! - *When.* Every created row runs every caller check of its model; an updated row runs those
-//!   whose filter reads a field the op names (even with the value it holds) or one the write path
-//!   sets on every update (`version`, `updated_at`, `updated_by`), through
+//!   whose filter reads a field the op names (even with the value it holds), a series date it may
+//!   fill (docs/decisions.md 7.17 part 2) or one the write path sets on every update (`version`, `updated_at`, `updated_by`), through
 //!   [`Constraint::caller_runs`]. A model without caller checks allocates nothing.
 //! - *Meaning.* Each filter is compiled by the rules' [`Compiler::filter`] under the caller's
 //!   context (a run as a role compiles with [`zn_engine::compile::Ctx::role_run`]: no user, every
@@ -106,7 +106,8 @@ pub(crate) fn on_create(model: &Model) -> Vec<usize> {
 }
 
 /// The caller checks an update of a row of `model` setting `changes` runs: those whose filter
-/// reads a field the update names, or one the write path sets on every update.
+/// reads a field the update names, a series date it may fill ([`Changes::filled_dates`]), or one the
+/// write path sets on every update.
 pub(crate) fn on_update(model: &Model, changes: &Changes<'_>) -> Vec<usize> {
     if !has_callers(model) {
         return Vec::new();
@@ -116,6 +117,7 @@ pub(crate) fn on_update(model: &Model, changes: &Changes<'_>) -> Vec<usize> {
         .iter()
         .chain(changes.links.iter().map(|(f, _)| f))
         .map(|f| f.name.as_str())
+        .chain(changes.filled_dates(model))
         .collect();
     fires(model, false, &sets)
 }

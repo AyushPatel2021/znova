@@ -215,6 +215,9 @@ struct Load<'a> {
     /// Whether references the records' own logic sets are checked against delete jobs
     /// ([`run`]'s `frozen_refs`).
     frozen_refs: bool,
+    /// The tenant's today, once a create of the load read it for a series date
+    /// ([`zn_logic::prepare`], docs/decisions.md 7.17 part 2).
+    today: Option<Value>,
 }
 
 impl<'a> Load<'a> {
@@ -267,6 +270,7 @@ impl<'a> Load<'a> {
             report: Loaded::default(),
             numbering: Numbering::default(),
             frozen_refs,
+            today: None,
         }
     }
 
@@ -515,7 +519,7 @@ impl<'a> Load<'a> {
         } else {
             Vec::new()
         };
-        prepare(&create, model, &mut rows)
+        prepare(&create, model, &mut rows, &mut self.today)
             .await
             .map_err(limited(self.module))?;
         if self.frozen_refs {
@@ -847,6 +851,11 @@ impl<'a> Load<'a> {
         let mut names: BTreeSet<String> = writes.iter().map(|(f, _)| f.name.clone()).collect();
         names.extend(links.iter().map(|(f, _, _)| f.name.clone()));
         names.extend(["version", "updated_at", "updated_by"].map(String::from));
+        let key = |name: &str| match writes.iter().find(|(f, _)| f.name == name) {
+            Some((_, Some(Value::Text(key)))) => Some(key.as_str()),
+            _ => None,
+        };
+        names.extend(model.filled_dates(key).map(str::to_owned));
         let change = Change::Fields(names);
         self.effects
             .note(model.handle(), &[id], &change)

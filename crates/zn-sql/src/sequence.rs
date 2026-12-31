@@ -1470,3 +1470,27 @@ pub fn drawn(rows: &[crate::db::Row]) -> Result<Drawn, crate::DbError> {
         fast: count(3)?,
     })
 }
+
+// ── The day a create's computes read | docs/decisions.md 7.17 part 2 ──
+
+impl crate::Tx {
+    /// The tenant's today as the fills of this transaction write it ([`today`]: one expression,
+    /// `now()` fixed at the transaction's start), for a create whose stored computes read a series
+    /// date before the insert fills it.
+    ///
+    /// # Errors
+    /// The transaction's errors.
+    pub async fn today(&self) -> Result<Value, crate::DbError> {
+        let read = Statement {
+            sql: format!("SELECT {}", today()),
+            params: Vec::new(),
+        };
+        let rows = self.rows(self.tenant(), Ok(read)).await?;
+        match rows.into_iter().next().and_then(|r| r.into_iter().next()) {
+            Some(Some(day @ Value::Date(_))) => Ok(day),
+            _ => Err(crate::DbError::Decode(
+                "the tenant's today answered another shape".to_owned(),
+            )),
+        }
+    }
+}

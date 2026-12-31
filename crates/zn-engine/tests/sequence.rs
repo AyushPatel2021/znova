@@ -838,3 +838,57 @@ fn a_computed_or_set_null_field_outside_the_scope_is_not_a_finding() {
     });
     assert_eq!(found, sales(&[]));
 }
+
+// ── the series dates a write fills | #1010 ──
+
+/// The numbered order with `assign`, its registry loaded.
+fn assigned(assign: &Json) -> Registry {
+    let mut m = numbered();
+    set(&mut m, &at("/assign"), assign.clone());
+    Registry::load(&manifests(m), &Catalog::default())
+        .unwrap_or_else(|f| panic!("{assign} loads: {f:#?}"))
+}
+
+/// An update fills the series date only when it writes the `when` enum at one of its values, and a
+/// field numbered on create never at an update.
+#[test]
+fn an_update_fills_the_date_of_a_when_it_reaches() {
+    let filled = |reg: &Registry, state: Option<&str>| {
+        reg.model("sales:order")
+            .unwrap_or_else(|| panic!("sales:order"))
+            .filled_dates(|name| state.filter(|_| name == "state"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let on_state = assigned(&json!({"when": {"state": ["confirmed"]}}));
+    assert_eq!(filled(&on_state, Some("confirmed")), ["ordered_on"]);
+    for state in [None, Some("draft")] {
+        assert!(filled(&on_state, state).is_empty(), "{state:?}");
+    }
+    let customer = on_state
+        .model("sales:order")
+        .unwrap_or_else(|| panic!("sales:order"))
+        .filled_dates(|name| (name == "customer").then_some("confirmed"))
+        .count();
+    assert_eq!(customer, 0, "another field at that key fills nothing");
+    let on_create = assigned(&json!("create"));
+    assert!(filled(&on_create, Some("confirmed")).is_empty());
+}
+
+/// A created row draws at a `when` value, or always for a field numbered on create; a field without
+/// a sequence never.
+#[test]
+fn a_create_draws_on_create_or_at_a_when_value() {
+    let draws = |reg: &Registry, field: &str, state: Option<&str>| {
+        reg.model("sales:order")
+            .and_then(|m| m.field(field))
+            .unwrap_or_else(|| panic!("{field}"))
+            .sequence_draws(|name| state.filter(|_| name == "state"))
+    };
+    let on_state = assigned(&json!({"when": {"state": ["confirmed"]}}));
+    assert!(draws(&on_state, "number", Some("confirmed")));
+    assert!(!draws(&on_state, "number", Some("draft")));
+    assert!(!draws(&on_state, "number", None));
+    assert!(!draws(&on_state, "customer", Some("confirmed")));
+    assert!(draws(&assigned(&json!("create")), "number", None));
+}

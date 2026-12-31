@@ -76,6 +76,10 @@
 //!   whose json value has an `id`, nests as deep as one may (123 levels) and changes after the call. The
 //!   second order's terms say what the run reads back: the lists after the writes, and the code each read
 //!   of a value it cannot know throws (#980).
+//! - for the series date a numbering fills (`tests/sequence.rs`, #1010): the computes `dueOn` (an
+//!   order's `quoted_on` and 30 days) and `parentDay` (its `parent`'s `quoted_on`), the constraint
+//!   `quotedEarly` (an order quoted before 2020, or not yet) and the default functions
+//!   `quotedInMay` (2010-05-01) and `bornConfirmed` (the state `confirmed`).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -344,6 +348,23 @@ export function openSet(batch, params) {
 }
 export function openPage() {
   return { ops: [], open: { model: "sales:order" } };
+}
+const __dueS = __znRecords.frozenJson("{\"quoted_on\":{\"k\":\"date\"}}");
+export function dueOn(batch) {
+  return __znRecords.compute((r) => r.quoted_on === null ? null : r.quoted_on + 30, "due_on", { k: "date" }, __dueS, batch);
+}
+export function quotedEarly(batch, params) {
+  return __znRecords.check((r) => r.quoted_on === null || r.quoted_on < 18262, "Quoted before 2020", "quoted_on", __dueS, batch, params, []);
+}
+export function quotedInMay(batch, params) {
+  return __znRecords.defaults(() => 14730, "quoted_on", { k: "date" }, batch, params);
+}
+export function bornConfirmed(batch, params) {
+  return __znRecords.defaults(() => "confirmed", "state", { k: "enum" }, batch, params);
+}
+const __parentDayS = __znRecords.frozenJson("{\"parent\":{\"k\":\"ref\",\"s\":{\"quoted_on\":{\"k\":\"date\"}}}}");
+export function parentDay(batch) {
+  return __znRecords.compute((r) => r.parent === null ? null : r.parent.quoted_on, "parent_day", { k: "date" }, __parentDayS, batch);
 }
 const __writeS = __znRecords.frozenJson("[{\"number\":{\"k\":\"string\"},\"customer\":{\"k\":\"ref\"},\"lines\":{\"k\":\"children\"},\"labels\":{\"k\":\"ref_many\"}},{\"number\":{\"k\":\"string\",\"w\":true},\"terms\":{\"k\":\"text\",\"w\":true},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"labels\":{\"k\":\"ref_many\",\"w\":true,\"t\":\"contacts:tag\"}},{\"unique\":[\"number\"]}]");
 export function writeOrders(batch, params) {

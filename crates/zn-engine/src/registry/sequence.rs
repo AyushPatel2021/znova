@@ -2,6 +2,8 @@
 //! declaration turned into `zn_sql::sequence::Numbered`, with the physical columns of its scope,
 //! date and `when` fields and the series key's stable model and field ids.
 
+use std::collections::BTreeMap;
+
 use zn_sql::Ident;
 use zn_sql::sequence::{Assign, Kind, Numbered, Part, Reset};
 
@@ -88,6 +90,46 @@ impl Field {
     pub fn sequence_date(&self) -> Option<&str> {
         self.sequence.as_ref()?.date.as_deref()
     }
+
+    /// Whether a create draws a number for this field on a row that gives none: always for a field
+    /// numbered on create, else when `written`, the enum key the row holds in a field, gives one of
+    /// the `when` values.
+    pub fn sequence_draws<'v>(&self, written: impl Fn(&str) -> Option<&'v str>) -> bool {
+        match self.sequence.as_ref().map(|s| &s.assign) {
+            Some(manifest::Assign::Create) => true,
+            Some(manifest::Assign::When(when)) => reaches(when, written),
+            None => false,
+        }
+    }
+}
+
+impl Model {
+    /// The series dates an update may fill with the tenant's today (docs/decisions.md 7.17 part
+    /// 2): the `date` of every field numbered on a `when` whose enum the update writes at one of its
+    /// values, by `written`, the enum key it writes to a field. Whether a row's date is still null is
+    /// known only to the statement, so the write names these dates as written fields: a row that
+    /// keeps its date is recomputed to the values it holds.
+    pub fn filled_dates<'v>(
+        &self,
+        written: impl Fn(&str) -> Option<&'v str>,
+    ) -> impl Iterator<Item = &str> {
+        self.fields().iter().filter_map(move |f| {
+            let seq = f.sequence.as_ref()?;
+            match &seq.assign {
+                manifest::Assign::When(when) if reaches(when, &written) => seq.date.as_deref(),
+                _ => None,
+            }
+        })
+    }
+}
+
+/// Whether `written` gives the enum of `when` one of its values.
+fn reaches<'v>(
+    when: &BTreeMap<String, Vec<String>>,
+    written: impl Fn(&str) -> Option<&'v str>,
+) -> bool {
+    when.iter()
+        .any(|(name, values)| written(name).is_some_and(|key| values.iter().any(|v| v == key)))
 }
 
 fn part(p: &manifest::Part) -> Part {
