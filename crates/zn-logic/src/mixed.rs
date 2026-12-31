@@ -417,7 +417,10 @@ mod tests {
             assert_eq!(of(&["figure"]), [12, 16], "{nested}");
             assert_eq!(of(&["total", "figure"]), [12, 13, 16], "{nested}");
             // A function's own compute, a field the model lacks and a relation the batch does not hold.
-            assert_eq!(of(&["noted", "gone", "shared_total"]), [], "{nested}");
+            assert!(
+                of(&["noted", "gone", "shared_total"]).is_empty(),
+                "{nested}"
+            );
             let shared = six("shared", nested);
             assert_eq!(
                 found(&registry, model, &group(&["shared_total"]), &IDS, &shared),
@@ -426,7 +429,7 @@ mod tests {
             );
         }
         assert_eq!(without(&IDS, &[12, 13]), [11, 14, 15, 16]);
-        assert_eq!(without(&IDS, &IDS), [] as [i64; 0]);
+        assert!(without(&IDS, &IDS).is_empty());
         assert_eq!(without(&IDS, &[]), IDS);
     }
 
