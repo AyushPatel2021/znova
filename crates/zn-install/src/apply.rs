@@ -582,6 +582,7 @@ fn plan_for(
         older_files,
         numbered_held,
         ids,
+        keep_path_indexes: false,
     })
     .map_err(InstallError::Plan)
 }

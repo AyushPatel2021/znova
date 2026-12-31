@@ -1023,6 +1023,7 @@ fn a_plan_made_again_changes_only_the_path_indexes_the_release_recorded() {
             older_files: false,
             numbered_held: true,
             ids: zn_schema::Ids::Held,
+            keep_path_indexes: false,
         })
         .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(paths_after(&plan, &installed), recorded);

@@ -175,6 +175,7 @@ pub async fn plan(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
         older_files: false,
         numbered_held,
         ids,
+        keep_path_indexes: false,
     })
     .map_err(zn_install::InstallError::Plan)?;
     let sha = zn_install::plan_sha256(&plan);
