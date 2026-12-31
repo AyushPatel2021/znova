@@ -782,14 +782,16 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
   the index and `Plan::referring` built (`zn-logic/plan_build`): once per registry snapshot, the
   index is worth its 13 % there, and the quadratic search it drops grows a hundredfold at 20,000
   models where the index grows tenfold (by reading, not measured at that size). The plan's maps hash
-  with std's fixed-key `SipHash` (`plan::Fixed`, `BuildHasherDefault<DefaultHasher>`), not a seed drawn
-  per process: their keys are registry handles, never input, so the flood guard of a random seed buys
-  nothing, and a fixed one makes what a lookup costs the same in every process. A walk's two lists
+  with std's fixed-key `SipHash` (`FixedSeed` in `plan.rs`, `BuildHasherDefault<DefaultHasher>`), not
+  a seed drawn per process: their keys come from the installed registry (handles and manifest field
+  names), never request input, so the flood guard of a random seed buys nothing, and a fixed one makes
+  what a lookup costs the same in every process. A walk's two lists
   start with room for 16 (`WALK_ROOM`, a few hundred bytes): a list that grows calls `realloc`, which
   glibc extends in place or moves by the chunk next to it, and that chunk is whatever the start-up left
-  there, so on one binary the walk counted 2,085 to 2,171 instructions by process (cachegrind: the
-  difference sat all in `_int_malloc` under `realloc`); with the room it calls neither (2,176.5 a walk
-  and 3 heap blocks in CI, two runs 0.06 % apart, against 2,421.6 and 2,514.6 before), and a test keeps
+  there, so on one binary the walk counted 2,085 to 2,171 instructions by process (measured locally;
+  cachegrind: the difference sat all in `_int_malloc` under `realloc`); with the room it calls neither
+  (2,176.5 a walk and 3 heap blocks in CI, two runs 0.06 % apart, against 2,421.6 and 2,514.6 before:
+  both the room and the 200,000 iterations below moved the count), and a test keeps
   the bench probes' reach within it. The `watch_reach` bench runs 200,000 walks: the registry it builds
   first still hashes with per-process seeds, and its start-up count, a few hundred thousand apart
   between runs, divides to about one instruction a walk (#965). A write notes its
@@ -1230,9 +1232,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
     a statement:
     - *One condition variant,* `Cond::Cascade(Box<CascadeTerm>)`: the job terms live in zn-sql's own enum, so a
       later term is a variant there and `Cond` changes once. Three exhaustive matches outside zn-sql got one
-      explicit arm each (never `#[non_exhaustive]`, so a later variant is a compile error at each), each the
-      stricter answer, with its test: zn-server's `reads_stored` counts the term as reading a stored compute (the
-      check stays after the write) and `reads_any` as reading every table (a run goes op by op), both feeding
+      explicit arm each (never `#[non_exhaustive]`, so a later variant is a compile error at each), each with its
+      test: zn-server's `ops::Reads` walks the term's own columns like any condition's and `reads_any` counts it as
+      reading every table (a run goes op by op), both feeding
       read permission and stale computes; zn-engine's test printer shows every column the term reads. Nothing
       builds the variant yet. Step 4 left both answers as they are, since the term never reaches a filter they
       read: zn-logic composes it into its own loads and settle reads, never into a write's scope or a request's
@@ -1918,17 +1920,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
     record at 0 and its new children from 1 (`/values/<field>/<i>`), an update its record at 0, a write set
     each row at its op (`/ops/<i>/values`, with the create's `tmp` label kept only for a row a check judges);
     deletes run no caller check. Each `check_scopes` call sends its own statement, so a write set split into
-    waves judges each wave in it. A row a write set creates or updates and later deletes, while the scope of the op
-    that wrote it (create or update) or the delete scope reads a stored compute, has its scope judged only after
-    the write (#702), when the
-    row is gone, so its caller checks cannot ride that scope aggregate: `ops::check_before_delete` judges them
-    before the delete. When rows of the same run are checked then, they join that check's caller-check statement
-    (`Writer::check_scopes_and`), which reads the scopes first, so a scope refusal of those rows still answers
-    before `ZN-H950`: at most one statement more (none when a row of the run already runs a check), in no more
-    round trips. When every row of the run waits,
-    `Writer::check_callers` sends them alone: one statement and one round trip more, only on that path and only
-    when a check runs on such a row, and that row's `ZN-H950` then answers before its own scope check after the
-    write. No route of `tests/roundtrips.rs` reaches this path, so every budget stays as it was (rule 17). A
+    waves judges each wave in it. A row a write set creates or updates and later deletes has its scope and its
+    caller checks judged together before that delete (`ops::check_before_delete`, 2.3 "Writes in runs"), its
+    stored values settled first, so it answers `ZN-H403` before `ZN-H950` like any other row. A
     job's run log names the check and the op, and the run is never retried.
     Budgets (`tests/roundtrips.rs`): a contact create 9 statements in 7 round trips (8 before), a people create
     14 (13), an update naming only the name or the tags unchanged, one setting the company 9 in 7 (the
@@ -4001,10 +3995,13 @@ only wake a worker sooner.
   - **Counted** (rule 20; `ops::RunMeter`, read by `metrics.rs` `WriteRuns`, no tenant label):
     `zn_write_runs_total{outcome}` counts runs written together (`together`) and runs that went op by
     op after their read (`skipped`, `mismatched`), their write (`mismatched`, a short write), their
-    reference check (`unreadable`) or because the transaction set its 64 savepoints (`savepoints`;
+    reference check, or a delete run's read check (`unreadable`), or because the transaction set its 64 savepoints (`savepoints`;
     counted with the static reasons before 2026-12-19);
-    `zn_write_run_ops_alone_total` counts the ops a static reason sent op by op. Runs of one op are not
-    counted.
+    `zn_write_run_ops_alone_total` counts the ops a static reason sent op by op, and
+    `zn_write_run_ops_unsettled_total` those of delete runs whose own deletes change a stored value their
+    rule reads. Runs of one op are not counted. `zn_write_settles_total{of}` counts the settles before a
+    delete, also one that failed (`read`: the computes its rules read and what feeds them; `every`: all that is due, for a
+    column the write path cannot place).
   - **Measured** (`zn_sql::meter`, before runs, then now): a schedule page of 100 updates 216
     statements in 211 round trips, now 19 in 11 (18 in 11 for one record: the savepoint is one
     statement more in the same round trip; 13 round trips before the visit's tick took two, #664); a
@@ -4063,7 +4060,7 @@ only wake a worker sooner.
     subqueries (`reads_any`), logic paths (`walks_back_twice`), the skipping read's SQL. There is no
     change log on tenant tables yet, so none is compared.
   - **A record written then deleted in one set** (2026-12-26, #702; `records/ops.rs` `Checks`,
-    `check_before_delete`, `reads_stored`). Every create and update of a write set is checked against the
+    `check_before_delete`). Every create and update of a write set is checked against the
     caller's scope of its op after the write (`Writer::check_scopes`), but a record a later op deleted is gone
     by then and was counted out of scope: an action updating a record and then deleting it answered
     `403 ZN-H403` although each op alone succeeds, for any model. Now each run of deletes (one delete op
@@ -4073,17 +4070,8 @@ only wake a worker sooner.
     The answer is the first failing op's: a create or update that left the caller's scope answers `ZN-H403`
     before the delete runs, and one that left the record in scope but out of the delete scope makes the
     delete answer `ZN-H406`, exactly as a missing record (rule 19).
-    - *Stored computes keep the check after the write.* A stored compute an earlier op made due is not
-      recomputed before the check (computes run at `Writer::settle`, after every op), so a scope that reads
-      one would be judged on its old value. So a check whose scope reads a stored computed column on any
-      path, or the delete's scope reads one (its own columns, the columns of every table its related paths
-      join, and any column whose table it cannot place; `reads_stored`, linear in the scope, against the
-      stored computes by table that `zn_logic::Plan::stored_columns` builds with the plan, so they change
-      with the registry the plan is built from), stays for after the write, where a deleted record still
-      answers `ZN-H403`. Such a set is refused as before
-      (#702's false refusal stays on those scopes); no record ever leaves its scope unchecked. Not chosen:
-      settling before the delete, which would run computes and fire logic constraints at a point inside the
-      set instead of at its end.
+    - *Stored computes are settled first* (the next item): the scopes of those records and the delete's
+      own are read on what the ops so far leave, so no check waits for after the write.
     - *What the check does not see.* A `set_null` or cascade from a delete earlier in the same run is not
       applied yet at the check, nor is anything a later op does. A record the set updated and a later delete
       removes only by cascade is still checked after the write and answers `ZN-H403` (a false refusal,
@@ -4101,10 +4089,145 @@ only wake a worker sooner.
       record not written and an update that stays; an update out of the delete scope then its delete answers
       as a missing record; an update leaving the caller's scope then a delete of it or of another record
       answers `ZN-H403`; an update raising a stored amount out of a scope on it then a delete answers
-      `ZN-H403` and writes nothing, and so does an update then a delete whose own scope reads the stored
-      amount; the statement counts), `audit_users.rs` (a user updated then deleted in
+      `ZN-H403` and writes nothing; the statement counts), `audit_users.rs` (a user updated then deleted in
       one action, with its records), `write_runs.rs` (the same with a run of deletes, run and op by op
-      equal), unit tests of `Checks` and `reads_stored`, and of `Plan::stored_columns` in zn-logic.
+      equal), unit tests of `Checks`.
+  - **A delete is judged on settled stored values** (2026-12-30, lead under autopilot; `Writer::settle_reads`,
+    `ops::Reads`, `zn_logic::Effects::settle_upstream`, `zn_logic::delete_sets_off`). Stored computes run
+    at the end of a set (`Writer::settle`), but a delete's rows are judged at its op, by its rule, its
+    `when` or a schedule's filter, and those may read a stored compute an earlier op made due. In op order
+    the rule means the value the ops so far leave, so that value is settled before the delete is judged.
+    - *What is settled.* The condition's stored columns, on its own rows and on every table its related
+      paths join (`ops::Reads`, linear in the condition), name the compute groups writing them
+      (`Plan::stored_columns`, table to column to group). A value can be stale before its own group is due
+      (what feeds it is due and not yet recomputed), so the settle takes those groups and every group
+      feeding one of them (`Plan::upstream`), and the groups that may change the currency of an amount they
+      write (`Plan::settling`, "One settle order" below). No group outside that set feeds
+      one inside it, so it settles alone; every other group stays due for the end. A column whose table
+      cannot be placed settles every due group.
+    - *Only when the ops so far can have changed it.* A column of the judged rows themselves counts while its
+      group is due for one of them or a group feeding it is due for any row (`Effects::unsettled`, the test
+      `Effects::may_recompute` makes for a re-fit, no statement). A column of a related row counts while its
+      group or one feeding it is due for any row: which rows a path reaches is known only by a statement. A
+      due currency alone never counts, since it changes no value the rule reads. So a rule on the
+      own values of a row the caller reads is never refused by what is due of other rows only, and pays one
+      statement for it (the next point). For an id it does not read, a failure on another row's due value, such as
+      `ZN-H444`, does answer at the delete: the price of answering like a missing id.
+    - *An unreadable record answers like a missing one* (rule 19; `Writer::settle_delete`). Whether the deleted
+      row's own value is due depends on that row, so a settle for it alone, its statements and its failures
+      would tell a hidden record from a missing one. While a stored value the rule reads of the row itself, or
+      one feeding it, is due for any row, one statement first asks which of the ids the caller reads. When it
+      reads them all, the settle is for those ids. When it does not read one, or has no read right on the model
+      at all, those values are settled as a related row's are, for whatever row they are due, and the delete rule
+      judges as always. A hidden id and a missing one then send the same statements, settle the same groups and
+      fail the same way, and a record the caller may delete without reading it (a delete scope holds the delete
+      rules only) stays deletable; answering such an id as missing at once refused deletes that work alone. A run
+      holding one is settled the same way, then locked and judged as any run. A read rule that itself reads a due
+      stored value is settled before that statement, whatever the ids. The records the set itself wrote are not
+      asked for in `check_before_delete`: the caller reached them already.
+    - *Where.* Before the checks of the records the set wrote (`check_before_delete`, over their scopes
+      and the delete's), before a run of deletes locks its rows (`delete_run`), and at the top of
+      `Writer::delete`: a single delete, a run going op by op, an action, a schedule. A later path that
+      deletes otherwise (a delete that starts a job) passes the same settle before it judges its rows.
+      Never between a run's mark and its end: taking notes back after a settle would leave values written
+      with nothing due behind them, so `settle_upstream` refuses it (`LogicFault::Marked`, a `500`).
+    - *A run whose own deletes change what its rule reads goes op by op.* One statement cannot settle
+      between its rows: under "a line may go while its order's total is over 2", deleting two lines
+      of 2.00 together would judge both at 4.00. When the rows a delete removes, cascades to or empties
+      set off a watch of the settled groups (`delete_sets_off`, from the plan alone, nothing sent), each
+      delete is judged after the one before it.
+    - *One settle order* (2026-12-30, lead under autopilot; `Plan::rank`, `Effects::settle_rounds`). The plan
+      ranks every compute group once per registry. Group A comes before group B when a field A writes makes B
+      due, or when A computes the currency an amount of B is fitted to: a formula into money need not name its
+      currency in its `depends` (`ZN-E473` asks it of logic functions only), so the watches can miss that one. A
+      group's rank is the longest way to it; groups that feed each other are a loop and share a rank, and so do
+      groups with nothing between them. A settle runs what is due of the lowest rank, notes at once what that
+      made due, and takes the lowest rank again. So a group runs after everything that can still change what it
+      reads, whatever was due from the start and however long the chain, and outside a loop it runs once. A loop
+      runs its groups together until none of them is due, and what reads the loop runs after it. Every settle
+      uses it: the end of a set, before a delete, a schedule and a module's shipped data.
+      Before, a settle ran all due groups at once in (model, group) order, round by round. A compute due from
+      the start then ran on a value about to change: it could fail there and refuse a set that ends right, it
+      was written twice, and an amount declared before its computed currency, or two computes away from it, was
+      fitted to the old one, a false `ZN-H870` (#992). Holding such groups back a round was tried first and
+      missed longer chains each time.
+      Within a rank the order is (model, group), ids ascending, as before, and the plan alone fixes it. Two writes
+      can still meet the rows of one model in either order when it has groups of several ranks; they could
+      before, when the order followed what was due, and Postgres ends such a deadlock.
+      Two answers differ, both accepted. When two computes fail on the values the set leaves, the one of the
+      lower rank is reported, where it was the first in (model, group) order; the set is refused either way. The
+      limit of 256 rounds counts the runs of one rank in a row, no longer all rounds of the settle, so
+      a long chain of groups that is no loop is not refused by it; a rank left behind never comes back, so a
+      settle still ends, and the transaction's timeout bounds it as before. A run of a rank several loops share
+      counts once for all of them.
+      Ranking is one walk over groups and edges, with no closure stored (`levels` in `plan.rs`). Its cost, accepted:
+      building the plan of 2,001 models takes 4.8 % more instructions than before this change (103.7 to 108.7
+      million, `plan_build`) and 3,992 heap blocks fewer (144,116 to 140,124), once per registry at a start, never
+      per request. It is worth that: outside a loop no set is refused for a value about to change, and a settle
+      sends the same statements or fewer.
+    - *Money waits for the end.* A settle before the last op that writes a currency re-fits no amount it
+      leaves out, plain or computed (`zn_engine::money::fits_deferring_every`): a later op may still write
+      one that fits, and a fit at once would refuse a set that ends right. The last settle re-fits what is
+      stored then (7.20 part 4). A re-fit pads the scale or refuses, never rounds, so a rule reading an
+      amount that waits reads the number the re-fit leaves. An amount those groups themselves recompute, one
+      the rule reads or one that feeds it, is fitted as it is written, so it must fit its currency at the
+      delete: a set whose later op would have made it fit answers `ZN-H870`, where the end of the set alone
+      would not. A stricter answer, accepted, since the rule is judged on that amount.
+    - *No logic constraint runs early*: they still judge the finished set, once.
+    - *Answers.* An answer changes only where a stale value gave it: a delete the settled value takes out of its
+      rule answers as a missing record, one that keeps it in goes through, and an update followed by a
+      delete of its record is no longer refused because the record is gone at the check after the write.
+      A failure of a recompute (a logic error, the deadline, `ZN-H444`, `ZN-H446`) answers at the delete
+      with its usual code; it can now also come from a row a later op of the set deletes, which the end
+      settle would have found gone: a stricter answer. Leaving such rows out was not chosen: the rule may read
+      them in op order, and which rows a rule reads is known only by a statement. In the same way a recomputed
+      value is written at the delete, so what the write itself checks is checked on the value between two ops:
+      an amount that does not fit its currency there (`ZN-H870`, "Money waits for the end" above) and a
+      database rule on a computed column (a `check` or a unique index) refuse the set though a later op would
+      have put it right. Never looser: the end of the set checks the final values as before.
+    - *What a run's check does not see* stays: the records the set wrote are judged before the run's
+      first delete, on settled values, also when that run's deletes change what their scope reads; their
+      own delete is then judged in its turn.
+    - *Updates* are matched on the stored values before their write as before, and `check_scopes` judges
+      them after the settle.
+    - *Cost* (rule 17): no statement when nothing the condition reads is due, the usual case (a map
+      lookup, then a walk of the condition and the plan). Otherwise the due groups' own statements run before
+      the delete instead of at the end, plus those of a group a later op makes due again, plus the
+      recompute of rows the set deletes later, plus one re-fit statement per page, model and currency
+      column that waited. A rule on the deleted row's own stored values costs what one on a plain
+      field costs while no op of the set can have changed them, plus one statement per delete, or run of them,
+      while they are due for another row (whether the caller reads the deleted one; pinned in `actions.rs`).
+      A rule on a related stored value pays for each delete after an op that made it due: under a rule on the
+      total of the line's order, n pairs of an update of a line's quantity and a delete of a line of another
+      order send 10n - 5 statements more than under a rule on the order's number (a group run is five: the
+      updated amount and the totals before each delete and the last total at the end, 2n + 1 runs, where the
+      other rule leaves two runs for the end). Accepted,
+      not batched: which rows such a rule reads is known only by a statement, and each delete is judged on what
+      the ops before it leave, so one settle for several deletes would judge an earlier delete on a later op's
+      value.
+      Deletes next to each other share one settle, unless they change what their own rule reads.
+      A set holds as many such settles as delete ops at most; a set's size is bounded by the logic answer's.
+    - *Not chosen:* running such deletes after the settle (later ops would see the record alive, and errors
+      would name the wrong op); refusing the set (it refuses sets each op of which is allowed, and the
+      client can only split it and lose atomicity); a cache of the settled groups per rule (add it when a
+      measurement shows the walk).
+    - *Counted* (rule 20): `zn_write_run_ops_unsettled_total` and `zn_write_settles_total{of}`
+      ("Counted" above).
+    - *Toolkit* (section 12): transactions (inside the set's one transaction, outside every mark), caching
+      (the column to group map per registry), monitoring (the two series). Not used: queues, locks and
+      indexes (no new statement shape), rate limits (the set's size and the settle's own limits bound it),
+      replicas (a primary write).
+    - Tests: `actions.rs` (two computes away, a related path, a run changing its own value, a written
+      record judged before the run's first delete, an action's `when`, an unreadable record and a missing one
+      alike after a settle, the statement counts), `money.rs` (amounts waiting for the end, amounts and a total
+      that must fit at the delete, an amount after the currency it is fitted to, what reads it run once after
+      both), `settle_order.rs` (the order each compute is written in, once each, a loop, a chain, which of two
+      failures answers), `cascade.rs` (a run judged on settled values, a hidden record whose value is due and a
+      read rule on a due value answering like a missing record, also when the settle fails, a record the caller
+      may delete and not read, `ZN-H444`, `ZN-H446`, the deadline and the round limit before a delete),
+      `limits.rs` (a schedule failing after such a settle reports its halved pages), unit tests of `Reads`,
+      `delete_sets_off`, `Dues::take_lowest`, `Runs` (long chains one after the other are no
+      loop, tested on this counter alone), `fits_deferring_every`, `Plan::rank`, `levels`, `settling` and the column map.
 - **Bulk jobs** (#833 part 3b step 5a, 2026-12-28, lead under autopilot, D2 and D7 of the step's design;
   `zn_jobs::BulkHandler`, `crates/zn-jobs/src/bulk.rs`). A job too big for one transaction (the delete job's walk,
   its check pass and its pages) keeps one queue row for its whole life and commits page by page inside one lease.
@@ -24073,7 +24196,8 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   it (`sum(lines.amount)`, `fee + fee`) waits when the same write may still recompute it (`Effects::may_recompute`:
   its group due for the row, a group whose change reaches it due for any row, or a later op of the write set
   setting off a watch of those groups; the plan alone, no statement, through `Plan::upstream`, linear in what it
-  reaches, #929; a group due later in the settle's current round counts too, #940), and is otherwise re-fitted in
+  reaches, #929; a group due later in the settle's current round counts too, #940; a recomputed amount itself
+  runs after its currency, 2.3 "One settle order"), and is otherwise re-fitted in
   the statement on its final value, answering `ZN-H870` when it does not fit, never kept mixed. The writer hands
   what waits to the settle after its statement succeeded (`Effects::refit_update`). The settle's own write of a
   group computing a currency defers the same way, what is
@@ -28500,7 +28624,8 @@ measurement asks for one).
     they sent), each pool's answer memory (`zn_fair_*{pool="answers_requests|answers_jobs"}`) and
     scanners dropped mid-answer (`zn_db_cut_drops_total{pool,lane}`; C5b), answers written
     longer than counted (`zn_answer_undercounted_total`, never expected; C5b), the write path's runs
-    (`zn_write_runs_total{outcome}`, `zn_write_run_ops_alone_total`; 2.3 "Writes in runs"), the sequence
+    (`zn_write_runs_total{outcome}`, `zn_write_run_ops_alone_total`, `zn_write_run_ops_unsettled_total`,
+    `zn_write_settles_total{of}`; 2.3 "Writes in runs"), the sequence
     draws and refusals (`zn_sequence_draws_total{kind}`, `zn_sequence_refused_total{reason}`; 7.17 part
     7), the job
     worker's job and effect slots, the tenant cache and holds, the log queue, the process, the per-channel

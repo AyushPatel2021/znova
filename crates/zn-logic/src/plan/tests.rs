@@ -254,15 +254,49 @@ fn the_stored_computes_are_listed_by_table() {
     let stored = plan.stored_columns();
     assert_eq!(
         stored.get(&id("sales_order")),
-        Some(&HashSet::from([id("total")]))
+        Some(&HashMap::from([(
+            id("total"),
+            (handle(&reg, "sales:order"), 0)
+        )]))
     );
     assert_eq!(
         stored.get(&id("sales_order_line")),
-        Some(&HashSet::from([id("amount")]))
+        Some(&HashMap::from([(
+            id("amount"),
+            (handle(&reg, "sales:order_line"), 0)
+        )]))
     );
     // Only tables with a stored compute.
     assert_eq!(stored.len(), 2, "{stored:?}");
     assert!(Plan::default().stored_columns().is_empty());
+}
+
+#[test]
+fn every_stored_column_names_the_group_writing_it() {
+    for (what, reg) in every_registry() {
+        let plan = Plan::new(&reg);
+        let mut listed = 0;
+        for model in reg.models() {
+            for f in model.fields() {
+                let (Some(c), Some(column)) = (f.compute.as_ref().filter(|c| c.store), f.column())
+                else {
+                    continue;
+                };
+                listed += 1;
+                let &(m, g) = plan
+                    .stored_columns()
+                    .get(&model.table)
+                    .and_then(|columns| columns.get(column))
+                    .unwrap_or_else(|| panic!("{what}: {}.{} is not listed", model.id, f.name));
+                assert_eq!(m, model.handle(), "{what}");
+                let group = &plan.computes(m)[g];
+                assert!(group.fields.contains(&f.name), "{what}: {}", f.name);
+                assert_eq!(group.function, c.function, "{what}");
+            }
+        }
+        let held: usize = plan.stored_columns().values().map(HashMap::len).sum();
+        assert_eq!(held, listed, "{what}: nothing else is listed");
+    }
 }
 
 #[test]
@@ -761,9 +795,11 @@ fn the_bench_probes_walk_without_growing_a_list() {
     // the heap, so the `watch_reach` bench counted 2,085 to 2,171 instructions a walk on one binary
     // (#965). The work list never holds more than the groups reached (each is pushed once, when
     // first reached), so a reach and a list of watches within the room up front never grow.
-    let reg = scale::registry(2_000).unwrap_or_else(|e| panic!("{e}"));
+    // A walk is as large in a registry of 20 models as in one of 2,000
+    // (`upstream_does_not_grow_with_the_registry`).
+    let reg = scale::registry(20).unwrap_or_else(|e| panic!("{e}"));
     let plan = Plan::new(&reg);
-    for (m, g) in scale::probes(&reg, 2_000) {
+    for (m, g) in scale::probes(&reg, 20) {
         let up = plan.upstream(m, g);
         assert!(
             up.reached.len() <= WALK_ROOM,
@@ -776,4 +812,221 @@ fn the_bench_probes_walk_without_growing_a_list() {
             up.watches.len()
         );
     }
+}
+
+/// The examples with a line `currency` computed from its order's stored `billed`, itself computed
+/// from the order's currency, and `fee`, a line formula in it whose depends name only the price,
+/// declared before that currency. The line currency's own depends are `depends`.
+fn with_a_computed_currency(depends: &[&str]) -> Registry {
+    let read = |t: &str| -> serde_json::Value {
+        serde_json::from_str(t).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let mut sales = read(include_str!(
+        "../../../../spec/examples/sales/dist/manifest.json"
+    ));
+    let mut add = |model: &str, field: serde_json::Value| {
+        sales["models"]
+            .as_array_mut()
+            .and_then(|m| m.iter_mut().find(|m| m["id"] == model))
+            .and_then(|m| m["fields"].as_array_mut())
+            .unwrap_or_else(|| panic!("no {model}"))
+            .insert(0, field);
+    };
+    let currency = |name: &str, id: u32, depends: &[&str]| {
+        serde_json::json!({
+            "name": name, "stable_id": id, "label": name, "help": name, "readonly": true,
+            "required": true,
+            "type": { "kind": "ref", "target": "base:currency" },
+            "compute": { "function": name, "depends": depends, "store": true },
+        })
+    };
+    add("sales:order", currency("billed", 90, &["currency"]));
+    add("sales:order_line", currency("currency", 91, depends));
+    add(
+        "sales:order_line",
+        serde_json::json!({
+            "name": "fee", "stable_id": 92, "label": "Fee", "help": "Fee", "readonly": true,
+            "type": { "kind": "money", "currency": "currency" },
+            "compute": {
+                "function": "fee", "depends": ["price"], "store": true,
+                "formula": { "op": "round", "args": [{ "field": "price" }], "scale": 2 },
+            },
+        }),
+    );
+    if let Some(exports) = sales["logic"]["exports"].as_array_mut() {
+        exports.extend(["billed", "currency", "fee"].map(serde_json::Value::from));
+        exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    }
+    let manifests: Vec<Manifest> = [
+        read(include_str!(
+            "../../../../spec/examples/base/dist/manifest.json"
+        )),
+        read(include_str!(
+            "../../../../spec/examples/contacts/dist/manifest.json"
+        )),
+        sales,
+    ]
+    .into_iter()
+    .map(|m| serde_json::from_value(m).unwrap_or_else(|e| panic!("{e}")))
+    .collect();
+    Registry::load(&manifests, &Catalog::default()).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+/// The group computing `field` of `model`, as (model, index).
+fn group_at(plan: &Plan, reg: &Registry, model: &str, field: &str) -> (ModelRef, usize) {
+    let m = handle(reg, model);
+    let g = plan
+        .computes(m)
+        .iter()
+        .position(|g| g.fields.iter().any(|f| f == field));
+    (m, g.unwrap_or_else(|| panic!("no group of {field}")))
+}
+
+#[test]
+fn an_amount_ranks_after_its_computed_currency_and_what_feeds_it() {
+    let reg = with_a_computed_currency(&["order.billed"]);
+    let plan = Plan::new(&reg);
+    let at = |model: &str, field: &str| group_at(&plan, &reg, model, field);
+    let rank = |(m, g)| plan.rank(m, g);
+    let (fee, currency) = (
+        at("sales:order_line", "fee"),
+        at("sales:order_line", "currency"),
+    );
+    let billed = at("sales:order", "billed");
+    assert!(fee.1 < currency.1, "the declaration order alone is wrong");
+    // Its own depends miss the currency; its rank and what settles it do not.
+    assert_eq!(plan.upstream(fee.0, fee.1).reached, BTreeSet::from([fee]));
+    assert_eq!([billed, currency, fee].map(rank), [0, 1, 2]);
+    assert_eq!(
+        plan.settling([fee]),
+        BTreeSet::from([fee, currency, billed])
+    );
+    // Settling a group that writes no amount in a computed currency is its upstream.
+    let (amount, total) = (at("sales:order_line", "amount"), at("sales:order", "total"));
+    assert_eq!([amount, total].map(rank), [0, 1]);
+    for (m, g) in [currency, billed, total] {
+        assert_eq!(plan.settling([(m, g)]), plan.upstream(m, g).reached);
+    }
+    assert_eq!(
+        plan.settling([total, fee]),
+        &plan.settling([total]) | &plan.settling([fee])
+    );
+    assert!(plan.settling([]).is_empty());
+}
+
+/// A currency computed from the amount in it is one loop with it: they share a rank, after what
+/// feeds either, and run in their dependency order.
+#[test]
+fn an_amount_and_a_currency_it_feeds_share_a_rank() {
+    let reg = with_a_computed_currency(&["order.billed", "fee"]);
+    let plan = Plan::new(&reg);
+    let at = |model: &str, field: &str| group_at(&plan, &reg, model, field);
+    let rank = |(m, g)| plan.rank(m, g);
+    let (fee, currency) = (
+        at("sales:order_line", "fee"),
+        at("sales:order_line", "currency"),
+    );
+    let billed = at("sales:order", "billed");
+    assert_eq!([billed, fee, currency].map(rank), [0, 1, 1]);
+    assert!(fee.1 < currency.1, "the depends order them");
+    assert_eq!(
+        plan.settling([fee]),
+        BTreeSet::from([fee, currency, billed])
+    );
+}
+
+/// Whatever can change what a group stores ranks before it, or shares its rank when they feed each
+/// other, on every registry of these tests.
+#[test]
+fn every_group_ranks_after_what_comes_before_it() {
+    let with_currencies = [
+        (
+            "a computed currency",
+            with_a_computed_currency(&["order.billed"]),
+        ),
+        (
+            "a loop through a currency",
+            with_a_computed_currency(&["order.billed", "fee"]),
+        ),
+    ];
+    for (what, reg) in every_registry().into_iter().chain(with_currencies) {
+        let plan = Plan::new(&reg);
+        for model in reg.models() {
+            let m = model.handle();
+            for g in 0..plan.computes(m).len() {
+                let (mut after_all, mut in_loop) = (0, false);
+                for (bm, bg) in plan.before(m, g) {
+                    let loops = plan.settling([(bm, bg)]).contains(&(m, g));
+                    let (before, own) = (plan.rank(bm, bg), plan.rank(m, g));
+                    in_loop |= loops;
+                    if loops {
+                        assert_eq!(before, own, "{what}: {} {g}", model.id);
+                    } else {
+                        assert!(before < own, "{what}: {} {g}", model.id);
+                        after_all = after_all.max(before + 1);
+                    }
+                }
+                if !in_loop {
+                    assert_eq!(plan.rank(m, g), after_all, "{what}: the longest way");
+                }
+            }
+        }
+        // One past a model's groups is no group of the next model: no rank.
+        for model in reg.models() {
+            let m = model.handle();
+            assert_eq!(
+                plan.rank(m, plan.computes(m).len()),
+                0,
+                "{what}: {}",
+                model.id
+            );
+        }
+    }
+}
+
+/// [`levels`] of a graph given as what comes before each node.
+fn levelled(before: &[&[usize]]) -> Vec<usize> {
+    let ends: Vec<usize> = before
+        .iter()
+        .scan(0, |end, b| {
+            *end += b.len();
+            Some(*end)
+        })
+        .collect();
+    levels(&ends, &before.concat())
+}
+
+#[test]
+fn a_level_is_the_longest_way_counted_in_loops() {
+    assert_eq!(levelled(&[]), [0_usize; 0]);
+    assert_eq!(levelled(&[&[], &[], &[0]]), [0, 0, 1], "alone or after one");
+    // The longest way, not the shortest: 3 follows 0 and 2.
+    assert_eq!(levelled(&[&[], &[0], &[1], &[0, 2]]), [0, 1, 2, 3]);
+    // Listed last first.
+    assert_eq!(levelled(&[&[1], &[2], &[]]), [2, 1, 0]);
+    // A node before itself is a loop of one; the same edge twice counts once.
+    assert_eq!(levelled(&[&[0], &[0, 0, 1]]), [0, 1]);
+    // The loop 1, 2, 3 between 0 and 4, entered at 2 and left at 3.
+    let around: [&[usize]; 5] = [&[], &[3], &[1, 0], &[2], &[3]];
+    assert_eq!(levelled(&around), [0, 1, 1, 1, 2]);
+    // Two loops sharing a node are one; the loop of 4 and 5 comes after it, 6 beside it.
+    let two: [&[usize]; 7] = [&[1, 2], &[0], &[0], &[], &[2, 5], &[4], &[3]];
+    assert_eq!(levelled(&two), [0, 0, 0, 0, 1, 1, 1]);
+    // Two loops that do not touch share a level.
+    assert_eq!(levelled(&[&[1], &[0], &[3], &[2]]), [0, 0, 0, 0]);
+}
+
+/// A chain far longer than a call stack holds.
+#[test]
+fn a_long_chain_is_ranked_without_recursion() {
+    let count = 200_000;
+    let ends: Vec<usize> = (0..count).collect();
+    let before: Vec<usize> = (0..count - 1).collect();
+    let level = levels(&ends, &before);
+    assert_eq!((level[0], level[count - 1]), (0, count - 1));
+    // The other way round, the first node met is the last of the chain.
+    let ends: Vec<usize> = (1..count).chain([count - 1]).collect();
+    let before: Vec<usize> = (1..count).collect();
+    let level = levels(&ends, &before);
+    assert_eq!((level[0], level[count - 1]), (count - 1, 0));
 }

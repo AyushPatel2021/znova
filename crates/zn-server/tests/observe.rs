@@ -834,6 +834,9 @@ fn write_runs_scraped(text: &str) {
         "zn_write_runs_total{outcome=\"unreadable\"}",
         "zn_write_runs_total{outcome=\"savepoints\"}",
         "\nzn_write_run_ops_alone_total ",
+        "\nzn_write_run_ops_unsettled_total ",
+        "zn_write_settles_total{of=\"read\"}",
+        "zn_write_settles_total{of=\"every\"}",
     ] {
         assert!(text.contains(series), "{series}: {text}");
     }

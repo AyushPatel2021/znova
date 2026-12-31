@@ -266,6 +266,10 @@ defaults and the device classes in one file both sides read (`packages/sdk/src/v
 timeline and chart at version 2) and `zn check` `ZN-E571`-`ZN-E574`. Nothing writes the key yet, so no dist moved; the
 top-level sizes work as before. Next: PR 2 (the SDK writes the options and resolves them, `ZN-M225`-`ZN-M227`) and PR 3
 (the registry reads its sizes from the file), then PR 4 drops the top-level sizes, then the layout keys with the client.
+Deletes judged on settled values and one settle order (#984, #992; decisions 2.3): a delete settles the stored values
+its rule reads before it is judged, an unreadable record answers like a missing one there too, and every settle runs the
+compute groups by the plan's rank, so each reads final values and is written once
+(`crates/zn-server/tests/settle_order.rs`).
 
 ## Tooling, private research, release checklist
 
