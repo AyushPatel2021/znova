@@ -11,7 +11,9 @@ use std::io::Write;
 use serde_json::{Value, json};
 use zn_engine::registry::Registry;
 use zn_install::schema::RELEASE_MIGRATION;
-use zn_install::{Executor, Installed, Module, Options, Outcome, PendingContract, State, Tenants};
+use zn_install::{
+    AsIs, InstallError, Installed, Module, Options, Outcome, PendingContract, State, Tenants,
+};
 use zn_schema::{Phase, Plan, PlanInput, Step};
 use zn_server::config::{Config, OwnerUrl};
 use zn_server::migrate;
@@ -132,59 +134,87 @@ pub async fn plan(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
         Err(e) if e.sqlstate() == Some(UNDEFINED_TABLE) => Vec::new(),
         Err(e) => return Err(e.into()),
     };
-    let pending: Vec<&'static str> = migrate::pending(&lists, &applied)?
-        .into_iter()
-        .map(|p| p.id)
-        .collect();
+    let waiting = migrate::pending(&lists, &applied)?;
+    let unknown = migrate::unknown(&lists, &applied);
+    // Two histories: zn migrate stops before anything else.
+    let diverged = migrate::refuse_diverged(&lists, &applied, &waiting).err();
+    let pending: Vec<&'static str> = waiting.into_iter().map(|p| p.id).collect();
+    let framework = Framework {
+        pending: &pending,
+        unknown: &unknown,
+    };
     let installed = if !applied.iter().any(|id| id == RELEASE_MIGRATION) {
         // Before the release table exists nothing is installed.
         Installed::nothing()
     } else if pending.iter().any(|id| id.starts_with("install-")) {
         // The releases are there, but not every column they are read with.
         if a.switch("json") {
-            writeln!(io.out, "{}", unknown_json(&pending))?;
+            writeln!(io.out, "{}", unknown_json(framework, diverged.as_ref()))?;
         } else {
-            write_framework(io.out, &pending)?;
+            write_framework(io.out, framework)?;
             writeln!(io.out, "installed: unknown: {UNKNOWN}")?;
+            write_refusal(io.out, diverged.map(|e| e.to_string()).as_deref())?;
         }
         return Ok(0);
     } else {
         let db = pool(&config).await?;
-        let executor = Executor::new(owner, config.app_role.clone(), db);
-        executor.installed_numbered().await?
+        zn_server::startup::executor(&config, owner, db)?
+            .installed_numbered()
+            .await?
     };
     let manifests: Vec<_> = modules.iter().map(|m| m.manifest.clone()).collect();
+    let answer = Answer::of(installed.answer(&manifests, &unknown), diverged);
     let Installed {
         state,
         dev,
         numbered_held,
         ids,
         pending: contract,
+        ..
     } = installed;
     let contract = contract.as_ref();
     let catalog = state.catalog()?;
     Registry::load(&manifests, &catalog).map_err(zn_install::InstallError::Manifests)?;
-    let plan = zn_schema::plan(&PlanInput {
-        installed: &state.installed,
-        catalog: &catalog,
-        target: &manifests,
-        retired: &zn_install::source::retired(&modules),
-        app_role: &config.app_role,
-        path_indexes: Some(&state.held_path_indexes()?),
-        path_indexes_recorded: None,
-        older_files: false,
-        numbered_held,
-        ids,
-        keep_path_indexes: false,
-    })
-    .map_err(zn_install::InstallError::Plan)?;
+    let plan = if answer.serves.is_some() {
+        // zn migrate plans nothing for a target that serves as it is.
+        zn_install::apply::empty_plan()
+    } else {
+        zn_schema::plan(&PlanInput {
+            installed: &state.installed,
+            catalog: &catalog,
+            target: &manifests,
+            retired: &zn_install::source::retired(&modules),
+            app_role: &config.app_role,
+            path_indexes: Some(&state.held_path_indexes()?),
+            path_indexes_recorded: None,
+            older_files: false,
+            numbered_held,
+            ids,
+            // On a newer database only --downgrade plans, and it keeps them.
+            keep_path_indexes: !unknown.is_empty(),
+        })
+        .map_err(InstallError::Plan)?
+    };
     let sha = zn_install::plan_sha256(&plan);
     if a.switch("json") {
         let installed = !state.target.is_empty();
-        let out = plan_json(&pending, (installed, dev), contract, &plan, &sha);
+        let out = plan_json(
+            framework,
+            (installed, dev),
+            (contract, &answer),
+            &plan,
+            &sha,
+        );
         writeln!(io.out, "{out}")?;
     } else {
-        write_plan(io.out, &pending, (&state, dev), contract, &plan, &sha)?;
+        write_plan(
+            io.out,
+            framework,
+            (&state, dev),
+            (contract, &answer),
+            &plan,
+            &sha,
+        )?;
     }
     Ok(0)
 }
@@ -199,9 +229,9 @@ fn phase_name(phase: Phase) -> &'static str {
 /// `zn plan --json`.
 #[must_use]
 pub fn plan_json(
-    pending: &[&str],
+    framework: Framework<'_>,
     (installed, dev): (bool, bool),
-    contract: Option<&PendingContract>,
+    (contract, answer): (Option<&PendingContract>, &Answer),
     plan: &Plan,
     sha: &str,
 ) -> Value {
@@ -212,7 +242,8 @@ pub fn plan_json(
         .map(|w| json!({"code": w.code, "module": w.module, "pointer": w.pointer, "message": w.message}))
         .collect();
     json!({
-        "framework_pending": pending,
+        "framework_pending": framework.pending,
+        "framework_unknown": framework.unknown,
         "installed": installed,
         "dev": dev,
         "risk": format!("{:?}", plan.risk()),
@@ -221,19 +252,21 @@ pub fn plan_json(
         "warnings": warnings,
         "disabled": plan.disabled,
         "pending_contract": contract.map(contract_json),
+        "serves": answer.serves.map(serves_name),
+        "refused": answer.refused,
         "unknown": null,
     })
 }
 
 fn write_plan(
     out: &mut dyn Write,
-    pending: &[&str],
+    framework: Framework<'_>,
     (state, dev): (&State, bool),
-    contract: Option<&PendingContract>,
+    (contract, answer): (Option<&PendingContract>, &Answer),
     plan: &Plan,
     sha: &str,
 ) -> Result<(), CliError> {
-    write_framework(out, pending)?;
+    write_framework(out, framework)?;
     let installed: Vec<String> = state
         .target
         .iter()
@@ -252,6 +285,10 @@ fn write_plan(
     if let Some(contract) = contract {
         write_contract(out, contract)?;
     }
+    if let Some(as_is) = answer.serves {
+        return write_as_is(out, as_is, framework.unknown);
+    }
+    write_refusal(out, answer.refused.as_deref())?;
     writeln!(
         out,
         "schema plan: {} step(s), risk {:?}, sha256 {sha}",
@@ -284,8 +321,8 @@ fn write_plan(
 /// `zn migrate`.
 ///
 /// # Errors
-/// `ZN-H430`, `ZN-H431`, `ZN-H434`, `ZN-M102`, `ZN-M110`, `ZN-M131`, `ZN-M145`, database errors
-/// and the executor's `ZN-M` errors.
+/// `ZN-H430`, `ZN-H431`, `ZN-H434`, `ZN-M102`, `ZN-M110`, `ZN-M114`, `ZN-M131`, `ZN-M145`, database
+/// errors and the executor's `ZN-M` errors.
 pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, CliError> {
     let a = args::parse(rest, MIGRATE_OPTS, "migrate")?;
     a.at_most(0, "migrate")?;
@@ -317,8 +354,7 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
             let control = control(&config).await?;
             let db = pool(&config).await?;
             zn_server::startup::check_pool(&db, &config.app_role).await?;
-            let executor = Executor::new(owner, config.app_role.clone(), db)
-                .with_audit_body(config.audit.body);
+            let executor = zn_server::startup::executor(&config, owner, db)?;
             let dev = a.switch("mark-dev");
             if dev {
                 executor.mark_dev().await?;
@@ -343,6 +379,11 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
                 },
                 ..config.install_options()
             };
+            if options.contract {
+                // Said before it happens; stdout holds one object with --json.
+                let out = if json { &mut *io.err } else { &mut *io.out };
+                writeln!(out, "{CONTRACT_NOTICE}")?;
+            }
             let outcome = executor.run(&modules, &tenants, &options).await?;
             Ok::<_, CliError>((applied, dev, outcome))
         }),
@@ -367,12 +408,12 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
 /// `ZN-C710`.
 pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
     if o.older {
-        writeln!(
-            out,
-            "a newer release is installed: nothing planned or applied (an older release serves \
-             against it)"
-        )?;
-        return Ok(());
+        let as_is = if o.one_behind {
+            AsIs::OneBehind
+        } else {
+            AsIs::Settled
+        };
+        return write_as_is(out, as_is, &o.newer);
     }
     match o.release {
         Some(id) => writeln!(
@@ -559,6 +600,8 @@ pub fn migrate_json(applied: &[&str], dev: bool, o: &Outcome, sent: zn_obs::Stat
         "framework_applied": applied,
         "dev_flagged": dev,
         "older": o.older,
+        "one_behind": o.one_behind,
+        "framework_unknown": o.newer,
         "release": o.release,
         "steps_planned": o.plan.steps.len(),
         "steps_ran": o.ran,
@@ -641,10 +684,12 @@ fn write_contract(out: &mut dyn Write, c: &PendingContract) -> Result<(), CliErr
 const UNKNOWN: &str = "the installed release and the contract it may still wait for cannot be read \
                        until zn migrate has applied the framework migrations";
 
-/// `zn plan --json` when what is installed is unknown: the keys of [`plan_json`], null.
-fn unknown_json(pending: &[&str]) -> Value {
+/// `zn plan --json` when what is installed is unknown: the keys of [`plan_json`], null but for the
+/// framework migrations and the refusal of two histories (`diverged`).
+fn unknown_json(framework: Framework<'_>, diverged: Option<&migrate::MigrateError>) -> Value {
     json!({
-        "framework_pending": pending,
+        "framework_pending": framework.pending,
+        "framework_unknown": framework.unknown,
         "installed": null,
         "dev": null,
         "risk": null,
@@ -653,11 +698,22 @@ fn unknown_json(pending: &[&str]) -> Value {
         "warnings": null,
         "disabled": null,
         "pending_contract": null,
+        "serves": null,
+        "refused": diverged.map(ToString::to_string),
         "unknown": UNKNOWN,
     })
 }
 
-fn write_framework(out: &mut dyn Write, pending: &[&str]) -> Result<(), CliError> {
+fn write_framework(out: &mut dyn Write, framework: Framework<'_>) -> Result<(), CliError> {
+    let Framework { pending, unknown } = framework;
+    if !unknown.is_empty() {
+        writeln!(
+            out,
+            "framework migrations this zn does not know: {} ({}): a newer zn migrated this database",
+            unknown.len(),
+            unknown.join(", ")
+        )?;
+    }
     if pending.is_empty() {
         writeln!(out, "framework migrations: up to date")?;
     } else {
@@ -667,6 +723,95 @@ fn write_framework(out: &mut dyn Write, pending: &[&str]) -> Result<(), CliError
             pending.len(),
             pending.join(", ")
         )?;
+    }
+    Ok(())
+}
+
+// ── what zn migrate answers, and a newer database (docs/decisions.md 5, #986, #265) ──
+
+/// Printed before `zn migrate --contract` runs: the contract ends the quick way back.
+const CONTRACT_NOTICE: &str = "--contract: once it ran, servers of the release before cannot start \
+                               on this database any more";
+
+/// The framework migrations of `zn plan`, by id.
+#[derive(Debug, Clone, Copy)]
+pub struct Framework<'a> {
+    /// This zn's that the ledger lacks, in order.
+    pub pending: &'a [&'static str],
+    /// The ledger's that this zn does not know, sorted: a newer zn migrated the database.
+    pub unknown: &'a [String],
+}
+
+/// What `zn migrate` without a flag answers for the modules on `ZN_MODULE_PATH`; it plans when both
+/// are `None`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Answer {
+    /// They serve as they are, with nothing planned.
+    pub serves: Option<AsIs>,
+    /// It refuses, with this text; the plan shown is the one `--downgrade` starts from.
+    pub refused: Option<String>,
+}
+
+impl Answer {
+    /// Of the executor's `answer`, or of the runner's refusal before it (`diverged`).
+    fn of(
+        answer: Result<Option<AsIs>, InstallError>,
+        diverged: Option<migrate::MigrateError>,
+    ) -> Self {
+        match (diverged, answer) {
+            (Some(e), _) => Self {
+                serves: None,
+                refused: Some(e.to_string()),
+            },
+            (None, Ok(serves)) => Self {
+                serves,
+                refused: None,
+            },
+            (None, Err(e)) => Self {
+                serves: None,
+                refused: Some(e.to_string()),
+            },
+        }
+    }
+}
+
+/// `serves` of `zn plan --json`.
+fn serves_name(as_is: AsIs) -> &'static str {
+    match as_is {
+        AsIs::Settled => "installed",
+        AsIs::OneBehind => "release_before",
+    }
+}
+
+fn write_refusal(out: &mut dyn Write, refused: Option<&str>) -> Result<(), CliError> {
+    if let Some(refused) = refused {
+        writeln!(out, "zn migrate refuses: {refused}")?;
+    }
+    Ok(())
+}
+
+/// Why nothing is planned or applied for a target that serves as it is, one line, and for the
+/// release before the way to a real downgrade.
+fn write_as_is(out: &mut dyn Write, as_is: AsIs, unknown: &[String]) -> Result<(), CliError> {
+    match as_is {
+        AsIs::OneBehind => writeln!(
+            out,
+            "schema: these modules are the release before the installed one: nothing planned or \
+             applied, they serve against the newer schema. To downgrade for good, run zn migrate \
+             --contract with the installed release and its zn, then zn migrate --downgrade with \
+             these"
+        )?,
+        AsIs::Settled if unknown.is_empty() => writeln!(
+            out,
+            "schema: a newer release stopped part way: nothing planned or applied, the installed \
+             modules serve"
+        )?,
+        AsIs::Settled => writeln!(
+            out,
+            "schema: a newer zn migrated this database (this zn does not know {}): nothing planned \
+             or applied, the installed modules serve",
+            zn_install::newer::named(unknown)
+        )?,
     }
     Ok(())
 }
@@ -715,7 +860,20 @@ mod tests {
             disabled: vec!["demo".to_owned()],
         };
         let mut out = Vec::new();
-        write_plan(&mut out, &[], (&State::default(), true), None, &plan, "abc")?;
+        let none = Framework {
+            pending: &[],
+            unknown: &[],
+        };
+        let plans = Answer::default();
+        let installed = State::default();
+        write_plan(
+            &mut out,
+            none,
+            (&installed, true),
+            (None, &plans),
+            &plan,
+            "abc",
+        )?;
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("framework migrations: up to date"), "{text}");
         assert!(text.contains("installed: nothing (dev database)"), "{text}");
@@ -725,8 +883,19 @@ mod tests {
         );
         assert!(text.contains("dev build: demo"), "{text}");
         assert!(!text.contains("--confirm-risk"), "{text}");
-        let v = plan_json(&["x"], (false, true), None, &plan, "abc");
+        let unknown = ["later-0001-x".to_owned()];
+        let framework = Framework {
+            pending: &["x"],
+            unknown: &unknown,
+        };
+        let v = plan_json(framework, (false, true), (None, &plans), &plan, "abc");
         assert_eq!(v["framework_pending"], json!(["x"]));
+        assert_eq!(v["framework_unknown"], json!(["later-0001-x"]));
+        assert_eq!(
+            (&v["serves"], &v["refused"]),
+            (&Value::Null, &Value::Null),
+            "it plans"
+        );
         assert_eq!(v["risk"], "R0");
         assert_eq!(v["disabled"], json!(["demo"]));
         Ok(())
@@ -778,6 +947,8 @@ mod tests {
             contracted: None,
             ran: 0,
             older: false,
+            one_behind: false,
+            newer: vec![],
             tenants: vec![report],
             held: vec![hold.clone()],
             holds: vec![hold],
@@ -822,6 +993,71 @@ mod tests {
             text.contains("delete jobs: waited 1200 ms, refused 2 held tenant job(s)"),
             "{text}"
         );
+        Ok(())
+    }
+
+    // ── what zn migrate answers | #986, #265 ──
+
+    #[test]
+    fn a_target_that_serves_as_it_is_says_why_and_a_refused_one_shows_its_plan()
+    -> Result<(), CliError> {
+        let plan = zn_install::apply::empty_plan();
+        let unknown = ["later-0001-x".to_owned()];
+        let state = State::default();
+        let shown = |unknown: &[String], answer: &Answer| -> Result<String, CliError> {
+            let framework = Framework {
+                pending: &[],
+                unknown,
+            };
+            let mut out = Vec::new();
+            write_plan(
+                &mut out,
+                framework,
+                (&state, false),
+                (None, answer),
+                &plan,
+                "abc",
+            )?;
+            Ok(String::from_utf8_lossy(&out).into_owned())
+        };
+        let serves = |as_is| Answer {
+            serves: Some(as_is),
+            refused: None,
+        };
+        let before = shown(&[], &serves(AsIs::OneBehind))?;
+        assert!(
+            before.contains("the release before the installed one"),
+            "{before}"
+        );
+        assert!(before.contains("then zn migrate --downgrade"), "{before}");
+        assert!(!before.contains("schema plan"), "{before}");
+        let beside = shown(&[], &serves(AsIs::Settled))?;
+        assert!(
+            beside.contains("a newer release stopped part way"),
+            "{beside}"
+        );
+        let newer = shown(&unknown, &serves(AsIs::Settled))?;
+        assert!(
+            newer.contains("framework migrations this zn does not know: 1 (later-0001-x)"),
+            "{newer}"
+        );
+        assert!(newer.contains("the installed modules serve"), "{newer}");
+        let refused = Answer::of(
+            Err(InstallError::TooOld {
+                modules: vec!["shop".to_owned()],
+            }),
+            None,
+        );
+        let text = shown(&[], &refused)?;
+        assert!(text.contains("zn migrate refuses: ZN-M085: "), "{text}");
+        assert!(text.contains("schema plan: 0 step(s)"), "{text}");
+        // Two histories win over whatever the releases say.
+        let diverged = migrate::MigrateError::Build("x".to_owned());
+        let both = Answer::of(Ok(Some(AsIs::Settled)), Some(diverged));
+        assert_eq!(both.serves, None);
+        assert!(both.refused.is_some_and(|t| t.starts_with("ZN-H431")));
+        assert_eq!(serves_name(AsIs::Settled), "installed");
+        assert_eq!(serves_name(AsIs::OneBehind), "release_before");
         Ok(())
     }
 }

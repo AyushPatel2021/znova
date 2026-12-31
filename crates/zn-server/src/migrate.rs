@@ -4,7 +4,9 @@
 //! refused beside another instance, `ZN-H496`); a start that does not migrate only reads which of
 //! [`ids`] are applied. On the owner connection it takes the migration advisory lock (waiting at
 //! most `ZN_MIGRATION_LOCK_WAIT_MS`), creates the `zn_migration` ledger if missing, and applies every
-//! entry of every list whose id is not recorded, list by list, in order. The lists ([`lists`]) come
+//! entry of every list whose id is not recorded, list by list, in order; a ledger that also holds ids
+//! no list knows stops it before any of them (`ZN-M114`). `zn tenant create` only reads where the
+//! ledger stands, under the same lock ([`standing`]). The lists ([`lists`]) come
 //! from each crate that owns framework tables: [`control`] here, then the `framework_migrations` of
 //! zn-auth, zn-install, zn-jobs, `zn_sql::across` (the cross-tenant listings, which read the job
 //! tables), `zn_sql::wave` (the `zn_guard` function of a wave's verdicts), request keys, the held
@@ -15,6 +17,7 @@
 
 use std::fmt;
 
+use zn_install::{Newer, NewerCause};
 use zn_sql::DbError;
 use zn_sql::Ident;
 use zn_sql::IdentError;
@@ -44,6 +47,10 @@ pub enum MigrateError {
     /// `ZN-H496`: a start that migrates (`ZN_MIGRATE_ON_START=on`) found other server instances
     /// connected (this many connections), so it ran nothing.
     Crowded { connections: i64 },
+    /// `ZN-M114`: the ledger holds migrations this binary does not know and lacks some it would
+    /// apply: the two histories differ, so nothing was applied (docs/decisions.md 5 "An older binary
+    /// on a newer database").
+    Diverged(Newer),
 }
 
 impl fmt::Display for MigrateError {
@@ -57,13 +64,16 @@ impl fmt::Display for MigrateError {
                  and run zn migrate before the rollout"
             );
         }
+        if let Self::Diverged(newer) = self {
+            return write!(f, "ZN-M114: {newer}");
+        }
         f.write_str("ZN-H431: ")?;
         match self {
             Self::DuplicateId(id) => write!(f, "framework migration id {id:?} appears twice"),
             Self::Failed { id, error } => write!(f, "framework migration {id:?} failed: {error}"),
             Self::Ledger(e) => write!(f, "the migration ledger is unavailable: {e}"),
             Self::Build(e) => write!(f, "a framework migration list cannot be built: {e}"),
-            Self::Crowded { .. } => Ok(()),
+            Self::Crowded { .. } | Self::Diverged(_) => Ok(()),
         }
     }
 }
@@ -71,11 +81,13 @@ impl fmt::Display for MigrateError {
 impl std::error::Error for MigrateError {}
 
 impl MigrateError {
-    /// The stable code: `ZN-H496` for a crowded start, `ZN-H431` for everything else.
+    /// The stable code: `ZN-H496` for a crowded start, `ZN-M114` for histories that differ,
+    /// `ZN-H431` for everything else.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             Self::Crowded { .. } => "ZN-H496",
+            Self::Diverged(_) => "ZN-M114",
             _ => "ZN-H431",
         }
     }
@@ -197,8 +209,10 @@ async fn apply_locked(
 ) -> Result<Vec<&'static str>, MigrateError> {
     m.ensure_ledger().await.map_err(MigrateError::Ledger)?;
     let applied = m.applied().await.map_err(MigrateError::Ledger)?;
+    let pending = pending(lists, &applied)?;
+    refuse_diverged(lists, &applied, &pending)?;
     let mut done = Vec::new();
-    for entry in pending(lists, &applied)? {
+    for entry in pending {
         let mut tries = Tries::default();
         loop {
             // A failed entry left nothing behind, or resumes where it stopped, so it can run again.
@@ -459,6 +473,102 @@ pub fn relaxed_reads(
                 .map_err(|e| MigrateError::Build(e.to_string()))?,
         ],
     }])
+}
+
+// ── a ledger a newer zn wrote (docs/decisions.md 5 "An older binary on a newer database", #986) ──
+
+/// The ids of `applied` (the ledger's) that no entry of `lists` has, in the ledger's order.
+#[must_use]
+pub fn unknown(lists: &[Vec<FrameworkMigration>], applied: &[String]) -> Vec<String> {
+    let known: std::collections::HashSet<&str> = lists.iter().flatten().map(|m| m.id).collect();
+    applied
+        .iter()
+        .filter(|id| !known.contains(id.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// `ZN-M114` when the ledger both holds ids `lists` does not know and lacks some of theirs
+/// (`pending`): this binary's migrations would run on a schema they were not written for.
+///
+/// # Errors
+/// [`MigrateError::Diverged`].
+pub fn refuse_diverged(
+    lists: &[Vec<FrameworkMigration>],
+    applied: &[String],
+    pending: &[&FrameworkMigration],
+) -> Result<(), MigrateError> {
+    let ids = unknown(lists, applied);
+    if ids.is_empty() || pending.is_empty() {
+        return Ok(());
+    }
+    Err(MigrateError::Diverged(Newer {
+        ids,
+        cause: NewerCause::Diverged {
+            pending: pending.iter().map(|m| m.id.to_owned()).collect(),
+        },
+    }))
+}
+
+/// Where the ledger of a database stands against a binary's lists ([`standing`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    /// No ledger: never migrated.
+    Never,
+    /// These migrations of the binary are not applied, in order.
+    Pending(Vec<&'static str>),
+    /// Every one is applied, and these besides, which the binary does not know.
+    Newer(Vec<String>),
+    /// Exactly the binary's.
+    Current,
+}
+
+/// Where the ledger stands against `lists`, for a command that must not migrate (`zn tenant
+/// create`): the owner connection and the lock wait of [`run_waiting`], read under the lock so a
+/// migration run beside it has ended, with nothing created and nothing applied: one statement
+/// besides taking and releasing the lock.
+///
+/// # Errors
+/// [`MigrateError::Diverged`]; [`MigrateError::Ledger`], with `ZN-S395` for a lock still held when
+/// the wait ran out; [`MigrateError::DuplicateId`].
+pub async fn standing(
+    url: &str,
+    lists: &[Vec<FrameworkMigration>],
+    lock_wait: LockWait,
+) -> Result<Standing, MigrateError> {
+    let m = Migrator::connect(url, LOCK_TIMEOUT_MS)
+        .await
+        .map_err(MigrateError::Ledger)?
+        .with_lock_wait(lock_wait);
+    m.lock().await.map_err(MigrateError::Ledger)?;
+    let applied = m.applied().await;
+    // Ending the connection releases the lock as well; unlocking first lets a waiter go sooner.
+    let unlocked = m.unlock().await;
+    let standing = match applied {
+        Ok(applied) => judge(lists, &applied)?,
+        Err(e) if e.sqlstate() == Some(UNDEFINED_TABLE) => Standing::Never,
+        Err(e) => return Err(MigrateError::Ledger(e)),
+    };
+    unlocked.map_err(MigrateError::Ledger)?;
+    Ok(standing)
+}
+
+/// SQLSTATE `undefined_table`: a database never migrated has no ledger.
+const UNDEFINED_TABLE: &str = "42P01";
+
+/// The decision of [`standing`] on the ids it read.
+fn judge(lists: &[Vec<FrameworkMigration>], applied: &[String]) -> Result<Standing, MigrateError> {
+    let pending = pending(lists, applied)?;
+    refuse_diverged(lists, applied, &pending)?;
+    if !pending.is_empty() {
+        return Ok(Standing::Pending(pending.iter().map(|m| m.id).collect()));
+    }
+    let newer = unknown(lists, applied);
+    Ok(if newer.is_empty() {
+        Standing::Current
+    } else {
+        Standing::Newer(newer)
+    })
 }
 
 #[cfg(test)]
@@ -830,5 +940,48 @@ mod tests {
             }
         }
         assert_eq!(number("server-0006-control-audit"), "server-0006");
+    }
+
+    // ── a ledger a newer zn wrote | #986 ──
+
+    #[test]
+    fn a_ledger_is_never_migrated_from_two_histories() {
+        let lists = vec![
+            vec![entry("server-1"), entry("server-2")],
+            vec![entry("auth-1")],
+        ];
+        let held = |ids: &[&str]| ids.iter().map(|&id| id.to_owned()).collect::<Vec<_>>();
+        let all = ["auth-1", "server-1", "server-2"];
+        assert_eq!(judge(&lists, &held(&all)), Ok(Standing::Current));
+        assert_eq!(
+            judge(&lists, &held(&["server-1"])),
+            Ok(Standing::Pending(vec!["server-2", "auth-1"]))
+        );
+        let newer = held(&["auth-1", "later-1", "later-2", "server-1", "server-2"]);
+        assert_eq!(unknown(&lists, &newer), ["later-1", "later-2"]);
+        assert_eq!(
+            judge(&lists, &newer),
+            Ok(Standing::Newer(held(&["later-1", "later-2"])))
+        );
+        let both = held(&["later-1", "server-1", "server-2"]);
+        let refused = judge(&lists, &both);
+        let expected = MigrateError::Diverged(Newer {
+            ids: held(&["later-1"]),
+            cause: NewerCause::Diverged {
+                pending: held(&["auth-1"]),
+            },
+        });
+        assert_eq!(refused, Err(expected.clone()));
+        assert_eq!(expected.code(), "ZN-M114");
+        let text = expected.to_string();
+        assert!(
+            text.starts_with("ZN-M114: a newer zn migrated this database"),
+            "{text}"
+        );
+        assert!(
+            text.contains("later-1") && text.contains("auth-1"),
+            "{text}"
+        );
+        assert!(!text.contains("ZN-H431"), "{text}");
     }
 }

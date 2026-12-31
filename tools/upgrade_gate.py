@@ -970,7 +970,8 @@ def second_run_problems(plan: dict, second: dict, idle: dict) -> list[str]:
     out = []
     label = "check 4 (a second run changes nothing):"
     if plan["framework_pending"] or plan["steps"]:
-        out.append(f"{label} zn plan still lists {plan['framework_pending']} and {len(plan['steps'])} step(s)")
+        out.append(f"{label} zn plan still lists {plan['framework_pending']} and "
+                   f"{len(plan['steps'] or [])} step(s)")
     if second["framework_applied"] or second["steps_ran"] or second["tenants"] or second["holds"]:
         out.append(f"{label} the second run did work: {json.dumps(second)[:500]}")
     if (second["statements"], second["round_trips"]) != (idle["statements"], idle["round_trips"]):
@@ -2063,6 +2064,9 @@ def self_test() -> None:
     assert any("did work" in p for p in second_run_problems(plan, {**idle, "tenants": [{"tenant": 1}]}, idle))
     assert any("sent 9" in p for p in second_run_problems(plan, {**idle, "statements": 9}, idle))
     assert any("still lists" in p for p in second_run_problems({"framework_pending": ["x-0001-y"], "steps": []}, idle, idle))
+    # With an install migration pending `zn plan --json` knows no steps: the finding still comes (#986).
+    unknown = {"framework_pending": ["install-0001-y"], "steps": None}
+    assert any("0 step(s)" in p for p in second_run_problems(unknown, idle, idle))
     # Check 4's exact bookkeeping list.
     saved_b = dict(RUN_BOOKKEEPING)
     RUN_BOOKKEEPING.clear()

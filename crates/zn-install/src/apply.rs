@@ -7,8 +7,10 @@
 //!    skipped by name and a different target could bind to them; it runs the steps it recorded
 //!    ([`crate::steps`]), whatever this planner would plan. A target that drops an installed
 //!    module (`ZN-M084`) or lowers a version alongside raised ones (`ZN-M085`) is refused unless
-//!    [`Gate::downgrade`]; a target that only lowers versions is an older release starting during a
-//!    rolling deploy, which plans nothing.
+//!    [`Gate::downgrade`]; the release directly before the settled one, until its contract runs, is an
+//!    older release starting during a rolling deploy, which plans nothing, and one further back is
+//!    refused (`ZN-M085`). On a database a newer zn migrated ([`Gate::newer`]) the installed target
+//!    plans nothing either, and any other is `ZN-M114` ([`crate::stand`]).
 //! 2. The plan from the installed state to the target is refused for a dev build on a database not
 //!    flagged `dev` (`ZN-M070`), and above the risk applied without approval unless that exact plan
 //!    (its SHA-256) was approved (`ZN-M071`).
@@ -44,6 +46,7 @@ use zn_sql::ddl::{AppRole, DdlOp, IndexFilter, PartialIndex};
 use crate::bundle::sha256_hex;
 use crate::error::{InstallError, RelaxCause};
 use crate::release::State;
+use crate::stand::{self, AsIs, Asked};
 use crate::steps::{self, NotRecorded};
 
 /// SQLSTATEs after which a DDL step is tried again: `lock_not_available` (`55P03`, a table lock was
@@ -137,9 +140,12 @@ pub struct Schema {
     pub contracted: Option<i64>,
     /// Ops that ran (ops already in place are skipped).
     pub ran: usize,
-    /// The target is an older release of the installed modules (a rolling deploy restarting an older
-    /// process): nothing was planned or applied, and the per-tenant steps are skipped.
+    /// The target serves as it is, with nothing planned or applied and the per-tenant steps skipped:
+    /// the release before the installed one (a rolling deploy restarting an older process), the
+    /// settled one beside a release that stopped part way, or the installed one on a newer database.
     pub older: bool,
+    /// `older` because the target is the release directly before the installed one.
+    pub one_behind: bool,
     /// The release serving after this run built the installed numbered fields' unique indexes
     /// (docs/decisions.md 7.17 part 4): until one does, a tenant held for repeated numbers stays held.
     /// A release this run recorded builds them; a resumed one did as it recorded.
@@ -194,6 +200,23 @@ pub struct Gate {
     /// The key of the run's target (`crate::sync::key`), recorded on a release the run makes: a
     /// tenant whose finished target holds it is not behind that release (#849).
     pub sync_key: String,
+    /// The framework migrations the ledger holds and this binary does not know: a newer zn migrated
+    /// (docs/decisions.md 5 "An older binary on a newer database"). Then only a downgrade plans, it
+    /// keeps the path indexes it does not want, and no contract runs.
+    pub newer: Vec<String>,
+    /// The run's own release still expanding, which its second pass finishes without the numbered
+    /// builds: on a newer database any other is the newer zn's to finish.
+    pub resumes: Option<i64>,
+}
+
+impl Gate {
+    fn asked(&self) -> Asked<'_> {
+        Asked {
+            newer: &self.newer,
+            downgrade: self.downgrade,
+            resumes: self.resumes,
+        }
+    }
 }
 
 /// The SHA-256 a human approves: of the expand script, a newline and the contract script.
@@ -208,6 +231,7 @@ pub fn plan_sha256(plan: &Plan) -> String {
 }
 
 /// The recorded releases a run starts from.
+#[derive(Debug)]
 pub(crate) struct Releases {
     /// The newest release whose expand steps all ran, and its state (empty on a fresh database).
     pub settled: Option<Release>,
@@ -215,6 +239,8 @@ pub(crate) struct Releases {
     /// The state of the release before `settled`, which its contract is planned from when it
     /// recorded no steps.
     pub before: State,
+    /// Whether a release was recorded before `settled`: without one `before` is the empty state.
+    pub has_before: bool,
     /// A release whose expand steps stopped part way.
     pub expanding: Option<Expanding>,
     /// Which of these releases a framework recorded that builds the installed numbered fields'
@@ -283,6 +309,7 @@ pub(crate) fn from_rows(latest: Vec<Release>) -> Result<Releases, InstallError> 
         }
         None => State::default(),
     };
+    let has_before = latest.peek().is_some();
     let before = match latest.next() {
         Some(r) => {
             numbered.before = r.numbered_indexes;
@@ -295,6 +322,7 @@ pub(crate) fn from_rows(latest: Vec<Release>) -> Result<Releases, InstallError> 
         settled,
         state,
         before,
+        has_before,
         expanding,
         numbered,
         ids,
@@ -307,6 +335,13 @@ pub(crate) struct Versions {
     pub removed: Vec<String>,
     pub lower: Vec<String>,
     pub higher: Vec<String>,
+}
+
+impl Versions {
+    /// Every difference lowers a version: an older release of the installed modules.
+    pub fn only_lower(&self) -> bool {
+        self.removed.is_empty() && self.higher.is_empty() && !self.lower.is_empty()
+    }
 }
 
 fn semver(v: &str) -> Option<(u64, u64, u64)> {
@@ -360,12 +395,17 @@ pub(crate) async fn schema(
         contracted: None,
         ran: 0,
         older: false,
+        one_behind: false,
         numbered: r.numbered.settled,
         repeats: None,
         cascade: crate::cascade::CascadeWaits::default(),
     };
-    if serves_as_is(&r, &state, target, gate)? {
-        out.older = true;
+    if let Some(as_is) = stand::answer(&r, target, gate.asked())? {
+        (out.older, out.one_behind) = (true, as_is == AsIs::OneBehind);
+        if !gate.newer.is_empty() {
+            // The relaxed mark is the newer zn's too: this run writes nothing.
+            return Ok(out);
+        }
         return marked(m, out, newest, &view).await;
     }
     let (plan, sha, repeats) =
@@ -486,7 +526,9 @@ async fn admit(
     refuse_relax_before_view(m, plan, (newest, r.expanding.is_some()), view, gate).await
 }
 
-fn empty_plan() -> Plan {
+/// The plan of a run that plans nothing.
+#[must_use]
+pub fn empty_plan() -> Plan {
     Plan {
         lock_timeout_ms: zn_schema::LOCK_TIMEOUT_MS,
         steps: vec![],
@@ -524,7 +566,7 @@ fn plan_next(
         retired,
         app_role,
         ((Some(&held), None), ids),
-        (older_files, numbered),
+        (older_files, numbered, false),
     )
 }
 
@@ -549,7 +591,7 @@ fn plan_recorded(
         &state.retired(),
         app_role,
         ((path_indexes, Some(&recorded)), ids),
-        (state.file_handles(), numbered),
+        (state.file_handles(), numbered, false),
     )
 }
 
@@ -560,15 +602,15 @@ type Paths<'a> = (
     Option<&'a BTreeSet<PathIndex>>,
 );
 
-/// `(paths, ids)`: [`Paths`] and [`PlanInput::ids`]; `(older_files,
-/// numbered_held)`: [`PlanInput::older_files`] and [`PlanInput::numbered_held`].
+/// `(paths, ids)`: [`Paths`] and [`PlanInput::ids`]; `(older_files, numbered_held,
+/// keep_path_indexes)`: the fields of [`PlanInput`] of those names.
 fn plan_for(
     state: &State,
     target: &[Manifest],
     retired: &Retired,
     app_role: &AppRole,
     ((path_indexes, path_indexes_recorded), ids): (Paths<'_>, Ids),
-    (older_files, numbered_held): (bool, bool),
+    (older_files, numbered_held, keep_path_indexes): (bool, bool, bool),
 ) -> Result<Plan, InstallError> {
     let catalog = state.catalog()?;
     zn_schema::plan(&PlanInput {
@@ -582,7 +624,7 @@ fn plan_for(
         older_files,
         numbered_held,
         ids,
-        keep_path_indexes: false,
+        keep_path_indexes,
     })
     .map_err(InstallError::Plan)
 }
@@ -656,59 +698,19 @@ async fn apply(m: &Migrator, step: &Step, gate: &Gate) -> Result<bool, InstallEr
     }
 }
 
-/// Whether `target` is the settled release or an older one that must serve without planning, and
-/// the refusals for targets that drop, lower or race installed modules.
-fn serves_as_is(
-    r: &Releases,
-    state: &State,
-    target: &[Manifest],
-    gate: &Gate,
-) -> Result<bool, InstallError> {
-    let compared = versions(&state.installed, target);
-    let only_lower =
-        compared.removed.is_empty() && compared.higher.is_empty() && !compared.lower.is_empty();
-    if let Some(newer) = &r.expanding
-        && newer.state.target != target
-    {
-        // The settled release (or an older one) restarting while a newer one stopped part way: it
-        // serves, since a half-applied expand only adds what it must tolerate anyway. Anything else
-        // would bind to the newer release's half-built objects.
-        if r.settled.is_some() && (state.target == target || only_lower) {
-            return Ok(true);
-        }
-        return Err(InstallError::Unfinished { release: newer.id });
-    }
-    if gate.downgrade {
-        return Ok(false);
-    }
-    if !compared.removed.is_empty() {
-        return Err(InstallError::Removed {
-            modules: compared.removed,
-        });
-    }
-    if only_lower {
-        // An older release starting while a newer one is installed (a rolling deploy): it serves
-        // against the newer schema, which still holds what it needs, and plans nothing.
-        return Ok(true);
-    }
-    if !compared.lower.is_empty() {
-        return Err(InstallError::Downgrade {
-            modules: compared.lower,
-        });
-    }
-    Ok(false)
-}
-
 /// The plan from the installed state to `target`; for a release resumed without its steps
 /// ([`resumed_plan`]) as it was planned: one that recorded no path indexes without them, any other
 /// with only the ones it recorded, so its hash matches; the next run adds the rest
 /// (docs/decisions.md section 5 "Indexes for declared paths"). The same for one recorded before the installed numbered fields' indexes were
 /// planned (7.17 part 4, #573), and for one recorded before ids were generated always ([`older_ids`]).
+/// `keep_path_indexes` ([`PlanInput::keep_path_indexes`]) is for a new plan on a newer database, never
+/// for a release planned again.
 fn plan_toward(
     r: &Releases,
     target: &[Manifest],
     retired: &Retired,
     app_role: &AppRole,
+    keep_path_indexes: bool,
 ) -> Result<Plan, InstallError> {
     let resumed = r.expanding.as_ref().map(|e| &e.state);
     let older = resumed.is_some_and(|recorded| recorded.path_indexes.is_none());
@@ -730,7 +732,7 @@ fn plan_toward(
         retired,
         app_role,
         (((!older).then_some(&held), recorded.as_ref()), ids),
-        (older_files, numbered),
+        (older_files, numbered, keep_path_indexes),
     )
 }
 
@@ -1010,17 +1012,19 @@ fn refuse_seen(seen: Seen, release: i64, columns: &[RelaxedColumn]) -> Result<()
 /// statement handed to another backend (a pooler in transaction or statement mode) stops the run
 /// before anything is applied. Never a proof that no pooler is there (docs/decisions.md section 3
 /// "The run's own session"). The same statement says whether the run's partition step has work
-/// for `due` (docs/decisions.md section 5 "Tenants already up to date").
+/// for `due` (docs/decisions.md section 5 "Tenants already up to date"), and which framework
+/// migrations of the ledger are not in `known` (none when no list is given).
 pub(crate) async fn held_releases(
     m: &Migrator,
     due: &zn_sql::control::migrator::Due,
-) -> Result<(Releases, bool), InstallError> {
-    let (latest, held, partitions_due) = m
-        .latest_releases_held_due(3, due)
+    known: Option<&[String]>,
+) -> Result<(Releases, bool, Vec<String>), InstallError> {
+    let start = m
+        .latest_releases_held_due(3, due, known)
         .await
         .map_err(InstallError::db("reading the schema release"))?;
-    refuse_unheld(held)?;
-    Ok((from_rows(latest)?, partitions_due))
+    refuse_unheld(start.held)?;
+    Ok((from_rows(start.releases)?, start.due, start.unknown))
 }
 
 /// `ZN-M166` unless the backend that answered holds the run's lock.
@@ -1192,9 +1196,9 @@ pub(crate) async fn without_numbered(
             .retain(|s| !builds_installed_number(&s.op, &r.state));
         (full, reduced)
     } else {
-        let full = plan_toward(&r, target, retired, app_role)?;
+        let full = plan_toward(&r, target, retired, app_role, false)?;
         r.numbered.expanding = false;
-        (full, plan_toward(&r, target, retired, app_role)?)
+        (full, plan_toward(&r, target, retired, app_role, false)?)
     };
     let now = plan_sha256(&reduced);
     let marked = m
@@ -1331,7 +1335,7 @@ async fn planned(
         let plan = resumed_plan(r, e, (target, retired, app_role))?;
         return Ok((plan, e.sha.clone(), None));
     }
-    let plan = plan_toward(r, target, retired, app_role)?;
+    let plan = plan_toward(r, target, retired, app_role, !gate.newer.is_empty())?;
     let (plan, repeats) =
         while_repeating(m, r, (target, retired, app_role), (gate, held), plan).await?;
     let sha = plan_sha256(&plan);
@@ -1730,7 +1734,7 @@ fn resumed_plan(
         }
         Err(why) => {
             warn_again(e.id, &why);
-            let plan = plan_toward(r, target, retired, app_role)?;
+            let plan = plan_toward(r, target, retired, app_role, false)?;
             if plan_sha256(&plan) != e.sha {
                 return Err(unfinished);
             }
@@ -2151,6 +2155,7 @@ mod tests {
             settled: None,
             state: State::default(),
             before: State::default(),
+            has_before: false,
             expanding: expanding.map(|state| Expanding {
                 id: 2,
                 sha: String::new(),

@@ -12,10 +12,11 @@ use zn_auth::{Auth, AuthConfig, AuthError, BreachedFile, Principal, PrincipalSou
 use zn_engine::manifest::Manifest;
 use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
-use zn_install::{Executor, Module, State};
+use zn_install::{Executor, InstallError, Module, Newer, NewerCause, State};
 use zn_server::admission::{Holds, tenant_admission};
 use zn_server::config::Config;
 use zn_server::local::Local;
+use zn_server::migrate::Standing;
 use zn_server::principal::Principals;
 use zn_server::state::AppState;
 use zn_sql::Db;
@@ -32,11 +33,13 @@ use crate::error::CliError;
 const UNIQUE_VIOLATION: &str = "23505";
 
 /// Creates the tenant, installs its modules and creates its administrator; resumes a run that
-/// stopped before the user was created.
+/// stopped before the user was created. Everything that would refuse the database is judged before
+/// the tenant's row is written, and no framework migration is applied: a create never changes the
+/// schema the others run on (docs/decisions.md 7.1).
 ///
 /// # Errors
-/// `ZN-C707`, `ZN-C708`, and the errors of configuration, migrations, the executor, the database
-/// and sign-in.
+/// `ZN-C707`, `ZN-C708`, `ZN-M114` on a database a newer zn migrated, and the errors of
+/// configuration, migrations, the executor, the database and sign-in.
 pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
     // Before anything connects: the operator the password's audit record names.
     let operator = crate::operator::operator(env)?;
@@ -47,13 +50,7 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
     let declared = Registry::load(&manifests, &Catalog::default())
         .map_err(zn_install::InstallError::Manifests)?;
     shape(&declared, request)?;
-    zn_server::migrate::run_waiting(
-        crate::database::owner(&config, "tenant create")?,
-        &lists(&config)?,
-        config.install.lock_wait,
-        config.install.concurrent_lock,
-    )
-    .await?;
+    migrated(&config).await?;
     let open = Open::new(&config, modules).await?;
     release_matches(&open.state.target, &manifests)?;
     let (tenant, resumed) = match open.control.tenant_for_host(&request.host).await? {
@@ -72,6 +69,11 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
         .executor
         .run(&open.modules, &[tenant], &config.install_options())
         .await?;
+    if outcome.older {
+        // A newer release came in since the check: this run moved no tenant, so the new one has no
+        // data yet; the installed release's zn resumes it by its host.
+        return Err(newer(outcome.newer));
+    }
     let shape = shape(&outcome.registry, request)?;
     // The run's own holds: the executor read this tenant's already.
     let holds = Holds::new(outcome.holds, 1);
@@ -246,12 +248,8 @@ impl Open {
         let control = crate::database::control(config).await?;
         let db = pool(config).await?;
         zn_server::startup::check_pool(&db, &config.app_role).await?;
-        let executor = Executor::new(
-            crate::database::owner(config, "tenant create")?,
-            config.app_role.clone(),
-            db.clone(),
-        )
-        .with_audit_body(config.audit.body);
+        let owner = crate::database::owner(config, "tenant create")?;
+        let executor = zn_server::startup::executor(config, owner, db.clone())?;
         let (state, _dev) = executor.installed().await?;
         Ok(Self {
             control,
@@ -327,10 +325,7 @@ pub fn release_matches(installed: &[Manifest], target: &[Manifest]) -> Result<()
         return Ok(());
     }
     if installed.is_empty() {
-        return Err(CliError::Bootstrap(
-            "no modules are installed yet: run zn migrate first (it installs ZN_MODULE_PATH)"
-                .to_owned(),
-        ));
+        return Err(nothing_installed());
     }
     let mut lower = Vec::new();
     let mut other = Vec::new();
@@ -704,6 +699,45 @@ fn set_by<'a>(operator: &str, model: &'a str) -> Result<SetBy<'a>, CliError> {
         model,
         host: None,
     })
+}
+
+// ── the ledger is judged, never changed (docs/decisions.md 7.1, #986) ──
+
+/// Refuses a database whose framework migrations are not exactly this zn's, read under the migration
+/// lock, so a run beside it has ended ([`zn_server::migrate::standing`]); nothing is applied.
+///
+/// # Errors
+/// `ZN-C708` for one never migrated or with migrations still to apply, `ZN-M114` for one a newer zn
+/// migrated, `ZN-H431`.
+async fn migrated(config: &Config) -> Result<(), CliError> {
+    let owner = crate::database::owner(config, "tenant create")?;
+    let wait = config.install.lock_wait;
+    match zn_server::migrate::standing(owner, &lists(config)?, wait).await? {
+        Standing::Current => Ok(()),
+        Standing::Never => Err(nothing_installed()),
+        Standing::Pending(ids) => Err(CliError::Bootstrap(format!(
+            "{} framework migration(s) of this zn are not applied ({}): run zn migrate first; a \
+             tenant is only added to a database that is up to date",
+            ids.len(),
+            ids.join(", ")
+        ))),
+        Standing::Newer(ids) => Err(newer(ids)),
+    }
+}
+
+fn nothing_installed() -> CliError {
+    CliError::Bootstrap(
+        "no modules are installed yet: run zn migrate first (it installs ZN_MODULE_PATH)"
+            .to_owned(),
+    )
+}
+
+/// `ZN-M114`: a newer release is installed (`ids`: the framework migrations this zn does not know).
+fn newer(ids: Vec<String>) -> CliError {
+    CliError::Install(InstallError::NewerFramework(Newer {
+        ids,
+        cause: NewerCause::Tenant,
+    }))
 }
 
 #[cfg(test)]

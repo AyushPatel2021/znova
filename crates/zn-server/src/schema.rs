@@ -19,7 +19,7 @@ use axum::middleware::from_fn_with_state;
 use axum::response::Response;
 use axum::routing::get;
 use zn_engine::manifest::Manifest;
-use zn_install::{Behind, Fit, State};
+use zn_install::{Behind, Fit, Newer, NewerCause, State};
 use zn_sql::DbError;
 use zn_sql::control::Control;
 
@@ -39,17 +39,17 @@ pub struct Served {
     /// The installed state (the settled release's): its catalog resolves the registry.
     pub state: State,
     pub dev: bool,
-    /// The installed release is newer than this one (a rolling deploy).
+    /// This release is the one directly before the installed one (a rolling deploy).
     pub older: bool,
     /// How many tenants have no finished install run (a held one among them), up to
     /// [`zn_sql::control::UNSYNCED_CAP`]: the others serve on the data steps they last finished,
     /// which the start logs. The holds themselves are listed in one statement
     /// ([`crate::holds::read`]).
     pub unsynced: zn_sql::db::Counted,
-    /// A newer release migrated (the ledger holds framework migrations this binary does not know):
-    /// the start's across role check tolerates the reviewed functions it added
+    /// The framework migrations of the ledger this binary does not know: a newer release migrated.
+    /// While there is one, the start's across role check tolerates the reviewed functions it added
     /// ([`crate::startup::check_across_role`]).
-    pub newer: bool,
+    pub newer: Vec<String>,
 }
 
 /// The outcome of one check.
@@ -57,7 +57,7 @@ pub struct Served {
 pub enum Check {
     /// The schema fits: serve.
     Ready(Served),
-    /// Not servable until `zn migrate` runs (`ZN-H495`), and why.
+    /// Not servable yet (`ZN-H495`): why, and what to run.
     Behind(String),
     /// The version could not be read (`ZN-H502`), and why; checked again.
     Failed(String),
@@ -75,10 +75,12 @@ pub async fn check(control: &Control, ids: &[&str], target: &[Manifest]) -> Chec
 
 fn unreadable(e: &DbError) -> Check {
     match e.sqlstate() {
-        Some(UNDEFINED_TABLE) => Check::Behind(format!("the framework tables do not exist ({e})")),
+        Some(UNDEFINED_TABLE) => Check::Behind(format!(
+            "the framework tables do not exist ({e}); run zn migrate"
+        )),
         Some(NO_PRIVILEGE) => Check::Behind(format!(
             "the control role cannot read the schema version ({e}); the framework migrations grant \
-             it to the ZN_CONTROL_ROLE they ran with"
+             it to the ZN_CONTROL_ROLE they ran with; run zn migrate"
         )),
         _ => Check::Failed(e.to_string()),
     }
@@ -87,14 +89,24 @@ fn unreadable(e: &DbError) -> Check {
 /// The decision of [`check`] on what it read.
 fn judge(version: zn_sql::control::SchemaVersion, target: &[Manifest]) -> Check {
     if !version.missing.is_empty() {
-        return Check::Behind(Behind::Framework(version.missing).to_string());
+        return behind(&if version.newer.is_empty() {
+            Behind::Framework(version.missing)
+        } else {
+            // Its own zn migrate refuses two histories (ZN-M114), so the log never advises it.
+            Behind::Newer(Newer {
+                ids: version.newer,
+                cause: NewerCause::Diverged {
+                    pending: version.missing,
+                },
+            })
+        });
     }
-    match zn_install::fit(version.releases, target) {
-        Ok((Fit::Behind(b), _)) => Check::Behind(b.to_string()),
+    match zn_install::fit(version.releases, target, &version.newer) {
+        Ok((Fit::Behind(b), _)) => behind(&b),
         // The executor records the release before its data half: while a run holds the lock this
         // target is not served yet. A newer release (an older binary in a rolling deploy) still
         // serves, so the pods of the previous release keep their capacity during the run.
-        Ok((Fit::Same, _)) if version.running => Check::Behind(Behind::Running.to_string()),
+        Ok((Fit::Same, _)) if version.running => behind(&Behind::Running),
         Ok((fit, state)) => Check::Ready(Served {
             state,
             dev: version.dev,
@@ -106,6 +118,11 @@ fn judge(version: zn_sql::control::SchemaVersion, target: &[Manifest]) -> Check 
     }
 }
 
+/// `b` as a check's answer: the reason, then what to run.
+fn behind(b: &Behind) -> Check {
+    Check::Behind(format!("{b}{}", b.advice()))
+}
+
 /// Logs `check` while waiting; marks `failed` for the waiting answers.
 fn note(check: &Check, failed: &AtomicBool) {
     match check {
@@ -114,7 +131,7 @@ fn note(check: &Check, failed: &AtomicBool) {
             failed.store(false, Ordering::Relaxed);
             tracing::warn!(
                 code = code::SCHEMA_BEHIND,
-                "not ready: the database schema is not one this release serves: {why}; run zn migrate"
+                "not ready: the database schema is not one this release serves: {why}"
             );
         }
         Check::Failed(why) => {
@@ -209,23 +226,37 @@ mod tests {
         .unwrap_or_else(|e| panic!("{e}"))
     }
 
+    fn release(id: i64, phase: ReleasePhase, target: &[Manifest]) -> Release {
+        let state = State {
+            target: target.to_vec(),
+            installed: target.to_vec(),
+            ..State::default()
+        };
+        Release {
+            id,
+            phase,
+            plan_sha256: String::new(),
+            state: state.to_json().unwrap_or_else(|e| panic!("{e}")),
+            numbered_indexes: true,
+            ids_always: true,
+            steps: None,
+        }
+    }
+
+    /// `v2` installed over `v1`, its contract still to run.
+    fn upgraded(v1: &[Manifest], v2: &[Manifest]) -> SchemaVersion {
+        SchemaVersion {
+            releases: vec![
+                release(2, ReleasePhase::Expanded, v2),
+                release(1, ReleasePhase::Contracted, v1),
+            ],
+            ..version(&[], None)
+        }
+    }
+
     fn version(missing: &[&str], target: Option<&[Manifest]>) -> SchemaVersion {
-        let releases = target.map_or_else(Vec::new, |t| {
-            let state = State {
-                target: t.to_vec(),
-                installed: t.to_vec(),
-                ..State::default()
-            };
-            vec![Release {
-                id: 1,
-                phase: ReleasePhase::Expanded,
-                plan_sha256: String::new(),
-                state: state.to_json().unwrap_or_else(|e| panic!("{e}")),
-                numbered_indexes: true,
-                ids_always: true,
-                steps: None,
-            }]
-        });
+        let releases =
+            target.map_or_else(Vec::new, |t| vec![release(1, ReleasePhase::Expanded, t)]);
         SchemaVersion {
             missing: missing.iter().map(|&m| m.to_owned()).collect(),
             dev: true,
@@ -234,7 +265,7 @@ mod tests {
                 n: 1,
                 capped: false,
             },
-            newer: false,
+            newer: vec![],
             releases,
         }
     }
@@ -252,6 +283,7 @@ mod tests {
             &v1,
         ));
         assert!(why.contains("server-0002-control-reads"), "{why}");
+        assert!(why.ends_with("; run zn migrate"), "{why}");
         assert!(behind(judge(version(&[], None), &v1)).contains("no module is installed"));
         assert!(behind(judge(version(&[], Some(&v1)), &v2)).contains("not installed yet"));
         match judge(version(&[], Some(&v1)), &v1) {
@@ -262,10 +294,14 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        match judge(version(&[], Some(&v2)), &v1) {
+        match judge(upgraded(&v1, &v2), &v1) {
             Check::Ready(s) => assert!(s.older, "a newer release installed"),
             other => panic!("{other:?}"),
         }
+        // Never installed here, so nothing says the schema still holds what it needs (#265).
+        let why = behind(judge(version(&[], Some(&v2)), &v1));
+        assert!(why.contains("not the release before"), "{why}");
+        assert!(why.contains("zn migrate --downgrade"), "{why}");
         let mut bad = version(&[], Some(&v1));
         bad.releases[0].state = json!({"nope": true});
         assert!(matches!(judge(bad, &v1), Check::Failed(_)));
@@ -283,7 +319,11 @@ mod tests {
             Check::Behind(why) => assert!(why.contains("holds the migration lock"), "{why}"),
             other => panic!("{other:?}"),
         }
-        match judge(running(&v2), &v1) {
+        let deploying = SchemaVersion {
+            running: true,
+            ..upgraded(&v1, &v2)
+        };
+        match judge(deploying, &v1) {
             Check::Ready(s) => assert!(s.older, "the previous release keeps serving"),
             other => panic!("{other:?}"),
         }
@@ -311,6 +351,46 @@ mod tests {
             unreadable(&DbError::Connect("down".to_owned())),
             Check::Failed(_)
         ));
+    }
+
+    // ── an older binary on a newer database | #986 ──
+
+    #[test]
+    fn a_newer_database_serves_its_installed_release_and_never_advises_this_binarys_migrate() {
+        let v1 = [manifest("1.0.0")];
+        let v2 = [manifest("1.1.0")];
+        let newer = |version: SchemaVersion| SchemaVersion {
+            newer: vec!["later-0001-x".to_owned()],
+            ..version
+        };
+        match judge(newer(version(&[], Some(&v1))), &v1) {
+            Check::Ready(s) => {
+                assert!(!s.older);
+                assert_eq!(s.newer, ["later-0001-x"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        match judge(newer(upgraded(&v1, &v2)), &v1) {
+            Check::Ready(s) => assert!(s.older && !s.newer.is_empty()),
+            other => panic!("{other:?}"),
+        }
+        let refused = [
+            judge(newer(version(&[], Some(&v1))), &v2),
+            judge(
+                newer(version(&["server-0002-control-reads"], Some(&v1))),
+                &v1,
+            ),
+        ];
+        for check in refused {
+            match check {
+                Check::Behind(why) => {
+                    assert!(why.starts_with("ZN-M114: "), "{why}");
+                    assert!(why.contains("later-0001-x"), "{why}");
+                    assert!(!why.contains("run zn migrate"), "{why}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]
