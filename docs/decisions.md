@@ -10620,6 +10620,32 @@ election (nothing stored).
     (speed), but that entry is wider than the field's own, so `zn check` warns there too (`ZN-E330`,
     naming the field and the order's index; `paths::Order::wide`). Later: framework lengths for
     email, phone and url, so they can be indexed too.
+  - *Leakproof comparisons* (2026-12-30, #982). Under forced row-level security Postgres evaluates the tenant policy
+    before a statement's own conditions, and lets one of those into an index condition only when the function that
+    compares is marked leakproof. So an index on a path serves a type only when the type's comparisons are:
+
+    | Column | A comparison is an index condition for the application role |
+    |---|---|
+    | text, boolean, bigint, date, timestamptz, bytea | yes: `=`, `<`, `<=`, `>`, `>=`, `= ANY(list)`, a row comparison, a row membership, a join on the column |
+    | numeric (a decimal or money field) | no: the index gives the order only, and a filter or a deep page reads the tenant's rows up to it. To fix (#982) |
+    | jsonb, int4[] | no, and no index is planned for them |
+
+    A null test is an index condition for every type; `IS DISTINCT FROM`, `<> ALL` and `LIKE` (a prefix too) are for
+    none. One numeric column in a row comparison keeps the whole row out of the condition. The mark cannot be added:
+    it takes a superuser, which a managed Postgres does not give, and leaving out the forced row-level security is not
+    an option (7.1). The fix for numeric is a stored key column that sorts as the number does and whose comparisons are
+    leakproof (`bytea`); it comes in the next changes of #982, and until then a decimal or money path keeps its numeric
+    index, which `zn check` counts as covered.
+    *The gate*: `crates/zn-sql/tests/index_paths.rs` gives every `ColumnType` a table with the path's index and
+    explains, as the application role, in the custom plan and in the generic one (`GENERIC_PLAN`), every condition of
+    the query model on the column, rendered by zn-sql. The column must be in `Index Cond`, unless its type is in `OPEN`
+    (to fix, with the issue) or `NEVER` (with the reason), and then it must not be, so an entry goes when it no longer
+    holds. A type no query value binds to (`bytea`, `int4[]`) is compared with another column only, as a statement does
+    it. The lists come from `match`es without `_`: a new type, operator, condition or value kind does not compile until
+    it is placed, and a condition or value kind placed without a case fails. The same statements run as the owner,
+    which row-level security does not filter, must reach the index for every type, so a miss is the comparison's and
+    never the statement's; and the catalog's marks (`pg_proc.proleakproof`) are checked for each operator and compare
+    function, so a Postgres upgrade that changes one names it.
   - *What the database holds* is recorded in the install state (`zn_install::State::path_indexes`,
     `CatalogChange::AddPathIndex`/`DropPathIndex`), never derived from the installed manifests, so a
     database installed before these indexes existed gets them on its next run, even with an unchanged
@@ -11804,7 +11830,13 @@ election (nothing stored).
     `/2`, does not (#985), so the release before leaves its contract to this one, which must run the steps as they
     were recorded, whatever its planner would plan now. The released hold does not block that contract. `/1` has an
     index on the item's note and `/2` and `/3` have one on the entry's kind instead (versions 0.1.3, 0.2.5 and
-    0.3.5), so release `/2` builds an index in its expand and drops one in its contract. *One stopped run*
+    0.3.5), so release `/2` builds an index in its expand and drops one in its contract. The item also has a decimal
+    amount in all three versions (0.1.4, 0.2.6 and 0.3.6; #982), in the model's default order and in the range of a
+    record rule (`from_zero`), so two path indexes hold a number. The seeds are no value, 0, -2.5, 1.5, 1.50 and one
+    longer than a float holds, in a moved tenant and in the held one. A run upgrades them over seeded rows, the held
+    tenant's and the null included, once the release before has the field too, so from the change after #982 PR 1 on;
+    in that one the new release writes the moved tenant's amounts after the upgrade. The rule hides nothing: the runner
+    role implies the user role, which has no rule, so every amount is read back. *One stopped run*
     (`stopped_run`), in a database of its own (`<prefix>_stop`), comes first: a table holds the name of the index
     `/2` builds, read from the two manifests, so the release before's run of `/2` must fail and leave its release
     `expanding`; without the table this release must finish it with the same modules, then contract it and move on
@@ -11833,7 +11865,9 @@ election (nothing stored).
        tables included (rows the upgrade adds, such as its audit records, are left to check 1); a column a migration
        changes on purpose (a rehash, a re-encryption, a new column's backfill) is listed in `VALUE_CHANGES`,
        `table.column` with the migration and the reason, and left out of both digests, as are the `RUN_BOOKKEEPING`
-       columns and the columns the upgrade adds (they have no "before"). As built (2026-12-24, the first module version
+       columns and the columns the upgrade adds (they have no "before"). Numbers are compared exactly, never as floats,
+       which call two long decimals equal that are not; another scale of the same number is no change (#982). As built
+       (2026-12-24, the first module version
        bump since the audit head moved with module records, #574): when a module's `dist/manifest.json` differs between
        the two releases (compared parsed, keys sorted, so spacing or key order alone is no upgrade),
        `MODULE_UPGRADE`'s columns move too: zn_module's version, digests, manifest and time on that module's rows only
@@ -11850,7 +11884,8 @@ election (nothing stored).
        recorded and fails unless the newest release after it has `numbered_indexes` true (the installed numbered
        fields' unique indexes, 7.17), so the gate's own log shows the #573 path. A module the head
        no longer ships drops its zn_module rows, which check 1 refuses unless `ROW_DROPS` names the removal. The seeded records of every tenant not held are
-       also read back through the new release's record API and must match the seed, and every seeded user there signs in
+       also read back through the new release's record API and must match the seed, a null the seed wrote included (a
+       field missing from the answer is a problem, #982), and every seeded user there signs in
        with the seed's password, so the access path and sign-in, not only the rows, survive (a rehash listed in
        `VALUE_CHANGES` must still verify).
     3. *Both releases serve:* after the expand and before any contract the old `zn serve`, on the release before's own

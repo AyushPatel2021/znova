@@ -28,7 +28,13 @@
         ],
         "upgrade_fixture:item": [
           {"key": "first", "values": {"code": "PLAIN-1", "note": "Kept across the upgrade"}},
-          {"key": "second", "values": {"code": "PLAIN-2"}}
+          {"key": "second", "values": {"code": "PLAIN-2"}},
+          {"key": "amount_empty", "values": {"code": "PLAIN-EMPTY", "amount": null}},
+          {"key": "amount_zero", "values": {"code": "PLAIN-ZERO", "amount": "0"}},
+          {"key": "amount_minus", "values": {"code": "PLAIN-MINUS", "amount": "-2.5"}},
+          {"key": "amount_short", "values": {"code": "PLAIN-SHORT", "amount": "1.5"}},
+          {"key": "amount_scaled", "values": {"code": "PLAIN-SCALED", "amount": "1.50"}},
+          {"key": "amount_long", "values": {"code": "PLAIN-LONG", "amount": "12345678901234567890.123456"}}
         ],
         "upgrade_fixture:entry": [
           {"key": "in_2025", "values": {"kind": "inbound", "dated_on": "2025-11-03"}},
@@ -94,7 +100,13 @@
           {"key": "di", "values": {"name": "Di Gate", "login": "di@held.upgrade.test"}}
         ],
         "upgrade_fixture:item": [
-          {"key": "collides", "values": {"code": "HELD", "note": "Fixture version 2 ships this code too, so the tenant is held"}}
+          {"key": "collides", "values": {"code": "HELD", "note": "Fixture version 2 ships this code too, so the tenant is held"}},
+          {"key": "amount_empty", "values": {"code": "HELD-EMPTY", "amount": null}},
+          {"key": "amount_zero", "values": {"code": "HELD-ZERO", "amount": "0"}},
+          {"key": "amount_minus", "values": {"code": "HELD-MINUS", "amount": "-2.5"}},
+          {"key": "amount_short", "values": {"code": "HELD-SHORT", "amount": "1.5"}},
+          {"key": "amount_scaled", "values": {"code": "HELD-SCALED", "amount": "1.50"}},
+          {"key": "amount_long", "values": {"code": "HELD-LONG", "amount": "12345678901234567890.123456"}}
         ]
       }
     }
