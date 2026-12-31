@@ -247,9 +247,10 @@ root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as 
 View options (#924 PR 1, the contract; decisions 4.2 part 12): each view kind's named, typed options with their
 defaults and the device classes in one file both sides read (`packages/sdk/src/view-options.json`), the manifest key
 `views[i].options` (one value, or a value per device class), `ViewKind.options` in the registry (list, board, calendar,
-timeline and chart at version 2) and `zn check` `ZN-E571`-`ZN-E574`. Nothing writes the key yet, so no dist moved; the
-top-level sizes work as before. Next: PR 2 (the SDK writes the options and resolves them, `ZN-M225`-`ZN-M227`) and PR 3
-(the registry reads its sizes from the file), then PR 4 drops the top-level sizes, then the layout keys with the client.
+timeline and chart at version 2) and `zn check` `ZN-E571`-`ZN-E574`. PR 2: zn-build writes the key from the root's
+attributes (`sticky-columns="1, phone: 2"`, `ZN-M225`-`ZN-M227`) and `@znova/sdk/api` resolves an option for a device
+(`view-resolve.ts`). No view uses an option yet, so no dist moved; the top-level sizes work as before. Next: PR 3 (the
+registry reads its sizes from the file), then PR 4 drops the top-level sizes, then the layout keys with the client.
 
 ## Tooling, private research, release checklist
 

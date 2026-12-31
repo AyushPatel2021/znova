@@ -12,20 +12,22 @@
 //
 // Codes: ZN-E519 the folder, the file, the blocks, the root, the tree's bounds and the forms rule 3 refuses;
 // ZN-E530 and ZN-E533 the template's policy and ids; ZN-E535 a patch file; ZN-E518 the default grouping;
-// ZN-E517 a malformed kind key; ZN-E119 a blank label.
+// ZN-E517 a malformed kind key; ZN-E119 a blank label; ZN-M225 an attribute that is no option of the root's kind,
+// ZN-M226 an option's value, ZN-M227 (a warning) a retired option (part 12, `view-options.ts`).
 
 import { lstatSync, readdirSync, type Stats } from "node:fs";
 import { join } from "node:path";
 import process from "node:process";
 
 import { disabledNames } from "./disabled.ts";
-import { BLANK, CODES, type Code, DefinitionError, isViewName, MODEL_ID, SNAKE } from "./errors.ts";
-import type { GroupTermJson, ManifestJson, ViewJson, ViewPatchJson } from "./manifest.ts";
+import { BLANK, type BuildWarning, CODES, type Code, DefinitionError, isViewName, MODEL_ID, SNAKE } from "./errors.ts";
+import type { GroupTermJson, ManifestJson, OptionScalar, OptionValueJson, ViewJson, ViewPatchJson } from "./manifest.ts";
 import { boundedText } from "./template-files.ts";
-import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEW_PATCHES, MAX_VIEWS } from "./view-limits.ts";
-import { type ViewElement, type ViewNode, parseView, type ViewParseCaps, ViewParseError } from "./view-parse.ts";
+import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_ATTRS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_OPTION_TEXT, MAX_VIEW_PAGE, MAX_VIEW_PATCHES, MAX_VIEWS } from "./view-limits.ts";
+import { accepts, own, VIEW_OPTIONS, type ViewOption, type ViewOptions } from "./view-options.ts";
+import { type ViewAttribute, type ViewElement, type ViewNode, parseView, type ViewParseCaps, ViewParseError } from "./view-parse.ts";
 import { patchOf } from "./view-patch.ts";
-import { treeOf, type TreeScope } from "./view-tree.ts";
+import { bounded, treeOf, type TreeScope } from "./view-tree.ts";
 import { type Env, VIEW_HEAP_MB, VIEW_MS, wholeSetting } from "./settings.ts";
 
 const FOLDER_FIX = "keep only <name>.vue files in views/, each with an optional <name>.ts and <name>.css beside it, named in snake_case";
@@ -44,12 +46,16 @@ const TERM = /^([a-z][a-z0-9]*(?:_[a-z0-9]+)*)(?::(day|week|month|quarter|year))
 type Bucket = NonNullable<Exclude<GroupTermJson, string>["bucket"]>;
 /** A size: a decimal integer with no sign and no leading zero; its range is checked after. */
 const SIZE = /^[1-9][0-9]{0,4}$/;
+/** An option's whole number: written as a size is, and 0; at most 15 digits, so it is read exactly. Its range is checked after. */
+const WHOLE = /^(?:0|[1-9][0-9]{0,14})$/;
+/** What a value per device class holds and one plain value never does. */
+const BY_CLASS = /[,:]/;
 /** The keys that set an element's markup, lowercased and without `-`: refused as a plain attribute and as a binding. */
 const MARKUP_KEYS: ReadonlySet<string> = new Set(["innerhtml", "outerhtml"]);
 /** The kind keys that are sizes, as written on the root and as the manifest names them. */
 const SIZES: Readonly<Record<string, "page" | "columns" | "lanes" | "lane_page" | "rows">> = { page: "page", columns: "columns", lanes: "lanes", "lane-page": "lane_page", rows: "rows" };
-/** Every attribute a root may hold, each at most once. */
-const ROOT_KEYS: ReadonlySet<string> = new Set(["model", "name", "label", "group-by", ...Object.keys(SIZES), "start", "end"]);
+/** The attributes a root of any kind may hold, each at most once; any other is an option of its kind. */
+export const ROOT_KEYS: ReadonlySet<string> = new Set(["model", "name", "label", "group-by", ...Object.keys(SIZES), "start", "end"]);
 
 function refuse(why: string, fix: string, code: Code): never {
   throw new DefinitionError(why, fix, code);
@@ -168,16 +174,17 @@ export function groupBy(value: string, at: string): GroupTermJson[] {
  * `manifest` with `views` and `view_patches`: one entry per `views/<name>.vue` of the real folder `dir` that
  * `module.disabled` leaves on, a view or a patch by its root, each list sorted by id, after `patches` and before
  * `logic`, and no key at all for an empty list, so a module without views writes a byte-identical manifest. Whatever the sandbox put in its place is dropped.
- * Each file is parsed within `caps` (default {@link viewCaps}).
+ * Each file is parsed within `caps` (default {@link viewCaps}). A view that sets an option `table` has retired adds
+ * a warning to `warnings` (ZN-M227).
  */
-export function withViews(dir: string, manifest: ManifestJson, caps: ViewParseCaps = viewCaps()): ManifestJson {
+export function withViews(dir: string, manifest: ManifestJson, caps: ViewParseCaps = viewCaps(), warnings: BuildWarning[] = [], table: ViewOptions = VIEW_OPTIONS): ManifestJson {
   const module = manifest.module.name;
   const off = disabledNames(manifest.module.disabled ?? [], "views");
   const views: ViewJson[] = [];
   const patches: ViewPatchJson[] = [];
   // A kind is refused as soon as it passes its bound, so no file after the first one too many is parsed.
   for (const name of viewFolder(dir).filter((n) => !off.has(n))) {
-    const read = viewFileOf(dir, module, name, caps);
+    const read = viewFileOf(dir, module, name, caps, warnings, table);
     if ("ops" in read) {
       patches.push(read);
       if (patches.length > MAX_VIEW_PATCHES) refuse(`views/ holds ${patches.length} view patches, more than ${MAX_VIEW_PATCHES}`, `keep at most ${MAX_VIEW_PATCHES} view patches in one module: move some to a module of their own`, CODES.viewPatch);
@@ -201,9 +208,10 @@ export function withViews(dir: string, manifest: ManifestJson, caps: ViewParseCa
 
 /**
  * The manifest entry of `views/<name>.vue` of module `module` in the folder `dir`, a view or a view patch by its
- * root: read, parsed within `caps` (default {@link viewCaps}) and checked (codes in the header).
+ * root: read, parsed within `caps` (default {@link viewCaps}) and checked (codes in the header); a retired option of
+ * `table` adds a warning to `warnings`.
  */
-export function viewFileOf(dir: string, module: string, name: string, caps: ViewParseCaps = viewCaps()): ViewJson | ViewPatchJson {
+export function viewFileOf(dir: string, module: string, name: string, caps: ViewParseCaps = viewCaps(), warnings: BuildWarning[] = [], table: ViewOptions = VIEW_OPTIONS): ViewJson | ViewPatchJson {
   const file = `views/${name}.vue`;
   const text = boundedText(dir, file, MAX_VIEW_BYTES, CODES.view, "split it: move the large script and style into the view's .ts and .css files");
   let nodes: readonly ViewNode[];
@@ -229,8 +237,8 @@ export function viewFileOf(dir: string, module: string, name: string, caps: View
     }
     return patchOf({ file, bounds: CODES.viewPatch, ids: new Map() }, module, name, root);
   }
-  const view = declaration(file, module, name, root);
   const scope: TreeScope = { file, bounds: CODES.view, ids: new Map() };
+  const view = declaration(scope, module, name, root, warnings, table);
   const template = treeOf(scope, root.children, "component");
   return template.length === 0 ? view : { ...view, template };
 }
@@ -310,20 +318,26 @@ function refuseForms(file: string, element: ViewElement): void {
   for (const child of element.children) if (child.kind === "element") refuseForms(file, child);
 }
 
-/** The manifest entry the root declares: its tag the kind, its static attributes the keys. */
-function declaration(file: string, module: string, name: string, root: ViewElement): ViewJson {
-  const at = (line: number): string => `${file}:${line}`;
+/** The manifest entry the root declares: its tag the kind, its static attributes the keys and the kind's options. */
+function declaration(scope: TreeScope, module: string, name: string, root: ViewElement, warnings: BuildWarning[], table: ViewOptions): ViewJson {
+  const at = (line: number): string => `${scope.file}:${line}`;
   const framework = FRAMEWORK_ROOT.exec(root.tag);
   const declared = framework === null ? MODULE_ROOT.exec(root.tag) : null;
   const kind = framework?.[1] ?? (declared === null ? undefined : `${declared[1]}:${declared[2]}`);
   if (kind === undefined) refuse(`${at(root.line)}: the root <${root.tag}> is not a view`, ROOT_FIX, CODES.view);
   const [directive] = root.directives;
   if (directive !== undefined) refuse(`${at(directive.line)}: ${directive.raw} on the root, which takes static attributes only`, 'write each root attribute as name="value"', CODES.view);
+  if (root.attributes.length > MAX_VIEW_ATTRS) refuse(`${at(root.line)}: <${root.tag}> holds ${root.attributes.length} attributes, more than ${MAX_VIEW_ATTRS}`, "write only the root's own attributes and its kind's options", CODES.view);
   const values = new Map<string, { readonly value: string | undefined; readonly line: number }>();
+  const options = new Map<string, OptionValueJson>();
   for (const a of root.attributes) {
-    if (!ROOT_KEYS.has(a.name)) refuse(`${at(a.line)}: the root holds the attribute ${a.name}`, `write only ${[...ROOT_KEYS].join(", ")} on the root`, CODES.view);
-    if (values.has(a.name)) refuse(`${at(a.line)}: the root holds ${a.name} twice`, "write each attribute once", CODES.view);
-    values.set(a.name, { value: a.value, line: a.line });
+    bounded(scope, a.line, `the attribute ${cut(a.name)}'s value`, a.value ?? "");
+    const option = a.name.replaceAll("-", "_");
+    if (values.has(a.name) || options.has(option)) refuse(`${at(a.line)}: the root holds ${cut(a.name)} twice`, "write each attribute once", CODES.view);
+    // Until the top-level sizes go (part 12, PR 4), a size with one plain value is the root's own key and only one
+    // with a value per device class is the kind's option.
+    if (ROOT_KEYS.has(a.name) && !(Object.hasOwn(SIZES, a.name) && BY_CLASS.test(a.value ?? ""))) values.set(a.name, { value: a.value, line: a.line });
+    else options.set(option, optionOf(scope.file, kind, a, warnings, table));
   }
   const model = values.get("model");
   if (model === undefined) refuse(`${at(root.line)}: the root has no model`, ROOT_FIX, CODES.view);
@@ -364,6 +378,7 @@ function declaration(file: string, module: string, name: string, root: ViewEleme
     ...(sizes.rows === undefined ? {} : { rows: sizes.rows }),
     ...(start === undefined ? {} : { start }),
     ...(end === undefined ? {} : { end }),
+    ...(options.size === 0 ? {} : { options: sorted(options) }),
   };
 }
 
@@ -399,4 +414,119 @@ function errorCode(error: unknown): string {
 /** Refuse a views path the file system would not read (ZN-E519), with the error's code, never its absolute path. */
 function unreadable(what: string, error: unknown): never {
   refuse(`${what} cannot be read (${errorCode(error) || "an unknown error"})`, "make the module's views/ folder readable, or remove it if the module has no views", CODES.view);
+}
+
+// ── The options of the root's kind | decisions 4.2 part 12 ──
+
+/**
+ * The value the attribute `a` of a `kind` root gives an option (`sticky-columns` is `sticky_columns`): one value for
+ * every device, or a value per device class with the general one under `all`. ZN-M225 when `table` has no such option
+ * for the kind, whose name is read in its exact written form only; ZN-M226 for a value that does not parse or that the
+ * option does not take; a retired option is taken, with ZN-M227 added to `warnings`.
+ */
+function optionOf(file: string, kind: string, a: ViewAttribute, warnings: BuildWarning[], table: ViewOptions): OptionValueJson {
+  const of = own(table.kinds, kind) ?? {};
+  const option = a.name.includes("_") ? undefined : own(of, a.name.replaceAll("-", "_"));
+  if (option === undefined) {
+    const names = Object.entries(of).filter(([, o]) => o.retired === undefined).map(([name]) => name.replaceAll("_", "-"));
+    const use = names.length === 0 ? `remove it: a ${kind} view has no options` : `remove it, or use one of: ${names.join(", ")}`;
+    return refuse(`${file}:${a.line}: a ${kind} view has no option ${cut(a.name)}`, `${use} (beside the root's own ${[...ROOT_KEYS].join(", ")})`, CODES.viewAttribute);
+  }
+  const value = optionValue(`${file}:${a.line}: ${a.name}`, option, a.value, table);
+  if (option.retired !== undefined) {
+    const by = option.retired.replaceAll("_", "-");
+    warnings.push({ code: CODES.viewOptionRetired, file, line: a.line, message: `${a.name} is retired: ${by} replaces it, so set ${by} instead` });
+  }
+  return value;
+}
+
+/**
+ * An option's written value: entries separated by `,`, each a general value or `class: value`, the general one at most
+ * once and each class once, with spaces only around `,` and `:`. ZN-M226 for anything else; `at` names the file, the
+ * line and the attribute in a message.
+ */
+function optionValue(at: string, option: ViewOption, value: string | undefined, table: ViewOptions): OptionValueJson {
+  const takes = describe(option);
+  const bad = (why: string, fix: string): never => refuse(`${at} ${why}`, fix, CODES.viewOption);
+  if (value === undefined) return bad("has no value", `write ${takes}`);
+  if (value.trim() === "") return bad("is empty", `write ${takes}, or leave the attribute out for the default`);
+  if (value !== value.trim()) return bad("starts or ends with a space", 'write spaces only around "," and ":"');
+  const classes = table.devices.map((d) => d.name);
+  const scalar = (text: string, name?: string): OptionScalar => {
+    const read = scalarOf(option, text);
+    return accepts(option, read) ? read : bad(`${quoted(text)}${name === undefined ? "" : ` for ${name}`} is not ${takes}`, `write ${takes}`);
+  };
+  let general: OptionScalar | undefined;
+  const byClass = new Map<string, OptionScalar>();
+  for (const piece of value.split(",")) {
+    const entry = piece.trim();
+    if (entry === "") return bad("has an empty entry", 'write a value, or <class>: <value>, between the ","');
+    const [first = "", second, ...more] = entry.split(":").map((part) => part.trim());
+    if (second === undefined) {
+      if (general !== undefined) return bad("has two general values", "write one value for every device, and one per device class that differs");
+      general = scalar(first);
+      continue;
+    }
+    if (first === "" || second === "" || more.length > 0) return bad(`entry ${quoted(entry)} is not a value or <class>: <value>`, `write it as a value, or as a device class and its value, e.g. ${classes[0] ?? ""}: ${example(option)}`);
+    if (!option.devices) return bad("has one value for every device", `write one value, without a device class: ${takes}`);
+    if (first === "all") return bad(`has a value for "all", which is no device class`, "write the value for every device alone, without a class");
+    if (!classes.includes(first)) return bad(`has a value for ${quoted(first)}, which is no device class`, `use one of: ${classes.join(", ")}`);
+    if (byClass.has(first)) return bad(`has two values for ${first}`, "write each device class once");
+    byClass.set(first, scalar(second, first));
+  }
+  if (general === undefined) return sorted(byClass);
+  return byClass.size === 0 ? general : sorted(new Map([["all", general], ...byClass]));
+}
+
+/** `text` as a value of `option`'s type, before its range; `undefined` when it is not written as one. */
+function scalarOf(option: ViewOption, text: string): OptionScalar | undefined {
+  switch (option.type.kind) {
+    case "int":
+    case "size":
+      return WHOLE.test(text) ? Number(text) : undefined;
+    case "bool":
+      return text === "true" ? true : text === "false" ? false : undefined;
+    case "enum":
+    case "name":
+      return text;
+  }
+}
+
+/** What `option` takes, for a message: `a whole number from 0 to 8, without a sign or a leading zero`. */
+function describe(option: ViewOption): string {
+  const { type } = option;
+  switch (type.kind) {
+    case "int":
+      return `a whole number from ${type.min} to ${type.max}, without a sign or a leading zero`;
+    case "size":
+      return `a whole number from 1 to ${MAX_VIEW_PAGE}, without a sign or a leading zero`;
+    case "bool":
+      return "true or false";
+    case "enum":
+      return `one of: ${type.values.join(", ")}`;
+    case "name":
+      return `a name of at most ${type.max} characters: lowercase letters, digits and _, starting with a letter`;
+  }
+}
+
+/** A value `option` takes, for a message. */
+function example(option: ViewOption): string {
+  const general = typeof option.default === "object" ? Object.values(option.default)[0] : option.default;
+  return String(general);
+}
+
+/** `map` as an object with its keys sorted, as zn-engine writes a map. */
+function sorted<T>(map: ReadonlyMap<string, T>): Readonly<Record<string, T>> {
+  return Object.fromEntries([...map].sort(([a], [b]) => (a < b ? -1 : 1)));
+}
+
+/** A written name for a message: at most {@link MAX_VIEW_OPTION_TEXT} characters of it, marked `...` when there are more. */
+function cut(text: string, show: (kept: string) => string = String): string {
+  const kept = Array.from(text).slice(0, MAX_VIEW_OPTION_TEXT).join("");
+  return `${show(kept)}${kept === text ? "" : "..."}`;
+}
+
+/** A written value quoted for a message and cut as a name is, as `zn check` shows one. */
+function quoted(text: string): string {
+  return cut(text, JSON.stringify);
 }
