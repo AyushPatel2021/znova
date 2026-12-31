@@ -30,8 +30,17 @@ The owner is not present while the autopilot runs the lead. The rules (also in C
 
 ## Work queue: GitHub Issues (since 2026-12-22)
 
-Open work lives in GitHub Issues on this repository (owner, 2026-12-22), in the milestone "Backend core", ordered
-dependencies first, then P1 by risk, then speed and polish. Start every window from
+Open work lives in GitHub Issues on this repository (owner, 2026-12-22), in five milestones worked in this order
+(owner, 2026-12-31; decisions 9 "Milestones"):
+
+1. **Backend core** (current): models, logic, access, search, money, view contracts, every P1.
+2. **Framework services:** files, import and export, mail, PDF, automations, webhooks, privacy, AI, portal, voice.
+3. **Framework frontend**, beside the services: the shell, views, widgets, sign-in pages.
+4. **Base module**, growing with the frontend: contacts, companies, settings and their screens.
+5. **Framework finish:** small follow-ups, speed, the security review, and what mostly serves a hosting product.
+
+A finding goes into the milestone it belongs to; it enters the current one only when it gives wrong data, loses data or
+leaks data. Within a milestone the order is dependencies first, then P1 by risk, then speed and polish. Start every window from
 `gh issue list --label P1 --state open` (then P2 and P3, by area), never from memory.
 
 - Labels: priority `P1` `P2` `P3`; area `sql` `engine` `server` `auth` `runtime` `jobs` `sdk` `ci` `docs` `ops`;
@@ -89,8 +98,9 @@ In flight: nothing tracked here; open work is the P1 issue list.
 
 ## Backend milestone (owner, 2026-11-20)
 
-The whole backend is finished before any frontend work: someone given the framework can write a complete
-module and it works. Core and platform:
+"Backend core" is finished before any frontend work; the services and the frontend then run side by side (owner,
+2026-12-31, before: the whole backend first). Someone given the framework can write a complete module and it works. Core
+and platform:
 
 - **Core:** every field kind and relation; create, read, write, delete, search, count, group; stored
   computes, defaults, constraints, actions; access and record rules on every channel; module install,

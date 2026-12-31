@@ -921,8 +921,10 @@ A module sits on the lowest layer its dependencies allow. Lower layers never dep
 ```
 L0  base            users, roles, companies, currencies, countries, languages, units of measure,
                     user preferences (dock, widgets, window and pane layouts), the company brand and
-                    the public partials base:address and base:signature; built: modules/base
-L1  master data     contacts · product
+                    the public partials base:address and base:signature; built: modules/base.
+                    Planned (owner, 2026-12-31): contacts and addresses (#1049), states and country
+                    groups (#1050), bank accounts and currency rates (#1051)
+L1  master data     product · portal · signup · working_hours
 L2  apps            crm · sales · purchase · invoicing · accounting · inventory · project · hr · ...
 L3  bridges         sales_inventory · sales_invoicing · purchase_inventory · inventory_accounting · ...
 L4  country packs   country_<cc>: charts of accounts, taxes, e-invoice formats, payroll rules
@@ -935,9 +937,11 @@ installed, so users never pick one by hand.
 
 ### Build order
 
+After base, the first industry decides the order (owner, 2026-12-31); the table shows what each module proves.
+
 | Phase | Modules | What it proves |
 |---|---|---|
-| 1 | base, contacts, product | models, references, default views, security, import |
+| 1 | base (with contacts), product | models, references, default views, security, import |
 | 2 | crm | board, activities, timeline, AI search on records |
 | 3 | sales, invoicing, sales_invoicing | sequences, money, taxes, PDF reports, mail, bridges |
 | 4 | accounting, inventory_accounting | double entry, immutability, period locks, scale of journal lines |

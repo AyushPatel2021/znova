@@ -71,6 +71,19 @@ migrations and AI access. "AI-native" means both:
 Delivered as multi-tenant SaaS and as a self-hosted install that runs on one 4 GB VM.
 First applications that prove the framework: Contacts + CRM, Sales + Invoicing, Accounting, Inventory.
 
+**Framework and product are separate** (owner, 2026-12-31). This repository is the framework and `base`. A hosting
+product (a new company signing up, plans, billing, its servers) is another project and uses the framework only through
+its public surface: the CLI, the API and the operator's commands. The framework gives it what only the framework can do
+safely: create, suspend and delete a tenant (7.10), count usage (7.25) and verify signed modules (7.16). It holds no
+plan, price or company sign-up. Those parts come last ("Framework finish"), except the feature flags and the needs
+contract of signed modules, which other work waits for.
+
+**What is a module of its own** (owner, 2026-12-31). The framework holds the engines, the standard widgets and the
+sign-in, reset and invitation pages. `base` holds the business data every module shares: users, roles, companies,
+contacts, addresses, banks and settings. Whatever a customer may not want is a module: the portal, customer sign-up,
+discussion and mail, working hours, later a website. The portal needs no website. No website or page builder is built
+now; what it would stand on is (a caller who is not signed in, signed links, #1045).
+
 **Built structurally** (owner, 2026-12-29). Everything is built as a general mechanism in the contracts: no
 special casing of one model, field or screen, and no hard-coded names. Reviewers treat a violation as a must-fix.
 
@@ -23338,6 +23351,12 @@ the record reads' rules, nothing new); sharding, consistent hashing and leader e
 leases as everywhere); CAP (one primary); Bloom filter, NoSQL, CDN, object storage and replication (nothing here needs
 them).
 
+**Voice** (owner, 2026-12-31; designed in #1047, built after the chat). The assistant can be spoken to live: speech goes
+to the model and comes back as speech, not only speech turned into text. It is one more way into the same runtime, with
+the same caller, tools, proposals and limits, so AI0 to AI4 assume nowhere that a turn is one text message. A spoken yes
+may apply a small edit; a delete, money or sending mail always needs a tap. The server decides which is which and checks
+the person's own answer: the model's claim that they agreed never counts. Audio is not stored by default.
+
 **Not now.** Retrieval and `find` (the search design, issue #418); module completions as an effect kind and per-module
 AI calls beyond 7.16's checks; confirmation inside an MCP client (the server cannot tell a person from a host that
 approves everything); MCP resources, prompts and server-sent requests; the older stateful MCP revisions; the OAuth 2.1
@@ -24164,7 +24183,7 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
 conversion would be a formula node reading a rate per row); nothing here needs one, since sums never mix. A currency
 read through a parent (part 3, the fan-out). Cash rounding increments (0.05): a second field of the capability and
 one more cut, when a module needs it. A default rounding mode per currency (part 5). Translated record values (a
-product name per language, with its storage, search and display): its own design issue, recommended P2. Labels a
+product name per language, with its storage, search and display): its own design issue (#1037), in "Backend core" because it changes how a value is stored. Labels a
 tenant changes for itself. Right-to-left layout (the client's design; `base:language.direction` exists). Amounts in
 words. Formatting inside logic (`Intl` stays out of the sandbox).
 
@@ -25381,7 +25400,8 @@ per account"), both edited there in this pull request. 7.19's AI routes stay int
   principal declaration (a portal declaration without one is `ZN-E493`); optional `tz` and `language` as on the
   internal principal; `invite_mail` a mail definition of the declaring module (part 4). No declaration means nobody
   signs in on a portal host. Where it ships: an example module `spec/examples/portal` (PO0); a shipped module in
-  `modules/` follows when the frontend asks for it. The framework names no module (rule 5).
+  `modules/` follows in the milestone "Base module" (owner, 2026-12-31, #1053), its `contact` a `ref` to `base:contact`
+  (#1049). The framework names no module (rule 5).
 - **Why a separate model and not a flag on the user model.** A portal account and an internal user differ in every
   way that matters to access: the internal user model grants roles, companies and administration, and its rules
   (`colleagues`, `themselves`) and every module's rules on `$ctx user` speak of internal users. A flag would leave
@@ -26164,8 +26184,12 @@ out, section 12 "Load balancer"); read replicas, sharding and replication (porta
 sessions); CDN and object storage (no assets here; files are 7.8's); search index (7.21 is reused under the field
 mask); saga, stream processing, NoSQL and CAP (nothing here needs them).
 
-**Not now.** Open self-registration (a sign-up that creates an account and matches or creates its contact: needs abuse
-controls and a matching rule a module owns); single sign-on and passkeys for portal users (with the internal ones,
+**Customer sign-up** (owner, 2026-12-31, before: not now) is a module of its own, off by default (#1053): a customer of
+the tenant makes their own portal account. It matches an existing contact only after the mail address is proven, and it
+waits for the caller who is not signed in and its rate limits (#1045). A new company signing up is not part of it
+(section 1 "Framework and product are separate").
+
+**Not now.** Single sign-on and passkeys for portal users (with the internal ones,
 over the same space); API keys for portal accounts; a timeline or messages for portal callers (part 8); a launcher on
 the portal host; portal hosts added by a tenant administrator; a company set for portal accounts (a declared path
 from the account to companies, so a role run in a portal chain could work in them: part 7 keeps it at none until a
@@ -29076,8 +29100,13 @@ measurement asks for one).
     templates, the reserved example hosts and documentation address ranges), so a real host with any real
     password fails. Hits print as file and line only, so the guard never copies a secret into a CI log,
     and the self-test builds every trigger at run time, so this public repository never holds one.
+- **Milestones** (owner, 2026-12-31). Five, in order: "Backend core", "Framework services", "Framework frontend",
+  "Base module", "Framework finish" (`docs/status.md` "Work queue" says what each holds). The core is finished first;
+  then the services and the frontend run side by side, and base grows with the frontend. A new finding enters the
+  current milestone only when it gives wrong data, loses data or leaks data. Reason: one milestone held everything, so
+  every review's findings moved its end. Modules after base are chosen by the first industry and get their own plan.
 - **The work queue is GitHub Issues** (owner, 2026-12-22). Every open work item is an issue on this repository
-  in the milestone "Backend core", labelled by priority (P1, P2, P3), area, kind and `blocked`; a pull request
+  in one of the milestones above, labelled by priority (P1, P2, P3), area, kind and `blocked`; a pull request
   says `Fixes #n`; `docs/status.md` keeps the rules, the owner's preferences, the phase and a pointer to the
   queue; item detail that does not fit an issue stays in `docs/status-detail.md`. Reason: one queue that the
   agents and the owner both see, so nothing is forgotten under autopilot, and `docs/status.md`, which the session
