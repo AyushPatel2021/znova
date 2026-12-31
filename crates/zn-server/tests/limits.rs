@@ -421,3 +421,76 @@ fn constraint_pass_halves_on_the_job_lane() -> Result {
         Ok(())
     })?
 }
+
+/// A schedule's write set that halves a settle page before a delete and then fails at a later op
+/// reports the halving, as one failing at its end does: here the delete of line 1 reads the stored
+/// `echo` of order 1's twenty lines, a page too large for the logic, and the next delete names a
+/// line nobody has.
+#[test]
+fn a_schedule_failing_after_a_settle_before_a_delete_reports_its_halvings() -> Result {
+    use common::settle::{Shape, echoing, order_with_lines, settled};
+    use zn_server::writes::{Bill, Exempt};
+    zn_sql::block_on(async {
+        let s = common::shop::shop_logic(small_logic(Duration::from_secs(10)), &|sales| {
+            settled(sales, Shape::Echo)?;
+            sales["rules"]
+                .as_array_mut()
+                .ok_or("no rules")?
+                .push(json!({
+                    "name": "echoing", "model": "sales:order_line",
+                    "filter": ["echo", "=", "By the job"], "ops": { "delete": true },
+                }));
+            sales["schedules"]
+                .as_array_mut()
+                .and_then(|l| l.iter_mut().find(|s| s["name"] == "job_terms"))
+                .ok_or("no job_terms")?["function"] = json!("jobTermsDelete");
+            let exports = sales["logic"]["exports"]
+                .as_array_mut()
+                .ok_or("no exports")?;
+            exports.push(json!("jobTermsDelete"));
+            exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            Ok(())
+        })
+        .await?;
+        s.state.set_recompute_page(20);
+        order_with_lines(&s, 1, common::shop::RICH, "old", 20, &"x".repeat(500)).await?;
+        let registry = s.state.registry();
+        let mut caller = zn_server::caller::Caller::new(
+            registry,
+            zn_auth::Principal {
+                tenant: s.acme,
+                user: 3,
+                roles: vec!["sales:manager".to_owned()],
+                company: 1,
+                companies: vec![1],
+                tz: zn_auth::UTC.to_owned(),
+            },
+            std::time::SystemTime::now(),
+            None,
+        )
+        .ok_or("a caller")?;
+        caller.user = None;
+        let schedule = registry.schedule("sales:job_terms").ok_or("no schedule")?;
+        let tx = s.state.db().begin(s.acme).await?;
+        let mut halvings = 0;
+        let ran = zn_server::records::schedule::run(
+            &s.state,
+            &tx,
+            &caller,
+            schedule,
+            None,
+            &Bill::exempt(Exempt::RoleRun).meter(),
+            &mut halvings,
+        )
+        .await;
+        tx.rollback().await?;
+        let Err(e) = ran else {
+            return Err("the missing line was deleted".into());
+        };
+        assert_eq!((e.status, e.code), (StatusCode::NOT_FOUND, "ZN-H406"));
+        assert_eq!(halvings, 1, "the page of twenty, before the first delete");
+        assert_eq!(s.state.runtime().settle_stats().job, 1);
+        assert!(echoing(&s, 1, "old", 20).await, "nothing written");
+        Ok(())
+    })?
+}
