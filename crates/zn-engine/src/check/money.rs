@@ -302,6 +302,7 @@ impl<'r> Walk<'r, '_> {
             self.mixed(
                 at,
                 "reads money inside a sum inside a sum, whose currency no check covers",
+                ONE_CURRENCY,
             );
             return;
         }
@@ -309,6 +310,7 @@ impl<'r> Walk<'r, '_> {
             self.mixed(
                 at,
                 "reads money through a reference, which is in that record's currency",
+                ONE_CURRENCY,
             );
             return;
         }
@@ -319,7 +321,8 @@ impl<'r> Walk<'r, '_> {
                 Some(_) => {
                     self.mixed(
                         at,
-                        "reads one relation's money in two currency fields, and the run-time check compares one: sum this one into its own money field, then add that field",
+                        "reads one relation's money in two currency fields, and the run-time check compares one",
+                        "store each sum in its own money field, then add the two",
                     );
                     return;
                 }
@@ -338,7 +341,7 @@ impl<'r> Walk<'r, '_> {
         match &self.seen {
             None => self.seen = Some(source),
             Some(seen) if *seen == source => {}
-            Some(_) => self.mixed(at, "mixes money of two currencies"),
+            Some(_) => self.mixed(at, "mixes money of two currencies", ONE_CURRENCY),
         }
     }
 
@@ -364,7 +367,7 @@ impl<'r> Walk<'r, '_> {
         );
     }
 
-    fn mixed(&mut self, at: &At<'_>, what: &str) {
+    fn mixed(&mut self, at: &At<'_>, what: &str, fix: &str) {
         let pointer = self.pointer(at);
         self.findings.push(
             Finding::error(
@@ -373,10 +376,13 @@ impl<'r> Walk<'r, '_> {
                 pointer,
                 format!("the formula of {:?} {what}", self.field.name),
             )
-            .fix("compute amounts of one currency only: the target's own, read on the same record or summed over its children"),
+            .fix(fix),
         );
     }
 }
+
+/// How to fix a formula that reads money of a second currency.
+const ONE_CURRENCY: &str = "compute amounts of one currency only: the target's own, read on the same record or summed over its children";
 
 /// The model and field a dotted path ends at, through `ref`, `ref_many` and `children` fields.
 fn resolve<'a>(reg: &'a Registry, model: &'a Model, path: &str) -> Option<&'a Field> {
@@ -497,8 +503,9 @@ fn computed_money(reg: &Registry, findings: &mut Vec<Finding>) {
 
 /// Adds to `paths` what the mix check of `formula`, stored in `field`, compares: for each `sum` whose
 /// term reads its rows' money, their currency (`lines.currency`), in the order the sums are read, then
-/// into money the target's own. A path already listed stays where it is. The SDK's build derives the
-/// same list (`currencyReads` in glue.ts).
+/// into money the target's own. A path already listed stays where it is, and each relation gives its
+/// first currency field only (`ZN-E472` refuses a second). The SDK's build derives the same list
+/// (`currencyReads` in glue.ts).
 pub(super) fn mix_paths(
     reg: &Registry,
     model: &Model,
@@ -511,35 +518,40 @@ pub(super) fn mix_paths(
         FieldKind::Decimal { .. } => None,
         _ => return,
     };
-    let found = rows_currencies(reg, model, formula, paths);
-    if let Some(own) = own.filter(|own| found && !paths.contains(own)) {
+    let mut relations = Vec::new();
+    rows_currencies(reg, model, formula, &mut relations, paths);
+    if let Some(own) = own.filter(|own| !relations.is_empty() && !paths.contains(own)) {
         paths.push(own.clone());
     }
 }
 
-/// The rows' part of [`mix_paths`]; whether a sum of `f` reads its rows' money.
-fn rows_currencies(reg: &Registry, model: &Model, f: &Formula, paths: &mut Vec<String>) -> bool {
+/// The rows' part of [`mix_paths`]: `relations` holds the path of each relation whose money was read.
+fn rows_currencies<'f>(
+    reg: &Registry,
+    model: &Model,
+    f: &'f Formula,
+    relations: &mut Vec<&'f str>,
+    paths: &mut Vec<String>,
+) {
     match f {
-        Formula::Field(_) | Formula::Value(_) => false,
+        Formula::Field(_) | Formula::Value(_) => {}
         Formula::Op(o) => {
-            let mut found = false;
             for arg in &o.args {
-                found |= rows_currencies(reg, model, arg, paths);
+                rows_currencies(reg, model, arg, relations, paths);
             }
-            found
         }
         Formula::Sum(s) => {
             let currency = resolve(reg, model, &s.path)
                 .and_then(|relation| reg.get(relation.target?))
                 .and_then(|rows| money_read(rows, &s.of));
-            let Some(currency) = currency else {
-                return false;
+            let Some(currency) = currency.filter(|_| !relations.contains(&s.path.as_str())) else {
+                return;
             };
+            relations.push(&s.path);
             let path = format!("{}.{currency}", s.path);
             if !paths.contains(&path) {
                 paths.push(path);
             }
-            true
         }
     }
 }

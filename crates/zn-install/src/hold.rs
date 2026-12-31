@@ -37,9 +37,9 @@ pub struct Hold {
 pub(crate) const NUMBERS: &str = "ZN-H819";
 
 /// Whether `e`, failing one tenant's data steps, holds only that tenant: its shipped data or its
-/// recomputed values meet the tenant's own records (a total over two currencies too), or one of its rows alone takes a compute past
-/// the logic deadline (a page of more rows is halved first, never held). Every other error stops
-/// the run.
+/// recomputed values meet the tenant's own records (a new total over two currencies too), or one of
+/// its rows alone takes a compute past the logic deadline (a page of more rows is halved first,
+/// never held). Every other error stops the run.
 #[must_use]
 pub fn holds(e: &InstallError) -> bool {
     matches!(

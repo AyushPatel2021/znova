@@ -5,7 +5,7 @@
 use std::fmt;
 
 use zn_engine::check::Finding;
-use zn_runtime::{LogicCode, LogicError};
+use zn_runtime::LogicError;
 use zn_schema::{PlanError, Risk};
 use zn_sql::DbError;
 
@@ -127,8 +127,8 @@ pub enum InstallError {
     /// `23`: a unique, reference, required or check constraint the tenant's own data now breaks),
     /// in the data step's compute cascade or in a recompute page (`rows`: its first and last id).
     /// A retry never gets past it, so the tenant is held ([`crate::hold`]) and the run carries on
-    /// (SDK-12). Also a total whose rows are in two currencies, which the logic refuses (`ZN-H871`,
-    /// [`RefusedBy::Mixed`]). Boxed like `PageLimit`, so every install error stays small.
+    /// (SDK-12). Also a new total whose rows are in two currencies, which the logic refuses (`ZN-H871`,
+    /// [`RefusedBy::Mixed`]), naming its one record. Boxed like `PageLimit`, so every install error stays small.
     ComputeRefused(Box<Refused>),
     /// `ZN-M150`-`ZN-M155`: the run's partition step failed or was refused (docs/decisions.md 7.7);
     /// the code is the partition error's. Boxed like `PageLimit`.
@@ -293,18 +293,6 @@ pub enum RefusedBy {
     Db(DbError),
     /// The formula itself: its sum mixes currencies (`ZN-H871`, docs/decisions.md 7.20 part 5).
     Mixed(LogicError),
-}
-
-impl RefusedBy {
-    /// `error` as [`RefusedBy::Mixed`] when it is the mix check of a formula in a module's bundle
-    /// (the SDK's `records.ts`), which throws its code in front of its text; else `error` back.
-    pub(crate) fn mixed(error: LogicError) -> Result<Self, LogicError> {
-        if error.code == LogicCode::Error && error.message.starts_with("ZN-H871: ") {
-            Ok(Self::Mixed(error))
-        } else {
-            Err(error)
-        }
-    }
 }
 
 impl InstallError {
@@ -560,8 +548,10 @@ impl InstallError {
                     RefusedBy::Mixed(_) => "a total adds money in two currencies, computed for ",
                 })?;
                 f.write_str(model)?;
-                if let Some((first, last)) = rows {
-                    write!(f, " rows {first} to {last}")?;
+                match rows {
+                    Some((first, last)) if first == last => write!(f, " row {first}")?,
+                    Some((first, last)) => write!(f, " rows {first} to {last}")?,
+                    None => {}
                 }
                 match error {
                     RefusedBy::Db(error) => write!(

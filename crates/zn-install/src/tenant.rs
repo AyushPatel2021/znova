@@ -41,6 +41,8 @@ pub struct TenantReport {
     pub recomputed: u64,
     /// What the recompute pages did: how many, the longest, the longest compute call, lock retries.
     pub paging: recompute::Paging,
+    /// The totals left as stored because their rows mix currencies (`ZN-H871`), with their records.
+    pub mixed: zn_logic::mixed::KeptTotals,
 }
 
 /// The SHA-256 of a manifest as installed: of its JSON text (struct fields in declaration order, maps
@@ -115,7 +117,9 @@ pub(crate) async fn sync(
         Ok((before, roles))
     })
     .await?;
-    let data = Box::pin(shipped::load::run(c, tenant, !held)).await?;
+    let had = recompute::had_before(c.target, &before);
+    let (data, mixed) = Box::pin(shipped::load::run(c, tenant, !held, &had)).await?;
+    recompute::log_kept(tenant, &mixed);
     let mut report = TenantReport {
         tenant,
         roles,
@@ -124,16 +128,9 @@ pub(crate) async fn sync(
         removed: vec![],
         recomputed: 0,
         paging: recompute::Paging::default(),
+        mixed,
     };
-    let order = |m: &&Manifest| {
-        c.registry
-            .modules()
-            .iter()
-            .position(|r| r.name == m.module.name)
-            .unwrap_or(usize::MAX)
-    };
-    let mut ordered: Vec<&Manifest> = c.target.iter().collect();
-    ordered.sort_by_key(order);
+    let ordered = in_order(c);
     let mut changed = Vec::new();
     let mut due = BTreeSet::new();
     let mut run_key = String::new();
@@ -173,10 +170,11 @@ pub(crate) async fn sync(
         page_statement: c.page_statement,
         clock: &c.clock,
         frozen_refs: !held,
+        had: &had,
     };
     for (i, &call) in scheduled.iter().enumerate() {
         let later = scheduled.get(i + 1..).unwrap_or_default();
-        report.recomputed += recompute::run(&job, call, later, paging).await?;
+        report.recomputed += recompute::run(&job, call, later, paging, &mut report.mixed).await?;
     }
     report.paging = *paging;
     // Money stored before the fit check, once the recomputes wrote theirs (7.20 part 15).
@@ -308,4 +306,18 @@ async fn record_module(
         Some(sha),
     );
     commit_recorded(c, tx, body, format!("recording {name}")).await
+}
+
+/// The target's manifests in the registry's module order.
+fn in_order<'a>(c: &Context<'a>) -> Vec<&'a Manifest> {
+    let order = |m: &&Manifest| {
+        c.registry
+            .modules()
+            .iter()
+            .position(|r| r.name == m.module.name)
+            .unwrap_or(usize::MAX)
+    };
+    let mut ordered: Vec<&Manifest> = c.target.iter().collect();
+    ordered.sort_by_key(order);
+    ordered
 }

@@ -430,6 +430,17 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
                 t.tenant.0, t.data.halvings
             )?;
         }
+        for (model, field, records) in t.mixed.iter() {
+            let first: Vec<String> = records.first.iter().map(i64::to_string).collect();
+            writeln!(
+                out,
+                "tenant {}: {} {model} record(s) keep the stored {field}, which adds money in two \
+                 currencies (ZN-H871): first {}",
+                t.tenant.0,
+                records.count,
+                first.join(", ")
+            )?;
+        }
     }
     for h in &o.holds {
         writeln!(
@@ -541,11 +552,19 @@ pub fn migrate_json(applied: &[&str], dev: bool, o: &Outcome, sent: zn_obs::Stat
         .tenants
         .iter()
         .map(|t| {
+            let mixed: Vec<Value> = t
+                .mixed
+                .iter()
+                .map(|(model, field, r)| {
+                    json!({"model": model, "field": field, "count": r.count, "first": r.first})
+                })
+                .collect();
             json!({
                 "tenant": t.tenant.0,
                 "modules": t.modules.len(),
                 "recomputed": t.recomputed,
                 "pages": t.paging.pages,
+                "mixed_totals": mixed,
             })
         })
         .collect();
@@ -756,6 +775,14 @@ mod tests {
             removed: vec![],
             recomputed: 9,
             paging,
+            mixed: zn_logic::mixed::KeptTotals::of(
+                "shop:item",
+                "total",
+                zn_logic::mixed::Records {
+                    count: 12,
+                    first: vec![4, 9],
+                },
+            ),
         };
         let hold = zn_install::Hold {
             tenant: TenantId(1),
@@ -793,6 +820,10 @@ mod tests {
             (&json["cascade_waited_ms"], &json["cascade_refused"]),
             (&serde_json::json!(1200), &serde_json::json!(2))
         );
+        assert_eq!(
+            json["tenants"][0]["mixed_totals"],
+            serde_json::json!([{"model": "shop:item", "field": "total", "count": 12, "first": [4, 9]}])
+        );
         let mut out = Vec::new();
         write_outcome(&mut out, &outcome)?;
         let text = String::from_utf8_lossy(&out);
@@ -807,6 +838,13 @@ mod tests {
             text.contains(
                 "tenant 2 shipped data: 3 settle page halving(s) (fewer with a smaller \
                  ZN_INSTALL_PAGE_ROWS)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "tenant 2: 12 shop:item record(s) keep the stored total, which adds money in two \
+                 currencies (ZN-H871): first 4, 9"
             ),
             "{text}"
         );

@@ -301,7 +301,7 @@ test("a stored sum of its rows' money gets its context and depends, a sum of a d
       ["decimal", DECIMAL_TOTAL, "o.lines.sum((l) => l.amount).round(2)", ["lines.amount", "lines.money_in"], '{"terms":{"lines":"money_in"},"money":["lines.amount"],"into":"decimal"}'],
       ["weight", MONEY_TOTAL, 'o.lines.sum((l) => l.weight).round("currency")', ["lines.weight", "currency.decimals"], '{"decimals":"currency.decimals"}'],
       ["plain", DECIMAL_TOTAL, "o.lines.sum((l) => l.weight).round(2)", ["lines.weight"], ""],
-      // Not stored: every read computes it in SQL, whose own check covers it.
+      // Not stored: nothing runs it yet (a compute on read is refused when it is asked for).
       ["read", DECIMAL_TOTAL.replace("computed()", "computed({ store: false })"), "o.lines.sum((l) => l.amount).round(2)", ["lines.amount"], ""],
     ];
     for (const [name, fields, lambda, depends, context] of cases) {

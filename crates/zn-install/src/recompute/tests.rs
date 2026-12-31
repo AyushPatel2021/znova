@@ -263,7 +263,7 @@ fn only_a_compute_past_the_deadline_or_the_memory_limit_becomes_a_page_limit_nam
         function: "f".into(),
         error: zn_runtime::LogicError::new(code, "x"),
     };
-    match past_limit(logic(LogicCode::Timeout), model, &page, rows) {
+    match past_limit(logic(LogicCode::Timeout), &plain(), model, &page, rows) {
         InstallError::PageLimit(p) => {
             assert_eq!(p.model, model.id);
             assert_eq!((p.module.as_str(), p.function.as_str()), ("m", "f"));
@@ -277,18 +277,18 @@ fn only_a_compute_past_the_deadline_or_the_memory_limit_becomes_a_page_limit_nam
         other => panic!("{other}"),
     }
     for code in [LogicCode::Error, LogicCode::Expired, LogicCode::Load] {
-        let kept = past_limit(logic(code), model, &page, rows);
+        let kept = past_limit(logic(code), &plain(), model, &page, rows);
         assert_eq!(kept.code(), "ZN-M081", "{code:?} stops the run as before");
     }
     // logic.memory halves like logic.timeout (decisions 5 "A page past the deadline").
-    match past_limit(logic(LogicCode::Memory), model, &page, rows) {
+    match past_limit(logic(LogicCode::Memory), &plain(), model, &page, rows) {
         InstallError::PageLimit(p) => {
             assert_eq!((p.rows, p.first, p.last), (3, 4, 12));
             assert_eq!(p.error.code, LogicCode::Memory);
         }
         other => panic!("{other}"),
     }
-    let memory_one = past_limit(logic(LogicCode::Memory), model, &one_row(), rows);
+    let memory_one = past_limit(logic(LogicCode::Memory), &plain(), model, &one_row(), rows);
     assert!(
         crate::hold::holds(&memory_one),
         "one row out of memory holds"
@@ -299,43 +299,53 @@ fn only_a_compute_past_the_deadline_or_the_memory_limit_becomes_a_page_limit_nam
         ),
         "{memory_one}"
     );
-    let memory_three = past_limit(logic(LogicCode::Memory), model, &page, rows);
+    let memory_three = past_limit(logic(LogicCode::Memory), &plain(), model, &page, rows);
     assert!(
         memory_three.to_string().contains(
             " ids 4 to 12: the call ran out of the logic memory limit on a page of 3 rows"
         ),
         "{memory_three}"
     );
-    // A total over two currencies holds the tenant, naming the page; its code only in front counts.
+    // A new formula total over two currencies holds the tenant, naming its rows; its code only in
+    // front counts, and only from a formula: a module's own function may throw any text.
     let thrown = |text: &str| InstallError::Logic {
         module: "sales".into(),
         function: "total".into(),
         error: zn_runtime::LogicError::new(LogicCode::Error, text),
     };
-    match past_limit(thrown("ZN-H871: two currencies"), model, &page, rows) {
+    let (order, formula, own) = totals(&registry);
+    let mixed = "ZN-H871: two currencies";
+    match past_limit(thrown(mixed), &formula, order, &one_row(), rows) {
         InstallError::ComputeRefused(refused) => {
             assert_eq!(
                 (refused.model.as_str(), refused.rows),
-                (
-                    model.id.as_str(),
-                    page.ids.first().copied().zip(page.ids.last().copied())
-                )
+                ("sales:order", Some((7, 7)))
             );
+            let text = InstallError::ComputeRefused(refused).to_string();
+            assert!(text.contains("sales:order row 7: "), "{text}");
         }
         e => panic!("{e}"),
     }
-    let own = past_limit(thrown("not ZN-H871: another refusal"), model, &page, rows);
-    assert_eq!(own.code(), "ZN-M081");
-    let other = past_limit(InstallError::Record("x".into()), model, &page, rows);
+    for (group, text) in [(&formula, "not ZN-H871: another refusal"), (&own, mixed)] {
+        let e = past_limit(thrown(text), group, order, &one_row(), rows);
+        assert_eq!(e.code(), "ZN-M081", "{group:?} {text}");
+    }
+    let other = past_limit(
+        InstallError::Record("x".into()),
+        &plain(),
+        model,
+        &page,
+        rows,
+    );
     assert_eq!(other.code(), "ZN-M079");
-    let held = past_limit(logic(LogicCode::Timeout), model, &one_row(), rows);
+    let held = past_limit(logic(LogicCode::Timeout), &plain(), model, &one_row(), rows);
     assert!(crate::hold::holds(&held), "one row past the deadline holds");
     assert!(
         held.to_string()
             .contains(" row 7: the call runs past the logic deadline even on a page of one row"),
         "{held}"
     );
-    let three = past_limit(logic(LogicCode::Timeout), model, &page, rows);
+    let three = past_limit(logic(LogicCode::Timeout), &plain(), model, &page, rows);
     assert!(!crate::hold::holds(&three));
     assert!(
         three
@@ -838,4 +848,119 @@ fn a_pass_writing_a_currency_leaves_out_a_re_fit_a_later_pass_recomputes() {
     let fits = pass_fits(&registry, &plan, order, &written, &schedule[1..])
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(fits.len(), 1, "{fits:?}");
+}
+
+/// A group that names no field.
+fn plain() -> Group {
+    Group {
+        module: "m".into(),
+        function: "f".into(),
+        fields: vec![],
+        depends: vec![],
+    }
+}
+
+/// The sales example's order, with the group of a stored formula and one of a field without one.
+fn totals(registry: &Registry) -> (&Model, Group, Group) {
+    let order = registry
+        .models()
+        .iter()
+        .find(|m| m.id == "sales:order")
+        .unwrap_or_else(|| panic!("no order"));
+    let group = |formula: bool| {
+        let field = order
+            .fields()
+            .iter()
+            .find(|f| f.compute.as_ref().is_some_and(|c| c.formula.is_some()) == formula)
+            .unwrap_or_else(|| panic!("no such field: {formula}"));
+        Group {
+            fields: vec![field.name.clone()],
+            ..plain()
+        }
+    };
+    (order, group(true), group(false))
+}
+
+#[test]
+fn a_search_for_one_record_grows_back_and_leaves_the_ceiling() {
+    let rows = |n| NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN);
+    let budget = Duration::from_millis(500);
+    let mut p = Pacer::new(rows(2000));
+    let mut tries = 0;
+    let mut held = 2000;
+    while held > 1 {
+        p.search(held);
+        held = p.rows.get();
+        tries += 1;
+    }
+    assert_eq!((tries, p.rows, p.ceiling), (10, rows(1), rows(2000)));
+    // Each page that commits doubles the rows, whatever the calm count, up to where it started.
+    for (n, next) in [(1, 2), (2, 4), (3, 8), (4, 16)] {
+        assert_eq!(p.committed(Duration::ZERO, budget, 1), Pace::Within);
+        assert_eq!(p.rows, rows(next), "page {n}");
+    }
+    // Another record on the way starts from there and still grows back to the first start.
+    p.search(16);
+    assert_eq!(p.rows, rows(8));
+    for _ in 0..8 {
+        p.committed(Duration::ZERO, budget, 8);
+    }
+    assert_eq!((p.rows, p.regrow), (rows(2000), None));
+    // A last page of fewer rows halves from what it held.
+    p.search(3);
+    assert_eq!(p.rows, rows(1));
+    // A page past the budget ends the growing back: the budget paces the rows again.
+    p.committed(Duration::from_secs(1), budget, 1);
+    assert_eq!(p.regrow, None);
+}
+
+#[test]
+fn only_a_stored_compute_whose_column_was_there_before_can_keep_its_value() {
+    let manifest = |fields: serde_json::Value, model: &str| -> Manifest {
+        serde_json::from_value(json!({
+            "format": 1,
+            "module": {"name": "till", "version": "1.0.0", "framework": "^0.1", "label": "T",
+                       "summary": "T"},
+            "models": [{"id": model, "stable_id": 1, "label": "B", "help": "B", "fields": fields}],
+        }))
+        .unwrap_or_else(|e| panic!("{e}"))
+    };
+    let field = |name: &str, stable_id: u32, store: Option<bool>| {
+        let mut f = json!({"name": name, "stable_id": stable_id, "label": "F", "help": "F",
+                           "type": {"kind": "int"}});
+        if let Some(store) = store {
+            f["compute"] = json!({"function": "f", "store": store, "depends": []});
+        }
+        f
+    };
+    let old = manifest(
+        json!([
+            field("old_name", 1, Some(true)),
+            field("on_read", 2, Some(false)),
+            field("typed", 3, None),
+        ]),
+        "till:bill",
+    );
+    let new = manifest(
+        json!([
+            field("renamed", 1, Some(true)),
+            field("on_read", 2, Some(true)),
+            field("typed", 3, Some(true)),
+            field("added", 4, Some(true)),
+        ]),
+        "till:invoice",
+    );
+    let installed = crate::record::Installed {
+        id: 1,
+        version: "1.0.0".into(),
+        manifest_sha256: String::new(),
+        manifest: old,
+        logic_sha256: None,
+    };
+    let before = BTreeMap::from([("till".to_owned(), installed)]);
+    let target = [new];
+    let names = ["renamed", "typed"].map(|f| ("till:invoice".to_owned(), f.to_owned()));
+    assert_eq!(had_before(&target, &before), names.into_iter().collect());
+    // A tenant new to the module had nothing.
+    assert_eq!(had_before(&target, &BTreeMap::new()), mixed::Had::default());
 }

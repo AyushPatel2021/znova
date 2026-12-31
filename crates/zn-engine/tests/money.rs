@@ -958,32 +958,36 @@ fn the_rows_of_one_relation_keep_one_currency_field() {
         (&two_sums, "/args/0/args/1/of"),
         (&one_sum, "/args/0/of/args/1"),
     ] {
+        // The depends the build derives, the first currency field only: no rebuild is asked for.
         let depends = ["lines.charge", "lines.extra", "lines.currency", "currency"];
         let depends = depends.map(str::to_owned).to_vec();
         let found = compute_errors(m.clone(), RECORD, "total", formula, Some(depends));
-        assert!(
-            found.contains(&(code::MONEY_MIX, format!("{total}{place}"))),
-            "{found:?}"
-        );
+        assert_eq!(found, vec![(code::MONEY_MIX, format!("{total}{place}"))]);
     }
-    // The way out: the second currency field summed into its own money field, whose own check covers
-    // it, and that field added on the record.
+    // The way out: each sum in its own stored money field, whose own check covers it, and the two
+    // added on the record.
     at(&mut m, "/models/0/fields")
         .as_array_mut()
         .unwrap_or_else(|| panic!("no record fields"))
-        .push(json!({"name": "extras", "stable_id": 90, "label": "Extras", "help": "The lines' extras",
-            "type": {"kind": "money", "currency": "currency"}, "readonly": true,
-            "compute": {"function": "calc$record$compute$extras", "store": true,
-                "depends": ["lines.extra", "lines.other", "currency"],
-                "formula": cut(sum("lines", "extra"), json!(2))}}));
+        .extend([
+            json!({"name": "charges", "stable_id": 90, "label": "Charges", "help": "The lines' charges",
+                "type": {"kind": "money", "currency": "currency"}, "readonly": true,
+                "compute": {"function": "calc$record$compute$charges", "store": true,
+                    "depends": ["lines.charge", "lines.currency", "currency"],
+                    "formula": cut(sum("lines", "charge"), json!(2))}}),
+            json!({"name": "extras", "stable_id": 91, "label": "Extras", "help": "The lines' extras",
+                "type": {"kind": "money", "currency": "currency"}, "readonly": true,
+                "compute": {"function": "calc$record$compute$extras", "store": true,
+                    "depends": ["lines.extra", "lines.other", "currency"],
+                    "formula": cut(sum("lines", "extra"), json!(2))}}),
+        ]);
     let exports = at(&mut m, "/logic/exports")
         .as_array_mut()
         .unwrap_or_else(|| panic!("no exports"));
-    exports.push(json!("calc$record$compute$extras"));
+    exports.extend(["charges", "extras"].map(|f| json!(format!("calc$record$compute${f}"))));
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-    let both = cut(add(sum("lines", "charge"), field("extras")), json!(2));
-    let depends = ["lines.charge", "extras", "lines.currency", "currency"];
-    let depends = depends.map(str::to_owned).to_vec();
+    let both = cut(add(field("charges"), field("extras")), json!(2));
+    let depends = ["charges", "extras"].map(str::to_owned).to_vec();
     let found = compute_errors(m, RECORD, "total", &both, Some(depends));
     assert_eq!(found, vec![]);
 }

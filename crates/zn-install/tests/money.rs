@@ -397,10 +397,27 @@ const TOTAL: &str = r#"export function totalOf(batch) {
 }
 "#;
 
-/// [`till`] with bills of charges; with `total`, a stored formula sums a bill's charges.
-fn bill_path(path: &common::ModulePath, total: bool) -> Result<Vec<Module>> {
+/// [`TOTAL`] as a release built before the check: it adds up any currency, and one more, so a value
+/// recomputed by [`TOTAL`] reads apart from one that was kept.
+fn unchecked() -> String {
+    TOTAL
+        .lines()
+        .filter(|l| !l.contains("ZN-H871"))
+        .map(|l| l.replace("let sum = 0", "let sum = 1"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// [`till`] at `version` with bills of charges; with a `total` bundle, a stored formula sums a bill's
+/// charges. `shipped`: also ships bill `b1` in euro with charge `c1` of that amount and `c2` of 100.
+fn bill_path(
+    path: &common::ModulePath,
+    version: &str,
+    total: Option<&str>,
+    shipped: Option<&str>,
+) -> Result<Vec<Module>> {
     let mut module = till();
-    module["module"]["version"] = json!(if total { "1.1.0" } else { "1.0.0" });
+    module["module"]["version"] = json!(version);
     let models = module["models"].as_array_mut().ok_or("no models")?;
     models[1]["fields"].as_array_mut().ok_or("no fields")?.push(
         json!({"name": "bill", "stable_id": 3, "label": "Bill", "help": "Its bill",
@@ -412,7 +429,7 @@ fn bill_path(path: &common::ModulePath, total: bool) -> Result<Vec<Module>> {
         json!({"name": "charges", "stable_id": 2, "label": "Charges", "help": "Billed",
                "type": {"kind": "children", "target": "till:charge", "inverse": "bill"}}),
     ];
-    if total {
+    if total.is_some() {
         fields.push(
             json!({"name": "total", "stable_id": 3, "label": "Total", "help": "The sum",
             "type": {"kind": "money", "currency": "currency"}, "readonly": true,
@@ -426,93 +443,260 @@ fn bill_path(path: &common::ModulePath, total: bool) -> Result<Vec<Module>> {
         json!({"id": "till:bill", "stable_id": 3, "label": "Bill", "help": "Charges",
                        "fields": fields}),
     );
-    if total {
+    if let Some(total) = total {
         module["logic"] = json!({"file": "dist/logic.js",
-                                 "sha256": zn_install::bundle::sha256_hex(TOTAL.as_bytes()),
+                                 "sha256": zn_install::bundle::sha256_hex(total.as_bytes()),
                                  "exports": ["totalOf"],
                                  "files": [{"path": "models/bill.ts", "line": 1}]});
     }
-    let dir = path.write(&module, total.then_some(TOTAL), Some(&empty_lock()))?;
+    let dir = path.write(&module, total, Some(&empty_lock()))?;
     write(
         &dir,
         "currency",
         &json!([{"key": "eur", "values": {"code": "EUR", "decimals": 2}},
                 {"key": "usd", "values": {"code": "USD", "decimals": 2}}]),
     )?;
+    if let Some(amount) = shipped {
+        let euro = json!({"$key": "till.eur"});
+        let bill = json!({"$key": "till.b1"});
+        write(
+            &dir,
+            "bill",
+            &json!([{"key": "b1", "values": {"currency": euro}}]),
+        )?;
+        write(
+            &dir,
+            "charge",
+            &json!([
+                {"key": "c1", "values": {"currency": euro, "amount": amount, "bill": bill}},
+                {"key": "c2", "values": {"currency": euro, "amount": "100", "bill": bill}}]),
+        )?;
+    }
     path.load()
 }
 
-#[tokio::test]
-async fn a_mixed_total_holds_its_tenant_and_the_others_upgrade() -> Result {
-    let (t, executor) = database().await?;
-    let path = common::ModulePath::new()?;
-    let tenants = [T1, T2];
-    let outcome = executor
-        .run(&bill_path(&path, false)?, &tenants, &Options::default())
-        .await?;
-    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
-    let (currencies, bills, charges) = (
-        table(&outcome, "till:currency")?,
-        table(&outcome, "till:bill")?,
-        table(&outcome, "till:charge")?,
-    );
-    // Each tenant has one bill in euro over two charges; the first tenant's second one is in dollars.
-    for (tenant, second) in [(T1, 1), (T2, 0)] {
-        let ids = rows(t.db(), tenant, &currencies, &["id"]).await?;
-        let id = |i: usize| ids[i][0].clone();
-        let bill = vec![vec![id(0)]];
-        let bill = common::insert(t.db(), tenant, &bills, &["currency"], bill).await?[0];
-        let charge = |currency: usize| {
-            vec![
-                id(currency),
-                Some(common::dec("100.00")),
-                Some(Value::Int(bill)),
-            ]
-        };
-        let columns = ["currency", "amount", "bill"];
-        let both = vec![charge(0), charge(second)];
-        common::insert(t.db(), tenant, &charges, &columns, both).await?;
-    }
-    let outcome = executor
-        .run(&bill_path(&path, true)?, &tenants, &Options::default())
-        .await?;
-    // Only the first tenant is held, by the bill's rows; the run went on and the other one serves.
-    let [held] = outcome.held.as_slice() else {
-        return Err(format!("expected one hold, got {:?}", outcome.held).into());
-    };
-    assert_eq!((held.tenant, held.code.as_str()), (T1, "ZN-M160"));
-    for part in ["till:bill rows ", "ZN-H871", "one currency"] {
-        assert!(held.message.contains(part), "{part}: {}", held.message);
-    }
-    assert_eq!(column(t.db(), T2, &bills, "total").await?, ["200.00"]);
-    // One currency on the first tenant's charges, and the next run moves it.
-    let euro = rows(t.db(), T1, &currencies, &["id"]).await?[0][0].clone();
-    let tx = t.db().begin(T1).await?;
-    let mut all = Vec::new();
-    for row in rows(t.db(), T1, &charges, &["id"]).await? {
-        if let Some(Some(Value::Int(id))) = row.first() {
-            all.push((*id, vec![euro.clone()]));
-        }
-    }
+/// The ids of `table`'s rows in `tenant`, in order.
+async fn ids(db: &Db, tenant: TenantId, table: &str) -> Result<Vec<i64>> {
+    Ok(rows(db, tenant, table, &["id"])
+        .await?
+        .iter()
+        .filter_map(|r| match r.first() {
+            Some(Some(Value::Int(id))) => Some(*id),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Puts `charges` of `tenant` in `currency`, as the tenant's own edit.
+async fn recur(db: &Db, tenant: TenantId, table: &str, charges: &[i64], currency: i64) -> Result {
+    let tx = db.begin(tenant).await?;
     tx.update(&Update {
-        tenant: T1,
+        tenant,
         from: TableRef {
-            table: Ident::new(&charges)?,
+            table: Ident::new(table)?,
             alias: Ident::new("t")?,
         },
         columns: vec![Ident::new("currency")?],
         computed: Vec::new(),
-        rows: all,
+        rows: charges
+            .iter()
+            .map(|&id| (id, vec![Some(Value::Int(currency))]))
+            .collect(),
         filter: Cond::True,
         old: Vec::new(),
         money: Vec::new(),
     })
     .await?;
     tx.commit().await?;
-    let outcome = executor
-        .run(&bill_path(&path, true)?, &tenants, &Options::default())
-        .await?;
+    Ok(())
+}
+
+/// `n` bills in euro in `tenant`, each over two charges of 100, the second one in dollars for the
+/// bills at `mixed`; returns the bills' ids and their second charges'.
+async fn billed(
+    db: &Db,
+    tenant: TenantId,
+    outcome: &zn_install::Outcome,
+    n: usize,
+    mixed: &[usize],
+) -> Result<(Vec<i64>, Vec<i64>)> {
+    let money = ids(db, tenant, &table(outcome, "till:currency")?).await?;
+    let (euro, dollar) = (Value::Int(money[0]), Value::Int(money[1]));
+    let bills = table(outcome, "till:bill")?;
+    let rows = vec![vec![Some(euro.clone())]; n];
+    let bills = common::insert(db, tenant, &bills, &["currency"], rows).await?;
+    let mut charges = Vec::new();
+    for (i, &bill) in bills.iter().enumerate() {
+        for currency in [&euro, if mixed.contains(&i) { &dollar } else { &euro }] {
+            charges.push(vec![
+                Some(currency.clone()),
+                Some(common::dec("100.00")),
+                Some(Value::Int(bill)),
+            ]);
+        }
+    }
+    let columns = ["currency", "amount", "bill"];
+    let table = table(outcome, "till:charge")?;
+    let charges = common::insert(db, tenant, &table, &columns, charges).await?;
+    let second = charges.iter().skip(1).step_by(2).copied().collect();
+    Ok((bills, second))
+}
+
+/// The one total `report` kept: its records.
+fn kept(outcome: &zn_install::Outcome, tenant: TenantId) -> Result<(u64, Vec<i64>)> {
+    let report = outcome.tenants.iter().find(|t| t.tenant == tenant);
+    let report = report.ok_or("the tenant did not move")?;
+    match report.mixed.iter().collect::<Vec<_>>().as_slice() {
+        [("till:bill", "total", r)] => Ok((r.count, r.first.clone())),
+        other => Err(format!("{other:?}").into()),
+    }
+}
+
+#[tokio::test]
+async fn a_new_mixed_total_holds_its_tenant_by_its_record_and_the_others_upgrade() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let tenants = [T1, T2];
+    let first = bill_path(&path, "1.0.0", None, None)?;
+    let outcome = executor.run(&first, &tenants, &Options::default()).await?;
     assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    let bills = table(&outcome, "till:bill")?;
+    let (first, second) = billed(t.db(), T1, &outcome, 9, &[5, 7]).await?;
+    billed(t.db(), T2, &outcome, 9, &[]).await?;
+    let next = bill_path(&path, "1.1.0", Some(TOTAL), None)?;
+    let outcome = executor.run(&next, &tenants, &Options::default()).await?;
+    // Only the first tenant is held, and the hold names the one bill; the other one serves.
+    let [held] = outcome.held.as_slice() else {
+        return Err(format!("expected one hold, got {:?}", outcome.held).into());
+    };
+    assert_eq!((held.tenant, held.code.as_str()), (T1, "ZN-M160"));
+    let row = format!("till:bill row {}: ", first[5]);
+    for part in [row.as_str(), "ZN-H871", "one currency"] {
+        assert!(held.message.contains(part), "{part}: {}", held.message);
+    }
+    assert_eq!(column(t.db(), T2, &bills, "total").await?, ["200.00"; 9]);
+    // The query of the ZN-M160 row (docs/error-codes.md) lists every such bill, as the owner.
+    let owner = Admin::connect(t.owner_url()).await?;
+    let charges = table(&outcome, "till:charge")?;
+    owner
+        .script(&format!(
+            "SELECT set_config('zn.tenant_id', '1', false); \
+             DO $check$ DECLARE found bigint[]; BEGIN \
+               found := ARRAY(SELECT o.id FROM {bills} o \
+                 JOIN {charges} l ON l.tenant_id = o.tenant_id AND l.\"bill\" = o.id \
+                 WHERE o.tenant_id = 1 AND l.currency <> o.currency GROUP BY o.id ORDER BY o.id); \
+               IF found <> ARRAY[{}, {}]::bigint[] THEN RAISE EXCEPTION 'found %', found; END IF; \
+             END $check$;",
+            first[5], first[7]
+        ))
+        .await?;
+    // One currency on the first tenant's charges, and the next run moves it.
+    let euro = ids(t.db(), T1, &table(&outcome, "till:currency")?).await?[0];
+    let mixed = [second[5], second[7]];
+    recur(t.db(), T1, &charges, &mixed, euro).await?;
+    let outcome = executor.run(&next, &tenants, &Options::default()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    assert_eq!(column(t.db(), T1, &bills, "total").await?, ["200.00"; 9]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_mixed_total_the_tenant_had_keeps_its_value_and_holds_nobody() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let first = bill_path(&path, "1.0.0", None, None)?;
+    let outcome = executor.run(&first, &[T1, T2], &Options::default()).await?;
+    let bills = table(&outcome, "till:bill")?;
+    // Twelve of forty mix: the first, the last, neighbours and some far apart.
+    let mixed = [0, 3, 4, 5, 6, 7, 8, 9, 20, 21, 33, 39];
+    let (all, _) = billed(t.db(), T1, &outcome, 40, &mixed).await?;
+    let old = bill_path(&path, "1.1.0", Some(&unchecked()), None)?;
+    let outcome = executor.run(&old, &[T1, T2], &Options::default()).await?;
+    assert!(
+        outcome.tenants.iter().all(|t| t.mixed.is_empty()),
+        "nothing checked them"
+    );
+    assert_eq!(column(t.db(), T1, &bills, "total").await?, ["201.00"; 40]);
+    // The release whose bundle checks: every other total is recomputed, those twelve stay.
+    let next = bill_path(&path, "1.2.0", Some(TOTAL), None)?;
+    let options = Options {
+        page_rows: zn_install::PageRows::new(16)?,
+        ..Options::default()
+    };
+    let outcome = executor.run(&next, &[T1, T2], &options).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    let want: Vec<i64> = mixed.iter().map(|&i| all[i]).collect();
+    assert_eq!(kept(&outcome, T1)?, (12, want[..10].to_vec()));
+    let totals = column(t.db(), T1, &bills, "total").await?;
+    for (i, total) in totals.iter().enumerate() {
+        let want = if mixed.contains(&i) {
+            "201.00"
+        } else {
+            "200.00"
+        };
+        assert_eq!(total, want, "bill {i}");
+    }
+    // Finding them costs fewer pages than one per bill, and a second run does nothing.
+    let moved = outcome.tenants.iter().find(|t| t.tenant == T1);
+    let p = moved.ok_or("the tenant did not move")?.paging;
+    assert!(p.pages < 40, "{p:?}");
+    let outcome = executor.run(&next, &[T1, T2], &options).await?;
+    assert_eq!((outcome.skipped, outcome.tenants.len()), (2, 0));
+    Ok(())
+}
+
+/// Puts the shipped charge `c2` in dollars, as the tenant's own edit; returns the bills' and the
+/// charges' tables.
+async fn c2_in_dollars(db: &Db, outcome: &zn_install::Outcome) -> Result<(String, String)> {
+    let charges = table(outcome, "till:charge")?;
+    let dollar = ids(db, T1, &table(outcome, "till:currency")?).await?[1];
+    let second = ids(db, T1, &charges).await?[1];
+    recur(db, T1, &charges, &[second], dollar).await?;
+    Ok((table(outcome, "till:bill")?, charges))
+}
+
+#[tokio::test]
+async fn shipped_data_that_reaches_a_mixed_total_keeps_the_value_it_had() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let first = bill_path(&path, "1.0.0", Some(TOTAL), Some("100"))?;
+    let outcome = executor.run(&first, &[T1, T2], &Options::default()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    let (bills, charges) = c2_in_dollars(t.db(), &outcome).await?;
     assert_eq!(column(t.db(), T1, &bills, "total").await?, ["200.00"]);
+    // The same logic, so no recompute is due: only the shipped amount reaches the total.
+    let next = bill_path(&path, "1.0.1", Some(TOTAL), Some("150"))?;
+    let outcome = executor.run(&next, &[T1, T2], &Options::default()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    let bill = ids(t.db(), T1, &bills).await?;
+    assert_eq!(kept(&outcome, T1)?, (1, bill));
+    assert_eq!(column(t.db(), T1, &bills, "total").await?, ["200.00"]);
+    assert_eq!(
+        column(t.db(), T1, &charges, "amount").await?,
+        ["150.00", "100.00"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn shipped_data_that_reaches_a_new_mixed_total_holds_naming_its_record() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let first = bill_path(&path, "1.0.0", None, Some("100"))?;
+    let outcome = executor.run(&first, &[T1, T2], &Options::default()).await?;
+    let (bills, charges) = c2_in_dollars(t.db(), &outcome).await?;
+    let next = bill_path(&path, "1.1.0", Some(TOTAL), Some("150"))?;
+    let outcome = executor.run(&next, &[T1, T2], &Options::default()).await?;
+    let [held] = outcome.held.as_slice() else {
+        return Err(format!("expected one hold, got {:?}", outcome.held).into());
+    };
+    let row = format!("till:bill row {}: ", ids(t.db(), T1, &bills).await?[0]);
+    assert_eq!(held.code, "ZN-M160");
+    assert!(held.message.contains(&row), "{}", held.message);
+    // The data step met it: its load rolled back, the shipped amount with it.
+    assert_eq!(
+        column(t.db(), T1, &charges, "amount").await?,
+        ["100.00", "100.00"]
+    );
     Ok(())
 }

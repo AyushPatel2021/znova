@@ -1178,20 +1178,31 @@ fn a_settle_group_writing_a_currency_and_an_input_defers_the_amount_it_feeds() -
 
 // ── a total over lines in two currencies (docs/decisions.md 7.20 part 5) | #996 ──
 
-/// The examples with a line `cost`, money in the line's own `cost_in`, and the order's stored `costs`,
-/// their sum in the order's currency (`sales$order$compute$costs` in the test logic).
-const COSTS: Patch<'static> = &|sales| {
-    let mut fields_of = |model: &str, more: Vec<Json>| -> Result {
-        sales["models"]
-            .as_array_mut()
-            .and_then(|m| m.iter_mut().find(|m| m["id"] == model))
-            .ok_or("no such model")?["fields"]
-            .as_array_mut()
-            .ok_or("no fields")?
-            .extend(more);
-        Ok(())
-    };
-    fields_of(
+/// Adds `more` to the fields of `model`.
+fn add_fields(sales: &mut Json, model: &str, more: Vec<Json>) -> Result {
+    sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == model))
+        .ok_or("no such model")?["fields"]
+        .as_array_mut()
+        .ok_or("no fields")?
+        .extend(more);
+    Ok(())
+}
+
+/// The examples with a line `cost`, money in the line's own `cost_in`, and the order's stored `name`
+/// of type `kind`, the sum of `path`'s costs cut to `scale` (`sales$order$compute$<name>` in the test
+/// logic).
+fn with_costs(
+    sales: &mut Json,
+    name: &str,
+    kind: &Json,
+    path: &str,
+    scale: &Json,
+    depends: &[&str],
+) -> Result {
+    add_fields(
+        sales,
         "sales:order_line",
         vec![
             json!({"name": "cost_in", "stable_id": 90, "label": "Cost currency", "help": "What the cost is in",
@@ -1200,29 +1211,36 @@ const COSTS: Patch<'static> = &|sales| {
                    "type": {"kind": "money", "currency": "cost_in"}}),
         ],
     )?;
-    fields_of(
+    let function = format!("sales$order$compute${name}");
+    add_fields(
+        sales,
         "sales:order",
         vec![
-            json!({"name": "costs", "stable_id": 90, "label": "Costs", "help": "What the lines cost us",
-                   "type": {"kind": "money", "currency": "currency"}, "readonly": true,
-                   "compute": {
-                       "function": "sales$order$compute$costs", "store": true,
-                       "depends": ["lines.cost", "lines.cost_in", "currency"],
-                       "formula": {"op": "round", "scale": 2, "args": [
-                           {"op": "sum", "path": "lines", "of": {"field": "cost"}}]}}}),
+            json!({"name": name, "stable_id": 90, "label": "Costs", "help": "What the lines cost us",
+                   "type": kind, "readonly": true,
+                   "compute": {"function": function, "store": true, "depends": depends,
+                               "formula": {"op": "round", "scale": scale, "args": [
+                                   {"op": "sum", "path": path, "of": {"field": "cost"}}]}}}),
         ],
     )?;
     let exports = sales["logic"]["exports"]
         .as_array_mut()
         .ok_or("no exports")?;
-    exports.push(json!("sales$order$compute$costs"));
+    exports.push(json!(function));
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     Ok(())
+}
+
+/// The order's `costs`: money, to two digits.
+const COSTS: Patch<'static> = &|sales| {
+    let depends = ["lines.cost", "lines.cost_in", "currency"];
+    let money = json!({"kind": "money", "currency": "currency"});
+    with_costs(sales, "costs", &money, "lines", &json!(2), &depends)
 };
 
-/// The shop with [`COSTS`] and a second currency, and that currency's id.
-async fn costs_shop() -> Result<(Server, i64)> {
-    let s = shop_patched(1_000, COSTS).await?;
+/// The shop with `patch` and a second currency, and that currency's id.
+async fn costs_shop(patch: Patch<'_>) -> Result<(Server, i64)> {
+    let s = shop_patched(1_000, patch).await?;
     s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'USD', 2)")
         .await?;
     let usd = currency_id(&s, "USD").await?;
@@ -1276,7 +1294,7 @@ async fn line_ids(s: &Server, id: i64) -> Result<Vec<i64>> {
 #[test]
 fn a_total_over_two_currencies_is_refused_and_nothing_is_stored() -> Result {
     zn_sql::block_on(async {
-        let (s, usd) = costs_shop().await?;
+        let (s, usd) = costs_shop(COSTS).await?;
         let count = async || -> Result<usize> {
             let find = json!({"filter": ["number", "starts_with", "M"], "fields": ["number"]});
             let (status, found) = s.post(ACME, ALICE, "sales:order", "search", &find).await?;
@@ -1306,7 +1324,7 @@ fn a_total_over_two_currencies_is_refused_and_nothing_is_stored() -> Result {
 #[test]
 fn a_line_or_order_whose_currency_changes_is_checked() -> Result {
     zn_sql::block_on(async {
-        let (s, usd) = costs_shop().await?;
+        let (s, usd) = costs_shop(COSTS).await?;
         let lines = [(json!("100"), CURRENCY), (json!("100"), CURRENCY)];
         let (status, body) = costed(&s, "L1", &lines).await?;
         assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -1342,6 +1360,180 @@ fn a_line_or_order_whose_currency_changes_is_checked() -> Result {
             (&json!(usd), &json!("200.00")),
             "{order}"
         );
+        Ok(())
+    })?
+}
+
+/// Creates an order of [`costed`] and returns its id and its lines' ids.
+async fn costed_order(s: &Server, number: &str, costs: &[(Json, i64)]) -> Result<(i64, Vec<i64>)> {
+    let (status, body) = costed(s, number, costs).await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["record"]["id"].as_i64().ok_or("no id")?;
+    Ok((id, line_ids(s, id).await?))
+}
+
+/// An update of `values` on record `id` of `model`, as an op of `run_ops`.
+fn update(model: &str, id: i64, values: &Json) -> Json {
+    json!({"op": "update", "model": model, "id": id.to_string(), "values": values})
+}
+
+#[test]
+fn a_line_moved_to_an_order_in_another_currency_is_refused() -> Result {
+    zn_sql::block_on(async {
+        let (s, usd) = costs_shop(COSTS).await?;
+        let euro = [(json!("100"), CURRENCY), (json!("50"), CURRENCY)];
+        let (from, lines) = costed_order(&s, "F1", &euro).await?;
+        let (same, _) = costed_order(&s, "F2", &euro[..1]).await?;
+        let (dollars, _) = costed_order(&s, "F3", &[]).await?;
+        let own = update("sales:order", dollars, &json!({"currency": usd}));
+        let (status, body) = run_ops(&s, dollars, &json!([own])).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let moved = |to: i64| json!([update("sales:order_line", lines[1], &json!({"order": to}))]);
+        assert_mixed(&run_ops(&s, from, &moved(dollars)).await?, "moved");
+        assert_eq!(read_order(&s, from).await?["costs"], json!("150.00"));
+        assert_eq!(read_order(&s, dollars).await?["costs"], json!("0.00"));
+        // To an order in its own currency both totals follow it.
+        let (status, body) = run_ops(&s, from, &moved(same)).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(read_order(&s, from).await?["costs"], json!("100.00"));
+        assert_eq!(read_order(&s, same).await?["costs"], json!("150.00"));
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_line_added_to_an_order_is_checked_and_deleting_the_odd_one_lets_the_write_pass() -> Result {
+    zn_sql::block_on(async {
+        let (s, usd) = costs_shop(COSTS).await?;
+        let euro = [(json!("100"), CURRENCY), (json!("50"), CURRENCY)];
+        let (id, lines) = costed_order(&s, "A1", &euro).await?;
+        let add = |currency: i64| {
+            json!([{"op": "create", "model": "sales:order_line", "tmp": "n", "values": {
+                "order": id, "description": "Part", "quantity": "1", "price": "1",
+                "cost": "25", "cost_in": currency}}])
+        };
+        assert_mixed(&run_ops(&s, id, &add(usd)).await?, "a line in dollars");
+        assert_eq!(line_ids(&s, id).await?, lines, "nothing was added");
+        // The order in dollars with one of its lines: refused, and accepted once the other is gone.
+        let own = update("sales:order", id, &json!({"currency": usd}));
+        let line = update("sales:order_line", lines[0], &json!({"cost_in": usd}));
+        let gone = json!({"op": "delete", "model": "sales:order_line", "id": lines[1].to_string()});
+        assert_mixed(
+            &run_ops(&s, id, &json!([own, line])).await?,
+            "one line left",
+        );
+        let (status, body) = run_ops(&s, id, &json!([own, line, gone])).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let order = read_order(&s, id).await?;
+        assert_eq!(
+            (&order["currency"], &order["costs"]),
+            (&json!(usd), &json!("100.00"))
+        );
+        // And a line in the order's own currency is added up.
+        let (status, body) = run_ops(&s, id, &add(usd)).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(read_order(&s, id).await?["costs"], json!("125.00"));
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_total_over_a_ref_many_is_checked() -> Result {
+    zn_sql::block_on(async {
+        const SHARED: Patch<'static> = &|sales| {
+            let depends = ["shared.cost", "shared.cost_in", "currency"];
+            let money = json!({"kind": "money", "currency": "currency"});
+            with_costs(sales, "shared_costs", &money, "shared", &json!(2), &depends)?;
+            add_fields(
+                sales,
+                "sales:order",
+                vec![
+                    json!({"name": "shared", "stable_id": 91, "label": "Shared", "help": "Lines it shares",
+                           "type": {"kind": "ref_many", "target": "sales:order_line"}}),
+                ],
+            )
+        };
+        let (s, usd) = costs_shop(SHARED).await?;
+        let mixed = [
+            (json!("100"), CURRENCY),
+            (json!("50"), CURRENCY),
+            (json!("25"), usd),
+        ];
+        // The lines' own order sums only what it shares, so it may hold both currencies.
+        let (_, lines) = costed_order(&s, "R1", &mixed).await?;
+        let (id, _) = costed_order(&s, "R2", &[]).await?;
+        let share = |ids: &[i64]| json!([update("sales:order", id, &json!({"shared": ids}))]);
+        assert_mixed(&run_ops(&s, id, &share(&lines)).await?, "a line in dollars");
+        let (status, body) = run_ops(&s, id, &share(&lines[..2])).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(read_order(&s, id).await?["shared_costs"], json!("150.00"));
+        // A shared line that changes only its currency is checked too.
+        let odd = json!([update(
+            "sales:order_line",
+            lines[0],
+            &json!({"cost_in": usd})
+        )]);
+        assert_mixed(&run_ops(&s, id, &odd).await?, "a shared line's currency");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_total_cut_to_the_currency_is_checked_with_the_order_s_own_currency_loaded() -> Result {
+    zn_sql::block_on(async {
+        const CUT: Patch<'static> = &|sales| {
+            let depends = [
+                "lines.cost",
+                "lines.cost_in",
+                "currency",
+                "currency.decimals",
+            ];
+            let money = json!({"kind": "money", "currency": "currency"});
+            let scale = json!("currency");
+            with_costs(sales, "costs_cut", &money, "lines", &scale, &depends)
+        };
+        let (s, usd) = costs_shop(CUT).await?;
+        let mixed = [(json!("100"), CURRENCY), (json!("100"), usd)];
+        assert_mixed(&costed(&s, "C1", &mixed).await?, "two currencies");
+        let (id, lines) = costed_order(&s, "C2", &[(json!("100"), CURRENCY)]).await?;
+        assert_eq!(read_order(&s, id).await?["costs_cut"], json!("100.00"));
+        let own = update("sales:order", id, &json!({"currency": usd}));
+        assert_mixed(&run_ops(&s, id, &json!([own])).await?, "the order alone");
+        let line = update("sales:order_line", lines[0], &json!({"cost_in": usd}));
+        let (status, body) = run_ops(&s, id, &json!([own, line])).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_decimal_figure_over_money_needs_one_currency_and_not_the_order_s() -> Result {
+    zn_sql::block_on(async {
+        const FIGURE: Patch<'static> = &|sales| {
+            let depends = ["lines.cost", "lines.cost_in"];
+            let decimal = json!({"kind": "decimal", "precision": 14, "scale": 2});
+            with_costs(
+                sales,
+                "costs_figure",
+                &decimal,
+                "lines",
+                &json!(2),
+                &depends,
+            )
+        };
+        let (s, usd) = costs_shop(FIGURE).await?;
+        let mixed = [(json!("100"), CURRENCY), (json!("100"), usd)];
+        assert_mixed(&costed(&s, "D1", &mixed).await?, "two currencies");
+        // Both lines in dollars on an order in euro: one currency, so the figure means something.
+        let dollars = [(json!("100"), usd), (json!("50"), usd)];
+        let (id, lines) = costed_order(&s, "D2", &dollars).await?;
+        assert_eq!(read_order(&s, id).await?["costs_figure"], json!("150.00"));
+        let line = json!([update(
+            "sales:order_line",
+            lines[0],
+            &json!({"cost_in": CURRENCY})
+        )]);
+        assert_mixed(&run_ops(&s, id, &line).await?, "one line switched");
         Ok(())
     })?
 }

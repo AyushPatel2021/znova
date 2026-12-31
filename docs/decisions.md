@@ -23393,9 +23393,11 @@ shipped with modules; screens format in the browser, documents and mail on the s
   `decimal` and `int` inputs carry no currency and mix freely. Into money, the rows of one relation also keep one
   currency field, in one `sum` or in several (#996): the run-time check compares one per relation, so a second one
   would go unchecked. For example a line with `cost` in `cost_in` and `fee` in `fee_in`: `o.lines.sum((l) =>
-  l.cost).plus(o.lines.sum((l) => l.fee))` into the order's money is refused at the second sum. The way out is a
-  field per currency field: `fees`, a stored money field of the order that sums `l.fee`, and the total `o.lines.sum((l)
-  => l.cost).plus(o.fees)`. Each sum is then checked against the order's currency on its own.
+  l.cost).plus(o.lines.sum((l) => l.fee))` into the order's money is refused at the second sum. The way out is to
+  store each sum in its own money field, then add the two: `costs` sums `l.cost`, `fees` sums `l.fee`, and the total is
+  `o.costs.plus(o.fees)`. Each sum is then checked against the order's currency on its own. Comparing a list of
+  currencies per relation instead would touch both evaluators, both derivations, the SQL `Mix` and the vectors, for a
+  case the two fields already cover.
 - **Mixing, at run time** (`ZN-H871`): a `sum` of a child's money field checks, in the same statement, that the
   terms do not mix currencies. Into a money target every term's currency is the owner's: the `Recompute` renders
   `bool_and(term currency = owner currency)` beside the `sum` and calls `zn_money_mixed(owner)`, which raises
@@ -23413,11 +23415,28 @@ shipped with modules; screens format in the browser, documents and mail on the s
   currency, or an order that changes its own, recomputes and checks the total; `zn check` derives the same list
   (`ZN-E230`). The money context holds only the keys that apply. They cost no statement: one small column per row of
   a batch already read, and they count toward the 64 paths of `ZN-E236`. The check judges what the settle has written
-  when it computes the total, so a currency a line computes from its order must settle before it. An install that
-  meets a mixed stored total holds that tenant (`ZN-M160`, naming the model and the page's first and last id) and
-  carries on with the others, since only a person can say which currency is right. The delta
+  when it computes the total, so a currency a line computes from its order must settle before it. Only a formula is
+  checked: a total a `get` computes is free code, which `zn check` cannot see into, so its author compares the
+  currencies. The delta
   path stays open for `sum(lines.amount).round("currency")`: a term in the owner's currency holds
   at most its decimals, so the cut changes nothing, which the currency check guarantees.
+- **A mixed total an install meets** (#996). Before the check a stored total could add two currencies, and only a
+  person can say which one is right. An install finds such a record by halving its page down to one row
+  (`Ended::Mixed`, `Pacer::search`; in the data step `Pager::search`), and each page after it doubles the rows
+  again: records far apart cost at most two pages per doubling, neighbours one or two each, and the page's ceiling
+  stays, since its size was never the trouble. Then, as for an amount that does not fit its currency (`ZN-H870`, part
+  15):
+  - a total the tenant had before this release keeps its stored value. The record is counted, the first ten ids are
+    logged (code `ZN-H871`) and `zn migrate` prints them (`mixed_totals` in `--json`); the tenant moves. The next
+    write that reaches such a total answers `ZN-H871` until its rows agree.
+  - a total whose column is new has no value to keep, so the tenant is held (`ZN-M160`, naming the record), and the
+    others carry on. A record the release itself ships is new in the same way.
+
+  Whether the column is new comes from the tenant's own record of each module (`recompute::had_before`: the field's
+  stable id was there with a column), read before the data step anyway. A stored value alone does not tell: a new
+  required field starts at its default, and that `0` would read like a total. Only a formula's refusal counts
+  (`zn_logic::mixed::refused`): a module's own function that throws the same text stops the run, like any other error
+  of its logic.
 - **SQL rendering of a currency cut.** `half_up` is `round(x, d)` and `down` `trunc(x, d)`, both taking an integer
   expression. The other four modes and `div` take `10^d` from `zn_pow10(d int)`, created by a framework migration:
   one `LANGUAGE sql IMMUTABLE PARALLEL SAFE` expression, not `STRICT` and with no `SET` clause, so the planner can
