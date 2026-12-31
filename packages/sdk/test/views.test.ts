@@ -752,7 +752,7 @@ test("a size with a value per device class on a kind without that option is refu
 });
 
 test("an attribute that is neither the root's own nor an option of the kind is refused with the kind's options (ZN-M225)", async () => {
-  await refusedOption("list", 'color="red"', "ZN-M225", /fix: remove it, or use one of: presentation, sticky-columns, resize, page, groups, group-page \(beside the root's own model, name, label, group-by, /);
+  await refusedOption("list", 'color="red"', "ZN-M225", /fix: remove it, or use one of: presentation, sticky-columns, resize, page, groups, group-page \(beside the root's own model, name, label, group-by, page, columns, lanes, lane-page, rows, start, end\)$/);
   // Only the exact kebab form is the option.
   for (const name of ["sticky_columns", "Sticky-Columns", "stickyColumns", "sticky--columns", "sticky-columns-", "group_page"]) await refusedOption("list", `${name}="1"`, "ZN-M225", new RegExp(`has no option ${name}\n`));
   await refusedOption("list", 'mode="week"', "ZN-M225", /a list view has no option mode/);

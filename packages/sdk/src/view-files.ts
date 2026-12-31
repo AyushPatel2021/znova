@@ -519,7 +519,7 @@ function example(option: ViewOption): string {
     case "int":
       return String(type.min);
     case "size":
-      return "0";
+      return "1";
     case "bool":
       return "true";
     case "enum":
