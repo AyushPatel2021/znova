@@ -1966,7 +1966,7 @@ fn a_deletable_record_the_caller_cannot_read_stays_deletable_while_its_value_is_
             s.owner(&format!(
                 "INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price,
                    amount) VALUES ({a}, 2, 'A', 1, 5, 5), ({a}, 1, 'B', 1, 5, 5),
-                   ({a}, 1, 'B', 1, 5, 5)"
+                   ({a}, 1, 'B', 1, 5, 5), ({a}, 1, 'B', 1, 5, 5)"
             ))
             .await?;
             let (status, body) = s.get(ACME, MIA, "sales:order_line", 2).await?;
@@ -1982,7 +1982,14 @@ fn a_deletable_record_the_caller_cannot_read_stays_deletable_while_its_value_is_
                 (&json!("ZN-H406"), 1),
                 "{hidden:?}"
             );
-            // Alone, then a run of two, one of them readable under the rule.
+            // Nothing due: the delete goes through and settles nothing.
+            let before = s.state.run_meter().snapshot().settles_named;
+            let done = run(&s, &json!([line(6)])).await?;
+            assert_eq!(done.0, StatusCode::OK, "{no_right}: {done:?}");
+            assert_eq!(s.state.run_meter().snapshot().settles_named, before);
+            let gone = "(SELECT count(*) = 0 FROM sales_order_line WHERE id = 6)";
+            assert!(holds(&s, gone).await, "{no_right}");
+            // Due for another row: one delete, then a run of two, one of them readable under the rule.
             for (terms, ids) in [("1", vec![2]), ("2", vec![1, 4]), ("3", vec![5])] {
                 let mut ops = vec![op_update(2, &json!({ "terms": terms }))];
                 ops.extend(ids.iter().map(|&id| line(id)));
