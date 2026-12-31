@@ -9129,14 +9129,19 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
     class the author writes. Everything else is `ZN-M226`, one code where `zn check` has two.
   - A size with one plain value stays at the top level until PR 4 (`ZN-E517` when malformed); a size with a value per
     device class goes to `options` and only there (`columns="20, phone: 10"`), so a view never sets one twice. On a
-    kind without that option it is `ZN-M225`.
+    kind without that option it is `ZN-M225`, which says the kind takes no `columns`. Until PR 4 the caller of the
+    reader lays the plain sizes under the options (`{ page: view.page, ...view.options }`), since the reader sees only
+    the layers it is given; a size the view leaves out is `undefined` there and skipped.
   - A retired option is `ZN-M227`, one of the build's warnings, kept in the build cache with the others. None is retired
-    today, so the table is a parameter and the tests hand in one that has it.
-  - `resolveOption`, `resolveOptions` and `deviceOf` are exported from `@znova/sdk/api`, the entry the client reads. They
-    load nothing of Node. Inside a layer the class's value comes first, then the general one, then the next layer. A
-    value per device class on an option without them is skipped whole. The session and the layout are ignored for an
-    option with `prefer` `none`, since it is no preference. An unknown option, or a default the kind leaves to the
-    client, is `undefined`.
+    today, so the build's table is a parameter and the tests hand in one that has it. The change that retires the first
+    option also makes the reader fall back to the old name, which installed views and layouts still hold.
+  - What a type takes is written once for both sides in `spec/vectors/view-options.json`; the SDK's `accepts` is tested
+    against it, and zn-engine's in PR 3.
+  - `resolveOption`, `resolveOptions` and `deviceOf` are exported from `@znova/sdk/api`, the entry the client reads,
+    always against the SDK's own table. They load nothing of Node. Inside a layer the class's value comes first, then
+    the general one, then the next layer. A value per device class on an option without them is skipped whole. The
+    session and the layout are ignored for an option with `prefer` `none`, since it is no preference. An unknown
+    option, or a default the kind leaves to the client, is `undefined`.
   - No view uses an option yet, so no dist moved.
 - **Why a contract PR with its checks.** The key never sits on `main` unchecked, so `ZN-E571`-`ZN-E574` land with it.
   Its reader comes first and alone (11.3): no module on the module path writes `options` before a later pull request.

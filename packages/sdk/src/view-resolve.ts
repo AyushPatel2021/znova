@@ -6,8 +6,8 @@
 
 import { accepts, type OptionScalar, type OptionValueJson, own, VIEW_OPTIONS, type ViewOption, type ViewOptions } from "./view-options.ts";
 
-/** Options by manifest name (`sticky_columns`), each one value or a value per device class. */
-export type OptionValues = Readonly<Record<string, OptionValueJson>>;
+/** Options by manifest name (`sticky_columns`), each one value or a value per device class; `undefined` is not set. */
+export type OptionValues = Readonly<Record<string, OptionValueJson | undefined>>;
 
 /** What each place sets, the strongest first. */
 export interface OptionLayers {
@@ -17,7 +17,12 @@ export interface OptionLayers {
   readonly layout?: OptionValues | undefined;
   /** Reserved: nothing writes it yet. */
   readonly tenant?: OptionValues | undefined;
-  /** The view's own `options`, as its manifest holds them. */
+  /**
+   * What the view's file sets. A size with one plain value is still a top-level key of the view and not in its
+   * `options` (until PR 4 of decisions 4.2 part 12), so the caller lays the plain sizes under the options:
+   * `{ page: view.page, columns: view.columns, ...view.options }`. A size the view leaves out is `undefined` there
+   * and skipped.
+   */
   readonly view?: OptionValues | undefined;
 }
 
@@ -25,13 +30,23 @@ export interface OptionLayers {
  * The value of the option `name` of a `kind` view on the device class `device` ({@link deviceOf}). `undefined` when
  * the kind has no such option, or when nothing sets it and the kind leaves its default to the client.
  */
-export function resolveOption(kind: string, name: string, device: string, layers: OptionLayers, table: ViewOptions = VIEW_OPTIONS): OptionScalar | undefined {
+export function resolveOption(kind: string, name: string, device: string, layers: OptionLayers): OptionScalar | undefined {
+  return resolveOptionIn(VIEW_OPTIONS, kind, name, device, layers);
+}
+
+/** {@link resolveOption} against another `table`; the client's entry does not export it. */
+export function resolveOptionIn(table: ViewOptions, kind: string, name: string, device: string, layers: OptionLayers): OptionScalar | undefined {
   const option = own(own(table.kinds, kind) ?? {}, name);
   return option === undefined ? undefined : valueOf(option, name, device, layers, table);
 }
 
 /** Every option of `kind` on `device` that has a value, by manifest name ({@link resolveOption}); empty for a kind without options. */
-export function resolveOptions(kind: string, device: string, layers: OptionLayers, table: ViewOptions = VIEW_OPTIONS): Readonly<Record<string, OptionScalar>> {
+export function resolveOptions(kind: string, device: string, layers: OptionLayers): Readonly<Record<string, OptionScalar>> {
+  return resolveOptionsIn(VIEW_OPTIONS, kind, device, layers);
+}
+
+/** {@link resolveOptions} against another `table`; the client's entry does not export it. */
+export function resolveOptionsIn(table: ViewOptions, kind: string, device: string, layers: OptionLayers): Readonly<Record<string, OptionScalar>> {
   return Object.fromEntries(
     Object.entries(own(table.kinds, kind) ?? {}).flatMap(([name, option]) => {
       const value = valueOf(option, name, device, layers, table);
@@ -41,10 +56,10 @@ export function resolveOptions(kind: string, device: string, layers: OptionLayer
 }
 
 /** The device class of a screen `width` CSS pixels wide: the first whose `max_width` holds it, else the last. */
-export function deviceOf(width: number, table: ViewOptions = VIEW_OPTIONS): string {
-  const last = table.devices.at(-1);
+export function deviceOf(width: number): string {
+  const last = VIEW_OPTIONS.devices.at(-1);
   if (last === undefined) throw new Error("the view options table has no device class");
-  return (table.devices.find((d) => d.max_width !== undefined && width <= d.max_width) ?? last).name;
+  return (VIEW_OPTIONS.devices.find((d) => d.max_width !== undefined && width <= d.max_width) ?? last).name;
 }
 
 /** The first valid value of `option`, called `name`, through the layers. */

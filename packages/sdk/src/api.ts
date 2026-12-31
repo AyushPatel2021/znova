@@ -278,4 +278,4 @@ export interface StartedJob {
 
 export { deviceOf, resolveOption, resolveOptions } from "./view-resolve.ts";
 export type { OptionLayers, OptionValues } from "./view-resolve.ts";
-export type { DeviceClass, OptionPrefer, OptionScalar, OptionType, OptionValueJson, ViewOption, ViewOptions } from "./view-options.ts";
+export type { OptionScalar, OptionValueJson } from "./view-options.ts";

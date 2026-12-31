@@ -3,10 +3,12 @@
 // (`crates/zn-engine/src/view_options/tests.rs`); this test proves the SDK's cast of the same bytes.
 
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import { accepts, VIEW_OPTIONS } from "../src/view-options.ts";
 import type { OptionType } from "../src/view-options.ts";
+import { readJson, SPEC } from "./helpers.ts";
 
 /** Each option with its kind. */
 const OPTIONS = Object.entries(VIEW_OPTIONS.kinds).flatMap(([kind, options]) =>
@@ -62,4 +64,14 @@ test("every option has the typed shape and defaults of its type", () => {
       assert.ok(accepts(option, value), `${at}: ${name}`);
     }
   }
+});
+
+test("the shared cases: an option takes a value exactly when view-options.json says so, for every type", () => {
+  const { cases } = readJson(join(SPEC, "vectors/view-options.json")) as { readonly cases: readonly { readonly type: OptionType; readonly value: unknown; readonly takes: boolean; readonly why: string }[] };
+  for (const kind of ["int", "size", "bool", "enum", "name"]) {
+    for (const takes of [true, false]) assert.ok(cases.some((c) => c.type.kind === kind && c.takes === takes), `${kind}: the file holds a case for ${String(takes)}`);
+  }
+  const wrong = cases.filter(({ type, value, takes }) => accepts({ type, default: 0, devices: false, prefer: "none" }, value) !== takes).map((c) => `${c.type.kind} ${JSON.stringify(c.value)} should be ${String(c.takes)}: ${c.why}`);
+  assert.deepEqual(wrong, []);
+  assert.equal(accepts({ type: { kind: "bool" }, default: true, devices: false, prefer: "none" }, undefined), false, "nothing written, which JSON cannot say");
 });

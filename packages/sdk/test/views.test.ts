@@ -11,6 +11,7 @@ import process from "node:process";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
+import { resolveOption } from "../src/api.ts";
 import type { BuildWarning } from "../src/errors.ts";
 import { SchemaSet } from "../src/json-schema.ts";
 import type { ManifestJson, OptionScalar, OptionValueJson, ViewJson, ViewNodeJson } from "../src/manifest.ts";
@@ -741,10 +742,10 @@ test("a size with one plain value stays at the top level, one with a value per d
 });
 
 test("a size with a value per device class on a kind without that option is refused (ZN-M225)", async () => {
-  await refusedOption("calendar", 'page="phone: 10"', "ZN-M225", /a calendar view has no option page/);
-  await refusedOption("list", 'columns="20, phone: 5"', "ZN-M225", /a list view has no option columns/);
-  await refusedOption("form", 'rows="phone: 5"', "ZN-M225", /a form view has no option rows/);
-  await refusedOption("mail-timeline", 'page="phone: 10"', "ZN-M225", /a mail:timeline view has no option page/);
+  await refusedOption("calendar", 'page="phone: 10"', "ZN-M225", /a calendar view takes no page\n {2}fix: remove it, or use one of: mode \(beside the root's own model, name, label, group-by, start, end\)$/);
+  await refusedOption("list", 'columns="20, phone: 5"', "ZN-M225", /a list view takes no columns\n {2}fix: remove it, or use one of: presentation, sticky-columns, resize, page, groups, group-page \(beside the root's own model, name, label, group-by, start, end\)$/);
+  await refusedOption("form", 'rows="phone: 5"', "ZN-M225", /a form view takes no rows\n/);
+  await refusedOption("mail-timeline", 'page="phone: 10"', "ZN-M225", /a mail:timeline view takes no page\n/);
   // The plain form is written as before, and zn check judges it.
   assert.equal((await entry(VIEW('<calendar-view model="crm:lead" page="10" />'))).page, 10);
   assert.equal((await entry(VIEW('<mail-timeline-view model="crm:lead" page="10" />'))).page, 10);
@@ -773,7 +774,7 @@ test("an attribute that is neither the root's own nor an option of the kind is r
 test("a name every object inherits is no kind, option or device class", async () => {
   await refusedOption("list", 'constructor="1"', "ZN-M225", /a list view has no option constructor/);
   await refusedOption("constructor", 'constructor="1"', "ZN-M225", /a constructor view has no option constructor/);
-  await refusedOption("constructor", 'name="lead_list" page="phone: 1"', "ZN-M225", /a constructor view has no option page/);
+  await refusedOption("constructor", 'name="lead_list" page="phone: 1"', "ZN-M225", /a constructor view takes no page\n/);
   for (const name of ["__proto__", "toString", "hasOwnProperty", "to-string"]) await refusedOption("list", `${name}="1"`, "ZN-M225", new RegExp(`has no option ${name}\n`));
   for (const name of ["constructor", "__proto__", "length"]) await refusedOption("list", `sticky-columns="${name}: 1"`, "ZN-M226", new RegExp(`"${name}", which is no device class`));
   assert.equal((await entry(VIEW('<constructor-view model="crm:lead" />'))).kind, "constructor", "without an attribute it is zn check's, as any unknown kind");
@@ -839,6 +840,33 @@ test("an option's value that does not parse or that the option does not take is 
     assert.deepEqual(of("8").options, { sticky_columns: 8 });
     for (const value of ["0", "1", "9"]) assert.throws(() => of(value), /ZN-M226: views\/a\.vue:2: sticky-columns "\d" is not a whole number from 2 to 8/);
   });
+});
+
+test("the example in a refusal comes from the option's type, so a default the client decides (null) needs none", async () => {
+  const examples: readonly (readonly [kind: string, name: string, change: Partial<ViewOption>, example: string])[] = [
+    ["list", "groups", {}, "1"],
+    ["list", "groups", { type: { kind: "int", min: 3, max: 9 } }, "3"],
+    ["list", "groups", { type: { kind: "bool" } }, "true"],
+    ["list", "groups", { type: { kind: "enum", values: ["week", "day"] } }, "week"],
+    ["list", "groups", { type: { kind: "name", max: 8 } }, "bar"],
+  ];
+  await withScratch(async (dir) => {
+    writeModule(dir, { "views/a.vue": VIEW('<list-view model="crm:lead" groups="phone:" />') });
+    for (const [kind, name, change, example] of examples) {
+      const table = changed(kind, name, { ...change, default: null as unknown as number });
+      assert.throws(() => viewFileOf(dir, "crm", "a", viewCaps(), [], table), new RegExp(`ZN-M226: views/a\\.vue:2: groups entry "phone:" is not a value or <class>: <value>\\n {2}fix: .* e\\.g\\. phone: ${example}$`));
+    }
+  });
+});
+
+test("a built view's plain sizes laid under its options resolve to what the author wrote, until the top-level sizes go", async () => {
+  const board = await entry(VIEW('<board-view model="crm:lead" page="30" columns="25, phone: 5" />'));
+  const view = { page: board.page, columns: board.columns, lanes: board.lanes, lane_page: board.lane_page, rows: board.rows, ...board.options };
+  assert.equal(resolveOption("board", "page", "desktop", { view }), 30);
+  assert.equal(resolveOption("board", "page", "phone", { view }), 30, "over the kind's own default for a phone");
+  assert.equal(resolveOption("board", "columns", "desktop", { view }), 25);
+  assert.equal(resolveOption("board", "columns", "phone", { view }), 5);
+  assert.equal(resolveOption("board", "lanes", "desktop", { view }), 10, "a size the view leaves out is the default");
 });
 
 test("a retired option is written with a warning that names its replacement (ZN-M227), and its value is still checked", async () => {

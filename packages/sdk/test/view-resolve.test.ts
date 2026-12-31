@@ -7,10 +7,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import * as api from "@znova/sdk/api";
 import { deviceOf, resolveOption, resolveOptions } from "@znova/sdk/api";
 import type { OptionLayers, OptionValues } from "@znova/sdk/api";
 
-import { accepts, type OptionType, VIEW_OPTIONS, type ViewOption, type ViewOptions } from "../src/view-options.ts";
+import { VIEW_OPTIONS, type ViewOption, type ViewOptions } from "../src/view-options.ts";
+import { resolveOptionIn, resolveOptionsIn } from "../src/view-resolve.ts";
 
 const LAYERS = ["session", "layout", "tenant", "view"] as const;
 
@@ -95,14 +97,14 @@ test("an unknown kind or option, or a name every object inherits, has no value",
   // A layer is read by its own names: an option called as an inherited one takes nothing from the prototype.
   const size: ViewOption = { type: { kind: "size" }, default: 3, devices: true, prefer: "layout" };
   const odd: ViewOptions = { devices: [{ name: "constructor" }], kinds: { list: { ["constructor"]: size } } };
-  assert.equal(resolveOption("list", "constructor", "constructor", { layout: {}, view: stale({ constructor: {} }) }, odd), 3);
+  assert.equal(resolveOptionIn(odd, "list", "constructor", "constructor", { layout: {}, view: stale({ constructor: {} }) }), 3);
 });
 
 test("a default of null, the client decides, resolves to undefined and leaves the option out of the whole", () => {
   const open = table({ default: null as unknown as number });
-  assert.equal(resolveOption("list", "size", "phone", {}, open), undefined);
-  assert.equal(resolveOption("list", "size", "phone", { view: { size: 5 } }, open), 5);
-  assert.deepEqual(resolveOptions("list", "phone", {}, open), {});
+  assert.equal(resolveOptionIn(open, "list", "size", "phone", {}), undefined);
+  assert.equal(resolveOptionIn(open, "list", "size", "phone", { view: { size: 5 } }), 5);
+  assert.deepEqual(resolveOptionsIn(open, "list", "phone", {}), {});
 });
 
 test("resolveOptions gives every option of the kind at once", () => {
@@ -126,21 +128,6 @@ test("a width falls in the first class that holds it, else the last", () => {
   }
 });
 
-test("accepts takes exactly the values of an option's type", () => {
-  const of = (type: OptionType, value: unknown): boolean => accepts({ type, default: 0, devices: false, prefer: "none" }, value);
-  const cases: readonly (readonly [OptionType, readonly unknown[], readonly unknown[]])[] = [
-    [{ kind: "int", min: 2, max: 8 }, [2, 8], [1, 9, 2.5, "2", true, null, undefined, [2]]],
-    [{ kind: "size" }, [1, 10_000], [0, 10_001, -1, 1.5, "1", true]],
-    [{ kind: "bool" }, [true, false], [1, 0, "true", null]],
-    [{ kind: "enum", values: ["cards", "table"] }, ["cards", "table"], ["Cards", "", 0, true, ["cards"]]],
-    [{ kind: "name", max: 4 }, ["a", "a_1", "abcd"], ["abcde", "", "A", "1a", "_a", "a-b", "a\n", 1, ["a"]]],
-  ];
-  for (const [type, good, bad] of cases) {
-    for (const value of good) assert.equal(of(type, value), true, `${type.kind} ${JSON.stringify(value)}`);
-    for (const value of bad) assert.equal(of(type, value), false, `${type.kind} ${JSON.stringify(value)}`);
-  }
-});
-
 test("the client's entry loads in a browser: at run time it reaches files of the SDK only, the table as JSON", () => {
   const src = join(import.meta.dirname, "../src");
   const reached = new Set<string>();
@@ -153,4 +140,12 @@ test("the client's entry loads in a browser: at run time it reaches files of the
   };
   walk("api.ts");
   assert.deepEqual([...reached].sort(), ["api.ts", "view-limits.ts", "view-options.json", "view-options.ts", "view-resolve.ts"]);
+});
+
+test("the client's entry has the three functions of the reader and no way to hand them another table", () => {
+  assert.deepEqual(Object.keys(api).sort(), ["deviceOf", "resolveOption", "resolveOptions"]);
+  const open: ViewOptions = { devices: [{ name: "watch" }], kinds: { list: { size: { type: { kind: "size" }, default: 7, devices: true, prefer: "none" } } } };
+  assert.equal(Reflect.apply(resolveOption, undefined, ["list", "size", "watch", {}, open]), undefined);
+  assert.equal("size" in (Reflect.apply(resolveOptions, undefined, ["list", "watch", {}, open]) as object), false);
+  assert.notEqual(Reflect.apply(deviceOf, undefined, [100, open]), "watch");
 });

@@ -430,7 +430,10 @@ function optionOf(file: string, kind: string, a: ViewAttribute, warnings: BuildW
   if (option === undefined) {
     const names = Object.entries(of).filter(([, o]) => o.retired === undefined).map(([name]) => name.replaceAll("_", "-"));
     const use = names.length === 0 ? `remove it: a ${cut(kind)} view has no options` : `remove it, or use one of: ${names.join(", ")}`;
-    return refuse(`${file}:${a.line}: a ${cut(kind)} view has no option ${cut(a.name)}`, `${use} (beside the root's own ${[...ROOT_KEYS].join(", ")})`, CODES.viewAttribute);
+    // A size gets here only with a value per device class, so it is no unknown name and no way out of the refusal.
+    const size = Object.hasOwn(SIZES, a.name);
+    const root = [...ROOT_KEYS].filter((key) => !size || !Object.hasOwn(SIZES, key));
+    return refuse(`${file}:${a.line}: a ${cut(kind)} view ${size ? "takes no" : "has no option"} ${cut(a.name)}`, `${use} (beside the root's own ${root.join(", ")})`, CODES.viewAttribute);
   }
   const value = optionValue(`${file}:${a.line}: ${a.name}`, option, a.value, table);
   if (option.retired !== undefined) {
@@ -509,10 +512,21 @@ function describe(option: ViewOption): string {
   }
 }
 
-/** A value `option` takes, for a message. */
+/** A value `option` takes, for a message: from its type, since a default the client decides is `null`. */
 function example(option: ViewOption): string {
-  const general = typeof option.default === "object" ? Object.values(option.default)[0] : option.default;
-  return String(general);
+  const { type } = option;
+  switch (type.kind) {
+    case "int":
+      return String(type.min);
+    case "size":
+      return "0";
+    case "bool":
+      return "true";
+    case "enum":
+      return type.values[0] ?? "";
+    case "name":
+      return "bar";
+  }
 }
 
 /** `map` as an object with its keys sorted, as zn-engine writes a map. */
