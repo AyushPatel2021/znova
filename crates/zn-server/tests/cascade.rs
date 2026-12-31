@@ -1933,6 +1933,49 @@ fn a_read_rule_on_a_due_value_is_settled_whatever_the_id() -> Result {
     })?
 }
 
+/// The read rule reads the due `party`, the delete rule another due value of another order's line:
+/// what the read rule reads is settled first, so line 1, which the set takes out of the caller's
+/// sight, settles the delete rule's value as a line that is not there does.
+#[test]
+fn a_read_rule_on_a_due_value_is_settled_before_the_read_is_asked() -> Result {
+    zn_sql::block_on(async {
+        let s = parties_ruled(&json!([
+            {
+                "name": "no_party_yet", "model": "sales:order_line",
+                "filter": ["party", "=", null], "ops": { "read": true },
+            },
+            {
+                "name": "large", "model": "sales:order_line",
+                "filter": ["amount", ">", "100"], "ops": { "delete": true },
+            },
+        ]))
+        .await?;
+        s.owner(&format!(
+            "INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount)
+               VALUES ({}, 2, 'A', 1, 5, 5)",
+            s.acme.0
+        ))
+        .await?;
+        let set = |id: i64| {
+            json!([
+                op_update(1, &json!({ "terms": "2" })),
+                { "op": "update", "model": "sales:order_line", "id": "3", "values": { "quantity": "2" } },
+                { "op": "delete", "model": "sales:order_line", "id": id.to_string() },
+            ])
+        };
+        run(&s, &set(NO_LINE)).await?;
+        let hidden = seen(&s, &set(1), 1).await?;
+        let missing = seen(&s, &set(NO_LINE), NO_LINE).await?;
+        assert_eq!(hidden, missing);
+        assert_eq!(
+            (&hidden.1["code"], hidden.3),
+            (&json!("ZN-H406"), 2),
+            "{hidden:?}"
+        );
+        Ok(())
+    })?
+}
+
 /// A line the caller may delete and not read, by a read rule or without any read right on lines: a
 /// value its delete rule reads is due for a line of another order only, and the delete goes through
 /// as it does alone, one by one and in a run. When the set gives the line itself a party it no

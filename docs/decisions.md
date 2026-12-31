@@ -4028,9 +4028,10 @@ only wake a worker sooner.
       group is due for one of them or a group feeding it is due for any row (`Effects::unsettled`, the test
       `Effects::may_recompute` makes for a re-fit, no statement). A column of a related row counts while its
       group or one feeding it is due for any row: which rows a path reaches is known only by a statement. A
-      due currency alone never counts, since it changes no value the rule reads. So a rule on the deleted
-      row's own values is never refused by what is due of other rows only, and pays one statement for it (the
-      next point).
+      due currency alone never counts, since it changes no value the rule reads. So a rule on the
+      own values of a row the caller reads is never refused by what is due of other rows only, and pays one
+      statement for it (the next point). For an id it does not read, a failure on another row's due value, such as
+      `ZN-H444`, does answer at the delete: the price of answering like a missing id.
     - *An unreadable record answers like a missing one* (rule 19; `Writer::settle_delete`). Whether the deleted
       row's own value is due depends on that row, so a settle for it alone, its statements and its failures
       would tell a hidden record from a missing one. While a stored value the rule reads of the row itself, or

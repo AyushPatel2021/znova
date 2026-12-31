@@ -971,8 +971,16 @@ fn every_group_ranks_after_what_comes_before_it() {
                 }
             }
         }
-        // No group, no rank.
-        assert_eq!(plan.rank(reg.models()[0].handle(), 99), 0, "{what}");
+        // One past a model's groups is no group of the next model: no rank.
+        for model in reg.models() {
+            let m = model.handle();
+            assert_eq!(
+                plan.rank(m, plan.computes(m).len()),
+                0,
+                "{what}: {}",
+                model.id
+            );
+        }
     }
 }
 
