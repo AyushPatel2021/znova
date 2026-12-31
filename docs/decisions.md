@@ -2265,9 +2265,9 @@ only wake a worker sooner.
   can be queued twice, every reactivation needs a `zn jobs requeue`, the listing cost stays until the
   grace ends, and the burial cannot tell a suspended tenant from a stale view (every tenant framework
   only), so one long control outage would bury every tenant's module jobs. *Statements* (rule 17): the
-  due listing and the lease unchanged (1 each; a visit 4, `tests/budget.rs`); an edge round 5 per unpark
-  page (`BEGIN` with the tenant, the page, the wake of its missed schedules since #994, `COMMIT`; one round
-  trip each), no listing; a full pass one
+  due listing and the lease unchanged (1 each; a visit 4, `tests/budget.rs`); an edge round 6 per unpark
+  page (`BEGIN` with the tenant, since #994 the wait for its running tick, the page, since #994 the wake of
+  its missed schedules, `COMMIT`; one round trip each), no listing; a full pass one
   listing statement per 10,000 tenants with parked jobs plus its unpark pages under the same bound; a
   round with nothing pending and no pass due sends nothing; idle with nothing parked, one empty listing
   per worker per pass. *Measured* (rule 20, Postgres 18 of `dev/compose.yaml`, `EXPLAIN (ANALYZE,
@@ -2697,12 +2697,18 @@ only wake a worker sooner.
   install executor sets `next_at = now()` on the tenant's marked schedules in the same transaction
   (`zn_sql::queue::wake_missed`, one statement, only on release), so the due listing finds the tenant
   and the next tick fires each of them once, however many firings were missed, and clears the mark.
+  A schedule whose cron changed counts from its new times; a firing missed under the old cron is not made up.
   A suspended tenant made active again (no command does that yet; the operator edits the control
-  row) is woken the same way by its first unpark page (`queue::wake_missed_item`, a second statement of
-  the page's own round trip; changed 2026-12-31, #994: it used to wait for its next regular firing, a
-  month for a monthly one). If the process stops between the read that admits it and that page, or a
-  worker whose view is older marks it again after the page, the firing still waits for its next regular
-  time, as before. A marked schedule whose kind still
+  row) is woken the same way by its first unpark page (`queue::wake_missed_item`, in the page's own
+  round trip; changed 2026-12-31, #994: it used to wait for its next regular firing, a month for a monthly
+  one). The page first waits for the tenant's running tick (`queue::tick_wait_item`, bounded by the job
+  lane's lock timeout; past it the page rolls back and the next round sends it again), so a tick that read
+  the states before the page cannot write its mark over the wake, and the two never lock the schedule rows
+  in different orders. A worker whose view is older may still mark the firing again after the page; its own
+  next refresh sees the tenant leave its view and sends its own page, which wakes the row again. What is
+  left waits for its next regular time, as before: a process that stops between the read that admits the
+  tenant and its page, and a visit admitted before the refresh, still queued, that starts after its
+  process's last page (the lock does not close that one). A marked schedule whose kind still
   has a job pending on admission, parked ones included, is skipped as usual and its mark cleared (the
   pending job covers it).
   *A refusal on an old view misses nothing* (2026-12-31, #994; rules 17, 18). The worker's views of the
@@ -2721,17 +2727,24 @@ only wake a worker sooner.
   before it deletes the hold (`queue::tick_wait`, the tick's advisory lock in its waiting form, bounded by
   the install lane's lock timeout; a tick holds it for its two round trips, and none of its lock waits
   passes `TICK_LOCK_WAIT`): the wake then reads what that tick wrote, and a tick that starts meanwhile gives
-  up at once and writes nothing. *Statements:* a tick that fires stays 7 in 2 and one whose firing is refused
-  6 in 2 (no firings to send), whatever the refusal; a release one statement and one round trip more, only for
-  a tenant that has a hold; an unpark page one statement more in the same round trip. *Reported:* `zn_jobs_firings_deferred_total{reason="stale"|"released"}`. *Rejected:*
+  up at once and writes nothing. A release that did not get the lock in time, or lost a deadlock, is tried
+  again like the other data steps of the tenant (section 5, `Options::retry`, six tries); past the last one
+  the run stops with `ZN-M080` as it does for them, the tenant still held and its target not recorded, and
+  the next run takes it up. During the first rollout a worker of the release before still marks a released
+  tenant's firing missed on its old view; that cannot be avoided from here. *Statements:* a tick that fires
+  stays 7 in 2 and one whose firing is refused 6 in 2 (no firings to send), whatever the refusal; a release
+  one statement and one round trip more, only for a tenant that has a hold; an unpark page two statements
+  more (the wait and the wake) in the same round trip. *Reported:*
+  `zn_jobs_firings_deferred_total{reason="stale"|"released"}`. *Rejected:*
   the server waking the tenants that leave its held view, in one statement per refresh: the schedules are
   under row-level security, one tenant per transaction, and the reviewed cross-tenant functions return ids
   and counts only (rule 8); and a process that stops between the refresh and the wake loses it for good,
   since the next one starts with a view that never listed the hold, right when install runs restart servers.
   Tested: zn-jobs `tests/schedules.rs` (each admission, the mark, the wait, the budget, the counter),
   zn-server `tests/jobs.rs` (both stale views) and `tests/install.rs` (a real hold and a real release under
-  the old view), zn-install `tests/schedules.rs` (a release and a tick at once in both orders, and the
-  release's statements).
+  the old view), zn-install `tests/schedules.rs` (a release and a tick at once in both orders, a release
+  that lost its wait, and the release's statements), zn-jobs `tests/parked.rs` (an unpark page and a tick at
+  once).
   Within one tenant, a grown share goes before new acquires (zn-fair, approved 2026-12-06), so a
   holder never waits behind a waiter that needs the holder's own slots. `Worker::wake` (in process
   today, a NATS subject later) only shortens the sleep: a lost wake-up delays a job by one poll at
@@ -2980,8 +2993,10 @@ only wake a worker sooner.
     built concurrently, no data change): the third branch of the busy check and of a tick's firings probes
     `zn_job__parked_kind__ix (tenant_id, kind) WHERE state = 'parked'`. `zn_job__parked__ix (tenant_id)` alone
     would read every parked row of the tenant for a kind with none. Plan gate (`queue_plans.rs`, 100,000 parked
-    jobs of another kind): both read the new index, under 100 buffers, once the statistics know the parked jobs,
-    and no other reader's plan moves. Until then the planner expects one parked row and the two indexes cost
+    jobs of another kind): both read the new index, under 100 buffers, once the statistics know the parked jobs.
+    No plan of a reader that reads no parked job moves; the unpark page and the parked tenants' listing read
+    one of the two parked indexes with both there, the parking lease its per-kind ones, and none of them the
+    whole table. Until then the planner expects one parked row and the two indexes cost
     nearly the same, so it may take the older one and filter on the kind: measured 5 ms beside 30,000 parked
     jobs of the tenant, against 0.06 ms with the new one. The cost: parking a job writes one index entry more. The new
     index leads with the tenant too, so it could serve the unpark and the parked listing as well; the older one

@@ -188,7 +188,8 @@ pub(crate) async fn hold(
 /// schedules that missed a firing while it was held become due now, so the worker runs each once
 /// (docs/decisions.md 2.3). It first waits for the tenant's running tick ([`zn_sql::queue::tick_wait`],
 /// one statement, only when there is a hold; #994): a tick that read the hold commits its marks
-/// before the wake reads them, and no tick starts until the hold is gone.
+/// before the wake reads them, and no tick starts until the hold is gone. One transaction, safe to
+/// repeat: the walk runs it under [`crate::retrying::retrying`], as the role records.
 ///
 /// # Errors
 /// `ZN-M080` for a database error.

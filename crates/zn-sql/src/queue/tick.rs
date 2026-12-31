@@ -12,7 +12,7 @@ use serde_json::Value as Json;
 
 use super::{
     DEFER_DUE, DEFER_UNKNOWN, Enqueue, SCHEDULES, SET_SCHEDULES, ScheduleState, TICK, TICK_LOCK,
-    WAKE_MISSED, bound, cell_int, cell_text, decode, int, statement,
+    TICK_WAIT, WAKE_MISSED, bound, cell_int, cell_text, decode, int, statement,
 };
 use crate::db::{Answer, Fixed, Row};
 use crate::error::DbError;
@@ -301,6 +301,23 @@ pub fn wake_missed_item(tenant: TenantId) -> Fixed {
 
 pub(super) fn wake_statement(tenant: TenantId) -> Statement {
     statement(WAKE_MISSED.to_owned(), bound(vec![int(tenant.0)]))
+}
+
+/// The wait for the tenant's running tick ([`super::tick_wait`]) as a wave item answering a count,
+/// its own item before the one that reads what that tick wrote.
+#[must_use]
+pub fn tick_wait_item(tenant: TenantId) -> Fixed {
+    fixed(
+        tenant,
+        tick_wait_statement(tenant),
+        false,
+        "schedule tick wait",
+    )
+}
+
+pub(super) fn tick_wait_statement(tenant: TenantId) -> Statement {
+    let params = bound(vec![int(i64::from(TICK_LOCK)), int(tenant.0)]);
+    statement(TICK_WAIT.to_owned(), params)
 }
 
 #[cfg(test)]

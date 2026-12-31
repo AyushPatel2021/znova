@@ -223,8 +223,8 @@ fn reactivate_unparks_jobs_and_they_run_in_run_at_order() -> Result {
         s.owner(&format!("GRANT SELECT ON zn_tenant TO \"{control}\""))
             .await?;
         // The next fresh read: the edge unparks without a listing, one page in one round trip
-        // (`BEGIN` with the tenant, the page, the wake of its missed schedules, `COMMIT`), then the
-        // page that makes nothing ready.
+        // (`BEGIN` with the tenant, the wait for its tick, the page, the wake of its missed schedules,
+        // `COMMIT`), then the page that makes nothing ready.
         zn_server::suspended::refresh(&s.state, DEADLINE).await?;
         let (round, sent) = measure(unparking.round(&s.state)).await;
         let round = round.ok_or("fresh")??;
@@ -233,7 +233,7 @@ fn reactivate_unparks_jobs_and_they_run_in_run_at_order() -> Result {
             (None, 2, 2, 0)
         );
         Budget {
-            statements: 10,
+            statements: 12,
             round_trips: 2,
         }
         .check("an edge round", sent)?;

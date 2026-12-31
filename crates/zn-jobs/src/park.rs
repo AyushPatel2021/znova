@@ -24,7 +24,7 @@
 //!   starting after the tenant the last one served, so one large tenant never holds the others back.
 //!
 //! Round trips (rule 17): a round with nothing pending and no pass due sends nothing; an edge round
-//! sends one statement per unpark page and no listing; a pass adds one listing statement per 10,000
+//! sends one round trip per unpark page and no listing; a pass adds one listing statement per 10,000
 //! tenants holding parked jobs (1 when none are).
 
 use std::collections::BTreeSet;
@@ -248,16 +248,20 @@ impl Unparker {
 impl Worker {
     /// Makes up to one burial page (`ZN_JOBS_BURY_PAGE`) of `tenant`'s parked jobs ready again in a
     /// transaction of its own, and its schedules that missed a firing while it was not admitted due
-    /// now ([`queue::wake_missed_item`], #994; a second page finds none): `BEGIN`, the page, the wake
-    /// and `COMMIT` in one round trip, within the visit bound; how many jobs it made ready
-    /// (`zn_jobs_unparked_total`).
+    /// now ([`queue::wake_missed_item`], #994; a second page finds none): `BEGIN`, the wait for the
+    /// tenant's running tick, the page, the wake and `COMMIT` in one round trip, within the visit
+    /// bound; how many jobs it made ready (`zn_jobs_unparked_total`). The wait
+    /// ([`queue::tick_wait_item`], bounded by the lane's lock timeout) comes first: a tick that read
+    /// the states before the page commits its marks before the wake reads them, none starts until the
+    /// page ends, and no job row is held meanwhile.
     ///
     /// # Errors
-    /// `ZN-J701` when it failed, `ZN-J709` past the visit bound (the page rolled back or committed
+    /// `ZN-J701` when it failed (a tick lock not had in time too), `ZN-J709` past the visit bound (the page rolled back or committed
     /// whole; a second page changes only what is still parked).
     pub async fn unpark_page(&self, tenant: TenantId) -> Result<u64, JobsError> {
         let config = &self.inner.config;
         let mut wave = Wave::new();
+        wave.push(Item::Fixed(queue::tick_wait_item(tenant)));
         let at = wave.push(Item::Fixed(queue::unpark_item(tenant, config.bury_page)));
         wave.push(Item::Fixed(queue::wake_missed_item(tenant)));
         let write = self

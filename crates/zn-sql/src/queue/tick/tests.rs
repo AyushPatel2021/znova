@@ -203,3 +203,15 @@ fn the_wake_item_is_the_wake_statement_answering_a_count() {
     assert_eq!(wake.statement.params, vec![Some(Value::Int(3))]);
     assert!(!wake.rows);
 }
+
+#[test]
+fn the_wait_item_takes_the_ticks_own_lock_and_answers_a_count() {
+    let wait = tick_wait_item(TenantId(3));
+    assert_eq!(wait.statement.sql, TICK_WAIT);
+    assert_eq!(
+        wait.statement.params,
+        tick_item(TenantId(3)).statement.params,
+        "the key of the tick"
+    );
+    assert!(!wait.rows);
+}

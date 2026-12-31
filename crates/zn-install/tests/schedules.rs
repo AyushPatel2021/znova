@@ -205,16 +205,8 @@ async fn tidy(db: &Db) -> common::Result<(bool, bool)> {
 /// Resolves once a session of `t` waits for a lock of `kind` (`pg_locks.locktype`); a hang guard of
 /// 3,000 tries.
 async fn waiting(t: &zn_testkit::TestDb, kind: &str) -> common::Result {
-    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
     for _ in 0..3000 {
-        let seen = owner
-            .script(&format!(
-                "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a \
-                 ON a.pid = l.pid WHERE a.datname = current_database() AND NOT l.granted \
-                 AND l.locktype = '{kind}') THEN RAISE EXCEPTION 'none'; END IF; END $$"
-            ))
-            .await;
-        if seen.is_ok() {
+        if waits(t, kind).await? {
             return Ok(());
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -313,4 +305,53 @@ async fn a_release_adds_the_wait_for_the_tick_and_nothing_else() -> common::Resu
         "{held:?} {free:?}"
     );
     Ok(())
+}
+
+/// A tick lock held past one try's lock timeout ends the try, not the run: the release is tried
+/// again, and once the lock is let go the run ends with the hold gone and the firing woken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_that_lost_its_wait_is_tried_again() -> common::Result {
+    let path = ModulePath::new()?;
+    let (t, executor, modules) = held_with_a_missed_firing(&path).await?;
+    let tick = t.db().begin(T1).await?;
+    queue::try_tick(&tick)
+        .await?
+        .ok_or("the tick lock is free")?;
+    // A pause of one to two seconds between the tries, so the gap below is always seen.
+    let options = zn_install::Options {
+        retry: zn_install::Retry {
+            first_delay: std::time::Duration::from_secs(2),
+            ..zn_install::Retry::DEFAULT
+        },
+        ..zn_install::Options::default()
+    };
+    let release = executor.run(&modules, &[T1], &options);
+    let past_a_try = async {
+        waiting(&t, "advisory").await?;
+        while waits(&t, "advisory").await? {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(zn_install::held(t.db(), &[T1]).await?.len(), 1, "held yet");
+        tick.rollback().await?;
+        common::Result::Ok(())
+    };
+    let (released, let_go) = tokio::join!(release, past_a_try);
+    let_go?;
+    released?;
+    assert_eq!(zn_install::held(t.db(), &[T1]).await?, []);
+    assert_eq!(tidy(t.db()).await?, (true, true), "the release woke it");
+    Ok(())
+}
+
+/// Whether a session of `t` waits for a lock of `kind` now.
+async fn waits(t: &zn_testkit::TestDb, kind: &str) -> common::Result<bool> {
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    let seen = owner
+        .script(&format!(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a \
+             ON a.pid = l.pid WHERE a.datname = current_database() AND NOT l.granted \
+             AND l.locktype = '{kind}') THEN RAISE EXCEPTION 'none'; END IF; END $$"
+        ))
+        .await;
+    Ok(seen.is_ok())
 }

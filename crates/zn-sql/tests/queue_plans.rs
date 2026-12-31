@@ -1347,8 +1347,9 @@ fn parked_readers() -> Vec<Reader> {
 }
 
 /// `jobs-0010-parked` moves no plan of the queue's readers (its index holds parked jobs only; the two
-/// that probe parked jobs by kind, [`reads_parked`], have their own test and index), and once parked jobs exist the unpark and the listing read its index, the parking lease the per-kind
-/// indexes, in both plan modes; the widened check refuses an unknown state still.
+/// that probe parked jobs by kind, [`reads_parked`], have their own test and index), and once parked
+/// jobs exist the unpark and the listing read its index, the parking lease the per-kind indexes, in
+/// both plan modes; the widened check refuses an unknown state still.
 #[tokio::test]
 async fn the_parked_index_serves_the_unpark_and_moves_no_other_plan() -> Result {
     let (_t, c, m) = every_state().await?;
@@ -1478,7 +1479,10 @@ fn reads_parked(reader: &Reader) -> bool {
 
 /// Beside 100,000 parked jobs of one kind the busy check and a tick's firings probe a kind with none
 /// through `zn_job__parked_kind__ix` in both plan modes, once the statistics know the parked jobs
-/// (before that the planner may tie it with `zn_job__parked__ix`, decisions 2.3); a kind with parked jobs is busy; and the index moves no other reader's plan.
+/// (before that the planner may tie it with `zn_job__parked__ix`, decisions 2.3); a kind with parked
+/// jobs is busy; the index moves no plan of a reader that reads no parked job; and those of the
+/// parked jobs ([`parked_readers`]), with both parked indexes there, read one of the two (the lease
+/// its per-kind ones) and never the whole table.
 #[tokio::test]
 async fn the_busy_and_firing_probes_never_walk_the_parked_jobs() -> Result {
     let (_t, c, m) = every_state().await?;
@@ -1508,7 +1512,9 @@ async fn the_busy_and_firing_probes_never_walk_the_parked_jobs() -> Result {
     assert_eq!(before, others().await?, "a plan moved when the index came");
     c.batch_execute(
         "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, run_at) \
-         SELECT 1, 'aside', '{}', 3, 'parked', now() FROM generate_series(1, 100000)",
+         SELECT 1, 'aside', '{}', 3, 'parked', now() FROM generate_series(1, 100000); \
+         INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, run_at) \
+         SELECT t, 'probe', '{}', 3, 'parked', now() FROM generate_series(2, 51) AS t",
     )
     .await?;
     c.batch_execute("VACUUM (ANALYZE) zn_job").await?;
@@ -1517,6 +1523,25 @@ async fn the_busy_and_firing_probes_never_walk_the_parked_jobs() -> Result {
             let plan = plan_of(&c, &reader, mode).await?;
             assert!(
                 plan.contains("zn_job__parked_kind__ix") && !plan.contains("Seq Scan on zn_job"),
+                "{} ({mode}):\n{plan}",
+                reader.name
+            );
+        }
+    }
+    for reader in parked_readers() {
+        for mode in modes {
+            let plan = plan_of(&c, &reader, mode).await?;
+            for index in reader.reads {
+                let either =
+                    *index == "zn_job__parked__ix" && plan.contains("zn_job__parked_kind__ix");
+                assert!(
+                    plan.contains(index) || either,
+                    "{} ({mode}) does not read {index}:\n{plan}",
+                    reader.name
+                );
+            }
+            assert!(
+                !plan.contains("Seq Scan"),
                 "{} ({mode}):\n{plan}",
                 reader.name
             );

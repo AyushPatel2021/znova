@@ -402,10 +402,10 @@ async fn edge_rounds_unpark_a_page_a_statement_bounded_per_round() -> common::Re
         (first.listed, first.pages, first.jobs, first.pending),
         (None, 2, 20, 1)
     );
-    // Each page is its own transaction in one round trip: `BEGIN` with the tenant, the page, the
-    // wake of the schedules that missed a firing and `COMMIT` (5 statements).
+    // Each page is its own transaction in one round trip: `BEGIN` with the tenant, the wait for its
+    // tick, the page, the wake of the schedules that missed a firing and `COMMIT` (6 statements).
     Budget {
-        statements: 10,
+        statements: 12,
         round_trips: 2,
     }
     .check("an edge round of two pages", sent)?;
@@ -616,4 +616,67 @@ async fn a_parked_job_counts_as_pending_for_its_kinds_firing() -> common::Result
     assert_eq!(zn_sql::queue::busy_kinds(&tx, &kinds).await?, [MODULE]);
     tx.rollback().await?;
     Ok(())
+}
+
+// ── 6. the unpark page waits for the tenant's running tick | #994 ──
+
+/// A tick that read its states before the page writes its mark after them: the page waits for that
+/// tick, so its wake sees the mark. Without the wait the tick's write lands on the woken row and the
+/// firing is lost until its next regular time. A page beside it (another tenant's) waits for nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unpark_page_waits_for_the_tick_that_read_its_states_before() -> common::Result {
+    let t = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let worker = worker(&t, 10)?;
+    parked(&owner, T1, 1).await?;
+    let missed = |now: i64| zn_sql::queue::ScheduleState {
+        name: "test:monthly".into(),
+        cron: "0 3 1 * *".into(),
+        next_at: now + 1_000_000,
+        missed: true,
+    };
+    // Marked missed by an earlier tick, its next regular firing far away.
+    let tx = t.db().begin(T1).await?;
+    let now = zn_sql::queue::try_tick(&tx)
+        .await?
+        .ok_or("the lock is free")?;
+    zn_sql::queue::set_schedules(&tx, &[missed(now)]).await?;
+    tx.commit().await?;
+    // The running tick: its lock taken, its states read.
+    let tick = t.db().begin(T1).await?;
+    let now = zn_sql::queue::try_tick(&tick)
+        .await?
+        .ok_or("the lock is free")?;
+    assert_eq!(zn_sql::queue::schedules(&tick).await?.len(), 1);
+    assert_eq!(worker.unpark_page(T2).await?, 0, "T2 waits for nothing");
+    let behind_it = async {
+        waits_for_an_advisory_lock(&owner).await?;
+        zn_sql::queue::set_schedules(&tick, &[missed(now)]).await?;
+        tick.commit().await?;
+        common::Result::Ok(())
+    };
+    let (page, ticked) = tokio::join!(worker.unpark_page(T1), behind_it);
+    ticked?;
+    assert_eq!(page?, 1);
+    holds(
+        &owner,
+        "(SELECT next_at <= now() AND missed FROM zn_job_schedule WHERE tenant_id = 1)",
+        "the page woke the firing",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Resolves once a session of this database waits for an advisory lock; a hang guard of 3,000 tries.
+async fn waits_for_an_advisory_lock(owner: &Admin) -> common::Result {
+    let waiting = "EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+                   WHERE a.datname = current_database() AND NOT l.granted \
+                   AND l.locktype = 'advisory')";
+    for _ in 0..3000 {
+        if holds(owner, waiting, "waiting").await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Err("nothing waited for the tick lock".into())
 }

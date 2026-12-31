@@ -36,7 +36,7 @@ pub use tick::{
 };
 // Appended: schedules keep their firings (#994).
 pub use tables::parked_kind_index;
-pub use tick::{schedules_held_item, schedules_held_of, wake_missed_item};
+pub use tick::{schedules_held_item, schedules_held_of, tick_wait_item, wake_missed_item};
 
 /// The queue: one row per job.
 pub const JOB_TABLE: &str = "zn_job";
@@ -1151,8 +1151,7 @@ const TICK_WAIT: &str = "SELECT pg_advisory_xact_lock(hashtextextended($2::int8:
 /// As [`enqueue`].
 pub async fn tick_wait(tx: &Tx) -> Result<(), DbError> {
     let tenant = tx.tenant();
-    let params = bound(vec![int(i64::from(TICK_LOCK)), int(tenant.0)]);
-    tx.count(tenant, Ok(statement(TICK_WAIT.to_owned(), params)))
+    tx.count(tenant, Ok(tick::tick_wait_statement(tenant)))
         .await?;
     Ok(())
 }
