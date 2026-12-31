@@ -30,8 +30,17 @@ The owner is not present while the autopilot runs the lead. The rules (also in C
 
 ## Work queue: GitHub Issues (since 2026-12-22)
 
-Open work lives in GitHub Issues on this repository (owner, 2026-12-22), in the milestone "Backend core", ordered
-dependencies first, then P1 by risk, then speed and polish. Start every window from
+Open work lives in GitHub Issues on this repository (owner, 2026-12-22), in five milestones worked in this order
+(owner, 2026-12-31; decisions 9 "Milestones"):
+
+1. **Backend core** (current): models, logic, access, search, money, view contracts, every P1.
+2. **Framework services:** files, import and export, mail, PDF, automations, webhooks, privacy, AI, portal, voice.
+3. **Framework frontend**, beside the services: the shell, views, widgets, sign-in pages.
+4. **Base module**, growing with the frontend: contacts, companies, settings and their screens.
+5. **Framework finish:** small follow-ups, speed, the security review, and what mostly serves a hosting product.
+
+A finding goes into the milestone it belongs to; it enters the current one only when it gives wrong data, loses data or
+leaks data. Within a milestone the order is dependencies first, then P1 by risk, then speed and polish. Start every window from
 `gh issue list --label P1 --state open` (then P2 and P3, by area), never from memory.
 
 - Labels: priority `P1` `P2` `P3`; area `sql` `engine` `server` `auth` `runtime` `jobs` `sdk` `ci` `docs` `ops`;
@@ -89,8 +98,9 @@ In flight: nothing tracked here; open work is the P1 issue list.
 
 ## Backend milestone (owner, 2026-11-20)
 
-The whole backend is finished before any frontend work: someone given the framework can write a complete
-module and it works. Core and platform:
+"Backend core" is finished before any frontend work; the services and the frontend then run side by side (owner,
+2026-12-31, before: the whole backend first). Someone given the framework can write a complete module and it works. Core
+and platform:
 
 - **Core:** every field kind and relation; create, read, write, delete, search, count, group; stored
   computes, defaults, constraints, actions; access and record rules on every channel; module install,
@@ -243,6 +253,12 @@ or a stopped upgrade; `zn plan` shows the pending contract, and the upgrade gate
 before and runs the contract it left. #982, #987 and #906 build on it; an older `zn` planning on a newer database is #986.
 The build's check (#956; decisions 4): its parser ends itself and its compiler when the build is gone, however it went
 (`shadow-request.ts`), and the startup probe gets the built-ins to find absent from `PROBE_ABSENT`, the one list.
+Decimal and money paths (#982 PR 1, the gate; decisions 5 "Indexes for declared paths", *Leakproof comparisons*): under
+row-level security a `numeric` comparison is never an index condition, so such a path reads the whole tenant;
+`crates/zn-sql/tests/index_paths.rs` explains every comparison of every column type as the application role and lists
+`numeric` as open. The upgrade fixture has a decimal amount in an order and a rule, and the upgrade gate compares numbers
+exactly. Next: PR 2 (the key function, its trigger and the start's check), after #986, then PR 3 (the key columns and
+their fill) and PR 4 (the reads).
 The server's outbound client (EG1, #943; decisions 7.2 "Shared bounds"): the start builds one `zn_egress::Egress`
 from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; out of range `ZN-H430` with `ZN-G819`,
 root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).

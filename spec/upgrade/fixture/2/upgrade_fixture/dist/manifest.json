@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "upgrade_fixture",
-    "version": "0.2.5",
+    "version": "0.2.6",
     "framework": "^0.1",
     "label": "Upgrade gate fixture",
     "summary": "Seeds the framework's job, hold and sequence counter tables for the upgrade gate"
@@ -123,9 +123,23 @@
             ]
           },
           "pii": false
+        },
+        {
+          "name": "amount",
+          "stable_id": 4,
+          "label": "Amount",
+          "help": "An exact amount kept across upgrades",
+          "type": {
+            "kind": "decimal",
+            "precision": 26,
+            "scale": 6
+          }
         }
       ],
       "order": [
+        {
+          "field": "amount"
+        },
         {
           "field": "code"
         }
@@ -197,6 +211,21 @@
         "kind",
         "=",
         "inbound"
+      ],
+      "ops": {
+        "read": true
+      }
+    },
+    {
+      "name": "from_zero",
+      "model": "upgrade_fixture:item",
+      "roles": [
+        "upgrade_fixture:runner"
+      ],
+      "filter": [
+        "amount",
+        ">=",
+        "0"
       ],
       "ops": {
         "read": true

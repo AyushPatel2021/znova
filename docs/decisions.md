@@ -71,6 +71,19 @@ migrations and AI access. "AI-native" means both:
 Delivered as multi-tenant SaaS and as a self-hosted install that runs on one 4 GB VM.
 First applications that prove the framework: Contacts + CRM, Sales + Invoicing, Accounting, Inventory.
 
+**Framework and product are separate** (owner, 2026-12-31). This repository is the framework and `base`. A hosting
+product (a new company signing up, plans, billing, its servers) is another project and uses the framework only through
+its public surface: the CLI, the API and the operator's commands. The framework gives it what only the framework can do
+safely: create, suspend and delete a tenant (7.10), count usage (7.25) and verify signed modules (7.16). It holds no
+plan, price or company sign-up. Those parts come last ("Framework finish"), except the feature flags and the needs
+contract of signed modules, which other work waits for.
+
+**What is a module of its own** (owner, 2026-12-31). The framework holds the engines, the standard widgets and the
+sign-in, reset and invitation pages. `base` holds the business data every module shares: users, roles, companies,
+contacts, addresses, banks and settings. Whatever a customer may not want is a module: the portal, customer sign-up,
+discussion and mail, working hours, later a website. The portal needs no website. No website or page builder is built
+now; what it would stand on is (a caller who is not signed in, signed links, #1045).
+
 **Built structurally** (owner, 2026-12-29). Everything is built as a general mechanism in the contracts: no
 special casing of one model, field or screen, and no hard-coded names. Reviewers treat a violation as a must-fix.
 
@@ -10503,6 +10516,32 @@ election (nothing stored).
     (speed), but that entry is wider than the field's own, so `zn check` warns there too (`ZN-E330`,
     naming the field and the order's index; `paths::Order::wide`). Later: framework lengths for
     email, phone and url, so they can be indexed too.
+  - *Leakproof comparisons* (2026-12-30, #982). Under forced row-level security Postgres evaluates the tenant policy
+    before a statement's own conditions, and lets one of those into an index condition only when the function that
+    compares is marked leakproof. So an index on a path serves a type only when the type's comparisons are:
+
+    | Column | A comparison is an index condition for the application role |
+    |---|---|
+    | text, boolean, bigint, date, timestamptz, bytea | yes: `=`, `<`, `<=`, `>`, `>=`, `= ANY(list)`, a row comparison, a row membership, a join on the column |
+    | numeric (a decimal or money field) | no: the index gives the order only, and a filter or a deep page reads the tenant's rows up to it. To fix (#982) |
+    | jsonb, int4[] | no, and no index is planned for them |
+
+    A null test is an index condition for every type; `IS DISTINCT FROM`, `<> ALL` and `LIKE` (a prefix too) are for
+    none. One numeric column in a row comparison keeps the whole row out of the condition. The mark cannot be added:
+    it takes a superuser, which a managed Postgres does not give, and leaving out the forced row-level security is not
+    an option (7.1). The fix for numeric is a stored key column that sorts as the number does and whose comparisons are
+    leakproof (`bytea`); it comes in the next changes of #982, and until then a decimal or money path keeps its numeric
+    index, which `zn check` counts as covered.
+    *The gate*: `crates/zn-sql/tests/index_paths.rs` gives every `ColumnType` a table with the path's index and
+    explains, as the application role, in the custom plan and in the generic one (`GENERIC_PLAN`), every condition of
+    the query model on the column, rendered by zn-sql. The column must be in `Index Cond`, unless its type is in `OPEN`
+    (to fix, with the issue) or `NEVER` (with the reason), and then it must not be, so an entry goes when it no longer
+    holds. A type no query value binds to (`bytea`, `int4[]`) is compared with another column only, as a statement does
+    it. The lists come from `match`es without `_`: a new type, operator, condition or value kind does not compile until
+    it is placed, and a condition or value kind placed without a case fails. The same statements run as the owner,
+    which row-level security does not filter, must reach the index for every type, so a miss is the comparison's and
+    never the statement's; and the catalog's marks (`pg_proc.proleakproof`) are checked for each operator and compare
+    function, so a Postgres upgrade that changes one names it.
   - *What the database holds* is recorded in the install state (`zn_install::State::path_indexes`,
     `CatalogChange::AddPathIndex`/`DropPathIndex`), never derived from the installed manifests, so a
     database installed before these indexes existed gets them on its next run, even with an unchanged
@@ -11687,7 +11726,13 @@ election (nothing stored).
     `/2`, does not (#985), so the release before leaves its contract to this one, which must run the steps as they
     were recorded, whatever its planner would plan now. The released hold does not block that contract. `/1` has an
     index on the item's note and `/2` and `/3` have one on the entry's kind instead (versions 0.1.3, 0.2.5 and
-    0.3.5), so release `/2` builds an index in its expand and drops one in its contract. *One stopped run*
+    0.3.5), so release `/2` builds an index in its expand and drops one in its contract. The item also has a decimal
+    amount in all three versions (0.1.4, 0.2.6 and 0.3.6; #982), in the model's default order and in the range of a
+    record rule (`from_zero`), so two path indexes hold a number. The seeds are no value, 0, -2.5, 1.5, 1.50 and one
+    longer than a float holds, in a moved tenant and in the held one. A run upgrades them over seeded rows, the held
+    tenant's and the null included, once the release before has the field too, so from the change after #982 PR 1 on;
+    in that one the new release writes the moved tenant's amounts after the upgrade. The rule hides nothing: the runner
+    role implies the user role, which has no rule, so every amount is read back. *One stopped run*
     (`stopped_run`), in a database of its own (`<prefix>_stop`), comes first: a table holds the name of the index
     `/2` builds, read from the two manifests, so the release before's run of `/2` must fail and leave its release
     `expanding`; without the table this release must finish it with the same modules, then contract it and move on
@@ -11716,7 +11761,9 @@ election (nothing stored).
        tables included (rows the upgrade adds, such as its audit records, are left to check 1); a column a migration
        changes on purpose (a rehash, a re-encryption, a new column's backfill) is listed in `VALUE_CHANGES`,
        `table.column` with the migration and the reason, and left out of both digests, as are the `RUN_BOOKKEEPING`
-       columns and the columns the upgrade adds (they have no "before"). As built (2026-12-24, the first module version
+       columns and the columns the upgrade adds (they have no "before"). Numbers are compared exactly, never as floats,
+       which call two long decimals equal that are not; another scale of the same number is no change (#982). As built
+       (2026-12-24, the first module version
        bump since the audit head moved with module records, #574): when a module's `dist/manifest.json` differs between
        the two releases (compared parsed, keys sorted, so spacing or key order alone is no upgrade),
        `MODULE_UPGRADE`'s columns move too: zn_module's version, digests, manifest and time on that module's rows only
@@ -11733,7 +11780,8 @@ election (nothing stored).
        recorded and fails unless the newest release after it has `numbered_indexes` true (the installed numbered
        fields' unique indexes, 7.17), so the gate's own log shows the #573 path. A module the head
        no longer ships drops its zn_module rows, which check 1 refuses unless `ROW_DROPS` names the removal. The seeded records of every tenant not held are
-       also read back through the new release's record API and must match the seed, and every seeded user there signs in
+       also read back through the new release's record API and must match the seed, a null the seed wrote included (a
+       field missing from the answer is a problem, #982), and every seeded user there signs in
        with the seed's password, so the access path and sign-in, not only the rows, survive (a rehash listed in
        `VALUE_CHANGES` must still verify).
     3. *Both releases serve:* after the expand and before any contract the old `zn serve`, on the release before's own
@@ -23241,6 +23289,12 @@ the record reads' rules, nothing new); sharding, consistent hashing and leader e
 leases as everywhere); CAP (one primary); Bloom filter, NoSQL, CDN, object storage and replication (nothing here needs
 them).
 
+**Voice** (owner, 2026-12-31; designed in #1047, built after the chat). The assistant can be spoken to live: speech goes
+to the model and comes back as speech, not only speech turned into text. It is one more way into the same runtime, with
+the same caller, tools, proposals and limits, so AI0 to AI4 assume nowhere that a turn is one text message. A spoken yes
+may apply a small edit; a delete, money or sending mail always needs a tap. The server decides which is which and checks
+the person's own answer: the model's claim that they agreed never counts. Audio is not stored by default.
+
 **Not now.** Retrieval and `find` (the search design, issue #418); module completions as an effect kind and per-module
 AI calls beyond 7.16's checks; confirmation inside an MCP client (the server cannot tell a person from a host that
 approves everything); MCP resources, prompts and server-sent requests; the older stateful MCP revisions; the OAuth 2.1
@@ -24067,7 +24121,7 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
 conversion would be a formula node reading a rate per row); nothing here needs one, since sums never mix. A currency
 read through a parent (part 3, the fan-out). Cash rounding increments (0.05): a second field of the capability and
 one more cut, when a module needs it. A default rounding mode per currency (part 5). Translated record values (a
-product name per language, with its storage, search and display): its own design issue, recommended P2. Labels a
+product name per language, with its storage, search and display): its own design issue (#1037), in "Backend core" because it changes how a value is stored. Labels a
 tenant changes for itself. Right-to-left layout (the client's design; `base:language.direction` exists). Amounts in
 words. Formatting inside logic (`Intl` stays out of the sandbox).
 
@@ -25284,7 +25338,8 @@ per account"), both edited there in this pull request. 7.19's AI routes stay int
   principal declaration (a portal declaration without one is `ZN-E493`); optional `tz` and `language` as on the
   internal principal; `invite_mail` a mail definition of the declaring module (part 4). No declaration means nobody
   signs in on a portal host. Where it ships: an example module `spec/examples/portal` (PO0); a shipped module in
-  `modules/` follows when the frontend asks for it. The framework names no module (rule 5).
+  `modules/` follows in the milestone "Base module" (owner, 2026-12-31, #1053), its `contact` a `ref` to `base:contact`
+  (#1049). The framework names no module (rule 5).
 - **Why a separate model and not a flag on the user model.** A portal account and an internal user differ in every
   way that matters to access: the internal user model grants roles, companies and administration, and its rules
   (`colleagues`, `themselves`) and every module's rules on `$ctx user` speak of internal users. A flag would leave
@@ -26067,8 +26122,12 @@ out, section 12 "Load balancer"); read replicas, sharding and replication (porta
 sessions); CDN and object storage (no assets here; files are 7.8's); search index (7.21 is reused under the field
 mask); saga, stream processing, NoSQL and CAP (nothing here needs them).
 
-**Not now.** Open self-registration (a sign-up that creates an account and matches or creates its contact: needs abuse
-controls and a matching rule a module owns); single sign-on and passkeys for portal users (with the internal ones,
+**Customer sign-up** (owner, 2026-12-31, before: not now) is a module of its own, off by default (#1053): a customer of
+the tenant makes their own portal account. It matches an existing contact only after the mail address is proven, and it
+waits for the caller who is not signed in and its rate limits (#1045). A new company signing up is not part of it
+(section 1 "Framework and product are separate").
+
+**Not now.** Single sign-on and passkeys for portal users (with the internal ones,
 over the same space); API keys for portal accounts; a timeline or messages for portal callers (part 8); a launcher on
 the portal host; portal hosts added by a tenant administrator; a company set for portal accounts (a declared path
 from the account to companies, so a role run in a portal chain could work in them: part 7 keeps it at none until a
@@ -28979,8 +29038,13 @@ measurement asks for one).
     templates, the reserved example hosts and documentation address ranges), so a real host with any real
     password fails. Hits print as file and line only, so the guard never copies a secret into a CI log,
     and the self-test builds every trigger at run time, so this public repository never holds one.
+- **Milestones** (owner, 2026-12-31). Five, in order: "Backend core", "Framework services", "Framework frontend",
+  "Base module", "Framework finish" (`docs/status.md` "Work queue" says what each holds). The core is finished first;
+  then the services and the frontend run side by side, and base grows with the frontend. A new finding enters the
+  current milestone only when it gives wrong data, loses data or leaks data. Reason: one milestone held everything, so
+  every review's findings moved its end. Modules after base are chosen by the first industry and get their own plan.
 - **The work queue is GitHub Issues** (owner, 2026-12-22). Every open work item is an issue on this repository
-  in the milestone "Backend core", labelled by priority (P1, P2, P3), area, kind and `blocked`; a pull request
+  in one of the milestones above, labelled by priority (P1, P2, P3), area, kind and `blocked`; a pull request
   says `Fixes #n`; `docs/status.md` keeps the rules, the owner's preferences, the phase and a pointer to the
   queue; item detail that does not fit an issue stays in `docs/status-detail.md`. Reason: one queue that the
   agents and the owner both see, so nothing is forgotten under autopilot, and `docs/status.md`, which the session
