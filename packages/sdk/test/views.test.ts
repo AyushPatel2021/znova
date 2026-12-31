@@ -767,6 +767,7 @@ test("an attribute that is neither the root's own nor an option of the kind is r
   });
   // A long name is cut in the message.
   await refusedOption("list", `${"x".repeat(5000)}="1"`, "ZN-M225", /has no option x{64}\.\.\.\n/);
+  await refusedOption("k".repeat(5000), 'x="1"', "ZN-M225", /: a k{64}\.\.\. view has no option x\n/);
 });
 
 test("a name every object inherits is no kind, option or device class", async () => {

@@ -327,7 +327,7 @@ function declaration(scope: TreeScope, module: string, name: string, root: ViewE
   if (kind === undefined) refuse(`${at(root.line)}: the root <${root.tag}> is not a view`, ROOT_FIX, CODES.view);
   const [directive] = root.directives;
   if (directive !== undefined) refuse(`${at(directive.line)}: ${directive.raw} on the root, which takes static attributes only`, 'write each root attribute as name="value"', CODES.view);
-  if (root.attributes.length > MAX_VIEW_ATTRS) refuse(`${at(root.line)}: <${root.tag}> holds ${root.attributes.length} attributes, more than ${MAX_VIEW_ATTRS}`, "write only the root's own attributes and its kind's options", CODES.view);
+  if (root.attributes.length > MAX_VIEW_ATTRS) refuse(`${at(root.line)}: <${cut(root.tag)}> holds ${root.attributes.length} attributes, more than ${MAX_VIEW_ATTRS}`, "write only the root's own attributes and its kind's options", CODES.view);
   const values = new Map<string, { readonly value: string | undefined; readonly line: number }>();
   const options = new Map<string, OptionValueJson>();
   for (const a of root.attributes) {
@@ -429,8 +429,8 @@ function optionOf(file: string, kind: string, a: ViewAttribute, warnings: BuildW
   const option = a.name.includes("_") ? undefined : own(of, a.name.replaceAll("-", "_"));
   if (option === undefined) {
     const names = Object.entries(of).filter(([, o]) => o.retired === undefined).map(([name]) => name.replaceAll("_", "-"));
-    const use = names.length === 0 ? `remove it: a ${kind} view has no options` : `remove it, or use one of: ${names.join(", ")}`;
-    return refuse(`${file}:${a.line}: a ${kind} view has no option ${cut(a.name)}`, `${use} (beside the root's own ${[...ROOT_KEYS].join(", ")})`, CODES.viewAttribute);
+    const use = names.length === 0 ? `remove it: a ${cut(kind)} view has no options` : `remove it, or use one of: ${names.join(", ")}`;
+    return refuse(`${file}:${a.line}: a ${cut(kind)} view has no option ${cut(a.name)}`, `${use} (beside the root's own ${[...ROOT_KEYS].join(", ")})`, CODES.viewAttribute);
   }
   const value = optionValue(`${file}:${a.line}: ${a.name}`, option, a.value, table);
   if (option.retired !== undefined) {
