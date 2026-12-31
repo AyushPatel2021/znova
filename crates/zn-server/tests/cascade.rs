@@ -507,7 +507,25 @@ fn a_default_pointing_at_a_record_being_deleted_answers_like_one_pointing_at_not
 /// The shop with the stored computed reference `sales:order_line.party` (`partyOf`: the contact its
 /// order's terms name), orders `R1` to `R4` and two lines of order 1 (ids 1 and 2).
 async fn parties() -> Result<Server> {
+    parties_ruled(&json!([])).await
+}
+
+/// [`parties`] with the rules `rules` more.
+async fn parties_ruled(rules: &Json) -> Result<Server> {
+    parties_patched(&|sales| {
+        sales["rules"]
+            .as_array_mut()
+            .ok_or("no rules")?
+            .extend(rules.as_array().ok_or("no list")?.iter().cloned());
+        Ok(())
+    })
+    .await
+}
+
+/// [`parties`] with the sales manifest changed by `patch`, too.
+async fn parties_patched(patch: common::shop::Patch<'_>) -> Result<Server> {
     let s = shop_patched(zn_sql::db::LOCK_CAP, &|sales: &mut Json| {
+        patch(sales)?;
         let exports = sales["logic"]["exports"]
             .as_array_mut()
             .ok_or("no exports")?;
@@ -1579,6 +1597,462 @@ fn a_creates_computes_skip_the_rows_a_delete_job_takes() -> Result {
         release(&s, s.acme).await?;
         hide_in(&s, s.acme, "checking", "contacts_contact", &[102]).await?;
         assert_eq!(crew_of_new_order(&s, "C3").await?, 2, "nothing hidden");
+        Ok(())
+    })?
+}
+
+// ── a delete whose rule reads a stored value settles it first | docs/decisions.md 2.3 ──
+
+/// Such a settle meets the delete jobs as the one at the end of the set does: a computed reference
+/// newly pointing at a record being deleted answers `409 ZN-H444`, a row a job relies on
+/// `409 ZN-H446`, also when a later op of the set deletes that row, and nothing is written.
+#[test]
+fn a_settle_before_a_delete_meets_the_delete_jobs_like_the_one_at_the_end() -> Result {
+    zn_sql::block_on(async {
+        let s = parties_ruled(&json!([{
+            "name": "with_party", "model": "sales:order_line",
+            "filter": ["party", "!=", null], "ops": { "delete": true },
+        }]))
+        .await?;
+        let line =
+            |id: i64| json!({ "op": "delete", "model": "sales:order_line", "id": id.to_string() });
+        let set = json!([op_update(1, &json!({ "terms": "2" })), line(1), line(2)]);
+        let kept = "(SELECT count(*) = 2 FROM sales_order_line WHERE \"order\" = 1) AND \
+                    (SELECT terms IS NULL FROM sales_order WHERE id = 1)";
+        freeze(&s, s.acme, "contacts_contact", &[2]).await?;
+        let refused = run(&s, &set).await?;
+        assert!(deleting(&refused), "{refused:?}");
+        assert!(holds(&s, kept).await, "nothing written");
+        release(&s, s.acme).await?;
+        rely(&s, s.acme, "checking", "sales_order_line", &[2]).await?;
+        let refused = run(&s, &set).await?;
+        assert!(relied(&refused), "{refused:?}");
+        assert!(holds(&s, kept).await, "nothing written");
+        release(&s, s.acme).await?;
+        // No job left: the lines get their party before the rule reads it, and both go.
+        let (status, body) = run(&s, &set).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            holds(
+                &s,
+                "(SELECT count(*) = 0 FROM sales_order_line WHERE \"order\" = 1)"
+            )
+            .await
+        );
+        Ok(())
+    })?
+}
+
+/// A run of deletes is judged on settled values too: two lines may go only while they have no
+/// party, and the set gives them one first, so neither goes; judged on the old values both would,
+/// in one statement.
+#[test]
+fn a_run_of_deletes_settles_what_its_rule_reads_before_it_locks() -> Result {
+    zn_sql::block_on(async {
+        let s = parties_ruled(&json!([{
+            "name": "without_party", "model": "sales:order_line",
+            "filter": ["party", "=", null], "ops": { "delete": true },
+        }]))
+        .await?;
+        let line =
+            |id: i64| json!({ "op": "delete", "model": "sales:order_line", "id": id.to_string() });
+        let set = json!([op_update(1, &json!({ "terms": "2" })), line(1), line(2)]);
+        let refused = run(&s, &set).await?;
+        assert_eq!(
+            err(&refused),
+            (StatusCode::NOT_FOUND, "ZN-H406", None),
+            "{refused:?}"
+        );
+        assert!(
+            holds(
+                &s,
+                "(SELECT count(*) = 2 FROM sales_order_line WHERE \"order\" = 1 AND party IS NULL) \
+                 AND (SELECT terms IS NULL FROM sales_order WHERE id = 1)"
+            )
+            .await,
+            "nothing written"
+        );
+        // Without the update both go together, and nothing is settled.
+        let before = s.state.run_meter().snapshot();
+        let (status, body) = run(&s, &json!([line(1), line(2)])).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let after = s.state.run_meter().snapshot();
+        assert_eq!(after.together, before.together + 1);
+        assert_eq!(after.settles_named, before.settles_named);
+        Ok(())
+    })?
+}
+
+/// Logic that never returns stops such a settle at the logic deadline, with the answer of the one
+/// at the end of the set.
+#[test]
+fn a_settle_before_a_delete_stops_at_the_logic_deadline_like_the_one_at_the_end() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &|sales: &mut Json| {
+            let exports = sales["logic"]["exports"]
+                .as_array_mut()
+                .ok_or("no exports")?;
+            exports.push(json!("spinSchedule"));
+            exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            sales["models"]
+                .as_array_mut()
+                .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order_line"))
+                .and_then(|m| m["fields"].as_array_mut())
+                .ok_or("no fields of sales:order_line")?
+                .push(json!({
+                    "name": "spin", "stable_id": 9, "label": "Spin", "help": "Never computed",
+                    "type": { "kind": "text" }, "readonly": true, "pii": false,
+                    "compute": { "function": "spinSchedule", "depends": ["order.terms"], "store": true },
+                }));
+            sales["rules"]
+                .as_array_mut()
+                .ok_or("no rules")?
+                .push(json!({
+                    "name": "unspun", "model": "sales:order_line", "filter": ["spin", "=", null],
+                    "ops": { "delete": true },
+                }));
+            Ok(())
+        })
+        .await?;
+        orders(&s).await?;
+        let a = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount)
+               VALUES ({a}, 1, 'A', 1, 5, 5)"
+        ))
+        .await?;
+        let terms = op_update(1, &json!({ "terms": "x" }));
+        let line = json!({ "op": "delete", "model": "sales:order_line", "id": "1" });
+        let end = run(&s, &json!([terms])).await?;
+        let before = run(&s, &json!([terms, line])).await?;
+        assert_eq!(
+            err(&end),
+            (StatusCode::SERVICE_UNAVAILABLE, "ZN-H423", None),
+            "{end:?}"
+        );
+        assert!(end.1.to_string().contains("ZN-L601"), "{}", end.1);
+        assert_eq!(err(&before), err(&end), "{before:?}");
+        assert_eq!(before.1["message"], end.1["message"]);
+        Ok(())
+    })?
+}
+
+/// Computes that never settle stop such a settle at the round limit, with the answer of the one at
+/// the end of the set.
+#[test]
+fn a_settle_before_a_delete_stops_at_the_round_limit_like_the_one_at_the_end() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &|sales: &mut Json| {
+            let exports = sales["logic"]["exports"]
+                .as_array_mut()
+                .ok_or("no exports")?;
+            exports.push(json!("turns"));
+            exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            sales["models"]
+                .as_array_mut()
+                .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order_line"))
+                .and_then(|m| m["fields"].as_array_mut())
+                .ok_or("no fields of sales:order_line")?
+                .push(json!({
+                    "name": "turn", "stable_id": 9, "label": "Turn", "help": "Always one more",
+                    "type": { "kind": "int" }, "readonly": true,
+                    "compute": { "function": "turns", "depends": ["order.terms", "order.lines.turn"],
+                                 "store": true },
+                }));
+            sales["rules"]
+                .as_array_mut()
+                .ok_or("no rules")?
+                .push(json!({
+                    "name": "unturned", "model": "sales:order_line", "filter": ["turn", "=", null],
+                    "ops": { "delete": true },
+                }));
+            Ok(())
+        })
+        .await?;
+        orders(&s).await?;
+        let a = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount)
+               VALUES ({a}, 1, 'A', 1, 5, 5)"
+        ))
+        .await?;
+        let terms = op_update(1, &json!({ "terms": "x" }));
+        let line = json!({ "op": "delete", "model": "sales:order_line", "id": "1" });
+        let end = run(&s, &json!([terms])).await?;
+        assert!(!end.0.is_success(), "{end:?}");
+        assert!(
+            end.1.to_string().contains("keep changing each other"),
+            "{}",
+            end.1
+        );
+        let before = run(&s, &json!([terms, line])).await?;
+        assert_eq!(err(&before), err(&end), "{before:?}");
+        assert_eq!(before.1["message"], end.1["message"]);
+        assert!(
+            holds(
+                &s,
+                "(SELECT turn IS NULL FROM sales_order_line WHERE id = 1) AND \
+                 (SELECT terms IS NULL FROM sales_order WHERE id = 1)"
+            )
+            .await,
+            "nothing written"
+        );
+        Ok(())
+    })?
+}
+
+/// What the set `ops` answers, without the id its message names and the request's, the statements it
+/// sends and the settles it counts.
+async fn seen(s: &Server, ops: &Json, id: i64) -> Result<(StatusCode, Json, u32, u64)> {
+    let before = s.state.run_meter().snapshot().settles_named;
+    let (answer, counts) = measure(run(s, ops)).await;
+    let (status, mut body) = answer?;
+    if let Some(text) = body["message"].as_str() {
+        body["message"] = json!(text.replace(&format!("record {id} "), "record ? "));
+    }
+    body["request"] = Json::Null;
+    let settles = s.state.run_meter().snapshot().settles_named - before;
+    Ok((status, body, counts.statements, settles))
+}
+
+/// A line nobody has.
+const NO_LINE: i64 = 999_999;
+
+/// Line 2 is hidden from the caller, and the set itself makes the stored value its delete rule reads
+/// due: a delete of it answers as one of a line that is not there, with the same statements and
+/// settles, alone and in a run of deletes, also when the settle fails (the party is being deleted):
+/// the value is settled for whatever row it is due, whichever line is named.
+#[test]
+fn a_hidden_record_whose_value_is_due_answers_like_a_missing_one() -> Result {
+    zn_sql::block_on(async {
+        let s = parties_ruled(&json!([
+            {
+                "name": "not_b", "model": "sales:order_line",
+                "filter": ["description", "!=", "B"], "ops": { "read": true },
+            },
+            {
+                "name": "with_party", "model": "sales:order_line",
+                "filter": { "and": [["party", "!=", null], ["description", "!=", "B"]] },
+                "ops": { "delete": true },
+            },
+        ]))
+        .await?;
+        let (status, body) = s.get(ACME, MIA, "sales:order_line", 2).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let line =
+            |id: i64| json!({ "op": "delete", "model": "sales:order_line", "id": id.to_string() });
+        let terms = op_update(1, &json!({ "terms": "2" }));
+        // Warm the caches and the runtime.
+        run(&s, &json!([terms, line(NO_LINE)])).await?;
+        for failing in [false, true] {
+            if failing {
+                freeze(&s, s.acme, "contacts_contact", &[2]).await?;
+            }
+            let hidden = seen(&s, &json!([terms, line(2)]), 2).await?;
+            let missing = seen(&s, &json!([terms, line(NO_LINE)]), NO_LINE).await?;
+            assert_eq!(hidden, missing, "alone, failing: {failing}");
+            let code = if failing { "ZN-H444" } else { "ZN-H406" };
+            assert_eq!(
+                (&hidden.1["code"], hidden.3),
+                (&json!(code), 1),
+                "{hidden:?}"
+            );
+            let hidden = seen(&s, &json!([terms, line(1), line(2)]), 2).await?;
+            let missing = seen(&s, &json!([terms, line(1), line(NO_LINE)]), NO_LINE).await?;
+            assert_eq!(hidden, missing, "in a run, failing: {failing}");
+            assert_eq!(
+                (&hidden.1["code"], hidden.3),
+                (&json!(code), 1),
+                "{hidden:?}"
+            );
+            let own = run(&s, &json!([terms, line(1)])).await?;
+            if failing {
+                assert!(deleting(&own), "{own:?}");
+            } else {
+                assert_eq!(own.0, StatusCode::OK, "{own:?}");
+                s.owner(&format!(
+                    "INSERT INTO sales_order_line (id, tenant_id, \"order\", description, quantity,
+                       price, amount) OVERRIDING SYSTEM VALUE VALUES (1, {}, 1, 'A', 1, 5, 5);
+                     UPDATE sales_order SET terms = NULL WHERE id = 1;
+                     UPDATE sales_order_line SET party = NULL WHERE id = 2",
+                    s.acme.0
+                ))
+                .await?;
+            }
+        }
+        assert!(
+            holds(
+                &s,
+                "(SELECT count(*) = 2 FROM sales_order_line WHERE \"order\" = 1)"
+            )
+            .await,
+            "nothing else written"
+        );
+        Ok(())
+    })?
+}
+
+/// The read rule itself reads the due value: line 1 is readable until the set gives it a party, so
+/// the value is settled whatever the id before anyone asks whether the caller reads it, and a line
+/// that leaves the caller's sight answers like one that is not there, also when that settle fails.
+#[test]
+fn a_read_rule_on_a_due_value_is_settled_whatever_the_id() -> Result {
+    zn_sql::block_on(async {
+        let s = parties_ruled(&json!([
+            {
+                "name": "no_party_yet", "model": "sales:order_line",
+                "filter": ["party", "=", null], "ops": { "read": true },
+            },
+            {
+                "name": "with_party", "model": "sales:order_line",
+                "filter": ["party", "=", 1], "ops": { "delete": true },
+            },
+        ]))
+        .await?;
+        let (status, body) = s.get(ACME, MIA, "sales:order_line", 1).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let line =
+            |id: i64| json!({ "op": "delete", "model": "sales:order_line", "id": id.to_string() });
+        let terms = op_update(1, &json!({ "terms": "2" }));
+        run(&s, &json!([terms, line(NO_LINE)])).await?;
+        for failing in [false, true] {
+            if failing {
+                freeze(&s, s.acme, "contacts_contact", &[2]).await?;
+            }
+            let hidden = seen(&s, &json!([terms, line(1)]), 1).await?;
+            let missing = seen(&s, &json!([terms, line(NO_LINE)]), NO_LINE).await?;
+            assert_eq!(hidden, missing, "failing: {failing}");
+            let code = if failing { "ZN-H444" } else { "ZN-H406" };
+            assert_eq!(hidden.1["code"], json!(code), "{hidden:?}");
+            assert_eq!(hidden.3, 1, "one settle");
+        }
+        let kept =
+            "(SELECT count(*) = 2 FROM sales_order_line WHERE \"order\" = 1 AND party IS NULL)";
+        assert!(holds(&s, kept).await, "nothing written");
+        Ok(())
+    })?
+}
+
+/// The read rule reads the due `party`, the delete rule another due value of another order's line:
+/// what the read rule reads is settled first, so line 1, which the set takes out of the caller's
+/// sight, settles the delete rule's value as a line that is not there does.
+#[test]
+fn a_read_rule_on_a_due_value_is_settled_before_the_read_is_asked() -> Result {
+    zn_sql::block_on(async {
+        let s = parties_ruled(&json!([
+            {
+                "name": "no_party_yet", "model": "sales:order_line",
+                "filter": ["party", "=", null], "ops": { "read": true },
+            },
+            {
+                "name": "large", "model": "sales:order_line",
+                "filter": ["amount", ">", "100"], "ops": { "delete": true },
+            },
+        ]))
+        .await?;
+        s.owner(&format!(
+            "INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount)
+               VALUES ({}, 2, 'A', 1, 5, 5)",
+            s.acme.0
+        ))
+        .await?;
+        let set = |id: i64| {
+            json!([
+                op_update(1, &json!({ "terms": "2" })),
+                { "op": "update", "model": "sales:order_line", "id": "3", "values": { "quantity": "2" } },
+                { "op": "delete", "model": "sales:order_line", "id": id.to_string() },
+            ])
+        };
+        run(&s, &set(NO_LINE)).await?;
+        let hidden = seen(&s, &set(1), 1).await?;
+        let missing = seen(&s, &set(NO_LINE), NO_LINE).await?;
+        assert_eq!(hidden, missing);
+        assert_eq!(
+            (&hidden.1["code"], hidden.3),
+            (&json!("ZN-H406"), 2),
+            "{hidden:?}"
+        );
+        Ok(())
+    })?
+}
+
+/// A line the caller may delete and not read, by a read rule or without any read right on lines: a
+/// value its delete rule reads is due for a line of another order only, and the delete goes through
+/// as it does alone, one by one and in a run. When the set gives the line itself a party it no
+/// longer may be deleted, and answers like one that is not there.
+#[test]
+fn a_deletable_record_the_caller_cannot_read_stays_deletable_while_its_value_is_due() -> Result {
+    zn_sql::block_on(async {
+        for no_right in [false, true] {
+            let s = parties_patched(&|sales| {
+                let rules = sales["rules"].as_array_mut().ok_or("no rules")?;
+                rules.push(json!({
+                    "name": "no_party", "model": "sales:order_line",
+                    "filter": ["party", "=", null], "ops": { "delete": true },
+                }));
+                if !no_right {
+                    rules.push(json!({
+                        "name": "not_b", "model": "sales:order_line",
+                        "filter": ["description", "!=", "B"], "ops": { "read": true },
+                    }));
+                    return Ok(());
+                }
+                for grant in sales["access"].as_array_mut().ok_or("no access")? {
+                    if grant["model"] == "sales:order_line" {
+                        grant["read"] = json!(false);
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+            let a = s.acme.0;
+            s.owner(&format!(
+                "INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price,
+                   amount) VALUES ({a}, 2, 'A', 1, 5, 5), ({a}, 1, 'B', 1, 5, 5),
+                   ({a}, 1, 'B', 1, 5, 5), ({a}, 1, 'B', 1, 5, 5)"
+            ))
+            .await?;
+            let (status, body) = s.get(ACME, MIA, "sales:order_line", 2).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{no_right}: {body}");
+            let line = |id: i64| json!({ "op": "delete", "model": "sales:order_line", "id": id.to_string() });
+            let own = op_update(1, &json!({ "terms": "1" }));
+            run(&s, &json!([own, line(NO_LINE)])).await?;
+            let hidden = seen(&s, &json!([own, line(2)]), 2).await?;
+            let missing = seen(&s, &json!([own, line(NO_LINE)]), NO_LINE).await?;
+            assert_eq!(hidden, missing, "{no_right}");
+            assert_eq!(
+                (&hidden.1["code"], hidden.3),
+                (&json!("ZN-H406"), 1),
+                "{hidden:?}"
+            );
+            // Nothing due: the delete goes through and settles nothing.
+            let before = s.state.run_meter().snapshot().settles_named;
+            let done = run(&s, &json!([line(6)])).await?;
+            assert_eq!(done.0, StatusCode::OK, "{no_right}: {done:?}");
+            assert_eq!(s.state.run_meter().snapshot().settles_named, before);
+            let gone = "(SELECT count(*) = 0 FROM sales_order_line WHERE id = 6)";
+            assert!(holds(&s, gone).await, "{no_right}");
+            // Due for another row: one delete, then a run of two, one of them readable under the rule.
+            for (terms, ids) in [("1", vec![2]), ("2", vec![1, 4]), ("3", vec![5])] {
+                let mut ops = vec![op_update(2, &json!({ "terms": terms }))];
+                ops.extend(ids.iter().map(|&id| line(id)));
+                let before = s.state.run_meter().snapshot();
+                let done = run(&s, &json!(ops)).await?;
+                assert_eq!(done.0, StatusCode::OK, "{no_right} {ids:?}: {done:?}");
+                let after = s.state.run_meter().snapshot();
+                assert_eq!(after.settles_named - before.settles_named, 1, "{ids:?}");
+                assert_eq!(after.together - before.together, u64::from(ids.len() > 1));
+                let gone = format!(
+                    "(SELECT count(*) = 0 FROM sales_order_line WHERE id IN ({})) AND \
+                     (SELECT party = {terms} FROM sales_order_line WHERE id = 3)",
+                    ids.iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                assert!(holds(&s, &gone).await, "{no_right} {ids:?}");
+            }
+        }
         Ok(())
     })?
 }
