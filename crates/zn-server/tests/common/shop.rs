@@ -210,9 +210,9 @@ export function seen(batch) {
   }, "seen", { k: "int" }, __seenS, batch);
 }
 const __balanceF = __znRecords.frozenJson("{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"orders\",\"of\":{\"field\":\"total\"}}],\"scale\":2}");
-const __balanceS = __znRecords.frozenJson("[{\"k\":\"decimal\"},{\"orders\":{\"k\":\"children\",\"s\":{\"total\":{\"k\":\"money\"}}}}]");
+const __balanceS = __znRecords.frozenJson("[{\"k\":\"decimal\"},{\"orders\":{\"k\":\"children\",\"s\":{\"total\":{\"k\":\"money\"},\"currency\":{\"k\":\"ref\"}}}},{\"terms\":{\"orders\":\"currency\"},\"money\":[\"orders.total\"],\"into\":\"decimal\"}]");
 export function balance(batch) {
-  return __znRecords.formula(__balanceF, "balance", __balanceS[0], __balanceS[1], batch, __znDecimal);
+  return __znRecords.formula(__balanceF, "balance", __balanceS[0], __balanceS[1], batch, __znDecimal, __balanceS[2]);
 }
 export function jobTerms() {
   return { ops: [{ op: "update", model: "sales:order", id: "1", values: { terms: "By the job" } }] };

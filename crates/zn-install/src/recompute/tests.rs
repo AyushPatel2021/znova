@@ -306,30 +306,6 @@ fn only_a_compute_past_the_deadline_or_the_memory_limit_becomes_a_page_limit_nam
         ),
         "{memory_three}"
     );
-    // A new formula total over two currencies holds the tenant, naming its rows; its code only in
-    // front counts, and only from a formula: a module's own function may throw any text.
-    let thrown = |text: &str| InstallError::Logic {
-        module: "sales".into(),
-        function: "total".into(),
-        error: zn_runtime::LogicError::new(LogicCode::Error, text),
-    };
-    let (order, formula, own) = totals(&registry);
-    let mixed = "ZN-H871: two currencies";
-    match past_limit(thrown(mixed), &formula, order, &one_row(), rows) {
-        InstallError::ComputeRefused(refused) => {
-            assert_eq!(
-                (refused.model.as_str(), refused.rows),
-                ("sales:order", Some((7, 7)))
-            );
-            let text = InstallError::ComputeRefused(refused).to_string();
-            assert!(text.contains("sales:order row 7: "), "{text}");
-        }
-        e => panic!("{e}"),
-    }
-    for (group, text) in [(&formula, "not ZN-H871: another refusal"), (&own, mixed)] {
-        let e = past_limit(thrown(text), group, order, &one_row(), rows);
-        assert_eq!(e.code(), "ZN-M081", "{group:?} {text}");
-    }
     let other = past_limit(
         InstallError::Record("x".into()),
         &plain(),
@@ -963,4 +939,34 @@ fn only_a_stored_compute_whose_column_was_there_before_can_keep_its_value() {
     assert_eq!(had_before(&target, &before), names.into_iter().collect());
     // A tenant new to the module had nothing.
     assert_eq!(had_before(&target, &BTreeMap::new()), mixed::Had::default());
+}
+
+#[test]
+fn a_formula_total_over_two_currencies_becomes_a_hold_and_any_other_throw_does_not() {
+    let registry = examples();
+    let rows = NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN);
+    // A new formula total over two currencies holds the tenant, naming its rows; its code only in
+    // front counts, and only from a formula: a module's own function may throw any text.
+    let thrown = |text: &str| InstallError::Logic {
+        module: "sales".into(),
+        function: "total".into(),
+        error: zn_runtime::LogicError::new(LogicCode::Error, text),
+    };
+    let (order, formula, own) = totals(&registry);
+    let mixed = "ZN-H871: two currencies";
+    match past_limit(thrown(mixed), &formula, order, &one_row(), rows) {
+        InstallError::ComputeRefused(refused) => {
+            assert_eq!(
+                (refused.model.as_str(), refused.rows),
+                ("sales:order", Some((7, 7)))
+            );
+            let text = InstallError::ComputeRefused(refused).to_string();
+            assert!(text.contains("sales:order row 7: "), "{text}");
+        }
+        e => panic!("{e}"),
+    }
+    for (group, text) in [(&formula, "not ZN-H871: another refusal"), (&own, mixed)] {
+        let e = past_limit(thrown(text), group, order, &one_row(), rows);
+        assert_eq!(e.code(), "ZN-M081", "{group:?} {text}");
+    }
 }
