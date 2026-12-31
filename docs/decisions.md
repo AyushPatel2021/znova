@@ -23415,25 +23415,37 @@ shipped with modules; screens format in the browser, documents and mail on the s
   currency, or an order that changes its own, recomputes and checks the total; `zn check` derives the same list
   (`ZN-E230`). The money context holds only the keys that apply. They cost no statement: one small column per row of
   a batch already read, and they count toward the 64 paths of `ZN-E236`. The check judges what the settle has written
-  when it computes the total, so a currency a line computes from its order must settle before it. Only a formula is
+  when it computes the total, so a currency a line computes from its order must settle before it. It runs once per
+  write, over what the whole write leaves: an order with two lines in dollars is put right in one write that changes
+  both, while one that changes or deletes only one of them is refused, since the other still mixes. A delete is judged
+  on settled values (2.3), so when its rule reads a total whose rows do not agree yet, the write is refused at the
+  delete (`ZN-H871`), though a later op would have made them agree: the rule would be judged on a number that does not
+  exist. The way out is to put the currency changes before the delete. Only a formula is
   checked: a total a `get` computes is free code, which `zn check` cannot see into, so its author compares the
   currencies. The delta
   path stays open for `sum(lines.amount).round("currency")`: a term in the owner's currency holds
   at most its decimals, so the cut changes nothing, which the currency check guarantees.
 - **A mixed total an install meets** (#996). Before the check a stored total could add two currencies, and only a
-  person can say which one is right. An install finds such a record by halving its page down to one row
-  (`Ended::Mixed`, `Pacer::search`; in the data step `Pager::search`), and each page after it doubles the rows
-  again: records far apart cost at most two pages per doubling, neighbours one or two each, and the page's ceiling
-  stays, since its size was never the trouble. Then, as for an amount that does not fit its currency (`ZN-H870`, part
-  15):
-  - a total the tenant had before this release keeps its stored value. The record is counted, the first ten ids are
-    logged (code `ZN-H871`) and `zn migrate` prints them (`mixed_totals` in `--json`); the tenant moves. The next
-    write that reaches such a total answers `ZN-H871` until its rows agree.
+  person can say which one is right. The bundle refuses the whole page and names no record, but the batch the page
+  was given holds the currencies the check compares, so the install reads the records that mix from it
+  (`zn_logic::mixed::found`, the evaluators' rules over the pairs `zn_engine::money::compared` lists): no statement.
+  It then loads and computes the page's other records once more, together, in the same transaction. A page that mixes
+  costs one batch and one call more however many of its records do, and a tenant whose every record mixes costs no
+  transaction more. Halving the page down to each record was built first and dropped: 1,000,000 records that all mix
+  would have been about 2,000,000 page tries under the migration lock. Then, as for an amount that does not fit its
+  currency (`ZN-H870`, part 15):
+  - a total the tenant had before this release keeps its stored value, whatever formula gave it. The record is
+    counted, the first ten ids are logged (code `ZN-H871`) and `zn migrate` prints them (`mixed_totals` in `--json`);
+    the tenant moves. A record that the data of two modules or two rounds of one settle reach counts once
+    (`mixed::Kept`). The next write that reaches such a total answers `ZN-H871` until its rows agree.
   - a total whose column is new has no value to keep, so the tenant is held (`ZN-M160`, naming the record), and the
-    others carry on. A record the release itself ships is new in the same way.
+    others carry on. A record the release itself ships is new in the same way. The hold drops the progress of the
+    tenant's recompute steps in its own transaction (`record::clear_recomputes`): an older total over the same rows
+    may have ended its pass with the mixed value kept, and the run after the fix must read it again.
 
   Whether the column is new comes from the tenant's own record of each module (`recompute::had_before`: the field's
-  stable id was there with a column), read before the data step anyway. A stored value alone does not tell: a new
+  stable id was there with a column; a model or an extension's target the release renames is followed by its stable
+  id), read before the data step anyway. A stored value alone does not tell: a new
   required field starts at its default, and that `0` would read like a total. Only a formula's refusal counts
   (`zn_logic::mixed::refused`): a module's own function that throws the same text stops the run, like any other error
   of its logic.

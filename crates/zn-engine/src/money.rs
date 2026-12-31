@@ -26,7 +26,8 @@
 use zn_sql::Ident;
 use zn_sql::query::{CurrencyTable, Fit};
 
-use crate::manifest::FieldKind;
+use crate::compile::money_read;
+use crate::manifest::{FieldKind, Formula};
 use crate::registry::{Field, Model, Registry};
 
 /// What a write does to its rows.
@@ -186,6 +187,82 @@ pub fn follows_currency(depends: &[String], currency: &str) -> bool {
             || d.strip_prefix(currency)
                 .is_some_and(|rest| rest.starts_with('.'))
     })
+}
+
+// ── What the run-time mix check compares (docs/decisions.md 7.20 part 5) | #996 ──
+
+/// The currencies the mix check of a stored formula compares: for each relation whose rows' money a
+/// `sum` reads, their currency; into money each is compared with the record's own, into a decimal
+/// the rows of one relation with each other.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Compared<'a> {
+    /// The target's currency reference; `None` for a decimal target.
+    pub own: Option<&'a str>,
+    /// Each relation's path and the currency reference on its rows (`("lines", "currency")`), in the
+    /// order the sums are read; empty when nothing is compared.
+    pub rows: Vec<(&'a str, &'a str)>,
+}
+
+/// What the mix check of `formula`, stored in `field` of `model`, compares. Each relation gives its
+/// first currency field only (`ZN-E472` refuses a second). Allocates nothing for a formula without a
+/// sum of money.
+#[must_use]
+pub fn compared<'a>(
+    reg: &'a Registry,
+    model: &'a Model,
+    field: &'a Field,
+    formula: &'a Formula,
+) -> Compared<'a> {
+    let own = match &field.kind {
+        FieldKind::Money { currency } => Some(currency.as_str()),
+        FieldKind::Decimal { .. } => None,
+        _ => return Compared::default(),
+    };
+    let mut rows = Vec::new();
+    rows_compared(reg, model, formula, &mut rows);
+    Compared { own, rows }
+}
+
+/// The rows' part of [`compared`].
+fn rows_compared<'a>(
+    reg: &'a Registry,
+    model: &'a Model,
+    f: &'a Formula,
+    rows: &mut Vec<(&'a str, &'a str)>,
+) {
+    match f {
+        Formula::Field(_) | Formula::Value(_) => {}
+        Formula::Op(o) => {
+            for arg in &o.args {
+                rows_compared(reg, model, arg, rows);
+            }
+        }
+        Formula::Sum(s) => {
+            if rows.iter().any(|(path, _)| *path == s.path) {
+                return;
+            }
+            let currency = resolve(reg, model, &s.path)
+                .and_then(|relation| reg.get(relation.target?))
+                .and_then(|target| money_read(target, &s.of));
+            if let Some(currency) = currency {
+                rows.push((&s.path, currency));
+            }
+        }
+    }
+}
+
+/// The field a dotted path ends at, through `ref`, `ref_many` and `children` fields.
+pub(crate) fn resolve<'a>(reg: &'a Registry, model: &'a Model, path: &str) -> Option<&'a Field> {
+    let mut at = model;
+    let mut segments = path.split('.').peekable();
+    while let Some(name) = segments.next() {
+        let field = at.field(name)?;
+        if segments.peek().is_none() {
+            return Some(field);
+        }
+        at = field.target.and_then(|t| reg.get(t))?;
+    }
+    None
 }
 
 #[cfg(test)]

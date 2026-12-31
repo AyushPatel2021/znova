@@ -22,8 +22,8 @@
 //! written only for a finding.
 
 use super::{Finding, code};
-use crate::compile::money_read;
 use crate::manifest::{FieldKind, Formula, FormulaScale, Manifest};
+use crate::money::resolve;
 use crate::registry::{Field, Model, Registry, currency};
 
 pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
@@ -384,20 +384,6 @@ impl<'r> Walk<'r, '_> {
 /// How to fix a formula that reads money of a second currency.
 const ONE_CURRENCY: &str = "compute amounts of one currency only: the target's own, read on the same record or summed over its children";
 
-/// The model and field a dotted path ends at, through `ref`, `ref_many` and `children` fields.
-fn resolve<'a>(reg: &'a Registry, model: &'a Model, path: &str) -> Option<&'a Field> {
-    let mut at = model;
-    let mut segments = path.split('.').peekable();
-    while let Some(name) = segments.next() {
-        let field = at.field(name)?;
-        if segments.peek().is_none() {
-            return Some(field);
-        }
-        at = field.target.and_then(|t| reg.get(t))?;
-    }
-    None
-}
-
 // ── A module's source language (ZN-E479) ──
 
 /// The longest language tag `base:language.code` holds, as the manifest schema says.
@@ -501,11 +487,10 @@ fn computed_money(reg: &Registry, findings: &mut Vec<Finding>) {
 
 // ── What the run-time mix check reads (docs/decisions.md 7.20 part 5) | #996 ──
 
-/// Adds to `paths` what the mix check of `formula`, stored in `field`, compares: for each `sum` whose
-/// term reads its rows' money, their currency (`lines.currency`), in the order the sums are read, then
-/// into money the target's own. A path already listed stays where it is, and each relation gives its
-/// first currency field only (`ZN-E472` refuses a second). The SDK's build derives the same list
-/// (`currencyReads` in glue.ts).
+/// Adds to `paths` what the mix check of `formula`, stored in `field`, compares
+/// ([`crate::money::compared`]): the currency of each relation's rows (`lines.currency`), in the order
+/// the sums are read, then into money the target's own. A path already listed stays where it is. The
+/// SDK's build derives the same list (`currencyReads` in glue.ts).
 pub(super) fn mix_paths(
     reg: &Registry,
     model: &Model,
@@ -513,45 +498,17 @@ pub(super) fn mix_paths(
     formula: &Formula,
     paths: &mut Vec<String>,
 ) {
-    let own = match &field.kind {
-        FieldKind::Money { currency } => Some(currency),
-        FieldKind::Decimal { .. } => None,
-        _ => return,
-    };
-    let mut relations = Vec::new();
-    rows_currencies(reg, model, formula, &mut relations, paths);
-    if let Some(own) = own.filter(|own| !relations.is_empty() && !paths.contains(own)) {
-        paths.push(own.clone());
+    let compared = crate::money::compared(reg, model, field, formula);
+    for (relation, currency) in &compared.rows {
+        let path = format!("{relation}.{currency}");
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
     }
-}
-
-/// The rows' part of [`mix_paths`]: `relations` holds the path of each relation whose money was read.
-fn rows_currencies<'f>(
-    reg: &Registry,
-    model: &Model,
-    f: &'f Formula,
-    relations: &mut Vec<&'f str>,
-    paths: &mut Vec<String>,
-) {
-    match f {
-        Formula::Field(_) | Formula::Value(_) => {}
-        Formula::Op(o) => {
-            for arg in &o.args {
-                rows_currencies(reg, model, arg, relations, paths);
-            }
-        }
-        Formula::Sum(s) => {
-            let currency = resolve(reg, model, &s.path)
-                .and_then(|relation| reg.get(relation.target?))
-                .and_then(|rows| money_read(rows, &s.of));
-            let Some(currency) = currency.filter(|_| !relations.contains(&s.path.as_str())) else {
-                return;
-            };
-            relations.push(&s.path);
-            let path = format!("{}.{currency}", s.path);
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
+    if let Some(own) = compared.own
+        && !compared.rows.is_empty()
+        && !paths.iter().any(|p| p == own)
+    {
+        paths.push(own.to_owned());
     }
 }

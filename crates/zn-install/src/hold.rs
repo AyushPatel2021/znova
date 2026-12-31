@@ -20,7 +20,7 @@ use zn_sql::query::{
 };
 use zn_sql::{Db, End, Item, Tx, Wave};
 
-use crate::error::InstallError;
+use crate::error::{InstallError, RefusedBy};
 use crate::schema::{HoldNames, ReleaseNames};
 
 /// A held tenant: the code and text of the install error that holds it.
@@ -123,7 +123,10 @@ fn unknown_row() -> InstallError {
     InstallError::Record("a zn_tenant_hold row this crate did not write".into())
 }
 
-/// Holds `tenant` for `error`, replacing an earlier hold.
+/// Holds `tenant` for `error`, replacing an earlier hold. For a total over two currencies the
+/// tenant's recompute progress goes in the same transaction: the passes that ended before it may
+/// have kept older totals over the same rows, and once those are corrected the next run must read
+/// them again ([`crate::record::clear_recomputes`]).
 ///
 /// # Errors
 /// `ZN-M080` for a database error.
@@ -175,6 +178,9 @@ pub(crate) async fn hold(
         })
         .await
         .map_err(InstallError::db(&step))?;
+    }
+    if matches!(error, InstallError::ComputeRefused(r) if matches!(r.error, RefusedBy::Mixed(_))) {
+        crate::record::clear_recomputes(&tx).await?;
     }
     tx.commit().await.map_err(InstallError::db(&step))?;
     Ok(Hold {

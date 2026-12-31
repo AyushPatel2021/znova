@@ -529,7 +529,7 @@ impl<'a> Effects<'a> {
                 let mut pages = Pager::new(&ids, self.page);
                 while let Some(page) = pages.next() {
                     let live = self.existing(model, page).await?;
-                    match self.recompute(model, group, &live).await {
+                    match self.recompute_kept(model, group, &live).await {
                         Ok((changed, refits)) => {
                             pages.done();
                             let columns: Vec<&Ident> = group
@@ -545,7 +545,6 @@ impl<'a> Effects<'a> {
                             let fields = group.fields.iter().cloned().collect();
                             self.note(m, &changed, &Change::Fields(fields)).await?;
                         }
-                        Err(fault) if self.met_mixed(&mut pages, model, group, &live, &fault) => {}
                         Err(fault) => self.halve(&mut pages, live.len(), fault)?,
                     }
                 }
@@ -575,15 +574,17 @@ impl<'a> Effects<'a> {
 
     /// Recomputes `group` for `ids` and writes the values that changed; returns those rows and,
     /// for a currency column the group writes, what the settle hands [`Refits`] ([`refit_rows`]).
-    /// A fault names whether it came before the page's `UPDATE` or after it ([`PageFault`]).
+    /// A fault names whether it came before the page's `UPDATE` or after it ([`PageFault`]). On an
+    /// install `mixes` takes the records whose rows mix currencies ([`mixed::found`]).
     async fn recompute(
         &self,
         model: &Model,
         group: &Group,
         ids: &[i64],
+        mixes: &mut Vec<i64>,
     ) -> Result<(Vec<i64>, Vec<Refit>), PageFault> {
         let (columns, rows, current) = self
-            .computed(model, group, ids)
+            .computed(model, group, ids, mixes)
             .await
             .map_err(PageFault::Unwritten)?;
         if rows.is_empty() {
@@ -595,18 +596,24 @@ impl<'a> Effects<'a> {
     }
 
     /// The values `group` computes for `ids` that differ from the stored ones: the group's
-    /// columns, those rows with their new values, and the stored values. Writes nothing.
+    /// columns, those rows with their new values, and the stored values. Writes nothing. `mixes` as
+    /// in [`Effects::recompute`].
     async fn computed(
         &self,
         model: &Model,
         group: &Group,
         ids: &[i64],
+        mixes: &mut Vec<i64>,
     ) -> Result<Computed, LogicFault> {
         if ids.is_empty() {
             return Ok((Vec::new(), Vec::new(), HashMap::new()));
         }
         let tree = Tree::of(group.depends.iter().map(String::as_str));
         let batch = self.loader().load(model, ids, &tree, false).await?;
+        // Read here because the call takes the batch; only an install asks, so no request pays it.
+        if self.mixed.is_some() {
+            *mixes = mixed::found(self.registry, model, group, ids, &batch);
+        }
         let call = Call::new(
             &group.function,
             batch,
@@ -1246,14 +1253,11 @@ type Computed = (
 );
 
 /// The pages of one group's due ids (sorted): `size` ids at a time, smaller once a page is halved,
-/// and kept that small for the rest of the group, but for a halving that looks for one row
-/// ([`Pager::search`]).
+/// and kept that small for the rest of the group.
 struct Pager<'i> {
     ids: &'i [i64],
     start: usize,
     size: usize,
-    /// The size a search started from, which the pages after it double back to.
-    regrow: Option<usize>,
 }
 
 impl<'i> Pager<'i> {
@@ -1262,7 +1266,6 @@ impl<'i> Pager<'i> {
             ids,
             start: 0,
             size: usize::try_from(size.max(1)).unwrap_or(usize::MAX),
-            regrow: None,
         }
     }
 
@@ -1277,10 +1280,6 @@ impl<'i> Pager<'i> {
     fn done(&mut self) {
         let ran = self.size.min(self.ids.len().saturating_sub(self.start));
         self.start += ran;
-        if let Some(back) = self.regrow {
-            self.size = self.size.saturating_mul(2).min(back);
-            self.regrow = (self.size < back).then_some(back);
-        }
     }
 
     /// Halves the pages after a page whose `live` ids (those that still exist) failed: `false`
@@ -1291,20 +1290,7 @@ impl<'i> Pager<'i> {
         }
         let ran = self.size.min(self.ids.len().saturating_sub(self.start));
         self.size = (ran / 2).max(1);
-        self.regrow = None;
         true
-    }
-
-    /// [`Pager::halve`] to find the one row a page of `live` failed on: each page that runs after it
-    /// doubles the size again, so rows far apart cost a few smaller pages each and the rest of the
-    /// group none.
-    fn search(&mut self, live: usize) -> bool {
-        let back = self.regrow.unwrap_or(self.size);
-        let halved = self.halve(live);
-        if halved {
-            self.regrow = Some(back);
-        }
-        halved
     }
 }
 
@@ -1847,21 +1833,21 @@ fn refit_rows(
 // ── A total whose rows mix currencies, on the install | docs/decisions.md 7.20 part 5, #996 ──
 
 impl<'a> Effects<'a> {
-    /// The write is an install's: a stored total whose rows mix currencies (`ZN-H871`) is found down
-    /// to its record, and keeps its value when the tenant `had` it before and this write did not
-    /// create the record ([`Effects::kept_totals`]); any other one ends the settle
-    /// ([`Effects::stopped_at`]).
-    pub fn keep_mixed(&mut self, had: &'a mixed::Had) {
+    /// The write is an install's: a stored total whose rows mix currencies (`ZN-H871`) keeps its value
+    /// when the tenant `had` it before and this write did not create the record
+    /// ([`Effects::kept_totals`], which starts from `kept`, what the writes before this one left);
+    /// any other one ends the settle ([`Effects::stopped_at`]).
+    pub fn keep_mixed(&mut self, had: &'a mixed::Had, kept: mixed::Kept) {
         self.mixed = Some(mixed::Install {
             had,
             created: BTreeSet::new(),
-            kept: mixed::KeptTotals::default(),
+            kept,
             stopped: None,
         });
     }
 
     /// The totals this write left as stored so far, taken.
-    pub fn kept_totals(&mut self) -> mixed::KeptTotals {
+    pub fn kept_totals(&mut self) -> mixed::Kept {
         self.mixed
             .as_mut()
             .map_or_default(|m| std::mem::take(&mut m.kept))
@@ -1874,41 +1860,57 @@ impl<'a> Effects<'a> {
         Some((model, *id))
     }
 
-    /// After a page of `live` rows failed with `fault`: whether that is a mixed total an install
-    /// settles by itself, by a smaller page or by keeping the one record's stored value. The page
-    /// wrote nothing: the check runs before its `UPDATE`.
-    fn met_mixed(
+    /// [`Effects::recompute`] of a page of `live` rows; on an install, a page refused for a total whose
+    /// rows mix currencies keeps those records as stored and computes the others together, in the
+    /// same transaction. The refused try wrote nothing: the check runs before the page's `UPDATE`.
+    async fn recompute_kept(
         &mut self,
-        pages: &mut Pager<'_>,
         model: &Model,
         group: &Group,
         live: &[i64],
-        fault: &PageFault,
-    ) -> bool {
+    ) -> Result<(Vec<i64>, Vec<Refit>), PageFault> {
+        let mut mixes = Vec::new();
+        let done = self.recompute(model, group, live, &mut mixes).await;
         let Some(install) = &mut self.mixed else {
-            return false;
+            return done;
         };
+        match done {
+            Ok(done) => {
+                install.kept.computed(model, group, live);
+                Ok(done)
+            }
+            Err(fault) if install.keeps(model, group, &fault, &mixes) => {
+                let rest = mixed::without(live, &mixes);
+                let done = self.recompute(model, group, &rest, &mut mixes).await?;
+                if let Some(install) = &mut self.mixed {
+                    install.kept.computed(model, group, &rest);
+                }
+                Ok(done)
+            }
+            Err(fault) => Err(fault),
+        }
+    }
+}
+
+impl mixed::Install<'_> {
+    /// Whether a page that failed with `fault` keeps the records `mixes`, found in its batch, as they
+    /// are stored: the fault is a formula's mix check, the tenant had the total, and this write
+    /// created none of them. The first one that has nothing to keep ends the settle.
+    fn keeps(&mut self, model: &Model, group: &Group, fault: &PageFault, mixes: &[i64]) -> bool {
         let PageFault::Unwritten(LogicFault::Logic { error, .. }) = fault else {
             return false;
         };
-        if !mixed::refused(model, group, error) {
+        if mixes.is_empty() || !mixed::refused(model, group, error) {
             return false;
         }
-        if pages.search(live.len()) {
-            self.runtime.halved(self.halving);
-            self.halvings += 1;
-            return true;
-        }
-        let Some(&id) = live.first() else {
+        let had = self.had.holds(model, group);
+        let new = |id: &&i64| !had || self.created.contains(&(model.handle(), **id));
+        if let Some(&id) = mixes.iter().find(new) {
+            self.stopped = Some((model.id.clone(), id));
             return false;
-        };
-        if install.had.holds(model, group) && !install.created.contains(&(model.handle(), id)) {
-            install.kept.add(model, group, id);
-            pages.done();
-            return true;
         }
-        install.stopped = Some((model.id.clone(), id));
-        false
+        self.kept.add(model, group, mixes);
+        true
     }
 }
 
@@ -2283,32 +2285,6 @@ mod tests {
         // Nothing due, and a size of 0 read as 1.
         assert_eq!(Pager::new(&[], 10).next(), None);
         assert_eq!(Pager::new(&ids, 0).next(), Some(&ids[..1]));
-    }
-
-    /// A search for one row goes down to it, and the pages after it grow back to where it started.
-    #[test]
-    fn a_search_finds_one_row_and_the_pages_after_it_grow_back() {
-        let ids: Vec<i64> = (1..=40).collect();
-        let mut pages = Pager::new(&ids, 16);
-        // The rows a page would be refused for: found by halving, passed over one by one.
-        let (mut found, mut tries) = (Vec::new(), Vec::new());
-        while let Some(page) = pages.next() {
-            tries.push(page.len());
-            if !page.iter().any(|id| [6, 7, 30].contains(id)) {
-                pages.done();
-            } else if !pages.search(page.len()) {
-                found.extend_from_slice(page);
-                pages.done();
-            }
-        }
-        assert_eq!(found, [6, 7, 30]);
-        assert_eq!(pages.start, ids.len(), "every row ran");
-        assert!(tries.len() < ids.len(), "{tries:?}");
-        // A halving for size ends a search: the pages stay small.
-        let mut pages = Pager::new(&ids, 16);
-        assert!(pages.search(16) && pages.halve(8));
-        pages.done();
-        assert_eq!(pages.size, 4);
     }
 
     /// Faults of size halve; the deadline only while the request's or job's own is ahead; nothing

@@ -552,6 +552,13 @@ fn kept(outcome: &zn_install::Outcome, tenant: TenantId) -> Result<(u64, Vec<i64
     }
 }
 
+/// `tenant`'s recompute pages, and their tries that were rolled back (halved or a busy lock).
+fn tries(outcome: &zn_install::Outcome, tenant: TenantId) -> Result<(u64, u64, u64)> {
+    let report = outcome.tenants.iter().find(|t| t.tenant == tenant);
+    let p = report.ok_or("the tenant did not move")?.paging;
+    Ok((p.pages, p.halvings, p.lock_retries))
+}
+
 #[tokio::test]
 async fn a_new_mixed_total_holds_its_tenant_by_its_record_and_the_others_upgrade() -> Result {
     let (t, executor) = database().await?;
@@ -636,10 +643,9 @@ async fn a_mixed_total_the_tenant_had_keeps_its_value_and_holds_nobody() -> Resu
         };
         assert_eq!(total, want, "bill {i}");
     }
-    // Finding them costs fewer pages than one per bill, and a second run does nothing.
-    let moved = outcome.tenants.iter().find(|t| t.tenant == T1);
-    let p = moved.ok_or("the tenant did not move")?.paging;
-    assert!(p.pages < 40, "{p:?}");
+    // They cost no page more: forty bills are three pages of sixteen, none of them tried again. A
+    // second run does nothing.
+    assert_eq!(tries(&outcome, T1)?, (3, 0, 0));
     let outcome = executor.run(&next, &[T1, T2], &options).await?;
     assert_eq!((outcome.skipped, outcome.tenants.len()), (2, 0));
     Ok(())
@@ -698,5 +704,194 @@ async fn shipped_data_that_reaches_a_new_mixed_total_holds_naming_its_record() -
         column(t.db(), T1, &charges, "amount").await?,
         ["100.00", "100.00"]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tenant_whose_every_total_mixes_costs_no_transaction_more() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let first = bill_path(&path, "1.0.0", None, None)?;
+    let outcome = executor.run(&first, &[T1, T2], &Options::default()).await?;
+    let bills = table(&outcome, "till:bill")?;
+    let (n, every) = (64, (0..64).collect::<Vec<_>>());
+    let (all, _) = billed(t.db(), T1, &outcome, n, &every).await?;
+    billed(t.db(), T2, &outcome, n, &[]).await?;
+    let old = bill_path(&path, "1.1.0", Some(&unchecked()), None)?;
+    executor.run(&old, &[T1, T2], &Options::default()).await?;
+    let next = bill_path(&path, "1.2.0", Some(TOTAL), None)?;
+    let options = Options {
+        page_rows: zn_install::PageRows::new(16)?,
+        ..Options::default()
+    };
+    let outcome = executor.run(&next, &[T1, T2], &options).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    // Four pages of sixteen, whether every bill mixes or none does, and no try rolled back.
+    assert_eq!(tries(&outcome, T1)?, (4, 0, 0));
+    assert_eq!(tries(&outcome, T2)?, (4, 0, 0));
+    assert_eq!(kept(&outcome, T1)?, (64, all[..10].to_vec()));
+    assert_eq!(column(t.db(), T1, &bills, "total").await?, ["201.00"; 64]);
+    assert_eq!(column(t.db(), T2, &bills, "total").await?, ["200.00"; 64]);
+    Ok(())
+}
+
+/// [`bill_path`] with a second stored total over the same charges, `billed`, that checks them too.
+fn two_totals(path: &common::ModulePath, version: &str) -> Result<Vec<Module>> {
+    let both = format!("{TOTAL}{}", TOTAL.replace("total", "billed"));
+    bill_path(path, version, Some(&both), None)?;
+    let file = path.path().join("till/dist/manifest.json");
+    let mut module: Json = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+    module["logic"]["exports"] = json!(["billedOf", "totalOf"]);
+    let fields = module["models"][2]["fields"]
+        .as_array_mut()
+        .ok_or("no fields")?;
+    let mut second = fields.last().cloned().ok_or("no total")?;
+    second["name"] = json!("billed");
+    second["stable_id"] = json!(4);
+    second["compute"]["function"] = json!("billedOf");
+    fields.push(second);
+    std::fs::write(&file, serde_json::to_string_pretty(&module)?)?;
+    path.load()
+}
+
+#[tokio::test]
+async fn a_hold_for_a_new_total_reads_the_older_one_again_once_the_rows_are_fixed() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let first = bill_path(&path, "1.0.0", None, None)?;
+    let outcome = executor.run(&first, &[T1], &Options::default()).await?;
+    let (bills, charges) = (
+        table(&outcome, "till:bill")?,
+        table(&outcome, "till:charge")?,
+    );
+    let euro = ids(t.db(), T1, &table(&outcome, "till:currency")?).await?[0];
+    let (all, second) = billed(t.db(), T1, &outcome, 6, &[2]).await?;
+    let old = bill_path(&path, "1.1.0", Some(&unchecked()), None)?;
+    executor.run(&old, &[T1], &Options::default()).await?;
+    // The older total passes with its mixed value kept, then the new one holds the tenant.
+    let next = two_totals(&path, "1.2.0")?;
+    let outcome = executor.run(&next, &[T1], &Options::default()).await?;
+    let [held] = outcome.held.as_slice() else {
+        return Err(format!("expected one hold, got {:?}", outcome.held).into());
+    };
+    let row = format!("till:bill row {}: ", all[2]);
+    assert!(held.message.contains(&row), "{}", held.message);
+    let totals = column(t.db(), T1, &bills, "total").await?;
+    assert_eq!(
+        (totals[1].as_str(), totals[2].as_str()),
+        ("200.00", "201.00"),
+        "the older total's pass ended"
+    );
+    // The rows are fixed: the next run computes both, and nothing stays in two currencies unsaid.
+    recur(t.db(), T1, &charges, &[second[2]], euro).await?;
+    let outcome = executor.run(&next, &[T1], &Options::default()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    assert!(outcome.tenants[0].mixed.is_empty(), "{:?}", outcome.tenants);
+    for total in ["total", "billed"] {
+        let values = column(t.db(), T1, &bills, total).await?;
+        assert_eq!(values, ["200.00"; 6], "{total}");
+    }
+    Ok(())
+}
+
+/// [`till`] with bills named `model`, and module `fees` at `version`, whose extension of them stores
+/// their `total` with the bundle `total`.
+fn extended(
+    path: &common::ModulePath,
+    version: &str,
+    model: &str,
+    total: Option<&str>,
+) -> Result<Vec<Module>> {
+    bill_path(path, version, total, None)?;
+    let file = path.path().join("till/dist/manifest.json");
+    let text = std::fs::read_to_string(&file)?.replace("till:bill", model);
+    let mut till: Json = serde_json::from_str(&text)?;
+    let logic = till.as_object_mut().and_then(|m| m.remove("logic"));
+    let mut fees = json!({"format": 1,
+        "module": {"name": "fees", "version": version, "framework": "^0.1", "label": "Fees",
+                   "summary": "Totals of bills", "depends": ["till"]}});
+    if let Some(logic) = logic {
+        let fields = till["models"][2]["fields"]
+            .as_array_mut()
+            .ok_or("no fields")?;
+        let mut field = fields.pop().ok_or("no total")?;
+        field["stable_id"] = json!(1);
+        fees["logic"] = logic;
+        fees["extensions"] = json!([{"target": model, "fields": [field]}]);
+    }
+    path.write(&till, None, Some(&empty_lock()))?;
+    path.write(&fees, total, Some(&empty_lock()))?;
+    path.load()
+}
+
+#[tokio::test]
+async fn an_extension_s_mixed_total_is_kept_when_its_model_is_renamed() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let first = extended(&path, "1.0.0", "till:bill", None)?;
+    let outcome = executor.run(&first, &[T1], &Options::default()).await?;
+    let (all, _) = billed(t.db(), T1, &outcome, 4, &[1]).await?;
+    let old = extended(&path, "1.1.0", "till:bill", Some(&unchecked()))?;
+    executor.run(&old, &[T1], &Options::default()).await?;
+    // One release renames the bills and checks their total: the tenant had it under the old name.
+    let next = extended(&path, "1.2.0", "till:invoice", Some(TOTAL))?;
+    let outcome = executor.run(&next, &[T1], &Options::default()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    let report = outcome.tenants.first().ok_or("the tenant did not move")?;
+    let kept: Vec<_> = report.mixed.iter().collect();
+    let [("till:invoice", "total", records)] = kept.as_slice() else {
+        return Err(format!("{kept:?}").into());
+    };
+    assert_eq!((records.count, records.first.as_slice()), (1, &all[1..2]));
+    let invoices = table(&outcome, "till:invoice")?;
+    assert_eq!(
+        column(t.db(), T1, &invoices, "total").await?,
+        ["200.00", "201.00", "200.00", "200.00"]
+    );
+    Ok(())
+}
+
+/// [`bill_path`] shipping `b1`, and module `more`, whose own data ships bill `b2` in euro with charge
+/// `d1` of `amount` and `d2` of 100: the data of two modules reaches the same total field.
+fn two_shipping(path: &common::ModulePath, version: &str, amount: &str) -> Result<Vec<Module>> {
+    bill_path(path, version, Some(TOTAL), Some(amount))?;
+    let more = json!({"format": 1,
+        "module": {"name": "more", "version": version, "framework": "^0.1", "label": "More",
+                   "summary": "More bills", "depends": ["till"]}});
+    let dir = path.write(&more, None, Some(&empty_lock()))?;
+    let (euro, bill) = (json!({"$key": "till.eur"}), json!({"$key": "more.b2"}));
+    write(
+        &dir,
+        "bill",
+        &json!([{"key": "b2", "values": {"currency": euro}}]),
+    )?;
+    write(
+        &dir,
+        "charge",
+        &json!([
+            {"key": "d1", "values": {"currency": euro, "amount": amount, "bill": bill}},
+            {"key": "d2", "values": {"currency": euro, "amount": "100", "bill": bill}}]),
+    )?;
+    path.load()
+}
+
+#[tokio::test]
+async fn the_data_of_two_modules_reaching_one_total_counts_every_record() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let first = two_shipping(&path, "1.0.0", "100")?;
+    let outcome = executor.run(&first, &[T1], &Options::default()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    let charges = table(&outcome, "till:charge")?;
+    let dollar = ids(t.db(), T1, &table(&outcome, "till:currency")?).await?[1];
+    let all = ids(t.db(), T1, &charges).await?;
+    recur(t.db(), T1, &charges, &[all[1], all[3]], dollar).await?;
+    let next = two_shipping(&path, "1.0.1", "150")?;
+    let outcome = executor.run(&next, &[T1], &Options::default()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    let bills = table(&outcome, "till:bill")?;
+    // One bill each, met by the load of one module only.
+    assert_eq!(kept(&outcome, T1)?, (2, ids(t.db(), T1, &bills).await?));
+    assert_eq!(column(t.db(), T1, &bills, "total").await?, ["200.00"; 2]);
     Ok(())
 }

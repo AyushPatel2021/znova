@@ -195,6 +195,22 @@ struct Page {
     current: Vec<Vec<Option<Value>>>,
 }
 
+impl Page {
+    /// Takes the records `mixed` out, which are in the page's order.
+    fn leave_out(&mut self, mixed: &[i64]) {
+        let mut left = mixed.iter().peekable();
+        let (ids, current) = (
+            std::mem::take(&mut self.ids),
+            std::mem::take(&mut self.current),
+        );
+        (self.ids, self.current) = ids
+            .into_iter()
+            .zip(current)
+            .filter(|(id, _)| left.next_if_eq(&id).is_none())
+            .unzip();
+    }
+}
+
 fn ident(s: &str) -> Result<Ident, InstallError> {
     Ident::new(s).map_err(|e| InstallError::Record(e.to_string()))
 }
@@ -303,8 +319,7 @@ pub struct Paging {
     pub lock_retries: u64,
     /// Page tries whose compute call ran past the logic deadline or out of its memory limit and
     /// were tried again at half the rows (at most `log2` of the page rows per compute group,
-    /// docs/decisions.md section 5 "Recompute pages"), and those that met a total whose rows mix
-    /// currencies, halved to find its record (at most `log2` of the page rows per record).
+    /// docs/decisions.md section 5 "Recompute pages").
     pub halvings: u64,
     /// Pages of one row past the logic deadline or memory limit on their first try, never halved,
     /// that were given
@@ -383,8 +398,12 @@ async fn pass(
     }
     let tree = load::Tree::of(group.depends.iter().map(String::as_str));
     let step = format!(
-        "recompute:{}:{}:{}:{}",
-        job.target_sha256, model.id, group.module, group.function
+        "{}{}:{}:{}:{}",
+        record::RECOMPUTE,
+        job.target_sha256,
+        model.id,
+        group.module,
+        group.function
     );
     let begin = InstallError::db("opening a transaction");
     let tx = job.db.begin(job.tenant).await.map_err(begin)?;
@@ -429,20 +448,14 @@ async fn pass(
         })
         .await;
         match tried {
-            Ok(Ended::Page(page)) => {
+            Ok(Some(page)) => {
                 written += page.written;
                 cursor = page.last;
                 here = Tried::default();
-                if let Some(id) = page.kept {
-                    kept.add(model, group, id);
-                }
+                kept.add(model, group, &page.kept);
                 committed(job, &step, &page, &mut pacer, paging);
             }
-            Ok(Ended::Mixed { read }) => {
-                pacer.search(read);
-                paging.halvings += 1;
-            }
-            Ok(Ended::Past) => return Ok(written),
+            Ok(None) => return Ok(written),
             Err(InstallError::PageLimit(page)) => {
                 limited(job, &step, page, &mut pacer, &mut here, paging)?;
             }
@@ -579,31 +592,21 @@ struct Paged {
     compute: Duration,
     rows: u32,
     held: Duration,
-    /// Its one record, when its total mixes currencies and kept the stored value.
-    kept: Option<i64>,
+    /// Its records whose total mixes currencies and kept the stored value.
+    kept: Vec<i64>,
 }
 
-/// How a page try ended without an error.
-enum Ended {
-    /// It committed.
-    Page(Paged),
-    /// A total of its `read` rows, more than one, mixes currencies: rolled back, to be tried again
-    /// at half the rows until one row is left.
-    Mixed { read: u32 },
-    /// No row is left after the cursor.
-    Past,
-}
-
-/// Recomputes the page after `cursor` in one transaction, advancing the step's cursor with it. A
-/// page of one record whose total mixes currencies (`ZN-H871`) commits with its value as stored when
-/// the tenant had the total before ([`Job::had`]), else it holds the tenant.
+/// Recomputes the page after `cursor` in one transaction, advancing the step's cursor with it;
+/// returns what the page did, or `None` past the last row. The records whose total mixes currencies
+/// keep their stored value when the tenant had the total before ([`Job::had`]), and the others are
+/// written with the page; a new total holds the tenant ([`compute_page`]).
 async fn one_page(
     job: &Job<'_>,
     p: &Pass<'_>,
     meter: &Meter<'_>,
     cursor: i64,
     rows: NonZeroU32,
-) -> Result<Ended, InstallError> {
+) -> Result<Option<Paged>, InstallError> {
     let model = p.model;
     let started = Instant::now();
     // The page lock wait and the statement bound ride in the BEGIN text: no statement more. A page
@@ -625,50 +628,24 @@ async fn one_page(
         tx.rollback()
             .await
             .map_err(InstallError::db("ending a read"))?;
-        return Ok(Ended::Past);
+        return Ok(None);
     };
     let read = u32::try_from(page.ids.len()).unwrap_or(rows.get());
-    let loader = load::Loader {
-        tx: &tx,
-        registry: job.registry,
-        visible: &load::Trusted,
-        input_bytes: job.runtime.input_bytes(),
-        hidden: false,
-    };
-    let batch = match loader.load(model, &page.ids, p.tree, false).await {
-        Ok(batch) => batch,
+    let Computed {
+        page,
+        to_write,
+        kept,
+        took: compute_took,
+    } = match compute_page(job, p, meter, &tx, page, rows).await {
+        Ok(computed) => computed,
         Err(e) => {
+            // Ended here rather than dropped, so the connection stays open for the next try.
             if let Err(rolled) = tx.rollback().await {
-                tracing::warn!(error = %rolled, "ending a page whose batch failed");
+                tracing::warn!(error = %rolled, "ending a page whose compute failed");
             }
-            return Err(over_input(e, p.group, model, &page, rows));
+            return Err(e);
         }
     };
-    let computing = Instant::now();
-    let computed = match meter.refused(p.group) {
-        Some(refused) => Err(refused),
-        None => compute(job, p.group, p.specs, batch).await,
-    };
-    let (to_write, kept) = match computed {
-        Ok(result) => (changed(model, p.fields, p.specs, &result, &page)?, None),
-        Err(e) => {
-            let mixes = matches!(&e, InstallError::Logic { error, .. }
-                if mixed::refused(model, p.group, error));
-            if mixes && read == 1 && job.had.holds(model, p.group) {
-                (Vec::new(), Some(last))
-            } else {
-                // Ended here rather than dropped, so the connection stays open for the next try.
-                if let Err(rolled) = tx.rollback().await {
-                    tracing::warn!(error = %rolled, "ending a page whose compute failed");
-                }
-                if mixes && read > 1 {
-                    return Ok(Ended::Mixed { read });
-                }
-                return Err(past_limit(e, p.group, model, &page, rows));
-            }
-        }
-    };
-    let compute_took = computing.elapsed();
     let written = to_write.len() as u64;
     if let Some(checked) = write_changed(job, p, &tx, &page, to_write).await? {
         // The page's read locked its rows, so none went meanwhile: a row the write left out points
@@ -689,7 +666,7 @@ async fn one_page(
         model.id
     )))?;
     let held = meter.held(locking);
-    Ok(Ended::Page(Paged {
+    Ok(Some(Paged {
         last,
         written,
         took: started.elapsed(),
@@ -700,10 +677,97 @@ async fn one_page(
     }))
 }
 
+/// A page's computed values: the page without the records it keeps as stored, the rows to write,
+/// those records and how long the compute calls took.
+struct Computed {
+    page: Page,
+    to_write: Vec<Changed>,
+    kept: Vec<i64>,
+    took: Duration,
+}
+
+/// Loads `page`'s batch and calls the group on it. When the call refuses a total whose rows mix
+/// currencies (`ZN-H871`), the records that mix were found in that same batch ([`mixed::found`]): a
+/// total the tenant had keeps its stored value for them, and the others are loaded and computed once
+/// more, together, in the same transaction (one batch and one call more for a page that mixes,
+/// however many of its records do); a new total has nothing to keep and is the hold's error, naming
+/// the first of them.
+async fn compute_page(
+    job: &Job<'_>,
+    p: &Pass<'_>,
+    meter: &Meter<'_>,
+    tx: &zn_sql::Tx,
+    mut page: Page,
+    rows: NonZeroU32,
+) -> Result<Computed, InstallError> {
+    let (model, group) = (p.model, p.group);
+    let loader = load::Loader {
+        tx,
+        registry: job.registry,
+        visible: &load::Trusted,
+        input_bytes: job.runtime.input_bytes(),
+        hidden: false,
+    };
+    let mut kept: Vec<i64> = Vec::new();
+    let mut took = Duration::ZERO;
+    let to_write = loop {
+        if page.ids.is_empty() {
+            break Vec::new();
+        }
+        let batch = loader
+            .load(model, &page.ids, p.tree, false)
+            .await
+            .map_err(|e| over_input(e, group, model, &page, rows))?;
+        let mixes = mixed::found(job.registry, model, group, &page.ids, &batch);
+        let computing = Instant::now();
+        let computed = match meter.refused(group) {
+            Some(refused) => Err(refused),
+            None => compute(job, group, p.specs, batch).await,
+        };
+        took += computing.elapsed();
+        match computed {
+            Ok(result) => break changed(model, p.fields, p.specs, &result, &page)?,
+            // Once: the records left hold none that mixes.
+            Err(InstallError::Logic { error, .. })
+                if kept.is_empty() && !mixes.is_empty() && mixed::refused(model, group, &error) =>
+            {
+                if !job.had.holds(model, group) {
+                    let first = mixes.first().map(|&id| (id, id));
+                    return Err(two_currencies(model, first, error));
+                }
+                page.leave_out(&mixes);
+                kept = mixes;
+            }
+            Err(e) => return Err(past_limit(e, group, model, &page, rows)),
+        }
+    };
+    Ok(Computed {
+        page,
+        to_write,
+        kept,
+        took,
+    })
+}
+
+/// `ZN-M160` for a new total of `model` whose rows mix currencies, in the records `rows` (first and
+/// last).
+fn two_currencies(
+    model: &Model,
+    rows: Option<(i64, i64)>,
+    error: zn_runtime::LogicError,
+) -> InstallError {
+    InstallError::ComputeRefused(Box::new(Refused {
+        model: model.id.clone(),
+        rows,
+        error: RefusedBy::Mixed(error),
+    }))
+}
+
 /// `e`, the error of a page's compute call, as `ZN-M130` when the call ran past the logic deadline
 /// (`logic.timeout`) or out of its memory limit (`logic.memory`), naming the page's rows; as
-/// `ZN-M160` when a formula's total mixes currencies (`ZN-H871`, [`mixed::refused`]), which holds the
-/// tenant: its own rows need a person, and no other tenant waits for that; any other error
+/// `ZN-M160` when a formula's total mixes currencies (`ZN-H871`, [`mixed::refused`]) in a record its
+/// batch does not show ([`compute_page`] finds the others), naming the page's rows: that holds the
+/// tenant, whose own rows need a person, and no other tenant waits for that; any other error
 /// unchanged. The first two discard the runtime, and both usually mean the batch is too big for the
 /// function, so both halve the page alike.
 fn past_limit(
@@ -734,11 +798,8 @@ fn past_limit(
             }))
         }
         InstallError::Logic { error, .. } if mixed::refused(model, group, &error) => {
-            InstallError::ComputeRefused(Box::new(Refused {
-                model: model.id.clone(),
-                rows: page.ids.first().copied().zip(page.ids.last().copied()),
-                error: RefusedBy::Mixed(error),
-            }))
+            let rows = page.ids.first().copied().zip(page.ids.last().copied());
+            two_currencies(model, rows, error)
         }
         other => other,
     }
@@ -803,15 +864,12 @@ struct Pacer {
     rows: NonZeroU32,
     /// Committed pages in a row held within half the budget since the rows last changed.
     calm: u32,
-    /// The rows a search for one record started from ([`Pacer::search`]), which the pages after it
-    /// double back to.
-    regrow: Option<NonZeroU32>,
 }
 
 /// What a committed page did to the rows of the pages after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pace {
-    /// The rows stay, or grow back after a search ([`Pacer::search`]).
+    /// The rows stay.
     Within,
     /// It held its rows past the budget: the next pages ask for these rows.
     Halve(NonZeroU32),
@@ -827,7 +885,6 @@ impl Pacer {
             ceiling: rows,
             rows,
             calm: 0,
-            regrow: None,
         }
     }
 
@@ -841,17 +898,11 @@ impl Pacer {
     fn committed(&mut self, held: Duration, budget: Duration, read: u32) -> Pace {
         if held > budget {
             self.calm = 0;
-            self.regrow = None;
             let rows = NonZeroU32::new(read).map_or(self.rows, |r| r.min(self.rows));
             return halve(rows).map_or(Pace::Smallest, |half| {
                 self.rows = half;
                 Pace::Halve(half)
             });
-        }
-        if let Some(back) = self.regrow {
-            self.rows = self.doubled().min(back);
-            self.regrow = (self.rows < back).then_some(back);
-            return Pace::Within;
         }
         if held > budget / 2 {
             self.calm = 0;
@@ -862,26 +913,11 @@ impl Pacer {
             return Pace::Within;
         }
         self.calm = 0;
-        self.rows = self.doubled();
-        Pace::Grow(self.rows)
-    }
-
-    /// Twice the rows, up to the ceiling.
-    fn doubled(&self) -> NonZeroU32 {
-        self.rows
+        self.rows = self
+            .rows
             .saturating_mul(NonZeroU32::MIN.saturating_add(1))
-            .min(self.ceiling)
-    }
-
-    /// After a page of `read` rows, more than one, that holds a record to be found: half the rows it
-    /// held. The size says nothing about the page's cost, so the ceiling stays and each page that
-    /// commits doubles the rows until they are back: records far apart cost at most two pages per
-    /// doubling each, records side by side one or two pages.
-    fn search(&mut self, read: u32) {
-        let held = NonZeroU32::new(read).map_or(self.rows, |r| r.min(self.rows));
-        self.regrow = Some(self.regrow.unwrap_or(self.rows));
-        self.rows = halve(held).unwrap_or(NonZeroU32::MIN);
-        self.calm = 0;
+            .min(self.ceiling);
+        Pace::Grow(self.rows)
     }
 
     /// After a compute call past a logic limit, halved to `half` ([`next_try`]): the ceiling for
@@ -890,7 +926,6 @@ impl Pacer {
         self.ceiling = half;
         self.rows = half;
         self.calm = 0;
-        self.regrow = None;
     }
 
     /// After a statement cancelled by the page's statement bound: half the rows, or `None` at one
@@ -899,7 +934,6 @@ impl Pacer {
         let half = halve(self.rows)?;
         self.rows = half;
         self.calm = 0;
-        self.regrow = None;
         Some(half)
     }
 }
@@ -1357,13 +1391,17 @@ pub(crate) fn had_before(
         let Some(old) = before.get(&manifest.module.name).map(|b| &b.manifest) else {
             continue;
         };
-        // An own model by its stable id, since a release may rename it; an extension by its target.
+        // An own model by its stable id and an extension by the id its target has now, since a
+        // release may rename both.
         let models = manifest.models.iter().filter_map(|m| {
             let was = old.models.iter().find(|o| o.stable_id == m.stable_id)?;
             Some((&m.id, &m.fields, &was.fields))
         });
         let extensions = manifest.extensions.iter().filter_map(|e| {
-            let was = old.extensions.iter().find(|o| o.target == e.target)?;
+            let was = old.extensions.iter().find(|o| {
+                let installed = before.values().map(|b| &b.manifest);
+                zn_schema::current_id(installed, target, &o.target) == e.target
+            })?;
             Some((&e.target, &e.fields, &was.fields))
         });
         for (model, fields, was) in models.chain(extensions) {
@@ -1394,7 +1432,7 @@ pub(crate) fn log_kept(tenant: zn_sql::query::TenantId, kept: &mixed::KeptTotals
             field,
             count = records.count,
             first = ?records.first,
-            "stored totals add money in two currencies; kept until their rows are in one"
+            "totals kept as stored: their rows are in two currencies"
         );
     }
 }

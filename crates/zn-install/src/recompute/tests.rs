@@ -858,36 +858,28 @@ fn totals(registry: &Registry) -> (&Model, Group, Group) {
 }
 
 #[test]
-fn a_search_for_one_record_grows_back_and_leaves_the_ceiling() {
-    let rows = |n| NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN);
-    let budget = Duration::from_millis(500);
-    let mut p = Pacer::new(rows(2000));
-    let mut tries = 0;
-    let mut held = 2000;
-    while held > 1 {
-        p.search(held);
-        held = p.rows.get();
-        tries += 1;
+fn a_page_leaves_out_the_records_it_keeps_with_their_values() {
+    let page = || Page {
+        ids: vec![4, 7, 9, 12],
+        current: [4, 7, 9, 12]
+            .map(|id| vec![Some(Value::Int(id * 10))])
+            .into(),
+    };
+    for (mixed, stay) in [
+        (vec![], vec![4, 7, 9, 12]),
+        (vec![4, 9], vec![7, 12]),
+        (vec![12], vec![4, 7, 9]),
+        (vec![4, 7, 9, 12], vec![]),
+    ] {
+        let mut left = page();
+        left.leave_out(&mixed);
+        assert_eq!(left.ids, stay, "{mixed:?}");
+        let values: Vec<_> = stay
+            .iter()
+            .map(|id| vec![Some(Value::Int(id * 10))])
+            .collect();
+        assert_eq!(left.current, values, "{mixed:?}");
     }
-    assert_eq!((tries, p.rows, p.ceiling), (10, rows(1), rows(2000)));
-    // Each page that commits doubles the rows, whatever the calm count, up to where it started.
-    for (n, next) in [(1, 2), (2, 4), (3, 8), (4, 16)] {
-        assert_eq!(p.committed(Duration::ZERO, budget, 1), Pace::Within);
-        assert_eq!(p.rows, rows(next), "page {n}");
-    }
-    // Another record on the way starts from there and still grows back to the first start.
-    p.search(16);
-    assert_eq!(p.rows, rows(8));
-    for _ in 0..8 {
-        p.committed(Duration::ZERO, budget, 8);
-    }
-    assert_eq!((p.rows, p.regrow), (rows(2000), None));
-    // A last page of fewer rows halves from what it held.
-    p.search(3);
-    assert_eq!(p.rows, rows(1));
-    // A page past the budget ends the growing back: the budget paces the rows again.
-    p.committed(Duration::from_secs(1), budget, 1);
-    assert_eq!(p.regrow, None);
 }
 
 #[test]
@@ -969,4 +961,62 @@ fn a_formula_total_over_two_currencies_becomes_a_hold_and_any_other_throw_does_n
         let e = past_limit(thrown(text), group, order, &one_row(), rows);
         assert_eq!(e.code(), "ZN-M081", "{group:?} {text}");
     }
+}
+
+#[test]
+fn an_extension_s_total_is_found_after_its_target_is_renamed() {
+    let manifest = |name: &str, more: serde_json::Value| -> Manifest {
+        let mut m = json!({"format": 1, "module": {"name": name, "version": "1.0.0",
+                           "framework": "^0.1", "label": "T", "summary": "T"}});
+        for (key, value) in more.as_object().into_iter().flatten() {
+            m[key] = value.clone();
+        }
+        serde_json::from_value(m).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let owner = |model: &str| {
+        let fields = json!([]);
+        manifest(
+            "till",
+            json!({"models": [{"id": model, "stable_id": 1, "label": "B", "help": "B",
+                               "fields": fields}]}),
+        )
+    };
+    let extends = |target: &str, name: &str| {
+        let fields = json!([{"name": name, "stable_id": 1, "label": "F", "help": "F",
+                             "type": {"kind": "int"},
+                             "compute": {"function": "f", "store": true, "depends": []}}]);
+        manifest(
+            "fees",
+            json!({"extensions": [{"target": target, "fields": fields}]}),
+        )
+    };
+    let installed = |m: Manifest| {
+        (
+            m.module.name.clone(),
+            crate::record::Installed {
+                id: 1,
+                version: "1.0.0".into(),
+                manifest_sha256: String::new(),
+                manifest: m,
+                logic_sha256: None,
+            },
+        )
+    };
+    let before = BTreeMap::from([
+        installed(owner("till:bill")),
+        installed(extends("till:bill", "fees")),
+    ]);
+    // The owner renames its model and the extension follows, as one release.
+    let target = [owner("till:invoice"), extends("till:invoice", "charges")];
+    let had = [("till:invoice".to_owned(), "charges".to_owned())];
+    assert_eq!(had_before(&target, &before), had.into_iter().collect());
+    // A new model of the same name as the old one is another model: nothing was there.
+    let mut other = owner("till:bill");
+    other.models[0].stable_id = 2;
+    let target = [other, extends("till:bill", "fees")];
+    let renamed = BTreeMap::from([
+        installed(owner("till:old")),
+        installed(extends("till:old", "fees")),
+    ]);
+    assert_eq!(had_before(&target, &renamed), mixed::Had::default());
 }

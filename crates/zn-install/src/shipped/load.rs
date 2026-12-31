@@ -23,7 +23,7 @@ use zn_engine::manifest::{Constraint, FieldKind};
 use zn_engine::money::Write;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Storage};
-use zn_logic::mixed::{Had, KeptTotals};
+use zn_logic::mixed::{Had, Kept, KeptTotals};
 use zn_logic::{Broken, Change, Create, Effects, Halving, LogicFault, NewRow, prepare, values};
 use zn_sql::query::{
     CmpOp, Col, Cond, DeleteLinks, Insert, Select, TableRef, TenantId, Update, Value,
@@ -60,7 +60,8 @@ struct Entry {
 /// walk passes the tenant over (docs/decisions.md 2.2 "Deletes too big for one request").
 ///
 /// A total the tenant `had` whose rows mix currencies keeps its stored value and is returned beside
-/// the report ([`Effects::keep_mixed`]); a new one is `ZN-M160`.
+/// the report ([`Effects::keep_mixed`]), once however many modules' data reach it; a new one is
+/// `ZN-M160`.
 ///
 /// # Errors
 /// `ZN-M089` broken logic constraints or a batch over the logic input limit, `ZN-M090` records the
@@ -77,19 +78,21 @@ pub(crate) async fn run(
         &[Kind::Data]
     };
     let mut total = Loaded::default();
-    let mut mixed = KeptTotals::default();
+    let mut mixed = Kept::default();
     for module in c.registry.modules() {
         let files: Vec<&File> = c.files.iter().filter(|f| f.module == module.name).collect();
         let step = format!("loading the shipped data of {}", module.name);
         // One transaction per module, tried again from scratch (a new `Load`) after a lost deadlock.
-        let from = (frozen_refs, had);
-        let attempt =
-            async || load_module(c, tenant, &module.name, &files, kinds, &step, from).await;
+        let attempt = async || {
+            let from = (frozen_refs, had, &mixed);
+            load_module(c, tenant, &module.name, &files, kinds, &step, from).await
+        };
         let (loaded, kept) = retrying(c.retry, &step, attempt).await?;
         total.add(loaded);
-        mixed.replace(kept);
+        // What it was given and what it met: a later module's data may have settled an earlier one.
+        mixed = kept;
     }
-    Ok((total, mixed))
+    Ok((total, mixed.totals()))
 }
 
 /// The params logic receives for a framework write: no user, no company, UTC.
@@ -232,7 +235,7 @@ impl<'a> Load<'a> {
         tx: &'a Tx,
         module: &'a str,
         rows: Vec<Row>,
-        (frozen_refs, had): (bool, &'a Had),
+        (frozen_refs, had, kept): (bool, &'a Had, &Kept),
     ) -> Self {
         let params = params();
         // Settle pages as large as the install's recompute pages, halved past any limit
@@ -240,7 +243,7 @@ impl<'a> Load<'a> {
         let mut effects = Effects::new(tx, c.registry, c.plan, c.runtime, params.clone());
         effects.recompute_page(c.rows.get());
         effects.halving(Halving::Install);
-        effects.keep_mixed(had);
+        effects.keep_mixed(had, kept.clone());
         if frozen_refs {
             effects.frozen_refs();
         }
@@ -1022,8 +1025,8 @@ async fn load_module(
     files: &[&File],
     kinds: &[Kind],
     step: &str,
-    from: (bool, &Had),
-) -> Result<(Loaded, KeptTotals), InstallError> {
+    from: (bool, &Had, &Kept),
+) -> Result<(Loaded, Kept), InstallError> {
     let tx = c.db.begin(tenant).await.map_err(InstallError::db(step))?;
     let rows = store::read(&tx).await?;
     let live = rows
@@ -1031,7 +1034,7 @@ async fn load_module(
         .any(|r| r.module == module && !r.retired && kinds.contains(&r.kind));
     if files.is_empty() && !live {
         tx.rollback().await.map_err(InstallError::db(step))?;
-        return Ok((Loaded::default(), KeptTotals::default()));
+        return Ok((Loaded::default(), from.2.clone()));
     }
     let mut load = Load::new(c, &tx, module, rows, from);
     for &file in files {

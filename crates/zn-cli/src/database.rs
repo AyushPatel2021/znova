@@ -434,7 +434,7 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
             let first: Vec<String> = records.first.iter().map(i64::to_string).collect();
             writeln!(
                 out,
-                "tenant {}: {} {model} record(s) keep the stored {field}, which adds money in two \
+                "tenant {}: {} {model} record(s) keep {field} as stored: its rows are in two \
                  currencies (ZN-H871): first {}",
                 t.tenant.0,
                 records.count,
@@ -843,7 +843,7 @@ mod tests {
         );
         assert!(
             text.contains(
-                "tenant 2: 12 shop:item record(s) keep the stored total, which adds money in two \
+                "tenant 2: 12 shop:item record(s) keep total as stored: its rows are in two \
                  currencies (ZN-H871): first 4, 9"
             ),
             "{text}"
