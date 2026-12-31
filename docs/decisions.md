@@ -4078,8 +4078,11 @@ only wake a worker sooner.
       a long chain of groups that is no loop is not refused by it; a rank left behind never comes back, so a
       settle still ends, and the transaction's timeout bounds it as before. A run of a rank several loops share
       counts once for all of them.
-      Ranking is one walk over groups and edges, with no closure stored (`levels` in `plan.rs`; its cost is in the
-      `plan_build` baseline). Outside a loop a settle sends the same statements or fewer.
+      Ranking is one walk over groups and edges, with no closure stored (`levels` in `plan.rs`). Its cost, accepted:
+      building the plan of 2,001 models takes 4.0 % more instructions than before this change (98.7 to 102.7
+      million, `plan_build`) and 3,992 heap blocks fewer (144,116 to 140,124), once per registry at a start, never
+      per request. It is worth that: no set is refused for a value about to change, and outside a loop a settle
+      sends the same statements or fewer.
     - *Money waits for the end.* A settle before the last op that writes a currency re-fits no amount it
       leaves out, plain or computed (`zn_engine::money::fits_deferring_every`): a later op may still write
       one that fits, and a fit at once would refuse a set that ends right. The last settle re-fits what is
