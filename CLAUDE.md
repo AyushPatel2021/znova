@@ -8,7 +8,7 @@ project with its own rules; these rules do not apply there and nothing from ther
 1. Read `docs/status.md`: current phase, next steps, open questions and the owner's standing preferences. It is
    the current state only; `docs/status-detail.md` holds each item's detail and `docs/status-history.md` the
    finished history, both read only when needed. Then `gh -R AyushPatel2021/znova issue list --label P1 --state
-   open`: the work queue is GitHub Issues (milestone "Backend core").
+   open`: the work queue is GitHub Issues, milestone by milestone (`docs/status.md` "Work queue").
 2. Read the sections of `docs/decisions.md` (what was chosen) and `docs/structure.md` (where things go) that the
    code you touch is governed by, found through the index at the top of `docs/decisions.md`: never the whole
    file. Never re-decide something recorded there; change it only by editing the file in the same commit, with
