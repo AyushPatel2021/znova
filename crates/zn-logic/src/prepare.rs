@@ -1,7 +1,8 @@
 //! A create's logic before the insert (docs/decisions.md 2.2): function defaults, then the series
-//! dates the insert would fill ([`fill_dates`]), then stored computes, over every row created together. A function default gives a row its value only where
-//! the row omitted the field (an explicit null stays null); computes run in dependency order on the
-//! values the rows will be inserted with, a `ref` path read through the row it names.
+//! dates the insert would fill ([`fill_dates`]), then stored computes, over every row created
+//! together. A function default gives a row its value only where the row omitted the field (an
+//! explicit null stays null); computes run in dependency order on the values the rows will be
+//! inserted with, a `ref` path read through the row it names.
 
 use std::sync::Arc;
 

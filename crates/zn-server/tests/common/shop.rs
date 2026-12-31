@@ -77,9 +77,10 @@
 //!   second order's terms say what the run reads back: the lists after the writes, and the code each read
 //!   of a value it cannot know throws (#980).
 //! - for the series date a numbering fills (`tests/sequence.rs`, #1010): the computes `dueOn` (an
-//!   order's `quoted_on` and 30 days) and `parentDay` (its `parent`'s `quoted_on`), the constraint
-//!   `quotedEarly` (an order quoted before 2020, or not yet) and the default functions
-//!   `quotedInMay` (2010-05-01) and `bornConfirmed` (the state `confirmed`).
+//!   order's `quoted_on` and 30 days) and `parentDay` (its `parent`'s `quoted_on`), the constraints
+//!   `quotedEarly` (an order quoted before 2020, or not yet) and `quotedLate` (one quoted from 2020
+//!   on, or not yet) and the default functions `quotedInMay` (2010-05-01) and `bornConfirmed` (the
+//!   state `confirmed`).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -354,7 +355,10 @@ export function dueOn(batch) {
   return __znRecords.compute((r) => r.quoted_on === null ? null : r.quoted_on + 30, "due_on", { k: "date" }, __dueS, batch);
 }
 export function quotedEarly(batch, params) {
-  return __znRecords.check((r) => r.quoted_on === null || r.quoted_on < 18262, "Quoted before 2020", "quoted_on", __dueS, batch, params, []);
+  return __znRecords.check((r) => r.quoted_on === null || r.quoted_on < 18262, "Quoted since 2020", "quoted_on", __dueS, batch, params, []);
+}
+export function quotedLate(batch, params) {
+  return __znRecords.check((r) => r.quoted_on === null || r.quoted_on >= 18262, "Quoted before 2020", "quoted_on", __dueS, batch, params, []);
 }
 export function quotedInMay(batch, params) {
   return __znRecords.defaults(() => 14730, "quoted_on", { k: "date" }, batch, params);

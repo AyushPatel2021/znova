@@ -186,6 +186,8 @@ fn refused(what: impl Into<String>) -> RenderError {
 /// (decisions 7.20, MO5); that step replaces this one expression with the scalar subquery
 /// `(now() AT TIME ZONE COALESCE((SELECT tz FROM zn_tenant_locale WHERE tenant_id = $1), 'UTC'))::date`
 /// on the table's tenant-led key, so every statement that fills a date or draws follows it.
+/// [`crate::Tx::today`] reads it alone and binds nothing today: with that subquery it binds the
+/// tenant as its `$1`.
 #[must_use]
 pub fn today() -> &'static str {
     "(now() AT TIME ZONE 'UTC')::date"

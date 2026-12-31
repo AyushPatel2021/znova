@@ -1383,10 +1383,19 @@ const DUE: &str = r#"export function dueOn(batch) {
   }
   return { cols: { due_on }, valid: { due_on: valid } };
 }
+export function bookedLate(batch) {
+  const day = batch.cols["booked_on"], has = batch.valid["booked_on"], early = [];
+  for (let row = 0; row < batch.length; row += 1) {
+    if (has !== undefined && ((has[row >> 3] >> (row & 7)) & 1) === 0) continue;
+    if (day[row] < 18262) early.push({ row, field: "booked_on", message: "Booked before 2020" });
+  }
+  return early;
+}
 "#;
 
 /// [`ledger`] numbered once an entry is posted, with `due_on`, a stored date 30 days after
-/// `booked_on`; shipping `entries`.
+/// `booked_on`, and the constraint `booked_late` (booked from 2020 on, or not yet); shipping
+/// `entries`.
 fn due_ledger_path(path: &common::ModulePath, entries: &Json) -> Result<Vec<Module>> {
     let mut module = ledger();
     let fields = module["models"][0]["fields"]
@@ -1404,9 +1413,12 @@ fn due_ledger_path(path: &common::ModulePath, entries: &Json) -> Result<Vec<Modu
                        "type": {"kind": "date"}, "readonly": true, "pii": false,
                        "compute": {"function": "dueOn", "depends": ["booked_on"], "store": true}}),
     );
+    module["models"][0]["constraints"] = json!([
+        {"kind": "logic", "name": "booked_late", "function": "bookedLate",
+         "depends": ["booked_on"], "message": "Booked before 2020"}]);
     module["logic"] = json!({"file": "dist/logic.js",
                              "sha256": zn_install::bundle::sha256_hex(DUE.as_bytes()),
-                             "exports": ["dueOn"],
+                             "exports": ["bookedLate", "dueOn"],
                              "files": [{"path": "logic/entry.ts", "line": 1}]});
     let dir = path.write(&module, Some(DUE), Some(&empty_lock()))?;
     std::fs::create_dir_all(dir.join("data"))?;
@@ -1464,5 +1476,46 @@ async fn a_shipped_record_whose_date_is_filled_computes_from_it() -> Result {
             r.key
         );
     }
+    Ok(())
+}
+
+/// A release that posts an entry the tenant dated fills nothing, so a constraint on the date does not
+/// judge the tenant's: the entry is numbered in that date's year and the tenant is not held.
+#[tokio::test]
+async fn a_release_judges_no_date_the_tenant_gave() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let entry = |state: &str| json!([{"key": "a", "values": {"name": "a", "state": state}}]);
+    let modules = due_ledger_path(&path, &entry("open"))?;
+    let outcome = executor.run(&modules, &[T1], &Options::default()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    let entries = table(&outcome, "ledger:entry")?;
+    let id = record_id(t.db(), &outcome.registry, T1, "ledger:entry", "a")
+        .await?
+        .ok_or("no a")?;
+    let day = Some(Value::Date("2019-03-01".to_owned()));
+    let tx = t.db().begin(T1).await?;
+    tx.update(&Update {
+        tenant: T1,
+        from: TableRef {
+            table: Ident::new(&entries)?,
+            alias: Ident::new("t")?,
+        },
+        columns: vec![Ident::new("booked_on")?],
+        computed: Vec::new(),
+        rows: vec![(id, vec![day.clone()])],
+        filter: zn_sql::query::Cond::True,
+        old: Vec::new(),
+        money: Vec::new(),
+    })
+    .await?;
+    tx.commit().await?;
+    let modules = due_ledger_path(&path, &entry("posted"))?;
+    let outcome = executor.run(&modules, &[T1], &Options::default()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    assert_eq!(
+        rows(t.db(), T1, &entries, &["number", "booked_on"]).await?,
+        [vec![Some(txt("E2019-001")), day]]
+    );
     Ok(())
 }

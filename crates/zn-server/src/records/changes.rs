@@ -49,16 +49,20 @@ impl Changes<'_> {
             .collect()
     }
 
-    /// The series dates of `model` this update may fill ([`Model::filled_dates`]), which the caller
-    /// did not write: they change with it, so what reads them must run.
-    pub fn filled_dates<'m>(&self, model: &'m Model) -> impl Iterator<Item = &'m str> {
-        model.filled_dates(|name| {
+    /// The series dates of `model` this update fills on a record where they are null
+    /// ([`Model::filled_dates`]), without those it writes itself. A date two fields share comes twice.
+    pub fn may_fill<'m>(&self, model: &'m Model) -> impl Iterator<Item = &'m Field> {
+        let written = move |name: &str| {
             let at = self.fields.iter().position(|f| f.name == name)?;
             match self.values.get(at) {
                 Some(Some(Value::Text(key))) => Some(key.as_str()),
                 _ => None,
             }
-        })
+        };
+        model
+            .filled_dates(written)
+            .filter(move |date| !self.fields.iter().any(|f| f.name == *date))
+            .filter_map(move |date| model.field(date))
     }
 }
 

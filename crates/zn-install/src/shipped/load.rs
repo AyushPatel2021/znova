@@ -812,9 +812,11 @@ impl<'a> Load<'a> {
             .copied()
             .filter(|f| f.column().is_some())
             .collect();
-        // The numbers of the series this update would move, read in the same statement.
+        // The numbers of the series this update would move and the series dates it may fill, read in
+        // the same statement.
         let moved = series_moved(model, &columns)?;
-        let select = current_columns(&columns, &moved)?;
+        let dates = model.when_dates(|name| columns.iter().any(|f| f.name == name));
+        let select = current_columns(&columns, &moved, &dates)?;
         let found = self
             .tx
             .select(&Select {
@@ -851,11 +853,10 @@ impl<'a> Load<'a> {
         let mut names: BTreeSet<String> = writes.iter().map(|(f, _)| f.name.clone()).collect();
         names.extend(links.iter().map(|(f, _, _)| f.name.clone()));
         names.extend(["version", "updated_at", "updated_by"].map(String::from));
-        let key = |name: &str| match writes.iter().find(|(f, _)| f.name == name) {
-            Some((_, Some(Value::Text(key)))) => Some(key.as_str()),
-            _ => None,
-        };
-        names.extend(model.filled_dates(key).map(str::to_owned));
+        let olds = current
+            .get(1 + columns.len() + moved.len()..)
+            .unwrap_or_default();
+        names.extend(filled(model, &writes, &dates, olds));
         let change = Change::Fields(names);
         self.effects
             .note(model.handle(), &[id], &change)
@@ -1221,12 +1222,18 @@ fn keep_series(
     dropped
 }
 
-/// What a shipped update reads of its record: `version`, the `columns` it may write, then the
-/// numbers of the `moved` series.
-fn current_columns(columns: &[&Field], moved: &[Numbered]) -> Result<Vec<Col>, InstallError> {
+/// What a shipped update reads of its record: `version`, the `columns` it may write, the numbers
+/// of the `moved` series, then the series `dates` it may fill.
+fn current_columns(
+    columns: &[&Field],
+    moved: &[Numbered],
+    dates: &[&Field],
+) -> Result<Vec<Col>, InstallError> {
     let mut select = vec![col("version")?];
     let written = columns.iter().filter_map(|f| f.column());
-    for column in written.chain(moved.iter().map(|n| &n.column)) {
+    let numbers = moved.iter().map(|n| &n.column);
+    let filled = dates.iter().filter_map(|f| f.column());
+    for column in written.chain(numbers).chain(filled) {
         select.push(Col {
             alias: ident("r")?,
             column: column.clone(),
@@ -1381,4 +1388,30 @@ fn written_row(
         None,
     ]);
     Ok((cols, vals))
+}
+
+// ── the series dates a shipped update fills | docs/decisions.md 7.17 part 2, #1010 ──
+
+/// The names of the series dates an update writing `writes` fills with the tenant's today: those its
+/// values make due ([`Model::filled_dates`]) that were null, `olds` holding the record's value of
+/// each of `dates`, in order.
+fn filled(
+    model: &Model,
+    writes: &[(&Field, Option<Value>)],
+    dates: &[&Field],
+    olds: &[Option<Value>],
+) -> Vec<String> {
+    let key = |name: &str| match writes.iter().find(|(f, _)| f.name == name) {
+        Some((_, Some(Value::Text(key)))) => Some(key.as_str()),
+        _ => None,
+    };
+    let unset = |date: &str| {
+        let mut read = dates.iter().zip(olds);
+        read.any(|(f, old)| f.name == date && old.is_none())
+    };
+    model
+        .filled_dates(key)
+        .filter(|date| unset(date))
+        .map(str::to_owned)
+        .collect()
 }

@@ -29,11 +29,11 @@ use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
 use zn_logic::plan::{FieldAt, Plan, Watch};
 use zn_logic::{
-    Broken, Change, Create, Effects, LogicFault, NewRow, Only, delete_sets_off, prepare,
+    Broken, Change, Create, Effects, Filled, LogicFault, NewRow, Only, delete_sets_off, prepare,
 };
 use zn_sql::query::{
-    Agg, Aggregate, CmpOp, Cond, Delete, DeleteLinks, Dir, Fit, Insert, InsertLinks, KeepLinks,
-    OrderBy, RowLock, Select, TableRef, Update, Value,
+    Agg, Aggregate, CmpOp, Col, Cond, Delete, DeleteLinks, Dir, Fit, Insert, InsertLinks,
+    KeepLinks, OrderBy, RowLock, Select, TableRef, Update, Value,
 };
 use zn_sql::{Ident, Tx};
 
@@ -392,26 +392,28 @@ impl<'a> Writer<'a> {
     }
 
     /// Writes `changes` to record `id` of `model` inside `scope`: compares `version` when given,
-    /// bumps it, sets `updated_at` and `updated_by`.
+    /// bumps it, sets `updated_at` and `updated_by`. Answers the series dates it filled
+    /// (docs/decisions.md 7.17 part 2), for the caller checks that read one
+    /// ([`callers::on_filled`]).
     ///
     /// # Errors
     /// `403 ZN-A630` a change only an account administrator makes ([`account_gate`]),
     /// `ZN-H406` not in scope, `ZN-H415` version, `ZN-A517` a principal's login taken, write errors.
-    pub async fn update(
+    pub async fn update<'m>(
         &mut self,
-        model: &Model,
+        model: &'m Model,
         scope: &Scope,
         id: i64,
         version: Option<i64>,
         changes: Changes<'_>,
-    ) -> Result<(), ApiError> {
+    ) -> Result<Vec<&'m str>, ApiError> {
         self.entering(model, Some(&changes))?;
         let active = self.active_written(model, &changes);
         let login = self.login_change(model, &changes);
         let login_column = login.as_ref().and_then(|(c, _)| c.as_ref());
-        let refs = ref_columns(&changes);
+        let olds = Olds::of(model, &[(id, &changes)]);
         let Some(was) = self
-            .current(model, scope, id, active.as_ref(), login_column, &refs)
+            .current(model, scope, id, active.as_ref(), login_column, &olds)
             .await?
         else {
             let refused = self.refusal(model, &scope.rows, id).await?;
@@ -421,8 +423,9 @@ impl<'a> Writer<'a> {
         if version.is_some_and(|v| v != current) {
             return Err(conflict(id));
         }
-        self.point_at_changed(model, &refs, &was.refs, &changes.values)?;
-        let names = Change::Fields(run_names(model, &[(id, &changes)]));
+        self.point_at_changed(model, &olds.refs, &was.olds, &changes.values)?;
+        let filled = olds.filled(model, &changes, &was.olds);
+        let names = Change::Fields(run_names(&changes, filled.iter().copied()));
         self.effects
             .note(model.handle(), &[id], &names)
             .await
@@ -501,7 +504,7 @@ impl<'a> Writer<'a> {
             .note(model.handle(), &[id], &names)
             .await
             .map_err(fault)?;
-        Ok(())
+        Ok(filled)
     }
 
     /// Deletes record `id` of `model` inside `scope`; `false` when it is not there. A guarded record
@@ -1174,20 +1177,109 @@ pub(crate) enum Ran {
 /// transaction sets at most [`zn_sql::db::SAVEPOINTS`]; its later runs go op by op.
 const RUN_SAVEPOINT: &str = "zn_run";
 
-/// The fields the update of `rows` of `model` (all writing the same fields) notes for logic: their
-/// own, the three the server bumps, which computes may read, and the series dates it may fill on any
-/// of them ([`Changes::filled_dates`]).
-fn run_names(model: &Model, rows: &[RunRow<'_, '_>]) -> BTreeSet<String> {
-    let mut written = rows.first().map(|(_, c)| c.names()).unwrap_or_default();
+/// The fields an update writing `changes` notes for logic: its own, the three the server bumps,
+/// which computes may read, and the series dates `filled`.
+fn run_names<'f>(changes: &Changes<'_>, filled: impl Iterator<Item = &'f str>) -> BTreeSet<String> {
+    let mut written = changes.names();
     written.extend(["version", "updated_at", "updated_by"].map(String::from));
-    // Only a model numbered with a date is asked row by row.
-    if model.fields().iter().any(|f| f.sequence_date().is_some()) {
-        for (_, changes) in rows {
-            written.extend(changes.filled_dates(model).map(str::to_owned));
-        }
-    }
+    written.extend(filled.map(str::to_owned));
     written
 }
+
+/// The series dates the updates `rows` of `model` (all writing the same fields) may fill on any of
+/// them ([`Changes::may_fill`]), each once. Stops at the row that completes the dates their fields
+/// can fill, and reads no row when they can fill none.
+fn run_dates<'m>(model: &'m Model, rows: &[RunRow<'_, '_>]) -> Vec<&'m Field> {
+    let Some((_, first)) = rows.first() else {
+        return Vec::new();
+    };
+    let writes = |name: &str| first.fields.iter().any(|f| f.name == name);
+    let mut all = model.when_dates(writes);
+    all.retain(|date| !writes(&date.name));
+    let mut dates: Vec<&Field> = Vec::with_capacity(all.len());
+    for (_, changes) in rows {
+        if dates.len() == all.len() {
+            break;
+        }
+        for date in changes.may_fill(model) {
+            if !dates.iter().any(|d| d.name == date.name) {
+                dates.push(date);
+            }
+        }
+    }
+    dates
+}
+
+/// What an update reads of its records beside their versions, before it writes them, in this order:
+/// the old values of the references it writes (each with its place in the changes), and the series
+/// dates it may fill, since it fills only a null one (docs/decisions.md 7.17 part 2). Columns of the
+/// read the update makes anyway, so no statement more.
+struct Olds<'c, 'm> {
+    refs: Vec<(usize, &'c Field)>,
+    dates: Vec<&'m Field>,
+}
+
+impl<'c, 'm> Olds<'c, 'm> {
+    /// Those of the updates `rows` of `model`, all writing the same fields.
+    fn of(model: &'m Model, rows: &[RunRow<'_, 'c>]) -> Self {
+        Self {
+            refs: rows
+                .first()
+                .map_or_default(|(_, changes)| ref_columns(changes)),
+            dates: run_dates(model, rows),
+        }
+    }
+
+    /// Their columns, in order.
+    fn columns(&self) -> Result<Vec<Col>, ApiError> {
+        let refs = self.refs.iter().map(|&(_, f)| f);
+        refs.chain(self.dates.iter().copied())
+            .map(|f| match f.column() {
+                Some(c) => col(c),
+                None => Err(ApiError::internal(&format!("{} has no column", f.name))),
+            })
+            .collect()
+    }
+
+    /// The series dates the update `changes` of a record fills, `old` holding what was read of it: of
+    /// those it may fill, the ones that were null. A record whose number is given and whose date is
+    /// null is filled nothing, but its draw refuses the write anyway (`ZN-H812`).
+    fn filled(
+        &self,
+        model: &'m Model,
+        changes: &Changes<'_>,
+        old: &[Option<Value>],
+    ) -> Vec<&'m str> {
+        let old = old.get(self.refs.len()..).unwrap_or_default();
+        self.dates
+            .iter()
+            .zip(old)
+            .filter(|(date, was)| {
+                was.is_none() && changes.may_fill(model).any(|d| d.name == date.name)
+            })
+            .map(|(date, _)| date.name.as_str())
+            .collect()
+    }
+
+    /// [`Olds::filled`] over the rows of a run, `locked` holding what its locking read answered.
+    fn run_filled(&self, model: &'m Model, rows: &[RunRow<'_, '_>], locked: &Locked) -> Filled<'m> {
+        let mut filled = Filled::new();
+        if self.dates.is_empty() {
+            return filled;
+        }
+        for (id, changes) in rows {
+            let old = locked.get(id).map_or(&[][..], |(_, old)| old.as_slice());
+            for date in self.filled(model, changes, old) {
+                filled.entry(date).or_default().insert(*id);
+            }
+        }
+        filled
+    }
+}
+
+/// The rows a run's locking read locked ([`Writer::lock_run`]): each one's version and, for an
+/// update, its [`Olds`].
+type Locked = BTreeMap<i64, (i64, Vec<Option<Value>>)>;
 
 impl Writer<'_> {
     /// The rows the update ops `rows` of `model` (in op order, every id distinct) may write as one
@@ -1240,7 +1332,10 @@ impl Writer<'_> {
             || walks_back_twice(
                 self.state.plan().watches(model.handle()),
                 model.handle(),
-                &run_names(model, rows),
+                &run_names(
+                    first,
+                    run_dates(model, rows).iter().map(|d| d.name.as_str()),
+                ),
             )
             || sequence::numbered(model)?
                 .iter()
@@ -1328,33 +1423,35 @@ impl Writer<'_> {
         Ok((update, deferred))
     }
 
-    /// Writes the run `rows` of `model` inside `filter` ([`Writer::update_run_rows`]), or says why
+    /// Writes the run `rows` of `model` inside `filter` ([`Writer::update_run_rows`]) and answers the
+    /// series dates it filled, each with its records, as [`Writer::update`] does for one; or says why
     /// it goes op by op, with nothing written, every lock of its read given back and nothing its
     /// notes made due kept: a row is not there, no longer matches or another transaction holds it,
     /// or the update met fewer rows than the read locked ([`Writer::unwrite`]).
     ///
     /// # Errors
     /// Write errors, logic failures, database errors.
-    pub async fn update_run(
+    pub async fn update_run<'m>(
         &mut self,
-        model: &Model,
+        model: &'m Model,
         filter: Cond,
         rows: &[RunRow<'_, '_>],
-    ) -> Result<Ran, ApiError> {
+    ) -> Result<Result<Filled<'m>, Ran>, ApiError> {
         let Some((_, first)) = rows.first() else {
-            return Ok(Ran::Static);
+            return Ok(Err(Ran::Static));
         };
         self.touched.insert(model.id.clone());
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
-        let refs = ref_columns(first);
-        let versions = match self.lock_run(model, &filter, &ids, Some(&refs)).await? {
+        let olds = Olds::of(model, rows);
+        let versions = match self.lock_run(model, &filter, &ids, Some(&olds)).await? {
             Ok(versions) => versions,
-            Err(ran) => return Ok(ran),
+            Err(ran) => return Ok(Err(ran)),
         };
-        let names = Change::Fields(run_names(model, rows));
+        let filled = olds.run_filled(model, rows, &versions);
+        let names = Change::Fields(run_names(first, std::iter::empty()));
         self.effects.mark();
         self.effects
-            .note(model.handle(), &ids, &names)
+            .note_filling(model.handle(), &ids, &names, &filled)
             .await
             .map_err(fault)?;
         let (q, deferred) =
@@ -1369,7 +1466,7 @@ impl Writer<'_> {
             .map_err(|e| changes::db_error(&e, model, false))?;
         self.meter.answer(held, affected);
         if usize::try_from(affected).ok() != Some(ids.len()) {
-            return self.unwrite().await;
+            return Ok(Err(self.unwrite().await?));
         }
         for (_, n) in numbered {
             let due: Vec<i64> = rows
@@ -1384,13 +1481,13 @@ impl Writer<'_> {
         for (id, changes) in rows {
             self.unguard(model, *id);
             let old = versions.get(id).map_or(&[][..], |(_, old)| old.as_slice());
-            self.point_at_changed(model, &refs, old, &changes.values)?;
+            self.point_at_changed(model, &olds.refs, old, &changes.values)?;
         }
         self.effects
-            .note(model.handle(), &ids, &names)
+            .note_filling(model.handle(), &ids, &names, &filled)
             .await
             .map_err(fault)?;
-        Ok(Ran::Together)
+        Ok(Ok(filled))
     }
 
     /// Deletes the records `ids` of `model`, in op order, as one run: one locking read that never
@@ -1489,10 +1586,10 @@ impl Writer<'_> {
     }
 
     /// Locks the rows of `ids` that match `rows` and that no other transaction holds, lowest id
-    /// first, without waiting, after a savepoint sent with the read: their versions by id, with the
-    /// old values of the reference columns `refs` the run writes, in their order (an update run,
-    /// locking `FOR NO KEY UPDATE` as its `UPDATE` does), or only their ids (`refs` `None`, a delete
-    /// run, locking `FOR UPDATE` as its `DELETE` does, so a row a concurrent insert
+    /// first, without waiting, after a savepoint sent with the read: their versions by id, with their
+    /// values of the columns `olds`, in order (an update run, locking `FOR NO KEY UPDATE` as its
+    /// `UPDATE` does), or only their ids (`olds` `None`, a delete run, locking `FOR UPDATE` as its
+    /// `DELETE` does, so a row a concurrent insert
     /// points at is skipped, never waited for by the delete). When a row is missing, rolls back to
     /// the savepoint, so the ops that then go one at a time hold no lock the read took (a lock taken
     /// earlier in the transaction stays, as it would op by op), and says why: a row a plain read,
@@ -1504,18 +1601,13 @@ impl Writer<'_> {
         model: &Model,
         rows: &Cond,
         ids: &[i64],
-        refs: Option<&[(usize, &Field)]>,
-    ) -> Result<Result<BTreeMap<i64, (i64, Vec<Option<Value>>)>, Ran>, ApiError> {
-        let versions = refs.is_some();
+        olds: Option<&Olds<'_, '_>>,
+    ) -> Result<Result<Locked, Ran>, ApiError> {
+        let versions = olds.is_some();
         let mut columns = vec![sys("id")?];
-        if let Some(refs) = refs {
+        if let Some(olds) = olds {
             columns.push(sys("version")?);
-            for (_, f) in refs {
-                match f.column() {
-                    Some(c) => columns.push(col(c)?),
-                    None => return Err(ApiError::internal(&format!("{} has no column", f.name))),
-                }
-            }
+            columns.extend(olds.columns()?);
         }
         let mut read = Select {
             tenant: self.caller.tenant(),
@@ -1545,7 +1637,7 @@ impl Writer<'_> {
             return Ok(Err(Ran::Savepoints));
         };
         // A row without its version is left out, so the run falls back to one op at a time.
-        let locked: BTreeMap<i64, (i64, Vec<Option<Value>>)> = found
+        let locked: Locked = found
             .iter()
             .filter_map(|r| {
                 let id = int(r.first())?;
@@ -1951,7 +2043,7 @@ impl Writer<'_> {
     /// value of the user's active marker when the write sets it (`active`, the column and its new
     /// value) and the old login when it writes that (`login`, its column), in the same statement,
     /// so their audit records are written only when a value changes; `false` and `None` when not
-    /// read.
+    /// read. The columns `olds` are read with them.
     async fn current(
         &mut self,
         model: &Model,
@@ -1959,7 +2051,7 @@ impl Writer<'_> {
         id: i64,
         active: Option<&(Ident, bool)>,
         login: Option<&Ident>,
-        refs: &[(usize, &Field)],
+        olds: &Olds<'_, '_>,
     ) -> Result<Option<Was>, ApiError> {
         let mut columns = vec![sys("version")?];
         if let Some((column, _)) = active {
@@ -1968,12 +2060,7 @@ impl Writer<'_> {
         if let Some(column) = login {
             columns.push(col(column)?);
         }
-        for (_, f) in refs {
-            match f.column() {
-                Some(c) => columns.push(col(c)?),
-                None => return Err(ApiError::internal(&format!("{} has no column", f.name))),
-            }
-        }
+        columns.extend(olds.columns()?);
         let read = Select {
             tenant: self.caller.tenant(),
             from: root(model)?,
@@ -1986,7 +2073,7 @@ impl Writer<'_> {
         let tx = self.tx;
         let rows = self.attached(tx.select(&read)).await??;
         let at_login = 1 + usize::from(active.is_some());
-        let at_refs = at_login + usize::from(login.is_some());
+        let at_olds = at_login + usize::from(login.is_some());
         Ok(rows.first().and_then(|r| {
             let active = active.is_some() && matches!(r.get(1), Some(Some(Value::Bool(true))));
             let login = match (login, r.get(at_login)) {
@@ -1997,7 +2084,7 @@ impl Writer<'_> {
                 version,
                 active,
                 login,
-                refs: r.get(at_refs..).map_or_default(<[_]>::to_vec),
+                olds: r.get(at_olds..).map_or_default(<[_]>::to_vec),
             })
         }))
     }
@@ -2125,14 +2212,13 @@ fn now_failed(e: &zn_sql::WaveError, drawn: Option<usize>) -> ApiError {
 // ── Logins and companies of user records | #669 ──
 
 /// What the version read of an update found ([`Writer::current`]): the version, the user's old
-/// active marker (`false` when not read), old login (`None` when not read) and the old values of
-/// the references it writes.
+/// active marker (`false` when not read), old login (`None` when not read) and its [`Olds`].
 struct Was {
     version: i64,
     active: bool,
     login: Option<String>,
-    /// The old values of the reference columns the update writes, in their order.
-    refs: Vec<Option<Value>>,
+    /// The values of the columns of [`Olds`], in their order.
+    olds: Vec<Option<Value>>,
 }
 
 impl Writer<'_> {

@@ -94,6 +94,7 @@ impl Field {
     /// Whether a create draws a number for this field on a row that gives none: always for a field
     /// numbered on create, else when `written`, the enum key the row holds in a field, gives one of
     /// the `when` values.
+    #[must_use]
     pub fn sequence_draws<'v>(&self, written: impl Fn(&str) -> Option<&'v str>) -> bool {
         match self.sequence.as_ref().map(|s| &s.assign) {
             Some(manifest::Assign::Create) => true,
@@ -106,9 +107,8 @@ impl Field {
 impl Model {
     /// The series dates an update may fill with the tenant's today (docs/decisions.md 7.17 part
     /// 2): the `date` of every field numbered on a `when` whose enum the update writes at one of its
-    /// values, by `written`, the enum key it writes to a field. Whether a row's date is still null is
-    /// known only to the statement, so the write names these dates as written fields: a row that
-    /// keeps its date is recomputed to the values it holds.
+    /// values, by `written`, the enum key it writes to a field. It fills one only on a record whose
+    /// date is still null, which its writer reads with the record ([`Model::when_dates`]).
     pub fn filled_dates<'v>(
         &self,
         written: impl Fn(&str) -> Option<&'v str>,
@@ -120,6 +120,26 @@ impl Model {
                 _ => None,
             }
         })
+    }
+
+    /// The series dates an update writing the fields `writes` answers for can fill at one value or
+    /// another: those of the fields numbered on a `when` it writes, each once, in field order. A
+    /// writer reads them with the record, since only a null one is filled.
+    #[must_use]
+    pub fn when_dates(&self, writes: impl Fn(&str) -> bool) -> Vec<&Field> {
+        let mut dates: Vec<&Field> = Vec::new();
+        for field in self.fields() {
+            if !field.sequence_when().is_some_and(&writes) {
+                continue;
+            }
+            let date = field.sequence_date().and_then(|name| self.field(name));
+            if let Some(date) = date
+                && !dates.iter().any(|d| d.name == date.name)
+            {
+                dates.push(date);
+            }
+        }
+        dates
     }
 }
 

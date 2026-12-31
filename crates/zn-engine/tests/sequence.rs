@@ -875,6 +875,24 @@ fn an_update_fills_the_date_of_a_when_it_reaches() {
     assert!(filled(&on_create, Some("confirmed")).is_empty());
 }
 
+/// The dates to read with a record are those of the `when` fields the update writes, whatever the
+/// value; none for a field numbered on create.
+#[test]
+fn an_update_reads_the_dates_of_the_when_fields_it_writes() {
+    let dates = |reg: &Registry, writes: &str| {
+        reg.model("sales:order")
+            .unwrap_or_else(|| panic!("sales:order"))
+            .when_dates(|name| name == writes)
+            .iter()
+            .map(|f| f.name.clone())
+            .collect::<Vec<_>>()
+    };
+    let on_state = assigned(&json!({"when": {"state": ["confirmed"]}}));
+    assert_eq!(dates(&on_state, "state"), ["ordered_on"]);
+    assert!(dates(&on_state, "ordered_on").is_empty());
+    assert!(dates(&assigned(&json!("create")), "state").is_empty());
+}
+
 /// A created row draws at a `when` value, or always for a field numbered on create; a field without
 /// a sequence never.
 #[test]

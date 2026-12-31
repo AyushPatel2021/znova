@@ -827,6 +827,34 @@ fn a_confirm_that_fills_the_date_recomputes_what_reads_it() -> Result {
     })?
 }
 
+/// The first op of a run cancels its order, the second confirms one: only the second fills a date,
+/// and its due date follows although the first op numbers nothing.
+#[test]
+fn a_run_fills_the_date_of_the_orders_it_numbers_and_no_other() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(10_000, &dated).await?;
+        let (cancelled, _) = created(&s, &undated(&json!({}))).await?;
+        let (numbered, _) = created(&s, &undated(&json!({}))).await?;
+        let set = |id: i64, state: &str| {
+            json!({ "op": "update", "model": ORDER, "id": id.to_string(),
+                    "values": { "state": state } })
+        };
+        let ops = json!([set(cancelled, "cancelled"), set(numbered, "confirmed")]);
+        let body = json!({ "ids": [cancelled], "args": { "ops": ops.to_string() } });
+        let (status, answer) = s.post(ACME, MIA, ORDER, "actions/run_ops", &body).await?;
+        assert!(status.is_success(), "{status} {answer}");
+        due_after_30_days(&s, &[numbered]).await?;
+        let read = record(&s, cancelled).await?;
+        assert_eq!(
+            (&read["state"], &read["quoted_on"], &read["due_on"]),
+            (&json!("cancelled"), &Json::Null, &Json::Null)
+        );
+        let runs = s.state.run_meter().snapshot();
+        assert_eq!((runs.together, runs.static_ops), (1, 0), "{runs:?}");
+        Ok(())
+    })?
+}
+
 /// A record API update of the state alone, and one that gives the date with it.
 #[test]
 fn an_update_that_fills_the_date_recomputes_what_reads_it() -> Result {
@@ -867,17 +895,21 @@ fn a_create_that_fills_the_date_computes_from_it_for_one_statement() -> Result {
             let op = json!({ "op": "create", "model": ORDER, "values": values });
             json!({ "ids": [dated], "args": { "ops": json!([op, op]).to_string() } })
         };
-        let mut sent = Vec::new();
+        let (mut sent, mut made) = (Vec::new(), Vec::new());
         for on in [json!("2026-12-04"), json!("2026-12-04"), Json::Null] {
-            let run = s.post(ACME, MIA, ORDER, "actions/run_ops", &ops(&on));
+            let body = ops(&on);
+            let run = s.post(ACME, MIA, ORDER, "actions/run_ops", &body);
             let (answer, counts) = zn_testkit::measure(run).await;
-            let (status, body) = answer?;
-            assert!(status.is_success(), "{status} {body}");
+            let (status, answer) = answer?;
+            assert!(status.is_success(), "{status} {answer}");
             sent.push(counts.statements);
+            for order in answer["created"].as_array().ok_or("no created")? {
+                made.push(order["id"].as_i64().ok_or("no id")?);
+            }
         }
         assert_eq!(sent[2], sent[1] + 1, "{sent:?}");
-        // The four orders of the two sets with a date and the two without one.
-        due_after_30_days(&s, &(dated..=filled + 6).collect::<Vec<_>>()).await?;
+        assert_eq!(made.len(), 6, "two orders a set");
+        due_after_30_days(&s, &made).await?;
         // Nothing reads the date: the insert fills it, and nothing more is sent.
         let s = shop().await?;
         created(&s, &given).await?;
@@ -943,18 +975,22 @@ fn a_create_numbered_on_create_computes_from_the_filled_date() -> Result {
     })?
 }
 
+/// The order numbered at its confirm, with the logic constraint `function` on its date alone.
+fn quoted_check(sales: &mut Json, function: &str, message: &str) -> Result {
+    numbered_number(sales)?;
+    on_order(sales, &[function], |order| {
+        let check = json!({ "kind": "logic", "name": "quoted_check", "function": function,
+            "depends": ["quoted_on"], "message": message });
+        extend(order, "constraints", vec![check])
+    })
+}
+
 /// A logic constraint that reads only the date judges the filled one.
 #[test]
 fn a_constraint_on_the_date_judges_the_filled_one() -> Result {
     zn_sql::block_on(async {
         let s = shop_patched(10_000, &|sales: &mut Json| {
-            numbered_number(sales)?;
-            on_order(sales, &["quotedEarly"], |order| {
-                let check = json!({ "kind": "logic", "name": "quoted_early",
-                    "function": "quotedEarly", "depends": ["quoted_on"],
-                    "message": "Quoted before 2020" });
-                extend(order, "constraints", vec![check])
-            })
+            quoted_check(sales, "quotedEarly", "Quoted since 2020")
         })
         .await?;
         let (early, _) = created(&s, &quote("2019-12-03", &json!({}))).await?;
@@ -992,7 +1028,8 @@ fn quoted_before(sales: &mut Json, day: &str) -> Result {
     })
 }
 
-/// A caller check that reads the date judges the filled one like a given one, for one statement.
+/// A caller check that reads the date judges the filled one like a given one, for one statement; a
+/// date the order had costs none.
 #[test]
 fn a_caller_check_on_the_date_judges_the_filled_one() -> Result {
     zn_sql::block_on(async {
@@ -1028,14 +1065,93 @@ fn a_caller_check_on_the_date_judges_the_filled_one() -> Result {
             })
             .await?,
         ] {
-            let mut last = 0;
+            let mut last = [0; 2];
             for _ in 0..2 {
-                let (id, _) = created(&s, &undated(&json!({}))).await?;
-                last = confirmed(&s, &[id]).await?;
+                let (open, _) = created(&s, &undated(&json!({}))).await?;
+                let (given, _) = created(&s, &quote("2026-12-03", &json!({}))).await?;
+                last = [
+                    confirmed(&s, &[open]).await?,
+                    confirmed(&s, &[given]).await?,
+                ];
             }
             sent.push(last);
         }
-        assert_eq!(sent[1], sent[0] + 1, "{sent:?}");
+        assert_eq!(sent[1], [sent[0][0] + 1, sent[0][1]], "{sent:?}");
+        Ok(())
+    })?
+}
+
+/// Orders without a date, then dated `day` past the caller's checks and constraints, as an older
+/// rule or a colleague with more companies left them.
+async fn dated_before(s: &Server, day: &str, orders: usize) -> Result<Vec<i64>> {
+    let mut ids = Vec::with_capacity(orders);
+    for _ in 0..orders {
+        let (id, _) = created(s, &undated(&json!({}))).await?;
+        s.owner(&format!(
+            "UPDATE sales_order SET quoted_on = '{day}' WHERE id = {id}"
+        ))
+        .await?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// A date the order already had is not the confirm's: a caller check that refuses it for this caller
+/// judges it neither at the confirm, alone or in a run, nor when `confirmed` is sent again. In a run
+/// with an order whose date is filled, only that one is judged.
+#[test]
+fn a_caller_check_leaves_a_date_the_confirm_did_not_fill() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(10_000, &|sales: &mut Json| {
+            quoted_before(sales, "2999-01-01")
+        })
+        .await?;
+        let ids = dated_before(&s, "2999-12-03", 5).await?;
+        let state = json!({ "state": "confirmed" });
+        // Named, the date is judged.
+        let refused = patch(&s, ids[0], json!({ "quoted_on": "2999-12-04" })).await?;
+        assert_eq!(err(&refused).1, "ZN-H950", "{refused:?}");
+        for _ in 0..2 {
+            let (status, body) = patch(&s, ids[0], state.clone()).await?;
+            assert!(status.is_success(), "{status} {body}");
+        }
+        confirmed(&s, &ids[1..2]).await?;
+        confirmed(&s, &ids[2..4]).await?;
+        let (open, _) = created(&s, &undated(&json!({}))).await?;
+        confirmed(&s, &[ids[4], open]).await?;
+        for &id in ids.iter().chain([&open]) {
+            assert!(record(&s, id).await?["number"].is_string(), "{id}");
+        }
+        let runs = s.state.run_meter().snapshot();
+        assert_eq!((runs.together, runs.static_ops), (2, 0), "{runs:?}");
+        Ok(())
+    })?
+}
+
+/// The same for a logic constraint on the date.
+#[test]
+fn a_constraint_leaves_a_date_the_confirm_did_not_fill() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(10_000, &|sales: &mut Json| {
+            quoted_check(sales, "quotedLate", "Quoted before 2020")
+        })
+        .await?;
+        let ids = dated_before(&s, "2019-12-03", 3).await?;
+        let state = json!({ "state": "confirmed" });
+        let refused = patch(&s, ids[0], json!({ "quoted_on": "2019-12-04" })).await?;
+        assert_eq!(err(&refused).1, "ZN-H422", "{refused:?}");
+        for _ in 0..2 {
+            let (status, body) = patch(&s, ids[0], state.clone()).await?;
+            assert!(status.is_success(), "{status} {body}");
+        }
+        confirmed(&s, &ids[1..2]).await?;
+        let (open, _) = created(&s, &undated(&json!({}))).await?;
+        confirmed(&s, &[ids[2], open]).await?;
+        for &id in ids.iter().chain([&open]) {
+            assert!(record(&s, id).await?["number"].is_string(), "{id}");
+        }
+        let runs = s.state.run_meter().snapshot();
+        assert_eq!((runs.together, runs.static_ops), (1, 0), "{runs:?}");
         Ok(())
     })?
 }
