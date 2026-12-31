@@ -4080,7 +4080,7 @@ only wake a worker sooner.
       settle still ends, and the transaction's timeout bounds it as before. A run of a rank several loops share
       counts once for all of them.
       Ranking is one walk over groups and edges, with no closure stored (`levels` in `plan.rs`). Its cost, accepted:
-      building the plan of 2,001 models takes 4.0 % more instructions than before this change (98.7 to 102.7
+      building the plan of 2,001 models takes 4.8 % more instructions than before this change (103.7 to 108.7
       million, `plan_build`) and 3,992 heap blocks fewer (144,116 to 140,124), once per registry at a start, never
       per request. It is worth that: outside a loop no set is refused for a value about to change, and a settle
       sends the same statements or fewer.
