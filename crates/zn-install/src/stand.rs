@@ -114,9 +114,8 @@ pub(crate) fn answer(
         Stand::Resume(release) if newer && asked.resumes != Some(release) => {
             return refused(NewerCause::Unfinished { release });
         }
-        Stand::Resume(_) => return Ok(None),
         Stand::Nothing if newer && !asked.downgrade => return refused(NewerCause::Target),
-        Stand::Nothing => return Ok(None),
+        Stand::Resume(_) | Stand::Nothing => return Ok(None),
         Stand::Other {
             versions,
             expanding,

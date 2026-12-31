@@ -334,3 +334,54 @@ async fn a_newer_zn_stopped_on_the_same_modules_leaves_them_serving() -> Result 
     assert_eq!(phases(&t).await?[0], ReleasePhase::Expanding);
     Ok(())
 }
+
+/// The case #986 was found by: the installed modules, and a path index a newer planner made for a
+/// rule this one does not know. The older `zn` leaves the index and its record alone; without the
+/// ledger's word the same planner drops it, which the last run shows.
+#[tokio::test]
+async fn the_installed_target_keeps_a_path_index_this_planner_does_not_know() -> Result {
+    let (t, newer, older) = both().await?;
+    let path = common::ModulePath::new()?;
+    let first = newer
+        .run(
+            &sorted(&path, Shop::V1, true)?,
+            &[T1, T2],
+            &with(true, false),
+        )
+        .await?;
+    let recorded = first.state.path_indexes.clone();
+    assert!(recorded.as_ref().is_some_and(|p| p.len() == 1));
+    // The order that asks for the index goes from the recorded manifests, so only the state lists it.
+    let mut state = first.state;
+    for module in state.target.iter_mut().chain(&mut state.installed) {
+        for model in &mut module.models {
+            model.order.clear();
+        }
+    }
+    let json = state.to_json()?.to_string().replace('\'', "''");
+    owner(
+        &t,
+        &format!("UPDATE zn_schema_release SET state = '{json}'::jsonb WHERE id = 1"),
+    )
+    .await?;
+    by_newer(&t).await?;
+
+    let v1 = sorted(&path, Shop::V1, false)?;
+    let there = "to_regclass('shop_item__price__px') IS NOT NULL";
+    for downgrade in [false, true] {
+        let ran = older.run(&v1, &[T1, T2], &with(false, downgrade)).await?;
+        untouched(&ran, false);
+        assert_eq!(ran.state.path_indexes, recorded, "still recorded");
+        holds(&t, "the index stays", there).await?;
+    }
+    assert_eq!(phases(&t).await?, [ReleasePhase::Contracted]);
+
+    let blind = newer.run(&v1, &[T1, T2], &with(true, false)).await?;
+    assert_eq!(blind.release, Some(2));
+    holds(
+        &t,
+        "dropped where nothing says a newer zn migrated",
+        "to_regclass('shop_item__price__px') IS NULL",
+    )
+    .await
+}

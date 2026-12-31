@@ -961,7 +961,7 @@ impl InstallError {
                  deploy the installed release, or downgrade explicitly (zn migrate --downgrade)",
                 modules.join(", ")
             ),
-            Self::NewerFramework(newer) => newer.fmt(f),
+            Self::NewerFramework(newer) => write!(f, "{newer}"),
             _ => Ok(()),
         }
     }
@@ -1616,5 +1616,35 @@ mod tests {
         })
         .to_string();
         assert!(!waited.contains("waited"), "{waited}");
+    }
+
+    // ── a target the database no longer serves | #986, #265 ──
+
+    #[test]
+    fn a_target_too_old_or_on_a_newer_database_has_its_code_and_a_way_on() {
+        let refused = [
+            (
+                InstallError::TooOld {
+                    modules: vec!["shop".into()],
+                },
+                "ZN-M085",
+                "lowers the version of shop and is not the release before",
+            ),
+            (
+                InstallError::NewerFramework(crate::newer::Newer {
+                    ids: vec!["later-0001-x".into()],
+                    cause: crate::newer::NewerCause::Target,
+                }),
+                "ZN-M114",
+                "does not know: later-0001-x",
+            ),
+        ];
+        for (e, code, named) in refused {
+            let text = e.to_string();
+            assert_eq!(e.code(), code);
+            assert!(text.starts_with(&format!("{code}: ")), "{text}");
+            assert!(text.contains(named), "{text}");
+            assert!(text.contains("zn migrate --downgrade"), "{text}");
+        }
     }
 }

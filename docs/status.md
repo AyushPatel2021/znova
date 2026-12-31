@@ -255,7 +255,7 @@ An older `zn` on a newer database (#986, with #265; decisions 5 "An older binary
 before serves until the contract"): it names the ledger ids it does not know, serves the installed modules and the
 release before them with nothing planned, and refuses the rest (`ZN-M114`; `zn_install::newer`, `stand.rs`); only the
 release directly before the installed one serves, until the contract (`ZN-M085` past it); `zn tenant create` applies no
-framework migration.
+framework migration and waits for a release that is not finished. A framework migration id is never removed or renamed.
 Decimal and money paths (#982 PR 1, the gate; decisions 5 "Indexes for declared paths", *Leakproof comparisons*): under
 row-level security a `numeric` comparison is never an index condition, so such a path reads the whole tenant;
 `crates/zn-sql/tests/index_paths.rs` explains every comparison of every column type as the application role and lists

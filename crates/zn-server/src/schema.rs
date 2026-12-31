@@ -189,7 +189,8 @@ pub fn waiting(deadline: Duration, body_limit: usize, failed: Arc<AtomicBool>) -
         .layer(from_fn_with_state(deadline, harden::layer))
 }
 
-/// The waiting answer: generic, so the unauthenticated readiness route names no module or migration.
+/// The waiting answer: generic, so the unauthenticated readiness route names no module or migration,
+/// and no command: on a newer database this release's own `zn migrate` would refuse too.
 #[must_use]
 pub fn not_ready(failed: bool) -> Response {
     let (code, message) = if failed {
@@ -200,7 +201,8 @@ pub fn not_ready(failed: bool) -> Response {
     } else {
         (
             code::SCHEMA_BEHIND,
-            "not ready: the database schema is not one this release serves; run zn migrate",
+            "not ready: the database schema is not one this release serves; the server's log says \
+             what to run",
         )
     };
     let body = ApiError::new(StatusCode::SERVICE_UNAVAILABLE, code, message).body();
@@ -444,7 +446,8 @@ mod tests {
                 assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
                 assert_eq!(body["code"], "ZN-H495", "{path}");
                 let message = body["message"].as_str().unwrap_or_default();
-                assert!(message.contains("run zn migrate"), "{message}");
+                assert!(message.contains("the server's log says"), "{message}");
+                assert!(!message.contains("zn migrate"), "{message}");
             }
             failed.store(true, Ordering::Relaxed);
             let (status, body) = answer(&app, "/health/ready").await;

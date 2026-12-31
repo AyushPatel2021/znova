@@ -1003,7 +1003,8 @@ zn plan [--json]                                schema plan of ZN_MODULE_PATH, r
                                                 install migration is pending (unknown in --json);
                                                 the framework migrations a newer zn applied
                                                 (framework_unknown), and whether zn migrate would
-                                                serve as it is or refuse (serves, refused)
+                                                serve as it is or refuse (serves, refused;
+                                                downgrade_refused: --downgrade too, no plan)
 zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
            [--all-tenants] [--compute-ms N]     the production runner (a Job before the
            [--page-budget-ms N] [--lock-wait-ms N]

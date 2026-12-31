@@ -82,7 +82,7 @@ fn a_server_without_the_owner_url_waits_for_zn_migrate_and_then_serves() -> Resu
         let client = async {
             let waiting = until(port, "/health/ready", 503).await?;
             assert!(waiting.contains("\"code\":\"ZN-H495\""), "{waiting}");
-            assert!(waiting.contains("run zn migrate"), "{waiting}");
+            assert!(waiting.contains("the server's log says"), "{waiting}");
             assert!(
                 !waiting.contains("server-0002"),
                 "names no migration: {waiting}"
@@ -498,7 +498,9 @@ async fn by_newer(db: &TestDb) -> Result {
         .await?)
 }
 
-/// In both modes a start on a newer database serves the installed modules and records nothing.
+/// In both modes a start on a newer database serves the installed modules and records nothing. The
+/// start that migrates comes first: it is refused beside another server's connections (`ZN-H496`), and
+/// a server dropped here leaves its own open.
 #[test]
 fn a_start_on_a_newer_database_serves_the_installed_modules() -> Result {
     zn_sql::block_on(async {
@@ -510,7 +512,7 @@ fn a_start_on_a_newer_database_serves_the_installed_modules() -> Result {
             ("ZN_MIGRATE_ON_START", "on"),
             ("ZN_ADMIN_DATABASE_URL", db.owner_url()),
         ];
-        for extra in [&[][..], &on[..]] {
+        for extra in [&on[..], &[][..]] {
             let port = free_port()?;
             let config = config(&db, &path, port, extra)?;
             tokio::select! {
@@ -563,7 +565,7 @@ fn a_start_on_a_newer_database_with_other_modules_waits_or_is_refused() -> Resul
         let client = async {
             let waiting = until(port, "/health/ready", 503).await?;
             assert!(waiting.contains("\"code\":\"ZN-H495\""), "{waiting}");
-            for named in ["ZN-M114", "later-0001"] {
+            for named in ["ZN-M114", "later-0001", "zn migrate"] {
                 assert!(!waiting.contains(named), "{waiting}");
             }
             Ok::<(), Box<dyn std::error::Error>>(())

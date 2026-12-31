@@ -143,9 +143,7 @@ pub struct Schema {
     /// The target serves as it is, with nothing planned or applied and the per-tenant steps skipped:
     /// the release before the installed one (a rolling deploy restarting an older process), the
     /// settled one beside a release that stopped part way, or the installed one on a newer database.
-    pub older: bool,
-    /// `older` because the target is the release directly before the installed one.
-    pub one_behind: bool,
+    pub as_is: Option<AsIs>,
     /// The release serving after this run built the installed numbered fields' unique indexes
     /// (docs/decisions.md 7.17 part 4): until one does, a tenant held for repeated numbers stays held.
     /// A release this run recorded builds them; a resumed one did as it recorded.
@@ -394,14 +392,13 @@ pub(crate) async fn schema(
         release: None,
         contracted: None,
         ran: 0,
-        older: false,
-        one_behind: false,
+        as_is: None,
         numbered: r.numbered.settled,
         repeats: None,
         cascade: crate::cascade::CascadeWaits::default(),
     };
-    if let Some(as_is) = stand::answer(&r, target, gate.asked())? {
-        (out.older, out.one_behind) = (true, as_is == AsIs::OneBehind);
+    out.as_is = stand::answer(&r, target, gate.asked())?;
+    if out.as_is.is_some() {
         if !gate.newer.is_empty() {
             // The relaxed mark is the newer zn's too: this run writes nothing.
             return Ok(out);
@@ -1806,6 +1803,36 @@ pub(crate) fn pending_contract(r: &Releases, app_role: &AppRole) -> Option<Pendi
         steps,
         again,
     })
+}
+
+// ── a run's gate from its options (docs/decisions.md 5, #986) ──
+
+impl Gate {
+    /// The gate of a run with `options`: `sync_key` the key of its target, `numbers_held` the tenants
+    /// held for repeated numbers, `newer` the ledger's framework migrations this binary does not know.
+    pub(crate) fn of(
+        options: &crate::Options,
+        sync_key: &str,
+        numbers_held: Vec<i64>,
+        newer: Vec<String>,
+    ) -> Self {
+        Self {
+            allowed: options.allowed,
+            approved: options.approved.clone(),
+            contract: options.contract,
+            downgrade: options.downgrade,
+            retry: options.retry,
+            numbers_held,
+            relax_wait: options.relax_wait,
+            #[cfg(feature = "test-clock")]
+            relax_sleep: options.relax_sleep.clone(),
+            statement: options.partition_statement,
+            cascade_wait: options.cascade_wait.get(),
+            sync_key: sync_key.to_owned(),
+            newer,
+            resumes: None,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -389,22 +389,7 @@ impl Executor {
         // The held tenants outside the run hold back a contract too (#672): read when the run
         // would contract, unless the numbers' reads above read them already.
         let mut contract_holds = hold::ContractHolds::new(&self.db, &stale, &found, held_beyond);
-        let gate = apply::Gate {
-            allowed: options.allowed,
-            approved: options.approved.clone(),
-            contract: options.contract,
-            downgrade: options.downgrade,
-            retry: options.retry,
-            numbers_held,
-            relax_wait: options.relax_wait,
-            #[cfg(feature = "test-clock")]
-            relax_sleep: options.relax_sleep.clone(),
-            statement: options.partition_statement,
-            cascade_wait: options.cascade_wait.get(),
-            sync_key: input.key.to_owned(),
-            newer,
-            resumes: None,
-        };
+        let gate = apply::Gate::of(options, input.key, numbers_held, newer);
         let mut holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
         let (schema, numbers) = self
             .schema_holding(m, input, &gate, &mut contract_holds)
@@ -415,7 +400,11 @@ impl Executor {
         let partitions = self.tables_ready(m, options, &stale, due).await?;
         let registry =
             Registry::load(target, &schema.state.catalog()?).map_err(InstallError::Manifests)?;
-        let todo = if schema.older { &[][..] } else { &stale[..] };
+        let todo = if schema.as_is.is_some() {
+            &[][..]
+        } else {
+            &stale[..]
+        };
         let mut moved = if todo.is_empty() {
             Moved::none(holds)
         } else {
@@ -463,8 +452,8 @@ impl Executor {
             release: schema.release,
             contracted: schema.contracted,
             ran: schema.ran,
-            older: schema.older,
-            one_behind: schema.one_behind,
+            older: schema.as_is.is_some(),
+            one_behind: schema.as_is == Some(AsIs::OneBehind),
             newer: gate.newer,
             tenants: moved.reports,
             held: moved.held,
@@ -1256,9 +1245,9 @@ impl Installed {
         }
     }
 
-    /// What `zn migrate` without a flag answers toward `target`, for `zn plan`: `Some` when the
-    /// target serves with nothing planned, `None` when it plans. `newer`: the framework migrations
-    /// of the ledger this binary does not know.
+    /// What `zn migrate` answers toward `target`, for `zn plan`: `Some` when the target serves with
+    /// nothing planned, `None` when it plans. `newer`: the framework migrations of the ledger this
+    /// binary does not know; `downgrade`: with `--downgrade`.
     ///
     /// # Errors
     /// The refusal a run would answer: `ZN-M084`, `ZN-M085`, `ZN-M086`, `ZN-M114`.
@@ -1266,16 +1255,24 @@ impl Installed {
         &self,
         target: &[Manifest],
         newer: &[String],
+        downgrade: bool,
     ) -> Result<Option<AsIs>, InstallError> {
         let asked = stand::Asked {
             newer,
-            downgrade: false,
+            downgrade,
             resumes: None,
         };
         match &self.releases {
             Some(r) => stand::answer(r, target, asked),
             None => stand::answer(&apply::from_rows(Vec::new())?, target, asked),
         }
+    }
+
+    /// The release still `expanding`: a run is at it, or one stopped part way.
+    #[must_use]
+    pub fn unfinished(&self) -> Option<i64> {
+        let releases = self.releases.as_ref()?;
+        releases.expanding.as_ref().map(|e| e.id)
     }
 }
 

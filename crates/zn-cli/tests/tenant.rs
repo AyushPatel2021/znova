@@ -795,3 +795,43 @@ fn a_create_applies_no_framework_migration() -> Result {
         Ok(())
     })?
 }
+
+/// While a release is expanding, toward other modules or the installed ones, a create is refused
+/// (`ZN-C708`, which names the release) before any tenant row is written; once it is gone the same
+/// create passes.
+#[test]
+fn a_create_waits_for_a_release_that_is_not_finished() -> Result {
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let env = env(&db, &modules())?;
+        let (status, out, err) = zn(&["migrate"], &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        let control = control(&env).await?;
+        let owner = zn_sql::admin::Admin::connect(db.owner_url()).await?;
+        for state in [
+            "jsonb_set(state, '{target,0,module,version}', '\"9.9.9\"')",
+            "state",
+        ] {
+            owner
+                .script(&format!(
+                    "INSERT INTO zn_schema_release \
+                     (phase, plan_sha256, state, numbered_indexes, ids_always) \
+                     SELECT 'expanding', repeat('0', 64), {state}, numbered_indexes, ids_always \
+                     FROM zn_schema_release WHERE id = 1"
+                ))
+                .await?;
+            let (status, out, err) = zn(&create(EUR), &env).await;
+            assert_eq!((status, out.as_str()), (1, ""), "{err}");
+            assert!(err.starts_with("ZN-C708: release "), "{err}");
+            assert!(err.contains("is not finished"), "{err}");
+            assert_eq!(control.tenant_ids().await?, [], "no tenant row is left");
+            owner
+                .script("DELETE FROM zn_schema_release WHERE id > 1")
+                .await?;
+        }
+        let (status, out, err) = zn(&create(EUR), &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        assert_eq!(control.tenant_ids().await?.len(), 1);
+        Ok(())
+    })?
+}

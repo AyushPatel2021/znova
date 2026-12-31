@@ -185,12 +185,14 @@ this zn can run them. --json: pending_contract {release, steps, planned_again, r
 none is pending.
 When an install migration is still to apply on a database that has releases, what is installed and
 the pending contract are unknown until zn migrate has applied it: no plan then. --json: unknown
-holds the reason (null otherwise), and every other key but framework_pending, framework_unknown and
-refused is null.
+holds the reason (null otherwise), and every other key but framework_pending, framework_unknown,
+refused and downgrade_refused is null.
 On a database a newer zn migrated, the framework migrations this zn does not know come first
 (--json: framework_unknown). When zn migrate without a flag would plan nothing because the modules
 serve as they are, that is said instead of a plan (--json: serves, installed or release_before);
 when it would refuse, its refusal comes before the plan --downgrade starts from (--json: refused).
+When --downgrade is refused too, that is said and no plan is shown (--json: downgrade_refused, and
+steps is empty).
 Reads the configuration zn migrate reads (ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL,
 ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH): the migration ledger over ZN_ADMIN_DATABASE_URL, the
 installed release over ZN_DATABASE_URL. Writes nothing.
@@ -336,8 +338,8 @@ zn tenant release <host> --reason <text>
 
 create: a tenant and its first administrator, on the installed release only (run zn migrate first;
 an older release on ZN_MODULE_PATH is refused, ZN-C708). It applies no framework migration: one still
-to apply is refused (ZN-C708), and so is a database a newer zn migrated (ZN-M114), before anything
-is written:
+to apply is refused (ZN-C708), and so are a release that is not finished (ZN-C708: finish it with zn
+migrate first) and a database a newer zn migrated (ZN-M114), before anything is written:
   1. the tenant and its host together (ZN-C707 when the host is taken or not a host name);
   2. the modules synced for it (zn migrate's executor, this tenant only: roles, shipped data);
   3. through the record API, as that administrator: a company (the model the principal's companies

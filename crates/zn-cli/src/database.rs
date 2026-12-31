@@ -9,6 +9,7 @@
 use std::io::Write;
 
 use serde_json::{Value, json};
+use zn_engine::manifest::Manifest;
 use zn_engine::registry::Registry;
 use zn_install::schema::RELEASE_MIGRATION;
 use zn_install::{
@@ -163,7 +164,7 @@ pub async fn plan(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
             .await?
     };
     let manifests: Vec<_> = modules.iter().map(|m| m.manifest.clone()).collect();
-    let answer = Answer::of(installed.answer(&manifests, &unknown), diverged);
+    let answer = Answer::of(&installed, &manifests, &unknown, diverged.as_ref());
     let Installed {
         state,
         dev,
@@ -175,10 +176,7 @@ pub async fn plan(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
     let contract = contract.as_ref();
     let catalog = state.catalog()?;
     Registry::load(&manifests, &catalog).map_err(zn_install::InstallError::Manifests)?;
-    let plan = if answer.serves.is_some() {
-        // zn migrate plans nothing for a target that serves as it is.
-        zn_install::apply::empty_plan()
-    } else {
+    let plan = if answer.plans() {
         zn_schema::plan(&PlanInput {
             installed: &state.installed,
             catalog: &catalog,
@@ -194,6 +192,9 @@ pub async fn plan(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
             keep_path_indexes: !unknown.is_empty(),
         })
         .map_err(InstallError::Plan)?
+    } else {
+        // Whatever the flag, zn migrate plans nothing here, so there is no plan to show.
+        zn_install::apply::empty_plan()
     };
     let sha = zn_install::plan_sha256(&plan);
     if a.switch("json") {
@@ -254,6 +255,7 @@ pub fn plan_json(
         "pending_contract": contract.map(contract_json),
         "serves": answer.serves.map(serves_name),
         "refused": answer.refused,
+        "downgrade_refused": answer.downgrade_refused,
         "unknown": null,
     })
 }
@@ -289,6 +291,10 @@ fn write_plan(
         return write_as_is(out, as_is, framework.unknown);
     }
     write_refusal(out, answer.refused.as_deref())?;
+    if let Some(refused) = &answer.downgrade_refused {
+        writeln!(out, "zn migrate --downgrade refuses: {refused}")?;
+        return Ok(());
+    }
     writeln!(
         out,
         "schema plan: {} step(s), risk {:?}, sha256 {sha}",
@@ -700,6 +706,7 @@ fn unknown_json(framework: Framework<'_>, diverged: Option<&migrate::MigrateErro
         "pending_contract": null,
         "serves": null,
         "refused": diverged.map(ToString::to_string),
+        "downgrade_refused": diverged.map(ToString::to_string),
         "unknown": UNKNOWN,
     })
 }
@@ -742,36 +749,54 @@ pub struct Framework<'a> {
     pub unknown: &'a [String],
 }
 
-/// What `zn migrate` without a flag answers for the modules on `ZN_MODULE_PATH`; it plans when both
-/// are `None`.
+/// What `zn migrate` answers for the modules on `ZN_MODULE_PATH`; without a flag it plans when every
+/// field is `None`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Answer {
     /// They serve as they are, with nothing planned.
     pub serves: Option<AsIs>,
     /// It refuses, with this text; the plan shown is the one `--downgrade` starts from.
     pub refused: Option<String>,
+    /// `--downgrade` is refused too, with this text, so no plan is shown.
+    pub downgrade_refused: Option<String>,
 }
 
 impl Answer {
-    /// Of the executor's `answer`, or of the runner's refusal before it (`diverged`).
+    /// Of the executor toward `target` over what is `installed` ([`Installed::answer`]; `unknown`:
+    /// [`Framework::unknown`]), or of the runner's refusal before it (`diverged`), which no flag
+    /// changes.
     fn of(
-        answer: Result<Option<AsIs>, InstallError>,
-        diverged: Option<migrate::MigrateError>,
+        installed: &Installed,
+        target: &[Manifest],
+        unknown: &[String],
+        diverged: Option<&migrate::MigrateError>,
     ) -> Self {
-        match (diverged, answer) {
-            (Some(e), _) => Self {
+        if let Some(e) = diverged {
+            return Self {
                 serves: None,
                 refused: Some(e.to_string()),
-            },
-            (None, Ok(serves)) => Self {
-                serves,
-                refused: None,
-            },
-            (None, Err(e)) => Self {
-                serves: None,
-                refused: Some(e.to_string()),
-            },
+                downgrade_refused: Some(e.to_string()),
+            };
         }
+        match installed.answer(target, unknown, false) {
+            Ok(serves) => Self {
+                serves,
+                ..Self::default()
+            },
+            Err(e) => {
+                let downgrade = installed.answer(target, unknown, true);
+                Self {
+                    serves: None,
+                    refused: Some(e.to_string()),
+                    downgrade_refused: downgrade.err().map(|e| e.to_string()),
+                }
+            }
+        }
+    }
+
+    /// Whether a run, with or without `--downgrade`, plans.
+    fn plans(&self) -> bool {
+        self.serves.is_none() && self.downgrade_refused.is_none()
     }
 }
 
@@ -1022,7 +1047,7 @@ mod tests {
         };
         let serves = |as_is| Answer {
             serves: Some(as_is),
-            refused: None,
+            ..Answer::default()
         };
         let before = shown(&[], &serves(AsIs::OneBehind))?;
         assert!(
@@ -1042,20 +1067,26 @@ mod tests {
             "{newer}"
         );
         assert!(newer.contains("the installed modules serve"), "{newer}");
-        let refused = Answer::of(
-            Err(InstallError::TooOld {
-                modules: vec!["shop".to_owned()],
-            }),
-            None,
-        );
-        let text = shown(&[], &refused)?;
-        assert!(text.contains("zn migrate refuses: ZN-M085: "), "{text}");
+        // Nothing installed on a newer database: refused as it is, planned with --downgrade.
+        let nothing = Installed::nothing();
+        let refused = Answer::of(&nothing, &[], &unknown, None);
+        assert!(refused.plans(), "{refused:?}");
+        let text = shown(&unknown, &refused)?;
+        assert!(text.contains("zn migrate refuses: ZN-M114: "), "{text}");
         assert!(text.contains("schema plan: 0 step(s)"), "{text}");
-        // Two histories win over whatever the releases say.
+        assert!(!text.contains("--downgrade refuses"), "{text}");
+        // Two histories win over whatever the releases say, and no flag changes it.
+        assert_eq!(Answer::of(&nothing, &[], &[], None), Answer::default());
         let diverged = migrate::MigrateError::Build("x".to_owned());
-        let both = Answer::of(Ok(Some(AsIs::Settled)), Some(diverged));
-        assert_eq!(both.serves, None);
-        assert!(both.refused.is_some_and(|t| t.starts_with("ZN-H431")));
+        let both = Answer::of(&nothing, &[], &[], Some(&diverged));
+        assert!(!both.plans() && both.serves.is_none(), "{both:?}");
+        let text = shown(&[], &both)?;
+        assert!(text.contains("zn migrate refuses: ZN-H431"), "{text}");
+        assert!(
+            text.contains("zn migrate --downgrade refuses: ZN-H431"),
+            "{text}"
+        );
+        assert!(!text.contains("schema plan"), "{text}");
         assert_eq!(serves_name(AsIs::Settled), "installed");
         assert_eq!(serves_name(AsIs::OneBehind), "release_before");
         Ok(())

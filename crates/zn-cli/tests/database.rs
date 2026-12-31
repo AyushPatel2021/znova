@@ -333,7 +333,8 @@ async fn by_newer(db: &zn_testkit::TestDb) -> Result {
 
 /// `zn plan` and `zn migrate` on a database a newer `zn` migrated: the installed modules and the
 /// release before serve, with the unknown id named; other modules and `--contract` are refused
-/// (`ZN-M114`), and the plan says so before it shows what `--downgrade` starts from.
+/// (`ZN-M114`). The plan shows what `--downgrade` starts from once the installed release is
+/// contracted; before, `--downgrade` is refused too and no plan is shown.
 #[test]
 fn an_older_zn_on_a_newer_database_serves_or_says_why_not() -> Result {
     zn_sql::block_on(async {
@@ -370,9 +371,19 @@ fn an_older_zn_on_a_newer_database_serves_or_says_why_not() -> Result {
         assert_eq!(plan["serves"], Value::Null, "{plan}");
         let refused = plan["refused"].as_str().ok_or("refused")?;
         assert!(refused.starts_with("ZN-M114: "), "{refused}");
+        let downgrade = plan["downgrade_refused"].as_str().ok_or("downgrade")?;
+        assert!(
+            downgrade.contains("the contract of release 2 first"),
+            "{plan}"
+        );
+        assert_eq!(plan["steps"], serde_json::json!([]), "{plan}");
         let (_, out, _) = zn(&["plan"], &three).await;
         assert!(out.contains("zn migrate refuses: ZN-M114: "), "{out}");
-        assert!(out.contains("schema plan:"), "{out}");
+        assert!(
+            out.contains("zn migrate --downgrade refuses: ZN-M114: "),
+            "{out}"
+        );
+        assert!(!out.contains("schema plan:"), "{out}");
         for args in [&["migrate"][..], &["migrate", "--contract"]] {
             let (status, out, err) = zn(args, &three).await;
             assert_eq!(status, 1, "{out}");
@@ -381,6 +392,21 @@ fn an_older_zn_on_a_newer_database_serves_or_says_why_not() -> Result {
         let (status, out, err) = zn(&["migrate", "--contract"], &two).await;
         assert_eq!(status, 1, "{out}");
         assert!(err.contains("only the newer zn contracts"), "{err}");
+
+        // The newer zn contracts: its id is known to it.
+        let owner = zn_sql::admin::Admin::connect(db.owner_url()).await?;
+        owner
+            .script("DELETE FROM zn_migration WHERE id = 'later-0001-x'")
+            .await?;
+        let (status, out, err) = zn(&["migrate", "--contract"], &two).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        by_newer(&db).await?;
+        let plan = json_of(&["plan"], &three).await?;
+        assert!(plan["refused"].is_string(), "{plan}");
+        assert_eq!(plan["downgrade_refused"], Value::Null, "{plan}");
+        let (_, out, _) = zn(&["plan"], &three).await;
+        assert!(out.contains("zn migrate refuses: ZN-M114: "), "{out}");
+        assert!(out.contains("schema plan:"), "{out}");
         Ok(())
     })?
 }

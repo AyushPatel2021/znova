@@ -984,4 +984,88 @@ mod tests {
         );
         assert!(!text.contains("ZN-H431"), "{text}");
     }
+
+    /// Every framework migration id on `main`, sorted. Append-only: an id is never removed or renamed
+    /// (docs/decisions.md 5 "An older binary on a newer database"), only added in its place.
+    const PINNED: &[&str] = &[
+        "auth-0001-credential",
+        "auth-0002-session",
+        "auth-0003-login-failure",
+        "auth-0004-session-breached",
+        "auth-0008-credential-setup",
+        "files-0001-tables",
+        "install-0001-release",
+        "install-0002-module",
+        "install-0003-data",
+        "install-0004-hold",
+        "install-0005-sync",
+        "install-0006-hold-release",
+        "install-0007-relaxed",
+        "install-0008-numbered",
+        "install-0009-release-sync",
+        "install-0010-ids",
+        "install-0013-steps",
+        "jobs-0001-queue",
+        "jobs-0002-lease",
+        "jobs-0003-purge",
+        "jobs-0004-lease-kinds",
+        "jobs-0007-dead-kind",
+        "jobs-0008-running-kind",
+        "jobs-0009-drop-state-ix",
+        "jobs-0010-parked",
+        "server-0001-tenants",
+        "server-0002-control-reads",
+        "server-0003-tenant-changes",
+        "server-0004-suspended-index",
+        "server-0005-relaxed-reads",
+        "sql-0001-across",
+        "sql-0002-guard",
+        "sql-0003-request-keys",
+        "sql-0004-held-tenants",
+        "sql-0005-secrets",
+        "sql-0006-secret-keys-append-only",
+        "sql-0007-secret-check-append-only",
+        "sql-0008-audit-log",
+        "sql-0009-audit-drop-owner",
+        "sql-0010-sequence-counter",
+        "sql-0011-cascade",
+        "sql-0012-cascade-tenants",
+        "sql-0016-parked-tenants",
+        "sql-0018-money",
+        "sql-0020-behind-tenants",
+        "sql-0021-ids-always",
+        "sql-0022-ids-always-jobs",
+        "sql-0023-cascade-walk",
+    ];
+
+    /// A ledger keeps every id it ever recorded, so one that left the lists, or changed its name, would
+    /// make every upgraded database read as migrated by a newer `zn`: nothing planned there any more,
+    /// and a new target refused with `ZN-M114`.
+    #[test]
+    fn a_framework_migration_id_is_never_removed_or_renamed() {
+        let vars = [
+            ("ZN_DATABASE_URL", "postgres://zn_app@db.invalid/znova"),
+            (
+                "ZN_CONTROL_DATABASE_URL",
+                "postgres://zn_control@db.invalid/znova",
+            ),
+            ("ZN_MODULE_PATH", "/nonexistent"),
+        ];
+        let get = |k: &str| {
+            vars.iter()
+                .find(|(var, _)| *var == k)
+                .map(|(_, v)| (*v).to_owned())
+        };
+        let config = Config::from_vars(get).map_err(|e| e.to_string());
+        let lists = config.and_then(|c| lists(&c).map_err(|e| e.to_string()));
+        let mut held = lists.map(|lists| ids(&lists));
+        if let Ok(held) = &mut held {
+            held.sort_unstable();
+        }
+        assert_eq!(
+            held.as_deref(),
+            Ok(PINNED),
+            "add a new id here; never take one out or change it"
+        );
+    }
 }

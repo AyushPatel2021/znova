@@ -10269,8 +10269,8 @@ election (nothing stored).
     installed state with the module path: the same target, or the release directly before the installed
     one until the contract ran ("The release before serves until the contract" below: during a rolling
     deploy release N-1 runs against schema N),
-    serves; a release toward another target still `expanding` serves only when the settled
-    one is this target or newer, as the executor's start does today. Anything else is **behind**:
+    serves; beside a release toward another target still `expanding` only the settled one's own target
+    serves, as in the executor (an older one is `ZN-M085`: the contract it needed kept has run). Anything else is **behind**:
     framework migrations pending, nothing installed, a target not installed yet, this target's own
     release still expanding, a module removed, or **this target while a run holds the migration lock**
     (`Behind::Running`): the executor records the release `expanded` before its data half (recompute,
@@ -10279,8 +10279,9 @@ election (nothing stored).
     to the end. A newer release (an older binary in a rolling deploy) still serves while a run holds
     the lock, so the pods of the previous release keep their capacity. Behind, the server binds its API
     listener and serves a waiting router: `/health/live` answers `200`, `/health/ready` and every other
-    path `503 ZN-H495` with a generic message ("not one this release serves; run zn migrate"): the
-    readiness route is unauthenticated, so what is behind is named only in the log. It checks again with backoff (1 s, doubling,
+    path `503 ZN-H495` with a generic message ("not one this release serves; the server's log says what to run"): the
+    readiness route is unauthenticated, so what is behind and which command helps are only in the log (on a newer
+    database this release's own `zn migrate` would refuse too, #986). It checks again with backoff (1 s, doubling,
     jittered, at most `ZN_SCHEMA_CHECK_MAX_MS`, 30 s by default, 1,000 to 600,000, `ZN-H501` inside
     `ZN-H430`); a check that fails on the database is logged (`ZN-H502`) and tried again. It never
     takes the migration lock and never waits on DDL. Once the schema fits, the start goes on as today
@@ -11093,6 +11094,12 @@ election (nothing stored).
       its binary, through `zn_server::startup::executor` everywhere outside tests.
     - *The id is the signal.* A `zn` that is newer only in its planner adds no migration, so an older one does not see
       it. A planner change an older planner would undo therefore ships with a framework migration of its own.
+    - *An id is never removed or renamed* once it is on `main`, also when its migration does nothing any more: the
+      ledger of every upgraded database keeps the id, so a binary without it would read each of them as newer and
+      refuse the next target. A pinned list of every id holds it (`migrate.rs`,
+      `a_framework_migration_id_is_never_removed_or_renamed`); a new id is added to it, none leaves it.
+    - *`zn plan` shows no plan that no run would apply.* It names the refusal of `zn migrate` and, when `--downgrade`
+      is refused too, that one as well with no steps; otherwise the plan is the one `--downgrade` starts from.
     - *Rejected:* a version number in the database (the ledger already says it, and two numbers can disagree), and
       refusing every start of an older binary, which would end the rolling deploy and the rollback.
   - **The dev flag** is a row `dev` in the control table `zn_flag (name, set_at)` (owner only, a check
@@ -13734,9 +13741,11 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   to the installed release (`zn migrate` first; an older module path is refused), so creating one
   never changes the schema the other tenants run on. For the same reason it applies no framework migration (lead,
   2026-12-31, #986): it reads the ledger under the migration lock before the tenant row is written and refuses while
-  one is pending (`ZN-C708`) or when a newer `zn` applied one this `zn` does not know (`ZN-M114`). If the installed
-  release moved on between that check and the tenant's own run, the run moves nothing and the answer is `ZN-M114`; the
-  same host resumes later. The user's credential gets a random
+  one is pending (`ZN-C708`) or when a newer `zn` applied one this `zn` does not know (`ZN-M114`). A release still
+  expanding, toward these modules or others, refuses the create too, before the row (`ZN-C708`, naming the release to
+  finish first): the tenant's run would move nothing, or finish that release for every tenant. If another release came
+  in between these checks and the tenant's own run, the run moves nothing and the answer is `ZN-M114`, or `ZN-C708`
+  while that release is not finished; the same host resumes later. The user's credential gets a random
   43-character password nobody sees, and one sign-in makes a full administrator session whose token
   is printed once on stdout only (never logged, redacted from `Debug`). It lasts 60 minutes unused;
   once used it lasts like any session (8 h idle, 7 days at most), and setting the password ends it,

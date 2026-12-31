@@ -53,6 +53,7 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
     migrated(&config).await?;
     let open = Open::new(&config, modules).await?;
     release_matches(&open.state.target, &manifests)?;
+    finished(open.unfinished)?;
     let (tenant, resumed) = match open.control.tenant_for_host(&request.host).await? {
         Some(tenant) => (tenant, true),
         None => match open
@@ -69,11 +70,7 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
         .executor
         .run(&open.modules, &[tenant], &config.install_options())
         .await?;
-    if outcome.older {
-        // A newer release came in since the check: this run moved no tenant, so the new one has no
-        // data yet; the installed release's zn resumes it by its host.
-        return Err(newer(outcome.newer));
-    }
+    moved(outcome.older, outcome.one_behind, &outcome.newer)?;
     let shape = shape(&outcome.registry, request)?;
     // The run's own holds: the executor read this tenant's already.
     let holds = Holds::new(outcome.holds, 1);
@@ -239,6 +236,8 @@ struct Open {
     db: Db,
     executor: Executor,
     state: State,
+    /// The release still expanding, if there is one ([`zn_install::Installed::unfinished`]).
+    unfinished: Option<i64>,
     modules: Vec<Module>,
 }
 
@@ -250,12 +249,13 @@ impl Open {
         zn_server::startup::check_pool(&db, &config.app_role).await?;
         let owner = crate::database::owner(config, "tenant create")?;
         let executor = zn_server::startup::executor(config, owner, db.clone())?;
-        let (state, _dev) = executor.installed().await?;
+        let installed = executor.installed_numbered().await?;
         Ok(Self {
             control,
             db,
             executor,
-            state,
+            unfinished: installed.unfinished(),
+            state: installed.state,
             modules,
         })
     }
@@ -721,7 +721,7 @@ async fn migrated(config: &Config) -> Result<(), CliError> {
             ids.len(),
             ids.join(", ")
         ))),
-        Standing::Newer(ids) => Err(newer(ids)),
+        Standing::Newer(ids) => Err(newer(&ids)),
     }
 }
 
@@ -733,11 +733,48 @@ fn nothing_installed() -> CliError {
 }
 
 /// `ZN-M114`: a newer release is installed (`ids`: the framework migrations this zn does not know).
-fn newer(ids: Vec<String>) -> CliError {
+fn newer(ids: &[String]) -> CliError {
     CliError::Install(InstallError::NewerFramework(Newer {
-        ids,
+        ids: ids.to_vec(),
         cause: NewerCause::Tenant,
     }))
+}
+
+/// Refuses while `release` is still expanding, before the tenant's row is written: a run beside it
+/// moves no tenant, or would finish that release and so change the schema the others run on.
+///
+/// # Errors
+/// `ZN-C708`.
+fn finished(release: Option<i64>) -> Result<(), CliError> {
+    match release {
+        None => Ok(()),
+        Some(release) => Err(CliError::Bootstrap(format!(
+            "release {release} is not finished: a zn migrate is still at it, or it stopped part way; \
+             finish it with zn migrate on the modules it was going to, then create the tenant with \
+             the modules installed then"
+        ))),
+    }
+}
+
+/// Refuses after a run that moved no tenant (`older`, [`zn_install::Outcome::older`]): another
+/// release came in since the checks, so the new tenant has no data yet. The same host resumes it.
+///
+/// # Errors
+/// `ZN-M114` when a newer release is installed (`one_behind`, or `unknown` framework migrations),
+/// `ZN-C708` when one started and is not finished.
+fn moved(older: bool, one_behind: bool, unknown: &[String]) -> Result<(), CliError> {
+    if !older {
+        return Ok(());
+    }
+    if one_behind || !unknown.is_empty() {
+        return Err(newer(unknown));
+    }
+    Err(CliError::Bootstrap(
+        "another release started while the tenant was made, so the tenant has no data yet; finish \
+         that release with zn migrate, then run zn tenant create again with the modules installed \
+         then (the same host resumes the tenant)"
+            .to_owned(),
+    ))
 }
 
 #[cfg(test)]
@@ -847,5 +884,37 @@ mod tests {
     #[test]
     fn the_host_name_is_never_empty() {
         assert_ne!(hostname(), "");
+    }
+
+    // ── a release not finished, or one that came in during the create | #986 ──
+
+    #[test]
+    fn a_tenant_waits_for_the_release_under_way_and_says_which_one_came_in() {
+        assert!(finished(None).is_ok());
+        let waiting = finished(Some(4)).err().map(|e| (e.code(), e.to_string()));
+        assert!(
+            waiting.as_ref().is_some_and(
+                |(code, text)| *code == "ZN-C708" && text.contains("release 4 is not finished")
+            ),
+            "{waiting:?}"
+        );
+        let later = ["later-0001-x".to_owned()];
+        let none: &[String] = &[];
+        assert!(moved(false, false, none).is_ok());
+        let cases = [
+            (true, none, "ZN-M114", "a newer release is installed"),
+            (false, &later[..], "ZN-M114", "later-0001-x"),
+            (false, none, "ZN-C708", "another release started"),
+        ];
+        for (one_behind, unknown, code, named) in cases {
+            let refused = moved(true, one_behind, unknown).err();
+            let refused = refused.map(|e| (e.code(), e.to_string()));
+            assert!(
+                refused.as_ref().is_some_and(|(c, text)| *c == code
+                    && text.contains(named)
+                    && text.contains("the same host resumes")),
+                "{refused:?}"
+            );
+        }
     }
 }
