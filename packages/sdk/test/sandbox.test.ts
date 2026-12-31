@@ -424,6 +424,9 @@ test("the startup probe passes under the sandbox's flags and refuses a sandbox t
     // A built-in the flags must turn off, left on: the probe finds it present.
     const sqlite = sandboxFlags(dir).filter((flag) => flag !== "--no-experimental-sqlite");
     await assert.rejects(() => probeSandbox(sqlite), /ZN-M036: the build sandbox of Node [0-9.]+ has a built-in its flags must turn off \(sqlite: present\)/);
+    // The probe looks for the names the build gives it, and one given none fails, so the build refuses.
+    await assert.rejects(() => probeSandbox(sandboxFlags(dir), { absent: ["sqlite", "path"] }), /ZN-M036: the build sandbox of Node [0-9.]+ has a built-in its flags must turn off \(path: present\)/);
+    await assert.rejects(() => probeSandbox(sandboxFlags(dir), { absent: [] }), /ZN-M036: the build sandbox of Node [0-9.]+ failed its startup probe \(exit 1\): the startup probe was given no built-in to find absent/);
     // Without the permission model every route opens fd 3, as on Node 26.8.2 with it.
     const open = sandboxFlags(dir).filter((flag) => flag !== "--permission" && !flag.startsWith("--allow-fs-read="));
     await assert.rejects(

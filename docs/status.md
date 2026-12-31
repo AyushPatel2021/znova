@@ -241,6 +241,8 @@ A release runs the steps it recorded (#985; decisions 5 "The install executor", 
 (`install-0013-steps`, `zn_install::steps`) holds its plan's steps, so a later planner no longer strands a pending contract
 or a stopped upgrade; `zn plan` shows the pending contract, and the upgrade gate finishes a stopped run of the release
 before and runs the contract it left. #982, #987 and #906 build on it; an older `zn` planning on a newer database is #986.
+The build's check (#956; decisions 4): its parser ends itself and its compiler when the build is gone, however it went
+(`shadow-request.ts`), and the startup probe gets the built-ins to find absent from `PROBE_ABSENT`, the one list.
 The server's outbound client (EG1, #943; decisions 7.2 "Shared bounds"): the start builds one `zn_egress::Egress`
 from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; out of range `ZN-H430` with `ZN-G819`,
 root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).

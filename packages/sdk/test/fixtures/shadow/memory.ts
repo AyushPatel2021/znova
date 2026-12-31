@@ -6,11 +6,10 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import process from "node:process";
 
-process.stdin.setEncoding("utf8");
-let input = "";
-for await (const chunk of process.stdin) input += chunk;
+import { readRequest } from "../../../src/shadow-request.ts";
+
 type Files = readonly (readonly [string, string])[];
-const request = JSON.parse(input) as { readonly files?: Files };
+const request = JSON.parse(await readRequest()) as { readonly files?: Files };
 const append = (path: string, line: string): void => writeFileSync(path, `${existsSync(path) ? readFileSync(path, "utf8") : ""}${line}`);
 const path = ((request.files ?? []).find(([name]) => name === "parser-log.ts")?.[1] ?? "").replace(/^\/\/ /, "").trim();
 append(path, "started\n");

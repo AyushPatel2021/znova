@@ -7012,7 +7012,12 @@ measured unless marked as a guess.
       (`SHADOW_TIMEOUT_MS`, 30 s) times its folders, answered for as soon as it exits, its stderr kept to
       `SHADOW_STDERR_BYTES` = 16 KB, its answer capped at the sum of its folders' answer bounds and each
       folder's part at its own (`answerBytes`, #921 below); time is pooled within a batch. It waits at most `SHADOW_CLOSE_MS` = 2 s for
-      the compiler to close, and the build kills the group anyway. The startup probe (below) runs beside the copies and this
+      the compiler to close, and the build kills the group anyway. A build that is killed kills nothing, so the parser
+      ends itself (2026-12-31, #956; before, it and its compiler went on, each allowed its whole memory limit): the build
+      sends the request as one line and keeps the parser's stdin open, and once that closes the parser kills its own
+      group (`shadow-request.ts`). Signal handlers in the build were not chosen: a SIGKILL runs none. The sandbox and the
+      startup probe lead no group of their own: Ctrl-C reaches them, and a SIGKILL of the build alone does not (noted on
+      #747). The startup probe (below) runs beside the copies and this
       check, and both finish before any sandbox starts. A file Node could not load as it is (not UTF-8, types Node does
       not strip such as an `enum`, a syntax error) is not refused by the check, since a logic file the
       bundle reads, or a disabled one, may be such a file; it gets no hash, and the sandbox refuses to
@@ -7270,7 +7275,7 @@ measured unless marked as a guess.
       version; a test checks they and `package.json` `engines` agree) is refused (ZN-M036), and a
       startup probe (`probe.ts`) runs under exactly the sandbox's flags, `prlimit` and an fd 3 pipe,
       tries the four routes and must see each refused with `ERR_ACCESS_DENIED`, each built-in the flags turn
-      off (`PROBE_ABSENT`) absent, and nothing reach fd 3,
+      off (`PROBE_ABSENT`, the one list, handed to the probe on its command line) absent, and nothing reach fd 3,
       within `PROBE_TIMEOUT_MS` = 10 s (it answers in about 0.1 s) and printing at most
       `PROBE_OUTPUT_BYTES` = 4096 bytes on stdout and on stderr (its report is under 200); anything else
       (a route allowed or failing otherwise, a built-in present, a byte on fd 3, a report that is not JSON, a probe over
@@ -7735,7 +7740,8 @@ measured unless marked as a guess.
        The build checks the text against the schema with its own validator (`json-schema.ts`).
      - How (D4): from the syntax tree the module check's parser already holds (`shadow-parse.ts` calls
        `positions.ts` for each file without a finding), so no module code runs, no process starts and the answer
-       counts toward the parser's existing output bound (`SHADOW_OUTPUT_BYTES`). Recorded: each call of
+       counts toward the parser's answer bound, a base and each folder's share of its files and source since #944
+       (`answerBytes`). Recorded: each call of
        `defineModule`, `defineRoles`, `model` or `extend` imported from `@znova/sdk` (plain, aliased or through a
        namespace import; a local function of the same name records nothing), at its first argument, then every
        property key of the sections object, recursively through object literals, at the first character of the
