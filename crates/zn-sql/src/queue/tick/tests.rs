@@ -211,7 +211,20 @@ fn the_wait_item_takes_the_ticks_own_lock_and_answers_a_count() {
     assert_eq!(
         wait.statement.params,
         tick_item(TenantId(3)).statement.params,
-        "the key of the tick"
+        "the parameters of the tick's key"
     );
+    // Both lock the same expression of them, or the wait would not wait for the tick.
+    let key = |sql: &str| {
+        let (_, call) = sql.split_once("advisory_xact_lock(")?;
+        Some(call.split_once("))")?.0.to_owned())
+    };
+    let ticks = key(TICK);
+    assert!(
+        ticks
+            .as_deref()
+            .is_some_and(|k| k.contains("$1") && k.contains("$2")),
+        "{ticks:?}"
+    );
+    assert_eq!(key(TICK_WAIT), ticks, "the key of the tick");
     assert!(!wait.rows);
 }

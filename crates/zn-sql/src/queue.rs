@@ -357,9 +357,10 @@ pub const BUSY_KINDS: &str = "SELECT k.\"kind\" FROM \
      UNION ALL (SELECT 1 FROM \"zn_job\" AS y WHERE y.\"tenant_id\" = $1::int8 \
      AND y.\"state\" = 'parked' AND y.\"kind\" = k.\"kind\" LIMIT 1)) AS b LIMIT 1) AS busy";
 /// The tenant's schedule states for exactly the schedules `$2` (`[{name, cron}]`): a missing one, or
-/// one whose cron changed, becomes pending ([`PENDING_CRON`], due now); one already at its cron, or
-/// already pending, is left alone (an overdue firing still fires once); one no longer listed is
-/// deleted, so no stale state keeps a tenant due.
+/// one whose cron changed, becomes pending ([`PENDING_CRON`], due now) with no firing missed (one
+/// missed under the old cron is not made up); one already at its cron, or already pending, is left
+/// alone (an overdue firing still fires once); one no longer listed is deleted, so no stale state
+/// keeps a tenant due.
 const SCHEDULE_STATE: &str = "WITH s AS (SELECT x.\"name\", x.\"cron\" \
      FROM jsonb_to_recordset($2::jsonb) AS x(\"name\" text, \"cron\" text)), \
      gone AS (DELETE FROM \"zn_job_schedule\" AS g WHERE g.\"tenant_id\" = $1::int8 \
@@ -369,7 +370,7 @@ const SCHEDULE_STATE: &str = "WITH s AS (SELECT x.\"name\", x.\"cron\" \
      FROM \"zn_job_schedule\" AS j WHERE j.\"tenant_id\" = $1::int8 AND j.\"name\" = s.\"name\" \
      AND (j.\"cron\" = s.\"cron\" OR j.\"cron\" = '')) \
      ON CONFLICT (\"tenant_id\", \"name\") DO UPDATE SET \"cron\" = EXCLUDED.\"cron\", \
-     \"next_at\" = EXCLUDED.\"next_at\"";
+     \"next_at\" = EXCLUDED.\"next_at\", \"missed\" = false";
 /// Makes due now every schedule of the tenant that missed a firing while it was not admitted, so the
 /// next tick runs it once (one run for every missed firing) and clears the mark.
 const WAKE_MISSED: &str = "UPDATE \"zn_job_schedule\" SET \"next_at\" = now() \
@@ -680,8 +681,9 @@ pub async fn busy_kinds(tx: &Tx, kinds: &[String]) -> Result<Vec<String>, DbErro
 
 /// Writes the tenant's schedule states for exactly `schedules` (`(name, cron)` pairs), where a
 /// schedule is born: a new or changed one becomes pending (the next tick computes its first firing,
-/// and the cross-tenant due listing finds the tenant), an unchanged one keeps its next firing, and the
-/// states of schedules no longer listed are deleted. One statement; how many states became pending.
+/// and the cross-tenant due listing finds the tenant) and loses the mark of a firing missed under its
+/// old cron, an unchanged one keeps its next firing and its mark, and the states of schedules no
+/// longer listed are deleted. One statement; how many states became pending.
 ///
 /// # Errors
 /// As [`enqueue`].

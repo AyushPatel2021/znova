@@ -346,13 +346,13 @@ impl Rules<'_> {
     fn plan<'s>(&self, schedules: &'s [Schedule], states: &[queue::ScheduleState]) -> Plan<'s> {
         let mut plan = Plan::default();
         for s in schedules {
-            let state = states.iter().find(|st| st.name == s.name);
-            let current = state.filter(|st| st.cron == s.cron_text);
+            let current = states
+                .iter()
+                .find(|st| st.name == s.name && st.cron == s.cron_text);
             if current.is_some_and(|st| st.next_at > self.now) {
                 continue;
             }
-            let had_missed = state.is_some_and(|st| st.missed);
-            let (verdict, next) = self.decide(s, current.is_some(), had_missed);
+            let (verdict, next) = self.decide(s, current);
             plan.next_states.push(next);
             let Some(at) = current.map(|st| st.next_at) else {
                 continue;
@@ -369,10 +369,16 @@ impl Rules<'_> {
         plan
     }
 
-    /// The verdict on `s`, `due` now or only to be computed (new, or its cron changed), and its new
-    /// state. A due firing clears the mark when it runs and sets it when it is missed; one put off,
-    /// and a state only computed, keep the mark as it was.
-    fn decide(&self, s: &Schedule, due: bool, had_missed: bool) -> (Verdict, queue::ScheduleState) {
+    /// The verdict on `s`, due now by its state `current` or, without one, only to be computed (new,
+    /// or its cron changed), and its new state. A due firing clears the mark when it runs and sets it
+    /// when it is missed; one put off keeps the mark as it was. A computed state has none: a firing
+    /// missed under an old cron is not made up.
+    fn decide(
+        &self,
+        s: &Schedule,
+        current: Option<&queue::ScheduleState>,
+    ) -> (Verdict, queue::ScheduleState) {
+        let due = current.is_some();
         let verdict = if self.admit.kind(&s.job.kind, self.handlers) {
             Verdict::Runs
         } else if self.outdated {
@@ -397,11 +403,13 @@ impl Rules<'_> {
             name: s.name.clone(),
             cron: s.cron_text.clone(),
             next_at,
-            missed: if due && !put_off {
-                verdict == Verdict::Missed
-            } else {
-                had_missed
-            },
+            missed: current.is_some_and(|st| {
+                if put_off {
+                    st.missed
+                } else {
+                    verdict == Verdict::Missed
+                }
+            }),
         };
         (verdict, state)
     }

@@ -10,7 +10,7 @@
 //!    running one gets `run_at` now and the unpark keeps it;
 //! 3. a visit that parked is no barren visit: the loop visits again until the tenant leaves the
 //!    listing;
-//! 4. the unparker: an edge round unparks a page per statement with no listing and bounded per
+//! 4. the unparker: an edge round unparks a page per round trip with no listing and bounded per
 //!    round, a tenant leaves the pending set on the page that made nothing ready, the full pass runs
 //!    on the first round and then every pass, a new unparker (a restart) finishes through its first
 //!    pass, a tenant parked again after its unpark is caught by the next pass, the gauge counts every
@@ -377,7 +377,7 @@ fn config(pages: u32, pass: Duration) -> UnparkConfig {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn edge_rounds_unpark_a_page_a_statement_bounded_per_round() -> common::Result {
+async fn edge_rounds_unpark_a_page_a_round_trip_bounded_per_round() -> common::Result {
     let t = database().await?;
     listings(&t).await?;
     let owner = Admin::connect(t.owner_url()).await?;
@@ -621,26 +621,27 @@ async fn a_parked_job_counts_as_pending_for_its_kinds_firing() -> common::Result
 // ── 6. the unpark page waits for the tenant's running tick | #994 ──
 
 /// A tick that read its states before the page writes its mark after them: the page waits for that
-/// tick, so its wake sees the mark. Without the wait the tick's write lands on the woken row and the
-/// firing is lost until its next regular time. A page beside it (another tenant's) waits for nothing.
+/// tick, so its wake sees the mark. Without the wait, or with it inside the wake's own statement (whose
+/// snapshot is older than the wait), the wake finds no mark and the firing is lost until its next
+/// regular time. A page beside it (another tenant's) waits for nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unpark_page_waits_for_the_tick_that_read_its_states_before() -> common::Result {
     let t = database().await?;
     let owner = Admin::connect(t.owner_url()).await?;
     let worker = worker(&t, 10)?;
     parked(&owner, T1, 1).await?;
-    let missed = |now: i64| zn_sql::queue::ScheduleState {
+    let state = |now: i64, missed: bool| zn_sql::queue::ScheduleState {
         name: "test:monthly".into(),
         cron: "0 3 1 * *".into(),
         next_at: now + 1_000_000,
-        missed: true,
+        missed,
     };
-    // Marked missed by an earlier tick, its next regular firing far away.
+    // Nothing missed yet, its next regular firing far away.
     let tx = t.db().begin(T1).await?;
     let now = zn_sql::queue::try_tick(&tx)
         .await?
         .ok_or("the lock is free")?;
-    zn_sql::queue::set_schedules(&tx, &[missed(now)]).await?;
+    zn_sql::queue::set_schedules(&tx, &[state(now, false)]).await?;
     tx.commit().await?;
     // The running tick: its lock taken, its states read.
     let tick = t.db().begin(T1).await?;
@@ -651,7 +652,7 @@ async fn an_unpark_page_waits_for_the_tick_that_read_its_states_before() -> comm
     assert_eq!(worker.unpark_page(T2).await?, 0, "T2 waits for nothing");
     let behind_it = async {
         waits_for_an_advisory_lock(&owner).await?;
-        zn_sql::queue::set_schedules(&tick, &[missed(now)]).await?;
+        zn_sql::queue::set_schedules(&tick, &[state(now, true)]).await?;
         tick.commit().await?;
         common::Result::Ok(())
     };

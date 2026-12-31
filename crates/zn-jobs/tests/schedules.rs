@@ -613,3 +613,65 @@ async fn a_refusal_on_an_old_view_puts_the_firing_off() -> common::Result {
     assert!(state(t.db(), T1).await?.iter().all(|s| !s.missed));
     Ok(())
 }
+
+// ── a firing missed under an old cron is not made up | #994 ──
+
+/// The one state of `T1`.
+async fn only_state(db: &zn_sql::Db) -> common::Result<queue::ScheduleState> {
+    Ok(state(db, T1).await?.pop().ok_or("no state")?)
+}
+
+/// The state of `T1` marked missed under a cron that says 03:00, its next firing far away.
+async fn missed_at_three(db: &zn_sql::Db) -> common::Result {
+    let tx = db.begin(T1).await?;
+    let now = queue::try_tick(&tx).await?.ok_or("the tick lock is free")?;
+    let marked = queue::ScheduleState {
+        name: "sales:nightly".into(),
+        cron: "0 3 * * *".into(),
+        next_at: now + 1_000_000,
+        missed: true,
+    };
+    queue::set_schedules(&tx, &[marked]).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// How many schedules a release or an unpark page would make due now.
+async fn wakes(db: &zn_sql::Db) -> common::Result<u64> {
+    let tx = db.begin(T1).await?;
+    let woken = queue::wake_missed(&tx).await?;
+    tx.rollback().await?;
+    Ok(woken)
+}
+
+/// Both places that find a changed cron clear the mark, so no later wake fires at once for a time of
+/// the old cron. A cron that did not change keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_cron_forgets_the_firing_missed_under_the_old_one() -> common::Result {
+    let t = database().await?;
+    let installed = async |cron: &str| -> common::Result<u64> {
+        let tx = t.db().begin(T1).await?;
+        let listed = [("sales:nightly".to_owned(), cron.to_owned())];
+        let pending = queue::schedule_state(&tx, &listed).await?;
+        tx.commit().await?;
+        Ok(pending)
+    };
+    // The tick of a worker that already has the new cron, before the install step or without it.
+    missed_at_three(t.db()).await?;
+    tick(t.db(), T1, &[every("0 3 * * *")]).await?;
+    assert_eq!(wakes(t.db()).await?, 1, "the same cron keeps the mark");
+    let changed = tick(t.db(), T1, &[every("0 4 * * *")]).await?;
+    assert_eq!(changed.enqueued, Vec::<i64>::new());
+    let st = only_state(t.db()).await?;
+    assert_eq!((st.cron.as_str(), st.missed), ("0 4 * * *", false));
+    assert_eq!(wakes(t.db()).await?, 0, "the tick forgot it");
+
+    // The install step.
+    missed_at_three(t.db()).await?;
+    assert_eq!(installed("0 3 * * *").await?, 0);
+    assert_eq!(wakes(t.db()).await?, 1, "the same cron keeps the mark");
+    assert_eq!(installed("0 4 * * *").await?, 1);
+    let st = only_state(t.db()).await?;
+    assert_eq!((st.cron.as_str(), st.missed), ("", false), "pending");
+    Ok(())
+}

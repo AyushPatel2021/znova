@@ -2269,9 +2269,10 @@ only wake a worker sooner.
   after half the worker's retry window for its failures in a row (`zn_jobs::Config::retry_window`,
   30 s doubling up to an hour) plus up to as much jitter, at most one `ZN_JOBS_UNPARK_PASS_S`, so a failing
   listing is never sent every round. Then at most `ZN_JOBS_UNPARK_PAGES` (100 by default, 1 to 10,000,
-  `ZN-J747`) unpark statements, round robin over the pending tenants, each a page of `ZN_JOBS_BURY_PAGE`
+  `ZN-J747`) unpark pages, round robin over the pending tenants, each of `ZN_JOBS_BURY_PAGE`
   rows back to `ready` (`queue::UNPARK`, `MATERIALIZED`, `FOR UPDATE SKIP LOCKED`, guarded by the state)
-  in its own one-statement transaction within `ZN_JOBS_VISIT_MS`; a tenant leaves the set on a page that
+  in a transaction of its own within `ZN_JOBS_VISIT_MS`, three statements in one round trip (the wait for
+  the tenant's running tick, the page, the wake of its missed schedules: #994 below); a tenant leaves the set on a page that
   moves nothing, a pending tenant suspended again is dropped, an error keeps the rest pending for the next
   round. Rejected: burying such jobs after a grace. Work is lost when a suspension outlasts
   `ZN_JOBS_KEEP_DEAD_H` (a billing suspension can), the purge frees the idempotency keys so the same work
@@ -2710,7 +2711,8 @@ only wake a worker sooner.
   install executor sets `next_at = now()` on the tenant's marked schedules in the same transaction
   (`zn_sql::queue::wake_missed`, one statement, only on release), so the due listing finds the tenant
   and the next tick fires each of them once, however many firings were missed, and clears the mark.
-  A schedule whose cron changed counts from its new times; a firing missed under the old cron is not made up.
+  A schedule whose cron changed counts from its new times; a firing missed under the old cron is not made
+  up: the install step and the tick that find the change both clear the mark (2026-12-31, #994).
   A suspended tenant made active again (no command does that yet; the operator edits the control
   row) is woken the same way by its first unpark page (`queue::wake_missed_item`, in the page's own
   round trip; changed 2026-12-31, #994: it used to wait for its next regular firing, a month for a monthly

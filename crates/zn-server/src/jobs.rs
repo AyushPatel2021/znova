@@ -762,7 +762,8 @@ impl Unparking {
 
 /// Runs `unparking` after each read of the suspended tenants that succeeded
 /// ([`AppState::suspended_read`]) until aborted; a failed round is logged and the next one tries
-/// again. Each round is bounded (`ZN_JOBS_UNPARK_PAGES` statements, each within `ZN_JOBS_VISIT_MS`).
+/// again. Each round is bounded (`ZN_JOBS_UNPARK_PAGES` pages, each three statements in one round trip
+/// within `ZN_JOBS_VISIT_MS`).
 #[must_use]
 pub fn unpark(mut unparking: Unparking, state: AppState) -> JoinHandle<()> {
     tokio::spawn(async move {

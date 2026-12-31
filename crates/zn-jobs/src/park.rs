@@ -8,7 +8,7 @@
 //!
 //! - **Edge:** the tenants that left the view since the last fresh read go into a pending set, and
 //!   each round drains it first, one page ([`crate::Config::bury_page`], `ZN_JOBS_BURY_PAGE`) per
-//!   statement (`zn_sql::queue::unpark_item`); a tenant leaves the set on the page that makes no job
+//!   round trip ([`Worker::unpark_page`]); a tenant leaves the set on the page that makes no job
 //!   ready. No listing is needed: their ids are known.
 //! - **Full pass:** on the first round and then every [`UnparkConfig::pass`]
 //!   (`ZN_JOBS_UNPARK_PASS_S`), the tenants holding parked jobs are listed
@@ -19,7 +19,7 @@
 //!   it listed, the round still drains the pending set, and the pass is tried again after the
 //!   worker's retry window for its consecutive failures, half of it plus up to as much jitter, at
 //!   most one [`UnparkConfig::pass`], so a failing listing is never sent every round.
-//! - Each round sends at most [`UnparkConfig::pages`] (`ZN_JOBS_UNPARK_PAGES`) unpark statements, so
+//! - Each round sends at most [`UnparkConfig::pages`] (`ZN_JOBS_UNPARK_PAGES`) unpark pages, so
 //!   a reactivation never does unbounded work in one round (rule 18); the rest wait for the next one,
 //!   starting after the tenant the last one served, so one large tenant never holds the others back.
 //!
@@ -37,9 +37,9 @@ use zn_sql::{End, Item, Opening, Wave};
 use crate::Worker;
 use crate::error::JobsError;
 
-/// Unpark statements per round by default (`ZN_JOBS_UNPARK_PAGES`).
+/// Unpark pages per round by default (`ZN_JOBS_UNPARK_PAGES`).
 pub const UNPARK_PAGES: u32 = 100;
-/// The most unpark statements per round (`ZN_JOBS_UNPARK_PAGES`).
+/// The most unpark pages per round (`ZN_JOBS_UNPARK_PAGES`).
 pub const MAX_UNPARK_PAGES: u32 = 10_000;
 /// The time between two full passes by default (`ZN_JOBS_UNPARK_PASS_S`).
 pub const UNPARK_PASS: Duration = Duration::from_mins(1);
@@ -49,7 +49,7 @@ pub const MAX_UNPARK_PASS: Duration = Duration::from_hours(24);
 /// How an [`Unparker`] paces its rounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnparkConfig {
-    /// The most unpark statements one round sends (`ZN_JOBS_UNPARK_PAGES`, 1 to
+    /// The most unpark pages one round sends (`ZN_JOBS_UNPARK_PAGES`, 1 to
     /// [`MAX_UNPARK_PAGES`], else `ZN-J747`).
     pub pages: u32,
     /// The time between two full passes (`ZN_JOBS_UNPARK_PASS_S`, 1 s to [`MAX_UNPARK_PASS`], whole
@@ -85,7 +85,7 @@ pub fn check_unpark(config: &UnparkConfig) -> Result<(), JobsError> {
 /// What one [`Unparker::round`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Unparked {
-    /// Unpark statements it sent (at most [`UnparkConfig::pages`]).
+    /// Unpark pages it sent (at most [`UnparkConfig::pages`]).
     pub pages: u32,
     /// Jobs they made ready again.
     pub jobs: u64,
@@ -112,7 +112,7 @@ pub struct Unparker {
 
 impl Unparker {
     /// An unparker sending its statements through `worker` (its pool, its burial page as the
-    /// unpark page, its visit bound on each statement, its metrics).
+    /// unpark page, its visit bound on each round trip, its metrics).
     ///
     /// # Errors
     /// `ZN-J747` or `ZN-J748` ([`check_unpark`]).
@@ -131,7 +131,8 @@ impl Unparker {
     /// One round after a read of the host's suspended view that succeeded, at `now`: `resumed` the
     /// tenants that left the view since the last such read, `suspended` the view itself. Pending
     /// tenants suspended again are dropped; a full pass runs when due; then at most
-    /// [`UnparkConfig::pages`] unpark statements drain the pending set. Call it only on a fresh view:
+    /// [`UnparkConfig::pages`] unpark pages, each three statements in a transaction of one round trip
+    /// ([`Worker::unpark_page`]), drain the pending set. Call it only on a fresh view:
     /// on a stale one nothing may be unparked, since a tenant suspended meanwhile would be unparked.
     ///
     /// # Errors
