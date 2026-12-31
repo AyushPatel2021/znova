@@ -1138,6 +1138,16 @@ function stopListed(file: string): void {
   }
 }
 
+/** Stop the process group `child` was started to lead, what it started included. */
+function stopLed(child: ChildProcess): void {
+  if (child.pid === undefined) return;
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    // Gone, as it should be.
+  }
+}
+
 /** How `child` ended. */
 function ending(child: ChildProcess): Promise<{ readonly code: number | null; readonly signal: string | null }> {
   return new Promise((done, failed) => {
@@ -1161,6 +1171,8 @@ async function parseAlone(pieces: readonly (string | Uint8Array)[], end: boolean
     err += chunk;
   });
   child.stdin.on("error", () => undefined);
+  // A parser that never ends fails the test by its signal, and hangs nothing.
+  const guard = setTimeout(() => stopLed(child), FAR_MS);
   try {
     for (const piece of pieces) {
       await new Promise<void>((done) => {
@@ -1175,7 +1187,8 @@ async function parseAlone(pieces: readonly (string | Uint8Array)[], end: boolean
     await closed;
     return out;
   } finally {
-    child.kill("SIGKILL");
+    clearTimeout(guard);
+    stopLed(child);
   }
 }
 
@@ -1195,6 +1208,7 @@ test("a build killed while its check runs takes the parser and its compiler with
       const ended = ending(child);
       try {
         const [parser, compiler] = await started(pids);
+        // Both live before the kill: SIGCONT changes nothing for a running process and throws for one that is gone.
         for (const pid of [parser, compiler]) process.kill(pid, "SIGCONT");
         child.kill(signal);
         assert.deepEqual(await ended, { code: null, signal });
@@ -1213,12 +1227,15 @@ test("a parser that leads no process group just exits when its input ends after 
     const silent = standIn(join(dir, "silent"), `echo $PPID >> '${pids}'\necho $$ >> '${pids}'\nexec sleep 600`);
     const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", PARSE], { env: {}, stdio: ["pipe", "ignore", "ignore"] });
     const ended = ending(child);
+    // A parser that goes on after its input ended fails the test by its signal, and hangs nothing.
+    const guard = setTimeout(() => child.kill("SIGKILL"), FAR_MS);
     try {
       child.stdin.write(`${JSON.stringify({ files: [["a.ts", "export {};\n"]], requestMs: FAR_MS, compiler: silent })}\n`);
       await started(pids);
       child.stdin.end();
       assert.deepEqual(await ended, { code: 1, signal: null });
     } finally {
+      clearTimeout(guard);
       child.kill("SIGKILL");
       stopListed(pids);
     }

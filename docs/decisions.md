@@ -7016,9 +7016,9 @@ measured unless marked as a guess.
       ends itself (2026-12-31, #956; before, it and its compiler went on, each allowed its whole memory limit): the build
       sends the request as one line and keeps the parser's stdin open, and once that closes the parser kills its own
       group (`shadow-request.ts`). Signal handlers in the build were not chosen: a SIGKILL runs none. The sandbox and the
-      startup probe lead no group of their own: Ctrl-C reaches them, and a SIGKILL of the build alone does not (noted on
-      #747). The startup probe (below) runs beside the copies and this
-      check, and both finish before any sandbox starts. A file Node could not load as it is (not UTF-8, types Node does
+      startup probe lead no group of their own: Ctrl-C reaches them, and a SIGKILL of the build alone does not (noted
+      on #747). The startup probe (below) runs beside the copies and this check, and both finish before any sandbox
+      starts. A file Node could not load as it is (not UTF-8, types Node does
       not strip such as an `enum`, a syntax error) is not refused by the check, since a logic file the
       bundle reads, or a disabled one, may be such a file; it gets no hash, and the sandbox refuses to
       load it with the reason (ZN-M092). The parent hashes the exact bytes of every file it read

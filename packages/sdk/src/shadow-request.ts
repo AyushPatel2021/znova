@@ -7,10 +7,14 @@
 import process from "node:process";
 
 /**
- * The request: stdin up to its first line break, or all of it when it ends without one (the parser run alone by hand
- * or by a test; a build killed while it writes leaves half a request, which does not parse and starts no compiler). After the line stdin is only watched, and its end or an error of it stops this process and what it
- * started ({@link stopGroup}). The watch never keeps the process alive, and it is an event like any other: a long
- * synchronous step (parsing one large file, say) ends first.
+ * The request: stdin up to its first line break, or all of it when it ends without one. The second is for the parser
+ * run alone, by hand or by a test: such an input must not end in a line break, or its end stops the parser before it
+ * answers. A build killed while it writes leaves half a request, which does not parse and starts no compiler; when only
+ * the last line break is missing the request still parses, and that parser runs on to its answer or its own deadlines.
+ *
+ * After the line stdin is only watched, and its end or an error of it stops this process and what it started
+ * ({@link stopGroup}). The watch never keeps the process alive, and it is an event like any other: a long synchronous
+ * step (parsing one large file, say) ends first.
  */
 export function readRequest(): Promise<string> {
   const { stdin } = process;

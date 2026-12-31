@@ -18,10 +18,11 @@
 // parser starts), in a process group the
 // build stops: within SHADOW_TIMEOUT_MS (`ZN_BUILD_CHECK_MS`), as soon as the child exits, and
 // when the answer is in. A build that is killed stops nothing, so the parser watches its stdin, which the build keeps
-// open, and stops the group itself when it closes (`shadow-request.ts`, #956). Its stderr is kept up to SHADOW_STDERR_BYTES for the error message, apart from
-// its stage marks (`STAGE_MARK`), of which the last names where a failed parser was; its answer is capped
-// at SHADOW_OUTPUT_BYTES (`ZN_BUILD_CHECK_ANSWER_BYTES`) per folder plus each folder's share of its files and source
-// (`answerBytes`, #921). Each compiler request has its own deadline inside the parser
+// open, and stops the group itself when it closes (`shadow-request.ts`, #956). Its stderr is kept up to
+// SHADOW_STDERR_BYTES for the error message, apart from its stage marks (`STAGE_MARK`), of which the last names
+// where a failed parser was; its answer is capped at SHADOW_OUTPUT_BYTES (`ZN_BUILD_CHECK_ANSWER_BYTES`) per folder
+// plus each folder's share of its files and source (`answerBytes`, #921). Each compiler request has its own deadline
+// inside the parser
 // (`ZN_BUILD_CHECK_REQUEST_MS`; the batch's syntax trees, asked as one program of its sources, get it per folder;
 // both that request and the time bound get the batch's size allowance on top, `sizeMs`, from
 // `ZN_BUILD_CHECK_FILE_MS` and `ZN_BUILD_CHECK_MB_MS`): a compiler that stopped or did not answer in time ends the parser with

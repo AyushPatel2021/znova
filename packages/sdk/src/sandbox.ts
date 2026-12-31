@@ -69,9 +69,9 @@ export const PROBE_OUTPUT_BYTES = 4096;
 /** The routes to fd 3 `probe.ts` tries; each must come back "refused". */
 export const PROBE_ROUTES = ["pipe", "socket", "reopen", "tcp"] as const;
 /**
- * The built-ins `sandboxFlags` turns off, the one list of them: `probe.ts` gets the names from here and must find each one absent (`node:<name>`), so a Node on
- * which a flag stops turning one off is refused. The permission model did not guard `node:sqlite` before
- * Node 26.15.1; it stays off, since an absent built-in needs no guard.
+ * The built-ins `sandboxFlags` turns off, the one list of them: `probe.ts` gets the names from here and must find each
+ * one absent (`node:<name>`), so a Node on which a flag stops turning one off is refused. The permission model did not
+ * guard `node:sqlite` before Node 26.15.1; it stays off, since an absent built-in needs no guard.
  */
 export const PROBE_ABSENT = ["sqlite"] as const;
 
