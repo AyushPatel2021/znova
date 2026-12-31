@@ -23593,7 +23593,9 @@ shipped with modules; screens format in the browser, documents and mail on the s
   (`ZN-E230`). The money context holds only the keys that apply. They cost no statement: one small column per row of
   a batch already read, and they count toward the 64 paths of `ZN-E236`. The check judges what the settle has written
   when it computes the total, so a currency a line computes from its order settles before it (2.3 "One settle
-  order": it ranks lower), and switching the order alone passes. It runs once per
+  order": it ranks lower), and switching the order alone passes. One function that writes the line's currency
+  and also reads the order's total is a loop with it, which has no such order: a switch of the order is refused.
+  The way out is a function for each, which leaves no loop. It runs once per
   write, over what the whole write leaves: an order with two lines in dollars is put right in one write that changes
   both, while one that changes or deletes only one of them is refused, since the other still mixes. A delete is judged
   on settled values (2.3), so when its rule reads a total whose rows do not agree yet, the write is refused at the

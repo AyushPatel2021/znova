@@ -2092,11 +2092,12 @@ fn a_decimal_figure_over_money_needs_one_currency_and_not_the_order_s() -> Resul
     })?
 }
 
-/// [`COSTS`] with the line's `cost_in` computed by `function` from the order's currency (and what else
-/// `depends` names), and `more` line fields of the same function.
-fn follows_order(sales: &mut Json, function: &str, depends: &[&str], more: Option<Json>) -> Result {
+/// [`COSTS`] with line fields computed from the order: `cost_in` by the first of `computes`, a function
+/// and its `depends`, and with a second one also `half`, half of the order's costs, by that one (the
+/// same function twice writes both).
+fn follows_order(sales: &mut Json, computes: &[(&str, &[&str])]) -> Result {
     COSTS(sales)?;
-    let compute = json!({"function": function, "store": true, "depends": depends});
+    let compute = |(function, depends): (&str, &[&str])| json!({"function": function, "store": true, "depends": depends});
     let line = sales["models"]
         .as_array_mut()
         .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order_line"))
@@ -2107,15 +2108,19 @@ fn follows_order(sales: &mut Json, function: &str, depends: &[&str], more: Optio
         .find(|f| f["name"] == "cost_in")
         .ok_or("no cost_in")?;
     cost_in["readonly"] = json!(true);
-    cost_in["compute"] = compute.clone();
-    if let Some(mut field) = more {
-        field["compute"] = compute;
-        line.push(field);
+    cost_in["compute"] = compute(computes[0]);
+    if let Some(&half) = computes.get(1) {
+        line.push(
+            json!({"name": "half", "stable_id": 92, "label": "Half", "help": "Half of the costs",
+                   "type": {"kind": "decimal", "precision": 14, "scale": 2},
+                   "readonly": true, "compute": compute(half)}),
+        );
     }
+    let functions: std::collections::BTreeSet<&str> = computes.iter().map(|c| c.0).collect();
     let exports = sales["logic"]["exports"]
         .as_array_mut()
         .ok_or("no exports")?;
-    exports.push(json!(function));
+    exports.extend(functions.into_iter().map(|f| json!(f)));
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     Ok(())
 }
@@ -2138,7 +2143,7 @@ async fn following_order(s: &Server, number: &str, costs: &[&str]) -> Result<(i6
 fn an_order_and_its_computed_line_currencies_switch_together() -> Result {
     zn_sql::block_on(async {
         const FOLLOWS: Patch<'static> =
-            &|sales| follows_order(sales, "lineCostIn", &["order.currency"], None);
+            &|sales| follows_order(sales, &[("lineCostIn", &["order.currency"])]);
         let (s, usd) = costs_shop(FOLLOWS).await?;
         let (id, lines) = following_order(&s, "S1", &["100", "50.5"]).await?;
         assert_eq!(read_order(&s, id).await?["costs"], json!("150.50"));
@@ -2231,25 +2236,53 @@ fn a_delete_whose_rule_reads_a_total_over_two_currencies_is_refused_there() -> R
     })?
 }
 
-/// One line function writes the line's currency and half of the order's total, so the two feed each
-/// other and run together.
+/// One line function that writes the line's currency and reads the order's total feeds the total and is
+/// fed by it: a loop, which has no order to settle in, so switching the order is refused. A function
+/// each leaves no loop: the currency, then the total, then the half of it.
 #[test]
-fn a_line_function_in_a_loop_with_the_total_switches_with_its_order() -> Result {
-    zn_sql::block_on(async {
-        const LOOP: Patch<'static> = &|sales| {
-            let half = json!({"name": "half", "stable_id": 92, "label": "Half", "help": "Half of the costs",
-                              "type": {"kind": "decimal", "precision": 14, "scale": 2},
-                              "readonly": true});
-            let depends = ["order.currency", "order.costs"];
-            follows_order(sales, "lineHalf", &depends, Some(half))
-        };
-        let (s, usd) = costs_shop(LOOP).await?;
-        let (id, lines) = following_order(&s, "O1", &["100", "50"]).await?;
-        assert_eq!(line_record(&s, lines[0]).await?["half"], json!("75.00"));
-        let ((status, body), _) = patch_counted(&s, id, json!({"currency": usd})).await?;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["record"]["costs"], json!("150.00"));
-        assert_eq!(line_record(&s, lines[0]).await?["cost_in"], json!(usd));
-        Ok(())
-    })?
+fn a_line_currency_in_a_loop_with_the_total_refuses_a_switch_and_apart_from_it_follows() -> Result {
+    const LOOP: Patch<'static> = &|sales| {
+        let both: (&str, &[&str]) = ("lineLoop", &["order.currency", "order.costs"]);
+        follows_order(sales, &[both, both])
+    };
+    const APART: Patch<'static> = &|sales| {
+        let computes: [(&str, &[&str]); 2] = [
+            ("lineCostIn", &["order.currency"]),
+            ("lineHalf", &["order.costs"]),
+        ];
+        follows_order(sales, &computes)
+    };
+    for (patch, accepted) in [(LOOP, false), (APART, true)] {
+        zn_sql::block_on(async {
+            let (s, usd) = costs_shop(patch).await?;
+            let (id, lines) = following_order(&s, "O1", &["100", "50"]).await?;
+            assert_eq!(line_record(&s, lines[0]).await?["half"], json!("75.00"));
+            // Without a switch the loop settles: the total, then the line, until nothing changes.
+            let cost = update("sales:order_line", lines[1], &json!({"cost": "60"}));
+            let (status, body) = run_ops(&s, id, &json!([cost])).await?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (answer, _) = patch_counted(&s, id, json!({"currency": usd})).await?;
+            let to = if accepted {
+                assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+                usd
+            } else {
+                assert_mixed(&answer, "the loop");
+                CURRENCY
+            };
+            let after = read_order(&s, id).await?;
+            assert_eq!(
+                (&after["currency"], &after["costs"]),
+                (&json!(to), &json!("160.00"))
+            );
+            for line in lines {
+                let line = line_record(&s, line).await?;
+                assert_eq!(
+                    (&line["cost_in"], &line["half"]),
+                    (&json!(to), &json!("80.00"))
+                );
+            }
+            Result::Ok(())
+        })??;
+    }
+    Ok(())
 }

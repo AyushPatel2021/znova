@@ -82,8 +82,8 @@
 //!   (`packages/sdk/test/money.test.ts` pins that form); `costs_cut` cuts it to the order's currency,
 //!   `costs_figure` writes it into a decimal and `shared_costs` sums the lines of a `ref_many`; for the
 //!   money tests that add those fields (`tests/money.rs`, #996).
-//! - `lineCostIn` (a line's `cost_in`, its order's currency) and `lineHalf` (that and `half`, half of
-//!   its order's `costs`, in one function: a loop with `costs`), for the same tests.
+//! - `lineCostIn` (a line's `cost_in`, its order's currency), `lineHalf` (`half`, half of its order's
+//!   `costs`) and `lineLoop` (both in one function: a loop with `costs`), for the same tests.
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -367,10 +367,13 @@ const __lineCostInS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\
 export function lineCostIn(batch) {
   return __znRecords.compute((r) => r.order === null ? null : r.order.currency, "cost_in", { k: "ref" }, __lineCostInS, batch);
 }
-const __lineHalfS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"currency\":{\"k\":\"ref\"},\"costs\":{\"k\":\"money\"}}}}");
+const __lineHalfS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"costs\":{\"k\":\"money\"},\"currency\":{\"k\":\"ref\"}}}}");
 export function lineHalf(batch) {
+  return __znRecords.compute((r) => r.order === null ? null : String(Number(r.order.costs ?? 0) / 2), "half", { k: "decimal" }, __lineHalfS, batch);
+}
+export function lineLoop(batch) {
   const costIn = __znRecords.compute((r) => r.order === null ? null : r.order.currency, "cost_in", { k: "ref" }, __lineHalfS, batch);
-  const half = __znRecords.compute((r) => r.order === null ? null : String(Number(r.order.costs ?? 0) / 2), "half", { k: "decimal" }, __lineHalfS, batch);
+  const half = lineHalf(batch);
   return { cols: { ...costIn.cols, ...half.cols }, valid: { ...costIn.valid, ...half.valid } };
 }
 export function openSet(batch, params) {
