@@ -241,6 +241,12 @@ A release runs the steps it recorded (#985; decisions 5 "The install executor", 
 (`install-0013-steps`, `zn_install::steps`) holds its plan's steps, so a later planner no longer strands a pending contract
 or a stopped upgrade; `zn plan` shows the pending contract, and the upgrade gate finishes a stopped run of the release
 before and runs the contract it left. #982, #987 and #906 build on it; an older `zn` planning on a newer database is #986.
+Decimal and money paths (#982 PR 1, the gate; decisions 5 "Indexes for declared paths", *Leakproof comparisons*): under
+row-level security a `numeric` comparison is never an index condition, so such a path reads the whole tenant;
+`crates/zn-sql/tests/index_paths.rs` explains every comparison of every column type as the application role and lists
+`numeric` as open. The upgrade fixture has a decimal amount in an order and a rule, and the upgrade gate compares numbers
+exactly. Next: PR 2 (the key function, its trigger and the start's check), after #986, then PR 3 (the key columns and
+their fill) and PR 4 (the reads).
 The server's outbound client (EG1, #943; decisions 7.2 "Shared bounds"): the start builds one `zn_egress::Egress`
 from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; out of range `ZN-H430` with `ZN-G819`,
 root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).

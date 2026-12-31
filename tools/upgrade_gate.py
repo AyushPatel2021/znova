@@ -38,6 +38,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from decimal import Decimal
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -820,7 +821,7 @@ def rows(pg: Pg, table: str, info: dict) -> dict[str, dict]:
     key = "json_build_array(" + ", ".join(f"t.{quote(c)}" for c in info["pk"]) + ")::text" if info["pk"] else "''"
     out: dict[str, dict] = {}
     for k, row in pg.query(f"SELECT {key}, row_to_json(t)::text FROM {quote(table)} t", timeout=120):
-        value = json.loads(row)
+        value = stored_row(row)
         if not info["pk"]:
             base = hashlib.sha256(row.encode()).hexdigest()[:16]
             n = 0
@@ -1171,10 +1172,7 @@ def read_back(port: int, seed: dict, state: State, tenants: list[str], label: st
             if status != 200:
                 out.append(f"{label}: {t['key']} {ref} reads {status}")
                 continue
-            rec = body["record"]
-            for field, value in wanted.items():
-                if not same(rec.get(field), value):
-                    out.append(f"{label}: {t['key']} {ref} field {field} reads {rec.get(field)!r}, the seed wrote {value!r}")
+            out.extend(f"{label}: {t['key']} {ref} {p}" for p in record_problems(body["record"], wanted))
     return out
 
 
@@ -1183,8 +1181,6 @@ def same(got, wanted) -> bool:
         return sorted(map(json.dumps, got)) == sorted(map(json.dumps, wanted))
     if isinstance(wanted, str) and isinstance(got, str) and re.fullmatch(r"-?\d+(\.\d+)?", wanted):
         try:
-            from decimal import Decimal
-
             return Decimal(got) == Decimal(wanted)
         except ArithmeticError:
             return False
@@ -1490,13 +1486,13 @@ def seed_host(seed: dict, key: str) -> str:
 
 
 def resolve_known(values: dict, model: str, ids: dict, targets: dict) -> dict:
-    """The seed's values as the record API reads them back: references to seed records as their ids;
-    references to shipped records are left out (their ids are the release's own)."""
+    """The seed's values as the record API reads them back: references to seed records as their ids; a null the
+    seed writes stays null; references to shipped records are left out (their ids are the release's own)."""
     out = {}
     for name, v in values.items():
         target = targets.get((model, name))
         r = resolve_ids(v, ids) if target else v
-        if r is not None:
+        if r is not None or v is None:
             out[name] = r
     return out
 
@@ -1795,6 +1791,27 @@ def release_rows(before: dict, after: dict) -> tuple[list[str], list[str]]:
     return lines, []
 
 
+# ── exact values (decisions 5 "RO2 gate", #982) ──
+
+
+def stored_row(text: str) -> dict:
+    """A row as `row_to_json` wrote it, its numbers with a fraction as exact decimals: read as floats, two decimals
+    that differ after about 16 digits would compare equal and check 2 would call a changed value kept."""
+    return json.loads(text, parse_float=Decimal)
+
+
+def record_problems(record: dict, wanted: dict) -> list[str]:
+    """The fields of a record the API answered that do not hold what the seed wrote. A field that is left out is a
+    problem even where the seed wrote null."""
+    out = []
+    for field, value in wanted.items():
+        if field not in record:
+            out.append(f"field {field} is not in the answer, the seed wrote {value!r}")
+        elif not same(record[field], value):
+            out.append(f"field {field} reads {record[field]!r}, the seed wrote {value!r}")
+    return out
+
+
 def closure_self_test() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1888,6 +1905,24 @@ def self_test() -> None:
     assert value_problems(before, after) == []
     VALUE_CHANGES.clear()
     VALUE_CHANGES.update(saved)
+    # Values are compared exactly: a decimal that differs past a float's digits is a change, another scale is not,
+    # and a null the seed wrote is read back as null.
+    exact = {n: {"t": {"columns": ["tenant_id", "id", "v"], "rows": {"[1,1]": stored_row(f'{{"tenant_id":1,"id":1,"v":{v}}}')}}}
+             for n, v in (("long", "12345678901234567890.123456"), ("other", "12345678901234567890.123457"),
+                          ("short", "1.5"), ("scaled", "1.50"), ("null", "null"))}
+    assert float("12345678901234567890.123456") == float("12345678901234567890.123457"), "floats cannot tell them apart"
+    assert any("column v changed" in p for p in value_problems(exact["long"], exact["other"]))
+    assert changed(exact["long"], exact["other"]) == {"t.v"}
+    assert value_problems(exact["short"], exact["scaled"]) == []
+    assert any("column v changed" in p for p in value_problems(exact["short"], exact["null"]))
+    known = resolve_known({"amount": None, "to": {"$key": "base.eur"}, "by": {"$key": "x"}}, "m:a", {"x": 7},
+                          {("m:a", "to"): "m:a", ("m:a", "by"): "m:a"})
+    assert known == {"amount": None, "by": 7}, known
+    assert record_problems({"amount": None, "by": 7}, known) == []
+    assert record_problems({"by": 7}, known) == ["field amount is not in the answer, the seed wrote None"]
+    assert record_problems({"amount": "0.000000", "by": 7}, known) == ["field amount reads '0.000000', the seed wrote None"]
+    assert record_problems({"amount": "-2.500000"}, {"amount": "-2.5"}) == []
+    assert len(record_problems({"amount": "12345678901234567890.123457"}, {"amount": "12345678901234567890.123456"})) == 1
     # A module upgrade: its zn_module row, the sync key, the relax mark and the audit head move, with one
     # module.install record per moved tenant; nothing else, and only for a module whose manifest changed.
     mb = {
