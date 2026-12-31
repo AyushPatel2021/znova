@@ -1453,6 +1453,18 @@ const WRITE_RUN_OPS_ALONE: Family = Family {
            otherwise together).",
 };
 
+const WRITE_RUN_OPS_UNSETTLED: Family = Family {
+    name: "zn_write_run_ops_unsettled_total",
+    help: "Ops of delete runs sent op by op before anything was sent, because the run's own \
+           deletes change a stored value its rule reads (decisions 2.3 \"Writes in runs\").",
+};
+const WRITE_SETTLES: Family = Family {
+    name: "zn_write_settles_total",
+    help: "Settles of stored computes in the middle of a write, before a delete whose rules read \
+           one that is due, by what they settle: read (the computes the rules read and what feeds \
+           them) or every (all that is due, for a rule with a column the write path cannot place).",
+};
+
 /// The write path's runs ([`crate::records::RunMeter`]).
 pub struct WriteRuns(pub AppState);
 
@@ -1471,6 +1483,10 @@ impl Source for WriteRuns {
             out.counter(WRITE_RUNS, &[("outcome", outcome)], n as f64);
         }
         out.counter(WRITE_RUN_OPS_ALONE, &[], s.static_ops as f64);
+        out.counter(WRITE_RUN_OPS_UNSETTLED, &[], s.unsettled_ops as f64);
+        for (of, n) in [("read", s.settles_named), ("every", s.settles_every)] {
+            out.counter(WRITE_SETTLES, &[("of", of)], n as f64);
+        }
     }
 }
 

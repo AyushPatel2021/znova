@@ -41,3 +41,6 @@ pub use runtime::InputBytes;
 
 // Appended: what an outside write's logic loads read as gone while a delete job deletes (#833).
 mod hide;
+
+// Appended: the settle before a delete (docs/decisions.md 2.3 "Writes in runs").
+pub use effects::{Only, delete_sets_off};

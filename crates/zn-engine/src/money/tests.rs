@@ -284,6 +284,33 @@ fn a_cut_formula_is_deferred_whatever_defer_says() {
     assert_eq!(fits(&reg, record, &written), Ok(Vec::new()));
 }
 
+#[test]
+fn a_settle_before_the_last_op_defers_plain_and_computed_refits_alike() {
+    for reg in [registry(true), cut_total()] {
+        let record = reg.model("calc:record").unwrap();
+        let every = |names: &[&str]| {
+            let (now, later) = fits_deferring_every(&reg, record, &columns(record, names)).unwrap();
+            (shape(record, &now), shape(record, &later))
+        };
+        // The plain `fee` waits too: a later op may still write one that fits.
+        assert_eq!(every(&["currency"]), (vec![], vec![fee(), total()]));
+        // What the update writes itself is fitted in its statement.
+        assert_eq!(every(&["currency", "total"]), (vec![total()], vec![fee()]));
+        assert_eq!(every(&["fee"]), (vec![fee()], vec![]));
+        assert_eq!(every(&[]), (vec![], vec![]));
+    }
+    // Decimals never change through an update, whatever waits.
+    let reg = registry(true);
+    let currency = reg.get(reg.currency().unwrap().model).unwrap();
+    let decimals = columns(currency, &["decimals"]);
+    assert_eq!(
+        fits_deferring_every(&reg, currency, &decimals)
+            .unwrap_err()
+            .code(),
+        "ZN-H873"
+    );
+}
+
 /// The fits of an update for which nothing may recompute (`defer` always false): the statement's,
 /// then the deferred ones.
 fn update_fits(reg: &Registry, model: &Model, written: &[Ident]) -> (Vec<Fit>, Vec<Fit>) {

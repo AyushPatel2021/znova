@@ -85,6 +85,23 @@ pub fn fits_deferring(
     write: Write,
     defer: impl Fn(&Field) -> bool,
 ) -> Result<(Vec<Fit>, Vec<Fit>), Refusal> {
+    split(reg, model, written, write, |field, currency| {
+        field
+            .compute
+            .as_ref()
+            .is_some_and(|c| follows_currency(&c.depends, currency) || defer(field))
+    })
+}
+
+/// [`fits_deferring`], `later` answering for each re-fitted field, plain ones included, with the
+/// name of its currency field, whether its re-fit leaves the statement.
+fn split(
+    reg: &Registry,
+    model: &Model,
+    written: &[Ident],
+    write: Write,
+    later: impl Fn(&Field, &str) -> bool,
+) -> Result<(Vec<Fit>, Vec<Fit>), Refusal> {
     if write == Write::Update
         && let Some(currency) = reg.currency()
         && currency.model == model.handle()
@@ -117,11 +134,7 @@ pub fn fits_deferring(
         if !written.contains(column) && !refitted {
             continue;
         }
-        let later = refitted
-            && field
-                .compute
-                .as_ref()
-                .is_some_and(|c| follows_currency(&c.depends, currency) || defer(field));
+        let later = refitted && later(field, currency);
         let at = u16::try_from(i)
             .map_err(|_| Refusal::Internal(format!("{:?} has too many fields", model.id)))?;
         if table.is_none() {
@@ -187,6 +200,22 @@ pub fn follows_currency(depends: &[String], currency: &str) -> bool {
             || d.strip_prefix(currency)
                 .is_some_and(|rest| rest.starts_with('.'))
     })
+}
+
+/// The fits of an update that is not the last to touch its rows (a settle in the middle of a write
+/// set, docs/decisions.md 2.3 "Writes in runs"): every money column it leaves out whose currency it
+/// writes is deferred, plain or computed, since a later op may still write or recompute any of them
+/// into a value that fits. The caller judges them all once the write is done, against what is
+/// stored then. The columns it writes are fitted in the statement, as [`fits_deferring`] does.
+///
+/// # Errors
+/// As [`fits_deferring`].
+pub fn fits_deferring_every(
+    reg: &Registry,
+    model: &Model,
+    written: &[Ident],
+) -> Result<(Vec<Fit>, Vec<Fit>), Refusal> {
+    split(reg, model, written, Write::Update, |_, _| true)
 }
 
 // ── What the run-time mix check compares (docs/decisions.md 7.20 part 5) | #996 ──

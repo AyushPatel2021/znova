@@ -4,7 +4,7 @@
 //!   modules may export the same name. A group's batch holds the union of its fields' `depends`, and
 //!   its result one column per field naming the function.
 //! - A model's stored computes run in dependency order: a group after the groups computing a field its
-//!   `depends` name on the same model.
+//!   `depends` name on the same model. A settle orders the groups of every model by [`Plan::rank`].
 //! - Every `depends` path of a stored compute or a logic constraint is watched at each model it passes
 //!   through: a change to the field the path reads next there (or, past a `children` hop, to the
 //!   inverse reference that ties a row to its parent) makes the owner rows reached by walking the path
@@ -67,39 +67,48 @@ pub struct Watch {
     pub triggers: BTreeSet<String>,
 }
 
-/// The logic of an installation, by model. Its maps hash with a fixed seed ([`Fixed`]): their keys
-/// are handles of the registry, never input, and a lookup costs the same in every process (#965).
+/// The logic of an installation, by model. Its maps hash with a fixed seed ([`FixedSeed`]): their
+/// keys come from the installed registry (handles and manifest field names), never request input,
+/// and a lookup costs the same in every process (#965).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plan {
-    computes: HashMap<ModelRef, Vec<Group>, Fixed>,
-    defaults: HashMap<ModelRef, Vec<Group>, Fixed>,
-    watches: HashMap<ModelRef, Vec<Watch>, Fixed>,
+    computes: HashMap<ModelRef, Vec<Group>, FixedSeed>,
+    defaults: HashMap<ModelRef, Vec<Group>, FixedSeed>,
+    watches: HashMap<ModelRef, Vec<Watch>, FixedSeed>,
     /// Stored formula computes by model: `(field, expression at ROOT_ALIAS)` in dependency order.
-    formulas: HashMap<ModelRef, Vec<(String, Expr)>, Fixed>,
+    formulas: HashMap<ModelRef, Vec<(String, Expr)>, FixedSeed>,
     /// Formulas that did not compile: never after a clean `zn check` (`ZN-F299`), kept so a caller
     /// can refuse to serve rather than skip one silently.
     formula_errors: Vec<CompileError>,
     /// The stored `ref` fields pointing at each model, for the walk of a delete.
-    incoming: HashMap<ModelRef, Vec<Incoming>, Fixed>,
+    incoming: HashMap<ModelRef, Vec<Incoming>, FixedSeed>,
     /// The stored computed columns of every model, by table ([`Plan::stored_columns`]).
     stored: StoredColumns,
     /// The models some `ref_many` field targets ([`Plan::linked`]).
-    linked: HashSet<ModelRef, Fixed>,
+    linked: HashSet<ModelRef, FixedSeed>,
     /// Per owner and target: the watches that make it due ([`Plan::watchers`]), in registry model
     /// order then watch order. Built once with the plan, from the watches alone.
-    watchers: HashMap<(ModelRef, Target), Vec<Watcher>, Fixed>,
+    watchers: HashMap<(ModelRef, Target), Vec<Watcher>, FixedSeed>,
     /// Every `ref` and `ref_many` field pointing at each model ([`Plan::referring`]).
-    referring: HashMap<ModelRef, Vec<FieldAt>, Fixed>,
+    referring: HashMap<ModelRef, Vec<FieldAt>, FixedSeed>,
+    /// Per group writing an amount in a currency another group of its model computes: those groups.
+    /// Nearly always empty.
+    currencies: HashMap<(ModelRef, usize), Vec<usize>, FixedSeed>,
+    /// The rank of each of a model's compute groups ([`Plan::rank`]).
+    ranks: Vec<usize>,
+    /// Where the ranks of a model's groups start in `ranks`; no entry without groups.
+    rank_starts: HashMap<ModelRef, usize, FixedSeed>,
 }
 
 /// The hasher of the plan's maps: std's `SipHash` with its fixed keys (`DefaultHasher::new`), so
 /// where a key lands, and with it what a lookup costs, is the same in every process. The random
-/// seed of `RandomState` guards maps keyed by input against collision floods; these are keyed by
-/// registry handles.
-pub type Fixed = BuildHasherDefault<DefaultHasher>;
+/// seed of `RandomState` guards maps keyed by input against collision floods; these keys come from the
+/// installed registry (handles and manifest field names), never request input.
+type FixedSeed = BuildHasherDefault<DefaultHasher>;
 
-/// Columns by table: [`Plan::stored_columns`].
-pub type StoredColumns = HashMap<Ident, HashSet<Ident>>;
+/// The stored computed columns by table, each with the compute group writing it (the model and the
+/// index in its [`Plan::computes`]): [`Plan::stored_columns`].
+pub type StoredColumns = HashMap<Ident, HashMap<Ident, (ModelRef, usize)>>;
 
 /// A field of a model: the model and the field's index in its `fields()`.
 pub type FieldAt = (ModelRef, usize);
@@ -206,6 +215,7 @@ impl Plan {
             plan.add_referring(model);
         }
         plan.index_watchers(registry);
+        plan.index_ranks(registry);
         plan
     }
 
@@ -362,24 +372,43 @@ impl Plan {
 
     // ── Stored computes by table (docs/decisions.md 2.3 "Writes in runs") ──
 
-    /// The stored computed columns of every model, by table: what the write path's scope check
-    /// before a delete must not read before the set settles. Built with the plan, so it changes
-    /// with the registry it was built from.
+    /// The stored computed columns of every model, by table, each with the group writing it: what
+    /// the write path settles before it judges a delete whose rules read one. Built with the plan,
+    /// so it changes with the registry it was built from.
     #[must_use]
     pub fn stored_columns(&self) -> &StoredColumns {
         &self.stored
     }
 
-    /// Records the stored computed columns of `model` under its table.
+    /// Records the stored computed columns of `model` under its table, group by group: its
+    /// computes are inserted before. No stored compute can be missing, and so read as a plain
+    /// column: [`Plan::new`] groups every field whose compute is stored, and [`grouped`] puts each
+    /// field it picks in exactly one group. In the same pass, for a group writing an amount in a
+    /// currency another group computes, that group.
     fn add_stored(&mut self, model: &Model) {
-        for f in model.fields() {
-            if f.compute.as_ref().is_some_and(|c| c.store)
-                && let Some(column) = f.column()
-            {
-                self.stored
-                    .entry(model.table.clone())
-                    .or_default()
-                    .insert(column.clone());
+        let at = model.handle();
+        let groups = self.computes.get(&at).map_or(&[][..], Vec::as_slice);
+        if groups.is_empty() {
+            return;
+        }
+        let columns = self.stored.entry(model.table.clone()).or_default();
+        for (i, group) in groups.iter().enumerate() {
+            for name in &group.fields {
+                let Some(field) = model.field(name) else {
+                    continue;
+                };
+                if let Some(column) = field.column() {
+                    columns.insert(column.clone(), (at, i));
+                }
+                if let FieldKind::Money { currency } = &field.kind
+                    && let Some(c) = groups
+                        .iter()
+                        .position(|g| g.fields.iter().any(|f| f == currency))
+                    // Its own group writes both in one statement.
+                    && c != i
+                {
+                    self.currencies.entry((at, i)).or_default().push(c);
+                }
             }
         }
     }
@@ -633,7 +662,7 @@ impl Plan {
         self.watchers.clear();
         // The group of each computed field of the model at hand (a field is in exactly one group,
         // `grouped`), one map for every model.
-        let mut by_field: HashMap<&str, usize, Fixed> = HashMap::default();
+        let mut by_field: HashMap<&str, usize, FixedSeed> = HashMap::default();
         for model in registry.models() {
             let at = model.handle();
             let Some(watches) = self.watches.get(&at) else {
@@ -694,6 +723,157 @@ impl Plan {
             }
         }
     }
+}
+
+// ── The order a settle runs compute groups in | docs/decisions.md 2.3 "One settle order" ──
+
+impl Plan {
+    /// When a settle runs group `group` of `model`: after every group of a lower rank. A group whose
+    /// write can still change what this one reads, or the currency an amount it writes is fitted to,
+    /// has a lower rank, however many groups lie between, unless the two feed each other: the groups
+    /// of a loop share a rank. Groups of one rank that are in no loop together do not feed each other.
+    #[must_use]
+    pub fn rank(&self, model: ModelRef, group: usize) -> usize {
+        self.rank_starts
+            .get(&model)
+            .filter(|_| group < self.computes(model).len())
+            .and_then(|start| self.ranks.get(start + group))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// What settles `groups` alone: those groups and every group that can still change what one of
+    /// them reads or the currency an amount it writes is fitted to, through any number of groups. In
+    /// the size of what it reaches.
+    #[must_use]
+    pub fn settling(
+        &self,
+        groups: impl IntoIterator<Item = (ModelRef, usize)>,
+    ) -> BTreeSet<(ModelRef, usize)> {
+        let mut all = BTreeSet::new();
+        let mut todo: Vec<(ModelRef, usize)> = groups.into_iter().collect();
+        while let Some((model, group)) = todo.pop() {
+            if all.insert((model, group)) {
+                todo.extend(self.before(model, group));
+            }
+        }
+        all
+    }
+
+    /// The groups whose write can change what group `group` of `model` stores: those feeding a watch
+    /// that makes it due, and the group computing the currency of an amount it writes. The amount's
+    /// `depends` need not name its currency (`ZN-E473` asks it of logic functions, not of formulas),
+    /// so the watches may miss that one. Some may come twice.
+    fn before(
+        &self,
+        model: ModelRef,
+        group: usize,
+    ) -> impl Iterator<Item = (ModelRef, usize)> + '_ {
+        let fed = self
+            .watchers(model, Target::Compute(group))
+            .iter()
+            .flat_map(|w| w.feeders.iter().map(|&i| (w.at, i)));
+        let currencies = self.currencies.get(&(model, group)).into_iter().flatten();
+        fed.chain(currencies.map(move |&c| (model, c)))
+    }
+
+    /// Ranks every compute group ([`Plan::rank`]) from the indexed watches and currencies: the
+    /// longest way to its loop, or to itself when it is in none ([`levels`]). Linear in the groups
+    /// and what comes before each.
+    fn index_ranks(&mut self, registry: &Registry) {
+        // The groups numbered model by model: where each model's start.
+        let mut starts: HashMap<ModelRef, usize, FixedSeed> =
+            HashMap::with_capacity_and_hasher(self.computes.len(), FixedSeed::default());
+        let mut groups = 0;
+        for model in registry.models() {
+            let count = self.computes(model.handle()).len();
+            if count > 0 {
+                starts.insert(model.handle(), groups);
+                groups += count;
+            }
+        }
+        let mut ends = Vec::with_capacity(groups);
+        let mut before = Vec::with_capacity(groups);
+        for model in registry.models() {
+            let at = model.handle();
+            for g in 0..self.computes(at).len() {
+                before.extend(
+                    self.before(at, g)
+                        .filter_map(|(m, i)| starts.get(&m).map(|start| start + i)),
+                );
+                ends.push(before.len());
+            }
+        }
+        self.ranks = levels(&ends, &before);
+        self.rank_starts = starts;
+    }
+}
+
+/// The level of each node of a graph: the longest way to it, counted in strongly connected
+/// components, so the nodes of a loop share a level and every node before one of them, outside the
+/// loop, has a lower one. The nodes before node `n` are `before[ends[n - 1]..ends[n]]` (from 0 for
+/// the first). One depth-first walk (Tarjan's) against the edges finishes what comes before a loop
+/// before the loop itself; without recursion, so a long chain takes no stack. Linear in nodes and
+/// edges.
+fn levels(ends: &[usize], before: &[usize]) -> Vec<usize> {
+    const NEW: usize = usize::MAX;
+    let edges = |n: usize| (if n == 0 { 0 } else { ends[n - 1] })..ends[n];
+    let mut level = vec![NEW; ends.len()];
+    // When each node was first met, and the earliest met node of its loop it is known to reach.
+    let mut met = vec![NEW; ends.len()];
+    let mut low = vec![NEW; ends.len()];
+    let mut clock = 0;
+    // The nodes met whose loop is not finished, and the walk: each node with its edges left.
+    let mut open: Vec<usize> = Vec::new();
+    let mut walk: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+    for root in 0..ends.len() {
+        if met[root] != NEW {
+            continue;
+        }
+        let mut next = Some(root);
+        while next.is_some() || !walk.is_empty() {
+            if let Some(n) = next.take() {
+                (met[n], low[n]) = (clock, clock);
+                clock += 1;
+                open.push(n);
+                walk.push((n, edges(n)));
+            }
+            let Some((n, left)) = walk.last_mut() else {
+                break;
+            };
+            let n = *n;
+            if let Some(edge) = left.next() {
+                let b = before[edge];
+                if met[b] == NEW {
+                    next = Some(b);
+                } else if level[b] == NEW {
+                    low[n] = low[n].min(met[b]);
+                }
+                continue;
+            }
+            walk.pop();
+            if let Some(&(after, _)) = walk.last() {
+                low[after] = low[after].min(low[n]);
+            }
+            if low[n] == met[n] {
+                // The loop of `n` is what was met since it and is still open.
+                let from = open.iter().rposition(|&o| o == n).unwrap_or_default();
+                let own = open
+                    .iter()
+                    .skip(from)
+                    .flat_map(|&o| edges(o))
+                    .map(|edge| level[before[edge]])
+                    .filter(|&l| l != NEW)
+                    .map(|l| l + 1)
+                    .max()
+                    .unwrap_or_default();
+                for o in open.drain(from..) {
+                    level[o] = own;
+                }
+            }
+        }
+    }
+    level
 }
 
 #[cfg(test)]

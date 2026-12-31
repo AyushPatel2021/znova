@@ -57,6 +57,10 @@ pub enum LogicFault {
     /// log only, never an answer; `None` when it left the phase between the read that left the row
     /// out and the read that names the job (refused all the same: a retry passes).
     Relied { model: String, job: Option<i64> },
+    /// [`crate::Effects::settle_upstream`] was called between [`crate::Effects::mark`] and its
+    /// `keep` or `undo`: a framework bug. An `undo` would take back what is due and leave the values
+    /// written, so nothing was written.
+    Marked,
 }
 
 impl LogicFault {
@@ -96,6 +100,7 @@ impl fmt::Display for LogicFault {
             Self::Relied { model, .. } => {
                 write!(f, "a delete job relies on a value of {model}")
             }
+            Self::Marked => f.write_str("a settle inside a mark"),
         }
     }
 }
@@ -196,6 +201,7 @@ mod tests {
             "a:b: ZN-L612 logic.input_budget: the records read for the call hold at least 11 \
              bytes, over the input limit of 10 bytes; call it on fewer records"
         );
+        assert_eq!(LogicFault::Marked.to_string(), "a settle inside a mark");
         assert_eq!(over_input(1, 2).code, LogicCode::InputBudget);
         let busy = DbError::AnswerMemory {
             tenant_share: true,

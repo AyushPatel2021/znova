@@ -169,7 +169,10 @@ pub async fn run(
         screen: None,
     };
     let mut checks = Vec::new();
-    ops::apply(&mut w, &origin, &set, &mut checks).await?;
+    // The write set settles too, before a delete whose rules read a due stored value.
+    let applied = ops::apply(&mut w, &origin, &set, &mut checks).await;
+    *halvings = w.halvings();
+    applied?;
     let settled = w.settle(None).await;
     *halvings = w.halvings();
     settled?;
