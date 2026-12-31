@@ -6,7 +6,8 @@
       "fields": {
         "code": 1,
         "note": 2,
-        "attachment": 3
+        "attachment": 3,
+        "amount": 4
       },
       "retired_fields": []
     },
