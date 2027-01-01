@@ -843,8 +843,8 @@ async fn compile_logic(
     .map_err(|e| StartError::Logic(zn_sql::task::stopped(&e).to_owned()))?
 }
 
-/// A start that is done: both listeners bound, and nothing left that can fail. No task runs yet, so
-/// a start stopped just before leaves none behind.
+/// A start that is done: both listeners bound, and nothing left that can fail. The tasks that run
+/// beside serving start in [`Ready::serve`], so a start stopped before it leaves none of them behind.
 struct Ready {
     config: Config,
     state: AppState,
