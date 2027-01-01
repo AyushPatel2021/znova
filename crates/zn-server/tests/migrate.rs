@@ -146,8 +146,8 @@ fn a_runner_gives_up_with_a_code_when_another_holds_the_migration_lock() -> Resu
 /// reads the same without creating or applying anything.
 #[test]
 fn histories_that_differ_apply_nothing() -> Result {
-    use zn_server::migrate::{MigrateError, Standing, run, standing};
-    use zn_sql::control::LockWait;
+    use zn_server::migrate::{MigrateError, Standing, run_alone, run_waiting, standing};
+    use zn_sql::control::{ConcurrentLock, LockWait};
     let entry = |id: &'static str, table: &str| -> Result<FrameworkMigration> {
         Ok(FrameworkMigration {
             id,
@@ -169,11 +169,15 @@ fn histories_that_differ_apply_nothing() -> Result {
         let stands = async |lists: &[Vec<FrameworkMigration>]| {
             standing(t.owner_url(), lists, LockWait::DEFAULT).await
         };
+        let whole = async |lists: &[Vec<FrameworkMigration>]| {
+            let (wait, concurrent) = (LockWait::DEFAULT, ConcurrentLock::DEFAULT);
+            run_waiting(t.owner_url(), lists, wait, concurrent).await
+        };
         assert_eq!(stands(&first).await?, Standing::Never);
         let ledger = owner.script("SELECT id FROM zn_migration LIMIT 0").await;
         assert!(ledger.is_err(), "reading made no ledger");
 
-        run(t.owner_url(), &first).await?;
+        whole(&first).await?;
         assert_eq!(stands(&first).await?, Standing::Current);
         assert_eq!(
             stands(&both).await?,
@@ -186,10 +190,13 @@ fn histories_that_differ_apply_nothing() -> Result {
             stands(&first).await?,
             Standing::Newer(vec!["later-0001-x".to_owned()])
         );
-        assert_eq!(run(t.owner_url(), &first).await?, Vec::<&str>::new());
+        assert_eq!(whole(&first).await?, Vec::<&str>::new());
 
+        let (wait, concurrent) = (LockWait::DEFAULT, ConcurrentLock::DEFAULT);
+        let alone = run_alone(t.owner_url(), &both, wait, concurrent).await;
         for refused in [
-            run(t.owner_url(), &both).await.err(),
+            whole(&both).await.err(),
+            alone.err(),
             stands(&both).await.err(),
         ] {
             let e = refused.ok_or("two histories were accepted")?;

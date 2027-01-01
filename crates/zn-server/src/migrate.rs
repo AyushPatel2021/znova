@@ -140,8 +140,9 @@ pub use zn_install::Retry;
 
 /// Applies the pending entries of `lists` on the owner connection at `url`; returns their ids. The
 /// migration lock another process holds is waited for at most [`LockWait::DEFAULT`], and a
-/// concurrent step waits for its locks at most [`ConcurrentLock::DEFAULT`]. For tests,
-/// which have no operator setting; the server and the CLI call [`run_waiting`] with it.
+/// concurrent step waits for its locks at most [`ConcurrentLock::DEFAULT`]. For tests only, which
+/// have no operator setting and apply the framework's lists in parts, so a ledger with ids `lists`
+/// lacks is not refused; the server and the CLI call [`run_waiting`] with every list.
 ///
 /// # Errors
 /// [`MigrateError`]; an entry that failed is named, and entries before it stay applied.
@@ -150,24 +151,34 @@ pub async fn run(
     url: &str,
     lists: &[Vec<FrameworkMigration>],
 ) -> Result<Vec<&'static str>, MigrateError> {
-    run_waiting(url, lists, LockWait::DEFAULT, ConcurrentLock::DEFAULT).await
+    run_with(
+        url,
+        lists,
+        LOCK_TIMEOUT_MS,
+        Retry::DEFAULT,
+        LockWait::DEFAULT,
+        ConcurrentLock::DEFAULT,
+    )
+    .await
 }
 
-/// [`run`] waiting for the migration lock at most `lock_wait` (`ZN_MIGRATION_LOCK_WAIT_MS`), each
-/// step that cannot run in a transaction waiting for its locks at most `concurrent`
-/// (`ZN_INSTALL_CONCURRENT_LOCK_MS`).
+/// Applies the pending entries of `lists`, every one of the binary's ([`lists`]), and returns their
+/// ids: refused before the first one on a ledger a newer `zn` wrote. It waits for the migration lock
+/// at most `lock_wait` (`ZN_MIGRATION_LOCK_WAIT_MS`), and each step that cannot run in a transaction
+/// waits for its locks at most `concurrent` (`ZN_INSTALL_CONCURRENT_LOCK_MS`).
 ///
 /// # Errors
-/// As [`run`]; a lock still held when the wait ran out is [`MigrateError::Ledger`] with `ZN-S395`.
+/// As [`run`], and [`MigrateError::Diverged`]; a lock still held when the wait ran out is
+/// [`MigrateError::Ledger`] with `ZN-S395`.
 pub async fn run_waiting(
     url: &str,
     lists: &[Vec<FrameworkMigration>],
     lock_wait: LockWait,
     concurrent: ConcurrentLock,
 ) -> Result<Vec<&'static str>, MigrateError> {
-    run_with(
+    run_lists(
         url,
-        lists,
+        (lists, Extent::Whole),
         LOCK_TIMEOUT_MS,
         Retry::DEFAULT,
         lock_wait,
@@ -176,13 +187,26 @@ pub async fn run_waiting(
     .await
 }
 
-/// [`run`] with its own lock timeout and retry policy.
+/// [`run`] with its own lock timeout and retry policy; for tests only, like it.
 ///
 /// # Errors
 /// As [`run`].
+#[doc(hidden)]
 pub async fn run_with(
     url: &str,
     lists: &[Vec<FrameworkMigration>],
+    lock_timeout_ms: u32,
+    retry: Retry,
+    lock_wait: LockWait,
+    concurrent: ConcurrentLock,
+) -> Result<Vec<&'static str>, MigrateError> {
+    let part = (lists, Extent::Part);
+    run_lists(url, part, lock_timeout_ms, retry, lock_wait, concurrent).await
+}
+
+async fn run_lists(
+    url: &str,
+    lists: (&[Vec<FrameworkMigration>], Extent),
     lock_timeout_ms: u32,
     retry: Retry,
     lock_wait: LockWait,
@@ -204,13 +228,15 @@ pub async fn run_with(
 
 async fn apply_locked(
     m: &Migrator,
-    lists: &[Vec<FrameworkMigration>],
+    (lists, extent): (&[Vec<FrameworkMigration>], Extent),
     retry: Retry,
 ) -> Result<Vec<&'static str>, MigrateError> {
     m.ensure_ledger().await.map_err(MigrateError::Ledger)?;
     let applied = m.applied().await.map_err(MigrateError::Ledger)?;
     let pending = pending(lists, &applied)?;
-    refuse_diverged(lists, &applied, &pending)?;
+    if extent == Extent::Whole {
+        refuse_diverged(lists, &applied, &pending)?;
+    }
     let mut done = Vec::new();
     for entry in pending {
         let mut tries = Tries::default();
@@ -344,7 +370,7 @@ pub async fn run_alone(
         .with_concurrent_lock(concurrent);
     m.lock().await.map_err(MigrateError::Ledger)?;
     let result = match m.servers_connected().await {
-        Ok(0) => apply_locked(&m, lists, Retry::DEFAULT).await,
+        Ok(0) => apply_locked(&m, (lists, Extent::Whole), Retry::DEFAULT).await,
         Ok(connections) => Err(MigrateError::Crowded { connections }),
         Err(e) => Err(MigrateError::Ledger(e)),
     };
@@ -476,6 +502,16 @@ pub fn relaxed_reads(
 }
 
 // ── a ledger a newer zn wrote (docs/decisions.md 5 "An older binary on a newer database", #986) ──
+
+/// How much of the binary's framework migrations a run's lists hold. Only against every one is an id
+/// of the ledger that they lack a newer `zn`'s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Extent {
+    /// Every list ([`lists`]).
+    Whole,
+    /// Some of them, as a test applies them one after another.
+    Part,
+}
 
 /// The ids of `applied` (the ledger's) that no entry of `lists` has, in the ledger's order.
 #[must_use]
