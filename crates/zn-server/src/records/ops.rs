@@ -715,7 +715,7 @@ impl<'s> Run<'s> {
 /// `zn_write_settles_total`): runs written together, runs that
 /// went op by op after their checks, their locking read or their write, or because their
 /// transaction set its savepoints, by reason, the ops a static reason sent op by op, and the
-/// settles before a delete. Counts
+/// settles before a delete or an update of a record a condition may lock. Counts
 /// only, never a tenant (rule 20); runs of one op are not counted.
 #[derive(Debug, Default)]
 pub struct RunMeter {
@@ -750,7 +750,8 @@ pub struct RunStat {
     /// Ops of delete runs sent op by op because the run's own deletes change a stored value its
     /// rule reads.
     pub unsettled_ops: u64,
-    /// Settles before a delete of the computes its rules read ([`Writer::settle_reads`]).
+    /// Settles before a delete, or an update of a record a condition may lock, of the computes its
+    /// rules read ([`Writer::settle_reads`]).
     pub settles_named: u64,
     /// Those of every due compute, for a rule with a column the write path cannot place.
     pub settles_every: u64,
@@ -770,7 +771,8 @@ impl RunMeter {
         counter.fetch_add(n, Ordering::Relaxed);
     }
 
-    /// Counts one settle before a delete, of `every` due compute or of those its rules read.
+    /// Counts one settle before a delete, or an update of a record a condition may lock, of `every`
+    /// due compute or of those its rules read.
     pub(super) fn settled(&self, every: bool) {
         let counter = if every {
             &self.settles_every

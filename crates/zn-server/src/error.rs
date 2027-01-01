@@ -145,6 +145,9 @@ pub mod code {
     /// `409` with `Retry-After`: a write's settle met a row whose computed values or constraint a
     /// delete job relies on (`records/apply.rs`, docs/decisions.md 2.2, part 3b; #833).
     pub const RELIED: &str = "ZN-H446";
+    /// `409`: an update or a delete of a record its model's `immutable_when` locks
+    /// (`records/locked.rs`, docs/decisions.md 2.2 "Locked records").
+    pub const LOCKED: &str = "ZN-H449";
 }
 
 impl ApiError {

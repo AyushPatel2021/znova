@@ -40,6 +40,7 @@ use zn_sql::{Ident, Tx};
 use super::attach::Attaching;
 use super::callers::{self, Written};
 use super::changes::{self, Changes, Links};
+use super::locked::Locks;
 use super::ops::Reads;
 use super::sequence;
 use super::user_audit::UserAudits;
@@ -239,6 +240,8 @@ pub(crate) struct Writer<'a> {
     /// [`Writer::coming`]): whether a currency switch's re-fit of a computed amount waits for the
     /// recomputes (docs/decisions.md 7.20 part 4, #912).
     coming: Coming,
+    /// What this write knows of locked records (docs/decisions.md 2.2 "Locked records").
+    pub(super) locks: Locks,
 }
 
 /// A row this write created, with its values as sent, where the request gave it.
@@ -279,6 +282,7 @@ impl<'a> Writer<'a> {
             meter,
             targets: Mutex::new(BTreeMap::new()),
             coming: Coming::default(),
+            locks: Locks::default(),
         }
     }
 
@@ -375,6 +379,7 @@ impl<'a> Writer<'a> {
         if ids.len() != drafts.len() {
             return Err(ApiError::internal("insert returned another number of ids"));
         }
+        self.locks.wrote(model, &ids);
         self.note_created(model, numbered, &due, &rows, &ids);
         self.note_users_created(model, &drafts, &rows, &ids);
         self.create_links(model, &drafts, &ids).await?;
@@ -390,7 +395,8 @@ impl<'a> Writer<'a> {
     ///
     /// # Errors
     /// `403 ZN-A630` a change only an account administrator makes ([`account_gate`]),
-    /// `ZN-H406` not in scope, `ZN-H415` version, `ZN-A517` a principal's login taken, write errors.
+    /// `ZN-H449` the record is locked, `ZN-H406` not in scope, `ZN-H415` version, `ZN-A517` a
+    /// principal's login taken, write errors.
     pub async fn update(
         &mut self,
         model: &Model,
@@ -400,6 +406,7 @@ impl<'a> Writer<'a> {
         changes: Changes<'_>,
     ) -> Result<(), ApiError> {
         self.entering(model, Some(&changes))?;
+        self.settle_lock(model, &[id]).await?;
         let active = self.active_written(model, &changes);
         let login = self.login_change(model, &changes);
         let login_column = login.as_ref().and_then(|(c, _)| c.as_ref());
@@ -408,6 +415,9 @@ impl<'a> Writer<'a> {
             .current(model, scope, id, active.as_ref(), login_column, &refs)
             .await?
         else {
+            if let Some(locked) = self.locked_refusal(model, &scope.rows, id).await? {
+                return Err(locked);
+            }
             let refused = self.refusal(model, &scope.rows, id).await?;
             return Err(refused.unwrap_or_else(|| ApiError::no_record(id)));
         };
@@ -441,7 +451,7 @@ impl<'a> Writer<'a> {
         let (guards, due, fills) = sequence::update(model, &columns, &values)?;
         let series_guarded = !guards.is_empty();
         let (money, deferred) = self.update_money(model, &columns, &values, id)?;
-        let mut filter = vec![self.guarded(model, scope, id), same_version];
+        let mut filter = vec![self.guarded(model, scope, id)?, same_version];
         filter.extend(guards);
         let held = self.meter.reserve(1);
         let update = Update {
@@ -461,6 +471,9 @@ impl<'a> Writer<'a> {
             .map_err(|e| changes::db_error(&e, model, false))?;
         self.meter.answer(held, affected);
         if affected == 0 {
+            if let Some(locked) = self.locked_refusal(model, &scope.rows, id).await? {
+                return Err(locked);
+            }
             if series_guarded && self.still_at(model, scope, id, current).await? {
                 let moved = sequence::series_moved(id);
                 self.state.sequence_meter().refused(&moved);
@@ -510,8 +523,8 @@ impl<'a> Writer<'a> {
     ///
     /// # Errors
     /// `403 ZN-A630` a user record deleted by a caller who does not administer the account
-    /// ([`account_gate`]), `ZN-H417` still referenced, `ZN-H444` being deleted, the guard's answer,
-    /// database errors.
+    /// ([`account_gate`]), `ZN-H449` the record is locked, `ZN-H417` still referenced, `ZN-H444` being
+    /// deleted, the guard's answer, database errors.
     pub async fn delete(
         &mut self,
         model: &Model,
@@ -520,7 +533,7 @@ impl<'a> Writer<'a> {
     ) -> Result<bool, ApiError> {
         self.entering(model, None)?;
         // A record a delete job is deleting is not this delete's (docs/decisions.md 2.2).
-        let rows = Cond::And(vec![self.guarded(model, scope, id), free_row(model)?]);
+        let rows = Cond::And(vec![self.guarded(model, scope, id)?, free_row(model)?]);
         // Its rules are judged on the stored values the ops so far leave.
         self.settle_delete(model, &rows, &[id]).await?;
         if !self.matches(model, rows.clone(), id).await? {
@@ -927,19 +940,27 @@ impl Writer<'_> {
         });
     }
 
-    /// `scope`'s rows, narrowed by the guard when record `id` of `model` is a page record not yet
-    /// written.
-    fn guarded(&self, model: &Model, scope: &Scope, id: i64) -> Cond {
-        match &self.guard {
-            Some(g) if g.model == model.handle() && g.pending.contains(&id) => {
-                Cond::And(vec![scope.rows.clone(), g.rows.clone()])
-            }
-            _ => scope.rows.clone(),
+    /// `scope`'s rows that are not locked ([`Writer::unlocked`]), narrowed by the guard when record
+    /// `id` of `model` is a page record not yet written.
+    ///
+    /// # Errors
+    /// As [`Writer::unlocked`].
+    fn guarded(&self, model: &Model, scope: &Scope, id: i64) -> Result<Cond, ApiError> {
+        let mut rows = vec![scope.rows.clone()];
+        if let Some(g) = &self.guard
+            && g.model == model.handle()
+            && g.pending.contains(&id)
+        {
+            rows.push(g.rows.clone());
         }
+        rows.push(self.unlocked(model, &[id])?);
+        Ok(Cond::And(rows))
     }
 
-    /// Record `id` of `model` was written: its row is locked until commit, the guard is done with it.
+    /// Record `id` of `model` was written: its row is held until commit, the guard is done with it,
+    /// and its lock no longer judges this write.
     fn unguard(&mut self, model: &Model, id: i64) {
+        self.locks.wrote(model, &[id]);
         if let Some(g) = &mut self.guard
             && g.model == model.handle()
         {
@@ -1238,6 +1259,9 @@ impl Writer<'_> {
             return Ok(None);
         }
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+        if self.updates_change_lock(model, &ids, &run_names(first))? {
+            return Ok(None);
+        }
         let filter = self.run_rows(model, scope, &ids)?;
         Ok((!reads_any(&filter, &[&model.table])).then_some(filter))
     }
@@ -1335,6 +1359,7 @@ impl Writer<'_> {
         };
         self.touched.insert(model.id.clone());
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+        self.settle_lock(model, &ids).await?;
         let refs = ref_columns(first);
         let versions = match self.lock_run(model, &filter, &ids, Some(&refs)).await? {
             Ok(versions) => versions,
@@ -1449,8 +1474,8 @@ impl Writer<'_> {
         Ok(Ran::Together)
     }
 
-    /// The rows a run of `ids` of `model` may write: `scope`'s, and the guard's for the ids still
-    /// pending, as [`Writer::guarded`] narrows each one.
+    /// The rows a run of `ids` of `model` may write: `scope`'s that are not locked, and the guard's
+    /// for the ids still pending, as [`Writer::guarded`] narrows each one.
     fn run_rows(&self, model: &Model, scope: &Scope, ids: &[i64]) -> Result<Cond, ApiError> {
         let mut parts = vec![scope.rows.clone()];
         if let Some(g) = &self.guard
@@ -1474,6 +1499,7 @@ impl Writer<'_> {
                 ]));
             }
         }
+        parts.push(self.unlocked(model, ids)?);
         Ok(Cond::And(parts))
     }
 
@@ -1809,7 +1835,7 @@ impl Writer<'_> {
                 from: root(model)?,
                 columns: vec![sys("version")?],
                 filter: Cond::And(vec![
-                    self.guarded(model, scope, id),
+                    self.guarded(model, scope, id)?,
                     id_is(id)?,
                     Cond::Cmp {
                         col: sys("version")?,
@@ -1967,7 +1993,7 @@ impl Writer<'_> {
             tenant: self.caller.tenant(),
             from: root(model)?,
             columns,
-            filter: Cond::And(vec![self.guarded(model, scope, id), id_is(id)?]),
+            filter: Cond::And(vec![self.guarded(model, scope, id)?, id_is(id)?]),
             order: vec![],
             limit: Some(1),
             offset: None,
@@ -2296,16 +2322,19 @@ impl Writer<'_> {
             .map(deleting_answer))
     }
 
-    /// The answer of a delete that missed record `id` of `model` in `scope`: the guard's when the
-    /// record is still in scope and not being deleted, else `409 ZN-H444` when a delete job is
-    /// deleting it and the caller can read it, else `None` (not found). At most two statements, on
-    /// this path only.
+    /// The answer of a delete that missed record `id` of `model` in `scope`: `409 ZN-H449` when it is
+    /// locked and the caller can read it, else the guard's when the record is still in scope and not
+    /// being deleted, else `409 ZN-H444` when a delete job is deleting it and the caller can read it,
+    /// else `None` (not found). At most three statements, on this path only.
     async fn delete_refusal(
         &self,
         model: &Model,
         scope: &Scope,
         id: i64,
     ) -> Result<Option<ApiError>, ApiError> {
+        if let Some(locked) = self.locked_refusal(model, &scope.rows, id).await? {
+            return Ok(Some(locked));
+        }
         let free = Cond::And(vec![scope.rows.clone(), free_row(model)?]);
         if let Some(refused) = self.refusal(model, &free, id).await? {
             return Ok(Some(refused));
@@ -2727,7 +2756,7 @@ impl Writer<'_> {
     /// # Errors
     /// The caller's access errors; logic failures and database errors, as [`Writer::settle`]
     /// answers them.
-    async fn settle_delete(
+    pub(super) async fn settle_delete(
         &mut self,
         model: &Model,
         filter: &Cond,

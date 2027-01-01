@@ -1460,8 +1460,8 @@ const WRITE_RUN_OPS_UNSETTLED: Family = Family {
 };
 const WRITE_SETTLES: Family = Family {
     name: "zn_write_settles_total",
-    help: "Settles of stored computes in the middle of a write, before a delete whose rules read \
-           one that is due, by what they settle: read (the computes the rules read and what feeds \
+    help: "Settles of stored computes in the middle of a write, before a delete, or an update of a \
+           record a condition may lock, whose rules read one that is due, by what they settle: read (the computes the rules read and what feeds \
            them) or every (all that is due, for a rule with a column the write path cannot place).",
 };
 
