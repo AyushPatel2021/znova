@@ -525,7 +525,7 @@ fn a_stale_suspended_view_runs_framework_work_only_for_every_tenant() -> Result 
         assert!(s.state.suspended_watch().stale());
         assert_eq!(
             admits(due.due(Resume::default(), DUE_PAGE).await?),
-            [(s.acme, zn_jobs::Admit::FrameworkOnly)],
+            [(s.acme, zn_jobs::Admit::Unknown)],
             "nobody gets module work on a stale view"
         );
         s.owner(&format!("GRANT SELECT ON zn_tenant TO \"{control}\""))
@@ -588,7 +588,7 @@ fn a_stale_held_view_runs_framework_work_only_for_every_tenant() -> Result {
         assert!(!s.state.suspended_watch().stale(), "only the held view");
         assert_eq!(
             admits(due.due(Resume::default(), DUE_PAGE).await?),
-            [(s.acme, zn_jobs::Admit::FrameworkOnly)],
+            [(s.acme, zn_jobs::Admit::Unknown)],
             "nobody gets module work on a stale held view"
         );
         s.owner(&format!("GRANT EXECUTE ON {function} TO \"{app}\""))
@@ -854,5 +854,171 @@ fn enqueue_for_bounds_its_payload() -> Result {
              RAISE EXCEPTION 'only the job at the limit is queued'; END IF; END $$"
         ))
         .await
+    })?
+}
+
+// ── A page that loses a lock runs again | #993 ──
+
+/// A schedule's page that waits for a record past the lane's lock wait is tried again, its attempt
+/// counted, and does its work once the record is free: a busy record never buries a firing.
+#[test]
+fn a_schedule_page_that_loses_a_lock_runs_again() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let old = quotation(&s, "Q1", 40).await?;
+        worker.pass(s.acme).await?;
+        let holder = Admin::connect(s.db.owner_url()).await?;
+        holder
+            .script(&format!(
+                "BEGIN; SELECT id FROM sales_order WHERE id = {old} FOR UPDATE"
+            ))
+            .await?;
+        s.owner(&format!(
+            "UPDATE zn_job_schedule SET next_at = now() - interval '1 minute' WHERE name = '{EXPIRE}'"
+        ))
+        .await?;
+        let lost = worker.pass(s.acme).await?;
+        let [fired] = lost.ticked.enqueued.as_slice() else {
+            return Err(format!("one firing expected: {lost:?}").into());
+        };
+        let (state, error) = job(&s, *fired).await?;
+        assert_eq!(
+            lost.outcomes,
+            [(*fired, Outcome::Retried)],
+            "{state}: {error:?}"
+        );
+        assert_eq!(state, "ready", "{error:?}");
+        holds(
+            &s,
+            &format!("(SELECT attempts FROM zn_job WHERE id = {fired}) = 1"),
+            "the lost page spent one attempt",
+        )
+        .await?;
+        assert_eq!(record(&s, old).await?["state"], json!("draft"));
+        holder.script("ROLLBACK").await?;
+        let ran = worker.pass(s.acme).await?;
+        assert_eq!(ran.outcomes, [(*fired, Outcome::Done)]);
+        assert_eq!(record(&s, old).await?["state"], json!("cancelled"));
+        Ok(())
+    })?
+}
+
+// ── A stale view costs a firing a delay, never the firing | #994 ──
+
+/// Makes the monthly firing due and ticks it on the view the worker has now: it must be put off by
+/// less than a minute with its mark untouched. The framework sweep is due too, so the tenant is
+/// listed whatever the view says.
+async fn put_off_on_a_stale_view(s: &common::Server, worker: &zn_jobs::Worker) -> Result {
+    let t = s.acme.0;
+    s.owner(&format!(
+        "UPDATE zn_job_schedule SET next_at = now() - interval '1 minute' WHERE tenant_id = {t}"
+    ))
+    .await?;
+    let admit = common::jobs::admission(&s.state, worker, s.acme).await?;
+    let pass = worker.pass_admitted(s.acme, admit).await?;
+    assert_eq!(pass.ticked.skipped, [EXPIRE], "{pass:?}");
+    assert_eq!(pass.ticked.enqueued.len(), 1, "the sweep fires: {pass:?}");
+    holds(
+        s,
+        &format!(
+            "(SELECT NOT missed AND next_at > now() AND next_at <= now() + interval '60 seconds' \
+             FROM zn_job_schedule WHERE tenant_id = {t} AND name = '{EXPIRE}')"
+        ),
+        "the firing is put off, not missed",
+    )
+    .await
+}
+
+/// The view fresh again and the wait over: the firing runs, once.
+async fn runs_once(s: &common::Server, worker: &zn_jobs::Worker) -> Result {
+    let t = s.acme.0;
+    s.owner(&format!(
+        "UPDATE zn_job_schedule SET next_at = now() WHERE tenant_id = {t} AND name = '{EXPIRE}'"
+    ))
+    .await?;
+    let admit = common::jobs::admission(&s.state, worker, s.acme).await?;
+    assert_eq!(admit, zn_jobs::Admit::All);
+    let pass = worker.pass_admitted(s.acme, admit).await?;
+    let [fired] = pass.ticked.enqueued.as_slice() else {
+        return Err(format!("one firing expected: {pass:?}").into());
+    };
+    assert_eq!(pass.outcomes, [(*fired, Outcome::Done)]);
+    holds(
+        s,
+        &format!("(SELECT count(*) FROM zn_job WHERE tenant_id = {t} AND kind = '{EXPIRE}') = 1"),
+        "one job for the firing",
+    )
+    .await
+}
+
+#[test]
+fn a_firing_due_on_a_stale_suspended_view_runs_once_the_view_is_fresh() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let worker = common::jobs::monthly(&s, &worker)?;
+        worker.pass(s.acme).await?;
+        let control = common::control_role()?;
+        let control = control.ident().as_str();
+        s.owner(&format!("REVOKE SELECT ON zn_tenant FROM \"{control}\""))
+            .await?;
+        let deadline = Duration::from_secs(10);
+        assert!(
+            zn_server::suspended::refresh(&s.state, deadline)
+                .await
+                .is_err()
+        );
+        let watch = s.state.suspended_watch();
+        watch.set_interval(Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(
+            3 * u64::from(zn_server::holds::STALE_INTERVALS),
+        ))
+        .await;
+        assert!(watch.stale());
+        put_off_on_a_stale_view(&s, &worker).await?;
+        s.owner(&format!("GRANT SELECT ON zn_tenant TO \"{control}\""))
+            .await?;
+        watch.set_interval(Duration::from_secs(60));
+        zn_server::suspended::refresh(&s.state, deadline).await?;
+        runs_once(&s, &worker).await
+    })?
+}
+
+#[test]
+fn a_firing_due_on_a_stale_held_view_runs_once_the_view_is_fresh() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let worker = common::jobs::monthly(&s, &worker)?;
+        let app = common::app_role()?;
+        let across =
+            zn_sql::ddl::AppRole::new(zn_sql::Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
+        zn_server::migrate::run(
+            s.db.owner_url(),
+            &[
+                zn_install::framework_migrations(&app)?,
+                zn_sql::across::held_migrations(&app, &across)?,
+            ],
+        )
+        .await?;
+        let deadline = Duration::from_secs(10);
+        zn_server::holds::refresh(&s.state, deadline).await?;
+        worker.pass(s.acme).await?;
+        let app = app.ident().as_str();
+        let function = "FUNCTION zn_held_tenants(int8, int4)";
+        s.owner(&format!("REVOKE EXECUTE ON {function} FROM \"{app}\""))
+            .await?;
+        assert!(zn_server::holds::refresh(&s.state, deadline).await.is_err());
+        let watch = s.state.hold_watch();
+        watch.set_interval(Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(
+            3 * u64::from(zn_server::holds::STALE_INTERVALS),
+        ))
+        .await;
+        assert!(watch.stale());
+        put_off_on_a_stale_view(&s, &worker).await?;
+        s.owner(&format!("GRANT EXECUTE ON {function} TO \"{app}\""))
+            .await?;
+        watch.set_interval(Duration::from_secs(60));
+        zn_server::holds::refresh(&s.state, deadline).await?;
+        runs_once(&s, &worker).await
     })?
 }

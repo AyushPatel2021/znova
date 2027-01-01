@@ -269,7 +269,8 @@ Prints the release recorded, the steps run and what each tenant's data steps did
 pages: how many, the longest page and compute call, the lock retries, the halvings of a page whose
 compute ran past the logic deadline or memory limit, the second tries of a page of one row, the
 pages over the page budget, the times the rows grew back and the pages cancelled by their statement
-bound, and the settle pages of its shipped data tried again at half their ids), each
+bound, and the settle pages of its shipped data tried again at half their ids), the totals it keeps
+as stored because their rows are in two currencies, with their first records (ZN-H871), each
 tenant held (its shipped data failed, ZN-M089/ZN-M090, the database refused its computed values,
 ZN-M160, or one row alone ran a compute past that
 deadline or memory limit, ZN-M130) with the install error, and how many tenants were already up to

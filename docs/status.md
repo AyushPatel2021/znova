@@ -186,7 +186,11 @@ decimals its currency argument's row holds, read with every `ref` argument of th
 re-fits computed amounts after the recomputes, and the stored-values step locks only the rows it re-cuts (#937,
 #939). Next: MO2c.
 The SQL formula path (formulas in the write statement, `Recompute`, `Adjust` and their mix checks) is built but not
-wired: the bundle computes formulas and sums in the settle (#938).
+wired: the bundle computes formulas and sums in the settle (#938). A built module refuses a formula total over
+two currencies (`ZN-H871`), since base 0.6.7 and the sales example 0.2.9: the build derives the currencies each sum
+compares into `depends` and the money context (`currencyReads` in `glue.ts`, `mix_paths` in `check/money.rs`). An
+install keeps an older mixed total as stored, counted and logged, and holds the tenant only when the total is new
+(#996).
 
 Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's

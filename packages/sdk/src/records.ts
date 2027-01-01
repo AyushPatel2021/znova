@@ -1414,7 +1414,7 @@ export function compileFormula(ast: FormulaJson, dec: Decimal, money?: FormulaMo
     return () => text;
   }
   const cuts = cutsToCurrency(ast);
-  if (cuts && money === undefined) throw fail(CODE_NO_DECIMALS, "a formula cuts to the currency's decimals, but its evaluator was given none (internal)");
+  if (cuts && money === undefined) throw fail(CODE_NO_DECIMALS, NO_DECIMALS);
   const ctx: MoneyCtx | undefined = money === undefined ? undefined : { d: 0, money };
   const run = compileNode(ast, dec, ctx);
   if (!cuts || ctx === undefined) {
@@ -1425,7 +1425,9 @@ export function compileFormula(ast: FormulaJson, dec: Decimal, money?: FormulaMo
   }
   // The decimals, read once per record before any operand (decisions 7.20 "As built", MO1v): every cut to the
   // currency takes this one value, also inside a sum's terms.
-  const steps = pathSteps(ctx.money.decimals);
+  const at = hasOwn(ctx.money, "decimals") ? ctx.money.decimals : undefined;
+  if (at === undefined) throw fail(CODE_NO_DECIMALS, NO_DECIMALS);
+  const steps = pathSteps(at);
   return (row) => {
     ctx.d = decimalsOf(walk(row, steps));
     const v = run(row);
@@ -1679,16 +1681,18 @@ function refuseSystem(proto: object, loaded: Shape): void {
 
 /** What a cut to the currency rounds to, as the manifest writes it (`formula.ts` `CURRENCY_SCALE`). */
 const CURRENCY_SCALE = "currency";
+const NO_DECIMALS = "a formula cuts to the currency's decimals, but its evaluator was given none (internal)";
 
 /**
- * The money context of a formula, from the glue: the path of the target currency's decimals, which every cut
- * to the currency reads (once per record); and, for the run-time mix check of a sum of children's money, the
- * target's currency reference, each relation's currency reference on its rows, the money fields of those rows
- * (`lines.charge`: a sum whose term reads one is checked, a sum of a decimal term never is) and the target's
- * kind (into money every term is in the owner's currency; into a decimal the terms share one).
+ * The money context of a formula, from the glue (`glue.ts` `currencyReads`), each key only when it applies: the path
+ * of the target currency's decimals, which every cut to the currency reads (once per record); and, for the run-time
+ * mix check of a sum of children's money, the target's currency reference (into money only), each relation's
+ * currency reference on its rows, the money fields of those rows (`lines.charge`: a sum whose term reads one is
+ * checked, a sum of a decimal term never is) and the target's kind (into money every term is in the owner's
+ * currency; into a decimal the terms share one).
  */
 export interface FormulaMoney {
-  readonly decimals: string;
+  readonly decimals?: string;
   readonly currency?: string;
   readonly terms?: Readonly<Record<string, string>>;
   readonly money?: readonly string[];
@@ -1712,7 +1716,7 @@ interface MoneyCtx {
 
 /** The context of a cut to the currency; one compiled without one is an internal error. */
 function currencyCtx(ctx: MoneyCtx | undefined): MoneyCtx {
-  if (ctx === undefined) throw fail(CODE_NO_DECIMALS, "a formula cuts to the currency's decimals, but its evaluator was given none (internal)");
+  if (ctx === undefined) throw fail(CODE_NO_DECIMALS, NO_DECIMALS);
   return ctx;
 }
 
@@ -1755,9 +1759,9 @@ function currencyKey(v: unknown): string | null {
 }
 
 /**
- * The run-time mix check of `sum` (ZN-H871), when the context names the relation's currency and the term reads
- * one of its money fields; undefined otherwise. Every row counts, also one whose term is null, and a null
- * currency never mixes.
+ * The run-time mix check of `sum` (ZN-H871), when the context names the relation's currency (and into money the
+ * record's own) and the term reads one of its money fields; undefined otherwise. Every row counts, also one whose
+ * term is null, and a null currency never mixes.
  */
 function mixCheck(sum: Extract<FormulaJson, { readonly op: "sum" }>, ctx: MoneyCtx | undefined): ((row: Record<string, unknown>, items: readonly Record<string, unknown>[]) => void) | undefined {
   if (ctx === undefined) return undefined;
@@ -1765,7 +1769,8 @@ function mixCheck(sum: Extract<FormulaJson, { readonly op: "sum" }>, ctx: MoneyC
   const terms = hasOwn(money, "terms") ? money.terms : undefined;
   const owner = hasOwn(money, "currency") ? money.currency : undefined;
   const fields = hasOwn(money, "money") ? money.money : undefined;
-  if (terms === undefined || owner === undefined || fields === undefined || !hasOwn(terms, sum.path)) return undefined;
+  const into = hasOwn(money, "into") ? money.into : "money";
+  if (terms === undefined || fields === undefined || !hasOwn(terms, sum.path)) return undefined;
   const step = terms[sum.path] ?? "";
   const moneyFields = setOf(fields);
   const read: string[] = [];
@@ -1773,9 +1778,8 @@ function mixCheck(sum: Extract<FormulaJson, { readonly op: "sum" }>, ctx: MoneyC
   let reads = false;
   for (let i = 0; i < read.length; i += 1) if (setHas(moneyFields, read[i] ?? "")) reads = true;
   if (!reads) return undefined;
-  const ownerSteps = pathSteps(owner);
   const path = sum.path;
-  if ((hasOwn(money, "into") ? money.into : "money") === "decimal") {
+  if (into === "decimal") {
     return (_row, items) => {
       let first: string | null = null;
       for (let i = 0; i < items.length; i += 1) {
@@ -1786,6 +1790,8 @@ function mixCheck(sum: Extract<FormulaJson, { readonly op: "sum" }>, ctx: MoneyC
       }
     };
   }
+  if (owner === undefined) return undefined;
+  const ownerSteps = pathSteps(owner);
   return (row, items) => {
     const mine = currencyKey(walk(row, ownerSteps));
     if (mine === null) return;

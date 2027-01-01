@@ -127,7 +127,9 @@ pub enum InstallError {
     /// `23`: a unique, reference, required or check constraint the tenant's own data now breaks),
     /// in the data step's compute cascade or in a recompute page (`rows`: its first and last id).
     /// A retry never gets past it, so the tenant is held ([`crate::hold`]) and the run carries on
-    /// (SDK-12). Boxed like `PageLimit`, so every install error stays small.
+    /// (SDK-12). Also a new total whose rows are in two currencies, which the logic refuses
+    /// (`ZN-H871`, [`RefusedBy::Mixed`]), naming its one record. Boxed like `PageLimit`, so every
+    /// install error stays small.
     ComputeRefused(Box<Refused>),
     /// `ZN-M150`-`ZN-M155`: the run's partition step failed or was refused (docs/decisions.md 7.7);
     /// the code is the partition error's. Boxed like `PageLimit`.
@@ -282,7 +284,16 @@ pub struct PastLimit {
 pub struct Refused {
     pub model: String,
     pub rows: Option<(i64, i64)>,
-    pub error: DbError,
+    pub error: RefusedBy,
+}
+
+/// Who refused the values of a [`Refused`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum RefusedBy {
+    /// The database, writing them.
+    Db(DbError),
+    /// The formula itself: its sum mixes currencies (`ZN-H871`, docs/decisions.md 7.20 part 5).
+    Mixed(LogicError),
 }
 
 impl InstallError {
@@ -386,7 +397,7 @@ impl From<zn_logic::LogicFault> for InstallError {
                 Self::ComputeRefused(Box::new(Refused {
                     model,
                     rows: None,
-                    error,
+                    error: RefusedBy::Db(error),
                 }))
             }
             // Never on the install, which does not meet delete jobs (`Effects::meets_jobs`, #833):
@@ -541,15 +552,27 @@ impl InstallError {
             ),
             Self::ComputeRefused(refused) => {
                 let Refused { model, rows, error } = &**refused;
-                write!(f, "the database refuses the values computed for {model}")?;
-                if let Some((first, last)) = rows {
-                    write!(f, " rows {first} to {last}")?;
+                f.write_str(match error {
+                    RefusedBy::Db(_) => "the database refuses the values computed for ",
+                    RefusedBy::Mixed(_) => "a total adds money in two currencies, computed for ",
+                })?;
+                f.write_str(model)?;
+                match rows {
+                    Some((first, last)) if first == last => write!(f, " row {first}")?,
+                    Some((first, last)) => write!(f, " rows {first} to {last}")?,
+                    None => {}
                 }
-                write!(
-                    f,
-                    ": {error}; the tenant's own records break the constraint: change them, then \
-                     run again"
-                )
+                match error {
+                    RefusedBy::Db(error) => write!(
+                        f,
+                        ": {error}; the tenant's own records break the constraint: change them, \
+                         then run again"
+                    ),
+                    RefusedBy::Mixed(error) => write!(
+                        f,
+                        ": {error}; give the rows of each total one currency, then run again"
+                    ),
+                }
             }
             _ => Ok(()),
         }
@@ -1170,7 +1193,7 @@ mod tests {
             InstallError::ComputeRefused(Box::new(Refused {
                 model: "m".into(),
                 rows: Some((1, 2)),
-                error: zn_sql::DbError::Connect("x".into()),
+                error: RefusedBy::Db(zn_sql::DbError::Connect("x".into())),
             })),
         ]
         .into_iter()
