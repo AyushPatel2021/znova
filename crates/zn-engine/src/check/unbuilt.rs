@@ -8,11 +8,20 @@ use std::fmt;
 
 use super::{Finding, code};
 use crate::manifest::{
-    Action, Compute, Constraint, Field, Manifest, Model, ModelExtension, Schedule, Unbuilt,
+    Action, Compute, Constraint, Field, FieldKind, Manifest, Model, ModelExtension, Schedule,
+    Unbuilt,
 };
 
 /// A key and its value: a key of an object is one entry of the object's list below.
 type Key<'a> = (&'static str, &'a Unbuilt);
+
+fn manifest(m: &Manifest) -> impl Iterator<Item = Key<'_>> {
+    [
+        ("field_access", &m.field_access),
+        ("migrations", &m.migrations),
+    ]
+    .into_iter()
+}
 
 fn model(m: &Model) -> impl Iterator<Item = Key<'_>> {
     [("points", &m.points), ("guards", &m.guards)].into_iter()
@@ -30,7 +39,7 @@ fn extension(e: &ModelExtension) -> impl Iterator<Item = Key<'_>> {
 }
 
 fn compute(c: &Compute) -> impl Iterator<Item = Key<'_>> {
-    [("points", &c.points)].into_iter()
+    [("points", &c.points), ("zones", &c.zones)].into_iter()
 }
 
 fn action(a: &Action) -> impl Iterator<Item = Key<'_>> {
@@ -42,6 +51,8 @@ fn action(a: &Action) -> impl Iterator<Item = Key<'_>> {
         ("then", &a.then),
         ("changes", &a.changes),
         ("splits", &a.splits),
+        ("files", &a.files),
+        ("form", &a.form),
     ]
     .into_iter()
 }
@@ -53,6 +64,7 @@ fn schedule(s: &Schedule) -> impl Iterator<Item = Key<'_>> {
         ("then", &s.then),
         ("changes", &s.changes),
         ("splits", &s.splits),
+        ("files", &s.files),
     ]
     .into_iter()
 }
@@ -69,6 +81,7 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
         module: &m.module.name,
         findings,
     };
+    c.refuse(manifest(m), format_args!(""));
     for (i, entry) in m.models.iter().enumerate() {
         c.refuse(model(entry), format_args!("/models/{i}"));
         c.fields(&entry.fields, format_args!("/models/{i}"));
@@ -103,6 +116,12 @@ impl Refusals<'_> {
             if let Some(entry) = &field.compute {
                 self.refuse(compute(entry), format_args!("{at}/fields/{j}/compute"));
             }
+            if let FieldKind::File { encodings, .. } = &field.kind {
+                self.refuse(
+                    [("encodings", encodings)].into_iter(),
+                    format_args!("{at}/fields/{j}/type"),
+                );
+            }
         }
     }
 
@@ -125,7 +144,7 @@ impl Refusals<'_> {
                     )
                     .fix(format!(
                         "remove {key:?}: this release reads it only to run beside a newer one; \
-                         build the module for the release that builds it"
+                         build the module for the release that builds it, or use the newer zn"
                     )),
                 );
             }

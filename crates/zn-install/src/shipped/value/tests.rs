@@ -215,6 +215,7 @@ fn json_and_non_column_kinds() {
     let file = FieldKind::File {
         max_bytes: None,
         mime: vec![],
+        encodings: zn_engine::manifest::Unbuilt::default(),
     };
     assert!(bad(&file, &json!({})).contains("not written by data files"));
     let one = FieldKind::Ref {

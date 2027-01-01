@@ -247,7 +247,10 @@ async fn upload(
         .ok_or_else(|| api(&FilesError::NotConfigured))?;
     let query = Query::parse(uri.query())?;
     let (model, field) = target(&state, &caller, &query.model, &query.field)?;
-    let FieldKind::File { max_bytes, mime } = &field.kind else {
+    let FieldKind::File {
+        max_bytes, mime, ..
+    } = &field.kind
+    else {
         return Err(no_target());
     };
     let user = caller.user.ok_or_else(no_target)?;

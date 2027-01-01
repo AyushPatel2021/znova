@@ -113,6 +113,7 @@ mod tests {
         let file = FieldKind::File {
             max_bytes: None,
             mime: Vec::new(),
+            encodings: crate::manifest::Unbuilt::default(),
         };
         assert_eq!(encoding(&file), Encoding::Unavailable);
         assert_eq!(

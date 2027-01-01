@@ -3,11 +3,15 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-/// Any value, kept as it is written and written back unchanged, so a server of this release reads the
-/// state a newer one recorded; or no value, for an absent key, which is never written (the field needs
-/// `#[serde(default, skip_serializing_if = "Unbuilt::is_absent")]`). `null` is a value too: an
-/// `Option` would read it as an absent key, which loses it and hides it from the refusal (`ZN-E625`,
-/// `check/unbuilt.rs`).
+/// Any value, kept and written back as the same value, so a server of this release reads the state a
+/// newer one recorded; or no value, for an absent key, which is never written (the field needs
+/// `#[serde(default, skip_serializing_if = "Unbuilt::is_absent")]`). `null` and `false` are values too:
+/// an `Option` would read `null` as an absent key, which loses it and hides it from the refusal
+/// (`ZN-E625`, `check/unbuilt.rs`).
+///
+/// The same value, not the same text: the order of an object's keys is not kept, a whole number outside
+/// `i64` and `u64` is read as a double, and a fraction of 17 digits may change its last one. None of it
+/// reaches a recorded state: a server never writes one back that a newer release recorded.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Unbuilt(Option<Value>);
 

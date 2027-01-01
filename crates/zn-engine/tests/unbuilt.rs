@@ -1,7 +1,7 @@
 //! Manifest keys this release reads and does not build yet (docs/decisions.md 4.2 part 11.3, "A new
 //! manifest key ships in installed modules only in a release after the release that reads it"): each is
-//! read by name with any value and written back unchanged, `zn check` and the registry load refuse it
-//! at its pointer (`ZN-E625`), and a key outside the table is still no key of the manifest.
+//! read by name with any value and written back as the same value, `zn check` and the registry load
+//! refuse it at its pointer (`ZN-E625`), and a key outside the table is still no key of the manifest.
 
 mod common;
 
@@ -17,27 +17,30 @@ const UNBUILT: &str = "ZN-E625";
 
 /// Every key, by the pointer of the object that takes it (the objects of [`modules`]).
 const KEYS: &[(&str, &[&str])] = &[
+    ("", &["field_access", "migrations"]),
     ("/models/1", &["points", "guards"]),
-    ("/models/1/fields/5/compute", &["points"]),
+    ("/models/1/fields/5/compute", &["points", "zones"]),
     ("/models/1/constraints/1", &["finds"]),
     ("/models/1/actions/0", ACTION),
     (
         "/extensions/0",
         &["constraints", "overrides", "fills", "guards", "steps"],
     ),
-    ("/extensions/0/fields/2/compute", &["points"]),
+    ("/extensions/0/fields/2/compute", &["points", "zones"]),
+    ("/extensions/0/fields/3/type", &["encodings"]),
     ("/extensions/0/actions/0", ACTION),
     (
         "/schedules/0",
-        &["runs", "finds", "then", "changes", "splits"],
+        &["runs", "finds", "then", "changes", "splits", "files"],
     ),
 ];
 
 const ACTION: &[&str] = &[
-    "points", "runs", "batch", "finds", "then", "changes", "splits",
+    "points", "runs", "batch", "finds", "then", "changes", "splits", "files", "form",
 ];
 
-/// The fixture modules, `sales` with a schedule, and a computed field and an action on its extension.
+/// The fixture modules, `sales` with a schedule, and a computed field, a file field and an action on its
+/// extension.
 fn modules() -> Vec<Json> {
     let mut m = all_json();
     let sales = &mut m[SALES];
@@ -55,6 +58,10 @@ fn modules() -> Vec<Json> {
         "name": "rank", "stable_id": 90, "label": "Rank", "help": "Place among the contacts",
         "type": {"kind": "int"},
         "compute": {"function": "computeTotal", "depends": ["name"], "store": true}
+    }));
+    fields.push(json!({
+        "name": "statement", "stable_id": 91, "label": "Statement", "help": "The last statement sent",
+        "type": {"kind": "file"}
     }));
     extension["actions"] = json!([{
         "name": "review", "label": "Review", "help": "Looks at a contact",
@@ -88,13 +95,15 @@ fn findings(m: Vec<Json>) -> Vec<(&'static str, String, String)> {
 }
 
 /// Values of every JSON type, nested ones too: the reader knows the name of a key, never its shape.
-fn values() -> [Json; 6] {
+fn values() -> [Json; 7] {
     [
         json!([{"name": "rule", "$row": {"deep": [1, -2.5, null, true, "x"]}, "take": "all"}]),
         json!({"sales:order_line": {"set": ["price"], "create": true}}),
         json!([]),
         json!("text"),
         json!(false),
+        // Whole numbers a double does not hold: one past 2^53, and the largest and smallest kept.
+        json!([9_007_199_254_740_993_u64, u64::MAX, i64::MIN]),
         Json::Null,
     ]
 }
@@ -199,6 +208,8 @@ fn a_key_outside_the_table_is_still_unknown() {
         ("/models/1", "finds"),
         ("/models/1/fields/5", "points"),
         ("/models/1/fields/5/compute", "finds"),
+        ("/models/1/fields/0/type", "encodings"),
+        ("/models/1", "migrations"),
         ("/models/1/constraints/0", "finds"),
         ("/models/1/constraints/1", "runs"),
         ("/models/1/actions/0", "steps"),

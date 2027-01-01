@@ -13,6 +13,7 @@
     "extensions": { "type": "array", "items": { "$ref": "#/$defs/extension" } },
     "roles": { "type": "array", "items": { "$ref": "#/$defs/role" } },
     "access": { "type": "array", "items": { "$ref": "#/$defs/access" } },
+    "field_access": { "description": "Not built yet, zn check refuses it (ZN-E625): who may read and write a field, per role." },
     "rules": { "type": "array", "items": { "$ref": "#/$defs/rule" } },
     "principal": { "$ref": "#/$defs/principal" },
     "schedules": { "description": "From schedules.ts, sorted by name.", "type": "array", "items": { "$ref": "#/$defs/schedule" } },
@@ -23,6 +24,7 @@
     "patches": { "description": "From patches/<name>.html, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/template_file" } },
     "views": { "description": "From views/<name>.vue, each root's declaration, sorted by id (decisions 4.2 part 11). Left out when empty.", "type": "array", "items": { "$ref": "#/$defs/view" }, "minItems": 1, "maxItems": 512 },
     "view_patches": { "description": "From views/<name>.vue files whose root is <patch>, sorted by id (decisions 4.4 parts 1 and 6). Left out when empty.", "type": "array", "items": { "$ref": "#/$defs/view_patch" }, "minItems": 1, "maxItems": 512 },
+    "migrations": { "description": "Not built yet, zn check refuses it (ZN-E625): the data steps of a release of the module." },
     "logic": { "$ref": "#/$defs/logic" }
   },
   "$defs": {
@@ -243,7 +245,8 @@
       "properties": {
         "kind": { "const": "file" },
         "max_bytes": { "type": "integer", "minimum": 0 },
-        "mime": { "$ref": "#/$defs/names" }
+        "mime": { "$ref": "#/$defs/names" },
+        "encodings": { "description": "Not built yet, zn check refuses it (ZN-E625): the text encodings besides UTF-8 a file may have." }
       }
     },
     "compute": {
@@ -255,7 +258,8 @@
         "depends": { "description": "Field paths whose change triggers recomputation.", "$ref": "#/$defs/names" },
         "store": { "type": "boolean" },
         "formula": { "description": "A formula compute's recorded expression (decimal arithmetic on fields, sums over relations); function is the bundle's evaluation of it.", "$ref": "#/$defs/formula" },
-        "points": { "description": "Not built yet, zn check refuses it (ZN-E625): the points the function reads." }
+        "points": { "description": "Not built yet, zn check refuses it (ZN-E625): the points the function reads." },
+        "zones": { "description": "Not built yet, zn check refuses it (ZN-E625): whether the function converts between time zones." }
       }
     },
     "formula": {
@@ -438,7 +442,9 @@
         "finds": { "description": "Not built yet, zn check refuses it (ZN-E625): the lookups the function reads." },
         "then": { "description": "Not built yet, zn check refuses it (ZN-E625): the steps after this one." },
         "changes": { "description": "Not built yet, zn check refuses it (ZN-E625): the other models the function writes." },
-        "splits": { "description": "Not built yet, zn check refuses it (ZN-E625): how a large run is split into parts." }
+        "splits": { "description": "Not built yet, zn check refuses it (ZN-E625): whether the host may run this over any part of the records and commit each part by itself." },
+        "files": { "description": "Not built yet, zn check refuses it (ZN-E625): the file fields the host reads for the call and the ones it may create." },
+        "form": { "description": "Not built yet, zn check refuses it (ZN-E625): the form that asks for the parameters of the action." }
       }
     },
     "target": {
@@ -586,7 +592,8 @@
         "finds": { "description": "Not built yet, zn check refuses it (ZN-E625): the lookups the function reads." },
         "then": { "description": "Not built yet, zn check refuses it (ZN-E625): the steps after this one." },
         "changes": { "description": "Not built yet, zn check refuses it (ZN-E625): the other models the function writes." },
-        "splits": { "description": "Not built yet, zn check refuses it (ZN-E625): how a large run is split into parts." }
+        "splits": { "description": "Not built yet, zn check refuses it (ZN-E625): whether the host may run this over any part of the records and commit each part by itself." },
+        "files": { "description": "Not built yet, zn check refuses it (ZN-E625): the file fields the host reads for each page and the ones it may create." }
       }
     },
     "timeline": {

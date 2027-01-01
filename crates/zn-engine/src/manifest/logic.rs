@@ -101,9 +101,16 @@ pub struct Action {
     /// Not built yet (`ZN-E625`): the other models the function writes.
     #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
     pub changes: Unbuilt,
-    /// Not built yet (`ZN-E625`): how a large run is split into parts.
+    /// Not built yet (`ZN-E625`): whether the host may run this over any part of the records and commit
+    /// each part by itself.
     #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
     pub splits: Unbuilt,
+    /// Not built yet (`ZN-E625`): the file fields the host reads for the call and the ones it may create.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub files: Unbuilt,
+    /// Not built yet (`ZN-E625`): the form that asks for the parameters of the action.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub form: Unbuilt,
 }
 
 /// Most arguments one action may declare (`ZN-E194`, CLAUDE.md rule 18): as many as the paths of its
@@ -241,9 +248,13 @@ pub struct Schedule {
     /// Not built yet (`ZN-E625`): the other models the function writes.
     #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
     pub changes: Unbuilt,
-    /// Not built yet (`ZN-E625`): how a large run is split into parts.
+    /// Not built yet (`ZN-E625`): whether the host may run this over any part of the records and commit
+    /// each part by itself.
     #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
     pub splits: Unbuilt,
+    /// Not built yet (`ZN-E625`): the file fields the host reads for each page and the ones it may create.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub files: Unbuilt,
 }
 
 #[cfg(test)]

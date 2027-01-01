@@ -263,9 +263,10 @@ mod tests {
             "name": "confirm", "label": "Confirm", "help": "Confirms orders", "function": "run",
             "ai": "confirm", "records": "many", "points": value, "runs": value, "batch": {"of": [true]},
             "finds": value, "then": value, "changes": {"shop:line": {"set": ["price"]}},
-            "splits": value
+            "splits": false, "files": {"reads": ["scan"]}, "form": value
         });
-        let compute = json!({"function": "sum", "depends": ["price"], "points": value});
+        let compute = json!({"function": "sum", "depends": ["price"], "points": value,
+                             "zones": true});
         let newer = json!({
             "format": 1,
             "module": {"name": "shop", "version": "1.1.0", "framework": "^0.1", "label": "Shop",
@@ -273,7 +274,9 @@ mod tests {
             "models": [{
                 "id": "shop:order", "stable_id": 1, "label": "Order", "help": "An order",
                 "fields": [{"name": "total", "stable_id": 1, "label": "Total", "help": "Sum",
-                            "type": {"kind": "int"}, "compute": compute}],
+                            "type": {"kind": "int"}, "compute": compute},
+                           {"name": "scan", "stable_id": 2, "label": "Scan", "help": "The paper order",
+                            "type": {"kind": "file", "encodings": ["iso-8859-1"]}}],
                 "constraints": [{"kind": "logic", "name": "limit", "function": "limit",
                                  "depends": ["total"], "message": "Too much", "finds": value}],
                 "actions": [action],
@@ -287,7 +290,8 @@ mod tests {
             "schedules": [{"name": "nightly", "label": "Nightly", "help": "Every night",
                            "cron": "0 2 * * *", "function": "run", "run_as": "shop:clerk",
                            "runs": value, "finds": value, "then": value, "changes": {"shop:line": {}},
-                           "splits": value}]
+                           "splits": value, "files": {"writes": ["scan"]}}],
+            "field_access": value, "migrations": value
         });
         let state = json!({
             "target": [newer], "installed": [newer], "retired_models": [], "retired_fields": [],

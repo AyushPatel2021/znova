@@ -77,6 +77,9 @@ pub struct Manifest {
     pub roles: Vec<Role>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub access: Vec<ModelAccess>,
+    /// Not built yet (`ZN-E625`): who may read and write a field, per role.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub field_access: Unbuilt,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<RecordRule>,
     /// Where the framework finds users; at most one installed module declares it.
@@ -114,6 +117,9 @@ pub struct Manifest {
         deserialize_with = "view::template::non_empty_list"
     )]
     pub view_patches: Vec<ViewPatch>,
+    /// Not built yet (`ZN-E625`): the data steps of a release of the module.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub migrations: Unbuilt,
     /// The module's logic bundle, written by the build when the module has `logic/*.ts` files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logic: Option<Logic>,
@@ -335,6 +341,9 @@ pub enum FieldKind {
         max_bytes: Option<u64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         mime: Vec<String>,
+        /// Not built yet (`ZN-E625`): the text encodings besides UTF-8 a file may have.
+        #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+        encodings: Unbuilt,
     },
 }
 
@@ -371,6 +380,9 @@ pub struct Compute {
     /// Not built yet (`ZN-E625`): the points the function reads.
     #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
     pub points: Unbuilt,
+    /// Not built yet (`ZN-E625`): whether the function converts between time zones.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub zones: Unbuilt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

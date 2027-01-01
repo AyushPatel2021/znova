@@ -121,7 +121,9 @@ impl Local<'_> {
                     "use on_delete restrict or cascade, or make the field optional",
                 );
             }
-            FieldKind::File { max_bytes, mime } => {
+            FieldKind::File {
+                max_bytes, mime, ..
+            } => {
                 if *max_bytes == Some(0) {
                     self.error(
                         code::FILE_OPTIONS,

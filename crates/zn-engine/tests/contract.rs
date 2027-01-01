@@ -805,9 +805,9 @@ fn rust_keys<T: serde::de::DeserializeOwned>(tag: Option<(&str, &str)>) -> Vec<S
     keys
 }
 
-/// `spec/manifest.schema.json` lists exactly the keys of a model, an extension, a compute, an action, a
-/// schedule and a logic check the Rust types take, the ones that are not built yet too: those take any
-/// value and say so (docs/decisions.md 4.2 part 11.3, `ZN-E625`).
+/// `spec/manifest.schema.json` lists exactly the keys of a manifest, a model, an extension, a file field,
+/// a compute, an action, a schedule and a logic check the Rust types take, the ones that are not built
+/// yet too: those take any value and say so (docs/decisions.md 4.2 part 11.3, `ZN-E625`).
 #[test]
 fn the_schema_lists_the_rust_model_and_logic_keys() {
     use zn_engine::manifest::{Action, Compute, Model, ModelExtension, Schedule};
@@ -821,9 +821,21 @@ fn the_schema_lists_the_rust_model_and_logic_keys() {
         })
         .unwrap_or_else(|| panic!("the schema has a logic branch"));
     let step: &[&str] = &[
-        "points", "runs", "batch", "finds", "then", "changes", "splits",
+        "points", "runs", "batch", "finds", "then", "changes", "splits", "files", "form",
     ];
-    let cases: [(&str, &Value, Vec<String>, &[&str]); 6] = [
+    let cases: [(&str, &Value, Vec<String>, &[&str]); 8] = [
+        (
+            "manifest",
+            &schema,
+            rust_keys::<Manifest>(None),
+            &["field_access", "migrations"],
+        ),
+        (
+            "file field",
+            &defs["kind_file"],
+            rust_keys::<FieldKind>(Some(("kind", "file"))),
+            &["encodings"],
+        ),
         (
             "model",
             &defs["model"],
@@ -840,14 +852,14 @@ fn the_schema_lists_the_rust_model_and_logic_keys() {
             "compute",
             &defs["compute"],
             rust_keys::<Compute>(None),
-            &["points"],
+            &["points", "zones"],
         ),
         ("action", &defs["action"], rust_keys::<Action>(None), step),
         (
             "schedule",
             &defs["schedule"],
             rust_keys::<Schedule>(None),
-            &["runs", "finds", "then", "changes", "splits"],
+            &["runs", "finds", "then", "changes", "splits", "files"],
         ),
         (
             "logic constraint",

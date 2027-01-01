@@ -9011,17 +9011,24 @@ by part 10. Nothing here is built.
   check 3, and the rule needs no gate of its own. It holds for `views` now, for part 12's `options`, and later for
   `template` and a screen's `views`. `spec/examples`, which the gate does not install, follow the same order, since
   their writer comes after the reader.
-- **Keys read ahead of their build** (#1059 lookups, #1063 logic across modules, #326 large runs). One reader for all: each
-  key below is read by its name alone, its value kept as JSON and written back unchanged (`null` too), so the
-  shape of a value may still change without a second reader. A name added later needs its own reader first.
+- **Keys read ahead of their build** (#1059 lookups, #1063 logic across modules, #326 large runs, #1062 time zones,
+  #1073 files in logic, #1076 and #987 data steps of a release, #1061 and #1069 the form of an action, #1080 field
+  rights). One reader for all: each key below is read by its name
+  alone, its value kept as JSON and written back as the same value (`null` and `false` too), so the shape of a value
+  may still change without a second reader. A name added later needs its own reader first. The same value is not the
+  same text: the order of an object's keys is not kept, a whole number outside the 64-bit range becomes a double, and a
+  fraction of 17 digits may change its last one. That is harmless: a server never writes a state a newer release
+  recorded back, and the build writes JavaScript numbers.
 
   | Object | Keys |
   |---|---|
+  | the manifest | `field_access`, `migrations` |
   | model | `points`, `guards` |
   | extension | `constraints`, `overrides`, `fills`, `guards`, `steps` |
-  | compute | `points` |
-  | action | `points`, `runs`, `batch`, `finds`, `then`, `changes`, `splits` |
-  | schedule | `runs`, `finds`, `then`, `changes`, `splits` |
+  | `file` field's type | `encodings` |
+  | compute | `points`, `zones` |
+  | action | `points`, `runs`, `batch`, `finds`, `then`, `changes`, `splits`, `files`, `form` |
+  | schedule | `runs`, `finds`, `then`, `changes`, `splits`, `files` |
   | logic check | `finds` |
 
   `zn check` and the registry load refuse every one in a module on the module path (`ZN-E625`,
