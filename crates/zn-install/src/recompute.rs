@@ -47,13 +47,13 @@ use serde_json::json;
 use zn_engine::manifest::{Field, Manifest};
 use zn_engine::registry::{Field as RegistryField, Model, ModelRef, Registry};
 use zn_logic::plan::{Group, Plan, Target};
-use zn_logic::{Runtime, load, values};
+use zn_logic::{Runtime, load, mixed, values};
 use zn_runtime::{Batch, Call, ColumnSpec, Expect, LogicCode, Output};
 use zn_sql::query::{CmpOp, Col, Cond, Dir, OrderBy, Select, TableRef, Update, Value};
 use zn_sql::{Db, DbError, Ident, Opening};
 
 use crate::apply::Retry;
-use crate::error::{InstallError, PastLimit, Refused};
+use crate::error::{InstallError, PastLimit, Refused, RefusedBy};
 use crate::record;
 use crate::retrying::retrying_counted;
 
@@ -195,6 +195,22 @@ struct Page {
     current: Vec<Vec<Option<Value>>>,
 }
 
+impl Page {
+    /// Takes the records `mixed` out, which are in the page's order.
+    fn leave_out(&mut self, mixed: &[i64]) {
+        let mut left = mixed.iter().peekable();
+        let (ids, current) = (
+            std::mem::take(&mut self.ids),
+            std::mem::take(&mut self.current),
+        );
+        (self.ids, self.current) = ids
+            .into_iter()
+            .zip(current)
+            .filter(|(id, _)| left.next_if_eq(&id).is_none())
+            .unzip();
+    }
+}
+
 fn ident(s: &str) -> Result<Ident, InstallError> {
     Ident::new(s).map_err(|e| InstallError::Record(e.to_string()))
 }
@@ -284,6 +300,9 @@ pub(crate) struct Job<'a> {
     /// held one, whose jobs cannot move until its data does (docs/decisions.md 2.2 "Deletes too
     /// big for one request").
     pub frozen_refs: bool,
+    /// The stored computes the tenant had before this run: a total among them whose rows mix
+    /// currencies keeps its stored value ([`had_before`]).
+    pub had: &'a mixed::Had,
 }
 
 /// What the recompute pages of one tenant's run did (rule 20), for picking `ZN_INSTALL_PAGE_ROWS`
@@ -317,17 +336,38 @@ pub struct Paging {
     pub cancels: u64,
 }
 
-/// Recomputes `due` for the job's tenant; returns how many rows changed and adds its pages to
-/// `paging`. `later` holds the groups this run schedules after it ([`pass_fits`]).
+/// Recomputes `due` for the job's tenant; returns how many rows changed, adds its pages to
+/// `paging` and the records whose total mixes currencies and kept its value to `kept`. `later`
+/// holds the groups this run schedules after it ([`pass_fits`]).
 ///
 /// # Errors
-/// `ZN-M080` database, `ZN-M081` logic, `ZN-M083` a value that does not fit, `ZN-M079` a group the
-/// plan does not hold or whose module has no logic.
+/// `ZN-M080` database, `ZN-M081` logic, `ZN-M083` a value that does not fit, `ZN-M160` values the
+/// tenant's own records refuse, `ZN-M079` a group the plan does not hold or whose module has no
+/// logic.
 pub(crate) async fn run(
     job: &Job<'_>,
     due: Due,
     later: &[Due],
     paging: &mut Paging,
+    kept: &mut mixed::KeptTotals,
+) -> Result<u64, InstallError> {
+    let mut found = mixed::KeptTotals::default();
+    let ran = pass(job, due, later, paging, &mut found).await;
+    // Said also when the pass stopped: its committed pages are not read again.
+    log_kept(job.tenant, &found);
+    if let (Some(model), Some(group)) = (job.registry.get(due.model), due.group(job.plan)) {
+        kept.replace(model, group, found);
+    }
+    ran
+}
+
+/// [`run`] without the log of what it kept.
+async fn pass(
+    job: &Job<'_>,
+    due: Due,
+    later: &[Due],
+    paging: &mut Paging,
+    kept: &mut mixed::KeptTotals,
 ) -> Result<u64, InstallError> {
     let (Some(model), Some(group)) = (job.registry.get(due.model), due.group(job.plan)) else {
         return Err(InstallError::Record(
@@ -360,8 +400,12 @@ pub(crate) async fn run(
     }
     let tree = load::Tree::of(group.depends.iter().map(String::as_str));
     let step = format!(
-        "recompute:{}:{}:{}:{}",
-        job.target_sha256, model.id, group.module, group.function
+        "{}{}:{}:{}:{}",
+        record::RECOMPUTE,
+        job.target_sha256,
+        model.id,
+        group.module,
+        group.function
     );
     let begin = InstallError::db("opening a transaction");
     let tx = job.db.begin(job.tenant).await.map_err(begin)?;
@@ -410,6 +454,7 @@ pub(crate) async fn run(
                 written += page.written;
                 cursor = page.last;
                 here = Tried::default();
+                kept.add(model, group, &page.kept);
                 committed(job, &step, &page, &mut pacer, paging);
             }
             Ok(None) => return Ok(written),
@@ -549,10 +594,14 @@ struct Paged {
     compute: Duration,
     rows: u32,
     held: Duration,
+    /// Its records whose total mixes currencies and kept the stored value.
+    kept: Vec<i64>,
 }
 
 /// Recomputes the page after `cursor` in one transaction, advancing the step's cursor with it;
-/// returns what the page did, or `None` past the last row.
+/// returns what the page did, or `None` past the last row. The records whose total mixes currencies
+/// keep their stored value when the tenant had the total before ([`Job::had`]), and the others are
+/// written with the page; a new total holds the tenant ([`compute_page`]).
 async fn one_page(
     job: &Job<'_>,
     p: &Pass<'_>,
@@ -583,39 +632,22 @@ async fn one_page(
             .map_err(InstallError::db("ending a read"))?;
         return Ok(None);
     };
-    let loader = load::Loader {
-        tx: &tx,
-        registry: job.registry,
-        visible: &load::Trusted,
-        input_bytes: job.runtime.input_bytes(),
-        hidden: false,
-    };
-    let batch = match loader.load(model, &page.ids, p.tree, false).await {
-        Ok(batch) => batch,
-        Err(e) => {
-            if let Err(rolled) = tx.rollback().await {
-                tracing::warn!(error = %rolled, "ending a page whose batch failed");
-            }
-            return Err(over_input(e, p.group, model, &page, rows));
-        }
-    };
-    let computing = Instant::now();
-    let computed = match meter.refused(p.group) {
-        Some(refused) => Err(refused),
-        None => compute(job, p.group, p.specs, batch).await,
-    };
-    let result = match computed {
-        Ok(result) => result,
+    let read = u32::try_from(page.ids.len()).unwrap_or(rows.get());
+    let Computed {
+        page,
+        to_write,
+        kept,
+        took: compute_took,
+    } = match compute_page(job, p, meter, &tx, page, rows).await {
+        Ok(computed) => computed,
         Err(e) => {
             // Ended here rather than dropped, so the connection stays open for the next try.
             if let Err(rolled) = tx.rollback().await {
                 tracing::warn!(error = %rolled, "ending a page whose compute failed");
             }
-            return Err(past_limit(e, model, &page, rows));
+            return Err(e);
         }
     };
-    let compute_took = computing.elapsed();
-    let to_write = changed(model, p.fields, p.specs, &result, &page)?;
     let written = to_write.len() as u64;
     if let Some(checked) = write_changed(job, p, &tx, &page, to_write).await? {
         // The page's read locked its rows, so none went meanwhile: a row the write left out points
@@ -641,16 +673,112 @@ async fn one_page(
         written,
         took: started.elapsed(),
         compute: compute_took,
-        rows: u32::try_from(page.ids.len()).unwrap_or(rows.get()),
+        rows: read,
         held,
+        kept,
+    }))
+}
+
+/// A page's computed values: the page without the records it keeps as stored, the rows to write,
+/// those records and how long the compute calls took.
+struct Computed {
+    page: Page,
+    to_write: Vec<Changed>,
+    kept: Vec<i64>,
+    took: Duration,
+}
+
+/// Loads `page`'s batch and calls the group on it. When the call refuses a total whose rows mix
+/// currencies (`ZN-H871`), the records that mix were found in that same batch ([`mixed::found`]): a
+/// total the tenant had keeps its stored value for them, and the others are loaded and computed
+/// once more, together, in the same transaction (one batch and one call more for a page that mixes,
+/// however many of its records do); a new total has nothing to keep and is the hold's error, naming
+/// the first of them.
+async fn compute_page(
+    job: &Job<'_>,
+    p: &Pass<'_>,
+    meter: &Meter<'_>,
+    tx: &zn_sql::Tx,
+    mut page: Page,
+    rows: NonZeroU32,
+) -> Result<Computed, InstallError> {
+    let (model, group) = (p.model, p.group);
+    let loader = load::Loader {
+        tx,
+        registry: job.registry,
+        visible: &load::Trusted,
+        input_bytes: job.runtime.input_bytes(),
+        hidden: false,
+    };
+    let mut kept: Vec<i64> = Vec::new();
+    let mut took = Duration::ZERO;
+    let to_write = loop {
+        if page.ids.is_empty() {
+            break Vec::new();
+        }
+        let batch = loader
+            .load(model, &page.ids, p.tree, false)
+            .await
+            .map_err(|e| over_input(e, group, model, &page, rows))?;
+        let mixes = mixed::found(job.registry, model, group, &page.ids, &batch);
+        let computing = Instant::now();
+        let computed = match meter.refused(group) {
+            Some(refused) => Err(refused),
+            None => compute(job, group, p.specs, batch).await,
+        };
+        took += computing.elapsed();
+        match computed {
+            Ok(result) => break changed(model, p.fields, p.specs, &result, &page)?,
+            // Once: the records left hold none that mixes.
+            Err(InstallError::Logic { error, .. })
+                if kept.is_empty() && !mixes.is_empty() && mixed::refused(model, group, &error) =>
+            {
+                if !job.had.holds(model, group) {
+                    let first = mixes.first().map(|&id| (id, id));
+                    return Err(two_currencies(model, first, error));
+                }
+                page.leave_out(&mixes);
+                kept = mixes;
+            }
+            Err(e) => return Err(past_limit(e, group, model, &page, rows)),
+        }
+    };
+    Ok(Computed {
+        page,
+        to_write,
+        kept,
+        took,
+    })
+}
+
+/// `ZN-M160` for a new total of `model` whose rows mix currencies, in the records `rows` (first and
+/// last).
+fn two_currencies(
+    model: &Model,
+    rows: Option<(i64, i64)>,
+    error: zn_runtime::LogicError,
+) -> InstallError {
+    InstallError::ComputeRefused(Box::new(Refused {
+        model: model.id.clone(),
+        rows,
+        error: RefusedBy::Mixed(error),
     }))
 }
 
 /// `e`, the error of a page's compute call, as `ZN-M130` when the call ran past the logic deadline
-/// (`logic.timeout`) or out of its memory limit (`logic.memory`), naming the page's rows; any other
-/// error unchanged. Both discard the runtime, and both usually mean the batch is too big for the
+/// (`logic.timeout`) or out of its memory limit (`logic.memory`), naming the page's rows; as
+/// `ZN-M160` when a formula's total mixes currencies (`ZN-H871`, [`mixed::refused`]) in a record
+/// its batch does not show ([`compute_page`] finds the others), naming the page's rows: that holds
+/// the tenant, whose own rows need a person, and no other tenant waits for that; any other error
+/// unchanged. The first two discard the runtime, and both usually mean the batch is too big for the
 /// function, so both halve the page alike.
-fn past_limit(e: InstallError, model: &Model, page: &Page, rows: NonZeroU32) -> InstallError {
+fn past_limit(
+    e: InstallError,
+    group: &Group,
+    model: &Model,
+    page: &Page,
+    rows: NonZeroU32,
+) -> InstallError {
     match e {
         InstallError::Logic {
             module,
@@ -670,6 +798,10 @@ fn past_limit(e: InstallError, model: &Model, page: &Page, rows: NonZeroU32) -> 
                 last: page.ids.last().copied().unwrap_or_default(),
                 error,
             }))
+        }
+        InstallError::Logic { error, .. } if mixed::refused(model, group, &error) => {
+            let rows = page.ids.first().copied().zip(page.ids.last().copied());
+            two_currencies(model, rows, error)
         }
         other => other,
     }
@@ -1069,7 +1201,7 @@ fn over_input(
         function: group.function.clone(),
         error,
     };
-    past_limit(logic, model, page, rows)
+    past_limit(logic, group, model, page, rows)
 }
 
 // ── Recomputed values the database refuses (SDK-12) ──
@@ -1089,7 +1221,7 @@ fn refused(model: &Model, page: &Page) -> impl FnOnce(DbError) -> InstallError {
             InstallError::ComputeRefused(Box::new(Refused {
                 model,
                 rows: Some((first, last)),
-                error,
+                error: RefusedBy::Db(error),
             }))
         } else {
             InstallError::Db {
@@ -1243,4 +1375,66 @@ fn pass_fits(
             e.code()
         ),
     })
+}
+
+// ── Older totals whose rows mix currencies (docs/decisions.md 7.20 part 5) | #996 ──
+
+/// The stored computes of `target` whose column the tenant already has, by its record of each
+/// module (`before`): their stable id was there with a column. The stored value alone does not
+/// tell: a new required field starts at its default.
+#[must_use]
+pub(crate) fn had_before(
+    target: &[Manifest],
+    before: &BTreeMap<String, crate::record::Installed>,
+) -> mixed::Had {
+    let column = |f: &Field| f.compute.as_ref().is_none_or(|c| c.store);
+    let mut had = Vec::new();
+    for manifest in target {
+        let Some(old) = before.get(&manifest.module.name).map(|b| &b.manifest) else {
+            continue;
+        };
+        // An own model by its stable id and an extension by the id its target has now, since a
+        // release may rename both.
+        let models = manifest.models.iter().filter_map(|m| {
+            let was = old.models.iter().find(|o| o.stable_id == m.stable_id)?;
+            Some((&m.id, &m.fields, &was.fields))
+        });
+        let extensions = manifest.extensions.iter().filter_map(|e| {
+            let was = old.extensions.iter().find(|o| {
+                let installed = before.values().map(|b| &b.manifest);
+                zn_schema::current_id(installed, target, &o.target) == e.target
+            })?;
+            Some((&e.target, &e.fields, &was.fields))
+        });
+        for (model, fields, was) in models.chain(extensions) {
+            let kept: BTreeSet<u32> = was
+                .iter()
+                .filter(|f| column(f))
+                .map(|f| f.stable_id)
+                .collect();
+            had.extend(
+                fields
+                    .iter()
+                    .filter(|f| f.compute.as_ref().is_some_and(|c| c.store))
+                    .filter(|f| kept.contains(&f.stable_id))
+                    .map(|f| (model.clone(), f.name.clone())),
+            );
+        }
+    }
+    had.into_iter().collect()
+}
+
+/// Logs each total of `kept` with its count and first records.
+pub(crate) fn log_kept(tenant: zn_sql::query::TenantId, kept: &mixed::KeptTotals) {
+    for (model, field, records) in kept.iter() {
+        tracing::warn!(
+            code = "ZN-H871",
+            tenant = tenant.0,
+            model,
+            field,
+            count = records.count,
+            first = ?records.first,
+            "totals kept as stored: their rows are in two currencies"
+        );
+    }
 }

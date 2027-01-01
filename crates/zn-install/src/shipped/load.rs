@@ -23,6 +23,7 @@ use zn_engine::manifest::{Constraint, FieldKind};
 use zn_engine::money::Write;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{DateFill, Field, Model, ModelRef, Storage};
+use zn_logic::mixed::{Had, Kept, KeptTotals};
 use zn_logic::{Broken, Change, Create, Effects, Halving, LogicFault, NewRow, prepare, values};
 use zn_sql::query::{
     CmpOp, Col, Cond, DeleteLinks, Insert, Select, TableRef, TenantId, Update, Value,
@@ -33,7 +34,7 @@ use zn_sql::{DbError, Ident, Tx};
 use super::store::{self, New, Row};
 use super::value::{self, KeyRef, Shipped};
 use super::{File, Kind, Loaded, Record};
-use crate::error::InstallError;
+use crate::error::{InstallError, RefusedBy};
 use crate::record::now;
 use crate::retrying::retrying;
 use crate::tenant::Context;
@@ -58,6 +59,10 @@ struct Entry {
 /// record a delete job is deleting rolls the module back with [`InstallError::Frozen`], so the
 /// walk passes the tenant over (docs/decisions.md 2.2 "Deletes too big for one request").
 ///
+/// A total the tenant `had` whose rows mix currencies keeps its stored value and is returned beside
+/// the report ([`Effects::keep_mixed`]), once however many modules' data reach it; a new one is
+/// left to its recompute pass, and of a record the data itself creates it is `ZN-M160`.
+///
 /// # Errors
 /// `ZN-M089` broken logic constraints or a batch over the logic input limit, `ZN-M090` records the
 /// database refuses, `ZN-M096` ([`InstallError::Frozen`]), `ZN-M080`, `ZN-M081`.
@@ -65,22 +70,29 @@ pub(crate) async fn run(
     c: &Context<'_>,
     tenant: TenantId,
     frozen_refs: bool,
-) -> Result<Loaded, InstallError> {
+    had: &Had,
+) -> Result<(Loaded, KeptTotals), InstallError> {
     let kinds: &[Kind] = if c.demo {
         &[Kind::Data, Kind::Demo]
     } else {
         &[Kind::Data]
     };
     let mut total = Loaded::default();
+    let mut mixed = Kept::default();
     for module in c.registry.modules() {
         let files: Vec<&File> = c.files.iter().filter(|f| f.module == module.name).collect();
         let step = format!("loading the shipped data of {}", module.name);
         // One transaction per module, tried again from scratch (a new `Load`) after a lost deadlock.
-        let attempt =
-            async || load_module(c, tenant, &module.name, &files, kinds, &step, frozen_refs).await;
-        total.add(retrying(c.retry, &step, attempt).await?);
+        let attempt = async || {
+            let from = (frozen_refs, had, &mixed);
+            load_module(c, tenant, &module.name, &files, kinds, &step, from).await
+        };
+        let (loaded, kept) = retrying(c.retry, &step, attempt).await?;
+        total.add(loaded);
+        // What it was given and what it met: a later module's data may have settled an earlier one.
+        mixed = kept;
     }
-    Ok(total)
+    Ok((total, mixed.totals()))
 }
 
 /// The params logic receives for a framework write: no user, no company, UTC.
@@ -226,7 +238,7 @@ impl<'a> Load<'a> {
         tx: &'a Tx,
         module: &'a str,
         rows: Vec<Row>,
-        frozen_refs: bool,
+        (frozen_refs, had, kept): (bool, &'a Had, &Kept),
     ) -> Self {
         let params = params();
         // Settle pages as large as the install's recompute pages, halved past any limit
@@ -234,6 +246,7 @@ impl<'a> Load<'a> {
         let mut effects = Effects::new(tx, c.registry, c.plan, c.runtime, params.clone());
         effects.recompute_page(c.rows.get());
         effects.halving(Halving::Install);
+        effects.keep_mixed(had, kept.clone());
         if frozen_refs {
             effects.frozen_refs();
         }
@@ -1022,8 +1035,8 @@ async fn load_module(
     files: &[&File],
     kinds: &[Kind],
     step: &str,
-    frozen_refs: bool,
-) -> Result<Loaded, InstallError> {
+    from: (bool, &Had, &Kept),
+) -> Result<(Loaded, Kept), InstallError> {
     let tx = c.db.begin(tenant).await.map_err(InstallError::db(step))?;
     let rows = store::read(&tx).await?;
     let live = rows
@@ -1031,20 +1044,21 @@ async fn load_module(
         .any(|r| r.module == module && !r.retired && kinds.contains(&r.kind));
     if files.is_empty() && !live {
         tx.rollback().await.map_err(InstallError::db(step))?;
-        return Ok(Loaded::default());
+        return Ok((Loaded::default(), from.2.clone()));
     }
-    let mut load = Load::new(c, &tx, module, rows, frozen_refs);
+    let mut load = Load::new(c, &tx, module, rows, from);
     for &file in files {
         load.file(file).await?;
     }
     load.retire(kinds).await?;
-    let broken = load.effects.settle().await.map_err(|fault| match fault {
+    let done = load.effects.settle().await;
+    let broken = done.map_err(|fault| match fault {
         LogicFault::Budget { .. }
         | LogicFault::Db {
             error: DbError::AnswerMemory { .. },
             ..
         } => limited(module)(fault),
-        other => settled(other),
+        other => settled(other, load.effects.stopped_at()),
     })?;
     if !broken.is_empty() {
         let lines = load.describe(&broken);
@@ -1057,6 +1071,7 @@ async fn load_module(
     }
     let mut report = load.report;
     report.halvings = load.effects.halvings();
+    let mixed = load.effects.kept_totals();
     let numbering = std::mem::take(&mut load.numbering);
     drop(load);
     // The draw goes last, after every lock the load took, and commits with it.
@@ -1066,7 +1081,7 @@ async fn load_module(
             .map_err(InstallError::db(step))?;
     }
     tx.commit().await.map_err(InstallError::db(step))?;
-    Ok(report)
+    Ok((report, mixed))
 }
 
 /// The error of a logic fault while loading `module`'s records: a batch over the logic input limit
@@ -1094,16 +1109,33 @@ fn limited(module: &str) -> impl FnOnce(LogicFault) -> InstallError + '_ {
 
 /// A failure of the data step's compute cascade: an integrity error (class `23`) writing the
 /// computed values of a model (the cascade's step is `writing <model>`) is `ZN-M160`, which holds
-/// the tenant; anything else as before.
-fn settled(fault: LogicFault) -> InstallError {
+/// the tenant, and so is a total whose rows mix currencies (`ZN-H871`) of a record the data
+/// creates, the one `mixed` names; anything else as before.
+fn settled(fault: LogicFault, mixed: Option<(&str, i64)>) -> InstallError {
     match fault {
         LogicFault::Db { step, error } if error.sqlstate().is_some_and(|s| s.starts_with("23")) => {
             InstallError::ComputeRefused(Box::new(crate::error::Refused {
                 model: step.strip_prefix("writing ").unwrap_or(&step).to_owned(),
                 rows: None,
-                error,
+                error: RefusedBy::Db(error),
             }))
         }
+        LogicFault::Logic {
+            module,
+            function,
+            error,
+        } => match mixed {
+            Some((model, id)) => InstallError::ComputeRefused(Box::new(crate::error::Refused {
+                model: model.to_owned(),
+                rows: Some((id, id)),
+                error: RefusedBy::Mixed(error),
+            })),
+            None => InstallError::Logic {
+                module,
+                function,
+                error,
+            },
+        },
         other => other.into(),
     }
 }
