@@ -406,11 +406,11 @@ const DEFER_UNKNOWN: &str = "WITH d AS MATERIALIZED (SELECT \"name\" FROM \"zn_j
 /// page can then delete fewer than `$4` while due rows remain; the next sweep takes them.
 ///
 /// The purge and the requeue's pick by kind ([`PICK_BY_KIND`]) both wait for the rows they lock, the
-/// purge in the order of `finished_at` and the pick in the order of `id`. They stay apart because the
-/// pick takes the rows finished at or after `now() - keep` and the purge the ones before it, both with
-/// `ZN_JOBS_KEEP_DEAD_H`. A row that crosses that line between the two `now()`, or a command run with
-/// another keep, can be in both pages. Two such rows locked in opposite orders deadlock: Postgres ends
-/// one side (`40P01`), which rolls back whole, and the other goes on.
+/// pick in the order of `id` and the purge in the order its scan finds them, which is not fixed. They
+/// stay apart because the pick takes the rows finished at or after `now() - keep` and the purge the
+/// ones before it, both with `ZN_JOBS_KEEP_DEAD_H`. A row that crosses that line between the two
+/// `now()`, or a command run with another keep, can be in both pages. Two such rows locked in opposite
+/// orders deadlock: Postgres ends one side (`40P01`), which rolls back whole, and the other goes on.
 pub const PURGE: &str = "WITH m AS MATERIALIZED (SELECT ctid AS \"at\", 1 AS \"a\", 1 AS \"b\" \
      FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND ((\"state\" = 'done' \
      AND \"finished_at\" < now() - make_interval(secs => $2::float8)) OR (\"state\" = 'dead' \
@@ -1112,10 +1112,11 @@ fn bury_in(first: &Row) -> Result<Option<std::time::Duration>, DbError> {
 
 /// Makes up to `$2` of the tenant's parked jobs `ready` again in place, keeping their `run_at`,
 /// attempts, payload and key: one range of `zn_job__parked_kind__ix` ([`parked_kind_index`]),
-/// skipping rows another transaction holds. `ORDER BY "tenant_id"` is a constant order on purpose: it
-/// keeps the range scan of the parked index (any order is fine, since `run_at` is kept), and ordering
-/// by `id` would sort every parked row of the tenant. Public so the plan gate
-/// (`tests/queue_plans.rs`) explains exactly this text.
+/// skipping rows another transaction holds. The order is the index's own, on purpose: any order is
+/// fine, since `run_at` is kept, and with this one only that index answers without a sort. Ordered by
+/// the tenant alone, a constant, Postgres read the whole table for a tenant holding a large part of
+/// it (100,000 parked of 477,000 jobs), and ordering by `id` would sort every parked row. Public so
+/// the plan gate (`tests/queue_plans.rs`) explains exactly this text.
 ///
 /// **A page written by place** (#1028; [`PURGE`] has the same form). `m` reads the page once, locks it
 /// and keeps each row's place (`ctid`); the outer statement then fetches the rows by place. `m`'s
@@ -1130,7 +1131,8 @@ fn bury_in(first: &Row) -> Result<Option<std::time::Duration>, DbError> {
 /// not written, because its new place is later than the snapshot. So a page that made fewer than `$2`
 /// jobs ready does not prove that none is left.
 pub const UNPARK: &str = "WITH m AS MATERIALIZED (SELECT ctid AS \"at\", 1 AS \"a\", 1 AS \"b\" \
-     FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND \"state\" = 'parked' ORDER BY \"tenant_id\" \
+     FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND \"state\" = 'parked' \
+     ORDER BY \"tenant_id\", \"kind\" \
      LIMIT $2::int8 FOR UPDATE SKIP LOCKED) \
      UPDATE \"zn_job\" AS g SET \"state\" = 'ready' FROM m \
      WHERE g.\"tenant_id\" = $1::int8 AND g.ctid = m.\"at\" AND m.\"a\" = 1 AND m.\"b\" = 1";

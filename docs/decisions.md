@@ -2270,8 +2270,9 @@ only wake a worker sooner.
   moves fewer jobs than it may (2027-01-01, #825; before, on a page that moved nothing, so every tenant cost a second
   transaction), a pending tenant suspended again is dropped, an error keeps the rest pending for the next
   round. A short page does not prove that no parked job is left: it skips a job another transaction holds and leaves
-  one changed while it read. The next full pass, at most `ZN_JOBS_UNPARK_PASS_S` later, makes those ready. Rejected: burying such jobs after a grace. Work is lost when a suspension outlasts
-  `ZN_JOBS_KEEP_DEAD_H` (a billing suspension can), the purge frees the idempotency keys so the same work
+  one changed while it read. The next full pass, at most `ZN_JOBS_UNPARK_PASS_S` later, makes those ready.
+  Rejected: burying such jobs after a grace. Work is lost when a suspension outlasts `ZN_JOBS_KEEP_DEAD_H` (a billing
+  suspension can), the purge frees the idempotency keys so the same work
   can be queued twice, every reactivation needs a `zn jobs requeue`, the listing cost stays until the
   grace ends, and the burial cannot tell a suspended tenant from a stale view (every tenant framework
   only), so one long control outage would bury every tenant's module jobs. *Statements* (rule 17): the
@@ -2300,11 +2301,12 @@ only wake a worker sooner.
   unchanged, upkeep runs, last attempts and unknown kinds left to their burials, no other admission
   parks and the lease sends the same statements, the key and the sweep, `run_at` of a parked running
   row, the visits until the tenant leaves the listing, edge rounds bounded per round with no listing,
-  the full pass at start and every pass and a missed change, a restart, a tenant suspended again, the
-  gauge, the budgets), zn-server `tests/parked.rs` (only a fresh suspended refusal parks, a held tenant
-  is not parked, a reactivation unparks and the jobs run in `run_at` order, the spawned rounds follow each
-  fresh read), zn-sql `tests/across.rs` (the function) and `tests/queue_plans.rs` (the plans, the
-  validation beside an open writer), the settings at their limits in `park.rs` and zn-server's config.
+  the full pass at start and every pass and a missed change, a restart, a tenant suspended again, a job a
+  short page left to the next pass, each failure counted, the gauge, the budgets), zn-server
+  `tests/parked.rs` (only a fresh suspended refusal parks, a held tenant is not parked, a reactivation
+  unparks and the jobs run in `run_at` order, the spawned rounds follow each fresh read), zn-sql
+  `tests/across.rs` (the function) and `tests/queue_plans.rs` (the plans, the validation beside an open
+  writer), the settings at their limits in `park.rs` and zn-server's config.
   *Prepared lease*
   (#661, designed 2026-12-25, built in its own pull request; rule 17 and rule 20): the lease is sent
   unnamed, so Postgres parses and plans it on every lease, 2.1 to 2.3 ms of planning against 1 to 4.6 ms
@@ -2502,8 +2504,9 @@ only wake a worker sooner.
     AND id > $3 AND finished_at >= now() - $keep ORDER BY id LIMIT $page FOR UPDATE` (by id: `id = $3`, a primary
     key probe); Rust then sorts the rows into taken and left by `Handlers::fits`; (2) `Tx::finish` with the
     update of exactly the taken ids (`zn_sql::queue::requeue_item`: `UPDATE ... WHERE tenant_id = $1 AND id =
-    ANY($2) AND state = 'dead'`, the ids an `int8[]` parameter since #1028, guarded through `zn_guard` like `queue::complete_held`, so a count other than the
-    ids raises and the `COMMIT` behind it answers `ROLLBACK`: no record without its action), the audit append
+    ANY($2) AND state = 'dead'`, the ids an `int8[]` parameter since #1028, guarded through `zn_guard` like
+    `queue::complete_held`, so a count other than the ids raises and the `COMMIT` behind it answers `ROLLBACK`: no
+    record without its action), the audit append
     pushed last (7.7 "Round trips and ordering"), and the `COMMIT`. A page that requeues is 6 statements in 2
     round trips whatever its size; a page with nothing to take (a short last page empty, every row left, a
     refused id, `--dry-run`) sends no update and no record: 4 in 2, ended by `COMMIT` or `ROLLBACK`. One wave is
@@ -2526,8 +2529,9 @@ only wake a worker sooner.
     Postgres checks the page's state and time conditions again on a row it waited for, so a row that left `dead` drops
     out and the next due row takes its place (before, the outer `DELETE` repeated the conditions). A row changed but
     still due is locked and not deleted, so a page can delete fewer than its `LIMIT` while due rows remain: that sweep
-    then stops early and the next one finishes; a row left is inert. The pick and the purge wait for their rows in
-    different orders (`id`, `finished_at`) and stay apart because the pick takes the rows finished at or after
+    then stops early and the next one finishes; a row left is inert. The pick waits for its rows
+    in the order of `id` and the purge in the order its scan finds them. They stay apart because the pick takes the
+    rows finished at or after
     `now() - keep` and the purge the ones before it, both with `ZN_JOBS_KEEP_DEAD_H`. Only a row that crosses the line
     between the two `now()`, or a command run with another keep, can be in both, and two such rows can deadlock
     (`40P01`): one side rolls back whole. That risk is the same as before.
@@ -3021,8 +3025,11 @@ only wake a worker sooner.
     step, risk R1, `DROP INDEX CONCURRENTLY IF EXISTS`, no data change, so `SYNC_VERSION` stays; `jobs-0011` to
     `jobs-0013` are held for other designs): `zn_job__parked__ix (tenant_id)` goes. `zn_job__parked_kind__ix` leads
     with the tenant too and serves every statement that reads parked jobs. Measured on it alone, with 30,000 and
-    300,000 parked jobs and old, missing and fresh statistics: an unpark page of 1,000 in 24 to 60 ms, the busy check
-    and a tick's firings under 45 buffers, the listing of 10,000 tenants 20,040 to 30,038 buffers, as with both. With
+    300,000 parked jobs and old, missing and fresh statistics: the busy check and a tick's firings under 45 buffers,
+    the listing of 10,000 tenants 20,040 to 30,038 buffers, as with both. The unpark page now orders by the index's
+    own columns, `(tenant_id, kind)`. Ordered by the tenant alone it read the whole table once the older index was
+    gone and the tenant held a large part of it (100,000 parked of 477,000 jobs, fresh statistics). The price: on a
+    table never analyzed it can read and sort the tenant's parked jobs once per page, 0.2 to 0.9 s at 300,000. With
     both and old statistics a kind's probe can take the older one: 4,241 buffers and 88 ms beside 300,000 parked jobs.
     No statement names an index, so the release before runs without it. Gate: `queue_plans.rs`, the unpark, the
     listing, the busy check and the firings on the index by kind in both plan modes once the older one is gone;
@@ -3034,21 +3041,23 @@ only wake a worker sooner.
     page is a materialized CTE that locks its rows and keeps each one's `ctid` beside two constant columns; the outer
     statement joins on the place, compares both constants and names no state. The planner guesses how many rows the
     page holds, and the two comparisons make it guess one, so it always reads the page first and fetches each row by
-    its place (without them fresh statistics give a hash join over the whole table). Before, the outer statement repeated the state, and with statistics older than the parked jobs Postgres
-    read the page once per parked job. A page of 1,000:
+    its place (without them fresh statistics give a hash join over the whole table). Before, the outer statement
+    repeated the state, and with statistics older than the parked jobs Postgres read the page once per parked job. A
+    page of 1,000:
 
     | Parked jobs, old statistics | Before | By place |
     |---|---|---|
-    | 30,000 | 7.0 to 7.3 s | 17 to 65 ms |
-    | 300,000 | 70 to 71 s | 22 to 71 ms |
+    | 30,000 | 7.0 to 7.3 s | 24 to 79 ms |
+    | 300,000 | 70 to 71 s | 21 to 77 ms, 0.2 to 0.9 s on a table never analyzed |
 
     So from about 42,000 parked jobs a page passed the visit bound (`ZN_JOBS_VISIT_MS`), rolled back and was sent
     again the same way, and a reactivated tenant's jobs stayed parked. The purge took 17 to 19 s beside 30,000 due
-    jobs and takes 3 to 11 ms. Rejected: `id = ANY (ARRAY(SELECT ...))` over the page (35.9 s for a page of 10,000
-    beside 300,000 parked jobs, against 0.32 s by place). Buffers are the same in the good and the bad plan, so the
+    jobs and takes 3 to 23 ms (4 to 85 ms at 300,000; the times by place on a loaded machine). Rejected:
+    `id = ANY (ARRAY(SELECT ...))` over the page (35.9 s for a page of 10,000 beside 300,000 parked jobs, against 0.32 s by place). Buffers are the same in the
+    good and the bad plan, so the
     gate reads the plan: `queue_plans.rs`, 5,000 jobs of each state as the application role, four times newer than the
     statistics (never analyzed, the tenant known, fifty large tenants, 20,000 small ones) and once analyzed themselves;
-    the page is read once, its rows by place, and no node returns more rows than the page.
+    the page is read once, its rows by place, and no node returns more rows than the tenant has in that state.
     Statements and round trips are unchanged. The lease's four outer writes still join by id: #1028's second part.
     *The state index leaves* (2026-12-26, #595; framework migration `jobs-0009-drop-state-ix`, a contract
     step, risk R1 (an index drop over existing rows, section 5 "Planner risk"): `DROP INDEX
@@ -14368,8 +14377,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   the job table through the columns it is already granted (the job columns of `zn_due_tenants`) and its
   policy; `EXECUTE` to the application role only; **tenant ids only**. Its body
   (`zn_sql::across::PARKED_TENANTS_BODY`) is a loose index scan over the partial index
-  `zn_job__parked_kind__ix (tenant_id, kind) WHERE state = 'parked'` (since #1028; before, one of the tenant only): one descent per listed tenant whatever its number of parked jobs,
-  every other state outside the index, after `after` in tenant order, at most `least(greatest($2, 1),
+  `zn_job__parked_kind__ix (tenant_id, kind) WHERE state = 'parked'` (since #1028; before, one of the tenant
+  only): one descent per listed tenant whatever its number of parked jobs, every other state outside the index, after
+  `after` in tenant order, at most `least(greatest($2, 1),
   10000)` tenants. `ddl::DEFINERS` grows to five; the start check `ZN-H497` and the catalog test cover it
   like the others. `Db::parked_tenants(after, limit)` refuses a limit outside 1 to 10,000 with `ZN-S390`
   before anything is sent; zn-jobs' pass pages it itself, each page within `ZN_JOBS_VISIT_MS` (section 2.3).
@@ -28986,7 +28996,8 @@ measurement asks for one).
     write or the whole bound), `record` (`ZN-J714`: an effect job's outcomes not recorded after its
     tries), `visit_failed` (a visit's lease or commit failed with a database error, logged as "job visit
     failed"; #772) and `unpark` (2027-01-01, #825: a round's full pass or one of its unpark pages failed, each counted
-    once, both when both fail in one round), so each has something to alert on beside its log line; `zn_jobs_owed_ticks`, the tenants owed
+    once, both when both fail in one round), so each has something to alert on beside its log line;
+    `zn_jobs_owed_ticks`, the tenants owed
     a tick, set after each round (`Worker::owed_ticks` was a gauge only tests read). With them the
     relist's series (2.3 "Leases", *Relist*). Seven fixed label values, no tenant label.
   The kind label is bounded at start: the kinds the worker has handlers for (the framework's `zn.*` kinds

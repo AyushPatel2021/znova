@@ -220,8 +220,8 @@ async fn a_backlog_of_one_kind_never_slows_the_others() -> Result {
 
 // ── the purge reads its index | job purge index ──
 
-/// What each job a purge page deletes may add: its entry in the purge's index, its key lookup and
-/// its heap page.
+/// What each job a purge page deletes may add: its entry in the purge's index, its lock, and its heap
+/// page read again by its place and written.
 const PER_PURGED: u64 = 6;
 
 /// A database with the queue (`jobs-0001-queue` to `jobs-0003-purge`) holding, for tenant 1, 200,000
@@ -1633,7 +1633,8 @@ async fn released() -> Result<(TestDb, Client, Client)> {
 
 /// Without the older index the one by kind serves every statement that reads parked jobs, in both
 /// plan modes: the unpark page, the listing of the tenants holding some, the busy check and a tick's
-/// firings. The drop run again is a no-op.
+/// firings. The tenant holds a fifth of the table, where an unpark page in any other order reads the
+/// whole table instead. The drop run again is a no-op.
 #[tokio::test]
 async fn the_parked_kind_index_serves_the_unpark_and_the_listing() -> Result {
     let (_t, c, m) = every_state().await?;
@@ -1754,13 +1755,13 @@ fn most_rows(plan: &str) -> Result<f64> {
     Ok(most)
 }
 
-/// The unpark and the purge read their page once and fetch each of its rows by its place, and the
-/// requeue tests its ids as a constant list, whatever the statistics know of the tenant. With a state
-/// on the outer statement old statistics make the page the inner side of the join, read once per job
-/// of the tenant (70 s at 300,000 parked jobs); without the two constants fresh ones make it a hash
-/// join over the whole table. Buffers do not show the first: the good and the bad plan read the same
-/// pages. A writer's statement is planned per call, so the requeue's constant list is checked on the
-/// custom plan, the one that runs.
+/// Whatever the statistics know of the tenant, the unpark and the purge read their page once, from no
+/// more than the tenant's 5,000 jobs of its state, and fetch each of its rows by its place, and the
+/// requeue tests its ids as a constant list. With a state on the outer statement old statistics make
+/// the page the inner side of the join, read once per job of the tenant (70 s at 300,000 parked jobs);
+/// without the two constants fresh ones make it a hash join over the whole table. Buffers do not show
+/// the first: the good and the bad plan read the same pages. A writer's statement is planned per call,
+/// so the requeue's constant list is checked on the custom plan, the one that runs.
 #[tokio::test]
 async fn a_page_is_written_by_place_whatever_the_statistics_know() -> Result {
     let (_t, owner, app) = released().await?;
@@ -1798,7 +1799,7 @@ async fn a_page_is_written_by_place_whatever_the_statistics_know() -> Result {
                     .lines()
                     .any(|l| l.contains("CTE Scan on m ") && l.ends_with("loops=1)"));
                 assert!(
-                    once && plan.contains("Tid Scan on zn_job g") && most_rows(&plan)? <= 1000.0,
+                    once && plan.contains("Tid Scan on zn_job g") && most_rows(&plan)? <= 5000.0,
                     "{} ({mode}), statistics of {known}:\n{plan}",
                     page.name
                 );

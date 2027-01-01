@@ -24,8 +24,8 @@
 //!   which creates the table).
 //! - [`Db::parked_tenants`] (`zn_parked_tenants`): the ids of the tenants holding parked jobs (a
 //!   suspended tenant's jobs set aside, #753), nothing else, a keyset page in tenant order over
-//!   `zn_job__parked_kind__ix`, so a worker finds the tenants to make due again without a read per tenant
-//!   (decisions 7.1 "Parked jobs listed across tenants"). [`parked_migrations`] creates it
+//!   `zn_job__parked_kind__ix`, so a worker finds the tenants to make due again without a read per
+//!   tenant (decisions 7.1 "Parked jobs listed across tenants"). [`parked_migrations`] creates it
 //!   (`sql-0016-parked-tenants`, after zn-jobs' list, which creates the index).
 //! - [`Db::behind_tenants`] (`zn_behind_tenants`): the ids of the tenants, held or not, that have
 //!   not finished the data steps of a release (no finished data half recorded since it was, nor one
