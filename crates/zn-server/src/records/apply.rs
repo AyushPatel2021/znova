@@ -2747,8 +2747,8 @@ impl Writer<'_> {
     }
 
     /// Settles what `filter`, the rule a delete of the records `ids` (each once) of `model` is judged
-    /// by, or the lock an update of them is ([`Writer::settle_lock`]), reads of the stored computes ([`Writer::settle_read`]), so the rule then judges each as
-    /// always. Whether a value of the judged row itself is due depends on that row, so a settle for
+    /// by, or the lock an update of them is ([`Writer::settle_lock`]), reads of the stored computes
+    /// ([`Writer::settle_read`]), so the rule then judges each as always. Whether a value of the judged row itself is due depends on that row, so a settle for
     /// `ids` alone, its statements and its failures would tell a record the caller cannot read from a
     /// missing one (rule 19). While such a value is due for any row, one statement asks first
     /// which of `ids` the caller reads, on the values the ops so far leave: what the read rule reads
