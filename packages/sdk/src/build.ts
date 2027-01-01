@@ -106,7 +106,7 @@ export interface BuildResult {
   readonly manifest: ManifestJson;
   readonly lock: Lockfile;
   readonly notes: readonly string[];
-  /** Advisory findings (ZN-M111): they change neither the manifest nor the exit status. */
+  /** Advisory findings (ZN-M111, ZN-M227): they change neither the manifest nor the exit status. */
   readonly warnings: readonly BuildWarning[];
   readonly manifestPath: string;
   readonly lockPath: string;
@@ -210,7 +210,8 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
     );
   }
   // The template files' texts and the views come from the real folder, never from the sandbox.
-  const viewed = withViews(dir, withTemplateFiles(dir, numberTemplate(template, lock, owners)), views);
+  const viewWarnings: BuildWarning[] = [];
+  const viewed = withViews(dir, withTemplateFiles(dir, numberTemplate(template, lock, owners)), views, viewWarnings);
   // The dependencies' manifests, read once and only when needed: a formula that cuts to the currency or sums rows may
   // depend on currencies too, found through them, and paths through a dependency's relations reach a disabled
   // extension's field.
@@ -254,7 +255,7 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
     manifest,
     lock,
     notes,
-    warnings: arithmeticWarnings(manifest, evaluated.hints),
+    warnings: [...arithmeticWarnings(manifest, evaluated.hints), ...viewWarnings],
     manifestPath,
     lockPath,
     lockChanged,
