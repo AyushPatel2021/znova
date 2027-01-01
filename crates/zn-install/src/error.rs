@@ -406,6 +406,14 @@ impl From<zn_logic::LogicFault> for InstallError {
                           in parts (a framework bug)"
                     .to_owned(),
             },
+            // Never on the install, which hands no delete rows to keep (`zn_logic::Kept`).
+            zn_logic::LogicFault::Kept { model } => Self::Value {
+                model,
+                field: String::new(),
+                message: "a record a delete must leave alone refused an install write, which \
+                          never asks for one (a framework bug)"
+                    .to_owned(),
+            },
         }
     }
 }

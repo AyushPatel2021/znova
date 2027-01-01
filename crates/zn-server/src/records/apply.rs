@@ -129,6 +129,8 @@ pub(crate) fn fault(e: LogicFault) -> ApiError {
             field.map(|f| format!("/values/{}", super::body::escape(&f))),
         ),
         LogicFault::Relied { job, .. } => relied_answer(job),
+        // As when a restricting reference stops the delete: the caller may not know the record.
+        LogicFault::Kept { .. } => changes::referenced(),
         LogicFault::Logic {
             module,
             function,
@@ -514,8 +516,9 @@ impl<'a> Writer<'a> {
     ///
     /// # Errors
     /// `403 ZN-A630` a user record deleted by a caller who does not administer the account
-    /// ([`account_gate`]), `ZN-H449` the record is locked, `ZN-H417` still referenced, `ZN-H444` being
-    /// deleted, the guard's answer, database errors.
+    /// ([`account_gate`]), `ZN-H449` the record is locked, `ZN-H417` still referenced or the delete
+    /// reaches a locked record ([`Writer::reached_locks`]), `ZN-H444` being deleted, the guard's
+    /// answer, database errors.
     pub async fn delete(
         &mut self,
         model: &Model,
@@ -533,10 +536,12 @@ impl<'a> Writer<'a> {
                 None => Ok(false),
             };
         }
+        let reached = self.reached_locks(model)?;
+        self.settle_reached(&reached).await?;
         // The rows the walk reached are charged with the root (#743).
         let cascaded = self
             .effects
-            .deleting(model.handle(), &[id])
+            .deleting(model.handle(), &[id], &self.locks.kept(&reached))
             .await
             .map_err(fault)?;
         let principal = self.is_principal(model);
@@ -1405,12 +1410,13 @@ impl Writer<'_> {
     /// model whose deletes reach its own rows (a reference of the model to the rows its deletes
     /// remove, a cascade back to it, a restricting reference among them, [`run_deletes`]), a scope or
     /// guard that reads a table the deletes change, one that reads a stored compute the deletes set
-    /// off ([`Writer::deletes_change`]), a row that is not there, no longer matches, or
+    /// off ([`Writer::deletes_change`]), the lock of a record they reach that reads either
+    /// ([`Writer::reached_apart`]), a row that is not there, no longer matches, or
     /// that another transaction holds, or a delete that met fewer rows than the read locked
     /// ([`Writer::unwrite`]). Every id is distinct.
     ///
     /// # Errors
-    /// `ZN-H417` still referenced, logic failures, database errors.
+    /// `ZN-H417` still referenced or a delete reaches a locked record, logic failures, database errors.
     pub async fn delete_run(
         &mut self,
         model: &Model,
@@ -1426,13 +1432,19 @@ impl Writer<'_> {
         };
         // A record a delete job is deleting is left out, so the run goes op by op and that op answers.
         let filter = Cond::And(vec![self.run_rows(model, scope, ids)?, free_row(model)?]);
-        if reads_any(&filter, &written.iter().collect::<Vec<_>>()) {
+        let written: Vec<&Ident> = written.iter().collect();
+        if reads_any(&filter, &written) {
             return Ok(Ran::Static);
         }
-        if self.deletes_change(model, &filter)? {
+        if self.deletes_change(model, model, &filter)? {
             return Ok(Ran::Unsettled);
         }
+        let reached = self.reached_locks(model)?;
+        if let Some(apart) = self.reached_apart(model, &reached, &written)? {
+            return Ok(apart);
+        }
         self.settle_judged(model, &filter, ids).await?;
+        self.settle_reached(&reached).await?;
         if let Err(ran) = self.lock_run(model, &filter, ids, None).await? {
             return Ok(ran);
         }
@@ -1440,7 +1452,7 @@ impl Writer<'_> {
         // A run never reaches its own model (`run_deletes`), so no root is charged twice.
         let cascaded = self
             .effects
-            .deleting(model.handle(), ids)
+            .deleting(model.handle(), ids, &self.locks.kept(&reached))
             .await
             .map_err(fault)?;
         let held = self.meter.reserve(walk_rows(ids.len(), cascaded));
@@ -2786,7 +2798,10 @@ impl Writer<'_> {
     /// ([`zn_logic::plan::Plan::settling`]); every due group when a column cannot be placed.
     /// Everything else waits for [`Writer::settle`]. Sends nothing when none of them is due. Never
     /// inside a run's mark.
-    async fn settle_read(&mut self, read: Reads) -> Result<(), ApiError> {
+    pub(super) async fn settle_read(&mut self, read: Reads) -> Result<(), ApiError> {
+        if !self.effects.due_any(Only::Every) {
+            return Ok(());
+        }
         let groups: BTreeSet<(ModelRef, usize)>;
         let only = if read.unknown {
             Only::Every
@@ -2817,13 +2832,18 @@ impl Writer<'_> {
         self.effects.due_any(Only::Groups(&fed))
     }
 
-    /// Whether deleting rows of `model` can change a stored value `filter` reads: a delete sets off
-    /// one of the watches that make its groups, or any group feeding them, due. Counts as yes when a
-    /// column cannot be placed. Reads the plan alone.
-    fn deletes_change(&self, model: &Model, filter: &Cond) -> Result<bool, ApiError> {
+    /// Whether deleting rows of `model` can change a stored value `filter`, judging rows of `judged`,
+    /// reads: a delete sets off one of the watches that make its groups, or any group feeding them,
+    /// due. Counts as yes when a column cannot be placed. Reads the plan alone.
+    pub(super) fn deletes_change(
+        &self,
+        model: &Model,
+        judged: &Model,
+        filter: &Cond,
+    ) -> Result<bool, ApiError> {
         let plan = self.state.plan();
         let mut read = Reads::default();
-        read.add(filter, &model.table, &[], plan.stored_columns());
+        read.add(filter, &judged.table, &[], plan.stored_columns());
         if read.unknown {
             return Ok(true);
         }

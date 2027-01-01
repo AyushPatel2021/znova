@@ -947,7 +947,8 @@ pub struct Reach {
     /// More tags the walk's lock takes besides the roots and every tag an edge leaves from: the
     /// rows of a tag another transaction can still attach a row to that the delete removes
     /// unwalked (a deleted model a `ref_many` link targets, whose link rows the database's cascade
-    /// removes). Each is an edge's `tag` (`render::lock_reach`, #741).
+    /// removes), and the rows the caller judges before it deletes, emptied references included, which
+    /// must stay as judged. Each is an edge's `tag` (`render::lock_reach`, #741).
     pub locked: Vec<i64>,
 }
 

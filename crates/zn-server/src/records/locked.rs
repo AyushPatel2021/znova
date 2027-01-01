@@ -9,21 +9,24 @@
 //!   write created is its own too.
 //! - A refused record answers `409 ZN-H449` only to a caller who may read it, inside the scope of
 //!   the write; any other answers like a missing one, after the same statements.
+//! - A delete that would delete a locked record of another model with its own, or empty a reference
+//!   of one, answers `409 ZN-H417` ([`Writer::reached_locks`]).
 //!
 //! What follows a record's inputs (stored computes, re-fitted amounts, the number drawn at the
 //! commit) is not judged: it never goes through these filters.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use axum::http::StatusCode;
 use zn_engine::compile::Compiler;
 use zn_engine::registry::{Model, ModelRef, Operation};
 use zn_logic::plan::Plan;
+use zn_logic::{Kept, delete_reaches};
 use zn_sql::Ident;
 use zn_sql::query::{Cond, Select, Value};
 
-use super::apply::Writer;
+use super::apply::{Ran, Writer, fault, reads_any};
 use super::ops::Reads;
 use super::{id_is, related_scope, root, sys};
 use crate::error::{ApiError, code};
@@ -52,6 +55,24 @@ impl Locks {
             .copied()
             .partition(|id| !self.own.contains(&(model, *id)))
     }
+
+    /// The rows a delete may not reach: those `reached` locks, without this write's own.
+    pub fn kept<'k>(&'k self, reached: &'k ReachedLocks) -> Kept<'k> {
+        Kept {
+            conditions: &reached.conditions,
+            own: &self.own,
+        }
+    }
+}
+
+/// The locks a delete meets past the records it names ([`Writer::reached_locks`]).
+#[derive(Default)]
+pub(super) struct ReachedLocks {
+    /// The compiled condition of each model the delete reaches that declares one.
+    conditions: BTreeMap<ModelRef, Cond>,
+    /// Whether an earlier delete of a run may empty a reference of a row a later one is judged by
+    /// ([`zn_logic::Reached::twice`]).
+    twice: bool,
 }
 
 impl Writer<'_> {
@@ -184,6 +205,76 @@ impl Writer<'_> {
             (model.handle(), &model.table),
             names,
         ))
+    }
+
+    // ── Records a delete reaches ──
+
+    /// The locks of the records a delete of records of `model` deletes with them or empties a
+    /// reference of. Sends nothing, in the size of what the delete reaches.
+    ///
+    /// # Errors
+    /// As [`Writer::unlocked`]; a reach too large to number (`500`).
+    pub(super) fn reached_locks(&self, model: &Model) -> Result<ReachedLocks, ApiError> {
+        let mut locks = ReachedLocks::default();
+        for reached in delete_reaches(self.state.plan(), model.handle()).map_err(fault)? {
+            let Some(at) = self.state.registry().get(reached.model) else {
+                continue;
+            };
+            if at.capabilities.immutable_when.is_some() {
+                locks
+                    .conditions
+                    .insert(reached.model, self.lock_condition(at)?);
+                locks.twice |= reached.twice;
+            }
+        }
+        Ok(locks)
+    }
+
+    /// Settles what `reached` reads of the stored computes, so the records a delete reaches are
+    /// judged on what the ops so far leave. Which records those are is known only by the walk, so a
+    /// value counts while it is due for any record. Sends nothing when none is due.
+    ///
+    /// # Errors
+    /// Logic failures and database errors, as [`Writer::settle`] answers them.
+    pub(super) async fn settle_reached(&mut self, reached: &ReachedLocks) -> Result<(), ApiError> {
+        if reached.conditions.is_empty() {
+            return Ok(());
+        }
+        let stored = self.state.plan().stored_columns();
+        let mut read = Reads::default();
+        for (&m, cond) in &reached.conditions {
+            if let Some(model) = self.state.registry().get(m) {
+                read.add(cond, &model.table, &[], stored);
+            }
+        }
+        read.any_row();
+        self.settle_read(read).await
+    }
+
+    /// Why deletes of records of `model`, which change the tables `written`, cannot be judged
+    /// together by `reached`, or `None` when they can: a condition reads a row another delete of the
+    /// run changes (`Static`), or a stored value one of them sets off (`Unsettled`). Each is then
+    /// judged after the one before it. Sends nothing.
+    ///
+    /// # Errors
+    /// As [`Writer::reached_locks`].
+    pub(super) fn reached_apart(
+        &self,
+        model: &Model,
+        reached: &ReachedLocks,
+        written: &[&Ident],
+    ) -> Result<Option<Ran>, ApiError> {
+        if reached.twice || reached.conditions.values().any(|c| reads_any(c, written)) {
+            return Ok(Some(Ran::Static));
+        }
+        for (&m, cond) in &reached.conditions {
+            if let Some(judged) = self.state.registry().get(m)
+                && self.deletes_change(model, judged, cond)?
+            {
+                return Ok(Some(Ran::Unsettled));
+            }
+        }
+        Ok(None)
     }
 }
 

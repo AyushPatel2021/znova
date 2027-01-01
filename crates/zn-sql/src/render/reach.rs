@@ -460,7 +460,7 @@ impl ReachCursor {
 
 /// The tags a walk's lock takes and counts: the roots, every tag some edge leaves from (a row
 /// another transaction can attach rows below) and the tags of [`Reach::locked`] (deleted rows a
-/// link can point at). Any other tag (a row deleted with nothing below it and no link to it, an
+/// link can point at, rows the caller judges). Any other tag (a row deleted with nothing below it and no link to it, an
 /// emptied reference) is left alone: nothing hangs from it that the delete removes, and a row of it
 /// moving away only makes its owners due once more.
 fn locked_tags(q: &Reach) -> BTreeSet<i64> {

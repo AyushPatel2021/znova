@@ -884,7 +884,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
     walks the edges into the tags it locks into a `MATERIALIZED` CTE and takes those rows `FOR
     UPDATE`: the roots (by id, in `Reach::root`, the roots' table; the single-record delete reads
     its root without a lock), every tag some edge leaves from, the rows something can hang from, and
-    every deleted tag whose model a `ref_many` link targets (`Reach::locked`, from
+    every deleted tag whose model a `ref_many` link targets and every tag of a model whose `immutable_when`
+    judges the walk ("Locked records" below, #1060) (`Reach::locked`, from
     `zn_logic::Plan::linked`), each table's rows in id order (`ORDER BY` before `FOR UPDATE`), so
     two deletes over the same rows queue rather than deadlock (tables go in the edges' order,
     breadth first from the roots as the plan finds them, the roots first). A row attached below a
@@ -2015,8 +2016,29 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
     create is not judged: a record may be created locked, and the set that made it may still write it. A
     condition through a relation is judged in op order: a set that changes an entry's lines and locks the entry
     writes the lines first.
-  - *Not covered yet.* Records that a delete of another record reaches, and lines of a locked record, follow in the
-    next pull requests (#1060).
+  - *Records a delete reaches.* A delete that would delete a locked record with the one it names (`on_delete:
+    cascade`, at any depth), or empty a reference of one (`set_null`), deletes nothing and answers `409 ZN-H417`,
+    the answer of a reference that restricts the delete: it names no record, so a caller who cannot read the
+    locked one learns no more than that reference would tell.
+    - The walk every delete makes (above, "On the write path, as built") already reads every such row. Each page
+      is judged before it is noted, by one statement with a branch per model that declares a condition
+      (`zn_sql::query::Failing`), its rows read by id; the record the delete names and the records the same write set
+      wrote are left out. A walk made again is judged again.
+    - The walk's lock takes the rows it judges too, emptied references included (`Reach::locked`), so a row stays
+      as it was judged until the delete. Past the lock cap nothing is locked, as for the walk itself; such
+      deletes go to the delete job.
+    - Stored computes the conditions read are settled before the walk, for whatever record they are due.
+    - Deletes of a run are judged together only when none changes what another is judged by. They go op by op
+      when a condition reads a table the run's deletes change, a stored value they set off, or a model reached over
+      several references of which one is emptied. A condition that reads back to the deleted model
+      (`order.terms` on a line, when orders are deleted) therefore costs the run; kept simple, since such deletes are
+      rare and answer the same.
+    - Links (`ref_many`) to a deleted record go with it and are not judged: the field has no `on_delete`, and the
+      walk does not read link rows.
+    - The delete job ("Deletes too big for one request") follows the same rule when its check pass is built: the
+      caller judges the records it names before the job starts, the check pass judges every record the job reaches, its
+      conditions compiled with no user, and a match refuses the job.
+  - *Not covered yet.* Lines of a locked record follow in the next pull request (#1060).
   - *Stored computes* the condition reads are settled first when one is due, before an update as before a delete
     (2.3 "Deletes judged on settled values"); nothing is sent when none is. A run of updates that
     can change what the condition reads of another record of the run goes op by op.
@@ -2040,7 +2062,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
     conflict worth a retry, like `ZN-H406`: a record locked while the page ran is left out by the next read, and a
     schedule whose own filter keeps locked records ends after its attempts.
   - *Cost* (rule 17): a successful write unchanged; a refused or missing one of a model that declares a
-    condition one statement more, on that path only. No setting, cap or index: every statement reads rows by id.
+    condition one statement more, on that path only. A delete that reaches records of models with a condition
+    sends one statement and one round trip more per page of its walk that holds one, whatever the number of
+    those models; any other delete is unchanged. No setting, cap or index: every statement reads rows by id.
   - *Not chosen:* a trigger in the database (it would judge the framework's own writes too, and compile a condition
     that reads `$ctx` away from its caller); a read of its own before each write (a round trip for every write, and a
     record could change between the two).

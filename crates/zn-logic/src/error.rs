@@ -61,6 +61,11 @@ pub enum LogicFault {
     /// `keep` or `undo`: a framework bug. An `undo` would take back what is due and leave the values
     /// written, so nothing was written.
     Marked,
+    /// A delete would delete a row of `model`, or empty a reference of one, that the write must leave
+    /// alone ([`crate::effects::Kept`], docs/decisions.md 2.2 "Locked records"; the server answers
+    /// `409 ZN-H417`). Nothing was deleted. `model` is for the log, never an answer: the caller may
+    /// not know the row.
+    Kept { model: String },
 }
 
 impl LogicFault {
@@ -101,6 +106,12 @@ impl fmt::Display for LogicFault {
                 write!(f, "a delete job relies on a value of {model}")
             }
             Self::Marked => f.write_str("a settle inside a mark"),
+            Self::Kept { model } => {
+                write!(
+                    f,
+                    "a delete reaches a record of {model} that must stay as it is"
+                )
+            }
         }
     }
 }
@@ -202,6 +213,13 @@ mod tests {
              bytes, over the input limit of 10 bytes; call it on fewer records"
         );
         assert_eq!(LogicFault::Marked.to_string(), "a settle inside a mark");
+        let kept = LogicFault::Kept {
+            model: "a:b".into(),
+        };
+        assert_eq!(
+            kept.to_string(),
+            "a delete reaches a record of a:b that must stay as it is"
+        );
         assert_eq!(over_input(1, 2).code, LogicCode::InputBudget);
         let busy = DbError::AnswerMemory {
             tenant_share: true,

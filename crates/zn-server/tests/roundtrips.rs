@@ -2237,3 +2237,42 @@ fn a_refused_write_of_a_locked_record_stays_within_its_budget() -> Result {
         run(&s, &cases, false).await.map(drop)
     })?
 }
+
+/// A delete of an order whose line's model declares `immutable_when` (docs/decisions.md 2.2 "Locked
+/// records"): one statement and round trip more than [`delete_case`], which judges the page of rows
+/// the delete reaches; refused, it ends there with the rollback.
+#[test]
+fn a_delete_judging_what_it_reaches_stays_within_its_budget() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
+            sales["models"]
+                .as_array_mut()
+                .and_then(|models| models.iter_mut().find(|m| m["id"] == "sales:order_line"))
+                .ok_or("no line model")?["capabilities"]["immutable_when"] =
+                json!(["description", "=", "Kept"]);
+            Ok(())
+        })
+        .await?;
+        let mut ids = Vec::new();
+        for (number, line) in [("K1", "Kept"), ("K2", "Pen")] {
+            let values = order(number, RICH, &[(line, "1", "2")]);
+            ids.push(s.create(ACME, ALICE, "sales:order", &values).await?);
+        }
+        // The warm-up: fills the host and time-zone caches of the caller.
+        s.get(ACME, MIA, "sales:order", ids[0]).await?;
+        let cases = [
+            Case {
+                what: "delete an order with a locked line",
+                budget: budget(8, 5),
+                want: StatusCode::CONFLICT,
+                ..delete_case(ids[0])
+            },
+            Case {
+                what: "delete an order whose line is judged",
+                budget: budget(11, 8),
+                ..delete_case(ids[1])
+            },
+        ];
+        run(&s, &cases, false).await.map(drop)
+    })?
+}

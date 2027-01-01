@@ -262,11 +262,7 @@ pub fn db_error(e: &DbError, model: &Model, deleting: bool) -> ApiError {
                 ),
             }
         }
-        Some("23001" | "23503") if deleting => conflict(
-            code::REFERENCED,
-            "other records still refer to this record".into(),
-        )
-        .fix("remove or change those references first"),
+        Some("23001" | "23503") if deleting => referenced(),
         Some("23503") => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             code::NO_REFERENCE,
@@ -593,6 +589,18 @@ pub fn unique_rule<'m>(e: &DbError, model: &'m Model) -> Option<(&'m [String], &
         }
         Constraint::Check { .. } | Constraint::Logic { .. } | Constraint::Caller { .. } => None,
     })
+}
+
+/// `409 ZN-H417`: something else holds the record a delete names, a reference that restricts it or a
+/// locked record the delete would change (docs/decisions.md 2.2 "Locked records"). One answer for both,
+/// naming neither: the caller may not know the other record.
+pub(super) fn referenced() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        code::REFERENCED,
+        "other records still refer to this record",
+    )
+    .fix("remove or change those references first")
 }
 
 #[cfg(test)]

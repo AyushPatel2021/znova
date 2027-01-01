@@ -2,7 +2,8 @@
 //! matches refuses updates and deletes with `409 ZN-H449`, on every write path, judged on the record
 //! before the write's first write of it and again under its row lock. Only a caller who may read it,
 //! inside the write's scope, learns it is locked; a write that succeeds sends what it sent without the
-//! condition.
+//! condition. A delete that reaches a locked record of another model, or of its own past the record it
+//! names, answers `409 ZN-H417` and deletes nothing.
 //!
 //! The example's order declares no condition, so each test adds one. Most use the order's terms: an
 //! order with the terms `Final` is locked, any other is not.
@@ -61,7 +62,16 @@ async fn orders(s: &Server) -> Result {
 /// [`orders`] on the shop changed by `patch`, writing runs of at most `cap` rows, warmed by one
 /// write of order 1 (its host and zone caches, its logic runtime).
 async fn shop_of(cap: u32, patch: Patch<'_>) -> Result<Server> {
+    shop_paged(cap, None, patch).await
+}
+
+/// [`shop_of`] whose deletes read what they reach `page` rows at a time (`None`: the default).
+async fn shop_paged(cap: u32, page: Option<u32>, patch: Patch<'_>) -> Result<Server> {
     let s = shop_patched(cap, patch).await?;
+    if let Some(rows) = page {
+        // Before the first request, as the start sets it from `ZN_CASCADE_INLINE`.
+        s.state.set_cascade_inline(rows);
+    }
     orders(&s).await?;
     let warm = run(&s, &json!([update(1, &json!({ "terms": "Warm" }))])).await?;
     assert_eq!(warm.0, StatusCode::OK, "the warm-up: {}", warm.1);
@@ -807,6 +817,447 @@ fn a_role_run_is_refused_on_a_condition_naming_the_user_or_company() -> Result {
             let open = patch(&s, other, ORDER, order, &json!({ "terms": "x" })).await?;
             passed(&open, field);
         }
+        Ok(())
+    })?
+}
+
+// ── Records a delete reaches ──
+
+const BUNDLE: &str = "sales:bundle";
+const CAMPAIGN: &str = "sales:campaign";
+
+/// Adds the optional reference `name` to `target` to the orders, with its `on_delete`.
+fn refer(sales: &mut Json, name: &str, target: &str, on_delete: &str) -> Result {
+    let fields = sales["models"]
+        .as_array_mut()
+        .and_then(|models| models.iter_mut().find(|m| m["id"] == ORDER))
+        .and_then(|m| m["fields"].as_array_mut())
+        .ok_or("no order fields")?;
+    let stable_id = 30 + fields.len();
+    fields.push(json!({
+        "name": name, "stable_id": stable_id, "label": name, "help": "Where the order belongs",
+        "type": { "kind": "ref", "target": target, "on_delete": on_delete },
+    }));
+    Ok(())
+}
+
+/// Bundles and campaigns orders may belong to: deleting a bundle deletes its orders with their lines
+/// (`bundle`, `cascade`), deleting a campaign empties its orders' `campaign` (`set_null`).
+fn grouped(sales: &mut Json) -> Result {
+    for (model, stable_id) in [(BUNDLE, 50), (CAMPAIGN, 51)] {
+        sales["models"].as_array_mut().ok_or("no models")?.push(json!({
+            "id": model, "stable_id": stable_id, "label": "Group", "help": "Orders kept together",
+            "fields": [{ "name": "name", "stable_id": 1, "label": "Name", "help": "Its name",
+                         "type": { "kind": "string", "max": 40 }, "required": true, "pii": false }],
+        }));
+        for role in ["sales:user", "sales:manager"] {
+            sales["access"]
+                .as_array_mut()
+                .ok_or("no access")?
+                .push(json!({
+                    "model": model, "role": role, "read": true, "create": true, "update": true,
+                    "delete": true,
+                }));
+        }
+    }
+    refer(sales, "bundle", BUNDLE, "cascade")?;
+    refer(sales, "campaign", CAMPAIGN, "set_null")
+}
+
+/// [`grouped`] with `when` as the `immutable_when` of `model`.
+fn grouped_locking(sales: &mut Json, model: &str, when: &Json) -> Result {
+    grouped(sales)?;
+    lock(sales, model, when)
+}
+
+/// Bundles 1 to 3 and campaigns 1 to 3, and the orders `members` in them: `(order, group)`, in the
+/// group of that id by the orders' reference `field`.
+async fn belong(s: &Server, field: &str, members: &[(i64, i64)]) -> Result {
+    let a = s.acme.0;
+    s.owner(&format!(
+        "INSERT INTO sales_bundle (tenant_id, name) SELECT {a}, 'B' || n FROM generate_series(1, 3) n;
+         INSERT INTO sales_campaign (tenant_id, name) SELECT {a}, 'C' || n FROM generate_series(1, 3) n"
+    ))
+    .await?;
+    join(s, field, members).await
+}
+
+/// Puts each order of `members` in its group by `field`.
+async fn join(s: &Server, field: &str, members: &[(i64, i64)]) -> Result {
+    for (order, group) in members {
+        s.owner(&format!(
+            "UPDATE sales_order SET {field} = {group} WHERE id = {order}"
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+fn delete_of(model: &str, id: i64) -> Json {
+    json!({ "op": "delete", "model": model, "id": id.to_string() })
+}
+
+/// That `answer` is the one a reference that restricts the delete gives, and nothing more.
+fn held(answer: (StatusCode, Json), what: &str) {
+    assert_eq!(
+        unrequested(answer),
+        (
+            StatusCode::CONFLICT,
+            json!({
+                "code": "ZN-H417",
+                "message": "other records still refer to this record",
+                "fix": "remove or change those references first",
+            })
+        ),
+        "{what}"
+    );
+}
+
+#[test]
+fn a_delete_that_would_take_a_locked_record_is_refused() -> Result {
+    zn_sql::block_on(async {
+        // The orders a bundle holds, then their lines, two levels below it.
+        for (model, when) in [
+            (ORDER, is_final()),
+            (LINE, json!(["description", "=", "C"])),
+        ] {
+            let s = shop_of(LOCK_CAP, &|sales| grouped_locking(sales, model, &when)).await?;
+            belong(&s, "bundle", &[(3, 1), (4, 1), (5, 2)]).await?;
+            let before = (read(&s, ORDER, 3).await?, read(&s, LINE, 3).await?);
+            held(s.delete(ACME, MIA, BUNDLE, 1).await?, model);
+            held(run(&s, &json!([delete_of(BUNDLE, 1)])).await?, model);
+            let after = (read(&s, ORDER, 3).await?, read(&s, LINE, 3).await?);
+            assert_eq!(after, before, "{model}: nothing was deleted");
+            assert_ne!(read(&s, BUNDLE, 1).await?, Json::Null);
+            passed(&s.delete(ACME, MIA, BUNDLE, 2).await?, "no locked record");
+            for (gone, id) in [(ORDER, 5), (LINE, 4), (LINE, 5)] {
+                assert_eq!(read(&s, gone, id).await?, Json::Null, "{gone} {id}");
+            }
+        }
+        Ok(())
+    })?
+}
+
+/// An order whose own lines are locked: the record the delete names is free, one below it is not.
+#[test]
+fn a_delete_of_an_order_with_a_locked_line_is_refused() -> Result {
+    zn_sql::block_on(async {
+        let s = locking(LINE, &json!(["description", "=", "C"])).await?;
+        held(s.delete(ACME, MIA, ORDER, 4).await?, "line 3 is locked");
+        passed(&s.delete(ACME, MIA, ORDER, 3).await?, "open lines");
+        passed(&s.delete(ACME, MIA, ORDER, 2).await?, "no line");
+        // Together: the run is written whole, or refused whole.
+        let together = || s.state.run_meter().snapshot().together;
+        let before = together();
+        held(run(&s, &json!([delete(5), delete(4)])).await?, "a run");
+        assert_ne!(read(&s, ORDER, 5).await?, Json::Null, "order 5 stays");
+        passed(&run(&s, &json!([delete(5), delete(8)])).await?, "a run");
+        assert_eq!(together(), before + 1, "open lines are one run");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_delete_that_would_empty_a_locked_records_reference_is_refused() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_of(LOCK_CAP, &|sales| {
+            grouped_locking(sales, ORDER, &is_final())
+        })
+        .await?;
+        belong(&s, "campaign", &[(3, 1), (4, 1), (5, 2)]).await?;
+        held(s.delete(ACME, MIA, CAMPAIGN, 1).await?, "order 4 is locked");
+        for id in [3, 4] {
+            assert_ne!(read(&s, ORDER, id).await?["campaign"], Json::Null, "{id}");
+        }
+        passed(&s.delete(ACME, MIA, CAMPAIGN, 2).await?, "an open order");
+        assert_eq!(read(&s, ORDER, 5).await?["campaign"], Json::Null);
+        Ok(())
+    })?
+}
+
+/// A caller who does not read the locked record gets the same answer, which names nothing.
+#[test]
+fn a_locked_record_the_caller_cannot_read_holds_the_delete_too() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_of(LOCK_CAP, &|sales| {
+            grouped_locking(sales, ORDER, &is_final())
+        })
+        .await?;
+        belong(&s, "bundle", &[(9, 1), (10, 2)]).await?;
+        join(&s, "campaign", &[(9, 1)]).await?;
+        assert_eq!(
+            s.get(ACME, ALICE, ORDER, 9).await?.0,
+            StatusCode::NOT_FOUND,
+            "Alice does not read order 9"
+        );
+        held(s.delete(ACME, ALICE, BUNDLE, 1).await?, "its bundle");
+        held(s.delete(ACME, ALICE, CAMPAIGN, 1).await?, "its campaign");
+        passed(&s.delete(ACME, ALICE, BUNDLE, 2).await?, "an open order");
+        Ok(())
+    })?
+}
+
+/// A record the same set locked or created locked does not hold a later delete of the set that empties
+/// its reference; the next set finds it locked.
+#[test]
+fn a_record_the_set_wrote_does_not_hold_its_delete() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_of(LOCK_CAP, &|sales| {
+            grouped_locking(sales, ORDER, &is_final())
+        })
+        .await?;
+        belong(&s, "campaign", &[(2, 1), (3, 2), (6, 3)]).await?;
+        let post = json!({ "terms": "Final" });
+        let set = json!([
+            { "op": "create", "model": ORDER, "values": {
+                "number": "N1", "customer": RICH, "currency": CURRENCY, "terms": "Final",
+                "campaign": "1" } },
+            update(2, &post),
+            delete_of(CAMPAIGN, 1),
+        ]);
+        passed(&run(&s, &set).await?, "its own records");
+        let order = read(&s, ORDER, 2).await?;
+        assert_eq!(
+            (&order["campaign"], &order["terms"]),
+            (&Json::Null, &json!("Final"))
+        );
+        passed(&run(&s, &json!([update(3, &post)])).await?, "a posting");
+        held(
+            run(&s, &json!([delete_of(CAMPAIGN, 2)])).await?,
+            "the next set",
+        );
+        let other = json!([update(5, &post), delete_of(CAMPAIGN, 3)]);
+        held(run(&s, &other).await?, "a record it did not write");
+        Ok(())
+    })?
+}
+
+/// A delete that reaches more than a page of rows judges every page.
+#[test]
+fn a_locked_record_on_a_later_page_holds_the_delete() -> Result {
+    zn_sql::block_on(async {
+        for model in [ORDER, LINE] {
+            for page in 1..=4 {
+                let when = if model == ORDER {
+                    is_final()
+                } else {
+                    json!(["description", "=", "C"])
+                };
+                let s = shop_paged(LOCK_CAP, Some(page), &|sales| {
+                    grouped_locking(sales, model, &when)
+                })
+                .await?;
+                belong(&s, "bundle", &[(1, 1), (2, 1), (3, 1), (5, 1), (4, 1)]).await?;
+                let what = format!("{model}, pages of {page}");
+                held(s.delete(ACME, MIA, BUNDLE, 1).await?, &what);
+                assert_ne!(read(&s, ORDER, 1).await?, Json::Null, "{what}");
+                s.owner("UPDATE sales_order SET bundle = NULL WHERE id = 4")
+                    .await?;
+                passed(&s.delete(ACME, MIA, BUNDLE, 1).await?, &what);
+                assert_eq!(read(&s, ORDER, 1).await?, Json::Null, "{what}");
+            }
+        }
+        Ok(())
+    })?
+}
+
+/// Orders that hang from an order: the one the delete names is judged as any delete is, those below it
+/// as records it reaches.
+#[test]
+fn a_locked_record_below_one_of_its_own_model_holds_the_delete() -> Result {
+    zn_sql::block_on(async {
+        for on_delete in ["cascade", "set_null"] {
+            let s = shop_of(LOCK_CAP, &|sales| {
+                refer(sales, "follows", ORDER, on_delete)?;
+                lock(sales, ORDER, &is_final())
+            })
+            .await?;
+            // 4 is locked and follows 3, 3 follows 2; 5 is open and follows the locked 6 and 8 follows 5.
+            join(&s, "follows", &[(4, 3), (3, 2), (5, 6), (8, 5)]).await?;
+            held(s.delete(ACME, MIA, ORDER, 3).await?, on_delete);
+            refused(&s.delete(ACME, MIA, ORDER, 6).await?, 6, on_delete);
+            passed(&s.delete(ACME, MIA, ORDER, 5).await?, on_delete);
+            let below = read(&s, ORDER, 8).await?;
+            if on_delete == "cascade" {
+                // Order 4 is two steps below order 2.
+                held(s.delete(ACME, MIA, ORDER, 2).await?, on_delete);
+                assert_eq!(below, Json::Null);
+            } else {
+                // Order 3 is open, and only its own reference is emptied.
+                passed(&s.delete(ACME, MIA, ORDER, 2).await?, on_delete);
+                assert_eq!(below["follows"], Json::Null);
+                assert_ne!(below["id"], Json::Null, "order 8 stays");
+            }
+        }
+        Ok(())
+    })?
+}
+
+/// A reached record is judged on the stored values the ops before the delete leave, both ways.
+#[test]
+fn a_reached_records_stored_compute_is_settled_first() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_of(LOCK_CAP, &|sales| {
+            grouped_locking(sales, ORDER, &json!(["total", ">", 12]))
+        })
+        .await?;
+        belong(&s, "campaign", &[(4, 1), (3, 2), (5, 3)]).await?;
+        let quantity = |line, n: &str| update_of(LINE, line, &json!({ "quantity": n }));
+        // Order 4 goes from 4 to 40, order 3 from 15 to 10.
+        let rose = json!([quantity(3, "10"), delete_of(CAMPAIGN, 1)]);
+        held(run(&s, &rose).await?, "a total that rose");
+        let settles = s.state.run_meter().snapshot().settles_named;
+        let fell = json!([quantity(2, "1"), delete_of(CAMPAIGN, 2)]);
+        passed(&run(&s, &fell).await?, "a total that fell");
+        assert_eq!(s.state.run_meter().snapshot().settles_named, settles + 1);
+        passed(
+            &run(&s, &json!([delete_of(CAMPAIGN, 3)])).await?,
+            "nothing due",
+        );
+        assert_eq!(s.state.run_meter().snapshot().settles_named, settles + 1);
+        Ok(())
+    })?
+}
+
+/// Deletes of two bundles whose orders are judged on their own plain columns are one run; on a
+/// record another delete of the run may change they go op by op, and a run answers as its ops do.
+#[test]
+fn deletes_are_judged_together_only_when_none_changes_what_another_reads() -> Result {
+    zn_sql::block_on(async {
+        // What the condition of the model reads, and what the meter counts of two deletes that pass:
+        // runs together, ops apart for a table, ops apart for a stored compute.
+        let cases = [
+            ("its own column", ORDER, is_final(), (1, 0, 0)),
+            (
+                "a table the deletes change",
+                LINE,
+                json!(["order.terms", "=", "Final"]),
+                (0, 2, 0),
+            ),
+            (
+                "a stored compute",
+                ORDER,
+                json!(["total", "=", 4]),
+                (0, 0, 2),
+            ),
+        ];
+        for (what, model, when, counted) in cases {
+            for cap in [LOCK_CAP, 1] {
+                let s = shop_of(cap, &|sales| grouped_locking(sales, model, &when)).await?;
+                belong(&s, "bundle", &[(3, 1), (5, 2), (4, 3)]).await?;
+                let pair = |a, b| json!([delete_of(BUNDLE, a), delete_of(BUNDLE, b)]);
+                // Each condition locks order 4, or its line, in bundle 3.
+                held(run(&s, &pair(1, 3)).await?, what);
+                assert_ne!(read(&s, ORDER, 3).await?, Json::Null, "{what}");
+                let before = s.state.run_meter().snapshot();
+                passed(&run(&s, &pair(1, 2)).await?, what);
+                let after = s.state.run_meter().snapshot();
+                let sent = (
+                    after.together - before.together,
+                    after.static_ops - before.static_ops,
+                    after.unsettled_ops - before.unsettled_ops,
+                );
+                let expected = if cap > 1 { counted } else { (0, 0, 0) };
+                assert_eq!(sent, expected, "{what}, runs of {cap}");
+            }
+        }
+        Ok(())
+    })?
+}
+
+/// An order that names two bundles: the first delete empties one reference, which locks the order
+/// before the second delete would take it.
+#[test]
+fn a_reference_an_earlier_delete_empties_is_judged_as_it_is_left() -> Result {
+    zn_sql::block_on(async {
+        let when = json!({ "and": [["terms", "=", "Grouped"], ["second", "=", null]] });
+        for cap in [LOCK_CAP, 1] {
+            let s = shop_of(cap, &|sales| {
+                grouped_locking(sales, ORDER, &when)?;
+                refer(sales, "second", BUNDLE, "set_null")
+            })
+            .await?;
+            belong(&s, "bundle", &[(3, 2)]).await?;
+            join(&s, "second", &[(3, 1)]).await?;
+            s.owner("UPDATE sales_order SET terms = 'Grouped' WHERE id = 3")
+                .await?;
+            let both = json!([delete_of(BUNDLE, 1), delete_of(BUNDLE, 2)]);
+            held(run(&s, &both).await?, "the first delete locks it");
+            assert_ne!(read(&s, BUNDLE, 1).await?, Json::Null);
+            let back = json!([delete_of(BUNDLE, 2), delete_of(BUNDLE, 1)]);
+            passed(&run(&s, &back).await?, "the order goes first");
+        }
+        Ok(())
+    })?
+}
+
+/// Another request locks an order a delete reaches while the delete waits for its row: the order is
+/// judged as that request left it, whether the delete would take it or only empty its reference.
+#[test]
+fn a_posting_that_commits_while_the_delete_waits_holds_it() -> Result {
+    zn_sql::block_on(async {
+        for (model, field) in [(BUNDLE, "bundle"), (CAMPAIGN, "campaign")] {
+            let s = shop_of(LOCK_CAP, &|sales| {
+                grouped_locking(sales, ORDER, &is_final())
+            })
+            .await?;
+            belong(&s, field, &[(3, 1), (5, 1)]).await?;
+            let tx = hold(&s, 3, "terms", "Final").await?;
+            let (answer, committed) =
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    tokio::join!(s.delete(ACME, MIA, model, 1), commit_when_awaited(&s, tx))
+                })
+                .await?;
+            committed?;
+            held(answer?, field);
+            for id in [3, 5] {
+                assert_ne!(
+                    read(&s, ORDER, id).await?[field],
+                    Json::Null,
+                    "{field} {id}"
+                );
+            }
+        }
+        Ok(())
+    })?
+}
+
+/// A delete that reaches records of models with a condition sends one statement more per page of what
+/// it reaches, whatever the number of those models; one that reaches none sends what it sent.
+#[test]
+fn judging_what_a_delete_reaches_is_one_statement() -> Result {
+    zn_sql::block_on(async {
+        let mut sent = Vec::new();
+        for models in [&[][..], &[ORDER], &[ORDER, LINE]] {
+            let s = shop_of(LOCK_CAP, &|sales| {
+                grouped(sales)?;
+                for model in models {
+                    let field = if *model == ORDER {
+                        "terms"
+                    } else {
+                        "description"
+                    };
+                    lock(sales, model, &json!([field, "=", "Kept"]))?;
+                }
+                Ok(())
+            })
+            .await?;
+            belong(&s, "bundle", &[(3, 1), (5, 1)]).await?;
+            let mut counts = Vec::new();
+            // Bundle 1 holds two orders with two lines each, bundle 2 nothing.
+            for id in [1, 2] {
+                let (answer, n) = measure(s.delete(ACME, MIA, BUNDLE, id)).await;
+                passed(&answer?, "a delete");
+                counts.push((n.statements, n.round_trips));
+            }
+            sent.push(counts);
+        }
+        let (full, empty) = (sent[0][0], sent[0][1]);
+        let more = (full.0 + 1, full.1 + 1);
+        assert_eq!(
+            sent,
+            [vec![full, empty], vec![more, empty], vec![more, empty]]
+        );
         Ok(())
     })?
 }

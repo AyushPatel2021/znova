@@ -6,7 +6,7 @@
 //! constraints receive the caller's full params. A recompute writes only the computed columns and
 //! leaves `version`, `updated_at` and `updated_by` alone.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value as Json, json};
@@ -17,8 +17,8 @@ use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Model, ModelRef, Registry, Storage};
 use zn_runtime::{Call, Expect, LogicCode, LogicError, Output};
 use zn_sql::query::{
-    CascadeTerm, Col, Cond, Fit, NotRelied, Reach, ReachEdge, Reliance, Select, TableRef, Update,
-    Value,
+    CascadeTerm, Col, Cond, Failing, FailingCheck, Fit, NotRelied, Reach, ReachEdge, Reliance,
+    Select, TableRef, Update, Value,
 };
 use zn_sql::{Ident, Tx};
 
@@ -273,10 +273,19 @@ impl<'a> Effects<'a> {
     /// none when nothing hangs below the model. Every walk, settled or not, is counted in
     /// [`zn_obs::walk`] once.
     ///
+    /// A row the walk reaches that `kept` keeps stops the delete ([`Kept`]): each page is judged by
+    /// one statement before it is noted, and the rows of the models judged are locked with the walk.
+    /// A walk that reaches no such model sends what it sent without `kept`.
+    ///
     /// # Errors
-    /// Database errors; `ZN-S333` ([`zn_sql::DbError::Unsettled`]) when no walk of [`WALK_TRIES`]
-    /// read what its lock read.
-    pub async fn deleting(&mut self, model: ModelRef, ids: &[i64]) -> Result<u64, LogicFault> {
+    /// Database errors; [`LogicFault::Kept`] when the delete reaches a row `kept` keeps; `ZN-S333`
+    /// ([`zn_sql::DbError::Unsettled`]) when no walk of [`WALK_TRIES`] read what its lock read.
+    pub async fn deleting(
+        &mut self,
+        model: ModelRef,
+        ids: &[i64],
+        kept: &Kept<'_>,
+    ) -> Result<u64, LogicFault> {
         if ids.is_empty() {
             return Ok(0);
         }
@@ -285,7 +294,7 @@ impl<'a> Effects<'a> {
         let reach = Reach {
             tenant,
             roots: ids.to_vec(),
-            locked: linked_tags(self.plan, &meanings)?,
+            locked: held_tags(self.plan, &meanings, kept)?,
             edges,
             root: model_of(self.registry, model)?.table.clone(),
         };
@@ -308,7 +317,9 @@ impl<'a> Effects<'a> {
             return Ok(0);
         }
         let mut walked = Walked::default();
-        let out = self.walk_reach(model, &reach, &meanings, &mut walked).await;
+        let out = self
+            .walk_reach(model, &reach, (&meanings, kept), &mut walked)
+            .await;
         // The roots are in the walk once each (and a self-referencing model's descendants under
         // the roots' tag too), so the rows past them are the walk's rows less the roots.
         let past = walked
@@ -1056,15 +1067,16 @@ fn next_tag(meanings: &[Meaning]) -> Result<i64, LogicFault> {
     tag_number(meanings.len().saturating_sub(1))
 }
 
-/// The tags of a walk's deleted models a `ref_many` link targets, past the roots (which are always
-/// locked): their rows' link rows go with them by the database's cascade, so the walk's lock takes
-/// them too ([`Reach::locked`], #741).
-fn linked_tags(plan: &Plan, meanings: &[Meaning]) -> Result<Vec<i64>, LogicFault> {
+/// The tags whose rows the walk's lock takes besides those something hangs from
+/// ([`Reach::locked`]), past the roots (which are always locked): the deleted models a `ref_many`
+/// link targets, whose link rows go with them by the database's cascade (#741), and every tag of a
+/// model `kept` judges, emptied references included, so a row judged free stays as it was judged
+/// until the delete.
+fn held_tags(plan: &Plan, meanings: &[Meaning], kept: &Kept<'_>) -> Result<Vec<i64>, LogicFault> {
     let mut tags = Vec::new();
     for (i, meaning) in meanings.iter().enumerate().skip(1) {
-        if let Meaning::Deleted(m) = meaning
-            && plan.linked(*m)
-        {
+        let linked = matches!(meaning, Meaning::Deleted(m) if plan.linked(*m));
+        if linked || kept.conditions.contains_key(&meaning.model()) {
             tags.push(tag_number(i)?);
         }
     }
@@ -1400,13 +1412,14 @@ impl Walked {
 
 impl Effects<'_> {
     /// Walks `reach` at most [`WALK_TRIES`] times until a walk settles ([`Effects::deleting`]),
-    /// noting every page and counting it in `walked` as it goes, so a walk that fails is counted
-    /// up to where it failed.
+    /// judging and noting every page and counting it in `walked` as it goes, so a walk that fails is
+    /// counted up to where it failed. A walk made again is judged again: it may hold rows attached
+    /// meanwhile.
     async fn walk_reach(
         &mut self,
         model: ModelRef,
         reach: &Reach,
-        meanings: &[Meaning],
+        (meanings, kept): (&[Meaning], &Kept<'_>),
         walked: &mut Walked,
     ) -> Result<(), LogicFault> {
         let page = self.reach_page.max(1);
@@ -1421,6 +1434,7 @@ impl Effects<'_> {
             loop {
                 walked.page(rows.len());
                 read += cursor.counted(&rows);
+                self.judge(reach, meanings, kept, &rows).await?;
                 self.noted(model, meanings, &rows).await?;
                 if rows.len() < page as usize {
                     break;
@@ -2021,6 +2035,149 @@ impl Effects<'_> {
     }
 }
 
+// ── Rows a delete may not reach | docs/decisions.md 2.2 "Locked records" ──
+
+/// The rows a delete leaves alone: it is refused when it would delete one or empty a reference of one
+/// ([`Effects::deleting`]). The roots are judged by the caller, never here.
+#[derive(Debug, Clone, Copy)]
+pub struct Kept<'k> {
+    /// By model, the condition on its root row ([`ROOT_ALIAS`]) that keeps a row. A row it is unknown
+    /// for is not kept.
+    pub conditions: &'k BTreeMap<ModelRef, Cond>,
+    /// Rows no condition keeps: those the write itself created or wrote.
+    pub own: &'k HashSet<(ModelRef, i64)>,
+}
+
+/// A model whose rows a delete reaches past its roots ([`delete_reaches`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reached {
+    pub model: ModelRef,
+    /// Whether two deletes may reach one row of it, the first emptying a reference the second then
+    /// finds empty: the model is reached over several references, and one of them is emptied.
+    pub twice: bool,
+}
+
+/// The models whose rows a delete of `root` rows deletes or empties a reference of, past the roots,
+/// each once, in handle order; `root` itself when its own rows hang from it. Read from the plan alone,
+/// in the size of what the delete reaches.
+///
+/// # Errors
+/// More models reached than a walk can number, or a name that is no column.
+pub fn delete_reaches(plan: &Plan, root: ModelRef) -> Result<Vec<Reached>, LogicFault> {
+    let (edges, meanings) = reach_edges(plan, root)?;
+    // By model, the references into it that the walk follows, and whether one is emptied.
+    let mut found: BTreeMap<ModelRef, (usize, bool)> = BTreeMap::new();
+    for edge in &edges {
+        let Some(meaning) = usize::try_from(edge.tag).ok().and_then(|i| meanings.get(i)) else {
+            continue;
+        };
+        let (count, emptied) = found.entry(meaning.model()).or_default();
+        *count += 1;
+        *emptied |= matches!(meaning, Meaning::Emptied(..));
+    }
+    Ok(found
+        .into_iter()
+        .map(|(model, (count, emptied))| Reached {
+            model,
+            twice: emptied && count > 1,
+        })
+        .collect())
+}
+
+impl Meaning {
+    /// The model whose rows the tag holds.
+    fn model(&self) -> ModelRef {
+        match self {
+            Self::Deleted(m) | Self::Emptied(m, _) => *m,
+        }
+    }
+}
+
+/// The rows of one walk page each condition of `kept` judges, by model: every tag of the model
+/// together, each row once, without the walk's `roots` (rows of `meanings[0]`) and without `kept`'s own.
+fn judged(
+    roots: &[i64],
+    meanings: &[Meaning],
+    kept: &Kept<'_>,
+    rows: &[(i64, i64)],
+) -> BTreeMap<ModelRef, BTreeSet<i64>> {
+    let mut out: BTreeMap<ModelRef, BTreeSet<i64>> = BTreeMap::new();
+    if kept.conditions.is_empty() {
+        return out;
+    }
+    let root = meanings.first().map(Meaning::model);
+    // Read only when the roots' own model is judged.
+    let roots: HashSet<i64> = match root {
+        Some(root) if kept.conditions.contains_key(&root) => roots.iter().copied().collect(),
+        _ => HashSet::new(),
+    };
+    for &(tag, id) in rows {
+        let Some(model) = usize::try_from(tag)
+            .ok()
+            .and_then(|i| meanings.get(i))
+            .map(Meaning::model)
+        else {
+            // A tag the walk never asked for is refused where the page is noted.
+            continue;
+        };
+        if kept.conditions.contains_key(&model)
+            && !(root == Some(model) && roots.contains(&id))
+            && !kept.own.contains(&(model, id))
+        {
+            out.entry(model).or_default().insert(id);
+        }
+    }
+    out
+}
+
+impl Effects<'_> {
+    /// Judges one page of a delete's walk by `kept`: one statement for every model of it with a
+    /// condition, its rows read by id; none when the page holds no row to judge.
+    async fn judge(
+        &self,
+        reach: &Reach,
+        meanings: &[Meaning],
+        kept: &Kept<'_>,
+        rows: &[(i64, i64)],
+    ) -> Result<(), LogicFault> {
+        let judged = judged(&reach.roots, meanings, kept, rows);
+        let mut models = Vec::with_capacity(judged.len());
+        let mut checks = Vec::with_capacity(judged.len());
+        for (m, ids) in judged {
+            let Some(keeps) = kept.conditions.get(&m) else {
+                continue;
+            };
+            let model = model_of(self.registry, m)?;
+            models.push(model);
+            checks.push(FailingCheck {
+                from: TableRef {
+                    table: model.table.clone(),
+                    alias: ident(ROOT_ALIAS)?,
+                },
+                rows: ids.into_iter().map(|id| (id, 0)).collect(),
+                pass: Cond::Not(Box::new(keeps.clone())),
+            });
+        }
+        if checks.is_empty() {
+            return Ok(());
+        }
+        let found = self
+            .tx
+            .failing(&Failing {
+                tenant: self.tx.tenant(),
+                checks,
+            })
+            .await
+            .map_err(LogicFault::db("judging what a delete reaches"))?;
+        match found.first().and_then(|(k, _)| models.get(*k)) {
+            Some(model) => Err(LogicFault::Kept {
+                model: model.id.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2216,6 +2373,13 @@ mod tests {
     /// goes; a `hold` refuses the delete of its head; a `tag` links to heads (`ref_many`); `other`
     /// is unrelated.
     fn walk_registry() -> Registry {
+        walk_with(vec![])
+    }
+
+    /// [`walk_registry`] with the fields `more` on `mark`.
+    fn walk_with(more: Vec<Json>) -> Registry {
+        let mut mark = vec![to("line", "line", "set_null")];
+        mark.extend(more);
         let model = |i: usize, name: &str, fields: Vec<Json>| {
             let mut all = vec![json!({"name": "title", "label": "Title", "help": "A title",
                                       "type": {"kind": "text"}, "pii": false})];
@@ -2234,7 +2398,7 @@ mod tests {
             model(2, "line", vec![to("head", "head", "cascade")]),
             model(3, "part", vec![to("head", "head", "cascade"), to("line", "line", "cascade"),
                                   to("parent", "part", "cascade")]),
-            model(4, "mark", vec![to("line", "line", "set_null")]),
+            model(4, "mark", mark),
             model(5, "hold", vec![to("head", "head", "restrict")]),
             model(6, "tag", vec![json!({"name": "heads", "label": "Heads", "help": "Links",
                                         "type": {"kind": "ref_many", "target": "walk:head"}}),
@@ -2370,6 +2534,11 @@ mod tests {
     fn a_walk_locks_the_deleted_models_a_link_targets_past_the_roots() -> Result<(), LogicFault> {
         let reg = walk_registry();
         let plan = Plan::new(&reg);
+        let (conditions, own) = (BTreeMap::new(), HashSet::new());
+        let kept = Kept {
+            conditions: &conditions,
+            own: &own,
+        };
         // Links target heads and parts: a head's delete locks the parts it reaches (the head, the
         // root, is locked anyway), a line's too; nothing else is linked.
         for (root, linked) in [
@@ -2378,7 +2547,7 @@ mod tests {
             ("mark", vec![]),
         ] {
             let (_, meanings) = reach_edges(&plan, walk_model(&reg, root))?;
-            let tags = linked_tags(&plan, &meanings)?;
+            let tags = held_tags(&plan, &meanings, &kept)?;
             let names: Vec<&str> = tags
                 .iter()
                 .map(
@@ -2937,5 +3106,124 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    /// The models a delete reaches past its roots, the roots' own only when it hangs from itself,
+    /// and those two deletes may reach a row of after emptying one of its references.
+    #[test]
+    fn a_delete_names_the_models_it_reaches_past_its_roots() -> Result<(), LogicFault> {
+        let plain = walk_registry();
+        let named = |reg: &Registry, root: &str| -> Result<Vec<(String, bool)>, LogicFault> {
+            Ok(delete_reaches(&Plan::new(reg), walk_model(reg, root))?
+                .into_iter()
+                .map(|r| {
+                    let id = reg.get(r.model).map_or("?", |m| m.id.as_str());
+                    (id.trim_start_matches("walk:").to_owned(), r.twice)
+                })
+                .collect())
+        };
+        let once = |names: &[&str]| -> Vec<(String, bool)> {
+            names.iter().map(|n| ((*n).to_owned(), false)).collect()
+        };
+        for (root, reached) in [
+            ("head", vec!["line", "part", "mark"]),
+            ("line", vec!["part", "mark"]),
+            ("part", vec!["part"]),
+            ("mark", vec![]),
+            ("other", vec![]),
+        ] {
+            assert_eq!(named(&plain, root)?, once(&reached), "{root}");
+        }
+        // A second reference, emptied or deleting, beside one that is emptied.
+        for on_delete in ["set_null", "cascade"] {
+            let reg = walk_with(vec![to("second", "line", on_delete)]);
+            let reached = named(&reg, "line")?;
+            assert!(reached.contains(&("mark".to_owned(), true)), "{reached:?}");
+            assert!(reached.contains(&("part".to_owned(), false)), "{reached:?}");
+        }
+        Ok(())
+    }
+
+    /// The walk's lock takes every tag of a model that is judged, emptied references too, once.
+    #[test]
+    fn a_walk_locks_the_rows_it_judges() -> Result<(), LogicFault> {
+        let reg = walk_registry();
+        let plan = Plan::new(&reg);
+        let (_, meanings) = reach_edges(&plan, walk_model(&reg, "head"))?;
+        let own = HashSet::new();
+        let tags = |judged: &[&str]| -> Result<BTreeSet<ModelRef>, LogicFault> {
+            let conditions = judged
+                .iter()
+                .map(|name| (walk_model(&reg, name), Cond::True))
+                .collect();
+            let kept = Kept {
+                conditions: &conditions,
+                own: &own,
+            };
+            let tags = held_tags(&plan, &meanings, &kept)?;
+            let models: BTreeSet<ModelRef> = tags
+                .iter()
+                .filter_map(|t| meanings.get(usize::try_from(*t).ok()?))
+                .map(Meaning::model)
+                .collect();
+            assert_eq!(models.len(), tags.len(), "one tag each");
+            Ok(models)
+        };
+        let of = |names: &[&str]| -> BTreeSet<ModelRef> {
+            names.iter().map(|n| walk_model(&reg, n)).collect()
+        };
+        assert_eq!(tags(&[])?, of(&["part"]), "linked");
+        assert_eq!(tags(&["mark"])?, of(&["part", "mark"]), "emptied");
+        assert_eq!(tags(&["line", "part"])?, of(&["part", "line"]), "deleted");
+        assert_eq!(
+            tags(&["head"])?,
+            of(&["part"]),
+            "the roots are locked anyway"
+        );
+        Ok(())
+    }
+
+    /// A page's rows are judged by model, each once, without the roots and the write's own rows.
+    #[test]
+    fn a_page_judges_each_row_once_without_the_roots_and_the_writes_own() {
+        let reg = walk_registry();
+        let at = |name: &str| walk_model(&reg, name);
+        let meanings = [
+            Meaning::Deleted(at("part")),
+            Meaning::Emptied(at("mark"), "line".to_owned()),
+            Meaning::Emptied(at("mark"), "second".to_owned()),
+            Meaning::Deleted(at("line")),
+        ];
+        let conditions = BTreeMap::from([(at("part"), Cond::True), (at("mark"), Cond::True)]);
+        let own = HashSet::from([(at("mark"), 8), (at("part"), 9), (at("line"), 7)]);
+        let kept = Kept {
+            conditions: &conditions,
+            own: &own,
+        };
+        // Part 1 is the root, 2 and 9 hang from it; mark 7 is reached twice; line 7 has no condition.
+        let rows = [
+            (0, 1),
+            (0, 2),
+            (0, 9),
+            (1, 7),
+            (1, 8),
+            (2, 7),
+            (2, 1),
+            (3, 7),
+            (4, 5),
+        ];
+        assert_eq!(
+            judged(&[1], &meanings, &kept, &rows),
+            BTreeMap::from([
+                (at("part"), BTreeSet::from([2])),
+                (at("mark"), BTreeSet::from([1, 7])),
+            ])
+        );
+        let none = BTreeMap::new();
+        let kept = Kept {
+            conditions: &none,
+            own: &own,
+        };
+        assert_eq!(judged(&[1], &meanings, &kept, &rows), BTreeMap::new());
     }
 }
