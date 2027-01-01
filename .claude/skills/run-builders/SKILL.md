@@ -3,8 +3,8 @@ name: run-builders
 description: Start or restart a batch of znova builder agents in parallel worktrees from the open GitHub issues and the saved handoffs, so a stop loses nothing.
 ---
 
-1. Read the open issues (`gh -R AyushPatel2021/znova issue list --label P1 --state open`, then P2; milestone
-   "Backend core"), `docs/status.md` for the phase and standing rules, and any handoffs in the local private notes
+1. Read the open issues (`gh -R AyushPatel2021/znova issue list --label P1 --state open`, then P2; the
+   current milestone of `docs/status.md` "Work queue"), `docs/status.md` for the phase and standing rules, and any handoffs in the local private notes
    folder (gitignored). Pick at most three independent issues for this batch, one issue per agent; finish contract changes they depend on FIRST, alone, and commit them.
 2. Make sure the dev database is up: `docker compose -f dev/compose.yaml up -d --wait`.
 3. Spawn all agents of the batch in ONE message, each with `isolation: "worktree"`, `run_in_background:

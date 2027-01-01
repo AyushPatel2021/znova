@@ -545,17 +545,17 @@ fn settle_pages_keep_group_order() -> Result {
         let (_, one_page) = set_terms(&s, 2, "new").await?;
         let (answer, sent) = set_terms(&s, 3, "new").await?;
         assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
-        // `seen` reads the `echo` of every line of the order, so its first page runs only after
-        // every page of `echo`: then round 1 writes the final counts and round 2, made due by the
-        // echoes, writes nothing. A `seen` page between `echo` pages would count a page of echoes
-        // and be written again in round 2, one write more per page, which the count would show.
+        // `seen` reads the `echo` of every line of the order, so the settle runs it once, after every
+        // page of `echo` and of what the echoes made due (decisions 2.3, "One settle order"). A `seen`
+        // page between `echo` pages would count a page of echoes and be written again, and a second
+        // round of `seen` would read every line again to write nothing: the count would show both.
         // Two pages more than one page each: `echo` 5 statements a page (what exists, two loads,
         // the current values, the write) and 2 to walk its changes back to the lines of the order,
-        // `seen` 7 in round 1 (four loads: the lines, their orders, the orders' lines in two) and
-        // 6 in round 2 (no write).
+        // `seen` 7 (four loads: the lines, their orders, the orders' lines in two). Its second round
+        // cost 6 more a page before the settle order (#992).
         zn_testkit::Budget {
-            statements: one_page.statements + 2 * (5 + 2 + 7 + 6),
-            round_trips: one_page.round_trips + 2 * (5 + 2 + 7 + 6),
+            statements: one_page.statements + 2 * (5 + 2 + 7),
+            round_trips: one_page.round_trips + 2 * (5 + 2 + 7),
         }
         .check("25 lines, two groups in pages of 10", sent)?;
         // The values equal a fresh recompute: every line echoes the terms, and sees all 25.
