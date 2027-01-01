@@ -186,7 +186,11 @@ decimals its currency argument's row holds, read with every `ref` argument of th
 re-fits computed amounts after the recomputes, and the stored-values step locks only the rows it re-cuts (#937,
 #939). Next: MO2c.
 The SQL formula path (formulas in the write statement, `Recompute`, `Adjust` and their mix checks) is built but not
-wired: the bundle computes formulas and sums in the settle (#938).
+wired: the bundle computes formulas and sums in the settle (#938). A built module refuses a formula total over
+two currencies (`ZN-H871`), since base 0.6.7 and the sales example 0.2.9: the build derives the currencies each sum
+compares into `depends` and the money context (`currencyReads` in `glue.ts`, `mix_paths` in `check/money.rs`). An
+install keeps an older mixed total as stored, counted and logged, and holds the tenant only when the total is new
+(#996).
 
 Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's
@@ -254,7 +258,7 @@ before and runs the contract it left. #982, #987 and #906 build on it; an older 
 The build's check (#956; decisions 4): its parser ends itself and its compiler when the build is gone, however it went
 (`shadow-request.ts`), and the startup probe gets the built-ins to find absent from `PROBE_ABSENT`, the one list.
 The date library (#1062 PR 1; decisions 2.1, *Dates and instants are plain numbers*): `@znova/sdk/date` computes with the
-numbers a date and a datetime field read as, held to `spec/vectors/date.json`; base 0.6.7 reads its layout days with it.
+numbers a date and a datetime field read as, held to `spec/vectors/date.json`; base 0.6.8 reads its layout days with it.
 Next: PR 2, time zones from the host.
 Decimal and money paths (#982 PR 1, the gate; decisions 5 "Indexes for declared paths", *Leakproof comparisons*): under
 row-level security a `numeric` comparison is never an index condition, so such a path reads the whole tenant;

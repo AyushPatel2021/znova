@@ -2283,7 +2283,7 @@ function compiled(ast             , dec         , money                         
     return () => text;
   }
   const cuts = cutsToCurrency(ast);
-  if (cuts && money === undefined) throw fail(CODE_NO_DECIMALS, "a formula cuts to the currency's decimals, but its evaluator was given none (internal)");
+  if (cuts && money === undefined) throw fail(CODE_NO_DECIMALS, NO_DECIMALS);
   const ctx                       = money === undefined ? undefined : { d: 0, money };
   const run = compileNode(ast, dec, ctx);
   if (!cuts || ctx === undefined) {
@@ -2294,7 +2294,9 @@ function compiled(ast             , dec         , money                         
   }
 
 
-  const steps = pathSteps(ctx.money.decimals);
+  const at = hasOwn(ctx.money, "decimals") ? ctx.money.decimals : undefined;
+  if (at === undefined) throw fail(CODE_NO_DECIMALS, NO_DECIMALS);
+  const steps = pathSteps(at);
   return (row) => {
     ctx.d = decimalsOf(walk(row, steps));
     const v = run(row);
@@ -2548,6 +2550,8 @@ function refuseSystem(proto        , loaded       )       {
 
 
 const CURRENCY_SCALE = "currency";
+const NO_DECIMALS = "a formula cuts to the currency's decimals, but its evaluator was given none (internal)";
+
 
 
 
@@ -2581,7 +2585,7 @@ const CURRENCY_SCALE = "currency";
 
 
 function currencyCtx(ctx                      )           {
-  if (ctx === undefined) throw fail(CODE_NO_DECIMALS, "a formula cuts to the currency's decimals, but its evaluator was given none (internal)");
+  if (ctx === undefined) throw fail(CODE_NO_DECIMALS, NO_DECIMALS);
   return ctx;
 }
 
@@ -2634,7 +2638,8 @@ function mixCheck(sum                                              , ctx        
   const terms = hasOwn(money, "terms") ? money.terms : undefined;
   const owner = hasOwn(money, "currency") ? money.currency : undefined;
   const fields = hasOwn(money, "money") ? money.money : undefined;
-  if (terms === undefined || owner === undefined || fields === undefined || !hasOwn(terms, sum.path)) return undefined;
+  const into = hasOwn(money, "into") ? money.into : "money";
+  if (terms === undefined || fields === undefined || !hasOwn(terms, sum.path)) return undefined;
   const step = terms[sum.path] ?? "";
   const moneyFields = setOf(fields);
   const read           = [];
@@ -2642,9 +2647,8 @@ function mixCheck(sum                                              , ctx        
   let reads = false;
   for (let i = 0; i < read.length; i += 1) if (setHas(moneyFields, read[i] ?? "")) reads = true;
   if (!reads) return undefined;
-  const ownerSteps = pathSteps(owner);
   const path = sum.path;
-  if ((hasOwn(money, "into") ? money.into : "money") === "decimal") {
+  if (into === "decimal") {
     return (_row, items) => {
       let first                = null;
       for (let i = 0; i < items.length; i += 1) {
@@ -2655,6 +2659,8 @@ function mixCheck(sum                                              , ctx        
       }
     };
   }
+  if (owner === undefined) return undefined;
+  const ownerSteps = pathSteps(owner);
   return (row, items) => {
     const mine = currencyKey(walk(row, ownerSteps));
     if (mine === null) return;

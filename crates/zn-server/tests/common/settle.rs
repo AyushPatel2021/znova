@@ -86,7 +86,7 @@ pub fn settled(sales: &mut Json, shape: Shape) -> Result {
         .push(json!({"name": "balance", "stable_id": 3, "label": "Balance",
             "help": "The sum of the orders", "type": {"kind": "decimal", "precision": 16, "scale": 2},
             "readonly": true,
-            "compute": {"function": "balance", "depends": ["orders.total"], "store": true,
+            "compute": {"function": "balance", "depends": ["orders.total", "orders.currency"], "store": true,
                         "formula": {"op": "round", "scale": 2, "args": [
                             {"op": "sum", "path": "orders", "of": {"field": "total"}}]}}}));
     sales["access"].as_array_mut().ok_or("no access")?.push(

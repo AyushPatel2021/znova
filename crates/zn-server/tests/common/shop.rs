@@ -77,6 +77,16 @@
 //!   second order's terms say what the run reads back: the lists after the writes, and the code each read
 //!   of a value it cannot know throws (#980).
 //!
+//! - the computes `sales$order$compute$costs`, the sum of the lines' `cost` to two digits as the
+//!   build writes it for money: its last argument is the currencies the sum compares
+//!   (`packages/sdk/test/money.test.ts` pins that form); `costs_cut` cuts it to the order's
+//!   currency, `costs_figure` writes it into a decimal and `shared_costs` sums the lines of a
+//!   `ref_many`; for the money tests that add those fields (`tests/money.rs`, #996).
+//! - `lineCostIn` (a line's `cost_in`, its order's currency), `lineHalf` (`half`, half of its
+//!   order's `costs`), `lineLoop` (both in one function: a loop with `costs`), and `lineVia`
+//!   (`via`, the order's currency) with `lineViaIn` (`cost_in`, the line's `paid_in` or else
+//!   `via`), for the same tests.
+//!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
 //!
@@ -218,9 +228,9 @@ export function seen(batch) {
   }, "seen", { k: "int" }, __seenS, batch);
 }
 const __balanceF = __znRecords.frozenJson("{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"orders\",\"of\":{\"field\":\"total\"}}],\"scale\":2}");
-const __balanceS = __znRecords.frozenJson("[{\"k\":\"decimal\"},{\"orders\":{\"k\":\"children\",\"s\":{\"total\":{\"k\":\"money\"}}}}]");
+const __balanceS = __znRecords.frozenJson("[{\"k\":\"decimal\"},{\"orders\":{\"k\":\"children\",\"s\":{\"total\":{\"k\":\"money\"},\"currency\":{\"k\":\"ref\"}}}},{\"terms\":{\"orders\":\"currency\"},\"money\":[\"orders.total\"],\"into\":\"decimal\"}]");
 export function balance(batch) {
-  return __znRecords.formula(__balanceF, "balance", __balanceS[0], __balanceS[1], batch, __znDecimal);
+  return __znRecords.formula(__balanceF, "balance", __balanceS[0], __balanceS[1], batch, __znDecimal, __balanceS[2]);
 }
 export function jobTerms() {
   return { ops: [{ op: "update", model: "sales:order", id: "1", values: { terms: "By the job" } }] };
@@ -338,6 +348,42 @@ export function orderFails(batch) {
     if (r.terms === "both") throw new Error("the order fails");
     return null;
   }, "order_fails", { k: "text" }, __orderFailsS, batch);
+}
+const __costsS = __znRecords.frozenJson("[{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"lines\",\"of\":{\"field\":\"cost\"}}],\"scale\":2},{\"k\":\"money\"},{\"lines\":{\"k\":\"children\",\"s\":{\"cost\":{\"k\":\"money\"},\"cost_in\":{\"k\":\"ref\"}}},\"currency\":{\"k\":\"ref\"}},{\"currency\":\"currency\",\"terms\":{\"lines\":\"cost_in\"},\"money\":[\"lines.cost\"],\"into\":\"money\"}]");
+export function sales$order$compute$costs(batch) {
+  return __znRecords.formula(__costsS[0], "costs", __costsS[1], __costsS[2], batch, __znDecimal, __costsS[3]);
+}
+const __costs_cutS = __znRecords.frozenJson("[{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"lines\",\"of\":{\"field\":\"cost\"}}],\"scale\":\"currency\"},{\"k\":\"money\"},{\"lines\":{\"k\":\"children\",\"s\":{\"cost\":{\"k\":\"money\"},\"cost_in\":{\"k\":\"ref\"}}},\"currency\":{\"k\":\"ref\",\"s\":{\"decimals\":{\"k\":\"int\"}}}},{\"decimals\":\"currency.decimals\",\"currency\":\"currency\",\"terms\":{\"lines\":\"cost_in\"},\"money\":[\"lines.cost\"],\"into\":\"money\"}]");
+export function sales$order$compute$costs_cut(batch) {
+  return __znRecords.formula(__costs_cutS[0], "costs_cut", __costs_cutS[1], __costs_cutS[2], batch, __znDecimal, __costs_cutS[3]);
+}
+const __costs_figureS = __znRecords.frozenJson("[{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"lines\",\"of\":{\"field\":\"cost\"}}],\"scale\":2},{\"k\":\"decimal\"},{\"lines\":{\"k\":\"children\",\"s\":{\"cost\":{\"k\":\"money\"},\"cost_in\":{\"k\":\"ref\"}}}},{\"terms\":{\"lines\":\"cost_in\"},\"money\":[\"lines.cost\"],\"into\":\"decimal\"}]");
+export function sales$order$compute$costs_figure(batch) {
+  return __znRecords.formula(__costs_figureS[0], "costs_figure", __costs_figureS[1], __costs_figureS[2], batch, __znDecimal, __costs_figureS[3]);
+}
+const __shared_costsS = __znRecords.frozenJson("[{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"shared\",\"of\":{\"field\":\"cost\"}}],\"scale\":2},{\"k\":\"money\"},{\"shared\":{\"k\":\"ref_many\",\"s\":{\"cost\":{\"k\":\"money\"},\"cost_in\":{\"k\":\"ref\"}}},\"currency\":{\"k\":\"ref\"}},{\"currency\":\"currency\",\"terms\":{\"shared\":\"cost_in\"},\"money\":[\"shared.cost\"],\"into\":\"money\"}]");
+export function sales$order$compute$shared_costs(batch) {
+  return __znRecords.formula(__shared_costsS[0], "shared_costs", __shared_costsS[1], __shared_costsS[2], batch, __znDecimal, __shared_costsS[3]);
+}
+const __lineCostInS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"currency\":{\"k\":\"ref\"}}}}");
+export function lineCostIn(batch) {
+  return __znRecords.compute((r) => r.order === null ? null : r.order.currency, "cost_in", { k: "ref" }, __lineCostInS, batch);
+}
+const __lineHalfS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"costs\":{\"k\":\"money\"},\"currency\":{\"k\":\"ref\"}}}}");
+export function lineHalf(batch) {
+  return __znRecords.compute((r) => r.order === null ? null : String(Number(r.order.costs ?? 0) / 2), "half", { k: "decimal" }, __lineHalfS, batch);
+}
+export function lineLoop(batch) {
+  const costIn = __znRecords.compute((r) => r.order === null ? null : r.order.currency, "cost_in", { k: "ref" }, __lineHalfS, batch);
+  const half = lineHalf(batch);
+  return { cols: { ...costIn.cols, ...half.cols }, valid: { ...costIn.valid, ...half.valid } };
+}
+export function lineVia(batch) {
+  return __znRecords.compute((r) => r.order === null ? null : r.order.currency, "via", { k: "ref" }, __lineHalfS, batch);
+}
+const __lineViaInS = __znRecords.frozenJson("{\"paid_in\":{\"k\":\"ref\"},\"via\":{\"k\":\"ref\"}}");
+export function lineViaIn(batch) {
+  return __znRecords.compute((r) => r.paid_in ?? r.via, "cost_in", { k: "ref" }, __lineViaInS, batch);
 }
 export function openSet(batch, params) {
   return JSON.parse(params.args.set);
