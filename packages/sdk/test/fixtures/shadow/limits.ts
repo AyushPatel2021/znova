@@ -8,12 +8,11 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import process from "node:process";
 import { getHeapStatistics } from "node:v8";
 
+import { readRequest } from "../../../src/shadow-request.ts";
+
 const lines = readFileSync("/proc/self/limits", "utf8").split("\n");
-process.stdin.setEncoding("utf8");
-let input = "";
-for await (const chunk of process.stdin) input += chunk;
 type Files = readonly (readonly [string, string])[];
-const request = JSON.parse(input) as { readonly files?: Files; readonly groups?: readonly Files[] };
+const request = JSON.parse(await readRequest()) as { readonly files?: Files; readonly groups?: readonly Files[] };
 const log = (request.groups ?? [request.files ?? []]).flat().find(([name]) => name === "parser-log.ts")?.[1];
 if (log === undefined) {
   for (const name of ["Max address space", "Max data size", "Max core file size"]) {
