@@ -251,6 +251,8 @@ A release runs the steps it recorded (#985; decisions 5 "The install executor", 
 (`install-0013-steps`, `zn_install::steps`) holds its plan's steps, so a later planner no longer strands a pending contract
 or a stopped upgrade; `zn plan` shows the pending contract, and the upgrade gate finishes a stopped run of the release
 before and runs the contract it left. #982, #987 and #906 build on it; an older `zn` planning on a newer database is #986.
+The build's check (#956; decisions 4): its parser ends itself and its compiler when the build is gone, however it went
+(`shadow-request.ts`), and the startup probe gets the built-ins to find absent from `PROBE_ABSENT`, the one list.
 Decimal and money paths (#982 PR 1, the gate; decisions 5 "Indexes for declared paths", *Leakproof comparisons*): under
 row-level security a `numeric` comparison is never an index condition, so such a path reads the whole tenant;
 `crates/zn-sql/tests/index_paths.rs` explains every comparison of every column type as the application role and lists

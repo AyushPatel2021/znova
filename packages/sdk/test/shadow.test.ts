@@ -2,6 +2,7 @@
 // parser, so no regular expression, string, comment or line break can hide a binding from the check.
 
 import assert from "node:assert/strict";
+import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { chmodSync, existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
@@ -1110,3 +1111,147 @@ test("the path budget follows the answer's cap, its bound cut to the answer ceil
   });
 });
 
+// ── The parser ends with its build | #956 ──
+
+const PARSE = new URL("../src/shadow-parse.ts", import.meta.url).pathname;
+
+/** The pids a stand-in compiler wrote to `file`, once it wrote both: its parser's, then its own. */
+async function started(file: string): Promise<readonly [number, number]> {
+  const deadline = Date.now() + FAR_MS;
+  for (;;) {
+    const lines = existsSync(file) ? readFileSync(file, "utf8").split("\n") : [];
+    // Both lines are whole once a third, empty one follows them.
+    if (lines.length === 3) return [Number(lines[0]), Number(lines[1])];
+    assert.ok(Date.now() < deadline, "the parser started its compiler");
+    await new Promise<void>((done) => setTimeout(() => done(), 25));
+  }
+}
+
+/** Stop what `file` lists, whatever the test found: nothing it started may outlive it. */
+function stopListed(file: string): void {
+  for (const pid of existsSync(file) ? readFileSync(file, "utf8").split("\n").filter((line) => line !== "") : []) {
+    try {
+      process.kill(Number(pid), "SIGKILL");
+    } catch {
+      // Gone, as it should be.
+    }
+  }
+}
+
+/** Stop the process group `child` was started to lead, what it started included. */
+function stopLed(child: ChildProcess): void {
+  if (child.pid === undefined) return;
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    // Gone, as it should be.
+  }
+}
+
+/** How `child` ended. */
+function ending(child: ChildProcess): Promise<{ readonly code: number | null; readonly signal: string | null }> {
+  return new Promise((done, failed) => {
+    child.on("error", failed);
+    child.on("exit", (code, signal) => done({ code, signal }));
+  });
+}
+
+/** The parser alone, given `pieces` one after another, then the end of its input when `end`; what it answers. */
+async function parseAlone(pieces: readonly (string | Uint8Array)[], end: boolean): Promise<string> {
+  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", PARSE], { env: {}, stdio: ["pipe", "pipe", "pipe"], detached: true });
+  const ended = ending(child);
+  let out = "";
+  let err = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    out += chunk;
+  });
+  child.stderr.on("data", (chunk: string) => {
+    err += chunk;
+  });
+  child.stdin.on("error", () => undefined);
+  // A parser that never ends fails the test by its signal, and hangs nothing.
+  const guard = setTimeout(() => stopLed(child), FAR_MS);
+  try {
+    for (const piece of pieces) {
+      await new Promise<void>((done) => {
+        child.stdin.write(piece, done);
+      });
+      // A turn of its own, so the parser reads it as a piece of its own.
+      await new Promise<void>((done) => setTimeout(() => done(), 5));
+    }
+    if (end) child.stdin.end();
+    const closed = new Promise<void>((done) => child.on("close", () => done()));
+    assert.deepEqual(await ended, { code: 0, signal: null }, err);
+    await closed;
+    return out;
+  } finally {
+    clearTimeout(guard);
+    stopLed(child);
+  }
+}
+
+test("a build killed while its check runs takes the parser and its compiler with it (#956)", async () => {
+  for (const signal of ["SIGKILL", "SIGTERM"]) {
+    await withScratch(async (dir) => {
+      const pids = join(dir, "pids");
+      // Deaf to the end of its input, so it goes only when it is stopped.
+      const silent = standIn(join(dir, "silent"), `echo $PPID >> '${pids}'\necho $$ >> '${pids}'\nexec sleep 600`);
+      // Every deadline of the parser is far past GONE_MS, so it never gives up by itself while the test looks.
+      const script = join(dir, "build.ts");
+      writeFileSync(
+        script,
+        `import { findShadowedBuilders } from ${JSON.stringify(new URL("../src/shadow.ts", import.meta.url).href)};\nawait findShadowedBuilders(new Map([["a.ts", "export {};\\n"]]), ${JSON.stringify({ compiler: silent, requestMs: FAR_MS, timeoutMs: FAR_MS })});\n`,
+      );
+      const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", script], { env: {}, stdio: ["ignore", "ignore", "ignore"] });
+      const ended = ending(child);
+      try {
+        const [parser, compiler] = await started(pids);
+        // Both live before the kill: SIGCONT changes nothing for a running process and throws for one that is gone.
+        for (const pid of [parser, compiler]) process.kill(pid, "SIGCONT");
+        child.kill(signal);
+        assert.deepEqual(await ended, { code: null, signal });
+        await assertGone(readFileSync(pids, "utf8"), 2);
+      } finally {
+        child.kill("SIGKILL");
+        stopListed(pids);
+      }
+    });
+  }
+});
+
+test("a parser that leads no process group just exits when its input ends after the request (#956)", async () => {
+  await withScratch(async (dir) => {
+    const pids = join(dir, "pids");
+    const silent = standIn(join(dir, "silent"), `echo $PPID >> '${pids}'\necho $$ >> '${pids}'\nexec sleep 600`);
+    const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", PARSE], { env: {}, stdio: ["pipe", "ignore", "ignore"] });
+    const ended = ending(child);
+    // A parser that goes on after its input ended fails the test by its signal, and hangs nothing.
+    const guard = setTimeout(() => child.kill("SIGKILL"), FAR_MS);
+    try {
+      child.stdin.write(`${JSON.stringify({ files: [["a.ts", "export {};\n"]], requestMs: FAR_MS, compiler: silent })}\n`);
+      await started(pids);
+      child.stdin.end();
+      assert.deepEqual(await ended, { code: 1, signal: null });
+    } finally {
+      clearTimeout(guard);
+      child.kill("SIGKILL");
+      stopListed(pids);
+    }
+  });
+});
+
+test("the parser reads its request up to the first line break, in however many pieces, or to the end of its input (#956)", async () => {
+  // Two bytes for é and four for the emoji, so a cut at every byte falls inside characters too.
+  const request = JSON.stringify({ files: [["models/é.ts", `${SDK}const always = "\u{1f600}";\nvoid always;\n`], ["b.ts", "export {};\n"]] });
+  const whole = await parseAlone([request], true);
+  assert.match(whole, /^\{"found":\[\["models\/é\.ts",\{"at":\d+,"line":2,"what":"binds or uses always/);
+  // The build's way: a line, its input left open.
+  assert.equal(await parseAlone([`${request}\n`], false), whole);
+  const bytes = new TextEncoder().encode(`${request}\n`);
+  assert.equal(await parseAlone(Array.from(bytes, (_, i) => bytes.subarray(i, i + 1)), false), whole);
+  // The line break in a piece of its own, and nothing after it is read.
+  assert.equal(await parseAlone([request, "\n"], false), whole);
+  assert.equal(await parseAlone([`${request}\nnot the request`], false), whole);
+});

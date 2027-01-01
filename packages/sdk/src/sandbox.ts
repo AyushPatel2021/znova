@@ -69,9 +69,9 @@ export const PROBE_OUTPUT_BYTES = 4096;
 /** The routes to fd 3 `probe.ts` tries; each must come back "refused". */
 export const PROBE_ROUTES = ["pipe", "socket", "reopen", "tcp"] as const;
 /**
- * The built-ins `sandboxFlags` turns off: `probe.ts` must find each one absent (`node:<name>`), so a Node on
- * which a flag stops turning one off is refused. The permission model did not guard `node:sqlite` before
- * Node 26.15.1; it stays off, since an absent built-in needs no guard.
+ * The built-ins `sandboxFlags` turns off, the one list of them: `probe.ts` gets the names from here and must find each
+ * one absent (`node:<name>`), so a Node on which a flag stops turning one off is refused. The permission model did not
+ * guard `node:sqlite` before Node 26.15.1; it stays off, since an absent built-in needs no guard.
  */
 export const PROBE_ABSENT = ["sqlite"] as const;
 
@@ -361,6 +361,8 @@ export interface ProbeOptions {
   /** The probe script; `probe.ts` by default. */
   readonly probe?: string;
   readonly timeoutMs?: number;
+  /** The built-ins that must be absent; {@link PROBE_ABSENT} by default. */
+  readonly absent?: readonly string[];
 }
 
 /**
@@ -372,7 +374,8 @@ export interface ProbeOptions {
 export function probeSandbox(flags: readonly string[], options: ProbeOptions = {}): Promise<void> {
   const found = options.found ?? process.versions.node;
   const timeoutMs = options.timeoutMs ?? PROBE_TIMEOUT_MS;
-  const child = spawn(prlimitPath(), prlimitArgs(ADDRESS_SPACE_BYTES, [...flags, options.probe ?? PROBE]), { cwd: SDK_SRC, env: {}, stdio: ["pipe", "pipe", "pipe", "pipe"] });
+  const absent = options.absent ?? PROBE_ABSENT;
+  const child = spawn(prlimitPath(), prlimitArgs(ADDRESS_SPACE_BYTES, [...flags, options.probe ?? PROBE, ...absent]), { cwd: SDK_SRC, env: {}, stdio: ["pipe", "pipe", "pipe", "pipe"] });
   // The probe reads no input: a probe gone before its empty stdin closes (EPIPE) is judged by its exit and report,
   // never an unhandled error of the build (#766).
   child.stdin.on("error", () => undefined);
@@ -423,7 +426,7 @@ export function probeSandbox(flags: readonly string[], options: ProbeOptions = {
       const outcomes = typeof report === "object" && report !== null ? new Map(Object.entries(report)) : new Map<string, unknown>();
       const open = PROBE_ROUTES.filter((route) => outcomes.get(route) !== "refused").map((route) => `${route}: ${String(outcomes.get(route) ?? "not reported")}`);
       if (open.length > 0) return reject(refuse(`does not refuse every route of its startup probe to fd 3 (${open.join(", ")})`));
-      const present = PROBE_ABSENT.filter((name) => outcomes.get(name) !== "absent").map((name) => `${name}: ${String(outcomes.get(name) ?? "not reported")}`);
+      const present = absent.filter((name) => outcomes.get(name) !== "absent").map((name) => `${name}: ${String(outcomes.get(name) ?? "not reported")}`);
       if (present.length > 0) return reject(refuse(`has a built-in its flags must turn off (${present.join(", ")})`));
       resolve();
     });
