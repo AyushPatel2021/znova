@@ -274,8 +274,9 @@ impl<'a> Effects<'a> {
     /// [`zn_obs::walk`] once.
     ///
     /// A row the walk reaches that `kept` keeps stops the delete ([`Kept`]): each page is judged by
-    /// one statement before it is noted, and the rows of the models judged are locked with the walk.
-    /// A walk that reaches no such model sends what it sent without `kept`.
+    /// one statement before it is noted, and the rows judged are locked with the walk when they fit the
+    /// lock cap beside the rows above ([`zn_sql::Tx::declare_reach_judged`]). A walk that reaches no such
+    /// model sends what it sent without `kept`.
     ///
     /// # Errors
     /// Database errors; [`LogicFault::Kept`] when the delete reaches a row `kept` keeps; `ZN-S333`
@@ -294,7 +295,7 @@ impl<'a> Effects<'a> {
         let reach = Reach {
             tenant,
             roots: ids.to_vec(),
-            locked: held_tags(self.plan, &meanings, kept)?,
+            locked: linked_tags(self.plan, &meanings)?,
             edges,
             root: model_of(self.registry, model)?.table.clone(),
         };
@@ -1067,16 +1068,15 @@ fn next_tag(meanings: &[Meaning]) -> Result<i64, LogicFault> {
     tag_number(meanings.len().saturating_sub(1))
 }
 
-/// The tags whose rows the walk's lock takes besides those something hangs from
-/// ([`Reach::locked`]), past the roots (which are always locked): the deleted models a `ref_many`
-/// link targets, whose link rows go with them by the database's cascade (#741), and every tag of a
-/// model `kept` judges, emptied references included, so a row judged free stays as it was judged
-/// until the delete.
-fn held_tags(plan: &Plan, meanings: &[Meaning], kept: &Kept<'_>) -> Result<Vec<i64>, LogicFault> {
+/// The tags of a walk's deleted models a `ref_many` link targets, past the roots (which are always
+/// locked): their rows' link rows go with them by the database's cascade, so the walk's lock takes
+/// them too ([`Reach::locked`], #741).
+fn linked_tags(plan: &Plan, meanings: &[Meaning]) -> Result<Vec<i64>, LogicFault> {
     let mut tags = Vec::new();
     for (i, meaning) in meanings.iter().enumerate().skip(1) {
-        let linked = matches!(meaning, Meaning::Deleted(m) if plan.linked(*m));
-        if linked || kept.conditions.contains_key(&meaning.model()) {
+        if let Meaning::Deleted(m) = meaning
+            && plan.linked(*m)
+        {
             tags.push(tag_number(i)?);
         }
     }
@@ -1287,7 +1287,8 @@ fn halves(fault: &PageFault, room: bool) -> bool {
         | LogicFault::Deleting { .. }
         | LogicFault::Relied { .. }
         | LogicFault::Money { .. }
-        | LogicFault::Marked => false,
+        | LogicFault::Marked
+        | LogicFault::Kept { .. } => false,
     }
 }
 
@@ -1423,11 +1424,12 @@ impl Effects<'_> {
         walked: &mut Walked,
     ) -> Result<(), LogicFault> {
         let page = self.reach_page.max(1);
+        let judged = judged_tags(meanings, kept)?;
         for attempt in 1..=WALK_TRIES {
             walked.retry();
             let (cursor, mut rows) = self
                 .tx
-                .declare_reach(reach, page)
+                .declare_reach_judged(reach, &judged, page)
                 .await
                 .map_err(LogicFault::db("walking a delete"))?;
             let mut read = zn_sql::render::Tally::default();
@@ -2093,6 +2095,19 @@ impl Meaning {
     }
 }
 
+/// The tags of the models `kept` judges, past the roots (judged by the caller): the rows the walk's lock
+/// takes beside its own, emptied references included, so a row judged free stays as it was judged until
+/// the delete.
+fn judged_tags(meanings: &[Meaning], kept: &Kept<'_>) -> Result<Vec<i64>, LogicFault> {
+    meanings
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, m)| kept.conditions.contains_key(&m.model()))
+        .map(|(i, _)| tag_number(i))
+        .collect()
+}
+
 /// The rows of one walk page each condition of `kept` judges, by model: every tag of the model
 /// together, each row once, without the walk's `roots` (rows of `meanings[0]`) and without `kept`'s own.
 fn judged(
@@ -2534,11 +2549,6 @@ mod tests {
     fn a_walk_locks_the_deleted_models_a_link_targets_past_the_roots() -> Result<(), LogicFault> {
         let reg = walk_registry();
         let plan = Plan::new(&reg);
-        let (conditions, own) = (BTreeMap::new(), HashSet::new());
-        let kept = Kept {
-            conditions: &conditions,
-            own: &own,
-        };
         // Links target heads and parts: a head's delete locks the parts it reaches (the head, the
         // root, is locked anyway), a line's too; nothing else is linked.
         for (root, linked) in [
@@ -2547,7 +2557,7 @@ mod tests {
             ("mark", vec![]),
         ] {
             let (_, meanings) = reach_edges(&plan, walk_model(&reg, root))?;
-            let tags = held_tags(&plan, &meanings, &kept)?;
+            let tags = linked_tags(&plan, &meanings)?;
             let names: Vec<&str> = tags
                 .iter()
                 .map(
@@ -3144,7 +3154,7 @@ mod tests {
         Ok(())
     }
 
-    /// The walk's lock takes every tag of a model that is judged, emptied references too, once.
+    /// The walk's lock is asked for every tag of a model that is judged, emptied references too, once.
     #[test]
     fn a_walk_locks_the_rows_it_judges() -> Result<(), LogicFault> {
         let reg = walk_registry();
@@ -3160,7 +3170,7 @@ mod tests {
                 conditions: &conditions,
                 own: &own,
             };
-            let tags = held_tags(&plan, &meanings, &kept)?;
+            let tags = judged_tags(&meanings, &kept)?;
             let models: BTreeSet<ModelRef> = tags
                 .iter()
                 .filter_map(|t| meanings.get(usize::try_from(*t).ok()?))
@@ -3172,13 +3182,13 @@ mod tests {
         let of = |names: &[&str]| -> BTreeSet<ModelRef> {
             names.iter().map(|n| walk_model(&reg, n)).collect()
         };
-        assert_eq!(tags(&[])?, of(&["part"]), "linked");
-        assert_eq!(tags(&["mark"])?, of(&["part", "mark"]), "emptied");
+        assert_eq!(tags(&[])?, of(&[]), "no condition");
+        assert_eq!(tags(&["mark"])?, of(&["mark"]), "emptied");
         assert_eq!(tags(&["line", "part"])?, of(&["part", "line"]), "deleted");
         assert_eq!(
             tags(&["head"])?,
-            of(&["part"]),
-            "the roots are locked anyway"
+            of(&[]),
+            "the roots are the caller's to judge"
         );
         Ok(())
     }

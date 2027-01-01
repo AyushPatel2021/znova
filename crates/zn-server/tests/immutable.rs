@@ -15,6 +15,7 @@ use common::shop::{ALICE, BOB, CURRENCY, MIA, Patch, RICH, TIGHT, numbered_numbe
 use common::{ACME, Result, Server, err, someone_waits_for_a_row};
 use serde_json::{Value as Json, json};
 use zn_jobs::{NewJob, Outcome, RunAs, Worker};
+use zn_sql::admin::Admin;
 use zn_sql::db::LOCK_CAP;
 use zn_sql::query::{Cond, TableRef, Update, Value};
 use zn_testkit::measure;
@@ -1258,6 +1259,76 @@ fn judging_what_a_delete_reaches_is_one_statement() -> Result {
             sent,
             [vec![full, empty], vec![more, empty], vec![more, empty]]
         );
+        Ok(())
+    })?
+}
+
+/// Waits until a delete's walk waits for a row the session named `name` holds: one check a round trip,
+/// at most 100,000 checks.
+async fn walk_waits_for(watcher: &Admin, name: &str) -> Result {
+    let check = format!(
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_stat_activity w \
+         JOIN pg_stat_activity b ON b.pid = ANY (pg_blocking_pids(w.pid)) \
+         WHERE w.datname = current_database() AND w.query LIKE 'WITH \"zn$w\"%' \
+         AND b.application_name = '{name}') THEN RAISE EXCEPTION 'not blocked'; END IF; END $$"
+    );
+    for _ in 0..100_000 {
+        if watcher.script(&check).await.is_ok() {
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+    }
+    Err(format!("the walk never waited for {name}").into())
+}
+
+/// A walk that met a change is made again, and what it then reaches is judged again: here an open order
+/// joins the bundle while the first walk waits for the bundle, and a locked line joins that order while
+/// the second walk waits for the order. Only the second walk can have read the line.
+#[test]
+fn a_walk_made_again_judges_what_it_reaches_again() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_of(LOCK_CAP, &|sales| {
+            grouped_locking(sales, LINE, &json!(["description", "=", "Kept"]))
+        })
+        .await?;
+        belong(&s, "bundle", &[(3, 1)]).await?;
+        let a = s.acme.0;
+        let joins = [
+            "UPDATE sales_order SET bundle = 1 WHERE id = 5".to_owned(),
+            format!(
+                "INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, \
+                 amount) VALUES ({a}, 5, 'Kept', 1, 1, 1)"
+            ),
+        ];
+        let mut sessions = Vec::new();
+        for (name, join) in ["zn_order", "zn_line"].iter().zip(joins) {
+            let session = Admin::connect(s.db.owner_url()).await?;
+            session
+                .script(&format!("SET application_name = '{name}'"))
+                .await?;
+            session.script(&format!("BEGIN; {join}")).await?;
+            sessions.push((*name, session));
+        }
+        let watcher = Admin::connect(s.db.owner_url()).await?;
+        let (answer, joined) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::join!(s.delete(ACME, MIA, BUNDLE, 1), async {
+                for (name, session) in &sessions {
+                    walk_waits_for(&watcher, name).await?;
+                    session.script("COMMIT").await?;
+                }
+                Ok::<(), Box<dyn std::error::Error>>(())
+            })
+        })
+        .await?;
+        joined?;
+        held(answer?, "the line that joined meanwhile");
+        for id in [3, 5] {
+            assert_ne!(
+                read(&s, ORDER, id).await?["bundle"],
+                Json::Null,
+                "order {id}"
+            );
+        }
         Ok(())
     })?
 }

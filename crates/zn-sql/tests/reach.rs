@@ -1076,3 +1076,73 @@ async fn a_redo_grown_past_the_cap_by_the_rows_attached_meanwhile_is_read_unlock
     watcher_conn.await?;
     Ok(())
 }
+
+/// The rows a caller judges (here the emptied references) are locked beside the walk's own while both
+/// fit the cap; more of them than the cap leave the walk's own locks as they are, the root's too, so a
+/// row attached below it still waits.
+#[tokio::test]
+async fn judged_rows_past_the_cap_leave_the_walks_own_locks() -> Result {
+    let t = TestDb::new("sql", &RACE.replace("{policy}", zn_sql::TENANT_POLICY_EXPR)).await?;
+    let (owner, conn) = tokio_postgres::connect(t.owner_url(), tokio_postgres::NoTls).await?;
+    let owner_conn = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    // Six references to grandchild 100, beside the three rows the lock always takes.
+    owner
+        .batch_execute("INSERT INTO race_d SELECT 1, n, 100 FROM generate_series(1001, 1005) n")
+        .await?;
+    for (cap, own, judged) in [
+        (9, true, true),
+        (8, true, false),
+        (3, true, false),
+        (2, false, false),
+    ] {
+        let mut config = zn_sql::DbConfig::requests(t.app_url());
+        config.lock_cap = cap;
+        let db = zn_sql::Db::connect(&config).await?;
+        let tx = db.begin(TenantId(1)).await?;
+        let (walked, counts) =
+            zn_sql::meter::measure(tx.declare_reach_judged(&race(), &[3], 100)).await;
+        let (walk, rows) = walked?;
+        assert_eq!(
+            rows.len(),
+            9,
+            "cap {cap}: the walk reads every row either way"
+        );
+        assert_eq!((counts.statements, counts.round_trips), (3, 1), "{counts}");
+        let counted = match (own, judged) {
+            (true, true) => Some(9),
+            (true, false) => Some(3),
+            _ => None,
+        };
+        assert_eq!(walk.reached().map(|r| r.rows), counted, "cap {cap}");
+        assert!(walk.settled(walk.counted(&rows)), "cap {cap}");
+        for (table, id, held) in [
+            ("race_a", 1, own),
+            ("race_b", 10, own),
+            ("race_c", 100, own),
+            ("race_d", 1000, judged),
+            ("race_d", 1005, judged),
+            ("race_d", 2000, false),
+        ] {
+            assert_eq!(
+                row_free(&owner, table, id).await?,
+                !held,
+                "cap {cap}: {table} {id}"
+            );
+        }
+        // A row attached below the root waits for the delete, or is refused, while the root is held.
+        let attached = owner
+            .batch_execute(
+                "BEGIN; SET LOCAL lock_timeout = '200ms'; INSERT INTO race_b VALUES (1, 11, 1)",
+            )
+            .await;
+        owner.batch_execute("ROLLBACK").await?;
+        assert_eq!(attached.is_err(), own, "cap {cap}");
+        tx.close_reach(walk).await?;
+        tx.rollback().await?;
+    }
+    drop(owner);
+    owner_conn.await?;
+    Ok(())
+}

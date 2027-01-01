@@ -884,8 +884,7 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
     walks the edges into the tags it locks into a `MATERIALIZED` CTE and takes those rows `FOR
     UPDATE`: the roots (by id, in `Reach::root`, the roots' table; the single-record delete reads
     its root without a lock), every tag some edge leaves from, the rows something can hang from, and
-    every deleted tag whose model a `ref_many` link targets and every tag of a model whose `immutable_when`
-    judges the walk ("Locked records" below, #1060) (`Reach::locked`, from
+    every deleted tag whose model a `ref_many` link targets (`Reach::locked`, from
     `zn_logic::Plan::linked`), each table's rows in id order (`ORDER BY` before `FOR UPDATE`), so
     two deletes over the same rows queue rather than deadlock (tables go in the edges' order,
     breadth first from the roots as the plan finds them, the roots first). A row attached below a
@@ -2024,9 +2023,23 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
       is judged before it is noted, by one statement with a branch per model that declares a condition
       (`zn_sql::query::Failing`), its rows read by id; the record the delete names and the records the same write set
       wrote are left out. A walk made again is judged again.
-    - The walk's lock takes the rows it judges too, emptied references included (`Reach::locked`), so a row stays
-      as it was judged until the delete. Past the lock cap nothing is locked, as for the walk itself; such
-      deletes go to the delete job.
+    - Leaving out the set's own records shows where a reference is emptied. A set that writes a record and then
+      deletes its parent by cascade still answers `403 ZN-H403`, as before, until #725: its scope check after the
+      writes counts the record that is gone.
+    - The walk's lock takes the rows it judges too, emptied references included (`Tx::declare_reach_judged`), so a
+      row stays as it was judged until the delete. They have their own count: they are locked when they fit
+      `ZN_LOCK_CAP` beside the rows the walk always locks ("Rows attached during a walk"). When they do not fit, only
+      they stay unlocked; the named record and the rows something hangs from are locked as without a condition
+      (zn-sql's `judged_rows_past_the_cap_leave_the_walks_own_locks`). One count for both would let a large
+      `set_null` take the lock off the named record.
+    - Measured (2027-01-01, Postgres 18, the dev compose database, the lock statement alone): 1,000,000 emptied
+      references at the default cap take 7 to 9 ms, as the count stops at 10,001 rows, and the named record stays
+      locked; locking all of them under a cap of 1,000,000 takes 0.65 s. So no new setting or index: the
+      reference's own index serves it.
+    - A delete past the cap will go to the delete job; until then a record that gets locked between the judging
+      and the delete is not seen.
+    - A condition through a relation to a record outside the walk is judged on the statement's snapshot, like the
+      named record's own: a change of that other record between the judging and the delete is not seen.
     - Stored computes the conditions read are settled before the walk, for whatever record they are due.
     - Deletes of a run are judged together only when none changes what another is judged by. They go op by op
       when a condition reads a table the run's deletes change, a stored value they set off, or a model reached over

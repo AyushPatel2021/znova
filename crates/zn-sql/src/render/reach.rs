@@ -249,7 +249,7 @@ pub struct ReachCursor {
     /// What the lock statement's walk read ([`lock_reach`]) under `counted`; `None` when it reached
     /// more rows than the lock cap, so nothing was locked.
     reached: Option<Tally>,
-    /// The tags the lock took and counted ([`locked_tags`]).
+    /// The tags the lock took and counted ([`locked_tags`], and [`judged_tags`] when they fit).
     counted: BTreeSet<i64>,
 }
 
@@ -278,7 +278,7 @@ impl Tx {
         q: &Reach,
         rows: u32,
     ) -> Result<(ReachCursor, Vec<(i64, i64)>), DbError> {
-        self.declare_walk(q, rows, false).await
+        self.declare_walk(q, &[], rows, false).await
     }
 
     /// Runs [`fetch_reach`]: the next at most `rows` `(tag, id)` rows of the walk; fewer once it is
@@ -342,13 +342,14 @@ impl Tx {
         q: &Reach,
         rows: u32,
     ) -> Result<(ReachCursor, Vec<(i64, i64)>), DbError> {
-        self.declare_walk(q, rows, true).await
+        self.declare_walk(q, &[], rows, true).await
     }
 
-    /// [`Tx::declare_reach`], the recursive form forced when `force_recursive`.
+    /// [`Tx::declare_reach_judged`], the recursive form forced when `force_recursive`.
     async fn declare_walk(
         &self,
         q: &Reach,
+        judged: &[i64],
         rows: u32,
         force_recursive: bool,
     ) -> Result<(ReachCursor, Vec<(i64, i64)>), DbError> {
@@ -362,7 +363,7 @@ impl Tx {
             None
         };
         let cap = self.lock_cap();
-        let lock = lock(q, force_recursive, cap)?;
+        let lock = lock(q, judged, force_recursive, cap)?;
         let firsts = match parked {
             Some(parked) => vec![close_reach(parked), lock, declare],
             None => vec![lock, declare],
@@ -370,12 +371,17 @@ impl Tx {
         let (locked, page) = self
             .counts_then_rows(q.tenant, &firsts, firsts.len() - 2, &fetch_reach(n, rows))
             .await?;
+        let (reached, fit) = reached(&locked, cap)?;
+        let mut counted = locked_tags(q);
+        if fit {
+            counted.extend(judged_tags(q, judged));
+        }
         Ok((
             ReachCursor {
                 tenant: q.tenant,
                 n,
-                reached: reached(&locked, cap)?,
-                counted: locked_tags(q),
+                reached,
+                counted,
             },
             tagged(&page)?,
         ))
@@ -460,7 +466,7 @@ impl ReachCursor {
 
 /// The tags a walk's lock takes and counts: the roots, every tag some edge leaves from (a row
 /// another transaction can attach rows below) and the tags of [`Reach::locked`] (deleted rows a
-/// link can point at, rows the caller judges). Any other tag (a row deleted with nothing below it and no link to it, an
+/// link can point at). Any other tag (a row deleted with nothing below it and no link to it, an
 /// emptied reference) is left alone: nothing hangs from it that the delete removes, and a row of it
 /// moving away only makes its owners due once more.
 fn locked_tags(q: &Reach) -> BTreeSet<i64> {
@@ -506,11 +512,17 @@ fn locked_tags(q: &Reach) -> BTreeSet<i64> {
 /// As [`declare_reach`], except that no edges is a lock of the roots alone; `ZN-S309` a tag of
 /// [`Reach::locked`] no edge reaches.
 pub fn lock_reach(q: &Reach, cap: u32) -> Result<Statement, RenderError> {
-    lock(q, false, cap)
+    lock(q, &[], false, cap)
 }
 
-/// The text of [`lock_reach`], the recursive form forced when `force_recursive`.
-fn lock(q: &Reach, force_recursive: bool, cap: u32) -> Result<Statement, RenderError> {
+/// The text of [`lock_reach`], the recursive form forced when `force_recursive`, with the rows of the
+/// tags `judged` beside it ([`judged_walk`]); without one the text is [`lock_reach`]'s.
+fn lock(
+    q: &Reach,
+    judged: &[i64],
+    force_recursive: bool,
+    cap: u32,
+) -> Result<Statement, RenderError> {
     // The whole walk's checks first, so the lock refuses what the declare refuses; a delete with no
     // edges locks its roots alone (no walk, no declare).
     if !q.edges.is_empty() {
@@ -519,11 +531,13 @@ fn lock(q: &Reach, force_recursive: bool, cap: u32) -> Result<Statement, RenderE
     if let Some(t) = q
         .locked
         .iter()
+        .chain(judged)
         .find(|t| **t != Reach::ROOT && !q.edges.iter().any(|e| e.tag == **t))
     {
         return Err(RenderError::UnknownAlias(format!("locked reach tag {t}")));
     }
     let tags = locked_tags(q);
+    let beside = judged_tags(q, judged);
     let inner = Reach {
         edges: q
             .edges
@@ -547,28 +561,56 @@ fn lock(q: &Reach, force_recursive: bool, cap: u32) -> Result<Statement, RenderE
     }
     w.push(&format!(
         "), \"zn$n\" (\"n\") AS MATERIALIZED (SELECT count(*) FROM (SELECT 1 FROM \"zn$w\" LIMIT {}) \
-         AS \"zn$k\") SELECT (SELECT \"n\" FROM \"zn$n\"), (SELECT \
-         coalesce(bit_xor(hashint8extended(\"id\", \"tag\")), 0) FROM \"zn$w\" WHERE {gate}), \
-         (SELECT count(*) FROM (",
+         AS \"zn$k\")",
         u64::from(cap) + 1
     ));
-    locked_read(&mut w, Reach::ROOT, &q.root, &Ident::id(), &gate);
+    if !beside.is_empty() {
+        judged_walk(&mut w, q, &beside, &gate, cap);
+    }
+    w.push(&format!(
+        " SELECT (SELECT \"n\" FROM \"zn$n\"), (SELECT \
+         coalesce(bit_xor(hashint8extended(\"id\", \"tag\")), 0) FROM \"zn$w\" WHERE {gate}), \
+         (SELECT count(*) FROM ("
+    ));
+    let walked = ("\"zn$w\"", gate.as_str());
+    locked_read(&mut w, Reach::ROOT, &q.root, &Ident::id(), walked);
     let mut seen = BTreeSet::new();
     for e in &inner.edges {
         if seen.insert((e.tag, &e.table, &e.pick)) {
             w.push(" UNION ALL ");
-            locked_read(&mut w, e.tag, &e.table, &e.pick, &gate);
+            locked_read(&mut w, e.tag, &e.table, &e.pick, walked);
         }
     }
-    w.push(") AS \"zn$l\")");
+    if beside.is_empty() {
+        w.push(") AS \"zn$l\")");
+        return w.finish();
+    }
+    // The rows judged only, locked when they fit beside the walk's own.
+    let fits = format!("(SELECT \"n\" FROM \"zn$n\") + (SELECT \"n\" FROM \"zn$m\") <= {cap}");
+    for e in q.edges.iter().filter(|e| beside.contains(&e.tag)) {
+        if seen.insert((e.tag, &e.table, &e.pick)) {
+            w.push(" UNION ALL ");
+            locked_read(
+                &mut w,
+                e.tag,
+                &e.table,
+                &e.pick,
+                ("\"zn$j\"", fits.as_str()),
+            );
+        }
+    }
+    w.push(&format!(
+        ") AS \"zn$l\"), (SELECT \"n\" FROM \"zn$m\"), (SELECT \
+         coalesce(bit_xor(hashint8extended(\"id\", \"tag\")), 0) FROM \"zn$j\" WHERE {fits})"
+    ));
     w.finish()
 }
 
 /// `SELECT 1 FROM (SELECT 1 FROM <table> ... <gate> ... "tag" = <tag> ... ORDER BY <pick> FOR
-/// UPDATE OF "zn$c") AS "zn$l<tag>"`: the rows of `table` the materialized walk read under `tag`,
+/// UPDATE OF "zn$c") AS "zn$l<tag>"`: the rows of `table` the materialized rows `read` hold under `tag`,
 /// named by their `pick` column, locked in its order (two deletes over the same rows take them in
 /// the same order, so they queue rather than deadlock), only while `gate` holds.
-fn locked_read(w: &mut Writer, tag: i64, table: &Ident, pick: &Ident, gate: &str) {
+fn locked_read(w: &mut Writer, tag: i64, table: &Ident, pick: &Ident, (read, gate): (&str, &str)) {
     w.push("SELECT 1 FROM (SELECT 1 FROM ");
     w.ident(table);
     w.push(" AS \"zn$c\" WHERE \"zn$c\".\"tenant_id\" = ");
@@ -577,26 +619,56 @@ fn locked_read(w: &mut Writer, tag: i64, table: &Ident, pick: &Ident, gate: &str
     w.push(gate);
     w.push(" AND \"zn$c\".");
     w.ident(pick);
-    w.push(" IN (SELECT \"id\" FROM \"zn$w\" WHERE \"tag\" = ");
+    w.push(" IN (SELECT \"id\" FROM ");
+    w.push(read);
+    w.push(" WHERE \"tag\" = ");
     w.push(&tag.to_string());
     w.push(") ORDER BY \"zn$c\".");
     w.ident(pick);
     w.push(&format!(" FOR UPDATE OF \"zn$c\") AS \"zn$l{tag}\""));
 }
 
-/// The walk's tally from the lock statement's one row (`count`, `mark`, `locked`); `None` when the
-/// count is past `cap` (nothing was locked).
-fn reached(rows: &[Row], cap: u32) -> Result<Option<Tally>, DbError> {
+/// The walk's tally from the lock statement's one row (`count`, `mark`, `locked`, and with judged tags
+/// their own `count` and `mark`), and whether the judged rows are in it: they are when they fit `cap`
+/// beside the walk's own. `None` when the walk's own count is past `cap` (nothing was locked).
+fn reached(rows: &[Row], cap: u32) -> Result<(Option<Tally>, bool), DbError> {
     match rows {
         [row] => match row.as_slice() {
             [
                 Some(Value::Int(walk)),
                 Some(Value::Int(mark)),
                 Some(Value::Int(_)),
+                rest @ ..,
             ] => {
-                let rows = u64::try_from(*walk)
-                    .map_err(|_| DbError::Decode("a walk's lock counted below zero".to_owned()))?;
-                Ok((rows <= u64::from(cap)).then_some(Tally { rows, mark: *mark }))
+                let counted = |n: i64| {
+                    u64::try_from(n)
+                        .map_err(|_| DbError::Decode("a walk's lock counted below zero".to_owned()))
+                };
+                let mut tally = Tally {
+                    rows: counted(*walk)?,
+                    mark: *mark,
+                };
+                if tally.rows > u64::from(cap) {
+                    return Ok((None, false));
+                }
+                let beside = match rest {
+                    [] => return Ok((Some(tally), false)),
+                    [Some(Value::Int(rows)), Some(Value::Int(mark))] => Tally {
+                        rows: counted(*rows)?,
+                        mark: *mark,
+                    },
+                    _ => {
+                        return Err(DbError::Decode(
+                            "a walk's lock row with judged rows that is not five numbers"
+                                .to_owned(),
+                        ));
+                    }
+                };
+                let fit = tally.rows + beside.rows <= u64::from(cap);
+                if fit {
+                    tally += beside;
+                }
+                Ok((Some(tally), fit))
             }
             _ => Err(DbError::Decode(
                 "a walk's lock row that is not three numbers".to_owned(),
@@ -694,8 +766,88 @@ impl Tx {
     /// numbers.
     pub async fn lock_reach(&self, q: &Reach) -> Result<(), DbError> {
         let cap = self.lock_cap();
-        let rows = self.rows(q.tenant, lock(q, false, cap)).await?;
+        let rows = self.rows(q.tenant, lock(q, &[], false, cap)).await?;
         reached(&rows, cap).map(drop)
+    }
+}
+
+// ── rows the caller judges | locked beside the walk's own (#1060) ──
+
+/// The tags of `judged` the walk's lock does not take already ([`locked_tags`]): leaves of the walk,
+/// since a tag an edge leaves from is always locked.
+fn judged_tags(q: &Reach, judged: &[i64]) -> BTreeSet<i64> {
+    let taken = locked_tags(q);
+    judged
+        .iter()
+        .copied()
+        .filter(|t| !taken.contains(t))
+        .collect()
+}
+
+/// The rows under the tags `judged` ([`judged_tags`]), one step below the rows the walk's lock takes,
+/// and how many they are, counted up to `cap + 1` like the walk's own and only while `gate` holds (the
+/// walk's own rows fit). They have their own count, so more of them than the cap leaves the walk's own
+/// locks as they are: what they lose is only that a row judged stays as it was judged.
+///
+/// ```text
+/// , "zn$j" ("tag", "id") AS MATERIALIZED (
+///     (SELECT 3::int8, "zn$c"."id" FROM "mark" AS "zn$c" WHERE "zn$c"."tenant_id" = $1::int8
+///       AND (SELECT "n" FROM "zn$n") <= <cap>
+///       AND "zn$c"."line" IN (SELECT "id" FROM "zn$w" WHERE "tag" = 1)) UNION ALL (...)),
+///   "zn$m" ("n") AS MATERIALIZED (SELECT count(*) FROM (SELECT 1 FROM "zn$j" LIMIT <cap + 1>) AS "zn$k")
+/// ```
+///
+/// Their locked reads read `"zn$j"` and hold only while both counts together are within the cap, and
+/// the lock's answer carries their count and mark after the walk's own.
+fn judged_walk(w: &mut Writer, q: &Reach, judged: &BTreeSet<i64>, gate: &str, cap: u32) {
+    w.push(", \"zn$j\" (\"tag\", \"id\") AS MATERIALIZED (");
+    for (i, tag) in judged.iter().enumerate() {
+        w.push(if i == 0 { "(" } else { " UNION ALL (" });
+        // A row two edges reach comes once, as in the walk.
+        for (k, e) in q.edges.iter().filter(|e| e.tag == *tag).enumerate() {
+            if k > 0 {
+                w.push(" UNION ");
+            }
+            w.push("SELECT ");
+            w.push(&tag.to_string());
+            w.push("::int8, \"zn$c\".");
+            w.ident(&e.pick);
+            w.push(" FROM ");
+            w.ident(&e.table);
+            w.push(" AS \"zn$c\" WHERE \"zn$c\".\"tenant_id\" = ");
+            w.push(TENANT);
+            w.push(" AND ");
+            w.push(gate);
+            w.push(" AND \"zn$c\".");
+            w.ident(&e.column);
+            w.push(" IN (SELECT \"id\" FROM \"zn$w\" WHERE \"tag\" = ");
+            w.push(&e.from.to_string());
+            w.push(")");
+        }
+        w.push(")");
+    }
+    w.push(&format!(
+        "), \"zn$m\" (\"n\") AS MATERIALIZED (SELECT count(*) FROM (SELECT 1 FROM \"zn$j\" LIMIT {}) \
+         AS \"zn$k\")",
+        u64::from(cap) + 1
+    ));
+}
+
+impl Tx {
+    /// [`Tx::declare_reach`] for a caller that judges the rows under the tags `judged` before it
+    /// deletes: the lock takes them too, so a row stays as it was judged, when they fit the pool's lock
+    /// cap beside the rows it always takes. Past it those are locked and counted as without `judged`,
+    /// and only the judged rows are left unlocked. The same statements in the same round trip.
+    ///
+    /// # Errors
+    /// As [`Tx::declare_reach`]; `ZN-S309` a tag of `judged` no edge reaches.
+    pub async fn declare_reach_judged(
+        &self,
+        q: &Reach,
+        judged: &[i64],
+        rows: u32,
+    ) -> Result<(ReachCursor, Vec<(i64, i64)>), DbError> {
+        self.declare_walk(q, judged, rows, false).await
     }
 }
 

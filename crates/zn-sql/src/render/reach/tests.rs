@@ -295,7 +295,7 @@ fn the_lock_takes_the_roots_and_every_tag_with_rows_below_it() -> Result<(), Ren
             .starts_with("WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED (WITH RECURSIVE")
     );
     assert!(
-        lock(&q(), true, 5)?
+        lock(&q(), &[], true, 5)?
             .sql
             .starts_with("WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED (WITH RECURSIVE")
     );
@@ -539,4 +539,101 @@ fn the_lock_answers_one_row_of_three_numbers() {
     ] {
         assert_eq!(reached(&rows, 10), Err(DbError::Decode(why.to_owned())));
     }
+}
+
+// ── rows the caller judges | locked beside the walk's own (#1060) ──
+
+/// The rows judged of `q`'s notes, below the lines, and their count, as the lock reads them at `cap`.
+fn beside(cap: u32) -> String {
+    format!(
+        ", \"zn$j\" (\"tag\", \"id\") AS MATERIALIZED ((SELECT 2::int8, \"zn$c\".\"id\" FROM \
+         \"sales_note\" AS \"zn$c\" WHERE \"zn$c\".\"tenant_id\" = $1::int8 AND (SELECT \"n\" FROM \
+         \"zn$n\") <= {cap} AND \"zn$c\".\"line\" IN (SELECT \"id\" FROM \"zn$w\" WHERE \"tag\" = 1))), \
+         \"zn$m\" (\"n\") AS MATERIALIZED (SELECT count(*) FROM (SELECT 1 FROM \"zn$j\" LIMIT {}) AS \
+         \"zn$k\")",
+        u64::from(cap) + 1
+    )
+}
+
+#[test]
+fn judged_rows_are_counted_and_locked_beside_the_walks_own() -> Result<(), RenderError> {
+    // What the lock takes without them stays as it is, in its text, its gate and its own count.
+    let plain = lock_reach(&q(), 9)?;
+    let s = lock(&q(), &[2], false, 9)?;
+    let (head, reads) = plain
+        .sql
+        .split_once(" SELECT (SELECT \"n\"")
+        .unwrap_or_default();
+    let reads = reads.strip_suffix(") AS \"zn$l\")").unwrap_or_default();
+    let fits = "(SELECT \"n\" FROM \"zn$n\") + (SELECT \"n\" FROM \"zn$m\") <= 9";
+    let read = locked("sales_note", 2, 9)
+        .replace("(SELECT \"n\" FROM \"zn$n\") <= 9", fits)
+        .replace("\"zn$w\"", "\"zn$j\"");
+    assert_eq!(
+        s.sql,
+        format!(
+            "{head}{} SELECT (SELECT \"n\"{reads} UNION ALL {read}) AS \"zn$l\"), (SELECT \"n\" FROM \
+             \"zn$m\"), (SELECT coalesce(bit_xor(hashint8extended(\"id\", \"tag\")), 0) FROM \"zn$j\" \
+             WHERE {fits})",
+            beside(9)
+        )
+    );
+    assert_eq!(s.params, plain.params);
+    // The recursive form takes them beside its walk too.
+    let forced = lock(&q(), &[2], true, 9)?;
+    assert!(forced.sql.contains(&beside(9)), "{}", forced.sql);
+    // A tag the lock takes anyway is judged without a second count.
+    assert_eq!(lock(&q(), &[0, 1], false, 9)?, plain);
+    let linked = Reach {
+        locked: vec![2],
+        ..q()
+    };
+    assert_eq!(lock(&linked, &[2], false, 9)?, lock_reach(&linked, 9)?);
+    // Two edges into one judged tag: a row comes once, and is locked once.
+    let twice = Reach {
+        edges: vec![
+            edge(Reach::ROOT, "line", "order", 1),
+            edge(1, "note", "line", 2),
+            edge(Reach::ROOT, "note", "order", 2),
+        ],
+        ..q()
+    };
+    let sql = lock(&twice, &[2], false, 9)?.sql;
+    assert!(
+        sql.contains("WHERE \"tag\" = 1) UNION SELECT 2::int8"),
+        "{sql}"
+    );
+    assert_eq!(sql.matches("FOR UPDATE OF").count(), 3, "{sql}");
+    assert_eq!(
+        lock(&q(), &[7], false, 9),
+        Err(RenderError::UnknownAlias("locked reach tag 7".to_owned()))
+    );
+    Ok(())
+}
+
+#[test]
+fn judged_rows_are_in_the_tally_only_when_they_fit_beside_the_walks_own() -> Result<(), DbError> {
+    let row = |numbers: &[i64]| -> Vec<Row> {
+        vec![numbers.iter().map(|n| Some(Value::Int(*n))).collect()]
+    };
+    let tally = |rows, mark| Some(Tally { rows, mark });
+    // Without judged tags: the walk's own count and mark, none past the cap.
+    assert_eq!(reached(&row(&[3, 9, 3]), 3)?, (tally(3, 9), false));
+    assert_eq!(reached(&row(&[4, 0, 0]), 3)?, (None, false));
+    // With them: both, while they fit together; the walk's own alone past that; none when it alone
+    // is past the cap.
+    assert_eq!(
+        reached(&row(&[3, 9, 5, 2, 12]), 5)?,
+        (tally(5, 9 ^ 12), true)
+    );
+    assert_eq!(reached(&row(&[3, 9, 3, 2, 0]), 4)?, (tally(3, 9), false));
+    assert_eq!(reached(&row(&[3, 9, 3, 0, 0]), 3)?, (tally(3, 9), true));
+    assert_eq!(reached(&row(&[5, 0, 0, 0, 0]), 4)?, (None, false));
+    for broken in [&[3, 9][..], &[3, 9, 3, 2], &[3, 9, 3, 2, 1, 1], &[-1, 0, 0]] {
+        assert!(
+            matches!(reached(&row(broken), 9), Err(DbError::Decode(_))),
+            "{broken:?}"
+        );
+    }
+    Ok(())
 }
