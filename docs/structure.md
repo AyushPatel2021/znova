@@ -57,6 +57,7 @@ znova/
   spec/vectors/views.json                                 ● shared cases of the views pipeline: sources, entries, expected findings (decisions 4.4 part 3)
   spec/vectors/url.json                                   ● static link cases of zn_template::url's mail and app modes (decisions 4.4 part 5)
   spec/vectors/grammars.json                              ● names the view policy's grammars take and refuse, Rust + TS; patterns outside the subset (decisions 4.4 part 3)
+  spec/vectors/view-options.json                          ● values each type of view option takes and refuses, read by the SDK, by zn-engine from PR 3 (decisions 4.2 part 12)
   spec/vectors/checks.json                                ● caller checks: refusals with their findings and the meaning per caller kind, Rust + TS + server (decisions 2.2)
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
@@ -697,7 +698,9 @@ znova/
                                   limits it shares with zn-engine's `manifest/view.rs` in
                                   view-limits.ts; decisions 4.2 part 11; the options of each view kind
                                   and the device classes, view-options.json, read in view-options.ts and
-                                  by zn-engine, decisions 4.2 part 12; the element policy both sides
+                                  by zn-engine, and view-resolve.ts, which resolves them for the client
+                                  (`resolveOption`, `resolveOptions`, `deviceOf`; no import of Node),
+                                  decisions 4.2 part 12; the element policy both sides
                                   read, view-policy.json, and the template and patch types in
                                   manifest.ts, decisions 4.4), and
                                   mailboxes (mailbox.ts), the action targets (targets.ts, `TARGET_NAMES`
@@ -711,7 +714,8 @@ znova/
                                   the sequence format twin and `sequenceOf`, decisions 7.17, which
                                   `chain.ts` `.sequence({...})` uses to check a format),
                                   `@znova/sdk/api` (the record API's request and answer envelopes for
-                                  clients, types only: api.ts; decisions 3 "No data caps");
+                                  clients, types only: api.ts; decisions 3 "No data caps"; and the view
+                                  options' reader, its one run-time code);
                                   schema/: byte copies of spec/'s JSON schemas, which zn-build checks every
                                   manifest against (template.ts `SCHEMAS`), exported as
                                   `@znova/sdk/manifest.schema.json` (decisions 4 "Modules", #340), and
@@ -1276,7 +1280,7 @@ ZN-M173), before any module code runs; it also finds a `get` compute that is onl
 helpers on its `uses`, `arithmetic.ts`, at most 50 per folder; once the manifest is built, the build keeps
 those whose fields are `decimal` or `money` and whose printed formula records and fits the field's scale,
 and `zn-build` prints them as the warning ZN-M111 on stderr, `zn build` passing them through; they change
-neither the manifest nor the exit status), the Node pin is enforced (version at least `.nvmrc`'s, and a startup probe,
+neither the manifest nor the exit status, as the warning ZN-M227 of a view that sets a retired option), the Node pin is enforced (version at least `.nvmrc`'s, and a startup probe,
 `probe.ts`, under the sandbox's flags must see every route to the result channel refused), and the sandbox's result is
 authenticated with an HMAC, every definition is fixed when it is made (`snapshot.ts`: the build reads a JSON
 snapshot taken then), and inside it the loader's hooks

@@ -84,6 +84,13 @@ test("load runs only module-folder .ts files as ES modules, and trusted code", (
   assert.throws(() => hooks.load("file:///repo/other/x.js", {}, next), /ZN-M034: loading/);
 });
 
+test("the SDK loads its own JSON by an import attribute, and a module file imports none", () => {
+  const table = resolve("./view-options.json", `${SDK}view-options.ts`);
+  assert.equal(table, `${SDK}view-options.json`);
+  assert.equal(hooks.load(table, {}, () => ({ format: "json", source: "{}" })).format, "json");
+  assert.throws(() => resolve("./table.json", `${ROOT}models/lead.ts`), /ZN-M094: models\/lead\.ts imports "\.\/table\.json", which is not a \.ts file/);
+});
+
 test("a module file loads only with the bytes the parent checked", () => {
   const with_ = (source: string) => () => ({ format: "module-typescript", source });
   assert.throws(() => hooks.load(`${ROOT}models/lead.ts`, {}, with_("export const always = 1;\n")), /ZN-M036: models\/lead\.ts is not the file the build checked \(its bytes changed\)/);
