@@ -308,18 +308,13 @@ async fn valid_px(owner: &Admin) -> Result<bool> {
 /// of a plan without them, and the index never built.
 async fn recorded_before_path_indexes(t: &zn_testkit::TestDb, modules: &[Module]) -> Result {
     let target: Vec<_> = modules.iter().map(|m| m.manifest.clone()).collect();
-    let before = zn_schema::plan(&zn_schema::PlanInput {
-        installed: &[],
-        catalog: &zn_engine::physical::Catalog::default(),
-        target: &target,
-        retired: &zn_install::source::retired(modules),
-        app_role: &common::app_role()?,
-        path_indexes: None,
-        path_indexes_recorded: None,
-        older_files: false,
-        numbered_held: true,
-        ids: zn_schema::Ids::Held,
-    })?;
+    let before = zn_schema::plan(&zn_schema::PlanInput::new(
+        &[],
+        &zn_engine::physical::Catalog::default(),
+        &target,
+        &zn_install::source::retired(modules),
+        &common::app_role()?,
+    ))?;
     assert!(
         !before
             .steps
@@ -410,18 +405,13 @@ async fn a_release_an_older_framework_left_expanding_is_finished_without_them() 
     let v2 = shop_sorted(&path, Shop::V2, true)?;
     let target: Vec<_> = v2.iter().map(|m| m.manifest.clone()).collect();
     let retired = zn_install::source::retired(&v2);
-    let older = zn_schema::plan(&zn_schema::PlanInput {
-        installed: &state.installed,
-        catalog: &state.catalog()?,
-        target: &target,
-        retired: &retired,
-        app_role: &common::app_role()?,
-        path_indexes: None,
-        path_indexes_recorded: None,
-        older_files: false,
-        numbered_held: true,
-        ids: zn_schema::Ids::Held,
-    })?;
+    let older = zn_schema::plan(&zn_schema::PlanInput::new(
+        &state.installed,
+        &state.catalog()?,
+        &target,
+        &retired,
+        &common::app_role()?,
+    ))?;
     let mut recorded = state.next(&target, &retired, &older.catalog);
     recorded.path_indexes = None;
     let sha = zn_install::plan_sha256(&older);

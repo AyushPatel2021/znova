@@ -289,16 +289,15 @@ fn plan(
     path_indexes_recorded: Option<&BTreeSet<zn_schema::PathIndex>>,
 ) -> Result<zn_schema::Plan> {
     Ok(zn_schema::plan(&PlanInput {
-        installed: &state.installed,
-        catalog: &state.catalog()?,
-        target: &manifests(modules),
-        retired: &zn_install::source::retired(modules),
-        app_role: &common::app_role()?,
         path_indexes: Some(&state.held_path_indexes()?),
         path_indexes_recorded,
-        older_files: false,
-        numbered_held: true,
-        ids: Ids::Held,
+        ..PlanInput::new(
+            &state.installed,
+            &state.catalog()?,
+            &manifests(modules),
+            &zn_install::source::retired(modules),
+            &common::app_role()?,
+        )
     })?)
 }
 
@@ -344,6 +343,36 @@ async fn a_release_without_steps_ignores_newer_path_indexes() -> Result {
         assert!(exists(&t, "shop_item__price__px").await?, "built now");
         let again = run(&executor, &v2).await?;
         assert_eq!((again.release, again.ran), (None, 0));
+    }
+    Ok(())
+}
+
+// ── `zn plan` and a run plan with one function | #1083 ──
+
+/// What `zn plan` shows is what the next run records: the same hash, on a fresh database and over
+/// an installed release.
+#[tokio::test]
+async fn the_shown_plan_is_the_one_the_run_records() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let role = common::app_role()?;
+    for (shop, mut installed) in [
+        (Shop::V1, Some(zn_install::Installed::nothing())),
+        (Shop::V2, None),
+    ] {
+        let modules = path.shop(shop)?;
+        let installed = match installed.take() {
+            Some(nothing) => nothing,
+            None => executor.installed_numbered().await?,
+        };
+        let retired = zn_install::source::retired(&modules);
+        let shown = installed.plan(&manifests(&modules), &retired, &role)?;
+        assert!(!shown.steps.is_empty());
+        run(&executor, &modules).await?;
+        assert_eq!(
+            newest(&t).await?.plan_sha256,
+            zn_install::plan_sha256(&shown)
+        );
     }
     Ok(())
 }

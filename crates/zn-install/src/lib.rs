@@ -1221,6 +1221,21 @@ impl Installed {
             pending: None,
         }
     }
+
+    /// The plan a run would make from it to `target`, as `zn plan` shows it: the same function a
+    /// run plans with ([`apply::plan_next`]), so the two never differ.
+    ///
+    /// # Errors
+    /// `ZN-M079` for a state whose names do not read; the planner's findings.
+    pub fn plan(
+        &self,
+        target: &[Manifest],
+        retired: &zn_schema::Retired,
+        app_role: &AppRole,
+    ) -> Result<zn_schema::Plan, InstallError> {
+        let how = (false, self.numbered_held, self.ids);
+        apply::plan_next(&self.state, target, retired, app_role, how)
+    }
 }
 
 // ── repeated numbers hold their tenants (docs/decisions.md 7.17 part 4) ──

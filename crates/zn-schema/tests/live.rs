@@ -106,16 +106,8 @@ fn planned_ddl_runs_on_postgres() -> Result {
                     retired: &Retired,
                     held: BTreeSet<PathIndex>| {
             zn_schema::plan(&PlanInput {
-                installed,
-                catalog,
-                target,
-                retired,
-                app_role: &role,
                 path_indexes: Some(&held),
-                path_indexes_recorded: None,
-                older_files: false,
-                numbered_held: true,
-                ids: zn_schema::Ids::Held,
+                ..PlanInput::new(installed, catalog, target, retired, &role)
             })
             .map_err(|e| e.to_string())
         };

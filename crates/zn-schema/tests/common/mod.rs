@@ -99,16 +99,8 @@ pub fn run_with(
     path_indexes: Option<&BTreeSet<PathIndex>>,
 ) -> Result<Plan, PlanError> {
     plan(&PlanInput {
-        installed,
-        catalog,
-        target,
-        retired,
-        app_role: &app_role(),
         path_indexes,
-        path_indexes_recorded: None,
-        older_files: false,
-        numbered_held: true,
-        ids: zn_schema::Ids::Held,
+        ..PlanInput::new(installed, catalog, target, retired, &app_role())
     })
 }
 

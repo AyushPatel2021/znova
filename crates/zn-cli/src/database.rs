@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use zn_engine::registry::Registry;
 use zn_install::schema::RELEASE_MIGRATION;
 use zn_install::{Executor, Installed, Module, Options, Outcome, PendingContract, State, Tenants};
-use zn_schema::{Phase, Plan, PlanInput, Step};
+use zn_schema::{Phase, Plan, Step};
 use zn_server::config::{Config, OwnerUrl};
 use zn_server::migrate;
 use zn_sql::control::{Control, Migrator};
@@ -154,29 +154,17 @@ pub async fn plan(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
         executor.installed_numbered().await?
     };
     let manifests: Vec<_> = modules.iter().map(|m| m.manifest.clone()).collect();
+    let catalog = installed.state.catalog()?;
+    Registry::load(&manifests, &catalog).map_err(zn_install::InstallError::Manifests)?;
+    let retired = zn_install::source::retired(&modules);
+    let plan = installed.plan(&manifests, &retired, &config.app_role)?;
     let Installed {
         state,
         dev,
-        numbered_held,
-        ids,
         pending: contract,
+        ..
     } = installed;
     let contract = contract.as_ref();
-    let catalog = state.catalog()?;
-    Registry::load(&manifests, &catalog).map_err(zn_install::InstallError::Manifests)?;
-    let plan = zn_schema::plan(&PlanInput {
-        installed: &state.installed,
-        catalog: &catalog,
-        target: &manifests,
-        retired: &zn_install::source::retired(&modules),
-        app_role: &config.app_role,
-        path_indexes: Some(&state.held_path_indexes()?),
-        path_indexes_recorded: None,
-        older_files: false,
-        numbered_held,
-        ids,
-    })
-    .map_err(zn_install::InstallError::Plan)?;
     let sha = zn_install::plan_sha256(&plan);
     if a.switch("json") {
         let installed = !state.target.is_empty();

@@ -391,3 +391,32 @@ impl fmt::Display for PlanError {
 }
 
 impl std::error::Error for PlanError {}
+
+impl<'a> PlanInput<'a> {
+    /// The input of a plan over a database this framework wrote: `file` fields as references, the
+    /// installed numbered fields' indexes held, ids generated always, and no index for a declared
+    /// path. Every plan that is made to run sets [`PlanInput::path_indexes`]; the other fields
+    /// differ from these only over a release of a framework from before
+    /// (`PlanInput { ids, ..PlanInput::new(..) }`).
+    #[must_use]
+    pub const fn new(
+        installed: &'a [Manifest],
+        catalog: &'a Catalog,
+        target: &'a [Manifest],
+        retired: &'a Retired,
+        app_role: &'a AppRole,
+    ) -> Self {
+        Self {
+            installed,
+            catalog,
+            target,
+            retired,
+            app_role,
+            path_indexes: None,
+            path_indexes_recorded: None,
+            older_files: false,
+            numbered_held: true,
+            ids: Ids::Held,
+        }
+    }
+}

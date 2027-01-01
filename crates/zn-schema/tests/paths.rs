@@ -1013,16 +1013,15 @@ fn a_plan_made_again_changes_only_the_path_indexes_the_release_recorded() {
         let (installed, recorded) = (held(installed), held(recorded));
         let (_, catalog) = plan(&full(), &full(), Some(&installed));
         let plan = zn_schema::plan(&zn_schema::PlanInput {
-            installed: &full(),
-            catalog: &catalog,
-            target: &full(),
-            retired: &Retired::default(),
-            app_role: &common::app_role(),
             path_indexes: Some(&installed),
             path_indexes_recorded: Some(&recorded),
-            older_files: false,
-            numbered_held: true,
-            ids: zn_schema::Ids::Held,
+            ..zn_schema::PlanInput::new(
+                &full(),
+                &catalog,
+                &full(),
+                &Retired::default(),
+                &common::app_role(),
+            )
         })
         .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(paths_after(&plan, &installed), recorded);

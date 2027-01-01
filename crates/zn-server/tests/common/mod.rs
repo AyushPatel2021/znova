@@ -154,16 +154,14 @@ async fn install(owner: &Admin) -> Result {
 /// Installs the tables of `manifests` as the owner, one op at a time like the executor.
 pub async fn install_all(owner: &Admin, manifests: &[Manifest]) -> Result {
     let plan = zn_schema::plan(&PlanInput {
-        installed: &[],
-        catalog: &Catalog::default(),
-        target: manifests,
-        retired: &Retired::default(),
-        app_role: &app_role()?,
         path_indexes: Some(&std::collections::BTreeSet::new()),
-        path_indexes_recorded: None,
-        older_files: false,
-        numbered_held: true,
-        ids: zn_schema::Ids::Held,
+        ..PlanInput::new(
+            &[],
+            &Catalog::default(),
+            manifests,
+            &Retired::default(),
+            &app_role()?,
+        )
     })?;
     owner
         .script(&set_lock_timeout(plan.lock_timeout_ms))

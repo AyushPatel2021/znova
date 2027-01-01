@@ -101,16 +101,8 @@ fn plan(
     target: &[Manifest],
 ) -> Result<Plan> {
     Ok(zn_schema::plan(&PlanInput {
-        installed,
-        catalog,
-        target,
-        retired: &Retired::default(),
-        app_role: role,
         path_indexes: Some(&BTreeSet::new()),
-        path_indexes_recorded: None,
-        older_files: false,
-        numbered_held: true,
-        ids: zn_schema::Ids::Held,
+        ..PlanInput::new(installed, catalog, target, &Retired::default(), role)
     })?)
 }
 

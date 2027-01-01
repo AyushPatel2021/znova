@@ -62,16 +62,10 @@ fn planned(state: &State, target: &[Manifest], retired: &Retired, ids: Ids) -> (
     let catalog = state.catalog().unwrap_or_else(|e| panic!("{e}"));
     let held = state.held_path_indexes().unwrap_or_else(|e| panic!("{e}"));
     let plan = zn_schema::plan(&PlanInput {
-        installed: &state.installed,
-        catalog: &catalog,
-        target,
-        retired,
-        app_role: &role("zn_app"),
         path_indexes: Some(&held),
-        path_indexes_recorded: None,
-        older_files: false,
         numbered_held: false,
         ids,
+        ..PlanInput::new(&state.installed, &catalog, target, retired, &role("zn_app"))
     })
     .unwrap_or_else(|e| panic!("{e}"));
     let next = state.next(target, retired, &plan.catalog);

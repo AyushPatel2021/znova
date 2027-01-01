@@ -816,16 +816,14 @@ fn numbered_plan(installed: &Value, target: &Value, held: bool) -> Result<Plan, 
     let target = item(target, &json!({}));
     let catalog = common::catalog_after(&common::fresh(&installed), &Catalog::default());
     zn_schema::plan(&zn_schema::PlanInput {
-        installed: &installed,
-        catalog: &catalog,
-        target: &target,
-        retired: &Retired::default(),
-        app_role: &common::app_role(),
-        path_indexes: None,
-        path_indexes_recorded: None,
-        older_files: false,
         numbered_held: held,
-        ids: zn_schema::Ids::Held,
+        ..zn_schema::PlanInput::new(
+            &installed,
+            &catalog,
+            &target,
+            &Retired::default(),
+            &common::app_role(),
+        )
     })
 }
 
@@ -929,16 +927,14 @@ fn an_installed_numbered_fields_index_name_is_taken_whether_or_not_it_is_built()
     let catalog = common::catalog_after(&common::fresh(&installed), &Catalog::default());
     for held in [true, false] {
         let err = zn_schema::plan(&zn_schema::PlanInput {
-            installed: &installed,
-            catalog: &catalog,
-            target: &target,
-            retired: &Retired::default(),
-            app_role: &common::app_role(),
-            path_indexes: None,
-            path_indexes_recorded: None,
-            older_files: false,
             numbered_held: held,
-            ids: zn_schema::Ids::Held,
+            ..zn_schema::PlanInput::new(
+                &installed,
+                &catalog,
+                &target,
+                &Retired::default(),
+                &common::app_role(),
+            )
         })
         .expect_err("the name is the numbered field's");
         assert_eq!(codes(&err), [code::NAME_TAKEN], "held {held}");
@@ -1066,16 +1062,9 @@ fn ids_plan(
 ) -> Plan {
     let catalog = common::catalog_after(&common::fresh(installed), &Catalog::default());
     zn_schema::plan(&zn_schema::PlanInput {
-        installed,
-        catalog: &catalog,
-        target,
-        retired,
-        app_role: &common::app_role(),
         path_indexes: Some(&std::collections::BTreeSet::new()),
-        path_indexes_recorded: None,
-        older_files: false,
-        numbered_held: true,
         ids,
+        ..zn_schema::PlanInput::new(installed, &catalog, target, retired, &common::app_role())
     })
     .expect("plans")
 }

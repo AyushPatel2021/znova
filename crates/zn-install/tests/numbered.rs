@@ -349,16 +349,14 @@ async fn a_release_an_older_framework_left_expanding_is_finished_without_them() 
     let target: Vec<_> = v2.iter().map(|m| m.manifest.clone()).collect();
     let retired = zn_install::source::retired(&v2);
     let older = zn_schema::plan(&zn_schema::PlanInput {
-        installed: &state.installed,
-        catalog: &state.catalog()?,
-        target: &target,
-        retired: &retired,
-        app_role: &common::app_role()?,
         path_indexes: Some(&state.held_path_indexes()?),
-        path_indexes_recorded: None,
-        older_files: false,
-        numbered_held: true,
-        ids: zn_schema::Ids::Held,
+        ..zn_schema::PlanInput::new(
+            &state.installed,
+            &state.catalog()?,
+            &target,
+            &retired,
+            &common::app_role()?,
+        )
     })?;
     let recorded = state.next(&target, &retired, &older.catalog);
     let sha = zn_install::plan_sha256(&older);

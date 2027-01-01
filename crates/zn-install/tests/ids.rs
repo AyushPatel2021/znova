@@ -39,16 +39,15 @@ async fn identity(owner: &Admin, table: &str, identity: &str) -> Result {
 fn older_plan(state: &State, modules: &[Module]) -> Result<zn_schema::Plan> {
     let target: Vec<_> = modules.iter().map(|m| m.manifest.clone()).collect();
     Ok(zn_schema::plan(&zn_schema::PlanInput {
-        installed: &state.installed,
-        catalog: &state.catalog()?,
-        target: &target,
-        retired: &zn_install::source::retired(modules),
-        app_role: &common::app_role()?,
         path_indexes: Some(&state.held_path_indexes()?),
-        path_indexes_recorded: None,
-        older_files: false,
-        numbered_held: true,
         ids: Ids::Older,
+        ..zn_schema::PlanInput::new(
+            &state.installed,
+            &state.catalog()?,
+            &target,
+            &zn_install::source::retired(modules),
+            &common::app_role()?,
+        )
     })?)
 }
 

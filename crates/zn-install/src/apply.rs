@@ -510,7 +510,7 @@ fn changes_path_indexes(plan: &Plan) -> bool {
 /// resumed); the installed numbered fields' indexes unless `numbered` (the state's release says
 /// they are built, or a release recorded before they were planned is resumed); ids as `ids` says
 /// ([`settled_ids`] of the state's release).
-fn plan_next(
+pub(crate) fn plan_next(
     state: &State,
     target: &[Manifest],
     retired: &Retired,
@@ -572,16 +572,12 @@ fn plan_for(
 ) -> Result<Plan, InstallError> {
     let catalog = state.catalog()?;
     zn_schema::plan(&PlanInput {
-        installed: &state.installed,
-        catalog: &catalog,
-        target,
-        retired,
-        app_role,
         path_indexes,
         path_indexes_recorded,
         older_files,
         numbered_held,
         ids,
+        ..PlanInput::new(&state.installed, &catalog, target, retired, app_role)
     })
     .map_err(InstallError::Plan)
 }
