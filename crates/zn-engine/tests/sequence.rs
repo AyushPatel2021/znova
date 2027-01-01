@@ -875,7 +875,10 @@ fn an_update_fills_the_date_of_a_when_it_reaches() {
         .count();
     assert_eq!(customer, 0, "another field at that key fills nothing");
     let on_create = assigned(&json!("create"));
-    assert!(filled(&on_create, Some("confirmed")).is_empty());
+    assert_eq!(
+        filled(&on_create, Some("confirmed")),
+        Vec::<(String, String)>::new()
+    );
 }
 
 /// The fields to read with a record are the date and the number of every `when` field the update
@@ -894,8 +897,11 @@ fn an_update_reads_the_date_and_number_of_the_when_fields_it_writes() {
     };
     let on_state = assigned(&json!({"when": {"state": ["confirmed"]}}));
     assert_eq!(reads(&on_state, "state"), ["ordered_on", "number"]);
-    assert!(reads(&on_state, "ordered_on").is_empty());
-    assert!(reads(&assigned(&json!("create")), "state").is_empty());
+    assert_eq!(reads(&on_state, "ordered_on"), Vec::<String>::new());
+    assert_eq!(
+        reads(&assigned(&json!("create")), "state"),
+        Vec::<String>::new()
+    );
     // Two fields numbered from one date: the date is read once.
     let mut m = numbered();
     let mut second = m[SALES]["models"][1]["fields"][0].clone();
