@@ -1572,7 +1572,7 @@ skipped tenants, up to one wrap of the
 walk; 0: none; ZN-J721, decisions 2.3
 "Leases"),
 ZN_JOBS_UNPARK_PAGES 100 (1..10000; unpark
-statements one round sends, after each read
+pages one round sends, after each read
 of the suspended tenants, for tenants no
 longer suspended, a ZN_JOBS_BURY_PAGE of
 parked jobs each; the rest wait for the
