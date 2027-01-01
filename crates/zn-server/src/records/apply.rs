@@ -2931,8 +2931,9 @@ mod tests {
         );
     }
 
-    /// Logic is given these keys and no other, whoever calls: a new one is a decision (2.2 "Params"),
-    /// since everything here reaches module code.
+    /// Logic is given these keys and no other, for a user and for a role: a new one is a decision (2.2
+    /// "Params"), since everything here reaches module code. Shipped data has its own params, pinned by
+    /// zn-install's `shipped_data_logic_is_given_exactly_the_fixed_params`.
     #[test]
     fn params_hold_exactly_their_fixed_keys() {
         use zn_engine::registry::Registry;

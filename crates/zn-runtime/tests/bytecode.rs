@@ -101,6 +101,17 @@ fn bytecode_is_made_only_by_the_compile() {
         "the constructor is private to the crate"
     );
 
+    // The type's own block, its one `impl` and its `Debug`: a struct literal or a second `impl` is a
+    // fourth, and both could make one without the constructor.
+    let braces: Vec<&str> = files
+        .iter()
+        .flat_map(|(name, code)| code.matches("Bytecode {").map(move |_| name.as_str()))
+        .collect();
+    assert_eq!(
+        braces, ["engine.rs"; 3],
+        "a struct literal or another impl of Bytecode"
+    );
+
     for (name, code) in &files {
         assert!(
             !code.contains("Deserialize"),

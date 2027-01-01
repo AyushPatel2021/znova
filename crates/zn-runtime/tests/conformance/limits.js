@@ -26,9 +26,10 @@ export function ok() {
 }
 
 // Backtracking inside one regular expression match: the time doubles with every character, and no
-// JavaScript step runs until it ends.
+// JavaScript step runs until it ends. At this length it runs far past the test's deadline, yet ends, so a
+// deadline the engine no longer asks for fails the test instead of hanging it.
 function backtrack() {
-  return /^(a+)+$/.test("a".repeat(40) + "b");
+  return /^(a+)+$/.test("a".repeat(26) + "b");
 }
 
 export function regexp_backtracking() {
@@ -72,6 +73,7 @@ const NATIVE = {
     return chain();
   },
   join: () => nested_array().join(),
+  flat: () => nested_array().flat(Infinity),
   regexp: () => new RegExp("(?:".repeat(DEPTH) + "a" + ")".repeat(DEPTH)).source,
 };
 

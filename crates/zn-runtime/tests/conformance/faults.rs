@@ -338,7 +338,7 @@ pub fn stack_overflow_at_the_maximum_limit<E: LogicEngine>(engine: &E) {
     }
 }
 
-/// A regular expression that backtracks without end runs inside one builtin, and the engine asks for the
+/// A regular expression that backtracks far past the deadline runs inside one builtin, and the engine asks for the
 /// deadline there too: `logic.timeout`, which logic cannot catch, and the runtime is retired.
 pub fn regexp_backtracking_times_out<E: LogicEngine>(engine: &E) {
     let code = engine.compile(&source("limits.js")).expect("compile");
@@ -373,6 +373,7 @@ pub fn native_recursion_ends_catchable<E: LogicEngine>(engine: &E) {
                     ("proxy", RANGE),
                     ("bound", RANGE),
                     ("join", RANGE),
+                    ("flat", RANGE),
                     ("regexp", ("SyntaxError", "stack overflow")),
                 ] {
                     let call = |caught: bool| {

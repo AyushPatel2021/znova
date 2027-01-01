@@ -1370,3 +1370,71 @@ async fn shipped_load_settle_pages() -> Result {
     );
     Ok(())
 }
+
+// ── What logic is given by a shipped load | docs/sandbox-threats.md R20 ──
+
+/// The bundle of `probe`: a default that writes down the params it is given.
+const PROBE: &str = "export function given(batch, params) {
+  return { cols: { given: Array.from({ length: batch.length }, () => JSON.stringify(params)) } };
+}
+";
+
+/// Module `probe`: a note whose `given` is filled by the default function of the same name.
+fn probe() -> Json {
+    json!({"format": 1,
+        "module": {"name": "probe", "version": "1.0.0", "framework": "^0.1", "label": "Probe",
+                   "summary": "What logic is given"},
+        "models": [
+            {"id": "probe:note", "stable_id": 1, "label": "Note", "help": "A note",
+             "fields": [
+                {"name": "name", "stable_id": 1, "label": "Name", "help": "Its name",
+                 "type": {"kind": "string", "max": 40}, "required": true, "pii": false},
+                {"name": "given", "stable_id": 2, "label": "Given", "help": "The params of its default",
+                 "type": {"kind": "string", "max": 300}, "pii": false,
+                 "default_function": "given"}]}],
+        "logic": {"file": "dist/logic.js",
+                  "sha256": zn_install::bundle::sha256_hex(PROBE.as_bytes()),
+                  "exports": ["given"], "files": [{"path": "logic/note.ts", "line": 1}]}})
+}
+
+/// Logic run by a shipped load gets the same keys as a request's and no other, and they name nobody:
+/// no user, no company, UTC.
+#[tokio::test]
+async fn shipped_data_logic_is_given_exactly_the_fixed_params() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let dir = path.write(&probe(), Some(PROBE), Some(&empty_lock()))?;
+    std::fs::create_dir_all(dir.join("data"))?;
+    let body = json!({"format": 1, "model": "probe:note",
+                      "records": [{"key": "a", "values": {"name": "A"}}]});
+    std::fs::write(dir.join("data/note.json"), body.to_string())?;
+    let outcome = executor
+        .run(&path.load()?, &[T1], &Options::default())
+        .await?;
+    assert_eq!(outcome.held, []);
+    assert_eq!(outcome.tenants[0].data.created, 1);
+
+    let notes = table(&outcome, "probe:note")?;
+    let found = rows(t.db(), T1, &notes, &["given"]).await?;
+    let [row] = found.as_slice() else {
+        return Err(format!("expected one note, got {found:?}").into());
+    };
+    let Some(Some(Value::Text(given))) = row.first() else {
+        return Err(format!("the default did not run: {row:?}").into());
+    };
+    let params: Json = serde_json::from_str(given)?;
+    let now = params["now"].as_u64().ok_or("now is no whole number")?;
+    assert!(now > 0, "the time of the load");
+    assert_eq!(
+        params,
+        json!({
+            "now": now,
+            "today": now / 86_400_000,
+            "tz": "UTC",
+            "user": null,
+            "company": null,
+            "companies": [],
+        })
+    );
+    Ok(())
+}
