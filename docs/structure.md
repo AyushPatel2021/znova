@@ -57,6 +57,7 @@ znova/
   spec/vectors/views.json                                 ● shared cases of the views pipeline: sources, entries, expected findings (decisions 4.4 part 3)
   spec/vectors/url.json                                   ● static link cases of zn_template::url's mail and app modes (decisions 4.4 part 5)
   spec/vectors/grammars.json                              ● names the view policy's grammars take and refuse, Rust + TS; patterns outside the subset (decisions 4.4 part 3)
+  spec/vectors/view-options.json                          ● values each type of view option takes and refuses, read by the SDK, by zn-engine from PR 3 (decisions 4.2 part 12)
   spec/vectors/checks.json                                ● caller checks: refusals with their findings and the meaning per caller kind, Rust + TS + server (decisions 2.2)
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
@@ -697,7 +698,9 @@ znova/
                                   limits it shares with zn-engine's `manifest/view.rs` in
                                   view-limits.ts; decisions 4.2 part 11; the options of each view kind
                                   and the device classes, view-options.json, read in view-options.ts and
-                                  by zn-engine, decisions 4.2 part 12; the element policy both sides
+                                  by zn-engine, and view-resolve.ts, which resolves them for the client
+                                  (`resolveOption`, `resolveOptions`, `deviceOf`; no import of Node),
+                                  decisions 4.2 part 12; the element policy both sides
                                   read, view-policy.json, and the template and patch types in
                                   manifest.ts, decisions 4.4), and
                                   mailboxes (mailbox.ts), the action targets (targets.ts, `TARGET_NAMES`
@@ -711,7 +714,8 @@ znova/
                                   the sequence format twin and `sequenceOf`, decisions 7.17, which
                                   `chain.ts` `.sequence({...})` uses to check a format),
                                   `@znova/sdk/api` (the record API's request and answer envelopes for
-                                  clients, types only: api.ts; decisions 3 "No data caps");
+                                  clients, types only: api.ts; decisions 3 "No data caps"; and the view
+                                  options' reader, its one run-time code);
                                   schema/: byte copies of spec/'s JSON schemas, which zn-build checks every
                                   manifest against (template.ts `SCHEMAS`), exported as
                                   `@znova/sdk/manifest.schema.json` (decisions 4 "Modules", #340), and
@@ -1265,7 +1269,8 @@ used; `zn build` passes `ZN_BUILD_CACHE`, `ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_
 `--retire` drops softly, `--frozen` fails instead of changing the lockfile (CI). Definitions run from a
 private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux): before it starts,
 every `.ts` file of the copy but tests is stripped by Node and read with TypeScript's own parser, in a
-bounded child process (`shadow-parse.ts`, under `prlimit` with a core limit of 0 and a memory limit (the kernel's data limit) of `ZN_BUILD_CHECK_MEMORY_MB` for it and its compiler each, with an address space 16 GiB above it, V8's heap at half of it and the compiler's `GOMEMLIMIT` at 85 % of it (batches are cut to fit under it at 1 GiB plus 128 bytes per byte of their source; a folder that needs more on its own, or a parser that runs out of it, is `ZN-M036`), `prlimit.ts`, one per batch of at most 16 folders and 32 MB of source, `ZN_BUILD_CHECK_BATCH_FOLDERS` and `ZN_BUILD_CHECK_BATCH_BYTES`, so the compiler starts once per batch; `ZN_BUILD_CHECK_MS` (30 s) and an answer bound per folder in the batch (`ZN_BUILD_CHECK_ANSWER_BYTES`, 4 MiB, 0 for the folder's share alone, plus 1 KB per file and 32 bytes per byte of its file names and source; batches cut to 256 MiB of bounds, one answer at most V8's longest string; the source positions travel as a compact table of paths, each path built once and only when used, within a third of the bound in segments), `ZN_BUILD_CHECK_REQUEST_MS` (10 s) per compiler request (the batch's syntax trees, asked as one program of its sources: per folder), both with the batch's size allowance on top (`ZN_BUILD_CHECK_FILE_MS`, 20 ms per file, and `ZN_BUILD_CHECK_MB_MS`, 15 s per MB of source), and each request about one file (its syntax tree, its syntax errors) with `ZN_BUILD_CHECK_MB_MS` per MB of that file on top, every deadline cut to Node's longest timer (2^31 - 1 ms), one more try with a new compiler when it stops or stalls, its last stage mark named in every error: decisions 4 "The check's own bounds"; a batch's files are read only when it is sent; its compiler reads the sources and nothing else, from a full request file system and a host file system serving only them, `shadow-host.ts`), for a `today`, `always` or `never` that is not the SDK's
+bounded child process (`shadow-parse.ts`, which takes its request as one line and ends itself and its compiler when the
+build is gone, `shadow-request.ts`, under `prlimit` with a core limit of 0 and a memory limit (the kernel's data limit) of `ZN_BUILD_CHECK_MEMORY_MB` for it and its compiler each, with an address space 16 GiB above it, V8's heap at half of it and the compiler's `GOMEMLIMIT` at 85 % of it (batches are cut to fit under it at 1 GiB plus 128 bytes per byte of their source; a folder that needs more on its own, or a parser that runs out of it, is `ZN-M036`), `prlimit.ts`, one per batch of at most 16 folders and 32 MB of source, `ZN_BUILD_CHECK_BATCH_FOLDERS` and `ZN_BUILD_CHECK_BATCH_BYTES`, so the compiler starts once per batch; `ZN_BUILD_CHECK_MS` (30 s) and an answer bound per folder in the batch (`ZN_BUILD_CHECK_ANSWER_BYTES`, 4 MiB, 0 for the folder's share alone, plus 1 KB per file and 32 bytes per byte of its file names and source; batches cut to 256 MiB of bounds, one answer at most V8's longest string; the source positions travel as a compact table of paths, each path built once and only when used, within a third of the bound in segments), `ZN_BUILD_CHECK_REQUEST_MS` (10 s) per compiler request (the batch's syntax trees, asked as one program of its sources: per folder), both with the batch's size allowance on top (`ZN_BUILD_CHECK_FILE_MS`, 20 ms per file, and `ZN_BUILD_CHECK_MB_MS`, 15 s per MB of source), and each request about one file (its syntax tree, its syntax errors) with `ZN_BUILD_CHECK_MB_MS` per MB of that file on top, every deadline cut to Node's longest timer (2^31 - 1 ms), one more try with a new compiler when it stops or stalls, its last stage mark named in every error: decisions 4 "The check's own bounds"; a batch's files are read only when it is sent; its compiler reads the sources and nothing else, from a full request file system and a host file system serving only them, `shadow-host.ts`), for a `today`, `always` or `never` that is not the SDK's
 (`packages/sdk/src/shadow.ts`, ZN-M092), for a name starting with `__zn` (ZN-M135) and for a binding of a
 global of the logic runtime, or an assignment of one by name (ZN-M136, the list `packages/sdk/src/runtime-globals.json`, held
 equal to `zn_runtime::GLOBALS` by `crates/zn-runtime/tests/conformance`; the same parse reads every compute
@@ -1275,7 +1280,7 @@ ZN-M173), before any module code runs; it also finds a `get` compute that is onl
 helpers on its `uses`, `arithmetic.ts`, at most 50 per folder; once the manifest is built, the build keeps
 those whose fields are `decimal` or `money` and whose printed formula records and fits the field's scale,
 and `zn-build` prints them as the warning ZN-M111 on stderr, `zn build` passing them through; they change
-neither the manifest nor the exit status), the Node pin is enforced (version at least `.nvmrc`'s, and a startup probe,
+neither the manifest nor the exit status, as the warning ZN-M227 of a view that sets a retired option), the Node pin is enforced (version at least `.nvmrc`'s, and a startup probe,
 `probe.ts`, under the sandbox's flags must see every route to the result channel refused), and the sandbox's result is
 authenticated with an HMAC, every definition is fixed when it is made (`snapshot.ts`: the build reads a JSON
 snapshot taken then), and inside it the loader's hooks

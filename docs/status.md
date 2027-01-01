@@ -250,6 +250,8 @@ A release runs the steps it recorded (#985; decisions 5 "The install executor", 
 (`install-0013-steps`, `zn_install::steps`) holds its plan's steps, so a later planner no longer strands a pending contract
 or a stopped upgrade; `zn plan` shows the pending contract, and the upgrade gate finishes a stopped run of the release
 before and runs the contract it left. #982, #987 and #906 build on it; an older `zn` planning on a newer database is #986.
+The build's check (#956; decisions 4): its parser ends itself and its compiler when the build is gone, however it went
+(`shadow-request.ts`), and the startup probe gets the built-ins to find absent from `PROBE_ABSENT`, the one list.
 Decimal and money paths (#982 PR 1, the gate; decisions 5 "Indexes for declared paths", *Leakproof comparisons*): under
 row-level security a `numeric` comparison is never an index condition, so such a path reads the whole tenant;
 `crates/zn-sql/tests/index_paths.rs` explains every comparison of every column type as the application role and lists
@@ -262,9 +264,10 @@ root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as 
 View options (#924 PR 1, the contract; decisions 4.2 part 12): each view kind's named, typed options with their
 defaults and the device classes in one file both sides read (`packages/sdk/src/view-options.json`), the manifest key
 `views[i].options` (one value, or a value per device class), `ViewKind.options` in the registry (list, board, calendar,
-timeline and chart at version 2) and `zn check` `ZN-E571`-`ZN-E574`. Nothing writes the key yet, so no dist moved; the
-top-level sizes work as before. Next: PR 2 (the SDK writes the options and resolves them, `ZN-M225`-`ZN-M227`) and PR 3
-(the registry reads its sizes from the file), then PR 4 drops the top-level sizes, then the layout keys with the client.
+timeline and chart at version 2) and `zn check` `ZN-E571`-`ZN-E574`. PR 2: zn-build writes the key from the root's
+attributes (`sticky-columns="1, phone: 2"`, `ZN-M225`-`ZN-M227`) and `@znova/sdk/api` resolves an option for a device
+(`view-resolve.ts`). No view uses an option yet, so no dist moved; the top-level sizes work as before. Next: PR 3 (the
+registry reads its sizes from the file), then PR 4 drops the top-level sizes, then the layout keys with the client.
 Deletes judged on settled values and one settle order (#984, #992; decisions 2.3): a delete settles the stored values
 its rule reads before it is judged, an unreadable record answers like a missing one there too, and every settle runs the
 compute groups by the plan's rank, so each reads final values and is written once
