@@ -4076,7 +4076,8 @@ only wake a worker sooner.
       groups with nothing between them. A settle runs what is due of the lowest rank, notes at once what that
       made due, and takes the lowest rank again. So a group runs after everything that can still change what it
       reads, whatever was due from the start and however long the chain, and outside a loop it runs once. A loop
-      runs its groups together until none of them is due, and what reads the loop runs after it. Every settle
+      runs its groups together until none of them is due, and what reads the loop runs after it; a total in it
+      whose rows mix currencies waits for the others (7.20 part 5 "Mixing, at run time"). Every settle
       uses it: the end of a set, before a delete, a schedule and a module's shipped data.
       Before, a settle ran all due groups at once in (model, group) order, round by round. A compute due from
       the start then ran on a value about to change: it could fail there and refuse a set that ends right, it
@@ -23594,9 +23595,15 @@ shipped with modules; screens format in the browser, documents and mail on the s
   a batch already read, and they count toward the 64 paths of `ZN-E236`. The check judges what the settle has written
   when it computes the total, so a currency a line computes from its order settles before it (2.3 "One settle
   order": it ranks lower), and switching the order alone passes. One function that writes the line's currency
-  and also reads the order's total is a loop with it, which has no such order: a switch of the order is refused.
-  The way out is a function for each, which leaves no loop. It runs once per
-  write, over what the whole write leaves: an order with two lines in dollars is put right in one write that changes
+  and also reads the order's total is a loop with it, whose groups share a rank, so the total may come first, over
+  lines still in the old currency. It waits then (2027-01-01; `Effects::may_agree_later`): a page refused for a mix
+  is put back, nothing of it written, while another group of its rank is still to run, later in the run or due
+  again by what the run wrote. Once a run wrote nothing since and only such totals are left, the total is judged on
+  what is stored, and refused if it still mixes. The 256 runs of a rank bound it as they do every loop. A page that
+  agrees pays nothing, and one that waits pays its load and call once more per run. Refusing the switch and asking
+  for a function each was written down first and dropped: the values the write leaves are valid, and nothing in
+  the answer said what to change. It judges
+  what the whole write leaves: an order with two lines in dollars is put right in one write that changes
   both, while one that changes or deletes only one of them is refused, since the other still mixes. A delete is judged
   on settled values (2.3), so when its rule reads a total whose rows do not agree yet, the write is refused at the
   delete (`ZN-H871`), though a later op would have made them agree: the rule would be judged on a number that does not
@@ -23620,7 +23627,11 @@ shipped with modules; screens format in the browser, documents and mail on the s
     the tenant moves. A record that the data of two modules or two rounds of one settle reach counts once
     (`mixed::Kept`). The next write that reaches such a total answers `ZN-H871` until its rows agree.
   - a total whose column is new has no value to keep, so the tenant is held (`ZN-M160`, naming the record), and the
-    others carry on. A record the release itself ships is new in the same way. The hold drops the progress of the
+    others carry on. Its recompute pass decides that. The data step, which runs before the passes, leaves such a
+    total as it is: the release may also compute the currencies of its rows, and a hold there would repeat on every
+    run, with a computed currency nobody can edit. Only a total of a record the data itself creates holds there.
+    For the same reason a pass replaces what the data step kept of its totals, with nothing too: a total it then
+    computed is not reported as kept. The hold drops the progress of the
     tenant's recompute steps in its own transaction (`record::clear_recomputes`): an older total over the same rows
     may have ended its pass with the mixed value kept, and the run after the fix must read it again.
 

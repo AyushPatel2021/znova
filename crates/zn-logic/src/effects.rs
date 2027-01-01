@@ -97,6 +97,9 @@ pub struct Effects<'a> {
     /// The groups of the rank a settle runs that are still to run, with their due ids: popped one at
     /// a time, so [`Effects::may_recompute`] sees a group due later in the same run (#940).
     round: BTreeMap<(ModelRef, usize), BTreeSet<i64>>,
+    /// The groups with a total this run put back because its rows mix currencies, and since which
+    /// nothing was written ([`Effects::may_agree_later`]).
+    waiting: BTreeSet<(ModelRef, usize)>,
     /// What an install does with a total whose rows mix currencies ([`Effects::keep_mixed`]); `None`
     /// anywhere else, where such a total refuses the write.
     mixed: Option<mixed::Install<'a>>,
@@ -218,6 +221,7 @@ impl<'a> Effects<'a> {
             jobs: false,
             refits: Refits::new(),
             round: BTreeMap::new(),
+            waiting: BTreeSet::new(),
             mixed: None,
         }
     }
@@ -492,7 +496,8 @@ impl<'a> Effects<'a> {
     /// what its writes make due is noted, and so on until nothing of `only` is due; every other
     /// group stays due. Whatever can still change what a group reads, or the currency its amount is
     /// fitted to, has a lower rank ([`Plan::rank`]), so a group runs after all of it and, outside a
-    /// loop, once. The groups of a loop run together, again and again until none of them is due.
+    /// loop, once. The groups of a loop run together, again and again until none of them is due; a
+    /// total there whose rows mix currencies waits for the others ([`Effects::may_agree_later`]).
     /// `refitting` says what a recompute writing a currency does with the amounts it leaves.
     ///
     /// The order is the plan's (rank, model, group, then ids ascending), the same for every write
@@ -508,6 +513,7 @@ impl<'a> Effects<'a> {
         let mut runs = Runs::default();
         while let Some((rank, due)) = self.dues.take_lowest(only, |(m, g)| plan.rank(m, g)) {
             self.round = due;
+            self.waiting.clear();
             if !runs.allow(rank)
                 && let Some(((first_model, first_group), _)) = self.round.first_key_value()
             {
@@ -534,9 +540,12 @@ impl<'a> Effects<'a> {
                 let mut pages = Pager::new(&ids, self.page);
                 while let Some(page) = pages.next() {
                     let live = self.existing(model, page).await?;
-                    match self.recompute_kept(model, group, &live, refitting).await {
+                    match self.recompute_kept(model, g, &live, only, refitting).await {
                         Ok((changed, refits)) => {
                             pages.done();
+                            if !changed.is_empty() {
+                                self.waiting.clear();
+                            }
                             let columns: Vec<&Ident> = group
                                 .fields
                                 .iter()
@@ -549,6 +558,13 @@ impl<'a> Effects<'a> {
                             }
                             let fields = group.fields.iter().cloned().collect();
                             self.note(m, &changed, &Change::Fields(fields)).await?;
+                        }
+                        // Nothing of the page was written: the next run of the rank judges it.
+                        Err(PageFault::Waits(_)) => {
+                            pages.done();
+                            self.waiting.insert((m, g));
+                            self.dues
+                                .add(Target::Compute(g), m, live.into_iter().collect());
                         }
                         Err(fault) => self.halve(&mut pages, live.len(), fault)?,
                     }
@@ -908,14 +924,10 @@ impl<O: Ord + Copy> Dues<O> {
         only: Only<'_, O>,
         rank: impl Fn((O, usize)) -> usize,
     ) -> Option<(usize, DueGroups<O>)> {
-        let due = |key: &(O, usize)| match only {
-            Only::Every => true,
-            Only::Groups(groups) => groups.contains(key),
-        };
         let ranked = || {
             self.computes
                 .keys()
-                .filter(|k| due(k))
+                .filter(|k| only.holds(k))
                 .map(|&k| (rank(k), k))
         };
         let lowest = ranked().map(|(r, _)| r).min()?;
@@ -1260,6 +1272,9 @@ enum PageFault {
     /// The write or after it: the page's rows may hold their new values, so a smaller page would
     /// find them unchanged and never mark what depends on them due. Never halved.
     Written(LogicFault),
+    /// Before the write, for a total whose rows mix currencies while a compute that may still bring
+    /// them together is to run: the page is put back whole, never halved.
+    Waits(LogicFault),
 }
 
 /// Whether a settle page that failed with `fault` is tried again at half its ids, `room` telling
@@ -1298,7 +1313,7 @@ fn halves(fault: &PageFault, room: bool) -> bool {
 impl PageFault {
     fn into_fault(self) -> LogicFault {
         match self {
-            Self::Unwritten(f) | Self::Written(f) => f,
+            Self::Unwritten(f) | Self::Written(f) | Self::Waits(f) => f,
         }
     }
 }
@@ -1926,6 +1941,16 @@ impl<O> Clone for Only<'_, O> {
 
 impl<O> Copy for Only<'_, O> {}
 
+impl<O: Ord> Only<'_, O> {
+    /// Whether it names the group `key`.
+    fn holds(&self, key: &(O, usize)) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Groups(groups) => groups.contains(key),
+        }
+    }
+}
+
 /// What a recompute writing a currency does with the amounts it leaves out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refitting {
@@ -2041,9 +2066,9 @@ impl Effects<'_> {
 
 impl<'a> Effects<'a> {
     /// The write is an install's: a stored total whose rows mix currencies (`ZN-H871`) keeps its value
-    /// when the tenant `had` it before and this write did not create the record
-    /// ([`Effects::kept_totals`], which starts from `kept`, what the writes before this one left);
-    /// any other one ends the settle ([`Effects::stopped_at`]).
+    /// when the tenant `had` it before ([`Effects::kept_totals`], which starts from `kept`, what the
+    /// writes before this one left); a new one is left to its recompute pass. One of a record this
+    /// write created ends the settle ([`Effects::stopped_at`]).
     pub fn keep_mixed(&mut self, had: &'a mixed::Had, kept: mixed::Kept) {
         self.mixed = Some(mixed::Install {
             had,
@@ -2067,61 +2092,93 @@ impl<'a> Effects<'a> {
         Some((model, *id))
     }
 
-    /// [`Effects::recompute`] of a page of `live` rows; on an install, a page refused for a total whose
-    /// rows mix currencies keeps those records as stored and computes the others together, in the
-    /// same transaction. The refused try wrote nothing: the check runs before the page's `UPDATE`.
+    /// [`Effects::recompute`] of a page of `live` rows of group `at`. A page refused for a total whose
+    /// rows mix currencies is [`PageFault::Waits`] while another group of its loop may still bring them
+    /// together; after that, on an install, those records keep what is stored and the others are
+    /// computed together, in the same transaction. The refused try wrote nothing: the check runs
+    /// before the page's `UPDATE`.
     async fn recompute_kept(
         &mut self,
         model: &Model,
-        group: &Group,
+        at: usize,
         live: &[i64],
+        only: Only<'_>,
         refitting: Refitting,
     ) -> Result<(Vec<i64>, Vec<Refit>), PageFault> {
-        let mut mixes = Vec::new();
-        let done = self
-            .recompute(model, group, live, refitting, &mut mixes)
-            .await;
-        let Some(install) = &mut self.mixed else {
-            return done;
+        let Some(group) = self.plan.computes(model.handle()).get(at) else {
+            return Ok((Vec::new(), Vec::new()));
         };
-        match done {
+        let mut mixes = Vec::new();
+        let fault = match self
+            .recompute(model, group, live, refitting, &mut mixes)
+            .await
+        {
             Ok(done) => {
-                install.kept.computed(model, group, live);
-                Ok(done)
-            }
-            Err(fault) if install.keeps(model, group, &fault, &mixes) => {
-                let rest = mixed::without(live, &mixes);
-                let done = self
-                    .recompute(model, group, &rest, refitting, &mut mixes)
-                    .await?;
                 if let Some(install) = &mut self.mixed {
-                    install.kept.computed(model, group, &rest);
+                    install.kept.computed(model, group, live);
                 }
-                Ok(done)
+                return Ok(done);
             }
-            Err(fault) => Err(fault),
+            Err(fault) => fault,
+        };
+        let refused = matches!(&fault, PageFault::Unwritten(LogicFault::Logic { error, .. })
+            if mixed::refused(model, group, error));
+        if !refused {
+            return Err(fault);
         }
+        if self.may_agree_later(only, (model.handle(), at)) {
+            return Err(PageFault::Waits(fault.into_fault()));
+        }
+        let Some(install) = &mut self.mixed else {
+            return Err(fault);
+        };
+        if !install.keeps(model, group, &mixes) {
+            return Err(fault);
+        }
+        let rest = mixed::without(live, &mixes);
+        let done = self
+            .recompute(model, group, &rest, refitting, &mut mixes)
+            .await?;
+        if let Some(install) = &mut self.mixed {
+            install.kept.computed(model, group, &rest);
+        }
+        Ok(done)
+    }
+
+    /// Whether another group of the rank of `key` is still to run: later in this run, or due again by
+    /// what this run wrote. Such a group may be in a loop with the total `key` names and write the
+    /// currency of its rows. Totals put back since the last write do not count, so a run that writes
+    /// nothing ends the wait and the total is judged on what is stored.
+    fn may_agree_later(&self, only: Only<'_>, key: (ModelRef, usize)) -> bool {
+        let rank = self.plan.rank(key.0, key.1);
+        let counts = |k: &(ModelRef, usize)| {
+            *k != key
+                && only.holds(k)
+                && !self.waiting.contains(k)
+                && self.plan.rank(k.0, k.1) == rank
+        };
+        !self.round.is_empty() || self.dues.computes.keys().any(counts)
     }
 }
 
 impl mixed::Install<'_> {
-    /// Whether a page that failed with `fault` keeps the records `mixes`, found in its batch, as they
-    /// are stored: the fault is a formula's mix check, the tenant had the total, and this write
-    /// created none of them. The first one that has nothing to keep ends the settle.
-    fn keeps(&mut self, model: &Model, group: &Group, fault: &PageFault, mixes: &[i64]) -> bool {
-        let PageFault::Unwritten(LogicFault::Logic { error, .. }) = fault else {
-            return false;
-        };
-        if mixes.is_empty() || !mixed::refused(model, group, error) {
+    /// Whether a page refused by a formula's mix check leaves the records `mixes`, found in its batch,
+    /// as they are stored: some were found, and this write created none of them (the first one it did
+    /// ends the settle: it has nothing to keep). A total the tenant had is counted as kept.
+    /// A new one is not judged here: its recompute pass runs after this step, when the currencies its
+    /// rows compute are those of the release too, and holds the tenant if they still mix.
+    fn keeps(&mut self, model: &Model, group: &Group, mixes: &[i64]) -> bool {
+        if mixes.is_empty() {
             return false;
         }
-        let had = self.had.holds(model, group);
-        let new = |id: &&i64| !had || self.created.contains(&(model.handle(), **id));
-        if let Some(&id) = mixes.iter().find(new) {
+        let created = |id: &&i64| self.created.contains(&(model.handle(), **id));
+        if let Some(&id) = mixes.iter().find(created) {
             self.stopped = Some((model.id.clone(), id));
             return false;
         }
-        self.kept.add(model, group, mixes);
+        if self.had.holds(model, group) {
+            self.kept.add(model, group, mixes);
+        }
         true
     }
 }

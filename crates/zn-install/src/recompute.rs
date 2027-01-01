@@ -355,7 +355,9 @@ pub(crate) async fn run(
     let ran = pass(job, due, later, paging, &mut found).await;
     // Said also when the pass stopped: its committed pages are not read again.
     log_kept(job.tenant, &found);
-    kept.replace(found);
+    if let (Some(model), Some(group)) = (job.registry.get(due.model), due.group(job.plan)) {
+        kept.replace(model, group, found);
+    }
     ran
 }
 

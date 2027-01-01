@@ -169,10 +169,12 @@ impl KeptTotals {
         }
     }
 
-    /// Takes in `other`, whose totals replace the ones already here: a later pass reads every record
-    /// of a total, those an earlier one met included.
-    pub fn replace(&mut self, other: Self) {
-        self.0.extend(other.0);
+    /// Takes in `found`, what the recompute pass of `group` of `model` kept, in place of what is here
+    /// for its totals: the pass reads every record, so one met earlier that it computed is kept no more.
+    pub fn replace(&mut self, model: &Model, group: &Group, found: Self) {
+        self.0
+            .retain(|(id, field), _| *id != model.id || !group.fields.contains(field));
+        self.0.extend(found.0);
     }
 
     /// The kept records of `field` of `model`.
@@ -463,8 +465,12 @@ mod tests {
             KeptTotals::of("till:bill", field, Records { count, first })
         };
         let mut both = of("total", vec![3, 5, 7]);
-        both.replace(of("figure", vec![3]));
+        both.replace(model, &figure, of("figure", vec![3]));
         assert_eq!(kept.totals(), both);
+        // A pass over one total replaces what was kept of it, with nothing too, and of no other.
+        both.replace(model, &figure, of("figure", vec![8]));
+        both.replace(model, &total, KeptTotals::default());
+        assert_eq!(both, of("figure", vec![8]));
         // The rows of one record agree since: it was computed, under that total only.
         kept.computed(model, &total, &[3, 4]);
         kept.computed(model, &figure, &[3]);

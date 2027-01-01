@@ -699,11 +699,18 @@ async fn shipped_data_that_reaches_a_new_mixed_total_holds_naming_its_record() -
     let row = format!("till:bill row {}: ", ids(t.db(), T1, &bills).await?[0]);
     assert_eq!(held.code, "ZN-M160");
     assert!(held.message.contains(&row), "{}", held.message);
-    // The data step met it: its load rolled back, the shipped amount with it.
+    // Its recompute pass met it, after the data step, which judges only the records it creates: what
+    // that step wrote stays, and the run after the fix moves the tenant.
     assert_eq!(
         column(t.db(), T1, &charges, "amount").await?,
-        ["100.00", "100.00"]
+        ["150.00", "100.00"]
     );
+    let euro = ids(t.db(), T1, &table(&outcome, "till:currency")?).await?[0];
+    let second = ids(t.db(), T1, &charges).await?[1];
+    recur(t.db(), T1, &charges, &[second], euro).await?;
+    let outcome = executor.run(&next, &[T1, T2], &Options::default()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    assert_eq!(column(t.db(), T1, &bills, "total").await?, ["250.00"]);
     Ok(())
 }
 
@@ -893,5 +900,104 @@ async fn the_data_of_two_modules_reaching_one_total_counts_every_record() -> Res
     // One bill each, met by the load of one module only.
     assert_eq!(kept(&outcome, T1)?, (2, ids(t.db(), T1, &bills).await?));
     assert_eq!(column(t.db(), T1, &bills, "total").await?, ["200.00"; 2]);
+    Ok(())
+}
+
+/// A charge's currency as its bill's.
+const FOLLOWS: &str = r#"export function currencyOf(batch) {
+  const bill = batch.cols["bill"], currency = [];
+  for (let i = 0; i < batch.length; i += 1) {
+    const j = bill.offsets[i];
+    currency.push(j < bill.offsets[i + 1] ? bill.cols["currency"][j] : null);
+  }
+  return { cols: { currency } };
+}
+"#;
+
+/// [`bill_path`] shipping `amount`, whose total checks and whose charges compute their currency from
+/// their bill.
+fn following(path: &common::ModulePath, version: &str, amount: &str) -> Result<Vec<Module>> {
+    let code = format!("{TOTAL}{FOLLOWS}");
+    bill_path(path, version, Some(&code), Some(amount))?;
+    let dir = path.path().join("till");
+    let file = dir.join("dist/manifest.json");
+    let mut module: Json = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+    module["logic"]["exports"] = json!(["currencyOf", "totalOf"]);
+    let currency = &mut module["models"][1]["fields"][0];
+    currency["readonly"] = json!(true);
+    currency["compute"] =
+        json!({"function": "currencyOf", "store": true, "depends": ["bill.currency"]});
+    std::fs::write(&file, serde_json::to_string_pretty(&module)?)?;
+    let bill = json!({"$key": "till.b1"});
+    let charge =
+        |key: &str, amount: &str| json!({"key": key, "values": {"amount": amount, "bill": bill}});
+    write(
+        &dir,
+        "charge",
+        &json!([charge("c1", amount), charge("c2", "100")]),
+    )?;
+    path.load()
+}
+
+/// The data step meets a total whose rows mix, and a later pass of the same run computes those rows'
+/// currencies so that they agree: an older total is computed then and no longer said to be kept, and a
+/// new one holds nobody.
+#[tokio::test]
+async fn a_total_the_data_step_met_is_judged_again_after_its_rows_currencies() -> Result {
+    for before in [Some(TOTAL), None] {
+        let (t, executor) = database().await?;
+        let path = common::ModulePath::new()?;
+        let first = bill_path(&path, "1.0.0", before, Some("100"))?;
+        let outcome = executor.run(&first, &[T1], &Options::default()).await?;
+        assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+        let (bills, charges) = c2_in_dollars(t.db(), &outcome).await?;
+        let euro = ids(t.db(), T1, &table(&outcome, "till:currency")?).await?[0];
+        let next = following(&path, "1.1.0", "150")?;
+        let outcome = executor.run(&next, &[T1], &Options::default()).await?;
+        let had = before.is_some();
+        assert!(outcome.held.is_empty(), "{had}: {:?}", outcome.held);
+        let mixed = &outcome
+            .tenants
+            .first()
+            .ok_or("the tenant did not move")?
+            .mixed;
+        assert!(mixed.is_empty(), "{had}: {mixed:?}");
+        assert_eq!(
+            column(t.db(), T1, &bills, "total").await?,
+            ["250.00"],
+            "{had}"
+        );
+        let euro = euro.to_string();
+        let currencies = column(t.db(), T1, &charges, "currency").await?;
+        assert_eq!(currencies, [euro.clone(), euro], "{had}");
+    }
+    Ok(())
+}
+
+/// A page that mixes in part sends the statements of one batch more, the bills and their charges,
+/// however many of its records mix.
+#[tokio::test]
+async fn a_page_that_mixes_in_part_sends_one_batch_more() -> Result {
+    let mut sent = Vec::new();
+    for mixed in [&[][..], &[1], &[0, 2, 5]] {
+        let (t, executor) = database().await?;
+        let path = common::ModulePath::new()?;
+        let first = bill_path(&path, "1.0.0", None, None)?;
+        let outcome = executor.run(&first, &[T1], &Options::default()).await?;
+        billed(t.db(), T1, &outcome, 6, mixed).await?;
+        let old = bill_path(&path, "1.1.0", Some(&unchecked()), None)?;
+        executor.run(&old, &[T1], &Options::default()).await?;
+        let next = bill_path(&path, "1.2.0", Some(TOTAL), None)?;
+        let options = Options::default();
+        let run = Box::pin(executor.run(&next, &[T1], &options));
+        let (outcome, counts) = zn_testkit::measure(run).await;
+        let outcome = outcome?;
+        assert_eq!(tries(&outcome, T1)?, (1, 0, 0));
+        if !mixed.is_empty() {
+            assert_eq!(kept(&outcome, T1)?.0, u64::try_from(mixed.len())?);
+        }
+        sent.push(counts.statements);
+    }
+    assert_eq!(sent[1..], [sent[0] + 2, sent[0] + 2], "{sent:?}");
     Ok(())
 }

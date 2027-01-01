@@ -2092,31 +2092,36 @@ fn a_decimal_figure_over_money_needs_one_currency_and_not_the_order_s() -> Resul
     })?
 }
 
-/// [`COSTS`] with line fields computed from the order: `cost_in` by the first of `computes`, a function
-/// and its `depends`, and with a second one also `half`, half of the order's costs, by that one (the
-/// same function twice writes both).
-fn follows_order(sales: &mut Json, computes: &[(&str, &[&str])]) -> Result {
+/// A computed line field: its name, its function and its `depends`.
+type LineCompute<'a> = (&'a str, &'a str, &'a [&'a str]);
+
+/// [`COSTS`] with the line fields `computes`, computed from the order: `cost_in`, `half` (half of the
+/// order's costs) or `via` (a currency on the way to `cost_in`). Fields of one function are one group.
+fn follows_order(sales: &mut Json, computes: &[LineCompute<'_>]) -> Result {
     COSTS(sales)?;
-    let compute = |(function, depends): (&str, &[&str])| json!({"function": function, "store": true, "depends": depends});
     let line = sales["models"]
         .as_array_mut()
         .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order_line"))
         .and_then(|m| m["fields"].as_array_mut())
         .ok_or("no fields of sales:order_line")?;
-    let cost_in = line
-        .iter_mut()
-        .find(|f| f["name"] == "cost_in")
-        .ok_or("no cost_in")?;
-    cost_in["readonly"] = json!(true);
-    cost_in["compute"] = compute(computes[0]);
-    if let Some(&half) = computes.get(1) {
+    for &(name, function, depends) in computes {
+        let compute = json!({"function": function, "store": true, "depends": depends});
+        if let Some(field) = line.iter_mut().find(|f| f["name"] == name) {
+            field["readonly"] = json!(true);
+            field["compute"] = compute;
+            continue;
+        }
+        let (stable_id, kind) = if name == "half" {
+            (92, json!({"kind": "decimal", "precision": 14, "scale": 2}))
+        } else {
+            (93, json!({"kind": "ref", "target": "base:currency"}))
+        };
         line.push(
-            json!({"name": "half", "stable_id": 92, "label": "Half", "help": "Half of the costs",
-                   "type": {"kind": "decimal", "precision": 14, "scale": 2},
-                   "readonly": true, "compute": compute(half)}),
+            json!({"name": name, "stable_id": stable_id, "label": "Computed", "help": "From the order",
+                   "type": kind, "readonly": true, "compute": compute}),
         );
     }
-    let functions: std::collections::BTreeSet<&str> = computes.iter().map(|c| c.0).collect();
+    let functions: std::collections::BTreeSet<&str> = computes.iter().map(|c| c.1).collect();
     let exports = sales["logic"]["exports"]
         .as_array_mut()
         .ok_or("no exports")?;
@@ -2143,7 +2148,7 @@ async fn following_order(s: &Server, number: &str, costs: &[&str]) -> Result<(i6
 fn an_order_and_its_computed_line_currencies_switch_together() -> Result {
     zn_sql::block_on(async {
         const FOLLOWS: Patch<'static> =
-            &|sales| follows_order(sales, &[("lineCostIn", &["order.currency"])]);
+            &|sales| follows_order(sales, &[("cost_in", "lineCostIn", &["order.currency"])]);
         let (s, usd) = costs_shop(FOLLOWS).await?;
         let (id, lines) = following_order(&s, "S1", &["100", "50.5"]).await?;
         assert_eq!(read_order(&s, id).await?["costs"], json!("150.50"));
@@ -2237,22 +2242,31 @@ fn a_delete_whose_rule_reads_a_total_over_two_currencies_is_refused_there() -> R
 }
 
 /// One line function that writes the line's currency and reads the order's total feeds the total and is
-/// fed by it: a loop, which has no order to settle in, so switching the order is refused. A function
-/// each leaves no loop: the currency, then the total, then the half of it.
+/// fed by it: a loop, whose groups share a rank. The total comes first there, over lines still in the
+/// old currency, and waits for them, so switching the order alone passes as with a function each,
+/// which leaves no loop.
 #[test]
-fn a_line_currency_in_a_loop_with_the_total_refuses_a_switch_and_apart_from_it_follows() -> Result {
+fn a_line_currency_in_a_loop_with_the_total_switches_with_its_order() -> Result {
     const LOOP: Patch<'static> = &|sales| {
-        let both: (&str, &[&str]) = ("lineLoop", &["order.currency", "order.costs"]);
-        follows_order(sales, &[both, both])
+        let depends = ["order.currency", "order.costs"];
+        follows_order(
+            sales,
+            &[
+                ("cost_in", "lineLoop", &depends),
+                ("half", "lineLoop", &depends),
+            ],
+        )
     };
     const APART: Patch<'static> = &|sales| {
-        let computes: [(&str, &[&str]); 2] = [
-            ("lineCostIn", &["order.currency"]),
-            ("lineHalf", &["order.costs"]),
-        ];
-        follows_order(sales, &computes)
+        follows_order(
+            sales,
+            &[
+                ("cost_in", "lineCostIn", &["order.currency"]),
+                ("half", "lineHalf", &["order.costs"]),
+            ],
+        )
     };
-    for (patch, accepted) in [(LOOP, false), (APART, true)] {
+    for patch in [LOOP, APART] {
         zn_sql::block_on(async {
             let (s, usd) = costs_shop(patch).await?;
             let (id, lines) = following_order(&s, "O1", &["100", "50"]).await?;
@@ -2261,28 +2275,79 @@ fn a_line_currency_in_a_loop_with_the_total_refuses_a_switch_and_apart_from_it_f
             let cost = update("sales:order_line", lines[1], &json!({"cost": "60"}));
             let (status, body) = run_ops(&s, id, &json!([cost])).await?;
             assert_eq!(status, StatusCode::OK, "{body}");
-            let (answer, _) = patch_counted(&s, id, json!({"currency": usd})).await?;
-            let to = if accepted {
-                assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
-                usd
-            } else {
-                assert_mixed(&answer, "the loop");
-                CURRENCY
-            };
-            let after = read_order(&s, id).await?;
-            assert_eq!(
-                (&after["currency"], &after["costs"]),
-                (&json!(to), &json!("160.00"))
-            );
-            for line in lines {
-                let line = line_record(&s, line).await?;
+            for to in [usd, CURRENCY] {
+                let ((status, body), _) = patch_counted(&s, id, json!({"currency": to})).await?;
+                assert_eq!(status, StatusCode::OK, "{to}: {body}");
+                let after = read_order(&s, id).await?;
                 assert_eq!(
-                    (&line["cost_in"], &line["half"]),
-                    (&json!(to), &json!("80.00"))
+                    (&after["currency"], &after["costs"]),
+                    (&json!(to), &json!("160.00"))
                 );
+                for &line in &lines {
+                    let line = line_record(&s, line).await?;
+                    assert_eq!(
+                        (&line["cost_in"], &line["half"]),
+                        (&json!(to), &json!("80.00"))
+                    );
+                }
             }
             Result::Ok(())
         })??;
     }
     Ok(())
+}
+
+/// A longer loop, whose total runs last in a run: the line's currency goes through `via`, which only
+/// that run's own writes make due. The total waits for it, and when the rows still mix once nothing is
+/// left to run, the write is refused as anywhere else.
+#[test]
+fn a_total_in_a_loop_waits_for_what_its_run_made_due_and_is_refused_when_it_still_mixes() -> Result
+{
+    zn_sql::block_on(async {
+        const VIA: Patch<'static> = &|sales| {
+            follows_order(
+                sales,
+                &[
+                    ("via", "lineVia", &["order.currency", "order.costs"]),
+                    ("cost_in", "lineViaIn", &["paid_in", "via"]),
+                ],
+            )?;
+            let paid = json!({"name": "paid_in", "stable_id": 94, "label": "Paid in", "help": "Instead of the order's",
+                              "type": {"kind": "ref", "target": "base:currency"}});
+            add_fields(sales, "sales:order_line", vec![paid])?;
+            // The lines before the order, so the total is the last of a run.
+            let models = sales["models"].as_array_mut().ok_or("no models")?;
+            let order = models.iter().position(|m| m["id"] == "sales:order");
+            let order = models.remove(order.ok_or("no order")?);
+            models.push(order);
+            Ok(())
+        };
+        let (s, usd) = costs_shop(VIA).await?;
+        let (id, lines) = following_order(&s, "V1", &["100", "50"]).await?;
+        let ((status, body), _) = patch_counted(&s, id, json!({"currency": usd})).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["record"]["costs"], json!("150.00"), "{body}");
+        // Back to the euro with one line paid in dollars: it mixes whatever the loop settles.
+        let own = update("sales:order", id, &json!({"currency": CURRENCY}));
+        let paid = |to: i64| update("sales:order_line", lines[0], &json!({"paid_in": to}));
+        for (to, accepted) in [(usd, false), (CURRENCY, true)] {
+            let answer = run_ops(&s, id, &json!([own, paid(to)])).await?;
+            let currency = if accepted {
+                assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+                CURRENCY
+            } else {
+                assert_mixed(&answer, "one line paid in dollars");
+                usd
+            };
+            let after = read_order(&s, id).await?;
+            assert_eq!(
+                (&after["currency"], &after["costs"]),
+                (&json!(currency), &json!("150.00"))
+            );
+            for &line in &lines {
+                assert_eq!(line_record(&s, line).await?["cost_in"], json!(currency));
+            }
+        }
+        Ok(())
+    })?
 }

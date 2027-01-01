@@ -83,7 +83,9 @@
 //!   `costs_figure` writes it into a decimal and `shared_costs` sums the lines of a `ref_many`; for the
 //!   money tests that add those fields (`tests/money.rs`, #996).
 //! - `lineCostIn` (a line's `cost_in`, its order's currency), `lineHalf` (`half`, half of its order's
-//!   `costs`) and `lineLoop` (both in one function: a loop with `costs`), for the same tests.
+//!   `costs`), `lineLoop` (both in one function: a loop with `costs`), and `lineVia` (`via`, the
+//!   order's currency) with `lineViaIn` (`cost_in`, the line's `paid_in` or else `via`), for the same
+//!   tests.
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -375,6 +377,13 @@ export function lineLoop(batch) {
   const costIn = __znRecords.compute((r) => r.order === null ? null : r.order.currency, "cost_in", { k: "ref" }, __lineHalfS, batch);
   const half = lineHalf(batch);
   return { cols: { ...costIn.cols, ...half.cols }, valid: { ...costIn.valid, ...half.valid } };
+}
+export function lineVia(batch) {
+  return __znRecords.compute((r) => r.order === null ? null : r.order.currency, "via", { k: "ref" }, __lineHalfS, batch);
+}
+const __lineViaInS = __znRecords.frozenJson("{\"paid_in\":{\"k\":\"ref\"},\"via\":{\"k\":\"ref\"}}");
+export function lineViaIn(batch) {
+  return __znRecords.compute((r) => r.paid_in ?? r.via, "cost_in", { k: "ref" }, __lineViaInS, batch);
 }
 export function openSet(batch, params) {
   return JSON.parse(params.args.set);

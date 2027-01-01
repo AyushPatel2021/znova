@@ -127,8 +127,9 @@ pub enum InstallError {
     /// `23`: a unique, reference, required or check constraint the tenant's own data now breaks),
     /// in the data step's compute cascade or in a recompute page (`rows`: its first and last id).
     /// A retry never gets past it, so the tenant is held ([`crate::hold`]) and the run carries on
-    /// (SDK-12). Also a new total whose rows are in two currencies, which the logic refuses (`ZN-H871`,
-    /// [`RefusedBy::Mixed`]), naming its one record. Boxed like `PageLimit`, so every install error stays small.
+    /// (SDK-12). Also a new total whose rows are in two currencies, which the logic refuses
+    /// (`ZN-H871`, [`RefusedBy::Mixed`]), naming its one record. Boxed like `PageLimit`, so every
+    /// install error stays small.
     ComputeRefused(Box<Refused>),
     /// `ZN-M150`-`ZN-M155`: the run's partition step failed or was refused (docs/decisions.md 7.7);
     /// the code is the partition error's. Boxed like `PageLimit`.
