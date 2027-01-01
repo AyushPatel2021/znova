@@ -479,13 +479,12 @@ fn a_select_for_update_locks_its_own_table_after_the_order() {
         dir: Dir::Asc,
         nulls_first: false,
     }];
-    let s = select_for_update(&q).unwrap();
-    assert_eq!(
-        s.sql,
-        format!(
-            r#"{HEAD} AND "l"."name" = $2::text ORDER BY "l"."id" ASC NULLS LAST FOR NO KEY UPDATE OF "l""#
-        )
-    );
+    let tail = r#"AND "l"."name" = $2::text ORDER BY "l"."id" ASC NULLS LAST"#;
+    let s = select_for_update(&q, RowLock::NoKeyUpdate).unwrap();
+    assert_eq!(s.sql, format!(r#"{HEAD} {tail} FOR NO KEY UPDATE OF "l""#));
+    let delete = select_for_update(&q, RowLock::Update).unwrap();
+    assert_eq!(delete.sql, format!(r#"{HEAD} {tail} FOR UPDATE OF "l""#));
+    assert_eq!(delete.params, s.params);
     assert_eq!(
         s.params,
         vec![Some(Value::Int(7)), Some(Value::Text("a".into()))]
@@ -495,10 +494,12 @@ fn a_select_for_update_locks_its_own_table_after_the_order() {
     assert!(!scoped_select(&q).unwrap().sql.contains("FOR "));
     // It refuses what select refuses.
     q.columns.clear();
-    assert_eq!(
-        select_for_update(&q),
-        Err(RenderError::Empty("select columns"))
-    );
+    for lock in [RowLock::NoKeyUpdate, RowLock::Update] {
+        assert_eq!(
+            select_for_update(&q, lock),
+            Err(RenderError::Empty("select columns"))
+        );
+    }
 }
 
 // Appended: guards and locks (C4a).
@@ -519,9 +520,10 @@ fn a_select_that_skips_locked_rows_locks_without_waiting() {
             r#"{HEAD} AND "l"."name" = $2::text ORDER BY "l"."id" ASC NULLS LAST FOR NO KEY UPDATE OF "l" SKIP LOCKED"#
         )
     );
-    assert_eq!(s.params, select_for_update(&q).unwrap().params);
     // The waiting form never skips.
-    assert!(!select_for_update(&q).unwrap().sql.contains("SKIP"));
+    let waits = select_for_update(&q, RowLock::NoKeyUpdate).unwrap();
+    assert_eq!(s.params, waits.params);
+    assert!(!waits.sql.contains("SKIP"));
     q.columns.clear();
     assert_eq!(
         select_for_update_skip_locked(&q),

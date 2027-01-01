@@ -536,16 +536,22 @@ fn chain_registry() -> Registry {
             ],
         ),
     ];
-    let mut exports = vec![
-        "chain$account$compute$balance",
-        "chain$line$compute$amount",
-        "chain$line$compute$echo",
-        "chain$line$compute$seen",
-        "chain$node$compute$total",
-        "chain$order$check$within_limit",
-        "chain$order$compute$total",
-    ];
-    exports.sort_unstable();
+    chain_module(
+        &models,
+        &[
+            "chain$account$compute$balance",
+            "chain$line$compute$amount",
+            "chain$line$compute$echo",
+            "chain$line$compute$seen",
+            "chain$node$compute$total",
+            "chain$order$check$within_limit",
+            "chain$order$compute$total",
+        ],
+    )
+}
+
+/// The module `chain` of `models`, whose logic is `exports`, sorted.
+fn chain_module(models: &[serde_json::Value], exports: &[&str]) -> Registry {
     let manifest = serde_json::json!({
         "format": 1,
         "module": { "name": "chain", "version": "0.1.0", "framework": "^0.1", "label": "Chain",
@@ -1029,4 +1035,85 @@ fn a_long_chain_is_ranked_without_recursion() {
     let before: Vec<usize> = (1..count).collect();
     let level = levels(&ends, &before);
     assert_eq!((level[0], level[count - 1]), (count - 1, 0));
+}
+
+/// Owners above rows whose `owner` is computed from what they `pick`: an owner's `total` sums its rows, a
+/// lead's `sum` the rows of its owners, and a row's `twice` is another group of the same model.
+fn moving_registry() -> Registry {
+    let number = serde_json::json!({ "kind": "decimal", "precision": 12, "scale": 2 });
+    chain_module(
+        &[
+            chain_model(
+                "chain:lead",
+                1,
+                vec![
+                    chain_field("owners", &chain_children("chain:owner", "lead")),
+                    chain_compute("lead", "sum", &number, &["owners.rows.amount"]),
+                ],
+            ),
+            chain_model(
+                "chain:owner",
+                2,
+                vec![
+                    chain_field("lead", &chain_ref("chain:lead", false)),
+                    chain_field("rows", &chain_children("chain:row", "owner")),
+                    chain_compute("owner", "total", &number, &["rows.amount"]),
+                ],
+            ),
+            chain_model(
+                "chain:row",
+                3,
+                vec![
+                    chain_field("amount", &number),
+                    chain_field("pick", &chain_ref("chain:owner", false)),
+                    chain_compute("row", "owner", &chain_ref("chain:owner", false), &["pick"]),
+                    chain_compute("row", "twice", &number, &["amount"]),
+                ],
+            ),
+        ],
+        &[
+            "chain$lead$compute$sum",
+            "chain$owner$compute$total",
+            "chain$row$compute$owner",
+            "chain$row$compute$twice",
+        ],
+    )
+}
+
+/// Only the group that computes the inverse of a `children` field moves rows between owners, and it
+/// names every watch that steps through that field last.
+#[test]
+fn a_group_names_the_watches_whose_owners_its_rows_leave() {
+    let reg = moving_registry();
+    let plan = Plan::new(&reg);
+    let (row, moves) = group_at(&plan, &reg, "chain:row", "owner");
+    let left: Vec<(ModelRef, usize)> = plan
+        .reparents(row, moves)
+        .iter()
+        .map(|&k| &plan.watches(row)[k])
+        .map(|w| (w.owner, w.hops.len()))
+        .collect();
+    let (lead, owner) = (handle(&reg, "chain:lead"), handle(&reg, "chain:owner"));
+    assert_eq!(left, [(lead, 2), (owner, 1)]);
+    for (model, field) in [
+        ("chain:row", "twice"),
+        ("chain:owner", "total"),
+        ("chain:lead", "sum"),
+    ] {
+        let (m, g) = group_at(&plan, &reg, model, field);
+        assert_eq!(plan.reparents(m, g), [0_usize; 0], "{model}.{field}");
+    }
+    assert_eq!(plan.reparents(row, 99), [0_usize; 0], "no such group");
+    // Indexed again, each is listed once.
+    let again = plan.clone().with_path(&reg, row, "amount");
+    assert_eq!(again.reparents(row, moves), plan.reparents(row, moves));
+}
+
+/// The inverse of a `children` field is usually written by people, not computed: no write of a group
+/// there moves a row, and a settle pays nothing for it.
+#[test]
+fn no_usual_plan_moves_rows_between_owners() {
+    for (name, reg) in every_registry() {
+        assert!(Plan::new(&reg).reparents.is_empty(), "{name}");
+    }
 }

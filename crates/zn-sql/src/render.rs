@@ -230,14 +230,13 @@ fn select_in(q: &Select, scoped: bool, lock: Lock) -> Result<Statement, RenderEr
     // aliases and the sort keys need not be selected at all.
     order(&mut w, &q.order)?;
     limit_offset(&mut w, q.limit, q.offset, scoped);
-    if lock != Lock::None {
-        w.push(if lock == Lock::SkipAll {
-            " FOR UPDATE OF "
-        } else {
-            " FOR NO KEY UPDATE OF "
+    if let Lock::Wait(row) | Lock::Skip(row) = lock {
+        w.push(match row {
+            RowLock::NoKeyUpdate => " FOR NO KEY UPDATE OF ",
+            RowLock::Update => " FOR UPDATE OF ",
         });
         w.ident(&q.from.alias);
-        if matches!(lock, Lock::Skip | Lock::SkipAll) {
+        if matches!(lock, Lock::Skip(_)) {
             w.push(" SKIP LOCKED");
         }
     }
@@ -807,17 +806,22 @@ fn computed_insert(
     w.finish()
 }
 
-/// A plain `SELECT` that also locks the rows it returns of its `from` table (`FOR NO KEY UPDATE OF
-/// <alias>`) until the transaction ends, for use inside a write transaction: rows another transaction
-/// is changing are waited for and then checked against the filter again (read committed), so a row
-/// returned matches the filter and cannot change before commit. Tables of `Exists` subqueries are not
-/// locked. Key-share locks (a foreign key check of an insert) do not conflict with it. Order the
-/// select (by `id`) so two transactions lock shared rows in the same order.
+/// A plain `SELECT` that also locks the rows it returns of its `from` table in the row lock mode `lock`
+/// (`FOR NO KEY UPDATE OF <alias>` or `FOR UPDATE OF <alias>`) until the transaction ends, for use
+/// inside a write transaction: rows another transaction is changing are waited for and then checked
+/// against the filter again (read committed), so a row returned matches the filter and cannot change
+/// before commit. Key-share locks (a foreign key check of an insert) conflict with
+/// [`RowLock::Update`] only. Order the select (by `id`) so two transactions lock shared rows in the
+/// same order.
+///
+/// Tables of `Exists` subqueries are not locked, and a row waited for is checked again with the rows
+/// of them it was joined to before the wait: one that now points at another related row is left out,
+/// whether or not that one passes. Only a later statement judges it there.
 ///
 /// # Errors
 /// As [`select`].
-pub fn select_for_update(q: &Select) -> Result<Statement, RenderError> {
-    select_in(q, false, Lock::Wait)
+pub fn select_for_update(q: &Select, lock: RowLock) -> Result<Statement, RenderError> {
+    select_in(q, false, Lock::Wait(lock))
 }
 
 /// The target alias of a [`Recompute`]. The new values are computed under the engine's alias inside
@@ -966,10 +970,8 @@ pub use links::{MAX_LINK_PAIRS, insert_links};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lock {
     None,
-    Wait,
-    Skip,
-    /// [`Lock::Skip`] in the mode a `DELETE` needs (`FOR UPDATE`).
-    SkipAll,
+    Wait(RowLock),
+    Skip(RowLock),
 }
 
 /// [`select_for_update`] that never waits: a row another transaction holds locked is left out
@@ -980,7 +982,7 @@ enum Lock {
 /// # Errors
 /// As [`select`].
 pub fn select_for_update_skip_locked(q: &Select) -> Result<Statement, RenderError> {
-    select_in(q, false, Lock::Skip)
+    select_in(q, false, Lock::Skip(RowLock::NoKeyUpdate))
 }
 
 // ── The bind limit of a write run's update (docs/decisions.md 2.3 "Writes in runs") ──
@@ -1018,14 +1020,7 @@ pub fn update_rows_max(q: &Update) -> Result<usize, RenderError> {
 /// # Errors
 /// As [`select`].
 pub fn select_skip_locked(q: &Select, lock: RowLock) -> Result<Statement, RenderError> {
-    select_in(
-        q,
-        false,
-        match lock {
-            RowLock::NoKeyUpdate => Lock::Skip,
-            RowLock::Update => Lock::SkipAll,
-        },
-    )
+    select_in(q, false, Lock::Skip(lock))
 }
 
 // ── An update's old values (docs/decisions.md 3.1, build step 1) ──

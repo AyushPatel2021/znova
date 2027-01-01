@@ -98,6 +98,9 @@ pub struct Plan {
     ranks: Vec<usize>,
     /// Where the ranks of a model's groups start in `ranks`; no entry without groups.
     rank_starts: HashMap<ModelRef, usize, FixedSeed>,
+    /// Per group computing a reference that is the inverse of a `children` field: the watches that
+    /// step through that field last ([`Plan::reparents`]). Nearly always empty.
+    reparents: HashMap<(ModelRef, usize), Vec<usize>, FixedSeed>,
 }
 
 /// The hasher of the plan's maps: std's `SipHash` with its fixed keys (`DefaultHasher::new`), so
@@ -554,7 +557,7 @@ fn root_columns(e: &Expr, root: &Ident, out: &mut Vec<Ident>) {
 impl Plan {
     /// This plan plus a watch of `path` of `owner` for its constraint 0, its watchers indexed again.
     /// Like a build, it merges only into `owner`'s watches at the end of each list.
-    fn with_path(mut self, registry: &Registry, owner: ModelRef, path: &str) -> Self {
+    pub(crate) fn with_path(mut self, registry: &Registry, owner: ModelRef, path: &str) -> Self {
         if let Some(m) = registry.get(owner) {
             self.watch(registry, m, Target::Constraint(0), path);
         }
@@ -660,6 +663,7 @@ impl Plan {
     /// registry order, so two plans of one registry compare equal.
     fn index_watchers(&mut self, registry: &Registry) {
         self.watchers.clear();
+        self.reparents.clear();
         // The group of each computed field of the model at hand (a field is in exactly one group,
         // `grouped`), one map for every model.
         let mut by_field: HashMap<&str, usize, FixedSeed> = HashMap::default();
@@ -686,6 +690,12 @@ impl Plan {
                     .collect();
                 feeders.sort_unstable();
                 feeders.dedup();
+                // The inverse of a `children` step is a trigger, so without a feeder there is none.
+                if !feeders.is_empty()
+                    && let Some(&g) = last_inverse(registry, w).and_then(|f| by_field.get(f))
+                {
+                    self.reparents.entry((at, g)).or_default().push(k);
+                }
                 self.watchers
                     .entry((w.owner, w.target))
                     .or_default()
@@ -874,6 +884,30 @@ fn levels(ends: &[usize], before: &[usize]) -> Vec<usize> {
         }
     }
     level
+}
+
+// ── A computed reference that moves its row to another owner | #999 ──
+
+impl Plan {
+    /// The watches on rows of `model`, by their index in [`Plan::watches`], whose owners hold those rows
+    /// through a `children` field whose inverse group `group` computes: when its write changes that
+    /// reference, the owner the row leaves is no longer found by walking back from it.
+    #[must_use]
+    pub fn reparents(&self, model: ModelRef, group: usize) -> &[usize] {
+        self.reparents
+            .get(&(model, group))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The reference of the rows `watch` watches that names the record they hang from, when its last step is
+/// a `children` field: that field's inverse.
+pub(crate) fn last_inverse<'r>(registry: &'r Registry, watch: &Watch) -> Option<&'r str> {
+    let hop = watch.hops.last()?;
+    match &registry.get(hop.from)?.field(&hop.field)?.kind {
+        FieldKind::Children { inverse, .. } => Some(inverse),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

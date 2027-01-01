@@ -49,7 +49,7 @@ use zn_engine::registry::{Field as RegistryField, Model, ModelRef, Registry};
 use zn_logic::plan::{Group, Plan, Target};
 use zn_logic::{Runtime, load, mixed, values};
 use zn_runtime::{Batch, Call, ColumnSpec, Expect, LogicCode, Output};
-use zn_sql::query::{CmpOp, Col, Cond, Dir, OrderBy, Select, TableRef, Update, Value};
+use zn_sql::query::{CmpOp, Col, Cond, Dir, OrderBy, RowLock, Select, TableRef, Update, Value};
 use zn_sql::{Db, DbError, Ident, Opening};
 
 use crate::apply::Retry;
@@ -252,7 +252,7 @@ async fn page(
     };
     // Locked until the page commits: see the module documentation.
     let found = tx
-        .select_for_update(&q)
+        .select_for_update(&q, RowLock::NoKeyUpdate)
         .await
         .map_err(InstallError::db(format!("reading {}", model.id)))?;
     let mut page = Page {

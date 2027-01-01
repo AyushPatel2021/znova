@@ -193,7 +193,7 @@ fn the_widest_models_term_stays_within_its_bounds() {
         limit: None,
         offset: None,
     };
-    let st = zn_sql::render::select_for_update(&q).unwrap();
+    let st = zn_sql::render::select_for_update(&q, zn_sql::query::RowLock::NoKeyUpdate).unwrap();
     assert_eq!(
         st.params.len(),
         1 + 33,

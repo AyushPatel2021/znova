@@ -16,7 +16,8 @@
 //! docs/decisions.md 7.1 "Held tenants listed across tenants").
 
 use zn_sql::query::{
-    CmpOp, Col, Cond, Delete, Dir, Insert, OrderBy, Select, TableRef, TenantId, Update, Value,
+    CmpOp, Col, Cond, Delete, Dir, Insert, OrderBy, RowLock, Select, TableRef, TenantId, Update,
+    Value,
 };
 use zn_sql::{Db, End, Item, Tx, Wave};
 
@@ -84,7 +85,7 @@ struct Row {
 async fn read(tx: &Tx, n: &HoldNames, lock: bool) -> Result<Option<Row>, InstallError> {
     let q = row_select(n, tx.tenant());
     let read = if lock {
-        tx.select_for_update(&q).await
+        tx.select_for_update(&q, RowLock::NoKeyUpdate).await
     } else {
         tx.select(&q).await
     };

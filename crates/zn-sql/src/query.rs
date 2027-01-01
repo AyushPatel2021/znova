@@ -852,8 +852,9 @@ pub struct InsertLinks {
     pub pairs: Vec<(i64, i64)>,
 }
 
-/// The row lock a locking read takes ([`crate::render::select_skip_locked`]): the weakest mode the
-/// write that follows needs, so the read waits for (or skips) exactly the rows that write would.
+/// The row lock a locking read takes ([`crate::render::select_for_update`],
+/// [`crate::render::select_skip_locked`]): the weakest mode the write that follows needs, so the read
+/// waits for (or skips) exactly the rows that write would.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowLock {
     /// `FOR NO KEY UPDATE`: what an `UPDATE` that changes no key column takes. A concurrent insert's

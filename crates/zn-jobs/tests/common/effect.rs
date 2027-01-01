@@ -13,7 +13,9 @@ use zn_jobs::{
     OutcomeSink, Performing, Recording,
 };
 use zn_sql::admin::Admin;
-use zn_sql::query::{CmpOp, Col, Cond, Dir, OrderBy, Select, TableRef, TenantId, Update, Value};
+use zn_sql::query::{
+    CmpOp, Col, Cond, Dir, OrderBy, RowLock, Select, TableRef, TenantId, Update, Value,
+};
 use zn_sql::{Db, Ident, Tx};
 
 use super::Result;
@@ -283,32 +285,31 @@ impl Units {
     }
 
     async fn claim_units(&self, job: &Job, tx: &Tx) -> std::result::Result<Claimed, Failure> {
-        let rows = tx
-            .select_for_update(&Select {
-                tenant: job.tenant,
-                from: units(),
-                columns: vec![col("id")],
-                filter: Cond::And(vec![
-                    Cond::Cmp {
-                        col: col("job"),
-                        op: CmpOp::Eq,
-                        value: Value::Int(job.id),
-                    },
-                    Cond::Cmp {
-                        col: col("done"),
-                        op: CmpOp::Eq,
-                        value: Value::Bool(false),
-                    },
-                ]),
-                order: vec![OrderBy {
-                    col: col("id"),
-                    dir: Dir::Asc,
-                    nulls_first: false,
-                }],
-                limit: Some(1000),
-                offset: None,
-            })
-            .await?;
+        let open = Select {
+            tenant: job.tenant,
+            from: units(),
+            columns: vec![col("id")],
+            filter: Cond::And(vec![
+                Cond::Cmp {
+                    col: col("job"),
+                    op: CmpOp::Eq,
+                    value: Value::Int(job.id),
+                },
+                Cond::Cmp {
+                    col: col("done"),
+                    op: CmpOp::Eq,
+                    value: Value::Bool(false),
+                },
+            ]),
+            order: vec![OrderBy {
+                col: col("id"),
+                dir: Dir::Asc,
+                nulls_first: false,
+            }],
+            limit: Some(1000),
+            offset: None,
+        };
+        let rows = tx.select_for_update(&open, RowLock::NoKeyUpdate).await?;
         let ids: Vec<i64> = rows
             .iter()
             .filter_map(|r| match r.first() {

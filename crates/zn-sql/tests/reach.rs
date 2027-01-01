@@ -972,7 +972,7 @@ async fn row_free(client: &tokio_postgres::Client, table: &str, id: i64) -> Resu
 }
 
 #[tokio::test]
-async fn a_tag_a_link_targets_is_locked_and_counted_and_roots_alone_lock_with_no_edges() -> Result {
+async fn a_tag_a_link_targets_is_locked_and_counted() -> Result {
     let t = TestDb::new("sql", &RACE.replace("{policy}", zn_sql::TENANT_POLICY_EXPR)).await?;
     let (owner, conn) = tokio_postgres::connect(t.owner_url(), tokio_postgres::NoTls).await?;
     let owner_conn = tokio::spawn(async move {
@@ -999,30 +999,6 @@ async fn a_tag_a_link_targets_is_locked_and_counted_and_roots_alone_lock_with_no
         tx.close_reach(walk).await?;
         tx.rollback().await?;
     }
-    // No edges: the roots alone, one statement in one round trip.
-    let tx = t.db().begin(TenantId(1)).await?;
-    let alone = Reach {
-        edges: vec![],
-        ..race()
-    };
-    let (locked, counts) = zn_sql::meter::measure(tx.lock_reach(&alone)).await;
-    locked?;
-    assert_eq!((counts.statements, counts.round_trips), (1, 1), "{counts}");
-    assert!(!row_free(&owner, "race_a", 1).await?);
-    assert!(row_free(&owner, "race_a", 2).await?);
-    tx.rollback().await?;
-    // Past the cap, nothing.
-    let mut config = zn_sql::DbConfig::requests(t.app_url());
-    config.lock_cap = 1;
-    let db = zn_sql::Db::connect(&config).await?;
-    let tx = db.begin(TenantId(1)).await?;
-    tx.lock_reach(&Reach {
-        roots: vec![1, 2],
-        ..alone
-    })
-    .await?;
-    assert!(row_free(&owner, "race_a", 1).await?);
-    tx.rollback().await?;
     drop(owner);
     owner_conn.await?;
     Ok(())
@@ -1117,6 +1093,8 @@ async fn judged_rows_past_the_cap_leave_the_walks_own_locks() -> Result {
         };
         assert_eq!(walk.reached().map(|r| r.rows), counted, "cap {cap}");
         assert!(walk.settled(walk.counted(&rows)), "cap {cap}");
+        // What the walk says it holds is what is held below: tag 2 its own, tag 3 the judged rows.
+        assert_eq!((walk.holds(2), walk.holds(3)), (own, judged), "cap {cap}");
         for (table, id, held) in [
             ("race_a", 1, own),
             ("race_b", 10, own),

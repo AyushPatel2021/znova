@@ -304,12 +304,9 @@ fn the_lock_takes_the_roots_and_every_tag_with_rows_below_it() -> Result<(), Ren
         edges: vec![],
         ..q()
     };
-    // No edges is no walk: the declare refuses it, the lock takes the roots alone.
-    assert_eq!(
-        declare_reach(&empty, 5),
-        Err(RenderError::Empty("reach edges"))
-    );
-    assert!(lock_reach(&empty, 5).is_ok());
+    for refused in [declare_reach(&empty, 5), lock_reach(&empty, 5)] {
+        assert_eq!(refused, Err(RenderError::Empty("reach edges")));
+    }
     let unknown = Reach {
         edges: vec![edge(5, "a", "x", 6)],
         ..q()
@@ -322,7 +319,7 @@ fn the_lock_takes_the_roots_and_every_tag_with_rows_below_it() -> Result<(), Ren
 }
 
 #[test]
-fn a_lock_takes_the_linked_tags_too_and_the_roots_alone_with_no_edges() -> Result<(), RenderError> {
+fn a_lock_takes_the_linked_tags_too_and_the_roots_alone_above_leaves() -> Result<(), RenderError> {
     // The notes below the lines are a leaf, but a link targets them: locked and counted.
     let linked = Reach {
         locked: vec![2],
@@ -348,9 +345,9 @@ fn a_lock_takes_the_linked_tags_too_and_the_roots_alone_with_no_edges() -> Resul
         ..q()
     };
     assert_eq!(lock_reach(&root_too, 9)?, lock_reach(&q(), 9)?);
-    // No edges: the roots alone, as the flat walk reads them.
+    // Only leaves below the roots: the roots alone, as the flat walk reads them.
     let alone = Reach {
-        edges: vec![],
+        edges: vec![edge(Reach::ROOT, "sales_order_line", "order", 1)],
         ..q()
     };
     assert_eq!(
@@ -362,18 +359,15 @@ fn a_lock_takes_the_linked_tags_too_and_the_roots_alone_with_no_edges() -> Resul
             locked("sales_order", 0, 4),
         )
     );
-    // A locked tag no edge reaches is refused, with edges or without.
-    for edges in [q().edges, vec![]] {
-        let stray = Reach {
-            edges,
-            locked: vec![7],
-            ..q()
-        };
-        assert_eq!(
-            lock_reach(&stray, 4),
-            Err(RenderError::UnknownAlias("locked reach tag 7".to_owned()))
-        );
-    }
+    // A locked tag no edge reaches is refused.
+    let stray = Reach {
+        locked: vec![7],
+        ..q()
+    };
+    assert_eq!(
+        lock_reach(&stray, 4),
+        Err(RenderError::UnknownAlias("locked reach tag 7".to_owned()))
+    );
     Ok(())
 }
 
@@ -412,6 +406,7 @@ fn a_cursor_counts_only_the_tags_its_lock_took() {
         counted: locked_tags(&q()),
     };
     assert_eq!(cursor.reached(), Some(reached));
+    assert_eq!([0, 1, 2].map(|t| cursor.holds(t)), [true, true, false]);
     // Tag 2 is not one the lock took (no edge leaves from it): its rows are not counted.
     let mut want = Tally::of(0, 3);
     want += Tally::of(1, 10);
@@ -428,6 +423,7 @@ fn a_cursor_counts_only_the_tags_its_lock_took() {
         ..cursor
     };
     assert_eq!(unlocked.reached(), None);
+    assert_eq!([0, 1, 2].map(|t| unlocked.holds(t)), [false; 3]);
     assert!(unlocked.settled(read));
     assert!(unlocked.settled(Tally::default()));
 }

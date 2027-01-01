@@ -16,7 +16,7 @@ use super::read::{Kept, Sink, Take, row_spread};
 use super::tx::{Pending, ended};
 use super::{Row, Tx, decode_row, stream_raw};
 use crate::error::{DbError, RenderError};
-use crate::query::{Select, Statement, TenantId};
+use crate::query::{RowLock, Select, Statement, TenantId};
 use crate::render;
 
 /// The cost of one decoded row in the caller's measure.
@@ -162,7 +162,8 @@ impl Tx {
             .await
     }
 
-    /// [`Tx::select_within`] that locks the rows it returns, like [`Tx::select_for_update`].
+    /// [`Tx::select_within`] that locks the rows it returns for an update, like [`Tx::select_for_update`]
+    /// with [`RowLock::NoKeyUpdate`].
     ///
     /// # Errors
     /// As [`Tx::select_within`] and [`Tx::select_for_update`].
@@ -172,8 +173,8 @@ impl Tx {
         budget: &mut ReadBudget,
         cost: Cost<'_>,
     ) -> Result<Option<Vec<Row>>, DbError> {
-        self.rows_within(q.tenant, render::select_for_update(q), budget, cost)
-            .await
+        let locking = render::select_for_update(q, RowLock::NoKeyUpdate);
+        self.rows_within(q.tenant, locking, budget, cost).await
     }
 
     async fn rows_within(

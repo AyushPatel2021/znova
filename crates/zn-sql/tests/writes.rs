@@ -467,7 +467,7 @@ async fn a_locking_read_that_skips_rows_held_elsewhere_never_waits() -> Result {
     assert_eq!(
         firsts(
             holder
-                .select_for_update(&items(5, &["id"], held_only))
+                .select_for_update(&items(5, &["id"], held_only), RowLock::Update)
                 .await?
         )
         .len(),
@@ -529,7 +529,7 @@ async fn rolling_back_to_a_savepoint_gives_back_the_reads_locks_only() -> Result
     // Locked before the savepoint.
     assert_eq!(
         firsts(
-            tx.select_for_update(&items(5, &["id"], only(before)))
+            tx.select_for_update(&items(5, &["id"], only(before)), RowLock::NoKeyUpdate)
                 .await?
         )
         .len(),

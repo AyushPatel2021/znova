@@ -526,11 +526,14 @@ impl<'a> Writer<'a> {
         id: i64,
     ) -> Result<bool, ApiError> {
         self.entering(model, None)?;
+        let allowed = self.guarded(model, scope, id)?;
+        let related = reads_related(&allowed);
         // A record a delete job is deleting is not this delete's (docs/decisions.md 2.2).
-        let rows = Cond::And(vec![self.guarded(model, scope, id)?, free_row(model)?]);
+        let rows = Cond::And(vec![allowed, free_row(model)?]);
         // Its rules are judged on the stored values the ops so far leave.
         self.settle_judged(model, &rows, &[id]).await?;
-        if !self.matches(model, rows.clone(), id).await? {
+        // Held from here on, so what is noted of it below is where it is when it goes (#997).
+        if !self.take(model, rows.clone(), id, related).await? {
             return match self.delete_refusal(model, scope, id).await? {
                 Some(refused) => Err(refused),
                 None => Ok(false),
@@ -566,11 +569,12 @@ impl<'a> Writer<'a> {
             .map_err(|e| changes::db_error(&e, model, true))?;
         self.meter.answer(held, answered(deleted, cascaded));
         if deleted == 0 {
-            // Changed between the check above and the delete (it waited for the other request): the
-            // guard's answer when it is still in scope, like an update, never "not found". Defence in
-            // depth for actions: their batch load (`Loader::locked`) holds the records under `when`, so no
-            // other request can change one before this delete; their race is tested end to end in
-            // tests/actions.rs (`a_deleting_action_whose_record_changed_is_a_conflict_not_missing`).
+            // The record is held since the check above, but a related record its rule reads is not, and
+            // may have changed since: the guard's answer when it is still in scope, like an update, never
+            // "not found". Defence in depth for actions: their batch load (`Loader::locked`) holds the
+            // records under `when`, so no other request can change one before this delete; their race is
+            // tested end to end in tests/actions.rs
+            // (`a_deleting_action_whose_record_changed_is_a_conflict_not_missing`).
             return match self.delete_refusal(model, scope, id).await? {
                 Some(refused) => Err(refused),
                 None => Ok(false),
@@ -2901,6 +2905,65 @@ impl Writer<'_> {
     }
 }
 
+// ── A record locked for its delete before anything of it is noted | docs/decisions.md 2.2, #997 ──
+
+impl Writer<'_> {
+    /// Locks record `id` of `model` `FOR UPDATE`, as its `DELETE` does, when it matches `rows`; `false`
+    /// when none does. It waits for another request that holds the record and then judges the row that
+    /// request left.
+    ///
+    /// `related`: `rows` reads another table ([`reads_related`]). Postgres judges a row it waited for
+    /// against the related rows of before the wait, so a record moved to another owner misses there even
+    /// when its new owner passes. A miss is then read once more, by a new statement that sees what was
+    /// committed meanwhile. The second read follows from the rule alone, so a record the caller cannot
+    /// reach and one that is not there answer after the same statements (rule 19).
+    async fn take(
+        &self,
+        model: &Model,
+        rows: Cond,
+        id: i64,
+        related: bool,
+    ) -> Result<bool, ApiError> {
+        let read = Select {
+            tenant: self.caller.tenant(),
+            from: root(model)?,
+            columns: vec![sys("id")?],
+            filter: Cond::And(vec![rows, id_is(id)?]),
+            order: vec![],
+            limit: Some(1),
+            offset: None,
+        };
+        let reads = if related { 2 } else { 1 };
+        for _ in 0..reads {
+            let found = self.tx.select_for_update(&read, RowLock::Update).await?;
+            if !found.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Whether `cond` reads another table than its record's own in a subquery. A delete job's term does not
+/// count: it names the record by its id, which no change moves.
+fn reads_related(cond: &Cond) -> bool {
+    match cond {
+        Cond::And(parts) | Cond::Or(parts) => parts.iter().any(reads_related),
+        Cond::Not(c) => reads_related(c),
+        Cond::Exists(_) => true,
+        Cond::True
+        | Cond::False
+        | Cond::Cmp { .. }
+        | Cond::Local { .. }
+        | Cond::In { .. }
+        | Cond::IsNull { .. }
+        | Cond::Like { .. }
+        | Cond::Row { .. }
+        | Cond::RowIn { .. }
+        | Cond::Cascade(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -3650,5 +3713,48 @@ mod tests {
         // The chain's four tables and their four link tables.
         assert_eq!(small.len(), 8, "{small:?}");
         assert_eq!(large.len(), 8, "{large:?}");
+    }
+
+    /// A rule that reads another table is the one a moved record can miss after a wait, so only it is
+    /// read twice; the delete job's own term names the record itself.
+    #[test]
+    fn only_a_rule_on_another_table_is_read_again_after_a_miss() {
+        use zn_sql::query::{Col, Cond, Exists, TableRef};
+        let id = |s: &str| zn_sql::Ident::new(s).unwrap_or_else(|e| panic!("{s}: {e}"));
+        let col = |a: &str, c: &str| Col {
+            alias: id(a),
+            column: id(c),
+        };
+        let own = Cond::IsNull {
+            col: col("a", "x"),
+            negated: false,
+        };
+        let job = zn_sql::cascade::free_row(&id("demo_item"), col("a", "id"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let other = Cond::Exists(Box::new(Exists {
+            from: TableRef {
+                table: id("demo_unit"),
+                alias: id("b"),
+            },
+            join: vec![(col("b", "id"), col("a", "owner"))],
+            filter: Cond::True,
+        }));
+        for flat in [
+            Cond::True,
+            Cond::False,
+            own.clone(),
+            job.clone(),
+            Cond::And(vec![own.clone(), Cond::Not(Box::new(job.clone()))]),
+        ] {
+            assert!(!super::reads_related(&flat), "{flat:?}");
+        }
+        for reads in [
+            other.clone(),
+            Cond::Not(Box::new(other.clone())),
+            Cond::Or(vec![own.clone(), other.clone()]),
+            Cond::And(vec![job, Cond::Or(vec![own, other])]),
+        ] {
+            assert!(super::reads_related(&reads), "{reads:?}");
+        }
     }
 }

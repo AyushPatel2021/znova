@@ -449,6 +449,12 @@ impl ReachCursor {
         self.reached.is_none_or(|reached| reached == read)
     }
 
+    /// Whether the lock took the rows under `tag`: none of them past the lock cap.
+    #[must_use]
+    pub fn holds(&self, tag: i64) -> bool {
+        self.reached.is_some() && self.counted.contains(&tag)
+    }
+
     /// The rows of `rows` (a page of this walk) under the tags the lock counted: a walk whose pages
     /// add up to [`ReachCursor::reached`] read the rows its lock froze; one that reads another
     /// tally met a row attached below it, or moved away, while the lock ran, and is walked again.
@@ -467,8 +473,8 @@ impl ReachCursor {
 /// The tags a walk's lock takes and counts: the roots, every tag some edge leaves from (a row
 /// another transaction can attach rows below) and the tags of [`Reach::locked`] (deleted rows a
 /// link can point at). Any other tag (a row deleted with nothing below it and no link to it, an
-/// emptied reference) is left alone: nothing hangs from it that the delete removes, and a row of it
-/// moving away only makes its owners due once more.
+/// emptied reference) is left alone unless the caller names it ([`Tx::declare_reach_judged`]): nothing
+/// hangs from it that the delete removes.
 fn locked_tags(q: &Reach) -> BTreeSet<i64> {
     let mut tags: BTreeSet<i64> = q.edges.iter().map(|e| e.from).collect();
     tags.insert(Reach::ROOT);
@@ -489,9 +495,7 @@ fn locked_tags(q: &Reach) -> BTreeSet<i64> {
 /// KEY SHARE` on the row it hangs from, which `FOR UPDATE` holds off), as does a move of a locked
 /// row. The walk the cursor reads then counts the same rows under those tags unless one changed
 /// while the lock ran ([`ReachCursor::counted`]). Past the cap the gate (`"n" <= cap`, a constant
-/// for the planner) stops the mark and the locked reads before they read a row. With no edges
-/// the walk is the roots alone ([`Tx::lock_reach`]: a delete with nothing below it whose model a
-/// link targets).
+/// for the planner) stops the mark and the locked reads before they read a row.
 ///
 /// ```text
 /// WITH "zn$w" ("tag", "id") AS MATERIALIZED (<the walk over the locked tags>),
@@ -509,8 +513,7 @@ fn locked_tags(q: &Reach) -> BTreeSet<i64> {
 /// ```
 ///
 /// # Errors
-/// As [`declare_reach`], except that no edges is a lock of the roots alone; `ZN-S309` a tag of
-/// [`Reach::locked`] no edge reaches.
+/// As [`declare_reach`]; `ZN-S309` a tag of [`Reach::locked`] no edge reaches.
 pub fn lock_reach(q: &Reach, cap: u32) -> Result<Statement, RenderError> {
     lock(q, &[], false, cap)
 }
@@ -523,11 +526,8 @@ fn lock(
     force_recursive: bool,
     cap: u32,
 ) -> Result<Statement, RenderError> {
-    // The whole walk's checks first, so the lock refuses what the declare refuses; a delete with no
-    // edges locks its roots alone (no walk, no declare).
-    if !q.edges.is_empty() {
-        walk(q, force_recursive)?;
-    }
+    // The whole walk's checks first, so the lock refuses what the declare refuses.
+    walk(q, force_recursive)?;
     if let Some(t) = q
         .locked
         .iter()
@@ -752,26 +752,7 @@ fn finish(a: &mut u32, b: &mut u32, c: &mut u32) {
     *c = c.wrapping_sub(b.rotate_left(24));
 }
 
-// ── the roots locked alone | link rows attached during a delete (#741) ──
-
-impl Tx {
-    /// Runs [`lock_reach`] alone, for a delete with no edges whose model a `ref_many` link targets:
-    /// the roots locked `FOR UPDATE` (within the pool's lock cap), so a link row another transaction
-    /// adds to one of them waits for this transaction rather than being removed by the cascade
-    /// unnoted. One statement and round trip; nothing to compare after it, since the roots are
-    /// given and nothing is walked below them.
-    ///
-    /// # Errors
-    /// As [`Tx::select`]; as [`lock_reach`]; `ZN-S322` an answer that is not one row of three
-    /// numbers.
-    pub async fn lock_reach(&self, q: &Reach) -> Result<(), DbError> {
-        let cap = self.lock_cap();
-        let rows = self.rows(q.tenant, lock(q, &[], false, cap)).await?;
-        reached(&rows, cap).map(drop)
-    }
-}
-
-// ── rows the caller judges | locked beside the walk's own (#1060) ──
+// ── rows the caller judges or notes | locked beside the walk's own (#1060, #997) ──
 
 /// The tags of `judged` the walk's lock does not take already ([`locked_tags`]): leaves of the walk,
 /// since a tag an edge leaves from is always locked.
@@ -787,7 +768,7 @@ fn judged_tags(q: &Reach, judged: &[i64]) -> BTreeSet<i64> {
 /// The rows under the tags `judged` ([`judged_tags`]), one step below the rows the walk's lock takes,
 /// and how many they are, counted up to `cap + 1` like the walk's own and only while `gate` holds (the
 /// walk's own rows fit). They have their own count, so more of them than the cap leaves the walk's own
-/// locks as they are: what they lose is only that a row judged stays as it was judged.
+/// locks as they are, and the caller locks them page by page ([`ReachCursor::holds`]).
 ///
 /// ```text
 /// , "zn$j" ("tag", "id") AS MATERIALIZED (
@@ -834,10 +815,12 @@ fn judged_walk(w: &mut Writer, q: &Reach, judged: &BTreeSet<i64>, gate: &str, ca
 }
 
 impl Tx {
-    /// [`Tx::declare_reach`] for a caller that judges the rows under the tags `judged` before it
-    /// deletes: the lock takes them too, so a row stays as it was judged, when they fit the pool's lock
-    /// cap beside the rows it always takes. Past it those are locked and counted as without `judged`,
-    /// and only the judged rows are left unlocked. The same statements in the same round trip.
+    /// [`Tx::declare_reach`] for a caller that reads the rows under the tags `judged` before it deletes
+    /// (it judges them, or walks back from them to what they feed): the lock takes them too, so a row
+    /// stays as it was read, when they fit the pool's lock cap beside the rows it always takes. Past it
+    /// those are locked and counted as without `judged`, and only the rows of `judged` are left unlocked:
+    /// the caller locks each page's before it reads them ([`ReachCursor::holds`]). The same statements in
+    /// the same round trip.
     ///
     /// # Errors
     /// As [`Tx::declare_reach`]; `ZN-S309` a tag of `judged` no edge reaches.

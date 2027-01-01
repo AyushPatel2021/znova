@@ -18,14 +18,15 @@ use zn_engine::registry::{Model, ModelRef, Registry, Storage};
 use zn_runtime::{Call, Expect, LogicCode, LogicError, Output};
 use zn_sql::query::{
     CascadeTerm, Col, Cond, Failing, FailingCheck, Fit, NotRelied, Reach, ReachEdge, Reliance,
-    Select, TableRef, Update, Value,
+    RowLock, Select, TableRef, Update, Value,
 };
+use zn_sql::render::ReachCursor;
 use zn_sql::{Ident, Tx};
 
 use crate::error::LogicFault;
 use crate::load::{Loader, Locked, Tree, Trusted};
 use crate::mixed;
-use crate::plan::{Group, Hop, Plan, Target, Watch};
+use crate::plan::{Group, Hop, Plan, Target, Watch, last_inverse};
 use crate::runtime::Runtime;
 use crate::values;
 
@@ -247,7 +248,9 @@ impl<'a> Effects<'a> {
             if !applies(watch, change) {
                 continue;
             }
-            let owners = self.walk(watch, ids.iter().copied().collect()).await?;
+            let owners = self
+                .walk(&watch.hops, ids.iter().copied().collect())
+                .await?;
             if owners.is_empty() {
                 continue;
             }
@@ -259,6 +262,10 @@ impl<'a> Effects<'a> {
     /// Notes the rows `ids` of `model` as about to be deleted, with every row the database will
     /// delete with them (`on_delete: cascade`, recursively) and every reference it will empty
     /// (`set_null`). Call it before the delete: walking back needs the rows.
+    ///
+    /// The caller holds the rows `ids` `FOR UPDATE`, locked by an earlier statement: a row another
+    /// transaction was moving is then noted where it is now, not where it was (#997), and a link row
+    /// added to one waits for this transaction.
     ///
     /// One statement reads every row reached, each once ([`zn_sql::query::Reach`]): a row two
     /// paths reach is noted once and a cycle in the data ends. It runs behind a cursor of the
@@ -272,13 +279,17 @@ impl<'a> Effects<'a> {
     /// The declare's round trip first locks the roots, every row something can hang from and every
     /// deleted row a `ref_many` link can point at ([`zn_sql::render::lock_reach`]), up to the
     /// pool's lock cap, so a row or link row another transaction attaches below the delete is
-    /// either in the walk or waits for this transaction (#741); a delete with no edges locks its
-    /// roots alone when a link targets its model. A walk whose tally (count and mark) differs from
-    /// its lock's met a concurrent change while the lock ran, and is walked again (a row noted
-    /// twice is noted once; counted in [`zn_sql::LaneStat::walk_redos`]), at most [`WALK_TRIES`]
+    /// either in the walk or waits for this transaction (#741). A walk whose tally (count and mark)
+    /// differs from its lock's met a concurrent change while the lock ran, and is walked again (a row
+    /// noted twice is noted once; counted in [`zn_sql::LaneStat::walk_redos`]), at most [`WALK_TRIES`]
     /// times. A walk past the cap, the first or a redo grown past it by the rows attached
     /// meanwhile, is locked and checked by no one: read once, as before (the gap handed to deletes
     /// too big for one request).
+    ///
+    /// The lock also takes the rows naming an owner the delete did not reach them by ([`owner_tags`]):
+    /// another transaction can move one to a new owner, which its note must find. They have their own
+    /// count, so they never cost the rows above their lock. Past the cap each page of the walk locks
+    /// its own before it is noted ([`Effects::hold_page`]).
     ///
     /// Answers the rows the settled walk reached past the roots (`ids`): rows the delete takes by
     /// cascade or empties by `set_null`, which the caller charges to its write allowance (#743);
@@ -286,9 +297,8 @@ impl<'a> Effects<'a> {
     /// [`zn_obs::walk`] once.
     ///
     /// A row the walk reaches that `kept` keeps stops the delete ([`Kept`]): each page is judged by
-    /// one statement before it is noted, and the rows judged are locked with the walk when they fit the
-    /// lock cap beside the rows above ([`zn_sql::Tx::declare_reach_judged`]). A walk that reaches no such
-    /// model sends what it sent without `kept`.
+    /// one statement before it is noted, and the rows judged are locked as the owners' rows above are, so
+    /// they stay as they were judged. A walk that reaches no such model sends what it sent without `kept`.
     ///
     /// # Errors
     /// Database errors; [`LogicFault::Kept`] when the delete reaches a row `kept` keeps; `ZN-S333`
@@ -303,32 +313,17 @@ impl<'a> Effects<'a> {
             return Ok(0);
         }
         let (edges, meanings) = reach_edges(self.plan, model)?;
-        let tenant = self.tx.tenant();
+        if edges.is_empty() {
+            self.note(model, ids, &Change::Deleted).await?;
+            return Ok(0);
+        }
         let reach = Reach {
-            tenant,
+            tenant: self.tx.tenant(),
             roots: ids.to_vec(),
             locked: linked_tags(self.plan, &meanings)?,
             edges,
             root: model_of(self.registry, model)?.table.clone(),
         };
-        if reach.edges.is_empty() {
-            // Nothing below the roots; a link row added to one would still go with it unnoted,
-            // so the roots of a model a link targets are locked first (#741). A write set's runs
-            // are cut at the lock cap, so the roots never pass it; past it the lock would take
-            // none of them and say nothing.
-            if self.plan.linked(model) {
-                debug_assert!(
-                    u32::try_from(ids.len()).is_ok_and(|n| n <= self.tx.lock_cap()),
-                    "a delete's roots past the lock cap are locked by no one"
-                );
-                self.tx
-                    .lock_reach(&reach)
-                    .await
-                    .map_err(LogicFault::db("locking a delete"))?;
-            }
-            self.note(model, ids, &Change::Deleted).await?;
-            return Ok(0);
-        }
         let mut walked = Walked::default();
         let out = self
             .walk_reach(model, &reach, (&meanings, kept), &mut walked)
@@ -373,13 +368,13 @@ impl<'a> Effects<'a> {
         Ok(())
     }
 
-    /// The owner rows reached from `ids` by walking `watch`'s hops backwards.
+    /// The owner rows reached from `ids` by walking a watch's `hops` backwards.
     async fn walk(
         &self,
-        watch: &Watch,
+        hops: &[Hop],
         mut ids: BTreeSet<i64>,
     ) -> Result<BTreeSet<i64>, LogicFault> {
-        for hop in watch.hops.iter().rev() {
+        for hop in hops.iter().rev() {
             if ids.is_empty() {
                 break;
             }
@@ -480,7 +475,9 @@ impl<'a> Effects<'a> {
                 dir: zn_sql::query::Dir::Asc,
                 nulls_first: false,
             }];
-            self.tx.select_for_update(&select).await
+            self.tx
+                .select_for_update(&select, RowLock::NoKeyUpdate)
+                .await
         } else {
             self.tx.select(&select).await
         }
@@ -609,14 +606,15 @@ impl<'a> Effects<'a> {
         Ok(broken)
     }
 
-    /// Recomputes `group` for `ids` and writes the values that changed; returns those rows and,
-    /// for a currency column the group writes, what the settle hands [`Refits`] ([`refit_rows`]).
+    /// Recomputes `group` (the model's group `at`) for `ids` and writes the values that changed; returns
+    /// those rows and, for a currency column the group writes, what the settle hands [`Refits`]
+    /// ([`refit_rows`]). Before the write, what the rows leave by it is noted ([`Effects::note_leaving`]).
     /// A fault names whether it came before the page's `UPDATE` or after it ([`PageFault`]). On an
     /// install `mixes` takes the records whose rows mix currencies ([`mixed::found`]).
     async fn recompute(
-        &self,
+        &mut self,
         model: &Model,
-        group: &Group,
+        (at, group): (usize, &Group),
         ids: &[i64],
         refitting: Refitting,
         mixes: &mut Vec<i64>,
@@ -628,6 +626,9 @@ impl<'a> Effects<'a> {
         if rows.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
+        self.note_leaving(model, at, &columns, &rows, &current)
+            .await
+            .map_err(PageFault::Unwritten)?;
         self.write(model, group, columns, rows, &current, refitting)
             .await
             .map_err(PageFault::Written)
@@ -1455,18 +1456,23 @@ impl Effects<'_> {
         walked: &mut Walked,
     ) -> Result<(), LogicFault> {
         let page = self.reach_page.max(1);
-        let judged = judged_tags(meanings, kept)?;
+        let mut read_first = judged_tags(meanings, kept)?;
+        read_first.extend(owner_tags(self.registry, self.plan, &reach.edges, meanings));
+        read_first.sort_unstable();
+        read_first.dedup();
         for attempt in 1..=WALK_TRIES {
             walked.retry();
             let (cursor, mut rows) = self
                 .tx
-                .declare_reach_judged(reach, &judged, page)
+                .declare_reach_judged(reach, &read_first, page)
                 .await
                 .map_err(LogicFault::db("walking a delete"))?;
             let mut read = zn_sql::render::Tally::default();
             loop {
                 walked.page(rows.len());
                 read += cursor.counted(&rows);
+                self.hold_page(&cursor, meanings, &read_first, &rows)
+                    .await?;
                 self.judge(reach, meanings, kept, &rows).await?;
                 self.noted(model, meanings, &rows).await?;
                 if rows.len() < page as usize {
@@ -2282,7 +2288,7 @@ impl<'a> Effects<'a> {
         };
         let mut mixes = Vec::new();
         let fault = match self
-            .recompute(model, group, live, refitting, &mut mixes)
+            .recompute(model, (at, group), live, refitting, &mut mixes)
             .await
         {
             Ok(done) => {
@@ -2309,7 +2315,7 @@ impl<'a> Effects<'a> {
         }
         let rest = mixed::without(live, &mixes);
         let done = self
-            .recompute(model, group, &rest, refitting, &mut mixes)
+            .recompute(model, (at, group), &rest, refitting, &mut mixes)
             .await?;
         if let Some(install) = &mut self.mixed {
             install.kept.computed(model, group, &rest);
@@ -2354,6 +2360,193 @@ impl mixed::Install<'_> {
         }
         true
     }
+}
+
+// ── Rows that name an owner, held before they are noted | docs/decisions.md 2.2, #997 ──
+
+/// The tags of a delete's walk whose rows name an owner the delete did not reach them by: a watch the
+/// delete sets off steps last through a `children` field, so the row's own reference names the owner, and
+/// that reference is not the one edge leading to the tag. Another transaction can move such a row to a new
+/// owner while the delete goes on, and the new owner has counted it. The others need no lock for their
+/// notes: a row that leaves the reference it was reached by leaves the delete too, and an owner that
+/// reaches the row by a reference of its own is not changed by what the row holds.
+fn owner_tags(
+    registry: &Registry,
+    plan: &Plan,
+    edges: &[ReachEdge],
+    meanings: &[Meaning],
+) -> Vec<i64> {
+    // The column each tag is reached by; none when several edges lead to it: a row may leave one of
+    // them and still be reached by another.
+    let mut reached_by: BTreeMap<i64, Option<&Ident>> = BTreeMap::new();
+    for e in edges {
+        reached_by
+            .entry(e.tag)
+            .and_modify(|column| *column = None)
+            .or_insert(Some(&e.column));
+    }
+    reached_by
+        .into_iter()
+        .filter(|(tag, by)| {
+            usize::try_from(*tag)
+                .ok()
+                .and_then(|i| meanings.get(i))
+                .is_some_and(|meaning| {
+                    let (model, change) = meaning.change();
+                    plan.watches(model)
+                        .iter()
+                        .filter(|w| applies(w, &change))
+                        .filter_map(|w| owner_column(registry, w))
+                        .any(|column| *by != Some(column))
+                })
+        })
+        .map(|(tag, _)| tag)
+        .collect()
+}
+
+/// The column of the rows `watch` watches that names the record they hang from, when its last step is a
+/// `children` field ([`last_inverse`]).
+fn owner_column<'r>(registry: &'r Registry, watch: &Watch) -> Option<&'r Ident> {
+    let inverse = last_inverse(registry, watch)?;
+    registry
+        .get(watch.hops.last()?.to)?
+        .field(inverse)?
+        .column()
+}
+
+impl Effects<'_> {
+    /// Locks the rows of one page of a delete's walk under `tags` that the walk's own lock did not take
+    /// (past the lock cap), `FOR UPDATE` in id order: one statement per model of the page with such rows,
+    /// none when the lock took them all. The statements after it then read each row as it stays until the
+    /// delete. Its round trip is its own: past the cap a page holds thousands of rows, and locking them
+    /// takes far longer.
+    async fn hold_page(
+        &self,
+        cursor: &ReachCursor,
+        meanings: &[Meaning],
+        tags: &[i64],
+        rows: &[(i64, i64)],
+    ) -> Result<(), LogicFault> {
+        for (m, ids) in left_by_lock(meanings, tags, |tag| cursor.holds(tag), rows) {
+            let model = model_of(self.registry, m)?;
+            let id = ident("id")?;
+            self.tx
+                .select_for_update(
+                    &Select {
+                        tenant: self.tx.tenant(),
+                        from: TableRef {
+                            table: model.table.clone(),
+                            alias: ident(ROOT_ALIAS)?,
+                        },
+                        columns: vec![col(&id)?],
+                        filter: Cond::In {
+                            col: col(&id)?,
+                            values: ints(&ids),
+                            negated: false,
+                        },
+                        order: vec![zn_sql::query::OrderBy {
+                            col: col(&id)?,
+                            dir: zn_sql::query::Dir::Asc,
+                            nulls_first: false,
+                        }],
+                        limit: None,
+                        offset: None,
+                    },
+                    RowLock::Update,
+                )
+                .await
+                .map_err(LogicFault::db("locking what a delete reaches"))?;
+        }
+        Ok(())
+    }
+}
+
+/// The rows of one walk page under `tags` whose tag the walk's lock does not hold, by model, each once.
+fn left_by_lock(
+    meanings: &[Meaning],
+    tags: &[i64],
+    holds: impl Fn(i64) -> bool,
+    rows: &[(i64, i64)],
+) -> BTreeMap<ModelRef, BTreeSet<i64>> {
+    let left: BTreeMap<i64, ModelRef> = tags
+        .iter()
+        .filter(|tag| !holds(**tag))
+        .filter_map(|tag| {
+            let meaning = meanings.get(usize::try_from(*tag).ok()?)?;
+            Some((*tag, meaning.model()))
+        })
+        .collect();
+    let mut out: BTreeMap<ModelRef, BTreeSet<i64>> = BTreeMap::new();
+    if left.is_empty() {
+        return out;
+    }
+    for (tag, id) in rows {
+        if let Some(model) = left.get(tag) {
+            out.entry(*model).or_default().insert(*id);
+        }
+    }
+    out
+}
+
+// ── A computed reference that moves its row to another owner | docs/decisions.md 2.2, #999 ──
+
+impl Effects<'_> {
+    /// Makes due the owners that rows of `model` leave when group `at` writes `rows` (new values in
+    /// `columns` order) over the stored values `current`: called before the write, since a walk back from
+    /// the rows after it finds only the owner they moved to. The row's stored reference, just read, names
+    /// the record it leaves, so the walk starts there: no statement when that record is the owner, one per
+    /// step above it otherwise, and none at all for a group that computes no such reference or a page in
+    /// which no row leaves one ([`Plan::reparents`]).
+    async fn note_leaving(
+        &mut self,
+        model: &Model,
+        at: usize,
+        columns: &[Ident],
+        rows: &[(i64, Vec<Option<Value>>)],
+        current: &HashMap<i64, Vec<Option<Value>>>,
+    ) -> Result<(), LogicFault> {
+        let plan = self.plan;
+        let m = model.handle();
+        for &k in plan.reparents(m, at) {
+            let Some(watch) = plan.watches(m).get(k) else {
+                continue;
+            };
+            let (Some((_, above)), Some(column)) =
+                (watch.hops.split_last(), owner_column(self.registry, watch))
+            else {
+                continue;
+            };
+            let owners = self
+                .walk(above, left_by(columns, column, rows, current))
+                .await?;
+            if !owners.is_empty() {
+                self.dues.add(watch.target, watch.owner, owners);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The records the reference `column` of `rows` names in the stored values `current` and no longer does
+/// in the new ones, both in `columns` order.
+fn left_by(
+    columns: &[Ident],
+    column: &Ident,
+    rows: &[(i64, Vec<Option<Value>>)],
+    current: &HashMap<i64, Vec<Option<Value>>>,
+) -> BTreeSet<i64> {
+    let Some(i) = columns.iter().position(|c| c == column) else {
+        return BTreeSet::new();
+    };
+    rows.iter()
+        .filter_map(|(id, next)| {
+            let Some(Some(Value::Int(left))) = current.get(id).and_then(|now| now.get(i)) else {
+                return None;
+            };
+            let stays = matches!(next.get(i), Some(Some(Value::Int(to))) if to == left);
+            (!stays).then_some(*left)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2556,9 +2749,18 @@ mod tests {
 
     /// [`walk_registry`] with the fields `more` on `mark`.
     fn walk_with(more: Vec<Json>) -> Registry {
-        let mut mark = vec![to("line", "line", "set_null")];
-        mark.extend(more);
-        let model = |i: usize, name: &str, fields: Vec<Json>| {
+        let on_mark: Vec<(&str, Json)> = more.into_iter().map(|f| ("mark", f)).collect();
+        walk_plus(&on_mark)
+    }
+
+    /// [`walk_registry`] with the fields `more`, each on the model it names.
+    fn walk_plus(more: &[(&str, Json)]) -> Registry {
+        let model = |i: usize, name: &str, mut fields: Vec<Json>| {
+            fields.extend(
+                more.iter()
+                    .filter(|(m, _)| *m == name)
+                    .map(|(_, f)| f.clone()),
+            );
             let mut all = vec![json!({"name": "title", "label": "Title", "help": "A title",
                                       "type": {"kind": "text"}, "pii": false})];
             all.extend(fields);
@@ -2576,7 +2778,7 @@ mod tests {
             model(2, "line", vec![to("head", "head", "cascade")]),
             model(3, "part", vec![to("head", "head", "cascade"), to("line", "line", "cascade"),
                                   to("parent", "part", "cascade")]),
-            model(4, "mark", mark),
+            model(4, "mark", vec![to("line", "line", "set_null")]),
             model(5, "hold", vec![to("head", "head", "restrict")]),
             model(6, "tag", vec![json!({"name": "heads", "label": "Heads", "help": "Links",
                                         "type": {"kind": "ref_many", "target": "walk:head"}}),
@@ -3398,5 +3600,116 @@ mod tests {
             own: &own,
         };
         assert_eq!(judged(&[1], &meanings, &kept, &rows), BTreeMap::new());
+    }
+
+    /// A `children` field of the module `walk`: the rows of `target` whose `inverse` names the record.
+    fn from(name: &str, target: &str, inverse: &str) -> Json {
+        json!({"name": name, "label": name, "help": "The rows naming it",
+               "type": {"kind": "children", "target": format!("walk:{target}"), "inverse": inverse}})
+    }
+
+    /// The lock is asked for the rows naming an owner they were not reached by, and for no others: what a
+    /// plain order and its lines cost stays as it was.
+    #[test]
+    fn a_walk_locks_the_rows_that_name_another_owner() -> Result<(), LogicFault> {
+        let reg = walk_plus(&[
+            ("head", from("lines", "line", "head")),
+            ("head", from("parts", "part", "head")),
+            ("line", from("marks", "mark", "line")),
+            ("line", to("lot", "other", "set_null")),
+            ("other", from("lines", "line", "lot")),
+            ("mark", to("lot", "other", "set_null")),
+            ("other", from("marks", "mark", "lot")),
+        ]);
+        let of = |name: &str| walk_model(&reg, name);
+        let emptied = || Meaning::Emptied(of("mark"), "line".to_owned());
+        for (owner, path, taken) in [
+            // Reached by the reference that names the owner: a row that leaves it is not deleted.
+            ("head", "lines.title", vec![]),
+            ("head", "lines.marks.title", vec![]),
+            ("head", "lines.marks.line", vec![]),
+            // By that reference or another one: it may leave the first and still go.
+            ("head", "parts.title", vec![Meaning::Deleted(of("part"))]),
+            // Reached by one reference, naming its owner in another.
+            ("other", "lines.title", vec![Meaning::Deleted(of("line"))]),
+            ("other", "marks.line", vec![emptied()]),
+            // Emptying the reference changes nothing that owner reads.
+            ("other", "marks.title", vec![]),
+            // The owner names the row, or is the row: a move of the row changes neither.
+            ("mark", "line.title", vec![]),
+            ("line", "title", vec![]),
+        ] {
+            let plan = Plan::new(&reg).with_path(&reg, of(owner), path);
+            let (edges, meanings) = reach_edges(&plan, of("head"))?;
+            let tags = owner_tags(&reg, &plan, &edges, &meanings);
+            let named: Vec<&Meaning> = tags
+                .iter()
+                .filter_map(|t| meanings.get(usize::try_from(*t).ok()?))
+                .collect();
+            assert_eq!(named, taken.iter().collect::<Vec<_>>(), "{owner}: {path}");
+        }
+        Ok(())
+    }
+
+    /// Only the rows of the tags asked for that the walk's lock left out are locked with a page, a row
+    /// two tags name once.
+    #[test]
+    fn a_page_locks_only_the_rows_the_walks_lock_left() {
+        let reg = walk_registry();
+        let at = |name: &str| walk_model(&reg, name);
+        let meanings = [
+            Meaning::Deleted(at("head")),
+            Meaning::Deleted(at("line")),
+            Meaning::Emptied(at("mark"), "line".to_owned()),
+            Meaning::Emptied(at("mark"), "second".to_owned()),
+        ];
+        let rows = [(0, 1), (1, 10), (2, 20), (3, 20), (3, 21), (1, 11)];
+        let marks = || (at("mark"), BTreeSet::from([20, 21]));
+        let left = |tags: &[i64], held: &[i64]| {
+            left_by_lock(&meanings, tags, |t| held.contains(&t), &rows)
+        };
+        assert_eq!(left(&[1, 2, 3], &[0, 1]), BTreeMap::from([marks()]));
+        assert_eq!(
+            left(&[1, 2, 3], &[]),
+            BTreeMap::from([(at("line"), BTreeSet::from([10, 11])), marks()]),
+            "past the cap nothing is held"
+        );
+        assert_eq!(left(&[1, 2, 3], &[0, 1, 2, 3]), BTreeMap::new());
+        assert_eq!(left(&[], &[]), BTreeMap::new());
+        assert_eq!(left(&[9], &[]), BTreeMap::new(), "a tag that means nothing");
+    }
+
+    /// A row leaves the record its stored reference names when the new value names another or none.
+    #[test]
+    fn a_row_leaves_the_record_its_new_reference_no_longer_names() {
+        let [terms, party] =
+            ["terms", "party"].map(|c| ident(c).unwrap_or_else(|e| panic!("{c}: {e:?}")));
+        let columns = [terms, party.clone()];
+        let row = |to: Option<i64>| vec![Some(Value::Text("t".into())), to.map(Value::Int)];
+        let current = HashMap::from([
+            (1, row(Some(5))),
+            (2, row(Some(6))),
+            (3, row(Some(7))),
+            (4, row(None)),
+            (5, row(Some(6))),
+        ]);
+        // Row 1 moves, 2 and 5 leave one record, 3 stays, 4 had none, 6 was not read.
+        let rows = [
+            (1, row(Some(8))),
+            (2, row(None)),
+            (3, row(Some(7))),
+            (4, row(Some(9))),
+            (5, row(Some(8))),
+            (6, row(Some(9))),
+        ];
+        assert_eq!(
+            left_by(&columns, &party, &rows, &current),
+            BTreeSet::from([5, 6])
+        );
+        // A group that does not write the reference.
+        assert_eq!(
+            left_by(&columns[..1], &party, &rows, &current),
+            BTreeSet::new()
+        );
     }
 }

@@ -14,7 +14,8 @@ use crate::audit::Kind;
 use crate::error::{DbError, RenderError};
 use crate::meter;
 use crate::query::{
-    Aggregate, Delete, DeleteLinks, Guard, Insert, Read, Select, Statement, TenantId, Update, Value,
+    Aggregate, Delete, DeleteLinks, Guard, Insert, Read, RowLock, Select, Statement, TenantId,
+    Update, Value,
 };
 use crate::render;
 
@@ -459,7 +460,7 @@ impl Tx {
         decoder.finish(cut, memory)
     }
 
-    /// A [`Select`] that locks the rows it returns until the transaction ends
+    /// A [`Select`] that locks the rows it returns in the mode `lock` until the transaction ends
     /// ([`render::select_for_update`]): a row another transaction is changing is waited for, then
     /// returned only if it still matches the filter.
     ///
@@ -467,8 +468,9 @@ impl Tx {
     /// As [`Tx::select`]. It waits for a locked row as an `UPDATE` of it would, at most the writer
     /// lane's `lock_timeout` (or the transaction's [`super::Opening`] bound; `docs/decisions.md`
     /// section 8, "Limits per lane"), then fails with SQLSTATE `55P03`.
-    pub async fn select_for_update(&self, q: &Select) -> Result<Vec<Row>, DbError> {
-        self.rows(q.tenant, render::select_for_update(q)).await
+    pub async fn select_for_update(&self, q: &Select, lock: RowLock) -> Result<Vec<Row>, DbError> {
+        self.rows(q.tenant, render::select_for_update(q, lock))
+            .await
     }
 
     /// A [`Select`] that locks the rows it returns until the transaction ends and never waits

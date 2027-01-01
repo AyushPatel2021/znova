@@ -399,7 +399,7 @@ fn a_row_attached_while_the_walk_locks_is_noted_and_its_order_recomputed() -> Re
         // Nothing hangs below a line, but a link (`picks`) targets lines, so the lock takes and
         // counts them too: it counted the walk before the commit, the walk after it reads one line
         // more, and the delete walks again, as below. (A true leaf needs one walk: zn-sql's
-        // `a_tag_a_link_targets_is_locked_and_counted_and_roots_alone_lock_with_no_edges`.)
+        // `a_tag_a_link_targets_is_locked_and_counted`.)
         let line = delete_while_attaching(
             "INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, \
              amount, lot) VALUES ({a}, 1, 'E', 1, 7, 7, 1)",
