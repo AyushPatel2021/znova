@@ -1370,3 +1370,219 @@ async fn shipped_load_settle_pages() -> Result {
     );
     Ok(())
 }
+
+// ── What reads the date a numbering fills | docs/decisions.md 7.17 part 2, #1010 ──
+
+const DUE: &str = r#"export function dueOn(batch) {
+  const day = batch.cols["booked_on"], has = batch.valid["booked_on"], n = batch.length;
+  const due_on = new Int32Array(n), valid = new Uint8Array(Math.ceil(n / 8));
+  for (let i = 0; i < n; i += 1) {
+    if (has !== undefined && ((has[i >> 3] >> (i & 7)) & 1) === 0) continue;
+    due_on[i] = day[i] + 30;
+    valid[i >> 3] |= 1 << (i & 7);
+  }
+  return { cols: { due_on }, valid: { due_on: valid } };
+}
+export function bookedLate(batch) {
+  const day = batch.cols["booked_on"], has = batch.valid["booked_on"], early = [];
+  for (let row = 0; row < batch.length; row += 1) {
+    if (has !== undefined && ((has[row >> 3] >> (row & 7)) & 1) === 0) continue;
+    if (day[row] < 18262) early.push({ row, field: "booked_on", message: "Booked before 2020" });
+  }
+  return early;
+}
+export function bookedKnown(batch) {
+  const has = batch.valid["booked_on"], open = [];
+  for (let row = 0; row < batch.length; row += 1) {
+    if (has === undefined || ((has[row >> 3] >> (row & 7)) & 1) === 1) continue;
+    open.push({ row, field: "booked_on", message: "Booked on no day" });
+  }
+  return open;
+}
+"#;
+
+/// [`ledger`] numbered once an entry is posted, with `due_on`, a stored date 30 days after
+/// `booked_on`, and the constraint `booked_late` (booked from 2020 on, or not yet); shipping
+/// `entries`.
+fn due_ledger_path(path: &common::ModulePath, entries: &Json) -> Result<Vec<Module>> {
+    checked_ledger_path(path, entries, "bookedLate")
+}
+
+/// [`due_ledger_path`] with the function `check` as its constraint on `booked_on`.
+fn checked_ledger_path(
+    path: &common::ModulePath,
+    entries: &Json,
+    check: &str,
+) -> Result<Vec<Module>> {
+    let mut module = ledger();
+    let fields = module["models"][0]["fields"]
+        .as_array_mut()
+        .ok_or("no fields")?;
+    fields[1]["sequence"]["assign"] = json!({"when": {"state": ["posted"]}});
+    fields.push(
+        json!({"name": "state", "stable_id": 4, "label": "State", "help": "Where it is",
+                       "type": {"kind": "enum", "values": [
+                           {"key": "open", "label": "Open"}, {"key": "posted", "label": "Posted"}]},
+                       "required": true}),
+    );
+    fields.push(
+        json!({"name": "due_on", "stable_id": 5, "label": "Due on", "help": "30 days later",
+                       "type": {"kind": "date"}, "readonly": true, "pii": false,
+                       "compute": {"function": "dueOn", "depends": ["booked_on"], "store": true}}),
+    );
+    module["models"][0]["constraints"] = json!([
+        {"kind": "logic", "name": "booked_late", "function": check,
+         "depends": ["booked_on"], "message": "Booked before 2020"}]);
+    module["logic"] = json!({"file": "dist/logic.js",
+                             "sha256": zn_install::bundle::sha256_hex(DUE.as_bytes()),
+                             "exports": [check, "dueOn"],
+                             "files": [{"path": "logic/entry.ts", "line": 1}]});
+    let dir = path.write(&module, Some(DUE), Some(&empty_lock()))?;
+    std::fs::create_dir_all(dir.join("data"))?;
+    let body = json!({"format": 1, "model": "ledger:entry", "records": entries});
+    std::fs::write(dir.join("data/entry.json"), body.to_string())?;
+    path.load()
+}
+
+#[tokio::test]
+async fn a_shipped_record_whose_date_is_filled_computes_from_it() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let entry =
+        |key: &str, state: &str| json!({"key": key, "values": {"name": key, "state": state}});
+    // `a` is created posted, without a date; `b` still open.
+    let modules = due_ledger_path(&path, &json!([entry("a", "posted"), entry("b", "open")]))?;
+    let outcome = executor.run(&modules, &[T1], &Options::default()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    let entries = table(&outcome, "ledger:entry")?;
+    let read = || async {
+        let found = rows(t.db(), T1, &entries, &["number", "booked_on", "due_on"]).await?;
+        Ok::<_, Box<dyn std::error::Error>>(found)
+    };
+    let due = |row: &[Option<Value>]| match row {
+        [
+            Some(Value::Text(_)),
+            Some(Value::Date(booked)),
+            Some(Value::Date(due)),
+        ] => {
+            let day = |d: &str| zn_logic::calendar::parse_date(d);
+            day(booked).is_some() && day(due) == day(booked).map(|d| d + 30)
+        }
+        _ => false,
+    };
+    let found = read().await?;
+    assert!(due(&found[0]), "created: {found:?}");
+    assert_eq!(found[1], [None, None, None]);
+    // The next release posts `b`: its date is filled by the update, and its due date follows.
+    let modules = due_ledger_path(&path, &json!([entry("a", "posted"), entry("b", "posted")]))?;
+    let outcome = executor.run(&modules, &[T1], &Options::default()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    let found = read().await?;
+    assert!(due(&found[0]) && due(&found[1]), "updated: {found:?}");
+    // The filled date is the tenant's, never recorded as shipped (stable id 3).
+    let tx = t.db().begin(T1).await?;
+    let loaded = zn_install::shipped::store::read(&tx).await?;
+    tx.rollback().await?;
+    let shipped: Vec<_> = loaded.iter().filter(|r| r.module == "ledger").collect();
+    assert_eq!(shipped.len(), 2);
+    for r in shipped {
+        assert_eq!(
+            r.shipped.keys().collect::<Vec<_>>(),
+            ["1", "4"],
+            "{}",
+            r.key
+        );
+    }
+    Ok(())
+}
+
+/// A release that posts an entry the tenant dated fills nothing, so a constraint on the date does not
+/// judge the tenant's: the entry is numbered in that date's year and the tenant is not held.
+#[tokio::test]
+async fn a_release_judges_no_date_the_tenant_gave() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let entry = |state: &str| json!([{"key": "a", "values": {"name": "a", "state": state}}]);
+    let modules = due_ledger_path(&path, &entry("open"))?;
+    let outcome = executor.run(&modules, &[T1], &Options::default()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    let entries = table(&outcome, "ledger:entry")?;
+    let id = record_id(t.db(), &outcome.registry, T1, "ledger:entry", "a")
+        .await?
+        .ok_or("no a")?;
+    let day = Some(Value::Date("2019-03-01".to_owned()));
+    tenant_writes(t.db(), &entries, id, &[("booked_on", day.clone())]).await?;
+    let modules = due_ledger_path(&path, &entry("posted"))?;
+    let outcome = executor.run(&modules, &[T1], &Options::default()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    assert_eq!(
+        rows(t.db(), T1, &entries, &["number", "booked_on"]).await?,
+        [vec![Some(txt("E2019-001")), day]]
+    );
+    Ok(())
+}
+
+/// Writes `values` to the columns of entry `id`, as the tenant's own change.
+async fn tenant_writes(
+    db: &Db,
+    entries: &str,
+    id: i64,
+    values: &[(&str, Option<Value>)],
+) -> Result {
+    let columns = values.iter().map(|(c, _)| Ident::new(c));
+    let columns = columns.collect::<std::result::Result<Vec<_>, _>>()?;
+    let tx = db.begin(T1).await?;
+    tx.update(&Update {
+        tenant: T1,
+        from: TableRef {
+            table: Ident::new(entries)?,
+            alias: Ident::new("t")?,
+        },
+        columns,
+        computed: Vec::new(),
+        rows: vec![(id, values.iter().map(|(_, v)| v.clone()).collect())],
+        filter: zn_sql::query::Cond::True,
+        old: Vec::new(),
+        money: Vec::new(),
+    })
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A release that posts an entry holding a number outside the format and no date numbers nothing and
+/// fills nothing, so a constraint that refuses an empty date does not judge it and the tenant is not
+/// held.
+#[tokio::test]
+async fn a_release_judges_no_empty_date_beside_a_number() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let release = |state: &str| {
+        let values = json!({"name": "a", "state": state, "booked_on": "2026-03-01"});
+        checked_ledger_path(
+            &path,
+            &json!([{"key": "a", "values": values}]),
+            "bookedKnown",
+        )
+    };
+    let outcome = executor
+        .run(&release("open")?, &[T1], &Options::default())
+        .await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    let entries = table(&outcome, "ledger:entry")?;
+    let id = record_id(t.db(), &outcome.registry, T1, "ledger:entry", "a")
+        .await?
+        .ok_or("no a")?;
+    let number = Some(txt("LEGACY-7"));
+    let left = [("number", number.clone()), ("booked_on", None)];
+    tenant_writes(t.db(), &entries, id, &left).await?;
+    let outcome = executor
+        .run(&release("posted")?, &[T1], &Options::default())
+        .await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    assert_eq!(
+        rows(t.db(), T1, &entries, &["state", "number", "booked_on"]).await?,
+        [vec![Some(txt("posted")), number, None]]
+    );
+    Ok(())
+}

@@ -480,10 +480,12 @@ pub async fn update(
     };
     let mut w = Writer::new(&state, &tx, &caller, &meter);
     w.attach(u.attaching);
-    let fires = callers::on_update(model, &u.changes);
+    let mut fires = callers::on_update(model, &u.changes);
     let done = async {
-        w.update(model, &u.scope, id, Some(u.version), u.changes)
+        let filled = w
+            .update(model, &u.scope, id, Some(u.version), u.changes)
             .await?;
+        callers::on_filled(model, &mut fires, &filled);
         w.settle(Some((model.handle(), id))).await?;
         let written = Written {
             model,
