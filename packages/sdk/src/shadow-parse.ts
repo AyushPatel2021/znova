@@ -1,6 +1,7 @@
 // The parsing half of the ZN-M092 check (`shadow.ts`): a child process of the build, started once per
 // build, so the build can bound it (time, output) and stop it with the TypeScript compiler it starts.
-// Reads `{"files": [[name, text], ...]}` on stdin and writes `{"found": [[name, shadow or null], ...],
+// Reads `{"files": [[name, text], ...]}`, one line on stdin (`shadow-request.ts`, which also ends this process and the
+// compiler when the build goes), and writes `{"found": [[name, shadow or null], ...],
 // "hints": [[name, arithmetic hints], ...], "more": n, "positions": {"paths": [[parent, segment], ...], "files":
 // [[name, [[path, line, column], ...]], ...]}}` on stdout (`positions.ts` `CompactPositions`, #921), then
 // exits. A build of many module folders sends `{"groups": [[[name, text], ...], ...]}`, one group per folder, and
@@ -97,6 +98,7 @@ import { type Facts, factsOf, findImpureComputes, isAssigned, note, type ParsedF
 import { COMPILER_STALLED, fileDeadlineMs, MAX_SHADOW_DEPTH, SHADOW_CLOSE_MS, type Shadow, STAGE_MARK, timerMs, treesDeadlineMs, utf8Length } from "./shadow.ts";
 import { CHECK_REQUEST_MS } from "./settings.ts";
 import { sourcesOnly, SYNTAX_OPTIONS } from "./shadow-host.ts";
+import { readRequest } from "./shadow-request.ts";
 
 /** The SDK functions a recorded lambda may call by name; the recorder always takes them as the SDK's own. */
 const BUILDERS: ReadonlySet<string> = new Set(["today", "always", "never"]);
@@ -482,11 +484,8 @@ process.on("unhandledRejection", (error) => {
 // ── Entry ──
 
 mark("loaded");
-process.stdin.setEncoding("utf8");
-let input = "";
-for await (const chunk of process.stdin) input += chunk;
 type Files = readonly (readonly [string, string])[];
-const request = JSON.parse(input) as { readonly files?: Files; readonly groups?: readonly Files[]; readonly requestMs?: unknown; readonly sizeMs?: unknown; readonly mbMs?: unknown; readonly compiler?: unknown };
+const request = JSON.parse(await readRequest()) as { readonly files?: Files; readonly groups?: readonly Files[]; readonly requestMs?: unknown; readonly sizeMs?: unknown; readonly mbMs?: unknown; readonly compiler?: unknown };
 // The parent sends its setting; run alone (a test), the parser uses the default. `compiler` is a test seam
 // of the parent (`shadow.ts` `AskBounds`): another program in place of the TypeScript compiler.
 const requestMs = typeof request.requestMs === "number" && Number.isSafeInteger(request.requestMs) && request.requestMs > 0 ? request.requestMs : CHECK_REQUEST_MS.fallback;

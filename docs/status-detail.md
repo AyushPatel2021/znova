@@ -1950,7 +1950,7 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    1,000 related rows per related field (`RELATED_CAP`), so the answer needs a size limit and paging
    of related lists (both contract changes). Part 2, writes and actions
    (pipelined transactions, checks as SQL), follows the authoring contract.
-   C5a answer budget, static part (merged, #45, 67c0d5c; branch `feat/answer-budget`; decisions 3 "Answer budget"):
+   C5a answer budget, static part (merged, #45, 67c0d5c; branch `feat/answer-budget`; decisions 3 "No data caps"):
    zn-sql `Read::cells`, `MAX_ANSWER_CELLS` (250,000) and `ZN-S332` checked first in
    `Db::read`/`Tx::read`; zn-server default selection without `ref_many` on `search`/`read`,
    `related_limit` (1-1,000, default 50 on many, 1,000 on one), `422 ZN-H450` with a `limit` and a
