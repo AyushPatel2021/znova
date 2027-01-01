@@ -8,6 +8,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./decimal": "./src/decimal.ts",
+    "./date": "./src/date.ts",
     "./testing": "./src/testing.ts",
     "./api": "./src/api.ts",
     "./manifest.schema.json": "./schema/manifest.schema.json",

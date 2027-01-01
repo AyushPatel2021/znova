@@ -315,7 +315,7 @@ const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "
 const RAISED_VERSIONS: Readonly<Record<string, readonly [string, string]>> = {
   "examples-sales.json": ["0.2.0", "0.2.8"],
   "examples-sales_invoicing.json": ["0.1.0", "0.1.1"],
-  "modules-base.json": ["0.5.0", "0.6.6"],
+  "modules-base.json": ["0.5.0", "0.6.7"],
   "examples-contacts.json": ["0.1.0", "0.1.1"],
   "examples-base.json": ["0.2.0", "0.3.0"],
 };

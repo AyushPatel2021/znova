@@ -1265,11 +1265,13 @@ def blank_rust(code: str) -> str:
 
 # The shared vectors, each exactly what its generator writes: spec/vectors/formula.json (docs/decisions.md 4 "Module
 # authoring") from tools/formula_vectors.py, spec/vectors/generate.json (decisions 7.26 part 5) from
-# tools/generate_vectors.py. Both files of a pair are read from the index and the generator runs isolated on stdin,
-# so what is committed is what is checked.
+# tools/generate_vectors.py, spec/vectors/date.json (decisions 2.1 "Dates and instants are plain numbers") from
+# tools/date_vectors.py. Both files of a pair are read from the index and the generator runs isolated on stdin, so what
+# is committed is what is checked.
 VECTOR_PAIRS = {
     "tools/formula_vectors.py": "spec/vectors/formula.json",
     "tools/generate_vectors.py": "spec/vectors/generate.json",
+    "tools/date_vectors.py": "spec/vectors/date.json",
 }
 
 

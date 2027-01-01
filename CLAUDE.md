@@ -353,6 +353,7 @@ ZN_BREACHED_FILE=off cargo run -p zn-server      HTTP server; settings: docs/str
 python3 tools/code_map.py                        regenerate docs/generated/code-map.md
 python3 tools/formula_vectors.py                 regenerate spec/vectors/formula.json (--stdout: print)
 python3 tools/generate_vectors.py                regenerate spec/vectors/generate.json (--stdout: print)
+python3 tools/date_vectors.py                    regenerate spec/vectors/date.json (--stdout: print)
 python3 tools/bench.py check|update|measure      instructions and heap blocks per bench iteration under
                                                  valgrind vs tools/bench-baselines.json (CI perf job;
                                                  valgrind is not needed locally; ZN_BENCH_JOBS: cargo

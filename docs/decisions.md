@@ -557,6 +557,25 @@ without the key or as text before, is refused too; and `get`, `test` and `batch`
   for logic's own arithmetic; a formula compute's scale is at most 255, section 4 "Module
   authoring"), which `zn-build` inlines into the bundle (section 2.2). `int` and ids are `BigInt`
   because `int8` ids above 2^53 lose precision as numbers.
+- **Dates and instants are plain numbers, and `@znova/sdk/date` computes with them** (#1062; lead, 2027-01-01). A date
+  is its days since 1970-01-01 and an instant its epoch milliseconds in UTC, as the table says, so the library works on
+  a record's own values and needs no date object: `<`, `===` and `-` compare, equal and sort them. Logic has no `Date`
+  and no `Intl`, and each module had begun to write its own calendar code.
+  - Its functions: `dateOf` and the parts `yearOf`, `monthOf`, `dayOf`, `weekdayOf` (1 is Monday), `isoWeekOf`,
+    `isoYearOf`; `addDays`, `addMonths`, `daysBetween`, `monthsBetween`; the first and last day of a month, a quarter
+    and a year, and `startOfWeek`; `parseDate`, `formatDate`, `parseInstant`, `formatInstant` for text in json values and
+    messages. The calendar is the proleptic Gregorian one of the years 1 to 9999, as the record API takes dates.
+  - A month that is too short ends the day early: 31 January plus one month is 28 or 29 February, the rule of a
+    filter's `today+1m` and of Postgres. `monthsBetween` counts by the same rule. A plan of instalments therefore adds
+    1, 2 and 3 months to its first date, since one month added to the last result loses the 31st.
+  - A wrong argument, a day that does not exist and a result outside the years throw a `RangeError` with the function
+    and the rule, never the value: a birth date in a log is a leak. A text comes from outside, so the two that parse
+    answer `null` instead, and the type makes the author look at it. An instant's text needs `Z` or an offset.
+  - It reads no clock: an action has `ctx.today` and `ctx.now`, and a compute gets neither. It knows no time zone yet:
+    converting needs the host's rules for the zone (the second part of #1062).
+  - `spec/vectors/date.json` is its specification, written by `tools/date_vectors.py` from Python's `datetime` and
+    `calendar`, an implementation that shares no code with the library. `zn-build` inlines it like the decimal library
+    (section 2.2), and no name of one is a name of the other, since imports in logic cannot be renamed.
 - **Returned values are checked like an API write** (the same validators as the record API): a decimal
   with more fraction digits than the field's scale, a string over its `max`, an unknown enum key or a
   malformed decimal is `logic.contract`; the host never rounds, except datetimes to the microsecond.
@@ -712,7 +731,7 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
   parameter properties, `ZN-M040`). The imports at the top of each file are blanked in place and the
   files are joined in import order (independent files by name; a cycle is `ZN-M038`). Allowed imports:
   `import { a, b } from "./<file>.ts"` of another logic file, `import { add, mul } from
-  "@znova/sdk/decimal"` of an SDK library, and types (`import type`; anything from `@znova/sdk` itself
+  "@znova/sdk/decimal"` of an SDK library (also `@znova/sdk/date`), and types (`import type`; anything from `@znova/sdk` itself
   must be a type). No `as`, default, namespace or side-effect imports, no other packages, no import
   after other statements, no `export default`, no `import()` or `import.meta` (`ZN-M038`). The files share one module scope, so their
   top-level names must differ (`ZN-M040` names the clash). The bundle is evaluated once in the sandbox
@@ -1096,7 +1115,7 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
 - **Authoring in the SDK:** `f.<kind>({ defaultFunction })`, `logic(name, { function, depends },
   message)` among the constraints, `action({ ..., params })` in the model options, types for logic files
   (`Batch`, `Params` with `args`, `ColumnsResult`, `Violation`, `WriteSet`, `TmpRef`) exported as types
-  from `@znova/sdk`, and `@znova/sdk/decimal` for exact decimal arithmetic.
+  from `@znova/sdk`, `@znova/sdk/decimal` for exact decimal arithmetic and `@znova/sdk/date` for calendar arithmetic.
 - **Deletes too big for one request** (lead under autopilot, 2026-12-26; built in parts). A delete whose walk
   reaches more rows than one request should hold becomes a delete job that removes the rows page by page. While
   a job works, the records it is deleting are frozen: every write to them and every new reference to them is

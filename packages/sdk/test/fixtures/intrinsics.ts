@@ -1,11 +1,12 @@
 // Run by `intrinsics.test.ts` in a process of its own, so no patch reaches the test runner. It imports the
-// bundle's libraries (records, runtime, decimal: they capture what they call as they load, as in a logic
+// bundle's libraries (records, runtime, decimal, date: they capture what they call as they load, as in a logic
 // bundle, before module code), runs every glue path once as the baseline, then again under each patch of a
 // built-in that module code could make at its top level, one patch at a time, restoring it before the
 // result is printed. It prints `{ baseline, runs: [{ patch, out }] }`, each result as canonical JSON.
 
 import process from "node:process";
 
+import * as date from "../../src/date.ts";
 import * as decimal from "../../src/decimal.ts";
 import type { Batch, Params } from "../../src/logic-types.ts";
 import { action, check, checkBatch, compute, formula, frozenJson, suggest, type Decimal, type Shape } from "../../src/records.ts";
@@ -232,6 +233,24 @@ const CALLS: Readonly<Record<string, () => unknown>> = {
     return { frozen: isFrozen(made), same: definition(id)["computes"]?.["total"] === def.computes.total, twice: twice === `${id} is defined twice in the bundle` };
   },
   "decimal: a bad rounding mode": () => decimal.mul("1", "2", 0, "bad" as never),
+  "date: texts read and written": () => ({
+    day: date.parseDate("2024-02-29"),
+    none: date.parseDate("2023-02-29"),
+    text: date.formatDate(-719_162),
+    at: date.parseInstant("2026-07-01T00:00:00.25+05:45"),
+    never: date.parseInstant("2026-07-01T24:00:00Z"),
+    written: date.formatInstant(1_782_843_300_250.001),
+  }),
+  "date: parts, arithmetic and periods": () => ({
+    parts: date.yearOf(20_000) * 10_000 + date.monthOf(20_000) * 100 + date.dayOf(20_000),
+    week: date.isoYearOf(20_000) * 1000 + date.isoWeekOf(20_000) * 10 + date.weekdayOf(20_000),
+    later: date.addMonths(date.dateOf(2024, 1, 31), 1),
+    days: date.daysBetween(20_000, date.addDays(20_000, 45)),
+    months: date.monthsBetween(20_000, 20_045),
+    from: date.startOfWeek(20_000) + date.startOfMonth(20_000) + date.startOfQuarter(20_000) + date.startOfYear(20_000),
+    to: date.endOfMonth(20_000) + date.endOfQuarter(20_000) + date.endOfYear(20_000),
+  }),
+  "date: a date that is not whole": () => date.addDays(0.5, 1),
   // ctx.open (#919): the first record opens one screen; the action declares ["current", "pane"].
   "open: a record, a view and a declared target": () => opens({ view: "crm:item_form", target: "pane" }, true),
   "open: a created record": () => act((_, ctx) => ctx.open({ record: ctx.create("crm:tag", { name: "t" }) }), undefined, undefined, true),

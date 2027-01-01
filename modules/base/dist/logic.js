@@ -133,6 +133,306 @@
 }
 return hardener;
 })();
+const { parseDate } = (() => {
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+const FIRST = -719_162;
+const LAST = 2_932_896;
+const DAY_SECONDS = 86_400;
+const DAY_MILLIS = 86_400_000;
+
+
+const RangeErrorOf = RangeError;
+const { isInteger, isSafeInteger, isFinite: finite } = Number;
+const { floor } = Math;
+const callOf = Function.prototype.call;
+const bindOf = Function.prototype.bind;
+
+function uncurry                           (method                            )                             {
+  return bindOf.call(callOf, method)                              ;
+}
+const exec = uncurry(RegExp.prototype.exec)                                                             ;
+const slice = uncurry(String.prototype.slice)                                                         ;
+const padStart = uncurry(String.prototype.padStart)                                                          ;
+
+
+
+
+
+
+function checked(day     , fn        )      {
+  if (!isInteger(day)) throw new RangeErrorOf(`${fn}: a date is a whole number of days since 1970-01-01`);
+  if (day < FIRST || day > LAST) throw new RangeErrorOf(`${fn}: the date is outside the years 1 to 9999`);
+  return day;
+}
+
+
+function civil(day     )         {
+  const z = day + 719_468;
+  const era = (z / 146_097) | 0;
+  const doe = z - era * 146_097;
+  const yoe = ((doe - ((doe / 1460) | 0) + ((doe / 36_524) | 0) - ((doe / 146_096) | 0)) / 365) | 0;
+  const doy = doe - (365 * yoe + (yoe >> 2) - ((yoe / 100) | 0));
+  const mp = ((5 * doy + 2) / 153) | 0;
+  const month = mp < 10 ? mp + 3 : mp - 9;
+  return (yoe + era * 400 + (month <= 2 ? 1 : 0)) * 512 + month * 32 + (doy - (((153 * mp + 2) / 5) | 0) + 1);
+}
+
+
+function daysOf(year        , month        , day        )      {
+  const y = month <= 2 ? year - 1 : year;
+  const era = (y / 400) | 0;
+  const yoe = y - era * 400;
+  const doy = (((153 * (month > 2 ? month - 3 : month + 9) + 2) / 5) | 0) + day - 1;
+  return era * 146_097 + yoe * 365 + (yoe >> 2) - ((yoe / 100) | 0) + doy - 719_468;
+}
+
+
+function lengthOf(year        , month        )         {
+  if (month !== 2) return 30 + ((month + (month >> 3)) & 1);
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28;
+}
+
+
+
+
+       function dateOf(year        , month        , day        )      {
+  if (!isInteger(year) || !isInteger(month) || !isInteger(day) || year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > lengthOf(year, month)) {
+    throw new RangeErrorOf("dateOf: there is no such day in the years 1 to 9999");
+  }
+  return daysOf(year, month, day);
+}
+
+
+       function yearOf(date     )         {
+  return civil(checked(date, "yearOf")) >> 9;
+}
+
+
+       function monthOf(date     )         {
+  return (civil(checked(date, "monthOf")) >> 5) & 15;
+}
+
+
+       function dayOf(date     )         {
+  return civil(checked(date, "dayOf")) & 31;
+}
+
+
+       function weekdayOf(date     )         {
+  return ((checked(date, "weekdayOf") - FIRST) % 7) + 1;
+}
+
+
+function thursday(day     )      {
+  return day - ((day - FIRST) % 7) + 3;
+}
+
+
+       function isoWeekOf(date     )         {
+  const day = thursday(checked(date, "isoWeekOf"));
+  return (((day - daysOf(civil(day) >> 9, 1, 1)) / 7) | 0) + 1;
+}
+
+
+       function isoYearOf(date     )         {
+  return civil(thursday(checked(date, "isoYearOf"))) >> 9;
+}
+
+
+
+
+       function addDays(date     , days        )      {
+  checked(date, "addDays");
+  if (!isSafeInteger(days)) throw new RangeErrorOf("addDays: the number of days is not whole");
+  return checked(date + days, "addDays");
+}
+
+
+
+
+
+
+       function addMonths(date     , months        )      {
+  const at = civil(checked(date, "addMonths"));
+  if (!isSafeInteger(months)) throw new RangeErrorOf("addMonths: the number of months is not whole");
+  const total = (at >> 9) * 12 + ((at >> 5) & 15) - 1 + months;
+  if (total < 12 || total >= 120_000) throw new RangeErrorOf("addMonths: the date is outside the years 1 to 9999");
+  const year = (total / 12) | 0;
+  const month = total - year * 12 + 1;
+  const day = at & 31;
+  const length = lengthOf(year, month);
+  return daysOf(year, month, day < length ? day : length);
+}
+
+
+       function daysBetween(from     , to     )         {
+  return checked(to, "daysBetween") - checked(from, "daysBetween");
+}
+
+
+
+
+
+       function monthsBetween(from     , to     )         {
+  const a = civil(checked(from, "monthsBetween"));
+  const b = civil(checked(to, "monthsBetween"));
+  const year = b >> 9;
+  const month = (b >> 5) & 15;
+  const months = (year - (a >> 9)) * 12 + month - ((a >> 5) & 15);
+  const length = lengthOf(year, month);
+  const reached = (a & 31) < length ? a & 31 : length;
+  if (months > 0 && reached > (b & 31)) return months - 1;
+  if (months < 0 && reached < (b & 31)) return months + 1;
+  return months;
+}
+
+
+
+
+       function startOfWeek(date     )      {
+  return thursday(checked(date, "startOfWeek")) - 3;
+}
+
+
+       function startOfMonth(date     )      {
+  return date - (civil(checked(date, "startOfMonth")) & 31) + 1;
+}
+
+
+       function endOfMonth(date     )      {
+  const at = civil(checked(date, "endOfMonth"));
+  return date - (at & 31) + lengthOf(at >> 9, (at >> 5) & 15);
+}
+
+
+       function startOfQuarter(date     )      {
+  const at = civil(checked(date, "startOfQuarter"));
+  const month = (at >> 5) & 15;
+  return daysOf(at >> 9, month - ((month - 1) % 3), 1);
+}
+
+
+       function endOfQuarter(date     )      {
+  const at = civil(checked(date, "endOfQuarter"));
+  const month = (at >> 5) & 15;
+  const last = month - ((month - 1) % 3) + 2;
+  return daysOf(at >> 9, last, lengthOf(at >> 9, last));
+}
+
+
+       function startOfYear(date     )      {
+  return daysOf(civil(checked(date, "startOfYear")) >> 9, 1, 1);
+}
+
+
+       function endOfYear(date     )      {
+  return daysOf(civil(checked(date, "endOfYear")) >> 9, 12, 31);
+}
+
+
+
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const INSTANT = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+
+
+function dateAt(text        )             {
+  const year = +slice(text, 0, 4);
+  const month = +slice(text, 5, 7);
+  const day = +slice(text, 8, 10);
+  return year < 1 || month < 1 || month > 12 || day < 1 || day > lengthOf(year, month) ? null : daysOf(year, month, day);
+}
+
+
+       function parseDate(text        )             {
+  return typeof text === "string" && exec(DATE, text) !== null ? dateAt(text) : null;
+}
+
+
+       function formatDate(date     )         {
+  const at = civil(checked(date, "formatDate"));
+  return `${padStart(`${at >> 9}`, 4, "0")}-${digits((at >> 5) & 15)}-${digits(at & 31)}`;
+}
+
+
+function digits(n        )         {
+  return n < 10 ? `0${n}` : `${n}`;
+}
+
+
+
+
+
+
+       function parseInstant(text        )                 {
+  if (typeof text !== "string" || exec(INSTANT, text) === null) return null;
+  const date = dateAt(text);
+  if (date === null) return null;
+
+  const utc = text[text.length - 1] === "Z";
+  const end = text.length - (utc ? 1 : 6);
+  const offset = utc ? 0 : (+slice(text, end + 1, end + 3) * 60 + +slice(text, end + 4)) * (text[end] === "-" ? -60 : 60);
+  let micros = end === 19 ? 0 : +slice(text, 20, end);
+  for (let width = end - 20; width > 0 && width < 6; width += 1) micros *= 10;
+  const seconds = date * DAY_SECONDS + +slice(text, 11, 13) * 3600 + +slice(text, 14, 16) * 60 + +slice(text, 17, 19) - offset;
+
+  const instant = (seconds * 1_000_000 + micros) / 1000;
+
+  return instant < FIRST * DAY_MILLIS || instant >= (LAST + 1) * DAY_MILLIS ? null : instant;
+}
+
+
+
+
+
+       function formatInstant(instant         )         {
+  if (!finite(instant)) throw new RangeErrorOf("formatInstant: an instant is a number of milliseconds since 1970-01-01");
+
+
+  const exact = (instant < 0 ? -instant : instant) * 1000;
+  const whole = floor(exact);
+  const rounded = exact - whole >= 0.5 ? whole + 1 : whole;
+  const micros = instant < 0 ? -rounded : rounded;
+  const seconds = floor(micros / 1_000_000);
+  const date = floor(seconds / DAY_SECONDS);
+  if (date < FIRST || date > LAST) throw new RangeErrorOf("formatInstant: the instant is outside the years 1 to 9999");
+  const clock = seconds - date * DAY_SECONDS;
+  let fraction = micros - seconds * 1_000_000;
+  let text = `${formatDate(date)}T${digits((clock / 3600) | 0)}:${digits(((clock / 60) | 0) % 60)}:${digits(clock % 60)}`;
+  if (fraction !== 0) {
+    let width = 6;
+    for (; fraction % 10 === 0; width -= 1) fraction /= 10;
+    text += `.${padStart(`${fraction}`, width, "0")}`;
+  }
+  return `${text}Z`;
+}
+return __znHardener()({ parseDate });
+})();
 const { compare } = (() => {
 
 
@@ -2794,6 +3094,8 @@ export function loginInSignInForm(login               )                {
 // `panes_layout` of base:user_preference refuses any other value (`ZN-H422`), never cuts it, so a client
 // that does not prune cannot grow the record.
 
+                                            
+
 /** Most device entries one screen keeps: the most recently used (decisions 4.2 part 8). */
 export const DEVICES_PER_SCREEN = 8;
 
@@ -2864,7 +3166,6 @@ export const SORT_TERMS_PER_SCREEN = 256;
 const SCREEN_KEY = /^[a-z][a-z0-9_]*:[a-z][a-z0-9_]*$/;
 const FIELD_PATH = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$/;
 const DEVICE_KEY = /^[A-Za-z0-9_-]+$/;
-const DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
 const ENTRY_KEYS                    = ["columns", "sort", "folded", "devices"];
 const COLUMN_KEYS                    = ["field", "width"];
 const SORT_KEYS                    = ["field", "desc"];
@@ -2878,26 +3179,6 @@ function isObject(value         )                                             {
 /** The first key of `value` outside `allowed`, or `undefined`. */
 function unknownKey(value                                   , allowed                   )                     {
   return Object.keys(value).find((key) => !allowed.includes(key));
-}
-
-/** The days from 1970-01-01 to `day` (`YYYY-MM-DD`, a real calendar date), or `null` when it is not one. */
-export function dayNumber(day        )                {
-  const m = DAY.exec(day);
-  if (m === null) return null;
-  const y = Number(m[1]);
-  const month = Number(m[2]);
-  const d = Number(m[3]);
-  const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
-  const lengths = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  const length = lengths[month - 1];
-  if (length === undefined || d < 1 || d > length) return null;
-  // Days from civil (proleptic Gregorian), counting years from March so the leap day comes last.
-  const yy = month <= 2 ? y - 1 : y;
-  const era = Math.floor(yy / 400);
-  const yoe = yy - era * 400;
-  const doy = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + d - 1;
-  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
-  return era * 146097 + doe - 719468;
 }
 
 /** The problem with a field path named at `where`, or `undefined`. */
@@ -2978,7 +3259,7 @@ function devicesProblem(screen        , devices         )                     {
     if (extra !== undefined) return `${where} has an unknown key ${JSON.stringify(extra)}`;
     if (entry["presentation"] !== "cards" && entry["presentation"] !== "table") return `${where} has a presentation other than cards or table`;
     const used = entry["used"];
-    if (typeof used !== "string" || dayNumber(used) === null) return `${where} has a used day that is not a date such as 2026-12-31`;
+    if (typeof used !== "string" || parseDate(used) === null) return `${where} has a used day that is not a date such as 2026-12-31`;
   }
   return undefined;
 }
@@ -3031,18 +3312,18 @@ export function cleanLayouts(panes         )          {
 }
 
 /**
- * `devices` pruned for `device` in use on `day` (day number `now`), or `undefined` when an entry is not an
+ * `devices` pruned for `device` in use on `day` (the date `now`), or `undefined` when an entry is not an
  * object with a `used` date (the screen is then left to `cleanLayouts`).
  */
 function prunedDevices(devices                                   , device        , day        , now        )                                      {
   const entries                          = [];
   for (const [key, entry] of Object.entries(devices)) {
-    if (!isObject(entry) || typeof entry["used"] !== "string" || dayNumber(entry["used"]) === null) return undefined;
+    if (!isObject(entry) || typeof entry["used"] !== "string" || parseDate(entry["used"]) === null) return undefined;
     const used = entry["used"];
     entries.push([key, (used > day ? { ...entry, used: day } : entry)                          ]);
   }
   const kept = entries
-    .filter(([key, entry]) => key === device || now - (dayNumber(entry.used) ?? -Infinity) < DEVICE_UNUSED_DAYS)
+    .filter(([key, entry]) => key === device || now - (parseDate(entry.used) ?? -Infinity) < DEVICE_UNUSED_DAYS)
     .sort(keepOrder(device))
     .slice(0, DEVICES_PER_SCREEN);
   return Object.fromEntries(kept);
@@ -3057,7 +3338,7 @@ function prunedDevices(devices                                   , device       
  * the contract; everything else is kept as it is. Throws when `day` is not a date.
  */
 export function pruneLayouts(panes         , device        , day        )          {
-  const now = dayNumber(day);
+  const now = parseDate(day);
   if (now === null) throw new Error(`${JSON.stringify(day)} is not a date such as 2026-12-31`);
   if (!isObject(panes)) return {};
   const pruned = Object.entries(panes).map(([screen, layout])                    => {

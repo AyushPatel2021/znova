@@ -21,7 +21,7 @@ import { REPO } from "./helpers.ts";
 
 const SRC = join(REPO, "packages/sdk/src");
 /** Every file `libraries.ts` inlines into a bundle or a test module. */
-const LIBRARIES: readonly string[] = ["harden", "decimal", "records", "runtime", "testing"];
+const LIBRARIES: readonly string[] = ["harden", "decimal", "date", "records", "runtime", "testing"];
 
 test("comments go, every token stays on its line and column", () => {
   const cases: readonly [string, string][] = [

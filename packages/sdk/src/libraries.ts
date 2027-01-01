@@ -24,6 +24,7 @@ import { blankComments } from "./scan.ts";
 const LIBRARIES: ReadonlyMap<string, string> = new Map(
   [
     ["@znova/sdk/decimal", "decimal.ts"],
+    ["@znova/sdk/date", "date.ts"],
     // The runtime of authored model files (decisions 4 "Module authoring"): bound by the bundle, never
     // imported by name from module code.
     ["@znova/sdk/records", "records.ts"],

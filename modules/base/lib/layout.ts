@@ -4,6 +4,8 @@
 // `panes_layout` of base:user_preference refuses any other value (`ZN-H422`), never cuts it, so a client
 // that does not prune cannot grow the record.
 
+import { parseDate } from "@znova/sdk/date";
+
 /** Most device entries one screen keeps: the most recently used (decisions 4.2 part 8). */
 export const DEVICES_PER_SCREEN = 8;
 
@@ -74,7 +76,6 @@ export type Layouts = Readonly<Record<string, ScreenLayout>>;
 const SCREEN_KEY = /^[a-z][a-z0-9_]*:[a-z][a-z0-9_]*$/;
 const FIELD_PATH = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$/;
 const DEVICE_KEY = /^[A-Za-z0-9_-]+$/;
-const DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
 const ENTRY_KEYS: readonly string[] = ["columns", "sort", "folded", "devices"];
 const COLUMN_KEYS: readonly string[] = ["field", "width"];
 const SORT_KEYS: readonly string[] = ["field", "desc"];
@@ -88,26 +89,6 @@ function isObject(value: unknown): value is Readonly<Record<string, unknown>> {
 /** The first key of `value` outside `allowed`, or `undefined`. */
 function unknownKey(value: Readonly<Record<string, unknown>>, allowed: readonly string[]): string | undefined {
   return Object.keys(value).find((key) => !allowed.includes(key));
-}
-
-/** The days from 1970-01-01 to `day` (`YYYY-MM-DD`, a real calendar date), or `null` when it is not one. */
-export function dayNumber(day: string): number | null {
-  const m = DAY.exec(day);
-  if (m === null) return null;
-  const y = Number(m[1]);
-  const month = Number(m[2]);
-  const d = Number(m[3]);
-  const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
-  const lengths = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  const length = lengths[month - 1];
-  if (length === undefined || d < 1 || d > length) return null;
-  // Days from civil (proleptic Gregorian), counting years from March so the leap day comes last.
-  const yy = month <= 2 ? y - 1 : y;
-  const era = Math.floor(yy / 400);
-  const yoe = yy - era * 400;
-  const doy = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + d - 1;
-  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
-  return era * 146097 + doe - 719468;
 }
 
 /** The problem with a field path named at `where`, or `undefined`. */
@@ -188,7 +169,7 @@ function devicesProblem(screen: string, devices: unknown): string | undefined {
     if (extra !== undefined) return `${where} has an unknown key ${JSON.stringify(extra)}`;
     if (entry["presentation"] !== "cards" && entry["presentation"] !== "table") return `${where} has a presentation other than cards or table`;
     const used = entry["used"];
-    if (typeof used !== "string" || dayNumber(used) === null) return `${where} has a used day that is not a date such as 2026-12-31`;
+    if (typeof used !== "string" || parseDate(used) === null) return `${where} has a used day that is not a date such as 2026-12-31`;
   }
   return undefined;
 }
@@ -241,18 +222,18 @@ export function cleanLayouts(panes: unknown): Layouts {
 }
 
 /**
- * `devices` pruned for `device` in use on `day` (day number `now`), or `undefined` when an entry is not an
+ * `devices` pruned for `device` in use on `day` (the date `now`), or `undefined` when an entry is not an
  * object with a `used` date (the screen is then left to `cleanLayouts`).
  */
 function prunedDevices(devices: Readonly<Record<string, unknown>>, device: string, day: string, now: number): Record<string, unknown> | undefined {
   const entries: [string, DeviceEntry][] = [];
   for (const [key, entry] of Object.entries(devices)) {
-    if (!isObject(entry) || typeof entry["used"] !== "string" || dayNumber(entry["used"]) === null) return undefined;
+    if (!isObject(entry) || typeof entry["used"] !== "string" || parseDate(entry["used"]) === null) return undefined;
     const used = entry["used"];
     entries.push([key, (used > day ? { ...entry, used: day } : entry) as unknown as DeviceEntry]);
   }
   const kept = entries
-    .filter(([key, entry]) => key === device || now - (dayNumber(entry.used) ?? -Infinity) < DEVICE_UNUSED_DAYS)
+    .filter(([key, entry]) => key === device || now - (parseDate(entry.used) ?? -Infinity) < DEVICE_UNUSED_DAYS)
     .sort(keepOrder(device))
     .slice(0, DEVICES_PER_SCREEN);
   return Object.fromEntries(kept);
@@ -267,7 +248,7 @@ function prunedDevices(devices: Readonly<Record<string, unknown>>, device: strin
  * the contract; everything else is kept as it is. Throws when `day` is not a date.
  */
 export function pruneLayouts(panes: unknown, device: string, day: string): Layouts {
-  const now = dayNumber(day);
+  const now = parseDate(day);
   if (now === null) throw new Error(`${JSON.stringify(day)} is not a date such as 2026-12-31`);
   if (!isObject(panes)) return {};
   const pruned = Object.entries(panes).map(([screen, layout]): [string, unknown] => {

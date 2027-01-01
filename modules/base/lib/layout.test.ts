@@ -9,7 +9,6 @@ import {
   DEVICE_KEY_MAX,
   DEVICE_UNUSED_DAYS,
   DEVICES_PER_SCREEN,
-  dayNumber,
   FIELD_PATH_MAX,
   FOLDED_PER_SCREEN,
   GROUP_KEY_MAX,
@@ -117,25 +116,12 @@ test("a key named __proto__ from parsed JSON is checked like any other", () => {
   assert.match(layoutProblem(JSON.parse('{"__proto__": {}}') as unknown) as string, /is not a view name/);
 });
 
-test("dayNumber counts days from 1970-01-01 and refuses what is not a calendar date", () => {
-  assert.equal(dayNumber("1970-01-01"), 0);
-  assert.equal(dayNumber("1969-12-31"), -1);
-  // Values from Date.parse, which the engine does not have: leap days of 400-year, 100-year and 4-year rules.
-  const known: [string, number][] = [
-    ["0000-03-01", -719468],
-    ["1600-02-29", -135081],
-    ["1600-03-01", -135080],
-    ["1900-02-28", -25509],
-    ["1900-03-01", -25508],
-    ["2000-02-29", 11016],
-    ["2000-03-01", 11017],
-    ["2024-02-29", 19782],
-    ["2026-12-25", 20812],
-    ["2100-03-01", 47541],
-    ["9999-12-31", 2932896],
-  ];
-  for (const [day, n] of known) assert.equal(dayNumber(day), n, day);
-  for (const bad of ["2023-02-29", "1900-02-29", "2026-13-01", "2026-00-10", "2026-1-1", "26-01-01", "2026-01-01T00:00"]) assert.equal(dayNumber(bad), null, bad);
+test("a device's used day is a calendar date of the years 1 to 9999", () => {
+  const layout = (used: string): Layouts => ({ "a:list": { devices: devices(1, used) } });
+  for (const used of ["0001-01-01", "1969-12-31", "2000-02-29", "2024-02-29", "9999-12-31"]) assert.equal(layoutProblem(layout(used)), true, used);
+  for (const used of ["2023-02-29", "1900-02-29", "0000-03-01", "2026-13-01", "2026-00-10", "2026-1-1", "26-01-01", "2026-01-01T00:00"]) {
+    assert.match(layoutProblem(layout(used)) as string, /has a used day that is not a date such as 2026-12-31/, used);
+  }
 });
 
 test("pruneLayouts drops devices unused for 90 days, keeps the 8 most recent and always the current one", () => {

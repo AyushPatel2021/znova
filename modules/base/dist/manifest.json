@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "base",
-    "version": "0.6.6",
+    "version": "0.6.7",
     "framework": "^0.1",
     "label": "Base",
     "summary": "Users, roles, companies, currencies, countries, languages and units of measure"
@@ -1097,7 +1097,7 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "6021acc16614f845d5d1f47356218575f7a3645e535ce86563124a33a4a8cb69",
+    "sha256": "cb3588b18b005af841b06b2756745660db0180b2c81eb588091b3b5b1d86a8af",
     "exports": [
       "base$company$check$accent_format",
       "base$company$check$color_format",
@@ -1113,7 +1113,6 @@
       "base$user_preference$check$panes_layout",
       "base$user_preference$default$user",
       "cleanLayouts",
-      "dayNumber",
       "decimalsInRange",
       "layoutProblem",
       "loginInSignInForm",
@@ -1126,64 +1125,68 @@
         "line": 1
       },
       {
-        "path": "@znova/sdk/decimal",
+        "path": "@znova/sdk/date",
         "line": 136
       },
       {
+        "path": "@znova/sdk/decimal",
+        "line": 436
+      },
+      {
         "path": "@znova/sdk/runtime",
-        "line": 422
+        "line": 722
       },
       {
         "path": "@znova/sdk/records",
-        "line": 568
+        "line": 868
       },
       {
         "path": "lib/checks.ts",
-        "line": 2743
+        "line": 3043
       },
       {
         "path": "lib/layout.ts",
-        "line": 2791
+        "line": 3091
       },
       {
         "path": "models/company.ts",
-        "line": 3070
+        "line": 3351
       },
       {
         "path": "models/country.ts",
-        "line": 3121
+        "line": 3402
       },
       {
         "path": "models/currency.ts",
-        "line": 3154
+        "line": 3435
       },
       {
         "path": "models/language.ts",
-        "line": 3195
+        "line": 3476
       },
       {
         "path": "models/role.ts",
-        "line": 3234
+        "line": 3515
       },
       {
         "path": "models/unit.ts",
-        "line": 3257
+        "line": 3538
       },
       {
         "path": "models/unit_category.ts",
-        "line": 3318
+        "line": 3599
       },
       {
         "path": "models/user.ts",
-        "line": 3338
+        "line": 3619
       },
       {
         "path": "models/user_preference.ts",
-        "line": 3408
+        "line": 3689
       },
       {
         "path": "@znova/sdk/glue",
-        "line": 3455
+        "line": 3736
       }
     ]
   }

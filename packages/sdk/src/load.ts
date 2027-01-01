@@ -30,6 +30,7 @@ import { viewOf } from "./snapshot.ts";
 const SDK_URLS: ReadonlyMap<string, string> = new Map([
   ["@znova/sdk", new URL("./index.ts", import.meta.url).href],
   ["@znova/sdk/decimal", new URL("./decimal.ts", import.meta.url).href],
+  ["@znova/sdk/date", new URL("./date.ts", import.meta.url).href],
 ]);
 /** The SDK's sources and the `typescript` package (the scanner `scan.ts` uses): code the hooks trust. */
 const TRUSTED: readonly string[] = [new URL(".", import.meta.url).href, new URL(".", import.meta.resolve("typescript/package.json")).href];

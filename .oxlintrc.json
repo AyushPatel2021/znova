@@ -13,7 +13,7 @@
   "overrides": [
     {
       "files": [
-        "packages/sdk/src/{decimal,harden,primordials,records,runtime,snapshot}.ts",
+        "packages/sdk/src/{date,decimal,harden,primordials,records,runtime,snapshot}.ts",
         "packages/sdk/test/{authoring,shadow}.test.ts",
         "packages/sdk/test/fixtures/intrinsics.ts"
       ],

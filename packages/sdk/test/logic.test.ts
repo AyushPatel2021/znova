@@ -280,6 +280,22 @@ test("logic imports SDK libraries by value: the build inlines them in their own 
   });
 });
 
+test("the date library is inlined beside the decimal one, each private name in its own scope", async () => {
+  await withScratch(async (dir) => {
+    const root = writeModule(join(dir, "crm"), {
+      "module.ts": MODULE_TS("crm"),
+      "models/lead.ts": MODEL_PLAIN,
+      "logic/lead.ts": 'import { addMonths, type Day, endOfMonth, formatDate } from "@znova/sdk/date";\nimport { div } from "@znova/sdk/decimal";\n\n// The library has a helper of this name.\nconst checked = 3;\nexport function plan(from: Day, total: string): string {\n  return `${formatDate(endOfMonth(addMonths(from, checked)))} ${div(total, "3", 2)}`;\n}\n',
+    });
+    const { manifest } = await build({ dir: root });
+    assert.deepEqual(manifest.logic?.files.map((f) => f.path), ["@znova/sdk/harden", "@znova/sdk/date", "@znova/sdk/decimal", "logic/lead.ts"]);
+    assert.deepEqual(manifest.logic.exports, ["plan"], "library functions are not exports");
+    const text = readFileSync(join(root, "dist/logic.js"), "utf8");
+    const bundle = (await import(`data:text/javascript,${encodeURIComponent(text)}`)) as { plan: (from: number, total: string) => string };
+    assert.equal(bundle.plan(20_483, "100"), "2026-04-30 33.33");
+  });
+});
+
 test("action arguments are field values the caller gives", () => {
   const ok = { name: "cancel", label: "Cancel", help: "Cancels", function: "cancelOrders", ai: "confirm", records: "many" } as const;
   const cancel = action({

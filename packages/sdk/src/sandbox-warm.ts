@@ -31,6 +31,7 @@ await import("./data-logic.ts");
 // What module files import.
 await import("./index.ts");
 await import("./decimal.ts");
+await import("./date.ts");
 flushCompileCache();
 const used = getCompileCacheDir();
 if (used !== undefined) {
