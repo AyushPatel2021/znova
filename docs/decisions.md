@@ -4599,7 +4599,7 @@ only wake a worker sooner.
       and `serde_json`'s escapes, so the bytes are what the tree gave (every response of the
       zn-server test suite is checked to equal its value re-serialized).
   - Client types (2026-12-22, #357): the envelopes every model shares are written by hand in
-    `@znova/sdk/api` (`packages/sdk/src/api.ts`, types only): `Page` with `next`, `after` on `search`,
+    `@znova/sdk/api` (`packages/sdk/src/api.ts`, types only but for the view options' reader, 4.2 part 12): `Page` with `next`, `after` on `search`,
     `read`, `group` and the related route (`Start` refuses `after` with `offset` at compile time, as the
     server does at `/offset`), `More` as field, record id, cursor, `RelatedRequest` and `RelatedAnswer`,
     `Refs`, `Deferred`, and the `ref_many` write forms (`RefManyValue`: the whole set, `null` or a
@@ -8886,7 +8886,9 @@ by part 10. Nothing here is built.
     `MAX_VIEW_PAGE` (10,000, defined as `zn_sql::render::MAX_LIMIT`, the renderer's bound that zn-server's
     `PAGE_MAX` is also defined as) with no sign and no leading zero; `start` and `end`, each a field name. The registry
     says which kind takes which (11.4); a malformed value is `ZN-E517`.
-  - Any other attribute is `ZN-E519`.
+  - Any other attribute is an option of the root's kind (part 12), or `ZN-M225`.
+  - At most `MAX_VIEW_ATTRS` (64) attributes, each value at most `MAX_VIEW_ATTR_BYTES` (4,096) bytes, checked before any
+    value is read (`ZN-E519`).
 - The `group-by` grammar: `terms`, optionally followed by `|` and more `terms`. `terms` is a list of `term`
   separated by `,`. Spaces are allowed around `,` and `|` and at the start and end of the value, never inside a
   term (`start : month` is refused). A `term` is `field` or `field:bucket`: `field` a field
@@ -9193,7 +9195,7 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
 `ZN-E515`; part 10 keeps what the layout stores.
 
 - **One file, both sides.** `packages/sdk/src/view-options.json` holds the device classes and each kind's options. The
-  SDK reads it in `view-options.ts`; zn-engine reads the same bytes at compile time in `view_options.rs` (the
+  SDK reads it in `view-options.ts`, by a JSON import, so the client loads the same file; zn-engine reads the same bytes at compile time in `view_options.rs` (the
   `view-policy.json` precedent, 4.4 part 3), once per process. The Rust reader refuses a malformed file, and its tests
   hold each rule: unknown keys, a kind or an option written twice, a kind the registry lacks, a name that is not
   snake case, a name every root or a kind key has already (`model`, `name`, `label`, `group_by`, `start`, `end`:
@@ -9241,7 +9243,7 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
   `{"sticky_columns": {"all": 1, "phone": 2}}`. One form per value, as a group term has (11.3): an empty object, `all`
   alone, an option or a class twice, nesting, `null` and a number that is not whole are refused when the manifest is
   read. The manifest schema also refuses a text of more than `MAX_VIEW_OPTION_TEXT` characters, and a finding quotes no
-  more of one. On the root the author will write `sticky-columns="1, phone: 2"` (PR 2).
+  more of one. On the root the author writes `sticky-columns="1, phone: 2"`.
 - **The registry.** `ViewKind.options` holds a kind's options, borrowed from the table, so a registry load copies none
   and a view without options costs nothing. The kinds that gained options (`list`, `board`, `calendar`, `timeline`,
   `chart`) are at version 2 (11.4: the version rises when a kind's keys change). A module's kind declares no options
@@ -9264,9 +9266,34 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
   value or device class or a wider range lands alone and modules use it from a later release. An option is retired,
   never removed, and a value, a class or a range never shrinks without a contract step (section 5), since installed
   views may hold what would go.
-- **The reader** (PR 2) takes the first valid value of: the session, the user's layout, the tenant (reserved), the view,
+- **The reader** (`view-resolve.ts`) takes the first valid value of: the session, the user's layout, the tenant (reserved), the view,
   the kind's default. Within a layer a class's value wins over the general one. A stale value (an option, class or value
   the table no longer knows) is skipped, never an error, as part 10 treats a stale layout.
+- **As built, PR 2** (2026-12-31). The build (`view-files.ts`) and the reader share one check, `accepts` in
+  `view-options.ts`, and look every written name up as the table's own (`constructor` is no kind and no option).
+  - The attribute is the option's name with `-` for `_`, that form only. A kind the table does not hold (a module's kind,
+    `form`, a kind nobody knows) has no options, so any attribute beside the root's own is `ZN-M225` there; without one
+    an unknown kind is still written, and `zn check` answers `ZN-E517`.
+  - A value is entries separated by `,`: at most one general value, and `class: value` once per class, with spaces only
+    around `,` and `:`. A whole number is written as a size is, without a sign or a leading zero, and may be `0` where
+    the range holds it; a yes or no is `true` or `false`, never a bare attribute. `all` is the manifest's word and not a
+    class the author writes. Everything else is `ZN-M226`, one code where `zn check` has two.
+  - A size with one plain value stays at the top level until PR 4 (`ZN-E517` when malformed); a size with a value per
+    device class goes to `options` and only there (`columns="20, phone: 10"`), so a view never sets one twice. On a
+    kind without that option it is `ZN-M225`, which says the kind takes no `columns`. Until PR 4 the caller of the
+    reader lays the plain sizes under the options (`{ page: view.page, ...view.options }`), since the reader sees only
+    the layers it is given; a size the view leaves out is `undefined` there and skipped.
+  - A retired option is `ZN-M227`, one of the build's warnings, kept in the build cache with the others. None is retired
+    today, so the build's table is a parameter and the tests hand in one that has it. The change that retires the first
+    option also makes the reader fall back to the old name, which installed views and layouts still hold.
+  - What a type takes is written once for both sides in `spec/vectors/view-options.json`; the SDK's `accepts` is tested
+    against it, and zn-engine's in PR 3.
+  - `resolveOption`, `resolveOptions` and `deviceOf` are exported from `@znova/sdk/api`, the entry the client reads,
+    always against the SDK's own table. They load nothing of Node. Inside a layer the class's value comes first, then
+    the general one, then the next layer. A value per device class on an option without them is skipped whole. The
+    session and the layout are ignored for an option with `prefer` `none`, since it is no preference. An unknown
+    option, or a default the kind leaves to the client, is `undefined`.
+  - No view uses an option yet, so no dist moved.
 - **Why a contract PR with its checks.** The key never sits on `main` unchecked, so `ZN-E571`-`ZN-E574` land with it.
   Its reader comes first and alone (11.3): no module on the module path writes `options` before a later pull request.
 - **Pull requests.** 1, the contract (Rust and the SDK's types; built, 2026-12-30). 2, TypeScript: zn-build writes
@@ -9275,7 +9302,7 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
   the file as JSON, since the client has no file system. 3, Rust: the registry takes its sizes and their defaults
   from the file and `ViewKind::size` reads the options. 4, a second contract: the top-level sizes leave the manifest,
   the schema and `ZN-E517`, with a one-release upcast of installed views (section 5). 5, the layout keys (`prefer`
-  `layout` and `device`), with the client. PR 2 and PR 3 may run beside each other; PR 4 follows both. A view patch
+  `layout` and `device`), with the client. PR 2 is built (2026-12-31). PR 2 and PR 3 may run beside each other; PR 4 follows both. A view patch
   cannot set a root option yet.
 - **Not chosen:** options as closed Rust enums with a TypeScript copy (two lists to keep equal, and a module's kind
   could not declare its own); fixed device classes in code; a list of `{class, value}` pairs (two forms for one value).

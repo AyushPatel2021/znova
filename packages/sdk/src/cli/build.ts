@@ -137,8 +137,9 @@ each time it is used); more is refused (ZN-M036).
 A get compute in an exported model() or extend() whose body is only add, sub, mul, div or round of
 @znova/sdk/decimal on decimal or money fields of its uses (and decimal string literals) prints a warning
 on stderr (ZN-M111) with the formula that would run in SQL instead, when that formula records and its
-scale fits the field; at most 50 per module folder, then one line with how many more. Warnings change
-neither the manifest nor the exit status.
+scale fits the field; at most 50 per module folder, then one line with how many more. A view that sets a
+retired option prints one too (ZN-M227), naming the option that replaces it. Warnings change neither the
+manifest nor the exit status.
 
 A name that disappears alone is retired. A name that disappears while another appears in the same
 model fails the build until --rename or --retire says which.
