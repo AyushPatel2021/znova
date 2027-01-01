@@ -66,7 +66,7 @@ export const CHECK_MB_MS: WholeSetting = { name: "ZN_BUILD_CHECK_MB_MS", fallbac
  * The base of what the parser may answer per module folder, in bytes (`shadow.ts` `answerBytes`, #921): each folder
  * also gets 1 KiB per file and 32 bytes per byte of its file names and source, so its findings, hints and source
  * positions are never refused for the folder's size; this part only bounds a parser gone wrong. Default 4 MiB, 0 to
- * 1 GiB.
+ * 1 GiB; whatever it says, one answer is at most V8's longest string, about 512 MiB (`shadow.ts` `ANSWER_CEILING_BYTES`).
  */
 export const CHECK_ANSWER_BYTES: WholeSetting = { name: "ZN_BUILD_CHECK_ANSWER_BYTES", fallback: 4 * 1024 * 1024, min: 0, max: 1024 * 1024 * 1024 };
 /**
@@ -83,7 +83,9 @@ export const CHECK_MEMORY_MB: WholeSetting = { name: "ZN_BUILD_CHECK_MEMORY_MB",
 /**
  * Most bytes of one module folder's definitions the private copy takes (`copy.ts`); `data/` and `demo/`
  * at the top of the folder (shipped records, read by install from the folder itself) are not copied and
- * not counted. Default 32 MB, at most 1 GiB (the copy and the parser read the files into memory).
+ * not counted. Default 32 MB, at most 1 GiB (the copy and the parser read the files into memory). A folder near the
+ * most may still be refused by the check (ZN-M036): its parser's answer is read as one string, at most about 512 MiB
+ * (`shadow.ts` `ANSWER_CEILING_BYTES`), whatever this setting.
  */
 export const COPY_BYTES: WholeSetting = { name: "ZN_BUILD_COPY_BYTES", fallback: 32 * 1024 * 1024, min: 1, max: 1024 * 1024 * 1024 };
 /** How long one sandbox may evaluate a module folder, in milliseconds (`sandbox.ts`); default 60 s, 1 s to 1 h. */

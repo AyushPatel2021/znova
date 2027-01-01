@@ -11,13 +11,17 @@ import process from "node:process";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
-import type { ManifestJson, ViewJson, ViewNodeJson } from "../src/manifest.ts";
+import { resolveOption } from "../src/api.ts";
+import type { BuildWarning } from "../src/errors.ts";
+import { SchemaSet } from "../src/json-schema.ts";
+import type { ManifestJson, OptionScalar, OptionValueJson, ViewJson, ViewNodeJson } from "../src/manifest.ts";
 import { toolsHash, viewParserClosure } from "../src/stamp.ts";
 import { VIEW_HEAP_MB, VIEW_MS } from "../src/settings.ts";
-import { groupBy, viewCaps, viewFolder, viewOf, withViews } from "../src/view-files.ts";
+import { groupBy, ROOT_KEYS, viewCaps, viewFileOf, viewFolder, viewOf, withViews } from "../src/view-files.ts";
 import { closeViewParser, VIEW_START_MS, ViewParseError, viewParsersEnding } from "../src/view-parse.ts";
-import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEW_PATCHES, MAX_VIEWS } from "../src/view-limits.ts";
-import { build, MODULE_TS, readJson, SPEC, withScratch, writeModule } from "./helpers.ts";
+import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEW_PATCHES, MAX_VIEWS } from "../src/view-limits.ts";
+import { VIEW_OPTIONS, type ViewOption, type ViewOptions } from "../src/view-options.ts";
+import { build, buildMany, MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 /** A view file whose template holds `root` (one line unless it has line breaks). */
 const VIEW = (root: string): string => `<template>\n  ${root}\n</template>\n`;
@@ -75,7 +79,7 @@ test("the root takes static attributes only, each known and written once", async
   await refused(VIEW('<list-view model="crm:lead" :label="x" />'), "ZN-E519", /:label on the root, which takes static attributes only/, 2);
   await refused(VIEW('<list-view model="crm:lead" @click="go" />'), "ZN-E519", /@click on the root/, 2);
   await refused(VIEW('<list-view model="crm:lead" v-if="ok" />'), "ZN-E519", /v-if on the root/, 2);
-  await refused(VIEW('<list-view model="crm:lead"\n    color="red" />'), "ZN-E519", /the root holds the attribute color/, 3);
+  await refused(VIEW('<list-view model="crm:lead"\n    color="red" />'), "ZN-M225", /a list view has no option color/, 3);
   await refused(VIEW('<list-view model="crm:lead" label="A"\n    label="B" />'), "ZN-E519", /Duplicate attribute/, 3);
   await refused(VIEW("<list-view />"), "ZN-E519", /the root has no model/, 2);
   await refused(VIEW('<list-view model="lead" />'), "ZN-E519", /model "lead" is not a model id/, 2);
@@ -682,5 +686,292 @@ test("a parse past ZN_BUILD_VIEW_HEAP_MB is refused with ZN-E519, and the same f
     assert.throws(() => viewOf(dir, "crm", "lead_list", { ms: 3000, heapMb: 20 }), /ZN-E519: views\/lead_list\.vue:1: the parse did not finish within 3000 ms and 20 MiB/);
     assert.equal(viewOf(dir, "crm", "lead_form").kind, "form", "a new worker serves the next view");
     await closeViewParser();
+  });
+});
+
+// ── The options of the kind on the root (decisions 4.2 part 12) ──
+
+/** The options `<kind-view>` with `attributes` declares; the attributes start on line 3. */
+async function options(kind: string, attributes: string): Promise<ViewJson["options"]> {
+  return (await entry(VIEW(`<${kind}-view model="crm:lead"\n    ${attributes} />`))).options;
+}
+
+/** `<kind-view>` with `attributes` on line 3 is refused with `code` at that line. */
+async function refusedOption(kind: string, attributes: string, code: string, why: RegExp): Promise<void> {
+  await refused(VIEW(`<${kind}-view model="crm:lead"\n    ${attributes} />`), code, why, 3);
+}
+
+/** The table with `change` over the option `name` of `kind`. */
+function changed(kind: string, name: string, change: Partial<ViewOption>): ViewOptions {
+  const of = VIEW_OPTIONS.kinds[kind];
+  const option = of?.[name];
+  assert.ok(of !== undefined && option !== undefined);
+  return { ...VIEW_OPTIONS, kinds: { ...VIEW_OPTIONS.kinds, [kind]: { ...of, [name]: { ...option, ...change } } } };
+}
+
+test("an option is written as one value, or as a value per device class with the general one under all", async () => {
+  assert.deepEqual(await options("list", 'sticky-columns="2"'), { sticky_columns: 2 });
+  assert.deepEqual(await options("list", 'sticky-columns="0"'), { sticky_columns: 0 }, "0 where the range holds it");
+  assert.deepEqual(await options("list", 'sticky-columns="8"'), { sticky_columns: 8 });
+  assert.deepEqual(await options("list", 'resize="false"'), { resize: false });
+  assert.deepEqual(await options("list", 'resize="true"'), { resize: true }, "written though it is the default");
+  assert.deepEqual(await options("list", 'presentation="cards"'), { presentation: "cards" });
+  assert.deepEqual(await options("calendar", 'mode="week"'), { mode: "week" });
+  assert.deepEqual(await options("chart", `type="a${"b".repeat(31)}"`), { type: `a${"b".repeat(31)}` });
+  assert.deepEqual(await options("list", 'groups="10000" group-page="1"'), { group_page: 1, groups: 10_000 });
+  assert.deepEqual(await options("list", 'sticky-columns="1, phone: 2"'), { sticky_columns: { all: 1, phone: 2 } });
+  assert.deepEqual(await options("list", 'sticky-columns="phone:2"'), { sticky_columns: { phone: 2 } }, "a class alone");
+  assert.deepEqual(await options("list", 'presentation="phone : cards  ,  table"'), { presentation: { all: "table", phone: "cards" } }, "spaces around , and :");
+  // Sorted whatever the written order: the options, and the classes as the Rust writer sorts them.
+  const many = await entry(VIEW('<list-view sticky-columns="tablet: 3, phone: 2, 1, desktop: 4" resize="false" label="Leads" presentation="table" model="crm:lead"><field name="name" /></list-view>'));
+  assert.equal(JSON.stringify(many.options), '{"presentation":"table","resize":false,"sticky_columns":{"all":1,"desktop":4,"phone":2,"tablet":3}}');
+  assert.deepEqual(Object.keys(many), ["id", "kind", "model", "label", "options", "template"]);
+  const timeline = await entry(VIEW('<timeline-view model="crm:lead" zoom="week" end="closed_on" start="opened_on" />'));
+  assert.deepEqual(Object.keys(timeline), ["id", "kind", "model", "start", "end", "options"]);
+  assert.equal((await entry(VIEW('<list-view model="crm:lead" />'))).options, undefined);
+});
+
+test("a size with one plain value stays at the top level, one with a value per device class goes to options", async () => {
+  const board = await entry(VIEW('<board-view model="crm:lead" columns="20, phone: 10" page="30" lane-page="phone: 2" lanes="4" />'));
+  assert.deepEqual(board, { id: "crm:lead_list", kind: "board", model: "crm:lead", page: 30, lanes: 4, options: { columns: { all: 20, phone: 10 }, lane_page: { phone: 2 } } });
+  assert.deepEqual(await options("list", 'page="phone: 40"'), { page: { phone: 40 } });
+  assert.deepEqual(await options("timeline", 'rows="desktop: 10000, 1"'), { rows: { all: 1, desktop: 10_000 } });
+  // A bad plain size keeps its code, a bad value in the class form is the option's.
+  await refusedOption("board", 'page="0"', "ZN-E517", /page "0" is not a size/);
+  for (const value of ["0, phone: 10", "phone: 0", "phone: 10001", "05, phone: 1", "+5, phone: 1", "20, 30", ",", ":", "20,"]) await refusedOption("board", `page="${value}"`, "ZN-M226", /page/);
+});
+
+test("a size with a value per device class on a kind without that option is refused (ZN-M225)", async () => {
+  await refusedOption("calendar", 'page="phone: 10"', "ZN-M225", /a calendar view takes no page\n {2}fix: remove it, or use one of: mode \(beside the root's own model, name, label, group-by, start, end\)$/);
+  await refusedOption("list", 'columns="20, phone: 5"', "ZN-M225", /a list view takes no columns\n {2}fix: remove it, or use one of: presentation, sticky-columns, resize, page, groups, group-page \(beside the root's own model, name, label, group-by, start, end\)$/);
+  await refusedOption("form", 'rows="phone: 5"', "ZN-M225", /a form view takes no rows\n/);
+  await refusedOption("mail-timeline", 'page="phone: 10"', "ZN-M225", /a mail:timeline view takes no page\n/);
+  // The plain form is written as before, and zn check judges it.
+  assert.equal((await entry(VIEW('<calendar-view model="crm:lead" page="10" />'))).page, 10);
+  assert.equal((await entry(VIEW('<mail-timeline-view model="crm:lead" page="10" />'))).page, 10);
+});
+
+test("an attribute that is neither the root's own nor an option of the kind is refused with the kind's options (ZN-M225)", async () => {
+  await refusedOption("list", 'color="red"', "ZN-M225", /fix: remove it, or use one of: presentation, sticky-columns, resize, page, groups, group-page \(beside the root's own model, name, label, group-by, page, columns, lanes, lane-page, rows, start, end\)$/);
+  // Only the exact kebab form is the option.
+  for (const name of ["sticky_columns", "Sticky-Columns", "stickyColumns", "sticky--columns", "sticky-columns-", "group_page"]) await refusedOption("list", `${name}="1"`, "ZN-M225", new RegExp(`has no option ${name}\n`));
+  await refusedOption("list", 'mode="week"', "ZN-M225", /a list view has no option mode/);
+  // A framework kind the table does not list, a module's kind and a kind nobody knows declare none.
+  await refusedOption("form", 'resize="true"', "ZN-M225", /a form view has no option resize\n {2}fix: remove it: a form view has no options \(beside the root/);
+  await refusedOption("mail-timeline", 'resize="true"', "ZN-M225", /a mail:timeline view has no option resize/);
+  await refusedOption("mail-list", 'resize="true"', "ZN-M225", /a mail:list view has no option resize/);
+  await refusedOption("bord", 'resize="true"', "ZN-M225", /a bord view has no option resize/);
+  // A retired option is not offered.
+  await withScratch(async (dir) => {
+    writeModule(dir, { "views/a.vue": VIEW('<list-view model="crm:lead" color="red" />') });
+    assert.throws(() => viewFileOf(dir, "crm", "a", viewCaps(), [], changed("list", "resize", { retired: "presentation" })), /use one of: presentation, sticky-columns, page, groups, group-page \(/);
+  });
+  // A long name is cut in the message.
+  await refusedOption("list", `${"x".repeat(5000)}="1"`, "ZN-M225", /has no option x{64}\.\.\.\n/);
+  await refusedOption("k".repeat(5000), 'x="1"', "ZN-M225", /: a k{64}\.\.\. view has no option x\n/);
+});
+
+test("a name every object inherits is no kind, option or device class", async () => {
+  await refusedOption("list", 'constructor="1"', "ZN-M225", /a list view has no option constructor/);
+  await refusedOption("constructor", 'constructor="1"', "ZN-M225", /a constructor view has no option constructor/);
+  await refusedOption("constructor", 'name="lead_list" page="phone: 1"', "ZN-M225", /a constructor view takes no page\n/);
+  for (const name of ["__proto__", "toString", "hasOwnProperty", "to-string"]) await refusedOption("list", `${name}="1"`, "ZN-M225", new RegExp(`has no option ${name}\n`));
+  for (const name of ["constructor", "__proto__", "length"]) await refusedOption("list", `sticky-columns="${name}: 1"`, "ZN-M226", new RegExp(`"${name}", which is no device class`));
+  assert.equal((await entry(VIEW('<constructor-view model="crm:lead" />'))).kind, "constructor", "without an attribute it is zn check's, as any unknown kind");
+});
+
+test("an option's value that does not parse or that the option does not take is refused at its line (ZN-M226)", async () => {
+  const cases: readonly (readonly [kind: string, attribute: string, why: RegExp])[] = [
+    ["list", "resize", /resize has no value/],
+    ["list", 'resize=""', /resize is empty/],
+    ["list", 'sticky-columns=" "', /sticky-columns is empty/],
+    ["list", 'sticky-columns=" 1"', /sticky-columns starts or ends with a space/],
+    ["list", 'sticky-columns="phone: 1 "', /sticky-columns starts or ends with a space/],
+    ["list", 'sticky-columns="1,"', /sticky-columns has an empty entry/],
+    ["list", 'sticky-columns=",phone: 1"', /sticky-columns has an empty entry/],
+    ["list", 'sticky-columns="1,,phone: 1"', /sticky-columns has an empty entry/],
+    ["list", 'sticky-columns="phone:"', /sticky-columns entry "phone:" is not a value or <class>: <value>/],
+    ["list", 'sticky-columns=": 1"', /entry ": 1" is not a value/],
+    ["list", 'sticky-columns="phone: 1: 2"', /entry "phone: 1: 2" is not a value/],
+    ["list", 'sticky-columns="phone: 1, phone: 2"', /sticky-columns has two values for phone/],
+    ["list", 'sticky-columns="1, 2"', /sticky-columns has two general values/],
+    ["list", 'sticky-columns="1, 1"', /sticky-columns has two general values/],
+    ["list", 'sticky-columns="watch: 1"', /sticky-columns has a value for "watch", which is no device class\n {2}fix: use one of: phone, tablet, desktop/],
+    ["list", 'sticky-columns="Phone: 1"', /"Phone", which is no device class/],
+    ["list", 'sticky-columns="all: 5"', /sticky-columns has a value for "all", which is no device class\n {2}fix: write the value for every device alone/],
+    ["board", 'page="all: 5"', /page has a value for "all"/],
+    ["list", 'resize="phone: true"', /resize has one value for every device/],
+    ["list", 'resize="true, phone: false"', /resize has one value for every device/],
+    ["calendar", 'mode="month, phone: day"', /mode has one value for every device/],
+    ["list", 'sticky-columns="9"', /sticky-columns "9" is not a whole number from 0 to 8/],
+    ["list", 'sticky-columns="phone: 9"', /sticky-columns "9" for phone is not a whole number from 0 to 8/],
+    ["list", 'sticky-columns="-1"', /"-1" is not a whole number/],
+    ["list", 'sticky-columns="+1"', /"\+1" is not a whole number/],
+    ["list", 'sticky-columns="01"', /"01" is not a whole number/],
+    ["list", 'sticky-columns="00"', /"00" is not a whole number/],
+    ["list", 'sticky-columns="1.0"', /"1\.0" is not a whole number/],
+    ["list", 'sticky-columns="1e0"', /"1e0" is not a whole number/],
+    ["list", 'sticky-columns="true"', /"true" is not a whole number/],
+    ["list", 'groups="0"', /groups "0" is not a whole number from 1 to 10000/],
+    ["list", 'groups="10001"', /groups "10001" is not a whole number from 1 to 10000/],
+    ["list", 'group-page="05"', /group-page "05" is not a whole number/],
+    ["list", 'resize="TRUE"', /resize "TRUE" is not true or false/],
+    ["list", 'resize="1"', /resize "1" is not true or false/],
+    ["list", 'resize="resize"', /resize "resize" is not true or false/],
+    ["list", 'presentation="Cards"', /presentation "Cards" is not one of: cards, table/],
+    ["list", 'presentation="grid"', /presentation "grid" is not one of: cards, table/],
+    ["chart", `type="a${"b".repeat(32)}"`, /type "ab+" is not a name/],
+    ["chart", 'type="Bar"', /type "Bar" is not a name of at most 32 characters/],
+    ["chart", 'type="bar-chart"', /"bar-chart" is not a name/],
+    ["chart", 'type="1bar"', /"1bar" is not a name/],
+    ["chart", `type="${"x".repeat(MAX_VIEW_ATTR_BYTES)}"`, /type "x{64}"\.\.\. is not a name/],
+  ];
+  for (const [kind, attribute, why] of cases) await refusedOption(kind, attribute, "ZN-M226", why);
+  // One past each end of a range that does not start at 0.
+  const table = changed("list", "sticky_columns", { type: { kind: "int", min: 2, max: 8 }, default: 2 });
+  await withScratch(async (dir) => {
+    const of = (value: string): ViewJson => {
+      writeModule(dir, { "views/a.vue": VIEW(`<list-view model="crm:lead" sticky-columns="${value}" />`) });
+      const read = viewFileOf(dir, "crm", "a", viewCaps(), [], table);
+      assert.ok(!("ops" in read));
+      return read;
+    };
+    assert.deepEqual(of("2").options, { sticky_columns: 2 });
+    assert.deepEqual(of("8").options, { sticky_columns: 8 });
+    for (const value of ["0", "1", "9"]) assert.throws(() => of(value), /ZN-M226: views\/a\.vue:2: sticky-columns "\d" is not a whole number from 2 to 8/);
+  });
+});
+
+test("the example in a refusal comes from the option's type, so a default the client decides (null) needs none", async () => {
+  const examples: readonly (readonly [kind: string, name: string, change: Partial<ViewOption>, example: string])[] = [
+    ["list", "groups", {}, "1"],
+    ["list", "groups", { type: { kind: "int", min: 3, max: 9 } }, "3"],
+    ["list", "groups", { type: { kind: "bool" } }, "true"],
+    ["list", "groups", { type: { kind: "enum", values: ["week", "day"] } }, "week"],
+    ["list", "groups", { type: { kind: "name", max: 8 } }, "bar"],
+  ];
+  await withScratch(async (dir) => {
+    writeModule(dir, { "views/a.vue": VIEW('<list-view model="crm:lead" groups="phone:" />') });
+    for (const [kind, name, change, example] of examples) {
+      const table = changed(kind, name, { ...change, default: null as unknown as number });
+      assert.throws(() => viewFileOf(dir, "crm", "a", viewCaps(), [], table), new RegExp(`ZN-M226: views/a\\.vue:2: groups entry "phone:" is not a value or <class>: <value>\\n {2}fix: .* e\\.g\\. phone: ${example}$`));
+    }
+  });
+});
+
+test("a built view's plain sizes laid under its options resolve to what the author wrote, until the top-level sizes go", async () => {
+  const board = await entry(VIEW('<board-view model="crm:lead" page="30" columns="25, phone: 5" />'));
+  const view = { page: board.page, columns: board.columns, lanes: board.lanes, lane_page: board.lane_page, rows: board.rows, ...board.options };
+  assert.equal(resolveOption("board", "page", "desktop", { view }), 30);
+  assert.equal(resolveOption("board", "page", "phone", { view }), 30, "over the kind's own default for a phone");
+  assert.equal(resolveOption("board", "columns", "desktop", { view }), 25);
+  assert.equal(resolveOption("board", "columns", "phone", { view }), 5);
+  assert.equal(resolveOption("board", "lanes", "desktop", { view }), 10, "a size the view leaves out is the default");
+});
+
+test("a retired option is written with a warning that names its replacement (ZN-M227), and its value is still checked", async () => {
+  const table = changed("list", "sticky_columns", { retired: "group_page" });
+  await withScratch(async (dir) => {
+    writeModule(dir, {
+      "views/b_list.vue": VIEW('<list-view model="crm:lead"\n    sticky-columns="1, phone: 2" />'),
+      "views/a_list.vue": VIEW('<list-view model="crm:lead" sticky-columns="3" resize="false" />'),
+    });
+    const warnings: BuildWarning[] = [];
+    const out = withViews(dir, HEAD, viewCaps(), warnings, table);
+    assert.deepEqual(out.views?.map((v) => v.options), [{ resize: false, sticky_columns: 3 }, { sticky_columns: { all: 1, phone: 2 } }]);
+    const message = "sticky-columns is retired: group-page replaces it, so set group-page instead";
+    assert.deepEqual(warnings, [
+      { code: "ZN-M227", file: "views/a_list.vue", line: 2, message },
+      { code: "ZN-M227", file: "views/b_list.vue", line: 3, message },
+    ]);
+    const none: BuildWarning[] = [];
+    withViews(dir, HEAD, viewCaps(), none);
+    assert.deepEqual(none, [], "no option is retired today");
+    writeModule(dir, { "views/a_list.vue": VIEW('<list-view model="crm:lead" sticky-columns="9" />') });
+    assert.throws(() => withViews(dir, HEAD, viewCaps(), [], table), /ZN-M226: views\/a_list\.vue:2: sticky-columns "9"/);
+  });
+});
+
+test("a build answers a retired option's warning in its result, a reused build too", async () => {
+  // None is retired today, so the table the build reads holds one for the length of this test.
+  const resize = VIEW_OPTIONS.kinds["list"]?.["resize"];
+  assert.ok(resize !== undefined);
+  Object.assign(resize, { retired: "presentation" });
+  try {
+    await withScratch(async (dir) => {
+      const root = writeModule(join(dir, "crm"), {
+        "module.ts": MODULE_TS("crm"),
+        "models/lead.ts": 'import { model, f } from "@znova/sdk";\nexport const Lead = model("crm:lead", { label: "Lead", help: "A lead", fields: { name: f.string("Name").help("Who").pii(false) } });\n',
+        "views/lead_list.vue": VIEW('<list-view model="crm:lead"\n    resize="false" />'),
+      });
+      const want = [{ code: "ZN-M227", file: "views/lead_list.vue", line: 3, message: "resize is retired: presentation replaces it, so set presentation instead" }];
+      const run = { dirs: [root], cache: join(dir, "cache") };
+      const [built] = await buildMany(run);
+      assert.deepEqual([built?.reused, built?.warnings], [false, want]);
+      assert.deepEqual(built?.manifest.views?.[0]?.options, { resize: false });
+      // The first build wrote the lockfile, so the second is the first a later one may reuse.
+      await buildMany(run);
+      const [again] = await buildMany(run);
+      assert.deepEqual([again?.reused, again?.warnings], [true, want]);
+    });
+  } finally {
+    Reflect.deleteProperty(resize, "retired");
+  }
+});
+
+test("the root holds at most MAX_VIEW_ATTRS attributes of at most MAX_VIEW_ATTR_BYTES bytes, counted before a value is read (ZN-E519)", async () => {
+  const extra = (count: number): string => Array.from({ length: count }, (_, i) => `x${i}="1"`).join(" ");
+  await refused(VIEW(`<list-view model="crm:lead"\n    ${extra(MAX_VIEW_ATTRS - 1)} />`), "ZN-M225", /has no option x0/, 3);
+  await refused(VIEW(`<list-view model="crm:lead"\n    ${extra(MAX_VIEW_ATTRS)} />`), "ZN-E519", /<list-view> holds 65 attributes, more than 64/, 2);
+  const label = "é".repeat(MAX_VIEW_ATTR_BYTES / 2);
+  assert.equal((await entry(VIEW(`<list-view model="crm:lead" label="${label}" />`))).label, label);
+  await refused(VIEW(`<list-view model="crm:lead"\n    label="${label}x" />`), "ZN-E519", /the attribute label's value is 4097 bytes, more than 4096/, 3);
+  // Before any grammar: each of these would be refused by its own.
+  const long = "x".repeat(MAX_VIEW_ATTR_BYTES + 1);
+  for (const key of ["group-by", "page", "start", "sticky-columns", "color", "name"]) await refused(VIEW(`<list-view model="crm:lead"\n    ${key}="${long}" />`), "ZN-E519", /value is 4097 bytes/, 3);
+});
+
+test("the root's own attributes are zn-engine's root attributes and kind keys", () => {
+  const engine = (file: string): string => readFileSync(join(REPO, "crates/zn-engine/src", file), "utf8");
+  const root = /const ROOT_ATTRIBUTES: \[&str; (\d+)\] = \[([^\]]+)\];/.exec(engine("view_options.rs"));
+  const names = [...(root?.[2] ?? "").matchAll(/"([a-z-]+)"/g)].map((m) => m[1]);
+  assert.equal(names.length, Number(root?.[1]));
+  const types = engine("view_types.rs");
+  const all = /pub const ALL: \[ViewKey; (\d+)\] = \[([^\]]+)\];/.exec(types);
+  const keys = [...(all?.[2] ?? "").matchAll(/ViewKey::(\w+)/g)].map((m) => m[1] ?? "");
+  assert.equal(keys.length, Number(all?.[1]));
+  /** The `match` arms of one of `ViewKey`'s functions: variant to text. */
+  const arms = (name: string): ReadonlyMap<string | undefined, string | undefined> => {
+    const body = new RegExp(`pub fn ${name}\\(self\\) -> &'static str \\{([^]*?)\\n {4}\\}`).exec(types)?.[1] ?? "";
+    return new Map([...body.matchAll(/ViewKey::(\w+) => "([a-z_-]+)"/g)].map((m) => [m[1], m[2]]));
+  };
+  const [named, written] = [arms("name"), arms("written")];
+  assert.equal(named.size, keys.length);
+  assert.deepEqual([...ROOT_KEYS].sort(), [...names, ...keys.map((key) => written.get(key) ?? named.get(key))].sort());
+});
+
+test("a value the SDK writes for each option of the table passes the manifest schema", async () => {
+  const schemas = new SchemaSet(SPEC);
+  const manifest = readJson(join(SPEC, "examples", "contacts", "dist/manifest.json")) as Record<string, unknown>;
+  const sample = (option: ViewOption): OptionScalar => {
+    const { type } = option;
+    return type.kind === "int" ? type.max : type.kind === "size" ? MAX_VIEW_PAGE : type.kind === "bool" ? false : type.kind === "enum" ? (type.values[0] ?? "") : `a${"b".repeat(type.max - 1)}`;
+  };
+  await withScratch(async (dir) => {
+    for (const [kind, of] of Object.entries(VIEW_OPTIONS.kinds)) {
+      for (const [name, option] of Object.entries(of)) {
+        const value = sample(option);
+        const attribute = name.replaceAll("_", "-");
+        const forms: readonly (readonly [string, OptionValueJson])[] = option.devices
+          ? [[`${String(value)}, tablet: ${String(value)}`, { all: value, tablet: value }], [`phone: ${String(value)}`, { phone: value }]]
+          : [[String(value), value]];
+        for (const [text, want] of forms) {
+          writeModule(dir, { "views/a.vue": VIEW(`<${kind}-view model="contacts:contact" ${attribute}="${text}" />`) });
+          const view = viewOf(dir, "contacts", "a");
+          assert.deepEqual(view.options, { [name]: want }, `${kind} ${name}`);
+          assert.deepEqual(schemas.validate("manifest.schema.json", { ...manifest, views: [view] }), [], `${kind} ${name}`);
+        }
+      }
+    }
   });
 });

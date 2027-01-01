@@ -125,7 +125,9 @@ declare module "node:child_process" {
     destroy(): void;
   }
   interface Writable {
-    end(data: string | Uint8Array): void;
+    /** `written` runs once the data was handed to the system. */
+    write(data: string | Uint8Array, written?: () => void): boolean;
+    end(data?: string | Uint8Array): void;
     destroy(): void;
     on(event: "error", listener: (error: Error) => void): void;
   }
@@ -230,7 +232,14 @@ declare module "node:process" {
     on(event: "uncaughtException" | "unhandledRejection", listener: (error: unknown) => void): void;
     on(event: "exit", listener: () => void): void;
     removeListener(event: "uncaughtException" | "unhandledRejection", listener: (error: unknown) => void): void;
-    readonly stdin: AsyncIterable<string> & { setEncoding(encoding: "utf8"): void };
+    readonly stdin: AsyncIterable<string> & {
+      setEncoding(encoding: "utf8"): void;
+      on(event: "data", listener: (chunk: string) => void): void;
+      on(event: "end", listener: () => void): void;
+      on(event: "error", listener: (error: Error) => void): void;
+      /** Stop keeping the process alive for it; a pipe has it, a file does not. */
+      unref?: () => void;
+    };
     readonly stdout: Stream;
     readonly stderr: Stream;
   };

@@ -100,9 +100,11 @@ of range is ZN-M122.
 A module folder's definitions (everything but node_modules, dist, .git and the top-level data/ and
 demo/ folders, which hold shipped records that install reads from the folder and are never copied,
 counted or capped) may total ZN_BUILD_COPY_BYTES bytes (default 33554432, 1 to 1073741824; more is
-ZN-M037). One sandbox may run ZN_BUILD_SANDBOX_MS milliseconds (default 60000, 1000 to 3600000), hold
-ZN_BUILD_SANDBOX_HEAP_MB MiB of heap (default 256, 64 to 4096) and send ZN_BUILD_RESULT_BYTES bytes of
-result (default 16777216, 1048576 to 268435456); a value out of range is ZN-M122.
+ZN-M037; whatever it allows, the check's answer for one folder is read as one string, at most about
+512 MiB, and a longer one is ZN-M036). One sandbox may run ZN_BUILD_SANDBOX_MS milliseconds (default
+60000, 1000 to 3600000), hold ZN_BUILD_SANDBOX_HEAP_MB MiB of heap (default 256, 64 to 4096) and send
+ZN_BUILD_RESULT_BYTES bytes of result (default 16777216, 1048576 to 268435456); a value out of range is
+ZN-M122.
 
 After the build, the shipped records of each folder (data/*.json and demo/*.json, docs/structure.md section 3)
 are checked against its manifest without a database, and any finding fails the run (exit status 1, one
@@ -132,8 +134,9 @@ each time it is used); more is refused (ZN-M036).
 A get compute in an exported model() or extend() whose body is only add, sub, mul, div or round of
 @znova/sdk/decimal on decimal or money fields of its uses (and decimal string literals) prints a warning
 on stderr (ZN-M111) with the formula that would run in SQL instead, when that formula records and its
-scale fits the field; at most 50 per module folder, then one line with how many more. Warnings change
-neither the manifest nor the exit status.
+scale fits the field; at most 50 per module folder, then one line with how many more. A view that sets a
+retired option prints one too (ZN-M227), naming the option that replaces it. Warnings change neither the
+manifest nor the exit status.
 
 A name that disappears alone is retired. A name that disappears while another appears in the same
 model fails the build until --rename or --retire says which.
