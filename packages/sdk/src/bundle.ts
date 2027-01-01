@@ -49,7 +49,7 @@ const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const IMPORT = /^import\s*\{([^}]*)\}\s*from\s*(["'])([^"'\r\n]*)\2[ \t]*;?/;
 /** An import statement starting a line below the top of the file. */
 const LATE_IMPORT = /^[ \t]*import\s*(?:[\w$*{][^\n;]*\bfrom\s*)?["'][^"'\n]*["']/m;
-const IMPORT_FIX = 'import named functions of other logic files or SDK libraries at the top of the file: import { name } from "./file.ts" or "@znova/sdk/decimal"; types with import type';
+const IMPORT_FIX = 'import named functions of other logic files or SDK libraries at the top of the file: import { name } from "./file.ts", "@znova/sdk/decimal" or "@znova/sdk/date"; types with import type';
 const DATA_URL = "data:text/javascript;charset=utf-8,";
 
 const form = (reason: string, fix = IMPORT_FIX): DefinitionError => new DefinitionError(reason, fix, CODES.logicForm);
@@ -111,7 +111,7 @@ export function splitImports(
       if (!IDENT.test(name)) throw form(`${where} imports ${JSON.stringify(name)}: renaming imports (as) is not supported, logic files share one scope`);
     }
     if (specifier === "@znova/sdk") {
-      if (imported.length > 0) throw form(`${where} imports ${imported.join(", ")} from @znova/sdk: logic runs without the SDK`, "import only types from @znova/sdk (import type { ... }); functions from an SDK library such as @znova/sdk/decimal");
+      if (imported.length > 0) throw form(`${where} imports ${imported.join(", ")} from @znova/sdk: logic runs without the SDK`, "import only types from @znova/sdk (import type { ... }); functions from an SDK library (@znova/sdk/decimal, @znova/sdk/date)");
     } else if (isModuleLibrary(specifier)) {
       // `import { type Rounding }` leaves no name: nothing to inline.
       if (imported.length > 0) libraries.set(specifier, [...(libraries.get(specifier) ?? []), ...imported]);
@@ -314,7 +314,7 @@ export function splitAuthored(file: string, text: string, folder: "lib" | "model
   return { text: out, deps, names, libraries, sdk };
 }
 
-const AUTHORED_FIX = 'import at the top: { model, f } from "@znova/sdk", helpers from "../lib/<file>.ts", { add } from "@znova/sdk/decimal"; types with import type';
+const AUTHORED_FIX = 'import at the top: { model, f } from "@znova/sdk", helpers from "../lib/<file>.ts", { add } from "@znova/sdk/decimal", { addDays } from "@znova/sdk/date"; types with import type';
 
 /** Per SDK library the files use, sorted by specifier: each `[file, name]` imported from it. */
 function libraryImports(parsed: ReadonlyMap<string, ReturnType<typeof splitImports>>): [string, [string, string][]][] {

@@ -159,9 +159,9 @@ Runs the tests of the built module in dir (the current folder by default): model
 lib/*.test.ts and logic/*.test.ts, inside QuickJS, the engine production runs logic in, against the
 module's built bundle (dist/logic.js; rebuild with zn build first). The SDK turns the tests into one
 engine module (types stripped, line and column kept); they import node:test (test, describe, it),
-node:assert/strict, SDK libraries (@znova/sdk/decimal, @znova/sdk/testing), and what the file beside
-them exports (a model test: the model from ./<entity>.ts, helpers from ../lib/<file>.ts). Failures
-show the test file and line.
+node:assert/strict, SDK libraries (@znova/sdk/decimal, @znova/sdk/date, @znova/sdk/testing), and what
+the file beside them exports (a model test: the model from ./<entity>.ts, helpers from
+../lib/<file>.ts). Failures show the test file and line.
 --json prints {module, passed, failed, skipped, tests: [{file, name, ok, skip, message, at}]}
 (message and at are null when there is none).
 Node.js and the SDK are found as for zn build.

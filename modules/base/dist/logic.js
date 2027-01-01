@@ -410,6 +410,8 @@ function digits(n        )         {
 
 
 
+
+
        function formatInstant(instant         )         {
   if (!finite(instant)) throw new RangeErrorOf("formatInstant: an instant is a number of milliseconds since 1970-01-01");
 

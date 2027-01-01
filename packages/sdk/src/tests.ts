@@ -49,7 +49,7 @@ const ASSERTIONS = new Set([
   "ok", "equal", "notEqual", "strictEqual", "notStrictEqual", "deepEqual", "notDeepEqual", "deepStrictEqual",
   "notDeepStrictEqual", "throws", "doesNotThrow", "match", "doesNotMatch", "fail", "strict", "AssertionError",
 ]);
-const FIX = 'import test, it, describe from "node:test", assert from "node:assert/strict", what "./<file>.ts" (or "../lib/<file>.ts" beside a model) exports, and SDK libraries such as "@znova/sdk/decimal"; types with import type';
+const FIX = 'import test, it, describe from "node:test", assert from "node:assert/strict", what "./<file>.ts" (or "../lib/<file>.ts" beside a model) exports, and SDK libraries such as "@znova/sdk/decimal" and "@znova/sdk/date"; types with import type';
 /** The folders that hold tests, in run order. */
 const TEST_FOLDERS = ["lib", "models", "logic"] as const;
 type TestFolder = (typeof TEST_FOLDERS)[number];

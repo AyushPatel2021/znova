@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { addMonths, endOfMonth, formatDate, formatInstant, isoWeekOf, isoYearOf, monthsBetween, parseDate, parseInstant, weekdayOf } from "@znova/sdk/date";
+
 import {
   cleanLayouts,
   COLUMN_WIDTH_MAX,
@@ -205,4 +207,30 @@ test("pruneLayouts takes a device used after the day as used on the day, so it a
   // 90 days later it is dropped like any other, instead of holding its place until mid 2027.
   const later = pruneLayouts(pruned, "d0", "2027-03-25");
   assert.deepEqual(Object.keys(later["a:list"]?.devices ?? {}), ["d0"]);
+});
+
+// The library's vectors run under Node (packages/sdk/test/date.test.ts). `zn test` runs this file in QuickJS, the engine
+// production has, so a sample of each kind is here.
+test("the date library gives the same answers in the engine", () => {
+  const months: [string, number, string][] = [
+    ["2026-01-31", 1, "2026-02-28"],
+    ["2024-01-31", 1, "2024-02-29"],
+    ["2024-02-29", 12, "2025-02-28"],
+    ["2026-03-31", -1, "2026-02-28"],
+    ["1969-11-30", 3, "1970-02-28"],
+  ];
+  for (const [from, n, to] of months) {
+    const day = parseDate(from) ?? NaN;
+    assert.equal(formatDate(addMonths(day, n)), to, from);
+    assert.equal(monthsBetween(day, addMonths(day, n)), n, from);
+  }
+  assert.equal(formatDate(endOfMonth(parseDate("2000-02-01") ?? NaN)), "2000-02-29");
+  // A week belongs to the year its Thursday is in.
+  const friday = parseDate("2021-01-01") ?? NaN;
+  assert.deepEqual([weekdayOf(friday), isoYearOf(friday), isoWeekOf(friday)], [5, 2020, 53]);
+  assert.deepEqual([parseDate("0001-01-01"), parseDate("9999-12-31"), parseDate("2023-02-29")], [-719162, 2932896, null]);
+  assert.equal(parseInstant("2026-07-01T00:00:00.000001+05:45"), 1782843300000.001);
+  assert.equal(formatInstant(1782843300000.001), "2026-06-30T18:15:00.000001Z");
+  assert.equal(formatInstant(-0.001), "1969-12-31T23:59:59.999999Z");
+  assert.throws(() => addMonths(0.5, 1), (error) => error instanceof RangeError && error.message === "addMonths: a date is a whole number of days since 1970-01-01");
 });

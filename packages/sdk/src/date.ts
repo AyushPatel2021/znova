@@ -273,7 +273,9 @@ export function parseInstant(text: string): Instant | null {
 
 /**
  * `YYYY-MM-DDTHH:MM:SSZ` in UTC, with the decimals of the second when there are any (to the microsecond, trailing
- * zeros cut): the form the record API writes.
+ * zeros cut): the form the record API writes. The last 16 microseconds of the year 9999 have no double of their own, so a
+ * stored `9999-12-31T23:59:59.999999Z` reads as the first instant of the year 10000, and throws here like any other outside
+ * the years.
  */
 export function formatInstant(instant: Instant): string {
   if (!finite(instant)) throw new RangeErrorOf("formatInstant: an instant is a number of milliseconds since 1970-01-01");
