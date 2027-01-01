@@ -156,18 +156,18 @@ pub const TEST: &str = "\
 zn test [dir] [--json]
 
 Runs the tests of the built module in dir (the current folder by default): tests/lib/*.test.ts,
-tests/models/*.test.ts and tests/logic/*.test.ts, inside QuickJS, the engine production runs logic in,
-against the module's built bundle (dist/logic.js; rebuild with zn build first). The SDK turns the tests into one
-engine module (types stripped, line and column kept); they import node:test (test, describe, it),
-node:assert/strict, SDK libraries (@znova/sdk/decimal, @znova/sdk/testing), and what any models/,
-lib/ or logic/ file exports (../../models/<entity>.ts, ../../lib/<file>.ts). Failures show the test
-file and line.
+tests/models/*.test.ts and tests/logic/*.test.ts, inside QuickJS, the engine production runs logic
+in, against the module's built bundle (dist/logic.js; rebuild with zn build first). The SDK turns the
+tests into one engine module (types stripped, line and column kept); they import node:test (test,
+describe, it), node:assert/strict, SDK libraries (@znova/sdk/decimal, @znova/sdk/testing), and what
+any models/, lib/ or logic/ file exports (../../models/<entity>.ts, ../../lib/<file>.ts). Failures
+show the test file and line.
 tests/ mirrors the module folder: the test of <path>.ts is tests/<path>.test.ts. The tests of other
-folders need files the bundle does not hold, so they run under node --test only; they are listed after
+folders need files the bundle does not hold, so they run under node --test only and are listed after
 the results. A test beside its file, a folder of tests/ that mirrors none and a file that is not a
 *.test.ts are refused (ZN-C709).
---json prints {module, passed, failed, skipped, tests: [{file, name, ok, skip, message, at}], node:
-[file]} (message and at are null when there is none; node holds the files only node --test runs).
+--json prints {module, passed, failed, skipped, tests: [{file, name, ok, skip, message, at}],
+node: [file]} (message and at are null when there is none; node: the files only node --test runs).
 Node.js and the SDK are found as for zn build.
 The compile limits come from ZN_LOGIC_COMPILE_MS, ZN_LOGIC_COMPILE_SLOTS and ZN_LOGIC_COMPILE_BYTES
 (docs/structure.md section 7); a value outside its range refuses with ZN-H430 before any module is

@@ -994,8 +994,9 @@ zn build [dir...] [zn-build options]            the SDK's zn-build: manifest, lo
                                                 shipped data of each is checked (fails on a finding)
 zn check [dir...] [--json]                      engine checks plus the bundle loaded in QuickJS:
                                                 every finding with code, file, line, fix
-zn test [dir] [--json]                          model, lib and logic tests in QuickJS against the
-                                                built bundle
+zn test [dir] [--json]                          tests/models, tests/lib and tests/logic in QuickJS
+                                                against the built bundle; names the tests only
+                                                `node --test` runs (`node` in --json)
 zn plan [--json]                                schema plan of ZN_MODULE_PATH, risk levels, SHA-256,
                                                 and the contract a release still waits for
                                                 (pending_contract in --json); no plan while an

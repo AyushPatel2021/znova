@@ -1,6 +1,7 @@
 // Report definitions (decisions 7.24 part 3): one folder per report, `reports/quotation/quotation.ts`
-// beside its layout `quotation.html` and an optional `assets/` folder of images. The layout is in the template language, which `zn check` reads (ZN-E495-ZN-E499); the build
-// adds its text and the asset names to the manifest (`template-files.ts`).
+// beside its layout `quotation.html` and an optional `assets/` folder of images. The layout is in the
+// template language, which `zn check` reads (ZN-E495-ZN-E499); the build adds its text and the asset names to
+// the manifest (`template-files.ts`).
 //
 //   export const Quotation = report("sales:quotation", {
 //     label: "Quotation", help: "The quotation sent to the customer.",
