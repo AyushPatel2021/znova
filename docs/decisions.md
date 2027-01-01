@@ -682,8 +682,8 @@ without the key or as text before, is refused too; and `get`, `test` and `batch`
 **The sandbox threat list and its finish line** (owner, 2026-12-29). Both places module code runs, the logic runtime
 (this section) and the build's definitions and data sandboxes (section 4), are held to one threat list,
 `docs/sandbox-threats.md`: every escape or abuse class, its defence, the test that proves it, and its state (closed,
-open with its issue, or out of scope with the reason). Hardening passes end once every class is closed or out of
-scope (#925). From then on a change to either sandbox's defences needs one of two things. A new threat: a class
+open with its issue, or out of scope with the reason). Hardening passes ended when every class was closed or out of
+scope (#925). Since then a change to either sandbox's defences needs one of two things. A new threat: a class
 added to the list in the same PR with the test that proves its defence; a new surface (a host function such as
 `host.read`, a global or intrinsic, a Node or engine upgrade that changes what is reachable, a new grant or flag)
 counts as one, and adds or reopens its class in the same PR. Or a finding with a working exploit on the pinned

@@ -76,6 +76,8 @@
 //!   whose json value has an `id`, nests as deep as one may (123 levels) and changes after the call. The
 //!   second order's terms say what the run reads back: the lists after the writes, and the code each read
 //!   of a value it cannot know throws (#980).
+//! - `showParams`, which throws the params it is given as JSON text, for the action `tests/actions.rs`
+//!   adds (#925).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -374,6 +376,9 @@ export function writeOrders(batch, params) {
     extra.name = "Changed since";
   }, true, "sales:order", __writeS[0], __writeS[1], batch, params, __writeS[2]);
 }
+export function showParams(batch, params) {
+  throw new Error(JSON.stringify(params));
+}
 "#;
 
 fn example(module: &str) -> Result<Json> {
@@ -460,6 +465,7 @@ fn manifests_patched(patch: Patch<'_>) -> Result<(Vec<Manifest>, String)> {
         json!("openSet"),
         json!("openPage"),
         json!("writeOrders"),
+        json!("showParams"),
     ]);
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     test_access(&mut sales)?;

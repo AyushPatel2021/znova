@@ -2332,3 +2332,112 @@ fn ids_of(value: &Json) -> Vec<i64> {
         .filter_map(|v| v.as_i64().or_else(|| v["id"].as_i64()))
         .collect()
 }
+
+// ── What logic is given (docs/sandbox-threats.md R20) ──
+
+/// A same-origin `POST` to `path` from a client socket, with `cookie` when signed in: its status, the
+/// session cookie it sets and its body.
+async fn post_signed(
+    s: &Server,
+    path: &str,
+    cookie: Option<&str>,
+    body: &Json,
+) -> Result<(StatusCode, Option<String>, Json)> {
+    use axum::body::Body;
+    use axum::extract::{ConnectInfo, Request};
+    use axum::http::header;
+
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header(header::HOST, ACME)
+        .header("sec-fetch-site", "same-origin")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(cookie) = cookie {
+        req = req.header(header::COOKIE, cookie);
+    }
+    let mut req = req.body(Body::from(body.to_string()))?;
+    let client: std::net::SocketAddr = "192.0.2.10:50000".parse()?;
+    req.extensions_mut().insert(ConnectInfo(client));
+    let (status, headers, body) = s.send(req).await?;
+    let cookie = headers
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(|c| c.trim().to_owned());
+    Ok((status, cookie, body))
+}
+
+/// An action run by a signed-in user gets the fixed params and its arguments, and nothing of the
+/// session that carried the request: the action throws all it was given, the argument proves the text
+/// arrived, and neither the cookie's token nor the hash stored for it is in the answer.
+#[test]
+fn an_action_is_given_its_fixed_params_and_no_session_token() -> Result {
+    zn_sql::block_on(async {
+        let patch = |sales: &mut Json| -> Result {
+            sales["models"]
+                .as_array_mut()
+                .and_then(|models| models.iter_mut().find(|m| m["id"] == "sales:order"))
+                .and_then(|order| order["actions"].as_array_mut())
+                .ok_or("no actions of sales:order")?
+                .push(json!({
+                    "name": "show_params", "label": "Show params", "help": "Throws the params it is given",
+                    "function": "showParams", "ai": "never", "records": "none", "roles": ["sales:user"],
+                    "params": [
+                        { "name": "note", "label": "Note", "help": "Any text",
+                          "type": { "kind": "string", "max": 32 }, "required": true, "pii": false },
+                    ],
+                }));
+            Ok(())
+        };
+        let (s, auth) = common::shop::shop_signed_patched(&patch).await?;
+        let (auth, by) = (auth.ok_or("no auth")?, common::by()?);
+        let secret = ["fixture", "alice", "opaque", "value"].join("-");
+        auth.set_password(s.acme, 1, "alice@example.org", &secret, false, &by)
+            .await?;
+        let login = json!({ "login": "alice@example.org", "password": secret });
+        let (status, cookie, answer) = post_signed(&s, "/api/v1/auth/login", None, &login).await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let cookie = cookie.ok_or("no session cookie")?;
+        let token = zn_auth::token::from_cookie_header(&cookie).ok_or("no token")?;
+        let stored = zn_auth::token::presented(token).ok_or("not a session token")?;
+
+        let args = json!({ "note": "canary-argument" });
+        let (status, _, answer) = post_signed(
+            &s,
+            "/api/v1/models/sales:order/actions/show_params",
+            Some(&cookie),
+            &json!({ "args": args }),
+        )
+        .await?;
+        assert_eq!(
+            (status, &answer["code"]),
+            (StatusCode::UNPROCESSABLE_ENTITY, &json!("ZN-H423")),
+            "{answer}"
+        );
+        let message = answer["message"].as_str().ok_or("no message")?;
+        let thrown = message
+            .find('{')
+            .zip(message.rfind('}'))
+            .and_then(|(from, to)| message.get(from..=to))
+            .ok_or("no params in the message")?;
+        let params: Json = serde_json::from_str(thrown)?;
+        let keys: Vec<&str> = params
+            .as_object()
+            .ok_or("the params are an object")?
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            ["args", "companies", "company", "now", "today", "tz", "user"]
+        );
+        assert_eq!((&params["args"], &params["user"]), (&args, &json!("1")));
+        let whole = answer.to_string();
+        assert!(
+            !whole.contains(token) && !whole.contains(&stored),
+            "the session reached logic"
+        );
+        Ok(())
+    })?
+}
