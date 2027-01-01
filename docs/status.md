@@ -273,6 +273,10 @@ Deletes judged on settled values and one settle order (#984, #992; decisions 2.3
 its rule reads before it is judged, an unreadable record answers like a missing one there too, and every settle runs the
 compute groups by the plan's rank, so each reads final values and is written once
 (`crates/zn-server/tests/settle_order.rs`).
+Logic lookups and logic across modules (#1059, #1063), the reader: the manifest keys both designs add are read by name
+with any value, kept and written back, so a server of this release runs beside a newer one; a module that uses one is
+refused (`ZN-E625`, `check/unbuilt.rs`; the list: decisions 4.2 part 11.3). No SDK type and no dist moved. Next: checks on
+another module's model, which lifts `constraints` on an extension.
 
 ## Tooling, private research, release checklist
 

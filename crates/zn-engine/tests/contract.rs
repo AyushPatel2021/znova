@@ -787,3 +787,99 @@ fn filter_schema_groups_are_the_parsers() {
         );
     }
 }
+
+/// The keys a Rust type of the manifest takes: serde names them all when it refuses an unknown one. The
+/// value of `tag` picks the variant of a tagged type, and the tag is then a key too.
+fn rust_keys<T: serde::de::DeserializeOwned>(tag: Option<(&str, &str)>) -> Vec<String> {
+    let mut probe = json!({"zz_unknown": 0});
+    if let Some((key, value)) = tag {
+        probe[key] = json!(value);
+    }
+    let text = serde_json::from_value::<T>(probe)
+        .err()
+        .map_or_else(String::new, |e| e.to_string());
+    let mut names = text.split('`').skip(1).step_by(2).map(str::to_owned);
+    assert_eq!(names.next().as_deref(), Some("zz_unknown"), "{text}");
+    let mut keys: Vec<String> = names.chain(tag.map(|(key, _)| key.to_owned())).collect();
+    keys.sort();
+    keys
+}
+
+/// `spec/manifest.schema.json` lists exactly the keys of a model, an extension, a compute, an action, a
+/// schedule and a logic check the Rust types take, the ones that are not built yet too: those take any
+/// value and say so (docs/decisions.md 4.2 part 11.3, `ZN-E625`).
+#[test]
+fn the_schema_lists_the_rust_model_and_logic_keys() {
+    use zn_engine::manifest::{Action, Compute, Model, ModelExtension, Schedule};
+    let schema = read_json(&spec().join("manifest.schema.json"));
+    let defs = &schema["$defs"];
+    let logic = defs["constraint"]["oneOf"]
+        .as_array()
+        .and_then(|all| {
+            all.iter()
+                .find(|b| b["properties"]["kind"]["const"] == "logic")
+        })
+        .unwrap_or_else(|| panic!("the schema has a logic branch"));
+    let step: &[&str] = &["points", "runs", "batch", "finds", "then", "changes"];
+    let cases: [(&str, &Value, Vec<String>, &[&str]); 6] = [
+        (
+            "model",
+            &defs["model"],
+            rust_keys::<Model>(None),
+            &["points", "guards"],
+        ),
+        (
+            "extension",
+            &defs["extension"],
+            rust_keys::<ModelExtension>(None),
+            &["constraints", "overrides", "fills", "guards", "steps"],
+        ),
+        (
+            "compute",
+            &defs["compute"],
+            rust_keys::<Compute>(None),
+            &["points"],
+        ),
+        ("action", &defs["action"], rust_keys::<Action>(None), step),
+        (
+            "schedule",
+            &defs["schedule"],
+            rust_keys::<Schedule>(None),
+            &["runs", "finds", "then", "changes"],
+        ),
+        (
+            "logic constraint",
+            logic,
+            rust_keys::<Constraint>(Some(("kind", "logic"))),
+            &["finds"],
+        ),
+    ];
+    for (name, def, rust, unbuilt) in cases {
+        let listed = def["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{name} has properties"));
+        let mut keys: Vec<String> = listed.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys, rust,
+            "manifest.schema.json {name} keys differ from Rust"
+        );
+        for (key, value) in listed {
+            let text = value["description"].as_str().unwrap_or_default();
+            assert_eq!(
+                text.starts_with("Not built yet"),
+                unbuilt.contains(&key.as_str()),
+                "{name} {key}"
+            );
+            if unbuilt.contains(&key.as_str()) {
+                let only: Vec<&String> = value
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(k, _)| k)
+                    .collect();
+                assert_eq!(only, ["description"], "{name} {key} takes any value");
+            }
+        }
+    }
+}

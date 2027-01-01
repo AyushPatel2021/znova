@@ -253,4 +253,73 @@ mod tests {
         };
         assert!(fit(vec![bad], &[]).is_err());
     }
+
+    /// A newer release's state holds keys this release does not build (docs/decisions.md 4.2 part 11.3): it is
+    /// still read, serves as [`Fit::Older`] and is written back with every value as it was.
+    #[test]
+    fn a_newer_state_with_keys_not_built_yet_is_read_and_written_back() {
+        let value = json!([{"name": "rule", "where": ["id", "=", {"$row": "product"}], "take": 1}]);
+        let action = json!({
+            "name": "confirm", "label": "Confirm", "help": "Confirms orders", "function": "run",
+            "ai": "confirm", "records": "many", "points": value, "runs": value, "batch": {"of": [true]},
+            "finds": value, "then": value, "changes": {"shop:line": {"set": ["price"]}}
+        });
+        let compute = json!({"function": "sum", "depends": ["price"], "points": value});
+        let newer = json!({
+            "format": 1,
+            "module": {"name": "shop", "version": "1.1.0", "framework": "^0.1", "label": "Shop",
+                       "summary": "Shop"},
+            "models": [{
+                "id": "shop:order", "stable_id": 1, "label": "Order", "help": "An order",
+                "fields": [{"name": "total", "stable_id": 1, "label": "Total", "help": "Sum",
+                            "type": {"kind": "int"}, "compute": compute}],
+                "constraints": [{"kind": "logic", "name": "limit", "function": "limit",
+                                 "depends": ["total"], "message": "Too much", "finds": value}],
+                "actions": [action],
+                "points": value, "guards": value
+            }],
+            "extensions": [{
+                "target": "mail:message", "fields": [],
+                "constraints": value, "overrides": value, "fills": value, "guards": value,
+                "steps": [{"after": "send", "runAs": "shop:clerk", "then": null}]
+            }],
+            "schedules": [{"name": "nightly", "label": "Nightly", "help": "Every night",
+                           "cron": "0 2 * * *", "function": "run", "run_as": "shop:clerk",
+                           "runs": value, "finds": value, "then": value, "changes": {"shop:line": {}}}]
+        });
+        let state = json!({
+            "target": [newer], "installed": [newer], "retired_models": [], "retired_fields": [],
+            "tables": [], "columns": []
+        });
+        let recorded = Release {
+            id: 2,
+            phase: ReleasePhase::Expanded,
+            plan_sha256: String::new(),
+            state: state.clone(),
+            numbered_indexes: true,
+            ids_always: true,
+            steps: None,
+        };
+        let (found, read) =
+            fit(vec![recorded], &[manifest("shop", "1.0.0")]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(found, Fit::Older);
+        assert_eq!(read.to_json().unwrap_or_else(|e| panic!("{e}")), state);
+
+        let mut unknown = state;
+        unknown["target"][0]["models"][0]["pionts"] = json!([]);
+        let recorded = Release {
+            id: 2,
+            phase: ReleasePhase::Expanded,
+            plan_sha256: String::new(),
+            state: unknown,
+            numbered_indexes: true,
+            ids_always: true,
+            steps: None,
+        };
+        let refused = fit(vec![recorded], &[manifest("shop", "1.0.0")]).map_err(|e| e.to_string());
+        assert!(
+            refused.is_err_and(|e| e.contains("pionts")),
+            "a key nobody declared"
+        );
+    }
 }
