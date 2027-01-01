@@ -100,9 +100,11 @@ of range is ZN-M122.
 A module folder's definitions (everything but node_modules, dist, .git and the top-level data/ and
 demo/ folders, which hold shipped records that install reads from the folder and are never copied,
 counted or capped) may total ZN_BUILD_COPY_BYTES bytes (default 33554432, 1 to 1073741824; more is
-ZN-M037). One sandbox may run ZN_BUILD_SANDBOX_MS milliseconds (default 60000, 1000 to 3600000), hold
-ZN_BUILD_SANDBOX_HEAP_MB MiB of heap (default 256, 64 to 4096) and send ZN_BUILD_RESULT_BYTES bytes of
-result (default 16777216, 1048576 to 268435456); a value out of range is ZN-M122.
+ZN-M037; whatever it allows, the check's answer for one folder is read as one string, at most about
+512 MiB, and a longer one is ZN-M036). One sandbox may run ZN_BUILD_SANDBOX_MS milliseconds (default
+60000, 1000 to 3600000), hold ZN_BUILD_SANDBOX_HEAP_MB MiB of heap (default 256, 64 to 4096) and send
+ZN_BUILD_RESULT_BYTES bytes of result (default 16777216, 1048576 to 268435456); a value out of range is
+ZN-M122.
 
 After the build, the shipped records of each folder (data/*.json and demo/*.json, docs/structure.md section 3)
 are checked against its manifest without a database, and any finding fails the run (exit status 1, one
