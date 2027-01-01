@@ -2015,6 +2015,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
     create is not judged: a record may be created locked, and the set that made it may still write it. A
     condition through a relation is judged in op order: a set that changes an entry's lines and locks the entry
     writes the lines first.
+  - *Not covered yet* (the next parts of #1060). The rule judges the record a write names. Not judged so far: the
+    records a delete takes along or empties through their `on_delete`, a record created under a locked parent or
+    moved into or out of one, and a write of a record while another request is locking its parent.
   - *Stored computes* the condition reads are settled first when one is due, before an update as before a delete
     (2.3 "Deletes judged on settled values"); nothing is sent when none is. A run of updates whose own fields can
     change what the condition reads goes op by op.

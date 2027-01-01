@@ -276,7 +276,7 @@ compute groups by the plan's rank, so each reads final values and is written onc
 Immutable rows refuse updates and deletes (#1060; decisions 2.2 "Locked records"): a record a model's `immutable_when`
 matches answers `409 ZN-H449`, on every write path and at no statement more for a write that succeeds. A module that
 declares the condition sees the answer from now on (`crates/zn-server/tests/immutable.rs`, the refused budgets in
-`roundtrips.rs`).
+`roundtrips.rs`). Next: the records a delete reaches, then the rows under a locked parent.
 
 ## Tooling, private research, release checklist
 
