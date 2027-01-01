@@ -76,6 +76,9 @@
 //!   whose json value has an `id`, nests as deep as one may (123 levels) and changes after the call. The
 //!   second order's terms say what the run reads back: the lists after the writes, and the code each read
 //!   of a value it cannot know throws (#980).
+//! - the computes `sold` (a product's rounded sum of its lines' amounts, `tests/delete_walk.rs`),
+//!   `partyTotal` (a contact's sum over the lines whose computed `party` it is) and `groupTotal` (a
+//!   contact's sum over those of its people), for the tests that add those fields (`tests/cascade.rs`).
 //!
 //! - the computes `sales$order$compute$costs`, the sum of the lines' `cost` to two digits as the
 //!   build writes it for money: its last argument is the currencies the sum compares
@@ -419,6 +422,27 @@ export function writeOrders(batch, params) {
     ctx.create("contacts:contact", { name: "Made", extra, tags: [label] });
     extra.name = "Changed since";
   }, true, "sales:order", __writeS[0], __writeS[1], batch, params, __writeS[2]);
+}
+const __soldF = __znRecords.frozenJson("{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"lines\",\"of\":{\"field\":\"amount\"}}],\"scale\":2}");
+const __soldS = __znRecords.frozenJson("[{\"k\":\"decimal\"},{\"lines\":{\"k\":\"children\",\"s\":{\"amount\":{\"k\":\"decimal\"}}}}]");
+export function sold(batch) {
+  return __znRecords.formula(__soldF, "sold", __soldS[0], __soldS[1], batch, __znDecimal);
+}
+const __partyTotalS = __znRecords.frozenJson("{\"party_lines\":{\"k\":\"children\",\"s\":{\"amount\":{\"k\":\"decimal\"}}}}");
+export function partyTotal(batch) {
+  return __znRecords.compute((r) => {
+    let total = 0;
+    for (const l of r.party_lines) total += Number(l.amount ?? 0);
+    return String(total);
+  }, "party_total", { k: "decimal" }, __partyTotalS, batch);
+}
+const __groupTotalS = __znRecords.frozenJson("{\"people\":{\"k\":\"children\",\"s\":{\"party_lines\":{\"k\":\"children\",\"s\":{\"amount\":{\"k\":\"decimal\"}}}}}}");
+export function groupTotal(batch) {
+  return __znRecords.compute((r) => {
+    let total = 0;
+    for (const p of r.people) for (const l of p.party_lines) total += Number(l.amount ?? 0);
+    return String(total);
+  }, "group_total", { k: "decimal" }, __groupTotalS, batch);
 }
 "#;
 

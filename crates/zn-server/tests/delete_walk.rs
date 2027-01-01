@@ -5,7 +5,9 @@
 //! item's `group` (`set_null`), and deleting an item deletes its notes (`cascade`). A line another
 //! transaction attaches below a deleted shelf while the walk's lock waits is noted, and the walk
 //! runs again (#741); a walk that changes on every try answers `409 ZN-H454` and deletes nothing,
-//! the lock holds to `ZN_LOCK_CAP`, and a leaf moved away during the walk stays.
+//! the lock holds to `ZN_LOCK_CAP`, and a row moved away during the walk stays. A row another
+//! transaction moves to a new owner while it is deleted, by its own delete, a run or a cascade, is
+//! noted where it is then, so the new owner does not keep its amount (#997).
 
 mod common;
 
@@ -459,14 +461,19 @@ fn the_walk_locks_up_to_the_lock_cap_and_reads_unlocked_past_it() -> Result {
         assert_eq!(answer?.0, StatusCode::NO_CONTENT);
         // Deleting shelf 1, the lock's tags hold five rows (the shelf, lots 1 and 2, and lines 1 and
         // 2, which a link targets): at a cap of five they are locked and checked, at four the walk
-        // is read as it is. Either way the delete sends what it sends at the default cap and
-        // recomputes every owner.
-        for cap in [5, 4, 1] {
+        // is read as it is, and only the lines of its page, whose `order` names an owner, are locked
+        // before they are noted (#997): one statement and round trip more. Either way every owner is
+        // recomputed.
+        for (cap, more) in [(5, 0), (4, 1), (1, 1)] {
             let s = stocked_capped(cap).await?;
             let (answer, sent) = measure(s.delete(ACME, MIA, "sales:shelf", 1)).await;
             let (status, body) = answer?;
             assert_eq!(status, StatusCode::NO_CONTENT, "cap {cap}: {body}");
-            assert_eq!(sent, once, "cap {cap}: {sent} against {once}");
+            assert_eq!(
+                (sent.statements, sent.round_trips),
+                (once.statements + more, once.round_trips + more),
+                "cap {cap}: {sent} against {once}"
+            );
             assert_eq!(sums(&s, 1).await?.0, "5", "cap {cap}");
             assert_eq!(sums(&s, 2).await?.1, "4", "cap {cap}");
         }
@@ -617,12 +624,12 @@ fn a_walk_that_changes_on_every_try_answers_409_and_deletes_nothing() -> Result 
 #[test]
 fn a_leaf_moved_to_another_parent_during_the_walk_stays_and_its_owners_are_recomputed() -> Result {
     zn_sql::block_on(async {
-        // Line 1 (amount 5, in lot 1 on shelf 1) is a leaf of the shelf's walk, which never locks
-        // it. Another transaction moves it to lot 3 (shelf 2) and holds it while the delete runs:
-        // the walk reads it below shelf 1 and notes it as deleted, the database's cascade waits
-        // on it, the move commits, and the cascade passes it by (it no longer hangs below lot 1).
-        // The walk's notes only make owners due: both orders are recomputed from what is there,
-        // and line 1 stays, in lot 3, never shown as deleted.
+        // Line 1 (amount 5, in lot 1 on shelf 1) has nothing below it, but the walk's lock takes it:
+        // a link targets lines, and its order is an owner the walk did not reach it by. Another
+        // transaction moves it to lot 3 (shelf 2) and holds it while the delete runs: the lock waits
+        // on it, the move commits, and the walk read after it no longer finds it below lot 1, so it
+        // tallies one row less than the lock did and the delete walks again. Line 1 stays, in
+        // lot 3, and both orders are recomputed from what is there.
         let s = stocked(None).await?;
         let mover = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
         mover
@@ -714,13 +721,12 @@ async fn delete_while_picking(model: &str, id: i64, line: i64, amount: i64) -> R
 fn a_link_added_to_a_deleted_row_during_the_delete_is_noted() -> Result {
     zn_sql::block_on(async {
         // Rule 17: line 4 deleted with nothing attached. Nothing hangs below a line, so no walk is
-        // sent; a link targets lines, so the lock alone goes first, one statement and one round
-        // trip of these: 16 statements in 15 round trips with the lock left out (decisions 2.2
-        // "Rows attached during a walk").
+        // sent, and nothing more for the link that targets lines: the read that finds the record
+        // locks it, so no pick is added to it after that (#997).
         let calm = stocked(None).await?;
         let (answer, alone) = measure(calm.delete(ACME, MIA, "sales:order_line", 4)).await;
         assert_eq!(answer?.0, StatusCode::NO_CONTENT);
-        assert_eq!((alone.statements, alone.round_trips), (17, 16), "{alone}");
+        assert_eq!((alone.statements, alone.round_trips), (16, 15), "{alone}");
         // Line 2 (amount 10) is a leaf of shelf 1's walk; a link targets lines, so the walk's lock
         // takes it and the pick waits for it, then the walk's notes find the pick. Before, the pick
         // committed while the cascade waited on it and went unnoted: order 1 kept a `picked` of 10.
@@ -730,8 +736,8 @@ fn a_link_added_to_a_deleted_row_during_the_delete_is_noted() -> Result {
             ("5".to_owned(), "0".to_owned()),
             "order 1 picks nothing that is left"
         );
-        // Line 4 (amount 1) deleted on its own: nothing hangs below a line, but a link targets it,
-        // so its delete locks it first, alone.
+        // Line 4 (amount 1) deleted on its own: the read that finds it locks it, so it waits for the
+        // pick, and its note, a later statement, finds the pick.
         let s = delete_while_picking("sales:order_line", 4, 4, 1).await?;
         assert_eq!(sums(&s, 1).await?, ("19".to_owned(), "0".to_owned()));
         Ok(())
@@ -789,6 +795,366 @@ fn a_deletes_set_null_rows_are_charged_with_it() -> Result {
             u64::from(ROWS),
             "the group and the five items it empties"
         );
+        Ok(())
+    })?
+}
+
+// ── A row another transaction moves while it is deleted | docs/decisions.md 2.2, #997 ──
+
+/// Products (`sales:product`) with a stored `sold`, the sum of the amounts of the order lines naming
+/// them (`product`, `set_null`): a line has two owners, its order and its product.
+fn products(sales: &mut Json) -> Result {
+    let models = sales["models"].as_array_mut().ok_or("no models")?;
+    models
+        .iter_mut()
+        .find(|m| m["id"] == "sales:order_line")
+        .and_then(|m| m["fields"].as_array_mut())
+        .ok_or("no line")?
+        .push(
+            json!({"name": "product", "stable_id": 7, "label": "Product", "help": "What is sold",
+                   "type": {"kind": "ref", "target": "sales:product", "on_delete": "set_null"}}),
+        );
+    models.push(
+        json!({"id": "sales:product", "stable_id": 53, "label": "Product", "help": "Something sold",
+               "fields": [
+            {"name": "name", "stable_id": 1, "label": "Name", "help": "Its name",
+             "type": {"kind": "string", "max": 40}, "required": true, "pii": false},
+            {"name": "lines", "stable_id": 2, "label": "Lines", "help": "The lines selling it",
+             "type": {"kind": "children", "target": "sales:order_line", "inverse": "product"}},
+            {"name": "sold", "stable_id": 3, "label": "Sold", "help": "The sum of its lines",
+             "type": {"kind": "decimal", "precision": 16, "scale": 2}, "readonly": true,
+             "compute": {"function": "sold", "depends": ["lines.amount"], "store": true,
+                         "formula": {"op": "round", "scale": 2, "args": [
+                             {"op": "sum", "path": "lines", "of": {"field": "amount"}}]}}}]}),
+    );
+    sales["access"].as_array_mut().ok_or("no access")?.push(
+        json!({"role": "sales:manager", "model": "sales:product", "read": true,
+                     "create": true, "update": true, "delete": true}),
+    );
+    let exports = sales["logic"]["exports"]
+        .as_array_mut()
+        .ok_or("no exports")?;
+    exports.push(json!("sold"));
+    exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    Ok(())
+}
+
+/// The shop with [`products`], a delete rule on the lines when `rule` names its filter, and a lock cap
+/// of `cap`. Orders 1 to 3 are Mia's: order 1 with lines 1 (5) and 2 (10), both of product 1, order 2
+/// with line 3 (4) of product 2, order 3 with none. Their totals are 15, 4 and 0, the products' sums
+/// 15 and 4.
+async fn selling(cap: u32, rule: Option<&Json>) -> Result<Server> {
+    let s = shop_patched(cap, &|sales| {
+        products(sales)?;
+        if let Some(filter) = rule {
+            sales["rules"]
+                .as_array_mut()
+                .ok_or("no rules")?
+                .push(json!({
+                    "name": "lines_deleted", "model": "sales:order_line", "filter": filter,
+                    "ops": { "delete": true },
+                }));
+        }
+        Ok(())
+    })
+    .await?;
+    let a = s.acme.0;
+    s.owner(&format!(
+        "INSERT INTO sales_product (tenant_id, name, sold) VALUES ({a}, 'First', 15), ({a}, 'Second', 4);
+         INSERT INTO sales_order (tenant_id, number, customer, currency, salesperson, state, total)
+           VALUES ({a}, 'P1', 1, 1, 3, 'draft', 15), ({a}, 'P2', 1, 1, 3, 'draft', 4),
+           ({a}, 'P3', 1, 1, 3, 'draft', 0);
+         INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount, product)
+           VALUES ({a}, 1, 'A', 1, 5, 5, 1), ({a}, 1, 'B', 1, 10, 10, 1), ({a}, 2, 'C', 1, 4, 4, 2);"
+    ))
+    .await?;
+    Ok(s)
+}
+
+/// Line 1 moved from order 1 to order 2, with both totals, as the record API's write of it stores them.
+const TO_ORDER_2: &str = "UPDATE sales_order_line SET \"order\" = 2 WHERE id = 1; \
+    UPDATE sales_order SET total = total - 5 WHERE id = 1; \
+    UPDATE sales_order SET total = total + 5 WHERE id = 2";
+
+/// Line 1 moved from product 1 to product 2, with both sums.
+const TO_PRODUCT_2: &str = "UPDATE sales_order_line SET product = 2 WHERE id = 1; \
+    UPDATE sales_product SET sold = sold - 5 WHERE id = 1; \
+    UPDATE sales_product SET sold = sold + 5 WHERE id = 2";
+
+/// Runs `write` while another session holds what `moves` changed, and commits that session once the
+/// write waits for a row: a count of looks, not a clock.
+async fn while_moving<T>(
+    s: &Server,
+    moves: &str,
+    write: impl std::future::Future<Output = T>,
+) -> Result<T> {
+    let mover = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
+    mover.script(&format!("BEGIN; {moves}")).await?;
+    let (answer, waited) = tokio::join!(write, async {
+        let mut waited = false;
+        for _ in 0..2_000 {
+            if common::someone_waits_for_a_row(s).await {
+                waited = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        mover.script("COMMIT").await?;
+        Ok::<bool, Box<dyn std::error::Error>>(waited)
+    });
+    if waited? {
+        Ok(answer)
+    } else {
+        Err("the delete never waited on the moved row".into())
+    }
+}
+
+/// Checks the orders' totals and the products' sums, each in id order, as Postgres arrays.
+async fn holding(s: &Server, totals: &str, sold: &str, what: &str) {
+    let cond = format!(
+        "(SELECT array_agg(total ORDER BY id) = '{totals}' FROM sales_order) AND \
+         (SELECT array_agg(sold ORDER BY id) = '{sold}' FROM sales_product)"
+    );
+    assert!(common::settle::holds(s, &cond).await, "{what}: {cond}");
+}
+
+#[test]
+fn a_line_moved_while_it_is_deleted_leaves_the_new_order_right() -> Result {
+    zn_sql::block_on(async {
+        let s = selling(zn_sql::db::LOCK_CAP, None).await?;
+        let delete = s.delete(ACME, MIA, "sales:order_line", 1);
+        let (status, body) = while_moving(&s, TO_ORDER_2, delete).await??;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        // Order 2 got the line's 5 from the move and gives them back with the line.
+        holding(&s, "{10,4,0}", "{10,4}", "one delete").await;
+        Ok(())
+    })?
+}
+
+/// A run of deletes skips the held line, gives its locks back and goes op by op, so each delete waits
+/// for its own line as above.
+#[test]
+fn a_line_moved_while_a_run_deletes_it_leaves_the_new_order_right() -> Result {
+    zn_sql::block_on(async {
+        let s = selling(zn_sql::db::LOCK_CAP, None).await?;
+        let line =
+            |id: i64| json!({"op": "delete", "model": "sales:order_line", "id": id.to_string()});
+        let ops = json!([line(1), line(2)]);
+        // Run on order 3, which the move does not touch.
+        let body = json!({ "ids": [3], "args": { "ops": ops.to_string() } });
+        let set = s.post(ACME, MIA, "sales:order", "actions/run_ops", &body);
+        let (status, body) = while_moving(&s, TO_ORDER_2, set).await??;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        holding(&s, "{0,4,0}", "{0,4}", "a run").await;
+        Ok(())
+    })?
+}
+
+/// The line goes with its order by cascade, and its product changes meanwhile: the walk's lock takes
+/// it, past the lock cap page by page, and its note then finds the product it has now.
+#[test]
+fn a_line_that_changes_its_product_while_its_order_is_deleted_leaves_the_new_product_right()
+-> Result {
+    zn_sql::block_on(async {
+        // The order, then its two lines beside it: three rows, so a cap of three holds them in the
+        // lock statement, and two or one leaves the lines to their pages.
+        for (cap, page) in [
+            (zn_sql::db::LOCK_CAP, None),
+            (3, None),
+            (2, None),
+            (2, Some(1)),
+            (1, None),
+        ] {
+            let s = selling(cap, None).await?;
+            if let Some(rows) = page {
+                s.state.set_cascade_inline(rows);
+            }
+            let delete = s.delete(ACME, MIA, "sales:order", 1);
+            let (status, body) = while_moving(&s, TO_PRODUCT_2, delete).await??;
+            assert_eq!(status, StatusCode::NO_CONTENT, "cap {cap}: {body}");
+            let what = format!("cap {cap}, page {page:?}");
+            holding(&s, "{4,0}", "{0,4}", &what).await;
+        }
+        Ok(())
+    })?
+}
+
+/// The same for a line whose order changes while the shelf it is on goes, two levels above it. Here
+/// even the rows the walk always locks are past a cap of four (the shelf, two lots and two lines).
+#[test]
+fn a_line_that_changes_its_order_while_its_shelf_is_deleted_leaves_the_new_order_right() -> Result {
+    zn_sql::block_on(async {
+        for cap in [zn_sql::db::LOCK_CAP, 5, 4, 1] {
+            let s = stocked_capped(cap).await?;
+            let delete = s.delete(ACME, MIA, "sales:shelf", 1);
+            let (status, body) = while_moving(&s, TO_ORDER_2, delete).await??;
+            assert_eq!(status, StatusCode::NO_CONTENT, "cap {cap}: {body}");
+            assert_eq!(sums(&s, 1).await?.0, "5", "cap {cap}");
+            assert_eq!(
+                sums(&s, 2).await?,
+                ("0".to_owned(), "4".to_owned()),
+                "cap {cap}"
+            );
+        }
+        Ok(())
+    })?
+}
+
+/// Rule 17: nothing more while the lines fit the cap beside the order; past it one statement and round
+/// trip for each page holding lines.
+#[test]
+fn past_the_cap_each_page_locks_its_lines_before_it_notes_them() -> Result {
+    zn_sql::block_on(async {
+        let deleted = async |cap: u32, page: Option<u32>| -> Result<Counts> {
+            let s = selling(cap, None).await?;
+            if let Some(rows) = page {
+                s.state.set_cascade_inline(rows);
+            }
+            let (answer, sent) = measure(s.delete(ACME, MIA, "sales:order", 1)).await;
+            let (status, body) = answer?;
+            assert_eq!(status, StatusCode::NO_CONTENT, "cap {cap}: {body}");
+            holding(&s, "{4,0}", "{0,4}", &format!("cap {cap}")).await;
+            Ok(sent)
+        };
+        let whole = deleted(zn_sql::db::LOCK_CAP, None).await?;
+        assert_eq!(deleted(3, None).await?, whole, "at the cap");
+        // One page of three rows: both lines in one statement. Pages of one row: a statement a line.
+        for (page, pages) in [(None, 1), (Some(1), 2)] {
+            let fits = deleted(3, page).await?;
+            let past = deleted(2, page).await?;
+            assert_eq!(
+                (past.statements, past.round_trips),
+                (fits.statements + pages, fits.round_trips + pages),
+                "page {page:?}: {past} against {fits}"
+            );
+        }
+        Ok(())
+    })?
+}
+
+/// A rule on the line's order is judged on the order the line has after the wait. Postgres rechecks the
+/// waiting read against the order it joined before the wait, which the line has left, so that read
+/// misses and a second one, a new statement, decides.
+#[test]
+fn a_moved_line_is_judged_by_a_rule_on_its_new_order() -> Result {
+    zn_sql::block_on(async {
+        let mine = json!(["order.salesperson", "=", { "$ctx": "user" }]);
+        let s = selling(zn_sql::db::LOCK_CAP, Some(&mine)).await?;
+        let delete = s.delete(ACME, MIA, "sales:order_line", 1);
+        let (status, body) = while_moving(&s, TO_ORDER_2, delete).await??;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "both orders are Mia's: {body}"
+        );
+        holding(&s, "{10,4,0}", "{10,4}", "under a rule").await;
+        Ok(())
+    })?
+}
+
+/// Moved to an order the rule does not allow, the line answers as one that is not there: the same answer
+/// after the same statements. The second read is sent for every id that misses under a rule reading
+/// another table, and only then.
+#[test]
+fn a_record_moved_out_of_scope_while_deleted_reads_missing() -> Result {
+    zn_sql::block_on(async {
+        let gone = async |s: &Server, id: i64| -> Result<((StatusCode, Json), (u32, u32))> {
+            let (answer, sent) = measure(s.delete(ACME, MIA, "sales:order_line", id)).await;
+            let (status, mut body) = answer?;
+            if let Some(text) = body["message"].as_str() {
+                body["message"] = json!(text.replace(&format!("record {id} "), "record ? "));
+            }
+            body["request"] = Json::Null;
+            Ok(((status, body), (sent.statements, sent.round_trips)))
+        };
+        let missing = 999_999;
+        let mine = json!(["order.salesperson", "=", { "$ctx": "user" }]);
+        let s = selling(zn_sql::db::LOCK_CAP, Some(&mine)).await?;
+        s.owner("UPDATE sales_order SET salesperson = 1 WHERE id = 2")
+            .await?;
+        // The caches warm.
+        gone(&s, missing).await?;
+        let (answer, sent) = gone(&s, missing).await?;
+        assert_eq!(answer.0, StatusCode::NOT_FOUND, "{}", answer.1);
+        let moved = while_moving(&s, TO_ORDER_2, gone(&s, 1)).await??;
+        assert_eq!(moved, (answer.clone(), sent), "moved out of scope");
+        assert_eq!(gone(&s, 3).await?, (answer, sent), "never in it");
+        holding(&s, "{10,9,0}", "{15,4}", "nothing deleted").await;
+
+        // A rule on the line alone is judged on the row the lock waited for: one read.
+        let own = json!(["description", "!=", "C"]);
+        let s = selling(zn_sql::db::LOCK_CAP, Some(&own)).await?;
+        gone(&s, missing).await?;
+        let (answer, once) = gone(&s, missing).await?;
+        assert_eq!(
+            sent,
+            (once.0 + 1, once.1 + 1),
+            "one read more under the rule on the order"
+        );
+        let renamed = "UPDATE sales_order_line SET description = 'C' WHERE id = 1";
+        let moved = while_moving(&s, renamed, gone(&s, 1)).await??;
+        assert_eq!(moved, (answer, once), "renamed out of scope");
+        Ok(())
+    })?
+}
+
+/// Accepted (decisions 2.2): a set that changes one line and deletes another of the same order, under a
+/// rule on the order's total, settles the order before it locks the second line. A session that holds
+/// that line and then wants the order waits for the set and the set for it: the set answers
+/// `409 ZN-H454` with `Retry-After` and writes nothing.
+#[test]
+fn a_delete_that_deadlocks_with_a_move_answers_409_and_writes_nothing() -> Result {
+    zn_sql::block_on(async {
+        let over = json!(["order.total", ">", "2"]);
+        let s = selling(zn_sql::db::LOCK_CAP, Some(&over)).await?;
+        let mover = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
+        // The mover never gives way: its own look for a deadlock comes long after the set's.
+        mover
+            .script(
+                "SET deadlock_timeout = '60s'; BEGIN; \
+                 UPDATE sales_order_line SET \"order\" = 2 WHERE id = 2",
+            )
+            .await?;
+        let ops = json!([
+            {"op": "update", "model": "sales:order_line", "id": "1", "values": {"quantity": "2"}},
+            {"op": "delete", "model": "sales:order_line", "id": "2"},
+        ]);
+        let body = json!({ "ids": [3], "args": { "ops": ops.to_string() } });
+        let request = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/api/v1/models/sales:order/actions/run_ops")
+            .header(axum::http::header::HOST, ACME)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header("x-test-user", MIA)
+            .body(axum::body::Body::from(body.to_string()))?;
+        let (answer, moved) = tokio::join!(s.send(request), async {
+            let mut waits = false;
+            for _ in 0..2_000 {
+                if common::someone_waits_for_a_row(&s).await {
+                    waits = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // Order 1 is the set's until it ends: this waits for it, and closes the circle.
+            mover
+                .script("UPDATE sales_order SET total = total - 10 WHERE id = 1; COMMIT")
+                .await?;
+            Ok::<bool, Box<dyn std::error::Error>>(waits)
+        });
+        assert!(moved?, "the set waits for line 2");
+        let (status, headers, body) = answer?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "ZN-H454", "{body}");
+        assert_eq!(
+            headers
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let kept = "(SELECT count(*) = 3 FROM sales_order_line) AND \
+                    (SELECT quantity = 1 FROM sales_order_line WHERE id = 1)";
+        assert!(common::settle::holds(&s, kept).await, "nothing written");
         Ok(())
     })?
 }

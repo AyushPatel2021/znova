@@ -2056,3 +2056,81 @@ fn a_deletable_record_the_caller_cannot_read_stays_deletable_while_its_value_is_
         Ok(())
     })?
 }
+
+// ── A computed reference that moves its row to another owner | #999 ──
+
+/// [`parties`] whose contacts sum the lines they are the `party` of (`party_total`) and those of their
+/// people (`group_total`). Contact 1 is one of contact 3's people, contact 2 one of contact 4's.
+async fn party_sums() -> Result<Server> {
+    let s = parties_patched(&|sales| {
+        let sum = |name: &str, id: u32, function: &str, path: &str| {
+            json!({"name": name, "stable_id": id, "label": name, "help": "A sum of lines",
+                   "type": {"kind": "decimal", "precision": 16, "scale": 2}, "readonly": true,
+                   "compute": {"function": function, "depends": [path], "store": true}})
+        };
+        sales["extensions"]
+            .as_array_mut()
+            .and_then(|e| e.iter_mut().find(|e| e["target"] == "contacts:contact"))
+            .and_then(|e| e["fields"].as_array_mut())
+            .ok_or("no contact extension")?
+            .extend([
+                json!({"name": "party_lines", "stable_id": 90, "label": "Lines",
+                       "help": "The lines naming it",
+                       "type": {"kind": "children", "target": "sales:order_line",
+                                "inverse": "party"}}),
+                sum("party_total", 91, "partyTotal", "party_lines.amount"),
+                sum("group_total", 92, "groupTotal", "people.party_lines.amount"),
+            ]);
+        sales["logic"]["exports"]
+            .as_array_mut()
+            .ok_or("no exports")?
+            .extend([json!("partyTotal"), json!("groupTotal")]);
+        Ok(())
+    })
+    .await?;
+    s.owner(
+        "UPDATE contacts_contact SET parent = 3 WHERE id = 1; \
+         UPDATE contacts_contact SET parent = 4 WHERE id = 2",
+    )
+    .await?;
+    Ok(s)
+}
+
+/// Lines 1 and 2 (15 together) name the contact their order's terms do. When the terms change, the lines
+/// move by a recompute, not by the write itself: the contact they leave is recomputed too, and so is the
+/// one it is a person of.
+#[test]
+fn a_computed_reference_that_moves_leaves_the_old_parent_right() -> Result {
+    zn_sql::block_on(async {
+        let s = party_sums().await?;
+        let moved =
+            async |terms: &str, parties: &str, groups: &str| -> Result<zn_testkit::Counts> {
+                let set = json!([op_update(1, &json!({ "terms": terms }))]);
+                let (answer, sent) = measure(run(&s, &set)).await;
+                let (status, body) = answer?;
+                assert_eq!(status, StatusCode::OK, "terms {terms}: {body}");
+                for (field, sums) in [("party_total", parties), ("group_total", groups)] {
+                    let cond = format!(
+                        "(SELECT array_agg(coalesce({field}, 0) ORDER BY id) = '{sums}' \
+                     FROM contacts_contact)"
+                    );
+                    assert!(holds(&s, &cond).await, "terms {terms}: {cond}");
+                }
+                Ok(sent)
+            };
+        // No party: the runtime and the caches warm.
+        moved("none", "{0,0,0,0}", "{0,0,0,0}").await?;
+        let named = moved("1", "{15,0,0,0}", "{0,0,15,0}").await?;
+        let left = moved("2", "{0,15,0,0}", "{0,0,0,15}").await?;
+        moved("none", "{0,0,0,0}", "{0,0,0,0}").await?;
+        // Rule 17: the recompute just read which contact the lines leave, so `party_total` costs no
+        // statement more and `group_total` one, the step from that contact to the one it is a person
+        // of. The contacts left run in the pages of the contacts reached.
+        assert_eq!(
+            (left.statements, left.round_trips),
+            (named.statements + 1, named.round_trips + 1),
+            "{left} against {named}"
+        );
+        Ok(())
+    })?
+}
