@@ -10,7 +10,9 @@
 //! - every condition of a record rule's filter or a schedule's filter that a B-tree serves: `=`,
 //!   `<`, `<=`, `>`, `>=`, `in` (and `= null`), outside any `not`; a negation (`!=`, `not_in`, a
 //!   `not`) selects most rows and renders `IS NOT TRUE`, which no index serves, so it needs none; a
-//!   substring match (`contains`, `icontains`, `starts_with`) is a [`Cover::Substring`];
+//!   substring match (`contains`, `icontains`, `starts_with`) is a [`Cover::Substring`]; `= null`
+//!   through references (`customer.region = null`) also matches an empty reference, so it compiles to
+//!   a `NOT EXISTS` (`compile/flip.rs`) and is a negation here too;
 //! - the principal's `login` (every sign-in looks it up);
 //! - every `ref` and `ref_many` field (the foreign key and the link table).
 //!
@@ -24,7 +26,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
-use crate::filter::{Filter, Op};
+use crate::compile::{Step, flips, keeps_empty};
+use crate::filter::{Condition, Filter, FilterValue, Op};
 use crate::manifest::{Constraint, Field, FieldKind, Manifest, Model};
 use crate::physical::{FieldKey, ModelKey};
 use crate::registry::{SortColumn, never_null};
@@ -165,8 +168,8 @@ pub fn needs(manifests: &[Manifest]) -> Vec<Need> {
         for (i, rule) in manifest.rules.iter().enumerate() {
             let used = Use::Rule(rule.name.clone());
             let base = format!("/rules/{i}/filter");
-            conditions(&rule.filter, &base, false, &mut |pointer, path, op| {
-                at(&rule.model, pointer, path, used.clone(), Read::by(op));
+            conditions(&rule.filter, &base, false, &mut |pointer, path, read| {
+                at(&rule.model, pointer, path, used.clone(), read);
             });
         }
         for (i, schedule) in manifest.schedules.iter().enumerate() {
@@ -175,8 +178,8 @@ pub fn needs(manifests: &[Manifest]) -> Vec<Need> {
             };
             let used = Use::Schedule(schedule.name.clone());
             let base = format!("/schedules/{i}/filter");
-            conditions(filter, &base, false, &mut |pointer, path, op| {
-                at(model, pointer, path, used.clone(), Read::by(op));
+            conditions(filter, &base, false, &mut |pointer, path, read| {
+                at(model, pointer, path, used.clone(), read);
             });
         }
         if let Some(principal) = &manifest.principal {
@@ -361,9 +364,9 @@ fn is_reference(field: &Field) -> bool {
     )
 }
 
-/// Calls `found(pointer, path, op)` for every condition outside a `not` whose operator an index
+/// Calls `found(pointer, path, read)` for every condition outside a `not` whose operator an index
 /// may serve or that matches substrings. The pointer is that of the condition's path (`.../0`).
-fn conditions(f: &Filter, at: &str, negated: bool, found: &mut dyn FnMut(String, &str, Op)) {
+fn conditions(f: &Filter, at: &str, negated: bool, found: &mut dyn FnMut(String, &str, Read)) {
     match f {
         Filter::And(items) | Filter::Or(items) => {
             let key = if matches!(f, Filter::And(_)) {
@@ -377,7 +380,7 @@ fn conditions(f: &Filter, at: &str, negated: bool, found: &mut dyn FnMut(String,
         }
         Filter::Not(inner) => conditions(inner, &format!("{at}/not"), true, found),
         Filter::Cond(c) if !negated && !matches!(c.op, Op::Ne | Op::NotIn) => {
-            found(format!("{at}/0"), &c.path, c.op);
+            found(format!("{at}/0"), &c.path, Read::of(c));
         }
         // A window's index is its own kind, planned with its compile (#603 PR 1): none yet.
         Filter::Cond(_) | Filter::Window(_) => {}
@@ -389,15 +392,31 @@ fn conditions(f: &Filter, at: &str, negated: bool, found: &mut dyn FnMut(String,
 struct Read {
     op: Op,
     desc: bool,
+    /// The value compared with is null.
+    null: bool,
 }
 
 impl Read {
     fn by(op: Op) -> Self {
-        Self { op, desc: false }
+        Self {
+            op,
+            desc: false,
+            null: false,
+        }
     }
 
     fn sorted(desc: bool) -> Self {
-        Self { op: Op::Eq, desc }
+        Self {
+            desc,
+            ..Self::by(Op::Eq)
+        }
+    }
+
+    fn of(c: &Condition) -> Self {
+        Self {
+            null: c.value == FilterValue::Null,
+            ..Self::by(c.op)
+        }
     }
 }
 
@@ -457,7 +476,8 @@ impl<'a> Index<'a> {
     }
 
     /// The need of `path` on `model`, or `None` when it does not resolve or needs nothing (a
-    /// non-stored compute, which no filter or sort may name).
+    /// non-stored compute, which no filter or sort may name, or `= null` through references, which
+    /// compiles to a `NOT EXISTS` no index of the column serves).
     fn need(
         &self,
         module: &str,
@@ -467,13 +487,14 @@ impl<'a> Index<'a> {
         used: Use,
         read: Read,
     ) -> Option<Need> {
-        let Read { op, desc } = read;
+        let Read { op, desc, null } = read;
         let mut entry = self.models.get(model)?;
         let (last, hops) = path
             .split('.')
             .collect::<Vec<_>>()
             .split_last()
             .map(|(l, h)| (*l, h.to_vec()))?;
+        let mut steps = Vec::with_capacity(hops.len() + 1);
         for name in hops {
             let (_, f) = entry.fields.get(name)?;
             let (FieldKind::Ref { target, .. }
@@ -482,12 +503,19 @@ impl<'a> Index<'a> {
             else {
                 return None;
             };
+            steps.push(Step::of(&f.kind));
             entry = self.models.get(target.as_str())?;
         }
         let (leaf, cover) = if let Some((key, f)) = entry.fields.get(last) {
+            steps.push(Step::of(&f.kind));
             (Leaf::Field(key.clone()), field_cover(entry.model, f, desc)?)
         } else {
             let system = SYSTEM.iter().copied().find(|s| *s == last)?;
+            steps.push(if system == "id" {
+                Step::Id
+            } else {
+                Step::Column
+            });
             let cover = if system == "id" && !desc {
                 Cover::Planned
             } else {
@@ -495,6 +523,9 @@ impl<'a> Index<'a> {
             };
             (Leaf::System(system), cover)
         };
+        if keeps_empty(op, null) && flips(&steps) {
+            return None;
+        }
         let cover = match op {
             Op::Contains | Op::IContains | Op::StartsWith => Cover::Substring(op),
             _ => cover,

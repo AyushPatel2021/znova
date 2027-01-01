@@ -270,6 +270,10 @@ Deletes judged on settled values and one settle order (#984, #992; decisions 2.3
 its rule reads before it is judged, an unreadable record answers like a missing one there too, and every settle runs the
 compute groups by the plan's rank, so each reads final values and is written once
 (`crates/zn-server/tests/settle_order.rs`).
+Conditions mean the same everywhere (#989, #990, #991; decisions 4 "Filters"): through references `!=`, `not_in` and
+`= null` answer as `not` of their opposite, so an empty reference matches; a related record's `id` is compared as written;
+ids and ints also take their decimal text; `spec/vectors/conditions.json` holds the meaning, run against Postgres
+(`crates/zn-server/tests/conditions.rs`).
 
 ## Tooling, private research, release checklist
 

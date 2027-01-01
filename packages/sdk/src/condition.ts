@@ -128,22 +128,29 @@ function conditionAst(value: unknown, where: string): FilterJson {
 
 // ── Types ──
 
-/** A record id in a condition. */
+/** A record id in a condition: a number, a bigint or its decimal text ("42", never "042" or "+42"). */
 export type IdValue = number | bigint | string;
 
 interface Presence {
   /** The field has a value. */
   isSet(): Condition;
-  /** The field has no value (a relation: no records). */
+  /** The field has no value (a relation: no records), or a reference on the way to it is empty. */
   isEmpty(): Condition;
+}
+
+/** A bool: the engine compares it with one value, never with a list. */
+interface Truth extends Presence {
+  is(value: boolean): Condition;
+  /** Not equal; a row without a value matches, and so does one whose reference on the way is empty. */
+  isNot(value: boolean): Condition;
 }
 
 interface Equality<V> extends Presence {
   is(value: V): Condition;
-  /** Not equal; a row without a value matches. */
+  /** Not equal; a row without a value matches, and so does one whose reference on the way is empty. */
   isNot(value: V): Condition;
   in(values: readonly V[]): Condition;
-  /** None of the values; a row without a value matches. */
+  /** None of the values; a row without a value matches, and so does one whose reference on the way is empty. */
   notIn(values: readonly V[]): Condition;
 }
 
@@ -179,7 +186,10 @@ interface RefCondition extends Presence {
 }
 
 interface ManyCondition<T extends string> extends RefCondition {
-  /** Some related record satisfies `test` (one condition, or conditions joined by `or`). */
+  /**
+   * Some related record satisfies `test` (one condition, or conditions joined by `or`): `o.tags.any((t) => t.id.isNot(5))`
+   * asks for a tag other than 5, where `o.tags.isNot(5)` asks that tag 5 is not among them.
+   */
   any(test: (row: Where<FieldsOf<T>>) => Condition): Condition;
 }
 
@@ -190,7 +200,7 @@ type CondNode<S extends Spec> = Spec extends S
     : S["kind"] extends "ref_many" | "children"
       ? ManyCondition<S["target"]> & Where<FieldsOf<S["target"]>>
       : S["kind"] extends "bool"
-        ? Equality<boolean>
+        ? Truth
         : S["kind"] extends "enum"
           ? Equality<S["values"]>
           : S["kind"] extends "int"

@@ -6489,12 +6489,59 @@ measured unless marked as a guess.
   also on required columns, which may hold nulls while a release makes them required); `in []` is false
   and `not_in []` true; a dotted path through `ref`, `ref_many` or `children` is an `EXISTS` (at most
   four hops); on `ref_many` and `children`, `=`/`in` mean "contains", `!=`/`not_in` "does not contain",
-  `= null` "has none"; `contains`/`starts_with` escape `%`, `_` and `\` and render with `ESCAPE '\'`;
+  `= null` "has none" (*An empty reference on the path* and *The id of a related record*, below);
+  `contains`/`starts_with` escape `%`, `_` and `\` and render with `ESCAPE '\'`;
   `$date` is `today[+|-]<n><d|w|m|y>` and months clamp to the month end; a date (or `$date`) compared
   with a datetime means that whole day in the user's time zone (`=` is `[midnight, next midnight)`),
   each midnight in the offset of its own date, resolved by Postgres (`Cond::Local`; section 7.1 "A
   date's midnight in its own offset", #810), and a list may mix days and instants (an instant matches
   itself).
+  *An empty reference on the path* (2027-01-01, #989). A path through single references answers as `not`
+  of its positive twin: `!=`, `not_in` and `= null` also match a row whose reference on the way is empty,
+  as the SDK's text for `isNot`, `notIn` and `isEmpty` says. The compiler flips the operator at the first
+  reference hop (`!=` to `=`, `not_in` to `in`, `= null` to `!= null`), compiles the rest of the path with
+  it and answers `NOT EXISTS` (`compile/flip.rs`). It flips only when the rest is references to the end, or
+  references and then one bare `ref_many` or `children`; a relation with more of the path after it keeps
+  its meaning of some related record:
+
+  | Path | Matches |
+  |---|---|
+  | `customer.company.region != x` | no customer, no company, no region, or another region |
+  | `customer.tags != 5` | not (the customer has tag 5), so a row without a customer too |
+  | `customer.tags = null` | no customer, or a customer with no tags |
+  | `customer.tags.name != x` | some tag of the customer has another name, so never a row without a customer |
+  | `customer.tags.id != 5` | some tag of the customer is not 5 |
+  | `lines.product.kind != x` | some line whose product is empty or of another kind: the flip is inside the line |
+
+  `customer` and `customer.id` are the reference's own column and compile as before; `!= null` never
+  flips. Checks and messages read the operator as it was written, so a sensitive field still refuses `!=`
+  (`ZN-H687`) and a bool still names `not_in` (`ZN-F203`). A path with a name that did not resolve never
+  flips: it compiles to `FALSE` with its error reported elsewhere, and a `NOT` around it would match every
+  row. A reference the caller may not read answers as an empty one, since the read rules stand inside the
+  `EXISTS`, as the bare reference already did.
+  What this changes in a declared filter: a record rule lets such a row in, a schedule visits it, an
+  action's `when` offers it, and an `immutable_when` locks it. A module that wants only rows with the
+  reference set says so (`o.customer.isSet().and(...)`). No shipped module, example or fixture has such a
+  filter.
+  Reason: `not` and the SDK's text already said this, and one path that disagrees with `not` cannot be
+  reasoned about. Not chosen: `customer IS NULL OR EXISTS(...)`, which needs one more arm per hop and one
+  for a target the caller cannot read, where one `NOT EXISTS` holds them all.
+  *The id of a related record* (2027-01-01, #989): a condition on a related record's id means what the SDK
+  says: `tags.id != 5` and `o.tags.any((t) => t.id.isNot(5))` ask for some tag other than 5, compared inside
+  the `EXISTS` like any other field of a related record. `tags.id = null` holds on no row (an id is never
+  null) and `tags.id != null` on a row with any. Only the bare relation is the whole set: `tags != 5` is
+  "does not contain 5".
+  The meaning is held by `spec/vectors/conditions.json`: rows, filters and the rows each one matches, run
+  against Postgres with `not` of every filter matching exactly the other rows
+  (`crates/zn-server/tests/conditions.rs`).
+  *A whole number as text* (2027-01-01, #990): an id or an int compares with a JSON number or with its
+  canonical decimal text inside an int8 (`0`, or an optional `-` and digits that do not start with a zero),
+  which is what the SDK writes for a bigint past 2^53 and tells authors to write for an id in `ctx.open`.
+  It binds the same value, so the SQL is the same. Any other text (`01`, `+1`, a space, `1.0`, `1e3`, a
+  number out of range) stays `ZN-F204`: one number has one text.
+  *Relative dates* (2027-01-01, #991): an offset that leaves the years 1 to 9999 from 1970-01-01 or from
+  2199-12-31 is `ZN-F206` whatever day it is read on, so `zn check` refuses `today+8000y` where a request
+  would have. A constant and no setting: it checks a declaration and caps no data.
   With no user (`Ctx.user` is `None`: a job or schedule run as a role, section 7.1) a condition
   comparing with `$ctx user`, or a list holding it, binds no value and fails closed whatever its
   operator. In a filter whose match lets rows in (record rules, check constraints, caller filters;
@@ -10423,7 +10470,10 @@ election (nothing stored).
     `order` (a page in it is read in that order, ties included); every condition of a record rule's or a schedule's filter
     whose operator a B-tree serves (`=`, `<`, `<=`, `>`, `>=`, `in`, `= null`) outside any `not`; the
     principal's `login`; every `ref` and `ref_many` field. Not declared: a negation (`!=`, `not_in`,
-    a `not`, rendered `IS NOT TRUE`) selects most rows and no index serves it; search fields get their
+    a `not`, rendered `IS NOT TRUE`) selects most rows and no index serves it, and `= null` through
+    references (`customer.region = null`) is one too, since it also matches an empty reference and compiles
+    to a `NOT EXISTS` (section 4 "Filters", *An empty reference on the path*; the planner and the compiler
+    share the rule, `compile/flip.rs`); search fields get their
     text index with text search; `immutable_when`, action `when`, check constraints and compute
     `depends` read rows by id. A substring match (`contains`, `icontains`, `starts_with`) on a declared
     filter is warned (`ZN-E331`): no B-tree serves it.

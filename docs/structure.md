@@ -57,6 +57,7 @@ znova/
   spec/vectors/views.json                                 ● shared cases of the views pipeline: sources, entries, expected findings (decisions 4.4 part 3)
   spec/vectors/url.json                                   ● static link cases of zn_template::url's mail and app modes (decisions 4.4 part 5)
   spec/vectors/grammars.json                              ● names the view policy's grammars take and refuse, Rust + TS; patterns outside the subset (decisions 4.4 part 3)
+  spec/vectors/conditions.json                            ● what a condition means: rows, filters and the rows each matches, run by the server (decisions 4 "Filters")
   spec/vectors/checks.json                                ● caller checks: refusals with their findings and the meaning per caller kind, Rust + TS + server (decisions 2.2)
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
@@ -140,7 +141,9 @@ znova/
                                   `Sequences`), `tests/sequence.rs`; caller checks on the write path
                                   (`records/callers.rs`: which checks a written row runs, judged in
                                   the write's transaction, `422 ZN-H950`; decisions 2.2), unit tests
-                                  in `records/callers/tests.rs`, live in `tests/callers.rs`;
+                                  in `records/callers/tests.rs`, live in `tests/callers.rs`; what
+                                  a condition means (`spec/vectors/conditions.json`) in
+                                  `tests/conditions.rs`;
                                   the audit log's read model (`records/audit.rs`, `POST
                                   /audit/search` and `/audit/count`, decisions 7.7 "Reading";
                                   `tests/audit_read.rs`); the audit records of writes to user
@@ -196,6 +199,8 @@ znova/
                                   one list zn-schema's `path_index.rs` builds from) per
                                   model and `Model::held`, the leading order terms one holds (the
                                   runs a continued search page is split on);
+                                  `compile/flip.rs`: `!=`, `not_in` and `= null` through references as
+                                  `not` of their positive twin, read by `paths` too;
                                   `compile/formula.rs`: a formula compute to `zn_sql::query::Expr`
                                   (`Compiler::formula`, `Compiler::for_formulas`), its result scale
                                   and size checked by `zn check` in `check/formula.rs` (`ZN-E270`,
