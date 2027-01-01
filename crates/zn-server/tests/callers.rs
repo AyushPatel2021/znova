@@ -276,7 +276,7 @@ async fn five_thousand_companies(inline: usize) -> Result {
     auth.set_password(
         s.acme,
         1,
-        "alice@example.org",
+        "Alice@Example.org",
         &password,
         false,
         &common::by()?,

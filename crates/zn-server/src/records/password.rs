@@ -10,6 +10,10 @@
 //! own set never creates a credential. Each set leaves one log line, each refusal one warning, naming
 //! only the tenant, the actor and the target (integers).
 //!
+//! The write holds the user's record and checks that it still has the login read here, so a user
+//! deleted or given another login while the password was hashed is `503 ZN-A515`, nothing changed
+//! (docs/decisions.md 7.1 "Sign-in and the credential link").
+//!
 //! The password passes the length and strength rules (`422 ZN-A509`, `ZN-A621`, pointer
 //! `/password`; the request's host is a context word) and the breached list (`422 ZN-A620`; `503
 //! ZN-A622` while no verified list answers, `503 ZN-A626` past `ZN_BREACHED_TIMEOUT_MS`: never set
@@ -141,15 +145,20 @@ pub async fn set(
 
 /// The answer for a password the sign-in machinery refused: the rules point at `/password`; a
 /// breached list not ready or too slow is `503` with its own code (the path never reaches the
-/// client), everything else as [`auth_error`].
+/// client), a user changed meanwhile `503 ZN-A515`, everything else as [`auth_error`].
 fn password_error(e: &zn_auth::AuthError) -> ApiError {
     use zn_auth::AuthError as A;
     match e {
         A::WeakPassword(_) | A::GuessablePassword(_) | A::BreachedPassword => {
             auth_error(e).at("/password")
         }
-        A::BreachedList(_) | A::BreachedTimeout => {
-            tracing::warn!(code = e.code(), error = %e, "password not set: breached list");
+        A::BreachedList(_) | A::BreachedTimeout | A::Contention => {
+            let why = if matches!(e, A::Contention) {
+                "the user or their credential changed meanwhile"
+            } else {
+                "breached list"
+            };
+            tracing::warn!(code = e.code(), error = %e, "password not set: {why}");
             let answer = ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 e.code(),

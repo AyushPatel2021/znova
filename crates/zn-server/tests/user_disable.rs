@@ -82,7 +82,7 @@ async fn signed_shop() -> Result<(Server, String)> {
     let auth = auth.ok_or("no auth")?;
     for (id, login, who) in [
         (3, "mia@example.org", "mia"),
-        (1, "alice@example.org", "alice"),
+        (1, "Alice@Example.org", "alice"),
         (2, "bob@example.org", "bob"),
     ] {
         auth.set_password(s.acme, id, login, &secret(who), false, &common::by()?)

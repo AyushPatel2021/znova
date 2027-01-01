@@ -600,7 +600,9 @@ async fn refuses_a_forged_operator(env: &Env, release: &[&str]) {
 /// `zn tenant token` finds an administrator whose record still holds a login stored before the
 /// principal module kept the sign-in form (an older `zn tenant create` stored it as typed): through
 /// the credential in any case while there is one, and by the stored login as typed when the user has
-/// no credential (SDK-12). Each run sets a password, so the credential is back afterwards.
+/// no credential (SDK-12). Each run sets a password, so the credential is back afterwards; the write
+/// compares the login as the record stores it, so each run is red when the command passes the typed
+/// or the sign-in form (`ZN-A515`; decisions 7.1 "Sign-in and the credential link").
 async fn finds_a_login_stored_before_the_sign_in_form(
     env: &Env,
     tenant: TenantId,
@@ -659,6 +661,41 @@ async fn finds_a_login_stored_before_the_sign_in_form(
     // The run gave the user a credential again, in the sign-in form.
     let (status, out, err) = zn(&token("admin@example.test"), env).await;
     assert_eq!((status, err.as_str()), (0, ""), "{out}");
+    // A credential whose user record is gone names nobody.
+    let (gone, login) = (user + 1_000, "gone@example.test");
+    let tx = state.db().begin(tenant).await?;
+    tx.insert(&Insert {
+        tenant,
+        table: Ident::new("zn_credential")?,
+        alias: Ident::new("zn_credential")?,
+        columns: ["user", "login", "password_hash", "auth_epoch"]
+            .into_iter()
+            .map(Ident::new)
+            .collect::<std::result::Result<_, _>>()?,
+        computed: Vec::new(),
+        rows: vec![vec![
+            Some(Value::Int(gone)),
+            Some(Value::Text(login.to_owned())),
+            Some(Value::Text("no hash".to_owned())),
+            Some(Value::Int(1)),
+        ]],
+        returning: vec![],
+        money: Vec::new(),
+    })
+    .await?;
+    tx.commit().await?;
+    let (status, _, err) = zn(&token(login), env).await;
+    assert_eq!(status, 1);
+    assert!(
+        err.starts_with("ZN-C708: no base:user record of tenant"),
+        "{err}"
+    );
+    let tx = state.db().begin(tenant).await?;
+    assert_eq!(
+        zn_auth::credential::remove_users(&tx, &[gone]).await?,
+        [gone]
+    );
+    tx.commit().await?;
     Ok(())
 }
 

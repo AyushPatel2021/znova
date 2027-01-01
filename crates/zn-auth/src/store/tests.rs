@@ -3,6 +3,9 @@
 
 use super::failure::{next_backstop, next_network, record_backstop, record_network};
 use super::*;
+use zn_sql::meter::measure;
+use zn_sql::principal::UserShape;
+
 use crate::test_db::{T1, database};
 
 const MIN: Micros = 60_000_000;
@@ -294,6 +297,7 @@ fn new_password<'a>(user: i64, login: &'a str, hash: &str, now: Micros) -> NewPa
         hash: hash.to_owned(),
         now,
         setter: Setter::Admin,
+        record: None,
         created: record(true),
         replaced: record(false),
     }
@@ -434,5 +438,104 @@ async fn an_insert_that_loses_the_race_for_the_user_is_contention() -> crate::te
     let taken = set_password(db, &n, T1, new_password(8, "ada@example.org", "y", 3)).await;
     assert_eq!(taken, Err(AuthError::LoginTaken));
     assert_eq!(audit_seqs(db).await?.len(), 1);
+    Ok(())
+}
+
+// ── The user's record held by the write | #1006 ──
+
+/// Where the users of these tests live: a table of a principal module's shape. Only its name and
+/// its login column matter to a password write.
+fn people() -> UserShape {
+    let id = |name: &str| Ident::new(name).expect("a constant name");
+    UserShape {
+        table: id("people_user"),
+        active: id("active"),
+        login: id("login"),
+        company: id("company"),
+        tz: None,
+        companies: id("people_user__companies"),
+        roles: id("people_user__roles"),
+        role_table: id("people_role"),
+        role_key: id("key"),
+        source: id("source"),
+        target: id("target"),
+    }
+}
+
+/// `people_user` with user 7 of `T1`, whose login is stored as typed (`Ada@Example.org`), and a user
+/// 7 of another tenant under the login `T1`'s gets later.
+const PEOPLE: &str = "CREATE TABLE people_user (tenant_id int8 NOT NULL, id int8 NOT NULL, \
+       login text NOT NULL, PRIMARY KEY (tenant_id, id)); \
+     GRANT SELECT, UPDATE ON people_user TO zn_app; \
+     INSERT INTO people_user VALUES (1, 7, 'Ada@Example.org'), (2, 7, 'ada.old@example.org')";
+
+/// Each half of a password write lands only while the user's record is as the caller read it: with
+/// another login, or gone, it is `ZN-A515` for every setter, the credential and the audit log as they
+/// were; unchanged, it lands in one round trip with two statements more than without a shape.
+#[tokio::test]
+async fn a_credential_is_written_only_while_the_users_record_is_as_read() -> crate::test_db::Result
+{
+    let t = database().await?;
+    t.as_owner(PEOPLE).await?;
+    let (db, n, shape) = (t.db(), names(), people());
+    let new = |hash: &'static str, now, setter, login| NewPassword {
+        record: Some(AsRead {
+            shape: &shape,
+            login,
+        }),
+        ..by_setter(hash, now, setter)
+    };
+    let stored = async || credential_by_user(db, &n, T1, 7).await;
+
+    // The insert half: a login that is not the stored one (its sign-in form neither), then the one.
+    for read in ["ada.old@example.org", "ada@example.org"] {
+        let moved = write_password(db, &n, T1, None, new("x", 1, Setter::Admin, read)).await;
+        assert_eq!(moved, Err(AuthError::Contention), "{read}");
+    }
+    assert_eq!(stored().await?, None);
+    assert_eq!(audit_seqs(db).await?.len(), 0);
+    let first = new("first", 2, Setter::Setup, "Ada@Example.org");
+    let (landed, sent) = measure(write_password(db, &n, T1, None, first)).await;
+    assert_eq!(landed, Ok(true));
+    // `tests/audit.rs` counts 6 and 7 in 2 without a shape, the credential read included.
+    assert_eq!((sent.statements, sent.round_trips), (7, 1), "{sent}");
+
+    // The update half, the record's login changed since the read.
+    let cred = stored().await?.ok_or("no credential")?;
+    assert_eq!(cred.login, "ada@example.org");
+    t.as_owner("UPDATE people_user SET login = 'ada.new@example.org' WHERE tenant_id = 1")
+        .await?;
+    for setter in [Setter::Admin, Setter::Own, Setter::Setup] {
+        let late = new("late", 3, setter, "Ada@Example.org");
+        let moved = write_password(db, &n, T1, Some(cred.clone()), late).await;
+        assert_eq!(moved, Err(AuthError::Contention), "{setter:?}");
+    }
+    assert_eq!(stored().await?.as_ref(), Some(&cred), "nothing changed");
+    assert_eq!(audit_seqs(db).await?.len(), 1);
+
+    // As read again: the closing guard still tells an own set from the others.
+    let own = |hash: &'static str, now| new(hash, now, Setter::Own, "ada.new@example.org");
+    let set = write_password(db, &n, T1, Some(cred.clone()), own("own", 4));
+    let (landed, sent) = measure(set).await;
+    assert_eq!(landed, Ok(true));
+    assert_eq!((sent.statements, sent.round_trips), (8, 1), "{sent}");
+    let again = write_password(db, &n, T1, Some(cred), own("again", 5)).await;
+    assert_eq!(again, Ok(false), "the setup mark went");
+
+    // Gone: neither half writes, whatever another tenant's user 7 is called.
+    let cred = stored().await?.ok_or("no credential")?;
+    t.as_owner("DELETE FROM people_user WHERE tenant_id = 1")
+        .await?;
+    for read in ["ada.new@example.org", "ada.old@example.org"] {
+        let late = new("late", 6, Setter::Admin, read);
+        let gone = write_password(db, &n, T1, Some(cred.clone()), late).await;
+        assert_eq!(gone, Err(AuthError::Contention), "{read}");
+    }
+    t.delete_credentials().await?;
+    let late = new("late", 7, Setter::Admin, "ada.new@example.org");
+    let gone = write_password(db, &n, T1, None, late).await;
+    assert_eq!(gone, Err(AuthError::Contention));
+    assert_eq!(stored().await?, None, "a credential for nobody");
+    assert_eq!(audit_seqs(db).await?.len(), 2);
     Ok(())
 }

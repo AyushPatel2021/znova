@@ -117,7 +117,7 @@ async fn narrowed_shop() -> Result<(Server, String, String)> {
     };
     let (s, auth) = common::shop::shop_signed_patched(&patch).await?;
     let (auth, by) = (auth.ok_or("no auth")?, common::by()?);
-    auth.set_password(s.acme, 1, "alice@example.org", &secret("alice"), false, &by)
+    auth.set_password(s.acme, 1, "Alice@Example.org", &secret("alice"), false, &by)
         .await?;
     auth.set_password(s.acme, 3, "mia@example.org", &secret("mia"), false, &by)
         .await?;

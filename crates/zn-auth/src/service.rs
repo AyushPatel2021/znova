@@ -294,6 +294,11 @@ impl<S: PrincipalSource> Auth<S> {
     /// words. The change commits with its audit record (`password.set` when `by.actor` is `user`,
     /// else `password.reset`; docs/decisions.md 7.7).
     ///
+    /// `login` is the login of the user's record exactly as it is stored: a source with a
+    /// [`PrincipalSource::shape`] has the write lock that record and compare it, so a user deleted or
+    /// given another login since the caller's read is `ZN-A515` with nothing changed (docs/decisions.md
+    /// 7.1 "Sign-in and the credential link"). The credential holds its normalised form.
+    ///
     /// # Errors
     /// `ZN-A509` length rules, `ZN-A621` strength rules, `ZN-A620` a breached password, `ZN-A622`
     /// no verified breached list yet, `ZN-A626` its check timed out, `ZN-A510` login, `ZN-A517`
@@ -812,12 +817,13 @@ impl<S: PrincipalSource> Auth<S> {
     /// strength rules with the login and `by.host` as context words, the audit records for either
     /// way the write can go (a refused one sends nothing), the credential
     /// read (an own set that may not land stops here), the breached list, the hash, then the write
-    /// for `how.setter` with its record.
+    /// for `how.setter` with its record, in the wave that holds the user's record and checks that it
+    /// still has the login `stored`.
     async fn set_as(
         &self,
         tenant: TenantId,
         user: i64,
-        login: &str,
+        stored: &str,
         password: &str,
         by: &SetBy<'_>,
         how: SetHow,
@@ -832,7 +838,7 @@ impl<S: PrincipalSource> Auth<S> {
                 .take(tenant, actor, std::time::Instant::now())
                 .map_err(|retry_after| AuthError::TooManySets { retry_after })?;
         }
-        let login = normalize_login(login)?;
+        let login = normalize_login(stored)?;
         let context = password::Context {
             login: &login,
             host: by.host,
@@ -844,6 +850,10 @@ impl<S: PrincipalSource> Auth<S> {
                 .map_err(AuthError::Audit)
         };
         let (created, replaced) = (record(true)?, record(false)?);
+        let as_read = i.source.shape()?.map(|shape| store::AsRead {
+            shape,
+            login: stored,
+        });
         // Read before the hash, so an own set that may not land is refused without one.
         let cred = store::credential_by_user(&i.db, &i.names, tenant, user).await?;
         if how.setter == store::Setter::Own && !store::own_may_set(cred.as_ref()) {
@@ -864,6 +874,7 @@ impl<S: PrincipalSource> Auth<S> {
             hash,
             now,
             setter: how.setter,
+            record: as_read,
             created,
             replaced,
         };

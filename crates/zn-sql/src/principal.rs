@@ -40,6 +40,9 @@ pub struct UserShape {
     pub table: Ident,
     /// Its boolean column; only a user whose value is `true` is found.
     pub active: Ident,
+    /// Its login column. The record may hold another form than the credential's normalised one; no
+    /// principal read selects it, a password write compares it with what its caller read.
+    pub login: Ident,
     /// Its current company column.
     pub company: Ident,
     /// Its time zone column, when the declaration names one.

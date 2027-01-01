@@ -270,6 +270,10 @@ Deletes judged on settled values and one settle order (#984, #992; decisions 2.3
 its rule reads before it is judged, an unreadable record answers like a missing one there too, and every settle runs the
 compute groups by the plan's rank, so each reads final values and is written once
 (`crates/zn-server/tests/settle_order.rs`).
+Password sets against a changed user (#1006; decisions 7.1 "Sign-in and the credential link"): the write holds the user's
+record and checks that it still has the login it read, so a rename is never undone and a deleted user gets no credential
+(`503 ZN-A515`, `crates/zn-server/tests/password_races.rs`). Its two pieces, `store/held.rs` `hold_user` and `commit` in
+zn-auth, are for every later wave that writes a credential (invitations and resets, #1044).
 
 ## Tooling, private research, release checklist
 

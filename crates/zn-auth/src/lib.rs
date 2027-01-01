@@ -74,7 +74,9 @@ pub trait PrincipalSource: Send + Sync + 'static {
     fn grants(&self, principal: &Principal) -> Self::Grants;
 
     /// Where users live, for the read that joins the session and its user in one statement;
-    /// `None` reads the session alone and then [`PrincipalSource::load`].
+    /// `None` reads the session alone and then [`PrincipalSource::load`]. A password write also holds
+    /// the user's record there and checks that it is still as its caller read it; `None` skips that
+    /// ([`Auth::set_password`]).
     ///
     /// # Errors
     /// A declaration that does not resolve; the request is refused with it (`ZN-A512`).

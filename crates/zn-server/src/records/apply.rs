@@ -535,15 +535,6 @@ impl<'a> Writer<'a> {
             .deleting(model.handle(), &[id])
             .await
             .map_err(fault)?;
-        let principal = self.is_principal(model);
-        let credential = if principal {
-            !zn_auth::credential::remove_users(self.tx, &[id])
-                .await
-                .map_err(|e| auth_error(&e))?
-                .is_empty()
-        } else {
-            false
-        };
         let held = self.meter.reserve(walk_rows(1, cascaded));
         let deleted = self
             .tx
@@ -568,7 +559,14 @@ impl<'a> Writer<'a> {
             };
         }
         self.unguard(model, id);
-        if principal {
+        if self.is_principal(model) {
+            // After the record's delete, never before it: a password set holds the record, then its
+            // credential (docs/decisions.md 2.2 "Removing users"). One that committed first is seen
+            // here, one that comes later finds no record.
+            let credential = !zn_auth::credential::remove_users(self.tx, &[id])
+                .await
+                .map_err(|e| auth_error(&e))?
+                .is_empty();
             self.audits.deleted(&model.id, id, credential);
         }
         Ok(true)

@@ -527,7 +527,7 @@ fn a_user_past_their_password_sets_is_refused_before_any_check_whoever_the_targe
         auth.set_password(
             s.acme,
             1,
-            "alice@example.org",
+            "Alice@Example.org",
             &phrase("operator"),
             false,
             &common::by()?,

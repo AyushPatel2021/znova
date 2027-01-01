@@ -1621,6 +1621,11 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
     `DELETE ... WHERE "user" = ANY($2) RETURNING "user"`; sessions and failure rows cascade) and answers the
     users whose credential went. It replaces the per-user `remove` (a read, then a delete when there was a
     credential), so the record write path's inline user delete moved to it as well.
+    - *Order* (#1006, 2027-01-01): an inline user delete removes the credential after the record, once the record's
+      delete found its row, never before. A password set holds the record and then writes the credential (7.1 "Sign-in
+      and the credential link"). Where the delete's walk does not lock the user's record first (nothing refers to the
+      model, or a walk past the lock cap), the other order left a gap in which a set could add a credential for the user
+      being deleted, and the two could deadlock. The count stays the same.
     - *Limits* (rule 18): no user sends nothing; more distinct users than the pool's lock cap (`ZN_LOCK_CAP`, a
       repeat counted once) are refused before anything is sent (`ZN-A512` carrying `ZN-S334`), never cut, as a
       lock past it is; the job's pages stay under the cap. The keys are sorted and repeats dropped in the one array
@@ -13093,6 +13098,22 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   logins in the normalised form (below, "Logins in the sign-in form"), so its unique constraint already
   refuses two logins differing only in case when they are written; a principal model that does not is
   still safe, since only one of them can hold a credential.
+  **A set against a changed user** (#1006, 2027-01-01). The login is read before the breached list and the hash, which
+  take their time. Before this, a rename meanwhile was undone in the credential, and a delete meanwhile could leave a
+  credential without a user, whose login then answered `ZN-A517` for ever. So the set's write wave opens with two
+  statements on the user's record: a lock (`FOR NO KEY UPDATE`, the wave's `Lock`, cap 1), then a guard that the record
+  exists with the login that was read. They are two statements because one that waits for a lock reads the row as it was
+  before the wait. A failed guard is `503 ZN-A515` for every setter, a user's own set included, and nothing changes: a
+  retry reads the record again. The login is compared as the record stores it, not in sign-in's form, so a caller passes
+  the stored value (`zn tenant token` reads it from the record it found). zn-auth learns the table and the column from
+  `PrincipalSource::shape` (`UserShape::login`); a source without a shape (tests) sends neither statement. The lock is
+  held for one round trip, never while hashing. Lock order of every write that touches both: the record, its credential,
+  the tenant's audit head, so a delete removes the credential after the record (section 2.2 "Removing users").
+  *Other ways weighed:* a foreign key (the user's table is a module's, see above), the lock before the hash (it would hold
+  a writer and the row for the whole hash), and a condition on the credential's old login in the update (it does nothing
+  for a user without a credential). *For later waves* that write a credential (#1044): zn-auth `store/held.rs` has
+  `hold_user` (the lock and the guard, with any condition on the record) and `commit` (one wave with any writes and any
+  closing checks). Tests: `crates/zn-server/tests/password_races.rs`, zn-auth `store/tests.rs`.
 - **Principal cache** (2026-11-25, CLAUDE.md rule 17): `zn_auth::Auth` keeps, per (tenant, session
   token hash), the session row and the principal it read, and answers a request from memory (no round
   trip) until the earlier of `AuthConfig::principal_cache_ttl` (10 s by default, at most 60 s, zero
@@ -15410,7 +15431,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
     sent (created or not is known only after the credential read), and commits the change with its record:
     creating a credential is the read and one round trip with the insert, the record and `COMMIT` (6
     statements in 2 round trips); replacing one is the read and one round trip with the update, a guard,
-    the record and `COMMIT` (7 in 2). A credential deleted since the read, or for an own set one whose
+    the record and `COMMIT` (7 in 2); with the server's principal source each sends two statements more in the same
+    round trip, the lock and the guard of the user's record (8 and 9 in 2; 7.1 "Sign-in and the credential link",
+    #1006). A credential deleted since the read, or for an own set one whose
     setup mark went (the update's filter names it), must leave no record: the guard (`Probe::Absent` on
     the credential's id, `ok` its new hash, which is salted, so no other write leaves it in the row)
     raises `ZN-S330` when the update missed, which fails the rest of the wave, record and `COMMIT`
@@ -16585,9 +16608,11 @@ builder before it merges, like the `RoleSet` contract.
   trips (the login read and the credential read). The update's filter names the mark again (`setup =
   true`), so a mark cleared between the read and the write still refuses (a guard fails the wave before
   the audit record, 7.7, so a refused own set writes none). A set sends the login read through the caller's
-  scope, the credential read, then one write wave with its audit record (7.7): 7 statements in 3 round
-  trips for a new credential (the insert, the record and `COMMIT`), 8 in 3 for a replaced one (the update,
-  the guard that it landed, the record and `COMMIT`). Before the audit writers (#528) it was 6 in 5 with no
+  scope, the credential read, then one write wave with its audit record (7.7): 9 statements in 3 round
+  trips for a new credential (the lock and the guard of the user's record, the insert, the record and `COMMIT`),
+  10 in 3 for a replaced one (the same lock and guard, the update, the guard that it landed, the record and
+  `COMMIT`). The lock and the guard came with #1006 (7.1 "Sign-in and the credential link"): two statements more
+  and no round trip more, so a set never undoes a rename or outlives its user. Before the audit writers (#528) it was 6 in 5 with no
   record: the statements rose by the record and the guard, the round trips fell by two. The budgets are in
   `tests/roundtrips.rs` (an administrator's set, a user's own set of the setup password, the own
   refusal), and the narrowed refusal sends none. Other ways

@@ -5,6 +5,7 @@
 //! columns, so it uses the key index and can never touch a row other than the one read.
 
 mod failure;
+mod held;
 mod session;
 mod sweep;
 #[cfg(test)]
@@ -20,6 +21,8 @@ use zn_sql::{Db, DbError, End, Fixed, Ident, Item, Opening, Row, Tx, Wave, WaveE
 pub(crate) use failure::{
     Failure, NetworkFailures, Throttle, locked, network_failures, record_failure,
 };
+pub(crate) use held::AsRead;
+use held::{CredentialWrite, Landed, commit, credential_holds};
 pub(crate) use session::{
     NewSession, Session, end_session, session_by_token, session_row, session_select, session_user,
     start_session, touch_session,
@@ -260,11 +263,12 @@ pub(crate) async fn set_password(
     write_password(db, n, tenant, cred, new).await
 }
 
-/// The update half of [`write_password`], one round trip: the update, a guard that the credential
-/// now holds the new hash (`ZN-S330` otherwise, which fails the rest of the wave), the audit record
-/// and `COMMIT`. So a credential gone since `cred` was read, or for an own set one whose setup mark
-/// went (the update's filter names it), changes nothing and leaves no record: `Ok(false)` for an
-/// own set, `ZN-A515` for any other.
+/// The update half of [`write_password`], one round trip: the lock and the guard of the user's record
+/// ([`AsRead::hold`]), the update, a guard that the credential now holds the new hash (`ZN-S330`
+/// otherwise, which fails the rest of the wave), the audit record and `COMMIT`. So a credential gone
+/// since `cred` was read, or for an own set one whose setup mark went (the update's filter names it),
+/// changes nothing and leaves no record: `Ok(false)` for an own set, `ZN-A515` for any other. A record
+/// changed since it was read does the same, `ZN-A515` for every setter.
 pub(crate) async fn update_password(
     db: &Db,
     n: &Names,
@@ -308,43 +312,28 @@ pub(crate) async fn update_password(
         old: Vec::new(),
         money: Vec::new(),
     };
-    // The hash is salted, so no other write leaves this one in the row.
-    let landed = Guard {
-        tenant,
-        checks: vec![Check {
-            verdict: Verdict::Missing,
-            op: 0,
-            rows: Probe::Absent {
-                from: credentials(n),
-                ids: vec![cred.id],
-                ok: eq(&n.c, &n.password_hash, Value::Text(new.hash)),
-            },
-        }],
+    let write = CredentialWrite {
+        held: new.record.map(|r| r.hold(n, tenant, cred.user)),
+        writes: vec![Item::Update(update)],
+        // The hash is salted, so no other write leaves this one in the row.
+        checks: vec![credential_holds(
+            n,
+            cred.id,
+            &n.password_hash,
+            Value::Text(new.hash),
+        )],
+        record: new.replaced,
     };
-    let mut wave = Wave::new();
-    wave.push(Item::Update(update));
-    let guard = wave.push(Item::Guard(landed));
-    let at = wave.push(Item::Fixed(new.replaced));
-    match db
-        .write(tenant, Opening::default(), wave, End::Commit)
-        .await
-    {
-        Ok(answers) => {
-            audit::appended(answers.get(at)).map_err(AuthError::Audit)?;
-            Ok(true)
-        }
-        Err(e) if e.at == Some(guard) && matches!(e.error, DbError::Verdict { .. }) => {
-            match new.setter {
-                Setter::Own => Ok(false),
-                Setter::Admin | Setter::Setup => Err(AuthError::Contention),
-            }
-        }
-        Err(e) => Err(write_error(e)),
+    match commit(db, tenant, write).await? {
+        Landed::Yes => Ok(true),
+        Landed::Missed if new.setter == Setter::Own => Ok(false),
+        Landed::UserMoved | Landed::Missed => Err(AuthError::Contention),
     }
 }
 
-/// The insert half of [`write_password`], one round trip: the credential (marked for the setup),
-/// the audit record and `COMMIT`.
+/// The insert half of [`write_password`], one round trip: the lock and the guard of the user's record
+/// ([`AsRead::hold`]), the credential (marked for the setup), the audit record and `COMMIT`. A record
+/// gone or changed since it was read gets no credential: `ZN-A515`.
 async fn insert_credential(
     db: &Db,
     n: &Names,
@@ -375,15 +364,16 @@ async fn insert_credential(
         returning: vec![],
         money: Vec::new(),
     };
-    let mut wave = Wave::new();
-    wave.push(Item::Insert(insert));
-    let at = wave.push(Item::Fixed(new.created));
-    let answers = db
-        .write(tenant, Opening::default(), wave, End::Commit)
-        .await
-        .map_err(write_error)?;
-    audit::appended(answers.get(at)).map_err(AuthError::Audit)?;
-    Ok(())
+    let write = CredentialWrite {
+        held: new.record.map(|r| r.hold(n, tenant, new.user)),
+        writes: vec![Item::Insert(insert)],
+        checks: Vec::new(),
+        record: new.created,
+    };
+    match commit(db, tenant, write).await? {
+        Landed::Yes => Ok(()),
+        Landed::UserMoved | Landed::Missed => Err(AuthError::Contention),
+    }
 }
 
 /// Bumps the auth epoch of `user`, ending every session, and appends its `session.revoke` record
@@ -467,8 +457,8 @@ pub(crate) fn own_may_set(cred: Option<&Credential>) -> bool {
 /// record (docs/decisions.md 7.7), in one round trip either way. `Ok(false)` when an own set may not
 /// ([`own_may_set`]; nothing changed, no statement sent, no record), or when the mark went since the
 /// read. Any other setter creates a missing credential (not marked, unless the setup's). `ZN-A517`
-/// for a login in use, `ZN-A515` for a credential gone since the read, the audit error for a refused
-/// record (the change rolls back).
+/// for a login in use, `ZN-A515` for a credential gone since the read or a user's record gone or with
+/// another login than `new.record` read, the audit error for a refused record (the change rolls back).
 pub(crate) async fn write_password(
     db: &Db,
     n: &Names,
@@ -495,6 +485,9 @@ pub(crate) struct NewPassword<'a> {
     pub hash: String,
     pub now: Micros,
     pub setter: Setter,
+    /// The user's record as the caller read it, which the write holds and compares; `None` when the
+    /// principal source does not say where users live.
+    pub record: Option<AsRead<'a>>,
     /// The append of the record when `user` has no credential yet.
     pub created: Fixed,
     /// The append of the record when an existing credential is replaced.

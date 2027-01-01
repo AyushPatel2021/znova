@@ -536,7 +536,8 @@ async fn sign_in(
     auth.set_password(
         s.acme,
         1,
-        "alice@example.org",
+        // As her record stores it: a set compares it (docs/decisions.md 7.1).
+        "Alice@Example.org",
         &password,
         false,
         &common::by()?,
@@ -1646,7 +1647,7 @@ fn the_password_route_stays_within_its_budget() -> Result {
         let (s, auth) = common::shop::shop_signed_patched(&own_record).await?;
         let auth = auth.ok_or("no auth")?;
         let alice =
-            sign_in_user(&s, &auth, (1, "alice@example.org"), &alice_secret(), false).await?;
+            sign_in_user(&s, &auth, (1, "Alice@Example.org"), &alice_secret(), false).await?;
         let mia_secret = ["fixture", "mia", "opaque", "value"].join("-");
         let mia = sign_in_user(&s, &auth, (3, "mia@example.org"), &mia_secret, false).await?;
         let set = |what, budget, user: &str, id: i64, want| Case {
@@ -1683,8 +1684,9 @@ fn the_password_route_stays_within_its_budget() -> Result {
             set(
                 "an administrator sets another user's",
                 // Bob has no credential yet: the login read, the credential read, then one write
-                // wave, the insert, its audit record and COMMIT (docs/decisions.md 7.7, 7.9).
-                budget(7, 3),
+                // wave, the lock of his record, the guard that it is as read, the insert, its audit
+                // record and COMMIT (docs/decisions.md 7.1, 7.7, 7.9).
+                budget(9, 3),
                 &mia,
                 2,
                 StatusCode::NO_CONTENT,
@@ -1700,14 +1702,15 @@ fn the_password_route_stays_within_its_budget() -> Result {
         ];
         run(&s, &cases, true).await?;
         // After the operator's setup the user sets their own once, replacing the credential: the
-        // write wave is the update, the guard that it landed, the audit record and COMMIT.
+        // write wave is the lock and the guard of the record, the update, the guard that it landed,
+        // the audit record and COMMIT.
         let setup = ["fixture", "setup", "opaque", "value"].join("-");
         let mia = sign_in_user(&s, &auth, (3, "mia@example.org"), &setup, true).await?;
         let cases = [
             me("mia's first request after the setup", &mia),
             set(
                 "a user's own, the setup one",
-                budget(8, 3),
+                budget(10, 3),
                 &mia,
                 3,
                 StatusCode::NO_CONTENT,

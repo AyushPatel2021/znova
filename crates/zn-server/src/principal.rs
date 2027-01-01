@@ -20,7 +20,7 @@ use zn_auth::{Principal, PrincipalSource};
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{self, Field, Model, RoleSet, Storage};
 use zn_sql::principal::{PrincipalRead, Start, UserRow, UserShape};
-use zn_sql::query::TenantId;
+use zn_sql::query::{CmpOp, Col, Cond, Select, TableRef, TenantId, Value};
 use zn_sql::{Db, DbError, Ident};
 
 use crate::state::AppState;
@@ -128,6 +128,7 @@ fn user_shape(
     Ok(UserShape {
         table: model.table.clone(),
         active: column(model, &p.active)?.clone(),
+        login: column(model, &p.login)?.clone(),
         company: column(model, &p.company)?.clone(),
         tz: p
             .tz
@@ -194,5 +195,56 @@ impl Principals {
             return Ok(None);
         };
         principal(&self.state, db, tenant, user, row).await
+    }
+}
+
+// ── The stored login, for operator tools | #1006 ──
+
+impl Principals {
+    /// The login of `user` as its record stores it, whether the user is active or not; `None`
+    /// without such a record. What a password write compares (docs/decisions.md 7.1 "Sign-in and the
+    /// credential link"), for a command that found the user through the credential, which holds only
+    /// the normalised form. A trusted read like the principal's own, never for a request path.
+    ///
+    /// # Errors
+    /// As [`Db::select`], and a declaration that does not resolve.
+    pub async fn stored_login(
+        &self,
+        tenant: TenantId,
+        user: i64,
+    ) -> Result<Option<String>, DbError> {
+        let Some(shape) = PrincipalSource::shape(self)? else {
+            return Ok(None);
+        };
+        let alias = ident("u")?;
+        let at = |column: Ident| Col {
+            alias: alias.clone(),
+            column,
+        };
+        let rows = self
+            .state
+            .db()
+            .select(&Select {
+                tenant,
+                from: TableRef {
+                    table: shape.table.clone(),
+                    alias: alias.clone(),
+                },
+                columns: vec![at(shape.login.clone())],
+                filter: Cond::Cmp {
+                    col: at(ident("id")?),
+                    op: CmpOp::Eq,
+                    value: Value::Int(user),
+                },
+                order: vec![],
+                limit: Some(1),
+                offset: None,
+            })
+            .await?;
+        let login = rows.into_iter().next().and_then(|r| r.into_iter().next());
+        Ok(match login {
+            Some(Some(Value::Text(login))) => Some(login),
+            _ => None,
+        })
     }
 }

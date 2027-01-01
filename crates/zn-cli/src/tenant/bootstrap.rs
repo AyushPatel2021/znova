@@ -182,7 +182,7 @@ pub async fn token(env: &Env, request: &TokenRequest) -> Result<Created, CliErro
     suspended(&state, config.suspended_read).await?;
     // Sign-in below reaches the database directly, past the router's admission layer.
     tenant_admission(&state, tenant)?;
-    let Some(user) = admin_user(&state, tenant, host, &shape, request).await? else {
+    let Some((user, login)) = admin_user(&state, tenant, host, &shape, request).await? else {
         return Err(CliError::Bootstrap(format!(
             "no {} record of tenant {} has the login {}",
             shape.user_model, tenant.0, request.admin
@@ -202,14 +202,8 @@ pub async fn token(env: &Env, request: &TokenRequest) -> Result<Created, CliErro
         )));
     };
     let by = set_by(&operator, &shape.user_model)?;
-    let token = sign_in(
-        &state,
-        tenant,
-        (user, &request.admin),
-        &by,
-        config.audit.body,
-    )
-    .await?;
+    // The login as the record stores it, which the password write compares (decisions 7.1).
+    let token = sign_in(&state, tenant, (user, &login), &by, config.audit.body).await?;
     // A security event: the tenant's audit log holds its `password.reset` record, and the
     // operator's log keeps it too (never the token).
     tracing::warn!(
@@ -642,14 +636,16 @@ async fn holds(db: &Db, tenant: TenantId) -> Result<Holds, CliError> {
 /// stored before the principal module kept the sign-in form (an older `zn tenant create`, or a write
 /// before base 0.2.0). Only a user without a credential (never given a password) is looked up by
 /// the stored login, as typed or in the sign-in form. A record filter on both forms alone would miss
-/// a stored `Admin@Example.TEST` typed in any third case, which the credential finds.
+/// a stored `Admin@Example.TEST` typed in any third case, which the credential finds. Answers the
+/// user's id and the login as its record stores it, whichever way it was found: a credential whose
+/// record is gone names nobody.
 async fn admin_user(
     state: &AppState,
     tenant: TenantId,
     host: &str,
     shape: &Shape,
     request: &TokenRequest,
-) -> Result<Option<i64>, CliError> {
+) -> Result<Option<(i64, String)>, CliError> {
     // Reads a credential only: no password is set here.
     let auth = Auth::new(
         state.db().clone(),
@@ -660,7 +656,10 @@ async fn admin_user(
         },
     )?;
     if let Some(user) = auth.user_of_login(tenant, &request.admin).await? {
-        return Ok(Some(user));
+        // Read as the principal reader reads, not as the role: a rule narrowing the role's read of
+        // users must not hide the one who signs in.
+        let login = principals(state)?.stored_login(tenant, user).await?;
+        return Ok(login.map(|login| (user, login)));
     }
     let mut logins = vec![request.admin.clone()];
     if request.typed != request.admin {
@@ -673,7 +672,10 @@ async fn admin_user(
         &json!({"filter": [shape.login, "in", logins], "fields": [shape.login], "limit": 1}),
     )
     .await?;
-    Ok(found.first().and_then(|r| r["id"].as_i64()))
+    Ok(found.first().and_then(|r| {
+        let login = r[shape.login.as_str()].as_str()?;
+        Some((r["id"].as_i64()?, login.to_owned()))
+    }))
 }
 
 /// Reads the suspended tenants into `state` within `read`, as a server start does, so the admission

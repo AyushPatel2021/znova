@@ -164,7 +164,7 @@ fn the_credential_follows_the_user_record() -> Result {
         let auth = auth.ok_or("no auth")?;
         for (id, login, who) in [
             (3, "mia@example.org", "mia"),
-            (1, "alice@example.org", "alice"),
+            (1, "Alice@Example.org", "alice"),
             (2, "bob@example.org", "bob"),
         ] {
             auth.set_password(s.acme, id, login, &secret(who), false, &common::by()?)
@@ -419,7 +419,7 @@ async fn five_thousand_companies(inline: Option<usize>) -> Result {
     auth.set_password(
         s.acme,
         1,
-        "alice@example.org",
+        "Alice@Example.org",
         &secret("alice"),
         false,
         &common::by()?,
@@ -707,7 +707,7 @@ fn only_an_account_wide_administrator_sets_a_password() -> Result {
         };
         let (s, auth) = common::shop::shop_signed_patched(&own_record).await?;
         let (auth, by) = (auth.ok_or("no auth")?, common::by()?);
-        auth.set_password(s.acme, 1, "alice@example.org", &secret("alice"), false, &by)
+        auth.set_password(s.acme, 1, "Alice@Example.org", &secret("alice"), false, &by)
             .await?;
         auth.set_password(s.acme, 3, "mia@example.org", &secret("mia"), false, &by)
             .await?;

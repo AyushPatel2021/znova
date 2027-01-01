@@ -21,6 +21,7 @@ fn shape(tz: bool) -> UserShape {
     UserShape {
         table: id("base_user"),
         active: id("active"),
+        login: id("login"),
         company: id("company"),
         tz: tz.then(|| id("tz")),
         companies: id("base_user__companies"),

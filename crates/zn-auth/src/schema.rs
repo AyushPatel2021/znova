@@ -64,10 +64,12 @@ pub(crate) struct Names {
     pub window_start: Ident,
     pub breached: Ident,
     pub setup: Ident,
-    /// Aliases: `c` for credentials, `s` for sessions, `f` for login failures.
+    /// Aliases: `c` for credentials, `s` for sessions, `f` for login failures, `u` for the user's
+    /// record (the principal model's table).
     pub c: Ident,
     pub s: Ident,
     pub f: Ident,
+    pub u: Ident,
 }
 
 impl Names {
@@ -97,6 +99,7 @@ impl Names {
             c: Ident::new("c")?,
             s: Ident::new("s")?,
             f: Ident::new("f")?,
+            u: Ident::new("u")?,
         })
     }
 }
