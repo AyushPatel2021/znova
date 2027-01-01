@@ -983,9 +983,6 @@ impl Ready {
                 signalled
             })
             .await;
-        if let Some(files) = files {
-            files.close();
-        }
         watch.abort();
         holds.abort();
         suspensions.abort();
@@ -1009,6 +1006,10 @@ impl Ready {
                 error = zn_sql::task::stopped(&e),
                 "the job worker ended abnormally"
             );
+        }
+        // Last, once neither a request nor a job in its grace can hold a spooled file.
+        if let Some(files) = files {
+            files.close();
         }
         signalled
     }

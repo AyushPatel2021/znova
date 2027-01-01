@@ -126,8 +126,8 @@ impl Ended {
     /// step) has what is left of the grace, which counts from the signal, so the whole stop keeps to
     /// one deadline.
     ///
-    /// Called outside the runtime, before the log queue is flushed, so what its last tasks log is
-    /// written too.
+    /// Called outside the runtime, before the log queue is flushed, so after serving what its last
+    /// tasks log is written too.
     pub fn close(self, runtime: Runtime) {
         match self {
             Self::Starting => runtime.shutdown_background(),

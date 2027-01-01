@@ -28822,10 +28822,13 @@ measurement asks for one).
     is aborted, which asks its connections to close). The job worker's grace (`ZN_JOBS_GRACE`) runs
     beside it from the same signal. Blocking work still running then (a file step) has what is left of
     `ZN_SHUTDOWN_GRACE_MS`, counted from the signal, and at least 1 s, or the whole grace when that is
-    shorter (`stop::Ended::close`, #1004), so the setting bounds the whole stop; before, the process
-    waited for such work without a bound. The orchestrator's stop timeout must be 3 s or more above the
-    longer of the two graces (that second, and up to 2 s to write the queued log lines), or it kills the
-    process first: Docker's default
+    shorter (`stop::Ended::close`, #1004), so the setting bounds the requests and that work; before, the
+    process waited for such work without a bound. The job worker keeps a bound of its own: after
+    `ZN_JOBS_GRACE` it still records what an effect job finished (up to 40 s) and gives the cut jobs back
+    (up to 10 s), milliseconds while the database answers. A process killed in between leaves a finished
+    effect unrecorded, and the job runs again when its lease ends. So the orchestrator's stop timeout must
+    be above the sum of the two graces (25 s by default), and a minute or more above `ZN_JOBS_GRACE` where
+    a job must not run twice on a slow database either; below, it kills the process first: Docker's default
     of 10 s is below the 15 s default here, so set `stop_grace_period` (Kubernetes:
     `terminationGracePeriodSeconds`, 30 s by default).
   - Requests in flight per tenant: `ZN_IN_FLIGHT_PER_TENANT` (a quarter of `ZN_MAX_CONNECTIONS`, at

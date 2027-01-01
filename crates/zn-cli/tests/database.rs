@@ -308,53 +308,67 @@ fn plan_says_unknown_while_a_release_column_is_pending() -> Result {
 
 // ── zn serve stops like the server binary | #1004 ──
 
-/// A child process, killed when the test ends before it did.
-struct Child(std::process::Child);
+/// `zn serve` in a process of its own, killed when the test ends before it did. What it logs goes to a
+/// file, so no read of it can hang.
+struct Served {
+    process: std::process::Child,
+    log: std::path::PathBuf,
+}
 
-impl Drop for Child {
+impl Drop for Served {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        let _ = std::fs::remove_file(&self.log);
     }
 }
 
 /// SIGTERM while `zn serve` waits for `zn migrate` ends the process with status 0, and the line that
-/// says so reaches stderr: the runtime ends before the log queue is flushed.
+/// says so reaches stderr. Bounded attempts, no elapsed time asserted.
 #[test]
 fn serve_stopped_during_its_start_exits_clean() -> Result {
-    use std::io::{BufRead as _, BufReader};
+    const ATTEMPTS: usize = 1200;
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
     zn_sql::block_on(async {
         let db = database().await?;
         let env = env(&db, &modules())?;
-        let mut child = Child(
-            std::process::Command::new(env!("CARGO_BIN_EXE_zn"))
+        let log = std::env::temp_dir().join(format!("zn-cli-serve-{}.log", std::process::id()));
+        let mut served = Served {
+            process: std::process::Command::new(env!("CARGO_BIN_EXE_zn"))
                 .arg("serve")
                 .env_clear()
                 .envs(env.vars().filter(|(k, _)| *k != "ZN_ADMIN_DATABASE_URL"))
                 .env("ZN_LISTEN", "127.0.0.1:0")
-                .stderr(std::process::Stdio::piped())
+                .stderr(std::fs::File::create(&log)?)
                 .spawn()?,
-        );
-        let stderr = child.0.stderr.take().ok_or("no stderr")?;
-        let mut lines = BufReader::new(stderr).lines();
-        let mut seen = String::new();
-        while !seen.contains("not ready until the database schema fits") {
-            let line = lines.next().ok_or_else(|| format!("ended: {seen}"))??;
-            seen.push_str(&line);
-            seen.push('\n');
+            log,
+        };
+        let mut waits = false;
+        for _ in 0..ATTEMPTS {
+            waits = std::fs::read_to_string(&served.log)?
+                .contains("not ready until the database schema fits");
+            if waits {
+                break;
+            }
+            tokio::time::sleep(PAUSE).await;
         }
+        assert!(waits, "{}", std::fs::read_to_string(&served.log)?);
         let sent = std::process::Command::new("sh")
             .args(["-c", "kill -s TERM \"$1\"", "sh"])
-            .arg(child.0.id().to_string())
+            .arg(served.process.id().to_string())
             .status()?;
         assert!(sent.success());
-        // Until the process closes its stderr, which is when it ends.
-        for line in lines {
-            seen.push_str(&line?);
-            seen.push('\n');
+        let mut ended = None;
+        for _ in 0..ATTEMPTS {
+            ended = served.process.try_wait()?;
+            if ended.is_some() {
+                break;
+            }
+            tokio::time::sleep(PAUSE).await;
         }
-        assert_eq!(child.0.wait()?.code(), Some(0), "{seen}");
-        assert!(seen.contains("stopped during the start"), "{seen}");
+        let logged = std::fs::read_to_string(&served.log)?;
+        assert_eq!(ended.and_then(|s| s.code()), Some(0), "{logged}");
+        assert!(logged.contains("stopped during the start"), "{logged}");
         Ok(())
     })?
 }

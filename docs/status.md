@@ -274,8 +274,8 @@ its rule reads before it is judged, an unreadable record answers like a missing 
 compute groups by the plan's rank, so each reads final values and is written once
 (`crates/zn-server/tests/settle_order.rs`).
 Stops (#1004; decisions 5 and 8 "Shutdown grace"): SIGTERM and Ctrl-C are listened for from the first line of a start,
-so one in any step of it ends the process with status 0, and `ZN_SHUTDOWN_GRACE_MS` bounds the whole stop, `zn serve`
-as well (`crates/zn-server/src/stop.rs`, `tests/stop.rs` over the binary).
+so one in any step of it ends the process with status 0, and `ZN_SHUTDOWN_GRACE_MS` bounds the requests and the
+blocking work of a stop (the job worker has its own bound), `zn serve` as well (`crates/zn-server/src/stop.rs`, `tests/stop.rs` over the binary).
 
 ## Tooling, private research, release checklist
 

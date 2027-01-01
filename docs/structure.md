@@ -1947,11 +1947,12 @@ ZN_MAX_HEAD_BYTES 65536
 (8192..1048576; then 431), ZN_MAX_HEADERS 100
 (1..1000; then 431; these three and the
 timeouts above on both listeners),
-ZN_SHUTDOWN_GRACE_MS 15000 (0..600000; the whole
-stop, counted from the signal, beside
-ZN_JOBS_GRACE; the stop timeout of the
-orchestrator must be 3 s or more above the
-longer of the two); at the cap the
+ZN_SHUTDOWN_GRACE_MS 15000 (0..600000; requests
+and blocking work, counted from the signal; the
+job worker has its own bound, ZN_JOBS_GRACE and
+the time to give its jobs back; the stop timeout
+of the orchestrator must be above the sum of the
+two); at the cap the
 connection idle longest is closed);
 writes per principal, decisions 8 "Writes per
 principal": ZN_WRITES_PER_MINUTE 1200
