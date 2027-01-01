@@ -22,7 +22,7 @@ use zn_engine::compile::ROOT_ALIAS;
 use zn_engine::manifest::{Constraint, FieldKind};
 use zn_engine::money::Write;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
-use zn_engine::registry::{Field, Model, ModelRef, Storage};
+use zn_engine::registry::{DateFill, Field, Model, ModelRef, Storage};
 use zn_logic::{Broken, Change, Create, Effects, Halving, LogicFault, NewRow, prepare, values};
 use zn_sql::query::{
     CmpOp, Col, Cond, DeleteLinks, Insert, Select, TableRef, TenantId, Update, Value,
@@ -812,11 +812,11 @@ impl<'a> Load<'a> {
             .copied()
             .filter(|f| f.column().is_some())
             .collect();
-        // The numbers of the series this update would move and the series dates it may fill, read in
-        // the same statement.
+        // The numbers of the series this update would move and what tells which series dates it
+        // fills, read in the same statement.
         let moved = series_moved(model, &columns)?;
-        let dates = model.when_dates(|name| columns.iter().any(|f| f.name == name));
-        let select = current_columns(&columns, &moved, &dates)?;
+        let reads = fill_reads(model, &columns);
+        let select = current_columns(&columns, &moved, &reads)?;
         let found = self
             .tx
             .select(&Select {
@@ -856,7 +856,7 @@ impl<'a> Load<'a> {
         let olds = current
             .get(1 + columns.len() + moved.len()..)
             .unwrap_or_default();
-        names.extend(filled(model, &writes, &dates, olds));
+        names.extend(filled(model, &writes, &reads, olds));
         let change = Change::Fields(names);
         self.effects
             .note(model.handle(), &[id], &change)
@@ -1223,17 +1223,17 @@ fn keep_series(
 }
 
 /// What a shipped update reads of its record: `version`, the `columns` it may write, the numbers
-/// of the `moved` series, then the series `dates` it may fill.
+/// of the `moved` series, then the fields `reads` ([`fill_reads`]).
 fn current_columns(
     columns: &[&Field],
     moved: &[Numbered],
-    dates: &[&Field],
+    reads: &[&Field],
 ) -> Result<Vec<Col>, InstallError> {
     let mut select = vec![col("version")?];
     let written = columns.iter().filter_map(|f| f.column());
     let numbers = moved.iter().map(|n| &n.column);
-    let filled = dates.iter().filter_map(|f| f.column());
-    for column in written.chain(numbers).chain(filled) {
+    let reads = reads.iter().filter_map(|f| f.column());
+    for column in written.chain(numbers).chain(reads) {
         select.push(Col {
             alias: ident("r")?,
             column: column.clone(),
@@ -1392,26 +1392,34 @@ fn written_row(
 
 // ── the series dates a shipped update fills | docs/decisions.md 7.17 part 2, #1010 ──
 
+/// The fields an update that may write `columns` reads to tell which series dates it fills
+/// ([`DateFill::reads`]).
+fn fill_reads<'m>(model: &'m Model, columns: &[&Field]) -> Vec<&'m Field> {
+    let writes = |name: &str| columns.iter().any(|f| f.name == name);
+    let fills: Vec<DateFill<'_>> = model.date_fills_of(writes).collect();
+    DateFill::reads(&fills)
+}
+
 /// The names of the series dates an update writing `writes` fills with the tenant's today: those its
-/// values make due ([`Model::filled_dates`]) that were null, `olds` holding the record's value of
-/// each of `dates`, in order.
+/// values make due ([`Model::date_fills`]) on a record [`DateFill::fills`] takes, `olds` holding the
+/// record's value of each of `reads`, in order.
 fn filled(
     model: &Model,
     writes: &[(&Field, Option<Value>)],
-    dates: &[&Field],
+    reads: &[&Field],
     olds: &[Option<Value>],
 ) -> Vec<String> {
     let key = |name: &str| match writes.iter().find(|(f, _)| f.name == name) {
         Some((_, Some(Value::Text(key)))) => Some(key.as_str()),
         _ => None,
     };
-    let unset = |date: &str| {
-        let mut read = dates.iter().zip(olds);
-        read.any(|(f, old)| f.name == date && old.is_none())
+    let unset = |field: &Field| {
+        let mut read = reads.iter().zip(olds);
+        read.any(|(f, old)| f.name == field.name && old.is_none())
     };
     model
-        .filled_dates(key)
-        .filter(|date| unset(date))
-        .map(str::to_owned)
+        .date_fills(key)
+        .filter(|fill| fill.fills(unset))
+        .map(|fill| fill.date.name.clone())
         .collect()
 }

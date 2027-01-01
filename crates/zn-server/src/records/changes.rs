@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use serde_json::Value as Json;
 use zn_engine::manifest::{Constraint, FieldKind};
 use zn_engine::physical::{ObjectKind, object_name};
-use zn_engine::registry::{Field, Model, Storage};
+use zn_engine::registry::{DateFill, Field, Model, Storage};
 use zn_sql::query::Value;
 use zn_sql::{DbError, Ident};
 
@@ -49,9 +49,9 @@ impl Changes<'_> {
             .collect()
     }
 
-    /// The series dates of `model` this update fills on a record where they are null
-    /// ([`Model::filled_dates`]), without those it writes itself. A date two fields share comes twice.
-    pub fn may_fill<'m>(&self, model: &'m Model) -> impl Iterator<Item = &'m Field> {
+    /// The series dates of `model` this update may fill ([`Model::date_fills`]), without those it
+    /// writes itself.
+    pub fn may_fill<'m>(&self, model: &'m Model) -> impl Iterator<Item = DateFill<'m>> {
         let written = move |name: &str| {
             let at = self.fields.iter().position(|f| f.name == name)?;
             match self.values.get(at) {
@@ -60,9 +60,8 @@ impl Changes<'_> {
             }
         };
         model
-            .filled_dates(written)
-            .filter(move |date| !self.fields.iter().any(|f| f.name == *date))
-            .filter_map(move |date| model.field(date))
+            .date_fills(written)
+            .filter(move |fill| !self.fields.iter().any(|f| f.name == fill.date.name))
     }
 }
 

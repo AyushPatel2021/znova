@@ -1391,12 +1391,29 @@ export function bookedLate(batch) {
   }
   return early;
 }
+export function bookedKnown(batch) {
+  const has = batch.valid["booked_on"], open = [];
+  for (let row = 0; row < batch.length; row += 1) {
+    if (has === undefined || ((has[row >> 3] >> (row & 7)) & 1) === 1) continue;
+    open.push({ row, field: "booked_on", message: "Booked on no day" });
+  }
+  return open;
+}
 "#;
 
 /// [`ledger`] numbered once an entry is posted, with `due_on`, a stored date 30 days after
 /// `booked_on`, and the constraint `booked_late` (booked from 2020 on, or not yet); shipping
 /// `entries`.
 fn due_ledger_path(path: &common::ModulePath, entries: &Json) -> Result<Vec<Module>> {
+    checked_ledger_path(path, entries, "bookedLate")
+}
+
+/// [`due_ledger_path`] with the function `check` as its constraint on `booked_on`.
+fn checked_ledger_path(
+    path: &common::ModulePath,
+    entries: &Json,
+    check: &str,
+) -> Result<Vec<Module>> {
     let mut module = ledger();
     let fields = module["models"][0]["fields"]
         .as_array_mut()
@@ -1414,11 +1431,11 @@ fn due_ledger_path(path: &common::ModulePath, entries: &Json) -> Result<Vec<Modu
                        "compute": {"function": "dueOn", "depends": ["booked_on"], "store": true}}),
     );
     module["models"][0]["constraints"] = json!([
-        {"kind": "logic", "name": "booked_late", "function": "bookedLate",
+        {"kind": "logic", "name": "booked_late", "function": check,
          "depends": ["booked_on"], "message": "Booked before 2020"}]);
     module["logic"] = json!({"file": "dist/logic.js",
                              "sha256": zn_install::bundle::sha256_hex(DUE.as_bytes()),
-                             "exports": ["bookedLate", "dueOn"],
+                             "exports": [check, "dueOn"],
                              "files": [{"path": "logic/entry.ts", "line": 1}]});
     let dir = path.write(&module, Some(DUE), Some(&empty_lock()))?;
     std::fs::create_dir_all(dir.join("data"))?;
@@ -1494,28 +1511,78 @@ async fn a_release_judges_no_date_the_tenant_gave() -> Result {
         .await?
         .ok_or("no a")?;
     let day = Some(Value::Date("2019-03-01".to_owned()));
-    let tx = t.db().begin(T1).await?;
-    tx.update(&Update {
-        tenant: T1,
-        from: TableRef {
-            table: Ident::new(&entries)?,
-            alias: Ident::new("t")?,
-        },
-        columns: vec![Ident::new("booked_on")?],
-        computed: Vec::new(),
-        rows: vec![(id, vec![day.clone()])],
-        filter: zn_sql::query::Cond::True,
-        old: Vec::new(),
-        money: Vec::new(),
-    })
-    .await?;
-    tx.commit().await?;
+    tenant_writes(t.db(), &entries, id, &[("booked_on", day.clone())]).await?;
     let modules = due_ledger_path(&path, &entry("posted"))?;
     let outcome = executor.run(&modules, &[T1], &Options::default()).await?;
     assert!(outcome.held.is_empty(), "{:?}", outcome.held);
     assert_eq!(
         rows(t.db(), T1, &entries, &["number", "booked_on"]).await?,
         [vec![Some(txt("E2019-001")), day]]
+    );
+    Ok(())
+}
+
+/// Writes `values` to the columns of entry `id`, as the tenant's own change.
+async fn tenant_writes(
+    db: &Db,
+    entries: &str,
+    id: i64,
+    values: &[(&str, Option<Value>)],
+) -> Result {
+    let columns = values.iter().map(|(c, _)| Ident::new(c));
+    let columns = columns.collect::<std::result::Result<Vec<_>, _>>()?;
+    let tx = db.begin(T1).await?;
+    tx.update(&Update {
+        tenant: T1,
+        from: TableRef {
+            table: Ident::new(entries)?,
+            alias: Ident::new("t")?,
+        },
+        columns,
+        computed: Vec::new(),
+        rows: vec![(id, values.iter().map(|(_, v)| v.clone()).collect())],
+        filter: zn_sql::query::Cond::True,
+        old: Vec::new(),
+        money: Vec::new(),
+    })
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A release that posts an entry holding a number outside the format and no date numbers nothing and
+/// fills nothing, so a constraint that refuses an empty date does not judge it and the tenant is not
+/// held.
+#[tokio::test]
+async fn a_release_judges_no_empty_date_beside_a_number() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let release = |state: &str| {
+        let values = json!({"name": "a", "state": state, "booked_on": "2026-03-01"});
+        checked_ledger_path(
+            &path,
+            &json!([{"key": "a", "values": values}]),
+            "bookedKnown",
+        )
+    };
+    let outcome = executor
+        .run(&release("open")?, &[T1], &Options::default())
+        .await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    let entries = table(&outcome, "ledger:entry")?;
+    let id = record_id(t.db(), &outcome.registry, T1, "ledger:entry", "a")
+        .await?
+        .ok_or("no a")?;
+    let number = Some(txt("LEGACY-7"));
+    let left = [("number", number.clone()), ("booked_on", None)];
+    tenant_writes(t.db(), &entries, id, &left).await?;
+    let outcome = executor
+        .run(&release("posted")?, &[T1], &Options::default())
+        .await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    assert_eq!(
+        rows(t.db(), T1, &entries, &["state", "number", "booked_on"]).await?,
+        [vec![Some(txt("posted")), number, None]]
     );
     Ok(())
 }

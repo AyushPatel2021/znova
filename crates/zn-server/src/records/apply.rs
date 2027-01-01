@@ -26,7 +26,7 @@ use zn_engine::compile::{CompanyScope, ROOT_ALIAS, Scope};
 use zn_engine::manifest::{Constraint, FieldKind, OnDelete};
 use zn_engine::money::Write as MoneyWrite;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
-use zn_engine::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
+use zn_engine::registry::{DateFill, Field, Model, ModelRef, Operation, Registry, Storage};
 use zn_logic::plan::{FieldAt, Plan, Watch};
 use zn_logic::{
     Broken, Change, Create, Effects, Filled, LogicFault, NewRow, Only, delete_sets_off, prepare,
@@ -1187,36 +1187,38 @@ fn run_names<'f>(changes: &Changes<'_>, filled: impl Iterator<Item = &'f str>) -
 }
 
 /// The series dates the updates `rows` of `model` (all writing the same fields) may fill on any of
-/// them ([`Changes::may_fill`]), each once. Stops at the row that completes the dates their fields
-/// can fill, and reads no row when they can fill none.
-fn run_dates<'m>(model: &'m Model, rows: &[RunRow<'_, '_>]) -> Vec<&'m Field> {
+/// them ([`Changes::may_fill`]), each numbered field's once. Stops at the row that completes those
+/// their fields can fill, and reads no row when they can fill none.
+fn run_fills<'m>(model: &'m Model, rows: &[RunRow<'_, '_>]) -> Vec<DateFill<'m>> {
     let Some((_, first)) = rows.first() else {
         return Vec::new();
     };
     let writes = |name: &str| first.fields.iter().any(|f| f.name == name);
-    let mut all = model.when_dates(writes);
-    all.retain(|date| !writes(&date.name));
-    let mut dates: Vec<&Field> = Vec::with_capacity(all.len());
+    let all = model
+        .date_fills_of(writes)
+        .filter(|fill| !writes(&fill.date.name))
+        .count();
+    let mut fills: Vec<DateFill<'_>> = Vec::with_capacity(all);
     for (_, changes) in rows {
-        if dates.len() == all.len() {
+        if fills.len() == all {
             break;
         }
-        for date in changes.may_fill(model) {
-            if !dates.iter().any(|d| d.name == date.name) {
-                dates.push(date);
+        for fill in changes.may_fill(model) {
+            if !fills.iter().any(|f| f.number.name == fill.number.name) {
+                fills.push(fill);
             }
         }
     }
-    dates
+    fills
 }
 
 /// What an update reads of its records beside their versions, before it writes them, in this order:
-/// the old values of the references it writes (each with its place in the changes), and the series
-/// dates it may fill, since it fills only a null one (docs/decisions.md 7.17 part 2). Columns of the
-/// read the update makes anyway, so no statement more.
+/// the old values of the references it writes (each with its place in the changes), and the fields
+/// that tell which series dates it fills ([`DateFill::reads`]). Columns of the read the update makes
+/// anyway, so no statement more.
 struct Olds<'c, 'm> {
     refs: Vec<(usize, &'c Field)>,
-    dates: Vec<&'m Field>,
+    reads: Vec<&'m Field>,
 }
 
 impl<'c, 'm> Olds<'c, 'm> {
@@ -1226,14 +1228,14 @@ impl<'c, 'm> Olds<'c, 'm> {
             refs: rows
                 .first()
                 .map_or_default(|(_, changes)| ref_columns(changes)),
-            dates: run_dates(model, rows),
+            reads: DateFill::reads(&run_fills(model, rows)),
         }
     }
 
     /// Their columns, in order.
     fn columns(&self) -> Result<Vec<Col>, ApiError> {
         let refs = self.refs.iter().map(|&(_, f)| f);
-        refs.chain(self.dates.iter().copied())
+        refs.chain(self.reads.iter().copied())
             .map(|f| match f.column() {
                 Some(c) => col(c),
                 None => Err(ApiError::internal(&format!("{} has no column", f.name))),
@@ -1242,8 +1244,8 @@ impl<'c, 'm> Olds<'c, 'm> {
     }
 
     /// The series dates the update `changes` of a record fills, `old` holding what was read of it: of
-    /// those it may fill, the ones that were null. A record whose number is given and whose date is
-    /// null is filled nothing, but its draw refuses the write anyway (`ZN-H812`).
+    /// those it may fill, the ones [`DateFill::fills`] says it does, each once. A record that holds a
+    /// number outside the format and no date is filled nothing: its draw skips it.
     fn filled(
         &self,
         model: &'m Model,
@@ -1251,20 +1253,23 @@ impl<'c, 'm> Olds<'c, 'm> {
         old: &[Option<Value>],
     ) -> Vec<&'m str> {
         let old = old.get(self.refs.len()..).unwrap_or_default();
-        self.dates
-            .iter()
-            .zip(old)
-            .filter(|(date, was)| {
-                was.is_none() && changes.may_fill(model).any(|d| d.name == date.name)
-            })
-            .map(|(date, _)| date.name.as_str())
-            .collect()
+        let unset = |field: &Field| {
+            let mut read = self.reads.iter().zip(old);
+            read.any(|(f, was)| f.name == field.name && was.is_none())
+        };
+        let mut filled: Vec<&str> = Vec::new();
+        for fill in changes.may_fill(model).filter(|f| f.fills(unset)) {
+            if !filled.contains(&fill.date.name.as_str()) {
+                filled.push(&fill.date.name);
+            }
+        }
+        filled
     }
 
     /// [`Olds::filled`] over the rows of a run, `locked` holding what its locking read answered.
     fn run_filled(&self, model: &'m Model, rows: &[RunRow<'_, '_>], locked: &Locked) -> Filled<'m> {
         let mut filled = Filled::new();
-        if self.dates.is_empty() {
+        if self.reads.is_empty() {
             return filled;
         }
         for (id, changes) in rows {
@@ -1334,7 +1339,7 @@ impl Writer<'_> {
                 model.handle(),
                 &run_names(
                     first,
-                    run_dates(model, rows).iter().map(|d| d.name.as_str()),
+                    run_fills(model, rows).iter().map(|f| f.date.name.as_str()),
                 ),
             )
             || sequence::numbered(model)?
@@ -3686,7 +3691,7 @@ mod tests {
     #[test]
     fn a_later_op_that_numbers_a_record_may_write_its_date() {
         let registry = demo_with(
-            "demo:task",
+            "demo:note",
             &serde_json::json!([
                 { "name": "phase", "stable_id": 90, "label": "Phase", "help": "Phase",
                   "type": { "kind": "enum", "values": [
@@ -3700,16 +3705,16 @@ mod tests {
                                 "assign": { "when": { "phase": ["filed"] } }, "start": 1 } },
             ]),
         );
-        let task = registry
-            .model("demo:task")
-            .unwrap_or_else(|| panic!("demo:task"))
+        let note = registry
+            .model("demo:note")
+            .unwrap_or_else(|| panic!("demo:note"))
             .handle();
         let triggers = std::collections::BTreeSet::from(["filed_on".to_owned()]);
         for (phase, fills) in [("filed", true), ("open", false)] {
             let values = serde_json::json!({ "phase": phase });
             let set = zn_runtime::WriteSet {
                 ops: vec![zn_runtime::WriteOp::Update {
-                    model: "demo:task".to_owned(),
+                    model: "demo:note".to_owned(),
                     id: zn_runtime::IdRef::Id(1),
                     values: values.as_object().cloned().unwrap_or_default(),
                 }],
@@ -3717,7 +3722,7 @@ mod tests {
             };
             let mut coming = crate::records::ops::coming(&registry, &set);
             coming.from = Some(0);
-            assert_eq!(coming.sets_off(task, &triggers), fills, "{phase}");
+            assert_eq!(coming.sets_off(note, &triggers), fills, "{phase}");
         }
     }
 }

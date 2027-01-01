@@ -10,7 +10,7 @@ use serde_json::{Value as Json, json};
 use zn_engine::check::{check, code};
 use zn_engine::manifest::{Assign, Date, Format, FormatError, Manifest, Reset, SequenceKind};
 use zn_engine::physical::Catalog;
-use zn_engine::registry::Registry;
+use zn_engine::registry::{DateFill, Field, Model, Registry};
 
 const SALES: usize = 1;
 const ORDER: &str = "/models/1";
@@ -856,41 +856,58 @@ fn an_update_fills_the_date_of_a_when_it_reaches() {
     let filled = |reg: &Registry, state: Option<&str>| {
         reg.model("sales:order")
             .unwrap_or_else(|| panic!("sales:order"))
-            .filled_dates(|name| state.filter(|_| name == "state"))
-            .map(str::to_owned)
+            .date_fills(|name| state.filter(|_| name == "state"))
+            .map(|f| (f.number.name.clone(), f.date.name.clone()))
             .collect::<Vec<_>>()
     };
     let on_state = assigned(&json!({"when": {"state": ["confirmed"]}}));
-    assert_eq!(filled(&on_state, Some("confirmed")), ["ordered_on"]);
+    assert_eq!(
+        filled(&on_state, Some("confirmed")),
+        [("number".to_owned(), "ordered_on".to_owned())]
+    );
     for state in [None, Some("draft")] {
         assert!(filled(&on_state, state).is_empty(), "{state:?}");
     }
     let customer = on_state
         .model("sales:order")
         .unwrap_or_else(|| panic!("sales:order"))
-        .filled_dates(|name| (name == "customer").then_some("confirmed"))
+        .date_fills(|name| (name == "customer").then_some("confirmed"))
         .count();
     assert_eq!(customer, 0, "another field at that key fills nothing");
     let on_create = assigned(&json!("create"));
     assert!(filled(&on_create, Some("confirmed")).is_empty());
 }
 
-/// The dates to read with a record are those of the `when` fields the update writes, whatever the
-/// value; none for a field numbered on create.
+/// The fields to read with a record are the date and the number of every `when` field the update
+/// writes, whatever the value; none for a field numbered on create.
 #[test]
-fn an_update_reads_the_dates_of_the_when_fields_it_writes() {
-    let dates = |reg: &Registry, writes: &str| {
-        reg.model("sales:order")
-            .unwrap_or_else(|| panic!("sales:order"))
-            .when_dates(|name| name == writes)
+fn an_update_reads_the_date_and_number_of_the_when_fields_it_writes() {
+    let reads = |reg: &Registry, writes: &str| {
+        let order = reg
+            .model("sales:order")
+            .unwrap_or_else(|| panic!("sales:order"));
+        let fills: Vec<DateFill<'_>> = order.date_fills_of(|name| name == writes).collect();
+        DateFill::reads(&fills)
             .iter()
             .map(|f| f.name.clone())
             .collect::<Vec<_>>()
     };
     let on_state = assigned(&json!({"when": {"state": ["confirmed"]}}));
-    assert_eq!(dates(&on_state, "state"), ["ordered_on"]);
-    assert!(dates(&on_state, "ordered_on").is_empty());
-    assert!(dates(&assigned(&json!("create")), "state").is_empty());
+    assert_eq!(reads(&on_state, "state"), ["ordered_on", "number"]);
+    assert!(reads(&on_state, "ordered_on").is_empty());
+    assert!(reads(&assigned(&json!("create")), "state").is_empty());
+    // Two fields numbered from one date: the date is read once.
+    let mut m = numbered();
+    let mut second = m[SALES]["models"][1]["fields"][0].clone();
+    obj(&mut second).insert("name".to_owned(), json!("file_number"));
+    obj(&mut second).insert("stable_id".to_owned(), json!(90));
+    add_field(&mut m, ORDER, second);
+    let two = Registry::load(&manifests(m), &Catalog::default())
+        .unwrap_or_else(|f| panic!("two numbers load: {f:#?}"));
+    assert_eq!(
+        reads(&two, "state"),
+        ["ordered_on", "number", "file_number"]
+    );
 }
 
 /// A created row draws at a `when` value, or always for a field numbered on create; a field without
@@ -909,4 +926,28 @@ fn a_create_draws_on_create_or_at_a_when_value() {
     assert!(!draws(&on_state, "number", None));
     assert!(!draws(&on_state, "customer", Some("confirmed")));
     assert!(draws(&assigned(&json!("create")), "number", None));
+}
+
+/// An update fills the date of a record that has neither a date nor a number, and no other: one that
+/// holds a number is not numbered again.
+#[test]
+fn a_date_is_filled_only_beside_a_null_number() {
+    let reg = assigned(&json!({"when": {"state": ["confirmed"]}}));
+    let fills = |order: &Model, null: &[&str]| {
+        order
+            .date_fills(|name| (name == "state").then_some("confirmed"))
+            .filter(|f| f.fills(|field: &Field| null.contains(&field.name.as_str())))
+            .count()
+    };
+    let order = reg
+        .model("sales:order")
+        .unwrap_or_else(|| panic!("sales:order"));
+    for (null, filled) in [
+        (&["ordered_on", "number"][..], 1),
+        (&["ordered_on"][..], 0),
+        (&["number"][..], 0),
+        (&[][..], 0),
+    ] {
+        assert_eq!(fills(order, null), filled, "{null:?}");
+    }
 }

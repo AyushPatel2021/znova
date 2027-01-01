@@ -1046,8 +1046,9 @@ pub(super) fn coming(registry: &Registry, set: &WriteSet) -> Coming {
             }
             WriteOp::Update { model, values, .. } => {
                 if let Some(m) = registry.model(model) {
-                    // Whether a record's date is null is not read here, so one it may fill counts.
-                    let dates = m.filled_dates(|name| values.get(name).and_then(Json::as_str));
+                    // What a record holds is not read here, so a date the op may fill counts.
+                    let fills = m.date_fills(|name| values.get(name).and_then(Json::as_str));
+                    let dates = fills.map(|f| f.date.name.as_str());
                     let names = values.keys().map(String::as_str);
                     coming.fields(i, m.handle(), names.chain(dates));
                 }

@@ -21884,10 +21884,12 @@ counts, the measured contention, the names of the functions and settings it adde
 - What reads a filled date (#1010; lead, 2026-12-31). A write that fills a date names it as a field it wrote, so
   everything that reads it runs; before, a due date computed from it stayed empty for good.
   - *An update* (the record API, an op of a write set, a run, shipped data) that sets the `when` field to one of
-    its values (`Model::filled_dates`) reads the date in the statement that reads the record's version (a run's
-    locking read), which the version compare or the lock keeps true until the write. Null, the write fills it, and
-    stored computes, logic constraints and the caller checks (2.2) that read it follow on that record. Set, it is a
-    field the write did not touch: nothing is recomputed or judged for it. Refused (lead, 2026-12-31): naming the
+    its values (`Model::date_fills`) reads the date and the number in the statement that reads the record's version
+    (a run's locking read), which the version compare or the lock keeps true until the write. Both null, the write
+    fills the date (the same test as the fill in its SQL, `DateFill::fills`), and stored computes, logic constraints
+    and the caller checks (2.2) that read it follow on that record. Otherwise the date is a field the write did not
+    touch, and nothing is recomputed or judged for it: one that was set, and an empty one beside a number outside the
+    format that an administrator gave (`LEGACY-7`), which the draw skips. Refused (lead, 2026-12-31): naming the
     date whatever it held. A clerk confirming an order a manager had dated would then be refused for a date the
     clerk never touched, and so would sending `confirmed` again to a numbered order. In a run each record is taken
     alone, and a relation is still walked once for the run (`Effects::note_filling`).

@@ -896,7 +896,8 @@ fn a_create_that_fills_the_date_computes_from_it_for_one_statement() -> Result {
             json!({ "ids": [dated], "args": { "ops": json!([op, op]).to_string() } })
         };
         let (mut sent, mut made) = (Vec::new(), Vec::new());
-        for on in [json!("2026-12-04"), json!("2026-12-04"), Json::Null] {
+        // A write set gives a date as days: 2026-12-04 is day 20791.
+        for on in [json!(20791), json!(20791), Json::Null] {
             let body = ops(&on);
             let run = s.post(ACME, MIA, ORDER, "actions/run_ops", &body);
             let (answer, counts) = zn_testkit::measure(run).await;
@@ -1124,6 +1125,61 @@ fn a_caller_check_leaves_a_date_the_confirm_did_not_fill() -> Result {
         }
         let runs = s.state.run_meter().snapshot();
         assert_eq!((runs.together, runs.static_ops), (2, 0), "{runs:?}");
+        Ok(())
+    })?
+}
+
+/// An order that holds a number outside the format and no date is not numbered at its confirm, so its
+/// date is not filled: a caller check that refuses a null date judges it neither alone nor in a run
+/// with an order whose date is filled.
+#[test]
+fn a_caller_check_leaves_the_empty_date_of_an_order_with_a_number() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(10_000, &|sales: &mut Json| {
+            numbered_number(sales)?;
+            on_order(sales, &[], |order| {
+                let check = json!({ "kind": "caller", "name": "quoted",
+                    "filter": ["quoted_on", "<", "2999-01-01"],
+                    "message": "Not quoted", "field": "quoted_on" });
+                extend(order, "constraints", vec![check])
+            })
+        })
+        .await?;
+        let mut ids = Vec::new();
+        for extra in [
+            json!({ "number": "LEGACY-7" }),
+            json!({ "number": "LEGACY-8" }),
+            json!({}),
+        ] {
+            let values = quote("2026-12-03", &extra);
+            let id = s.create(ACME, MIA, ORDER, &values).await?;
+            // Left without a date, as from before the check.
+            s.owner(&format!(
+                "UPDATE sales_order SET quoted_on = NULL WHERE id = {id}"
+            ))
+            .await?;
+            ids.push(id);
+        }
+        // Named, an empty date is judged.
+        let refused = patch(&s, ids[2], json!({ "quoted_on": null })).await?;
+        assert_eq!(err(&refused).1, "ZN-H950", "{refused:?}");
+        let (status, body) = patch(&s, ids[0], json!({ "state": "confirmed" })).await?;
+        assert!(status.is_success(), "{status} {body}");
+        confirmed(&s, &ids[1..]).await?;
+        for (&id, number) in ids.iter().zip(["LEGACY-7", "LEGACY-8"]) {
+            let read = record(&s, id).await?;
+            assert_eq!(
+                (&read["state"], &read["number"], &read["quoted_on"]),
+                (&json!("confirmed"), &json!(number), &Json::Null)
+            );
+        }
+        let filled = record(&s, ids[2]).await?;
+        assert!(
+            filled["number"].is_string() && filled["quoted_on"].is_string(),
+            "{filled}"
+        );
+        let runs = s.state.run_meter().snapshot();
+        assert_eq!((runs.together, runs.static_ops), (1, 0), "{runs:?}");
         Ok(())
     })?
 }

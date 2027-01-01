@@ -104,42 +104,70 @@ impl Field {
     }
 }
 
+/// A series date an update may fill with the tenant's today, and the numbered field it fills it for
+/// (docs/decisions.md 7.17 part 2).
+#[derive(Debug, Clone, Copy)]
+pub struct DateFill<'m> {
+    /// The field numbered on a `when`.
+    pub number: &'m Field,
+    /// The date of its series.
+    pub date: &'m Field,
+}
+
+impl<'m> DateFill<'m> {
+    /// Whether the update fills the date on a record, `unset` saying which of its fields were null
+    /// before: only on one with neither a date nor a number, since a record that has its number is
+    /// not numbered again. The same test as the statement's own fill (`zn_sql::sequence::FillWhen`).
+    #[must_use]
+    pub fn fills(&self, unset: impl Fn(&Field) -> bool) -> bool {
+        unset(self.date) && unset(self.number)
+    }
+
+    /// The fields a writer reads of a record to tell which of `fills` it makes
+    /// ([`DateFill::fills`]), each once.
+    #[must_use]
+    pub fn reads(fills: &[Self]) -> Vec<&'m Field> {
+        let mut reads: Vec<&Field> = Vec::with_capacity(2 * fills.len());
+        for field in fills.iter().flat_map(|f| [f.date, f.number]) {
+            if !reads.iter().any(|r| r.name == field.name) {
+                reads.push(field);
+            }
+        }
+        reads
+    }
+}
+
 impl Model {
-    /// The series dates an update may fill with the tenant's today (docs/decisions.md 7.17 part
-    /// 2): the `date` of every field numbered on a `when` whose enum the update writes at one of its
-    /// values, by `written`, the enum key it writes to a field. It fills one only on a record whose
-    /// date is still null, which its writer reads with the record ([`Model::when_dates`]).
-    pub fn filled_dates<'v>(
+    /// The series dates an update may fill: that of every field numbered on a `when` whose enum the
+    /// update writes at one of its values, by `written`, the enum key it writes to a field. On which
+    /// records it does, [`DateFill::fills`] says. A date two fields share comes once for each.
+    pub fn date_fills<'v>(
         &self,
         written: impl Fn(&str) -> Option<&'v str>,
-    ) -> impl Iterator<Item = &str> {
-        self.fields().iter().filter_map(move |f| {
-            let seq = f.sequence.as_ref()?;
-            match &seq.assign {
-                manifest::Assign::When(when) if reaches(when, &written) => seq.date.as_deref(),
-                _ => None,
-            }
+    ) -> impl Iterator<Item = DateFill<'_>> {
+        self.when_dates().filter(move |fill| {
+            let assign = fill.number.sequence.as_ref().map(|s| &s.assign);
+            matches!(assign, Some(manifest::Assign::When(when)) if reaches(when, &written))
         })
     }
 
     /// The series dates an update writing the fields `writes` answers for can fill at one value or
-    /// another: those of the fields numbered on a `when` it writes, each once, in field order. A
-    /// writer reads them with the record, since only a null one is filled.
-    #[must_use]
-    pub fn when_dates(&self, writes: impl Fn(&str) -> bool) -> Vec<&Field> {
-        let mut dates: Vec<&Field> = Vec::new();
-        for field in self.fields() {
-            if !field.sequence_when().is_some_and(&writes) {
-                continue;
-            }
-            let date = field.sequence_date().and_then(|name| self.field(name));
-            if let Some(date) = date
-                && !dates.iter().any(|d| d.name == date.name)
-            {
-                dates.push(date);
-            }
-        }
-        dates
+    /// another: those of the fields numbered on a `when` it writes, in field order.
+    pub fn date_fills_of(
+        &self,
+        writes: impl Fn(&str) -> bool,
+    ) -> impl Iterator<Item = DateFill<'_>> {
+        self.when_dates()
+            .filter(move |fill| fill.number.sequence_when().is_some_and(&writes))
+    }
+
+    /// The dates of the series numbered on a `when`, each with its numbered field.
+    fn when_dates(&self) -> impl Iterator<Item = DateFill<'_>> {
+        self.fields().iter().filter_map(move |number| {
+            number.sequence_when()?;
+            let date = self.field(number.sequence_date()?)?;
+            Some(DateFill { number, date })
+        })
     }
 }
 
