@@ -2033,9 +2033,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
       (zn-sql's `judged_rows_past_the_cap_leave_the_walks_own_locks`). One count for both would let a large
       `set_null` take the lock off the named record.
     - Measured (2027-01-01, Postgres 18, the dev compose database, the lock statement alone): 1,000,000 emptied
-      references at the default cap take 7 to 9 ms, as the count stops at 10,001 rows, and the named record stays
-      locked; locking all of them under a cap of 1,000,000 takes 0.65 s. So no new setting or index: the
-      reference's own index serves it.
+      references at the default cap take 7 to 9 ms with an index scan, which stops at 10,001 rows, and the named
+      record stays locked. The planner may take a bitmap scan instead, which reads every index entry of the
+      reference first (39 ms for 300,000 under EXPLAIN ANALYZE). Locking all 1,000,000 under a cap of that size
+      takes 0.65 s. So no new setting or index: the reference's own index serves it.
     - A delete past the cap will go to the delete job; until then a record that gets locked between the judging
       and the delete is not seen.
     - A condition through a relation to a record outside the walk is judged on the statement's snapshot, like the
