@@ -411,26 +411,32 @@ impl Listener {
     /// `ConnectInfo<SocketAddr>`) until `shutdown` completes, then lets the open connections finish
     /// their request in flight and returns once the last one has closed, or once the ones still open
     /// past the shutdown grace were dropped. The socket closes as the shutdown begins, so a new
-    /// connection is refused while the others drain.
-    pub async fn serve(self, router: Router, shutdown: impl Future<Output = ()>) {
-        let drain = self.accept(router, shutdown).await;
+    /// connection is refused while the others drain. Answers what `shutdown` gave.
+    pub async fn serve<T>(self, router: Router, shutdown: impl Future<Output = T>) -> T {
+        let (drain, given) = self.accept(router, shutdown).await;
         let Self { tcp, shared } = self;
         drop(tcp);
         drain.finish(&shared).await;
+        given
     }
 
     /// [`Listener::serve`] that keeps the socket bound and returns the listener once its connections
     /// drained, for the next router: a start waiting for `zn migrate` serves its waiting answers this
     /// way, then the application on the same socket (connections arriving between the two wait in
-    /// the socket's backlog). The counters carry on.
-    pub async fn serve_until(self, router: Router, shutdown: impl Future<Output = ()>) -> Self {
-        let drain = self.accept(router, shutdown).await;
+    /// the socket's backlog). The counters carry on. With what `shutdown` gave.
+    pub async fn serve_until<T>(
+        self,
+        router: Router,
+        shutdown: impl Future<Output = T>,
+    ) -> (Self, T) {
+        let (drain, given) = self.accept(router, shutdown).await;
         drain.finish(&self.shared).await;
-        self
+        (self, given)
     }
 
-    /// The accept loop until `shutdown`; then every connection is asked to close.
-    async fn accept(&self, router: Router, shutdown: impl Future<Output = ()>) -> Drain {
+    /// The accept loop until `shutdown`; then every connection is asked to close. With what
+    /// `shutdown` gave.
+    async fn accept<T>(&self, router: Router, shutdown: impl Future<Output = T>) -> (Drain, T) {
         let (tcp, shared) = (&self.tcp, &self.shared);
         // `stop` asks every connection to close, `drop` makes the ones left close at once; each holds
         // an `open` receiver until it has closed.
@@ -438,13 +444,13 @@ impl Listener {
         let (kill, killed) = watch::channel(false);
         let (closed, open) = watch::channel(());
         let mut shutdown = pin!(shutdown);
-        loop {
+        let given = loop {
             // A slot taken now, or after the connection is accepted (`room`): at the cap the loop
             // holds one accepted connection unserved while it makes room for it.
             let slot = shared.slots.try_acquire(&(), 1).ok();
             let accepted = tokio::select! {
                 biased;
-                () = &mut shutdown => break,
+                given = &mut shutdown => break given,
                 accepted = tcp.accept() => accepted,
             };
             let (stream, peer) = match accepted {
@@ -455,7 +461,7 @@ impl Listener {
                         tracing::warn!(error = %e.kind(), "accepting a connection failed");
                         tokio::select! {
                             biased;
-                            () = &mut shutdown => break,
+                            given = &mut shutdown => break given,
                             () = tokio::time::sleep(ACCEPT_PAUSE) => {}
                         }
                     }
@@ -468,7 +474,7 @@ impl Listener {
                 shared.full.fetch_add(1, Ordering::Relaxed);
                 tokio::select! {
                     biased;
-                    () = &mut shutdown => break,
+                    given = &mut shutdown => break given,
                     slot = shared.room() => slot,
                 }
             };
@@ -486,10 +492,10 @@ impl Listener {
                 },
                 open.clone(),
             ));
-        }
+        };
         stop.send_replace(true);
         drop((open, stopping, killed));
-        Drain { stop, kill, closed }
+        (Drain { stop, kill, closed }, given)
     }
 }
 

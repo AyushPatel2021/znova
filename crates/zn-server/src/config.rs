@@ -1592,6 +1592,8 @@ pub struct Listeners {
     pub headers: u32,
     /// `ZN_SHUTDOWN_GRACE_MS` (15,000, 0 to 600,000): how long the API listener's connections may
     /// take to finish their request in flight after the shutdown signal; the ones left are dropped.
+    /// It bounds the whole stop, `ZN_JOBS_GRACE` beside it: blocking work still running then has what
+    /// is left of it, at least 1 s ([`crate::stop::Ended::close`]).
     pub grace: Duration,
 }
 

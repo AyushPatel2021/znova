@@ -174,8 +174,13 @@ are wrapped by the deployment's master key (decisions 7.6).
 
 ## 5. Shutdown
 
-- Set the orchestrator's stop timeout above `ZN_SHUTDOWN_GRACE_MS` (15 s), so requests in flight finish
-  before the process is killed.
+- Set the orchestrator's stop timeout 3 s or more above the longer of `ZN_SHUTDOWN_GRACE_MS` (15 s) and
+  `ZN_JOBS_GRACE` (10 s), so requests in flight and running jobs finish before the process is killed. Both
+  count from the signal.
+- A SIGTERM or Ctrl-C during the start, also while the server waits for `zn migrate`, ends the process with
+  status 0 at once: nothing was served, so there is nothing to finish. With `ZN_MIGRATE_ON_START=on` it can
+  take up to `ZN_INSTALL_COMPUTE_MS` while computed fields are recomputed, and the next run continues the
+  migration.
 
 ## 6. Raising request limits
 

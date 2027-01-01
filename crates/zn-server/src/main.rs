@@ -5,6 +5,7 @@
 use std::process::ExitCode;
 
 use zn_server::logging::{self, SHUTDOWN_FLUSH};
+use zn_server::stop::Ended;
 
 fn main() -> ExitCode {
     // A panic logs where it happened, never its message (CLAUDE.md rule 11); a request that
@@ -54,11 +55,14 @@ fn run(config: zn_server::config::Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(zn_server::serve(config)) {
-        Ok(()) => ExitCode::SUCCESS,
+    let (code, ended) = match runtime.block_on(zn_server::serve(config)) {
+        Ok(ended) => (ExitCode::SUCCESS, ended),
         Err(e) => {
             tracing::error!(error = %e, "stopped");
-            ExitCode::FAILURE
+            (ExitCode::FAILURE, Ended::Starting)
         }
-    }
+    };
+    // Before the caller flushes the log queue, so the last tasks' lines are written too.
+    ended.close(runtime);
+    code
 }

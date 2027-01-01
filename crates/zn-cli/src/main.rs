@@ -74,8 +74,13 @@ fn main() -> ExitCode {
         out: &mut stdout,
         err: &mut stderr,
     };
-    let status = runtime.block_on(zn_cli::run(&args, &env, &mut io));
+    let (status, ended) = runtime.block_on(zn_cli::run_to_end(&args, &env, &mut io));
     let _ = stdout.flush();
+    // Before the log queue is flushed, so the last tasks' lines are written too.
+    match ended {
+        Some(ended) => ended.close(runtime),
+        None => drop(runtime),
+    }
     if let Some(logs) = logs
         && !logs.flush(SHUTDOWN_FLUSH)
     {

@@ -754,7 +754,7 @@ fn a_listener_reports_its_connections() -> Result {
         )?;
         let addr = listener.local_addr()?;
         let connections = listener.connections();
-        let serving = tokio::spawn(listener.serve(Router::new(), std::future::pending()));
+        let serving = tokio::spawn(listener.serve(Router::new(), std::future::pending::<()>()));
         let op =
             zn_egress::Destination::Operator(zn_egress::Operator::new(&format!("http://{addr}"))?);
         let mut slow = zn_egress::Egress::new()?

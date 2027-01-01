@@ -292,3 +292,25 @@ fn commands_that_change_the_schema_need_the_owner_before_connecting() {
         );
     }
 }
+
+/// The binary ends the async runtime by what a run of the server left: a refused `zn serve` waits for
+/// nothing, and every other command keeps the runtime's own end.
+#[test]
+fn only_serve_says_how_the_server_ended() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = Scratch::new("ended");
+    let env = Env::new(dir.path().to_path_buf(), std::collections::BTreeMap::new());
+    let run = |command: &str| {
+        let args = vec![command.to_owned()];
+        zn_sql::block_on(async {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut io = Io {
+                out: &mut out,
+                err: &mut err,
+            };
+            crate::run_to_end(&args, &env, &mut io).await
+        })
+    };
+    assert_eq!(run("serve")?, (1, Some(zn_server::stop::Ended::Starting)));
+    assert_eq!(run("help")?, (0, None));
+    Ok(())
+}

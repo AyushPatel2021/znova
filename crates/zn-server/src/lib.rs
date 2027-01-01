@@ -19,8 +19,9 @@
 //! reach a control table, the pools' limits checked against each other and the request deadline
 //! (`ZN-S326`), the request pool as the application role, the installed modules into a registry,
 //! then serving until SIGTERM or Ctrl-C, letting requests in
-//! flight finish; both listeners run [`listener`]'s accept loop (connection slots, head and idle
-//! timeouts). The job worker ([`jobs`]) runs beside the listener over every tenant until the
+//! flight finish. One [`stop::Stop`] listens for both signals from the first line of [`serve`], so a
+//! stop during any step of the start ends it there. Both listeners run [`listener`]'s accept loop
+//! (connection slots, head and idle timeouts). The job worker ([`jobs`]) runs beside the listener over every tenant until the
 //! same signal, on its own pool; the held tenants are read again every `ZN_HOLDS_REFRESH_MS`
 //! ([`holds`]), one statement, so both see a hold an install run makes or removes while serving, and
 //! the host change log every `ZN_TENANT_REFRESH_MS` ([`tenant::changes`]), so a tenant suspended or a
@@ -75,6 +76,9 @@ pub mod writes;
 // Appended: the delete job (docs/decisions.md 2.2 "Deletes too big for one request", #833).
 pub mod cascade;
 
+// Appended: the shutdown signals, from the first line of a start to its end (#1004).
+pub mod stop;
+
 use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -97,6 +101,7 @@ use zn_sql::{Db, DbError, Limits};
 use crate::config::Config;
 pub use crate::startup::check_isolation;
 use crate::state::AppState;
+use crate::stop::{Ended, Stop};
 
 /// The application: health checks, and the record API under `/api/v1` behind the tenant layer and
 /// whatever `protect` adds (the auth layer and its routes). `protect` receives the API router with
@@ -393,31 +398,6 @@ pub fn load_registry(
     Ok(registry)
 }
 
-/// Waits for SIGTERM or Ctrl-C.
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        if tokio::signal::ctrl_c().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    };
-    #[cfg(unix)]
-    let term = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! {
-        () = ctrl_c => {},
-        () = term => {},
-    }
-    tracing::info!("shutting down: finishing requests in flight");
-}
-
 /// Runs the server until a shutdown signal. The owner URL is taken out of `config` first, so the
 /// served configuration never holds it. With `ZN_MIGRATE_ON_START=on` the start migrates as the owner
 /// (refused beside another instance, `ZN-H496`) and drops the URL and every owner connection before
@@ -426,9 +406,32 @@ async fn shutdown_signal() {
 /// (`ZN-H495`) until `zn migrate` ran ([`schema`]; docs/decisions.md section 5 "Migrations run
 /// outside server startup").
 ///
+/// The signals are listened for before any work, by one [`Stop`] that lives as long as this call. One
+/// that comes during the start drops the start where it stands, whatever step that is: its
+/// connections close, so Postgres rolls back what they had open, and a migration it ran is
+/// continued by the next run, as after a kill. One that comes while serving lets the requests in
+/// flight and the running jobs finish within their graces. The caller ends the runtime with what
+/// this returns ([`Ended::close`]).
+///
 /// # Errors
-/// [`StartError`] when startup fails or serving stops with an error.
-pub async fn serve(config: Config) -> Result<(), StartError> {
+/// [`StartError`] when the start fails: nothing was served ([`Ended::Starting`]).
+pub async fn serve(config: Config) -> Result<Ended, StartError> {
+    let mut stop = Stop::listen();
+    let grace = config.listeners.grace;
+    let ready = tokio::select! {
+        biased;
+        _ = stop.recv() => {
+            tracing::info!("shutting down: stopped during the start, nothing was served");
+            return Ok(Ended::Starting);
+        }
+        ready = Box::pin(start(config)) => ready?,
+    };
+    let signalled = Box::pin(ready.serve(stop)).await;
+    Ok(Ended::Serving { signalled, grace })
+}
+
+/// Everything before serving: what is left to do cannot fail.
+async fn start(config: Config) -> Result<Ready, StartError> {
     let (config, owner) = config.split_owner();
     process_limits(&config)?;
     // Read first, so a missing or bad token file refuses to start before any work.
@@ -472,27 +475,24 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
     let manifests: Vec<Manifest> = modules.iter().map(|m| m.manifest.clone()).collect();
     let (served, listener, ledger) = match schema::check(&control, &ids, &manifests).await {
         schema::Check::Ready(served) => (served, None, ledger),
-        first => match Box::pin(wait_for_schema(&config, &control, &ids, &manifests, first)).await?
-        {
-            Some((served, bound)) => {
-                // Checked first against the schema as it was: the append-only and tenant tables
-                // `zn migrate` made since are judged now (R-rights2), and the writers its
-                // migrations created read again, two more statements in one round trip.
-                let writers = zn_sql::audit_role::writer_migrations();
-                let (ledger, ()) = tokio::try_join!(
-                    async { control.ledger(&ids, &writers).await.map_err(StartError::Db) },
-                    startup::check_control(
-                        &control,
-                        &config.control_role,
-                        &config.app_role,
-                        served.newer,
-                    ),
-                )?;
-                (served, Some(bound), ledger)
-            }
-            // The signal came first: nothing was started.
-            None => return Ok(()),
-        },
+        first => {
+            let (served, bound) =
+                Box::pin(wait_for_schema(&config, &control, &ids, &manifests, first)).await?;
+            // Checked first against the schema as it was: the append-only and tenant tables
+            // `zn migrate` made since are judged now (R-rights2), and the writers its
+            // migrations created read again, two more statements in one round trip.
+            let writers = zn_sql::audit_role::writer_migrations();
+            let (ledger, ()) = tokio::try_join!(
+                async { control.ledger(&ids, &writers).await.map_err(StartError::Db) },
+                startup::check_control(
+                    &control,
+                    &config.control_role,
+                    &config.app_role,
+                    served.newer,
+                ),
+            )?;
+            (served, Some(bound), ledger)
+        }
     };
     let pool = Box::pin(checked_pool(
         &config,
@@ -506,15 +506,15 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
 }
 
 /// A start whose schema does not fit yet (`first`): binds the API listener and serves the waiting
-/// router ([`schema::waiting`]) while it checks again, until the schema fits (what to serve and the
-/// listener, still bound) or a shutdown signal comes (`None`).
+/// router ([`schema::waiting`]) while it checks again, until the schema fits: what to serve and the
+/// listener, still bound.
 async fn wait_for_schema(
     config: &Config,
     control: &Control,
     ids: &[&str],
     manifests: &[Manifest],
     first: schema::Check,
-) -> Result<Option<(schema::Served, listener::Listener)>, StartError> {
+) -> Result<(schema::Served, listener::Listener), StartError> {
     let bound = bind(config.listen, config.listeners.api(), "")
         .await
         .map_err(StartError::Serve)?;
@@ -525,8 +525,7 @@ async fn wait_for_schema(
         config.body_limit,
         std::sync::Arc::clone(&failed),
     );
-    let mut ready = None;
-    let waited = schema::wait(
+    let fits = schema::wait(
         control,
         ids,
         manifests,
@@ -534,15 +533,8 @@ async fn wait_for_schema(
         &first,
         &failed,
     );
-    let bound = bound
-        .serve_until(router, async {
-            tokio::select! {
-                served = waited => ready = Some(served),
-                () = shutdown_signal() => {}
-            }
-        })
-        .await;
-    Ok(ready.map(|served| (served, bound)))
+    let (bound, served) = bound.serve_until(router, fits).await;
+    Ok((served, bound))
 }
 
 /// The start of `ZN_MIGRATE_ON_START=on`: the framework migrations as the owner (refused beside
@@ -678,8 +670,8 @@ pub async fn checked_pool(
     Ok(CheckedPool { db, schema })
 }
 
-/// The rest of a start once the modules are known: logic compiled, the state, the job worker, then
-/// serving on `listener` (bound here when `None`) until a shutdown signal.
+/// The rest of a start once the modules are known: logic compiled, the state, the job worker, and
+/// `listener` (bound here when `None`).
 async fn run(
     config: Config,
     control: Control,
@@ -688,7 +680,7 @@ async fn run(
     listener: Option<listener::Listener>,
     token: Option<metrics::Token>,
     key: Option<zn_secret::MasterKey>,
-) -> Result<(), StartError> {
+) -> Result<Ready, StartError> {
     let CheckedPool { db, schema } = pool;
     let (registry, runtime) =
         compile_logic(config.logic, installed.registry, installed.bundles).await?;
@@ -796,11 +788,11 @@ async fn run(
     // service holding the reader): a cycle that lives exactly as long as the process.
     if let Some(source) = principal::Principals::new(state.clone()) {
         let auth = Auth::new(db, source, auth_config);
-        listen(config, state, auth, worker, token, listener, warm_until).await
+        ready(config, state, auth, worker, token, listener, warm_until).await
     } else {
         tracing::warn!("no installed module declares a principal: nobody can sign in");
         let auth = Auth::new(db, NoUsers, auth_config);
-        listen(config, state, auth, worker, token, listener, warm_until).await
+        ready(config, state, auth, worker, token, listener, warm_until).await
     }
 }
 
@@ -851,11 +843,24 @@ async fn compile_logic(
     .map_err(|e| StartError::Logic(zn_sql::task::stopped(&e).to_owned()))?
 }
 
-/// Serves `state` behind `auth` on `bound` (the API listener a start waiting for `zn migrate` already
-/// bound, else bound here), with `worker` beside it, until a shutdown signal; the operator listener
-/// beside them when `ZN_METRICS_ADDR` is set, behind `token`. The breached list's body is checked
-/// first, until `warm_until` at most.
-async fn listen<S: PrincipalSource>(
+/// A start that is done: both listeners bound, and nothing left that can fail. No task runs yet, so
+/// a start stopped just before leaves none behind.
+struct Ready {
+    config: Config,
+    state: AppState,
+    router: Router,
+    listener: listener::Listener,
+    /// The operator listener (`ZN_METRICS_ADDR`), its address and what it serves.
+    operator: Option<(SocketAddr, listener::Listener, metrics::Metrics)>,
+    worker: Option<zn_jobs::Worker>,
+    unparker: Option<zn_jobs::Unparker>,
+}
+
+/// The last steps of a start: `state` behind `auth` on `bound` (the API listener a start waiting for
+/// `zn migrate` already bound, else bound here), with `worker` to run beside it, and the operator
+/// listener when `ZN_METRICS_ADDR` is set, behind `token`. The breached list's body is checked first,
+/// until `warm_until` at most.
+async fn ready<S: PrincipalSource>(
     config: Config,
     state: AppState,
     auth: Result<Auth<S>, AuthError>,
@@ -863,7 +868,7 @@ async fn listen<S: PrincipalSource>(
     token: Option<metrics::Token>,
     bound: Option<listener::Listener>,
     warm_until: std::time::Instant,
-) -> Result<(), StartError> {
+) -> Result<Ready, StartError> {
     let auth = auth.map_err(StartError::Auth)?;
     // The unpark side of parked jobs (#753), checked before anything is served.
     let unparker = jobs::unparker(worker.as_ref(), config.jobs_unpark)?;
@@ -882,7 +887,6 @@ async fn listen<S: PrincipalSource>(
             .await
             .map_err(StartError::Serve)?,
     };
-    tracing::info!(listen = %config.listen, "serving");
     let operator = match config.observe.metrics {
         Some(addr) => {
             let bound = bind(addr, config.listeners.operator(), "ZN_METRICS_ADDR ")
@@ -899,84 +903,115 @@ async fn listen<S: PrincipalSource>(
                 connections: bound.connections(),
             }));
             let metrics = metrics::Metrics::new(sources, token, config.observe.metrics_limits);
-            Some(operator(addr, bound, metrics))
+            Some((addr, bound, metrics))
         }
         None => None,
     };
-    // Started only once nothing can fail before serving, so every exit below aborts it.
-    let watch = startup::watch_sessions(state.clone(), startup::SESSION_PROBE_EVERY);
-    // The held tenants read again while serving, so the job worker and every request see a hold
-    // made or removed by an install run in another process (rule 19).
-    let holds = holds::watch(state.clone(), config.holds_refresh);
-    // The host change log read while serving, so a tenant suspended or made active again, or a host
-    // removed, in another process reaches every request without waiting for the cache's TTL.
-    let hosts = tenant::changes::watch(state.clone(), config.tenant_refresh);
-    // The suspended tenants read again while serving, so every channel's admission check refuses a
-    // tenant suspended in another process, and admits one made active again, within one refresh.
-    let suspensions = suspended::watch(
-        state.clone(),
-        config.suspended_refresh,
-        config.suspended_read,
-    );
-    // The relaxed columns read again while serving, so a column an install run makes nullable is
-    // read before its constraint goes (docs/decisions.md section 3).
-    let relaxing = relaxed::watch(state.clone(), config.relax_reading());
-    // The partition headroom, only when a framework table is partitioned (docs/decisions.md 7.7).
-    let headroom = (!zn_sql::partition::TABLES.is_empty()).then(|| {
-        partitions::watch(
+    Ok(Ready {
+        config,
+        state,
+        router,
+        listener,
+        operator,
+        worker,
+        unparker,
+    })
+}
+
+impl Ready {
+    /// Serves until `stop` has a signal, the job worker and the operator listener beside the API,
+    /// then lets the requests in flight and the running jobs finish within their graces; when the
+    /// signal was seen.
+    async fn serve(self, mut stop: Stop) -> std::time::Instant {
+        let Self {
+            config,
+            state,
+            router,
+            listener,
+            operator,
+            worker,
+            unparker,
+        } = self;
+        tracing::info!(listen = %config.listen, "serving");
+        let operator = operator.map(|(addr, bound, metrics)| serve_operator(addr, bound, metrics));
+        // Started only once nothing can fail before serving, so every exit below aborts it.
+        let watch = startup::watch_sessions(state.clone(), startup::SESSION_PROBE_EVERY);
+        // The held tenants read again while serving, so the job worker and every request see a hold
+        // made or removed by an install run in another process (rule 19).
+        let holds = holds::watch(state.clone(), config.holds_refresh);
+        // The host change log read while serving, so a tenant suspended or made active again, or a host
+        // removed, in another process reaches every request without waiting for the cache's TTL.
+        let hosts = tenant::changes::watch(state.clone(), config.tenant_refresh);
+        // The suspended tenants read again while serving, so every channel's admission check refuses a
+        // tenant suspended in another process, and admits one made active again, within one refresh.
+        let suspensions = suspended::watch(
             state.clone(),
-            zn_sql::partition::TABLES,
-            config.partition_check.get(),
-        )
-    });
-    // One shutdown for both: the signal ends serving and the worker; serving failing ends the worker
-    // too, since the sender is dropped with the shutdown future.
-    let (stop, stopping) = tokio::sync::watch::channel(false);
-    // The queue depth for the metrics, read on its own timer, never by a scrape or a request; each
-    // read stops at the point statement timeout plus a second (the connection wait included).
-    let m = config.jobs_metrics;
-    let deadline = config.point_statement + std::time::Duration::from_secs(1);
-    let depth = worker
-        .as_ref()
-        .map(|w| jobs::watch_depth(w.clone(), m.depth_every, m.depth_cap, deadline));
-    let files = state.files_arc();
-    // A suspended tenant's parked jobs made due again after each read of the suspended tenants.
-    let unparking = unparker.map(|u| jobs::unpark(jobs::Unparking::new(u, &state), state.clone()));
-    let worker = worker.map(|w| jobs::spawn(w, state, stopping));
-    listener
-        .serve(router, async move {
-            shutdown_signal().await;
-            stop.send_replace(true);
-        })
-        .await;
-    if let Some(files) = files {
-        files.close();
-    }
-    watch.abort();
-    holds.abort();
-    suspensions.abort();
-    relaxing.abort();
-    if let Some(hosts) = hosts {
-        hosts.abort();
-    }
-    if let Some(headroom) = headroom {
-        headroom.abort();
-    }
-    for task in [depth, unparking].into_iter().flatten() {
-        task.abort();
-    }
-    if let Some(operator) = operator {
-        operator.abort();
-    }
-    if let Some(worker) = worker
-        && let Err(e) = worker.await
-    {
-        tracing::error!(
-            error = zn_sql::task::stopped(&e),
-            "the job worker ended abnormally"
+            config.suspended_refresh,
+            config.suspended_read,
         );
+        // The relaxed columns read again while serving, so a column an install run makes nullable is
+        // read before its constraint goes (docs/decisions.md section 3).
+        let relaxing = relaxed::watch(state.clone(), config.relax_reading());
+        // The partition headroom, only when a framework table is partitioned (docs/decisions.md 7.7).
+        let headroom = (!zn_sql::partition::TABLES.is_empty()).then(|| {
+            partitions::watch(
+                state.clone(),
+                zn_sql::partition::TABLES,
+                config.partition_check.get(),
+            )
+        });
+        // One shutdown for both: the signal ends serving and the worker; a caller that drops this
+        // future ends the worker too, since the sender goes with the shutdown future.
+        let (stop_worker, stopping) = tokio::sync::watch::channel(false);
+        // The queue depth for the metrics, read on its own timer, never by a scrape or a request; each
+        // read stops at the point statement timeout plus a second (the connection wait included).
+        let m = config.jobs_metrics;
+        let deadline = config.point_statement + std::time::Duration::from_secs(1);
+        let depth = worker
+            .as_ref()
+            .map(|w| jobs::watch_depth(w.clone(), m.depth_every, m.depth_cap, deadline));
+        let files = state.files_arc();
+        // A suspended tenant's parked jobs made due again after each read of the suspended tenants.
+        let unparking =
+            unparker.map(|u| jobs::unpark(jobs::Unparking::new(u, &state), state.clone()));
+        let worker = worker.map(|w| jobs::spawn(w, state, stopping));
+        let signalled = listener
+            .serve(router, async move {
+                let signalled = stop.recv().await;
+                tracing::info!("shutting down: finishing requests in flight");
+                stop_worker.send_replace(true);
+                signalled
+            })
+            .await;
+        if let Some(files) = files {
+            files.close();
+        }
+        watch.abort();
+        holds.abort();
+        suspensions.abort();
+        relaxing.abort();
+        if let Some(hosts) = hosts {
+            hosts.abort();
+        }
+        if let Some(headroom) = headroom {
+            headroom.abort();
+        }
+        for task in [depth, unparking].into_iter().flatten() {
+            task.abort();
+        }
+        if let Some(operator) = operator {
+            operator.abort();
+        }
+        if let Some(worker) = worker
+            && let Err(e) = worker.await
+        {
+            tracing::error!(
+                error = zn_sql::task::stopped(&e),
+                "the job worker ended abnormally"
+            );
+        }
+        signalled
     }
-    Ok(())
 }
 
 /// The production `protect` hook for [`app`]: session authentication on every record route, and the
@@ -1030,7 +1065,7 @@ impl PrincipalSource for NoUsers {
 
 /// Serves `metrics` on the operator `listener` (bound on `addr`) until aborted; aborting it asks its
 /// connections to close.
-fn operator(
+fn serve_operator(
     addr: SocketAddr,
     listener: listener::Listener,
     metrics: metrics::Metrics,

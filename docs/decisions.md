@@ -10430,6 +10430,19 @@ election (nothing stored).
     the lock test included (`tests/migrate_out.rs` counts it with and without a run holding the lock);
     the serving path is unchanged. A start with nothing to migrate sends fewer statements than before
     (no owner connection, no lock, no ledger read, no executor).
+  - **A stop during the start ends the process with status 0, whatever step it is in (#1004).** One
+    `Stop` (`zn-server/src/stop.rs`) listens for SIGTERM and Ctrl-C from the first line of `serve` to its
+    end, and `serve` races it against the whole start as one future, so a step added later is covered
+    without being named. Before, each wait made listeners of its own: once the schema fitted, the wait's
+    were gone, and since a process that listened once never gets the signal's default action back, a
+    SIGTERM was ignored until the server listened again, minutes later with a long host warm-up. A start
+    that never waited died by the signal (and as process 1 of a container ignored it, since the kernel
+    drops a signal process 1 has no handler for). The stopped start is dropped where it stands: its
+    connections close, so Postgres rolls back what was open, and a migration of an `on` start is
+    continued by the next run, as after a kill. Nothing is served by then, so the waiting answers get no
+    drain. The binary ends its async runtime without waiting for blocking work (bundles compiling, the
+    breached list being read), since nobody reads its result; a refused start ends the same way.
+    Rejected: a check of the signal between the steps, which misses the step that hangs.
 - Import: parse, profile, map, validate, dry-run, commit; every import can be undone and re-importing the
   same file is a no-op (design: section 3.1).
 - Planner shapes (`zn-schema`): every table starts with the system columns and the key `(tenant_id, id)`.
@@ -28806,8 +28819,13 @@ measurement asks for one).
   - Shutdown grace: `ZN_SHUTDOWN_GRACE_MS` (15,000; 0 to 600,000), the API listener's. After the signal
     its connections have that long to finish their request in flight; the ones still open then are
     dropped and counted, and serving returns. The operator listener is stopped right after (its task
-    is aborted, which asks its connections to close). The orchestrator's stop timeout must be above
-    the grace plus the job worker's (`ZN_JOBS_GRACE`), or it kills the process first: Docker's default
+    is aborted, which asks its connections to close). The job worker's grace (`ZN_JOBS_GRACE`) runs
+    beside it from the same signal. Blocking work still running then (a file step) has what is left of
+    `ZN_SHUTDOWN_GRACE_MS`, counted from the signal, and at least 1 s, or the whole grace when that is
+    shorter (`stop::Ended::close`, #1004), so the setting bounds the whole stop; before, the process
+    waited for such work without a bound. The orchestrator's stop timeout must be 3 s or more above the
+    longer of the two graces (that second, and up to 2 s to write the queued log lines), or it kills the
+    process first: Docker's default
     of 10 s is below the 15 s default here, so set `stop_grace_period` (Kubernetes:
     `terminationGracePeriodSeconds`, 30 s by default).
   - Requests in flight per tenant: `ZN_IN_FLIGHT_PER_TENANT` (a quarter of `ZN_MAX_CONNECTIONS`, at

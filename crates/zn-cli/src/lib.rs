@@ -48,6 +48,8 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use zn_server::stop::Ended;
+
 pub use error::CliError;
 
 /// The working folder and environment a command sees.
@@ -118,17 +120,30 @@ pub struct Io<'a> {
 /// Runs `zn` with `args` (without the program name); returns the exit status: 0 success, 1 failure
 /// (an error, an error finding, a failed test), 2 a usage error. Errors are written to `io.err`.
 pub async fn run(args: &[String], env: &Env, io: &mut Io<'_>) -> u8 {
-    match dispatch(args, env, io).await {
+    run_to_end(args, env, io).await.0
+}
+
+/// [`run`], with how the server ended when the command ran one (`zn serve`): the binary ends the
+/// async runtime with it, as the server binary does (`zn_server::stop::Ended::close`).
+pub async fn run_to_end(args: &[String], env: &Env, io: &mut Io<'_>) -> (u8, Option<Ended>) {
+    let mut ended = None;
+    let status = match dispatch(args, env, io, &mut ended).await {
         Ok(status) => status,
         Err(e) => {
             // Nothing else can be done when the error stream is closed too.
             let _ = writeln!(io.err, "{e}");
             e.status()
         }
-    }
+    };
+    (status, ended)
 }
 
-async fn dispatch(args: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, CliError> {
+async fn dispatch(
+    args: &[String],
+    env: &Env,
+    io: &mut Io<'_>,
+    ended: &mut Option<Ended>,
+) -> Result<u8, CliError> {
     let (command, rest) = match args.split_first() {
         Some((c, rest)) => (c.as_str(), rest),
         None => ("help", &[][..]),
@@ -156,7 +171,12 @@ async fn dispatch(args: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
         "test" => logic_test::run(rest, env, io),
         "plan" => database::plan(rest, env, io).await,
         "migrate" => database::migrate(rest, env, io).await,
-        "serve" => database::serve(rest, env).await,
+        "serve" => {
+            // What a refused start leaves; replaced once the server ended.
+            *ended = Some(Ended::Starting);
+            *ended = Some(database::serve(rest, env).await?);
+            Ok(0)
+        }
         "tenant" => tenant::run(rest, env, io).await,
         "maintain" => maintain::run(rest, env, io).await,
         "secret" => {

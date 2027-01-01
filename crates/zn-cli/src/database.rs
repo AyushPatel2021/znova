@@ -15,6 +15,7 @@ use zn_install::{Executor, Installed, Module, Options, Outcome, PendingContract,
 use zn_schema::{Phase, Plan, PlanInput, Step};
 use zn_server::config::{Config, OwnerUrl};
 use zn_server::migrate;
+use zn_server::stop::Ended;
 use zn_sql::control::{Control, Migrator};
 use zn_sql::ddl::FrameworkMigration;
 use zn_sql::{Db, Limits};
@@ -453,16 +454,15 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `zn serve`.
+/// `zn serve`: how the server ended.
 ///
 /// # Errors
 /// `ZN-C701`, `ZN-H430` and every start error of the server.
-pub async fn serve(rest: &[String], env: &Env) -> Result<u8, CliError> {
+pub async fn serve(rest: &[String], env: &Env) -> Result<Ended, CliError> {
     let a = args::parse(rest, &[], "serve")?;
     a.at_most(0, "serve")?;
     let config = config(env)?;
-    zn_server::serve(config).await?;
-    Ok(0)
+    Ok(zn_server::serve(config).await?)
 }
 
 /// The rows per recompute page of one `zn migrate`: `--page-rows`, else `ZN_INSTALL_PAGE_ROWS`

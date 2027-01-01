@@ -299,8 +299,9 @@ ZN_LOG, ZN_LOG_FORMAT (text or json), ZN_LOG_QUEUE, ZN_LOG_QUEUE_BYTES (logged l
 binary, through its queue, flushed at exit), ZN_JOBS (on or off: the job worker and schedules),
 ZN_JOBS_WRITERS, ZN_JOBS_GRACE,
 ZN_MIGRATE_ON_START, ZN_SCHEMA_CHECK_MAX_MS, ZN_HOLDS_REFRESH_MS (how often held tenants are read
-again while serving, 5000). Stops on SIGTERM or Ctrl-C after the requests in flight finish, giving
-running jobs ZN_JOBS_GRACE seconds.
+again while serving, 5000). Stops on SIGTERM or Ctrl-C after the requests in flight finish, within
+ZN_SHUTDOWN_GRACE_MS (15000), giving running jobs ZN_JOBS_GRACE seconds; during the start, also while
+it waits for zn migrate, at once. Both exit with status 0.
 By default (ZN_MIGRATE_ON_START=off) it holds no owner credentials and never migrates: run
 zn migrate first, and keep ZN_ADMIN_DATABASE_URL out of its environment (a set one refuses the
 start, ZN-H503). On a schema older than it needs, or while a migration run holds the lock, it
