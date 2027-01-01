@@ -16136,8 +16136,8 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   is never limited, only one request's size and the resources in flight):
   - `ZN_FILES_MAX_BYTES` 268435456 (256 MiB; 1024 to 5 TiB): one file, and a field's `max_bytes` lowers it.
   - `ZN_FILES_UPLOAD_TIMEOUT_MS` 5400000 (90 minutes; 10000 to 86400000) for the whole upload request, and
-    `ZN_FILES_UPLOAD_MIN_RATE` 65536 bytes a second over each 30 s window (1024 to 1073741824): slower is
-    `408 ZN-F235`. The files route is exempt from `ZN_BODY_LIMIT_BYTES` and `ZN_REQUEST_TIMEOUT_MS` and
+    `ZN_FILES_UPLOAD_MIN_RATE` 65536 bytes a second over each 30 s window (1024 to 1073741824), counting only the
+    time the server waits for the client's bytes: slower is `408 ZN-F235`. The files route is exempt from `ZN_BODY_LIMIT_BYTES` and `ZN_REQUEST_TIMEOUT_MS` and
     bounded by these instead. Why 64 KiB/s and 90 minutes: a weak mobile or rural uplink sits near or below 2
     Mbit/s (256 KiB/s), and cutting off an honest user for a slow link is a data cap in effect (rule 18), so the
     rate stays low and the total timeout admits the largest default upload at that rate (256 MiB at 64 KiB/s is
@@ -16501,8 +16501,10 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     the body is read (rule 9).
   - *Every step under a bound.* The body's frames wait at most to the pace's deadline; each spool write,
     the file's creation and the sniff run within the request's end (`ZN_FILES_UPLOAD_TIMEOUT_MS`, then `408 ZN-F235`);
-    the first rate window opens once the spool file is made (2027-01-01), since making it may wait half the store
-    timeout for a step, as long as a window, and a client that sent at once would be told it was too slow;
+    only the time spent waiting for the client's bytes counts in a rate window (2027-01-01; `zn_files::Pace::step`),
+    since each of these steps may wait half the store timeout for its permit, as long as a window, and a client
+    that sent at once would be told it was too slow; it all counts toward the request's end, so a stalled disk
+    holds an upload no longer than that;
     each store call within `ZN_FILES_STORE_TIMEOUT_MS` (`503 ZN-F244`). A local store call runs on the
     blocking pool, which cannot cancel it: past its timeout the upload answers while the thread
     finishes the `fsync` or link on its own, and its slot comes back with its spool file's removal (next point).

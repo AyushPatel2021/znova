@@ -1,7 +1,14 @@
 //! How fast an upload must arrive (docs/decisions.md 7.8 "Limits"): at least
 //! `ZN_FILES_UPLOAD_MIN_RATE` bytes a second over each 30 s window, and the whole request within
-//! `ZN_FILES_UPLOAD_TIMEOUT_MS`; slower is `408 ZN-F235`. A pure clock-driven state, so the edges are
-//! tested with made-up instants and the server awaits each body frame until [`Pace::deadline`].
+//! `ZN_FILES_UPLOAD_TIMEOUT_MS`; slower is `408 ZN-F235`.
+//!
+//! Only the time spent waiting for the client's bytes counts in a window. What the server does itself
+//! between two frames (the spool file made, a chunk written, the sniff) runs through [`Pace::step`],
+//! which takes its time out of the window, so a busy disk is never blamed on the client. It does count
+//! toward the whole request's time, so a stalled disk never holds an upload for longer than that.
+//!
+//! The windows are a pure clock-driven state, so the edges are tested with made-up instants; the server
+//! awaits each body frame until [`Pace::deadline`].
 
 use std::time::{Duration, Instant};
 
@@ -91,16 +98,34 @@ impl Pace {
     }
 
     /// When the whole request's time is up (`ZN_FILES_UPLOAD_TIMEOUT_MS` after the start): the bound
-    /// of every spool step, not only of the body's frames.
+    /// of every step of the server's ([`Pace::step`]), not only of the body's frames.
     #[must_use]
     pub fn ends(&self) -> Instant {
         self.ends
     }
 
-    /// The body is asked for from `now` on: the first window opens then, since a client is not slow while
-    /// the server still waits for its own spool disk. The end of the whole request stays.
-    pub fn opened(&mut self, now: Instant) {
-        self.window_start = now;
+    /// Runs `step`, the server's own work between two frames: its time, the wait for a file step
+    /// included, is not the client's and does not count in the window.
+    ///
+    /// # Errors
+    /// `ZN-F235` naming `ZN_FILES_UPLOAD_TIMEOUT_MS` when the whole request's time is up first; `step`'s
+    /// own error.
+    pub async fn step<T>(
+        &mut self,
+        step: impl Future<Output = Result<T, FilesError>>,
+    ) -> Result<T, FilesError> {
+        let from = Instant::now();
+        let done = tokio::time::timeout_at(tokio::time::Instant::from_std(self.ends), step).await;
+        self.held_up(from, Instant::now());
+        done.map_err(|_| FilesError::TooSlow {
+            setting: "ZN_FILES_UPLOAD_TIMEOUT_MS",
+        })?
+    }
+
+    /// The server kept the client waiting between `from` and `until`: the window moves by that time, the
+    /// end of the whole request stays.
+    fn held_up(&mut self, from: Instant, until: Instant) {
+        self.window_start += until.saturating_duration_since(from);
     }
 }
 
@@ -158,23 +183,62 @@ mod tests {
     }
 
     #[test]
-    fn the_first_window_opens_with_the_body_and_the_end_stays() {
+    fn time_the_server_takes_is_not_the_clients_and_the_end_stays() {
         let t0 = Instant::now();
         let at = |s| t0 + Duration::from_secs(s);
-        let mut p = Pace::with(t0, W, 100, Duration::from_secs(80));
-        // The spool file took 29 s: a client that sent at once still has its whole window.
-        p.opened(at(29));
+        let mut p = Pace::with(t0, W, 100, Duration::from_secs(150));
+        // Making the spool file took 29 s: a client that sent at once still has its whole window.
+        p.held_up(at(0), at(29));
         assert_eq!(p.deadline(), at(59));
-        assert!(p.arrived(at(31), 100).is_ok(), "two seconds into it");
-        assert!(p.waited(at(59)).is_ok());
-        // The next window would end at 89 s, past the request's end, which did not move.
-        assert_eq!((p.deadline(), p.ends()), (at(80), at(80)));
-        assert_eq!(slow(p.waited(at(80))), "ZN_FILES_UPLOAD_TIMEOUT_MS");
-        // The window is held to its bytes as before.
-        let mut p = Pace::with(t0, W, 100, Duration::from_secs(80));
-        p.opened(at(29));
-        assert!(p.arrived(at(31), 99).is_ok());
-        assert_eq!(slow(p.waited(at(59))), "ZN_FILES_UPLOAD_MIN_RATE");
+        assert!(p.arrived(at(31), 60).is_ok());
+        // Writing that took longer than a window: the client still has the 28 s it had left.
+        p.held_up(at(31), at(71));
+        assert_eq!(p.deadline(), at(99));
+        assert!(
+            p.arrived(at(98), 40).is_ok(),
+            "100 bytes in 29 s of its own"
+        );
+        assert!(p.waited(at(99)).is_ok());
+        // A wait that would move the window past the request's end does not move that end.
+        p.held_up(at(99), at(140));
+        assert_eq!((p.deadline(), p.ends()), (at(150), at(150)));
+        assert_eq!(slow(p.waited(at(150))), "ZN_FILES_UPLOAD_TIMEOUT_MS");
+    }
+
+    #[test]
+    fn a_slow_client_is_refused_however_long_the_server_took() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut p = Pace::with(t0, W, 100, Duration::from_secs(3600));
+        // Nine rounds of 3 s of waiting for the client, each followed by 50 s of writing its 9 bytes.
+        for round in 0..9 {
+            let came = at(round * 53 + 3);
+            assert!(p.arrived(came, 9).is_ok(), "round {round}");
+            p.held_up(came, at(round * 53 + 53));
+        }
+        // 81 bytes in 27 s of its own, and nothing in the next three.
+        assert_eq!(p.deadline(), at(9 * 53 + 3));
+        assert_eq!(slow(p.waited(at(9 * 53 + 3))), "ZN_FILES_UPLOAD_MIN_RATE");
+    }
+
+    #[test]
+    fn a_step_answers_its_own_result_until_the_requests_time_is_up() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap_or_else(|e| panic!("{e}"));
+        rt.block_on(async {
+            let mut p = Pace::with(Instant::now(), W, 0, Duration::from_secs(3600));
+            assert_eq!(p.step(async { Ok(7) }).await.ok(), Some(7));
+            let failed = p.step(async { Err::<(), _>(FilesError::SpoolFull) }).await;
+            assert!(matches!(failed, Err(FilesError::SpoolFull)), "{failed:?}");
+            // A disk that never answers: the whole request's time bounds it.
+            let mut p = Pace::with(Instant::now(), W, 0, Duration::ZERO);
+            assert_eq!(
+                slow(p.step(std::future::pending()).await),
+                "ZN_FILES_UPLOAD_TIMEOUT_MS"
+            );
+        });
     }
 
     #[test]

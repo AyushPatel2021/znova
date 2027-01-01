@@ -647,3 +647,40 @@ fn a_cut_while_the_end_of_a_stored_upload_waits_stops_no_removal() {
         cleared(&files).await;
     });
 }
+
+#[test]
+fn a_write_that_waits_longer_than_a_window_for_its_step_is_not_the_clients_fault() {
+    let t = Temp::new("pace");
+    let files = open(one_step(&t.0));
+    rt().block_on(async {
+        let mut up = begin(&files, T1, MIB, Instant::now())
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let release = stall(&files).await;
+        let window = Duration::from_millis(20);
+        let start = Instant::now();
+        let mut pace = Pace::with(start, window, 100, Duration::from_secs(3600));
+        assert!(pace.arrived(start, 10).is_ok());
+        // The disk is busy for two windows while the client's ten bytes wait to be written.
+        let busy = async move {
+            tokio::time::sleep(2 * window).await;
+            drop(release);
+        };
+        let (written, ()) = tokio::join!(pace.step(up.push(&[b'x'; 10], start)), busy);
+        written.unwrap_or_else(|e| panic!("{e}"));
+        // The instants are made up from here on, so a slow machine decides nothing.
+        let on_time = pace.waited(start + 2 * window);
+        assert!(on_time.is_ok(), "refused for the disk's time: {on_time:?}");
+        // The client's own time still counts: nothing more by the end of its window is too slow.
+        let late = pace.waited(pace.deadline());
+        assert!(
+            matches!(
+                late,
+                Err(FilesError::TooSlow {
+                    setting: "ZN_FILES_UPLOAD_MIN_RATE"
+                })
+            ),
+            "{late:?}"
+        );
+    });
+}
