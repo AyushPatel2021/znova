@@ -3,11 +3,11 @@
 
 mod common;
 
-use common::{all, manifest};
+use common::{SALES, SALES_INVOICING, all, json, manifest};
 use zn_engine::check::{Severity, check, code};
-use zn_engine::manifest::FieldKind;
+use zn_engine::manifest::{FieldKind, Manifest};
 use zn_engine::physical::{Catalog, FieldKey, ModelKey};
-use zn_engine::registry::{Operation, Registry, Storage, install_set};
+use zn_engine::registry::{Operation, Registry, Storage, active, install_set};
 use zn_sql::Ident;
 
 fn ident(s: &str) -> Ident {
@@ -309,4 +309,90 @@ fn a_renamed_field_keeps_its_column_and_a_new_field_cannot_take_it() {
         [(code::COLUMN_COLLISION, "/models/1/fields/16/name")]
     );
     assert!(Registry::load(&manifests, &Catalog::default()).is_ok());
+}
+
+// ── Which modules take part | #1083 ──
+
+/// The names taking part, and per waiting bridge what it misses.
+fn taking_part(manifests: &[Manifest]) -> (Vec<String>, Vec<(String, Vec<String>)>) {
+    let now = active(manifests);
+    let names = now.modules.iter().map(|m| m.module.name.clone());
+    let waiting = now.waiting.iter().map(|w| {
+        let missing = w.missing.iter().map(|&m| m.to_owned()).collect();
+        (w.manifest.module.name.clone(), missing)
+    });
+    (names.collect(), waiting.collect())
+}
+
+/// The fixture modules without `left_out`, in reverse order.
+fn installation(left_out: &[&str]) -> Vec<Manifest> {
+    let mut modules = all();
+    modules.retain(|m| !left_out.contains(&m.module.name.as_str()));
+    modules.reverse();
+    modules
+}
+
+#[test]
+fn active_answers_as_the_registry_resolves() {
+    let out: [&[&str]; 4] = [&[], &["invoicing"], &["sales"], &["invoicing", "sales"]];
+    for left_out in out {
+        let modules = installation(left_out);
+        let reg = Registry::load(&modules, &Catalog::default()).expect("loads");
+        let (names, waiting) = taking_part(&modules);
+        let loaded: Vec<&str> = reg.modules().iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, loaded, "without {left_out:?}");
+        let inactive: Vec<&str> = waiting.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(reg.inactive_bridges(), inactive, "without {left_out:?}");
+        // Every module it misses is named, not only the first one found.
+        for (_, missing) in &waiting {
+            let mut missing: Vec<&str> = missing.iter().map(String::as_str).collect();
+            missing.sort_unstable();
+            assert_eq!(missing, left_out);
+        }
+    }
+}
+
+#[test]
+fn a_bridge_on_a_waiting_bridge_waits_for_it_whatever_their_names() {
+    // The one on top comes before and after the one it builds on, by name.
+    for top in ["above", "upper"] {
+        let mut modules = installation(&["invoicing"]);
+        let mut over = manifest(json(SALES_INVOICING));
+        over.module.name = top.to_owned();
+        over.module.depends = vec!["sales_invoicing".to_owned()];
+        over.models.clear();
+        over.extensions.clear();
+        modules.push(over);
+        let (names, waiting) = taking_part(&modules);
+        assert_eq!(names, ["contacts", "sales"]);
+        let mut expected = vec![
+            ("sales_invoicing".to_owned(), vec!["invoicing".to_owned()]),
+            (top.to_owned(), vec!["sales_invoicing".to_owned()]),
+        ];
+        expected.sort();
+        assert_eq!(waiting, expected);
+    }
+}
+
+#[test]
+fn a_plain_module_never_waits_and_a_repeated_name_counts_once() {
+    // A missing dependency is the registry's error, never a reason to wait.
+    let (names, waiting) = taking_part(&installation(&["contacts", "invoicing"]));
+    assert_eq!(names, ["sales"]);
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].1, ["invoicing"]);
+    let mut twice = installation(&[]);
+    let mut again = manifest(json(SALES));
+    again.module.version = "9.9.9".to_owned();
+    twice.push(again);
+    let now = active(&twice);
+    let versions: Vec<&str> = now
+        .modules
+        .iter()
+        .filter(|m| m.module.name == "sales")
+        .map(|m| m.module.version.as_str())
+        .collect();
+    assert_eq!(versions.len(), 1);
+    assert_ne!(versions, ["9.9.9"], "the first one is taken");
+    assert_eq!(active(&[]).modules.len(), 0);
 }

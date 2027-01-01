@@ -32,42 +32,11 @@ pub(crate) fn resolve(manifests: &[Manifest], findings: &mut Vec<Finding>) -> Gr
         }
     }
 
-    let mut active: BTreeSet<&str> = by_name.keys().copied().collect();
-    let mut inactive_bridges = Vec::new();
-    // Deactivating a bridge can strand another bridge built on it: repeat until nothing changes.
-    loop {
-        let stranded: Vec<&str> = active
-            .iter()
-            .copied()
-            .filter(|name| {
-                let m = &manifests[by_name[name]];
-                m.module.bridge
-                    && m.module
-                        .depends
-                        .iter()
-                        .any(|d| d != name && !active.contains(d.as_str()))
-            })
-            .collect();
-        if stranded.is_empty() {
-            break;
-        }
-        for name in stranded {
-            active.remove(name);
-            inactive_bridges.push(name.to_owned());
-        }
-    }
-    inactive_bridges.sort();
+    let (active, waiting) = taking_part(manifests, &by_name);
 
     for (name, &i) in &by_name {
         depends_findings(&manifests[i], &by_name, &active, findings);
-        if !active.contains(name) {
-            let missing: Vec<&str> = manifests[i]
-                .module
-                .depends
-                .iter()
-                .map(String::as_str)
-                .filter(|d| !active.contains(d))
-                .collect();
+        if let Some(missing) = waiting.get(name) {
             findings.push(
                 Finding::warning(
                     code::BRIDGE_INACTIVE,
@@ -75,10 +44,10 @@ pub(crate) fn resolve(manifests: &[Manifest], findings: &mut Vec<Finding>) -> Gr
                     "/module/bridge",
                     format!(
                         "bridge {name:?} stays inactive until these modules are installed: {}",
-                        list(&missing)
+                        list(missing)
                     ),
                 )
-                .fix(format!("install {} to activate it", list(&missing))),
+                .fix(format!("install {} to activate it", list(missing))),
             );
         }
     }
@@ -86,7 +55,7 @@ pub(crate) fn resolve(manifests: &[Manifest], findings: &mut Vec<Finding>) -> Gr
     let order = topo_order(manifests, &by_name, &active, findings);
     Graph {
         order,
-        inactive_bridges,
+        inactive_bridges: waiting.into_keys().map(str::to_owned).collect(),
     }
 }
 
@@ -281,4 +250,89 @@ pub fn install_set(available: &[Manifest], selected: &[&str]) -> BTreeSet<String
         }
         set.extend(ready);
     }
+}
+
+// ── Which modules take part: one answer for everyone who asks | #1083 ──
+
+/// The modules of an installation that take part, and the bridges that wait.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Active<'a> {
+    /// In install order, each after everything it depends on. Of two manifests with one name, the
+    /// first; a module on or behind a dependency cycle comes last (the registry refuses both).
+    pub modules: Vec<&'a Manifest>,
+    /// By name.
+    pub waiting: Vec<Waiting<'a>>,
+}
+
+/// A bridge that waits: a module it depends on is not installed, or is a bridge that waits itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Waiting<'a> {
+    pub manifest: &'a Manifest,
+    /// The modules it waits for, in the order of its `depends`; never empty.
+    pub missing: Vec<&'a str>,
+}
+
+/// Which of `manifests` take part, as [`super::Registry::load`] resolves them. Any module that is
+/// not a bridge takes part: a dependency it misses is the registry's finding, not a reason to wait.
+#[must_use]
+pub fn active(manifests: &[Manifest]) -> Active<'_> {
+    let mut by_name: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, m) in manifests.iter().enumerate() {
+        by_name.entry(m.module.name.as_str()).or_insert(i);
+    }
+    let (active, waiting) = taking_part(manifests, &by_name);
+    // The findings are the registry's to report: only the order is asked here.
+    let order = topo_order(manifests, &by_name, &active, &mut Vec::new());
+    Active {
+        modules: order.into_iter().map(|i| &manifests[i]).collect(),
+        waiting: waiting
+            .into_iter()
+            .map(|(name, missing)| Waiting {
+                manifest: &manifests[by_name[name]],
+                missing,
+            })
+            .collect(),
+    }
+}
+
+/// The names of `by_name` that take part, and for each bridge that does not, what it misses.
+fn taking_part<'a>(
+    manifests: &'a [Manifest],
+    by_name: &BTreeMap<&'a str, usize>,
+) -> (BTreeSet<&'a str>, BTreeMap<&'a str, Vec<&'a str>>) {
+    let mut active: BTreeSet<&str> = by_name.keys().copied().collect();
+    let mut waiting = BTreeMap::new();
+    // A bridge that waits can strand another bridge built on it: repeat until nothing changes.
+    loop {
+        let stranded: Vec<&str> = active
+            .iter()
+            .copied()
+            .filter(|name| {
+                let m = &manifests[by_name[name]];
+                m.module.bridge && missing(m, &active).next().is_some()
+            })
+            .collect();
+        if stranded.is_empty() {
+            break;
+        }
+        for name in stranded {
+            active.remove(name);
+            waiting.insert(name, Vec::new());
+        }
+    }
+    // Asked once all are known: a bridge waits for every one of them, not only the first found.
+    for (name, misses) in &mut waiting {
+        misses.extend(missing(&manifests[by_name[name]], &active));
+    }
+    (active, waiting)
+}
+
+/// The modules `m` depends on that are not `active`, itself left out.
+fn missing<'a>(m: &'a Manifest, active: &BTreeSet<&str>) -> impl Iterator<Item = &'a str> {
+    let name = m.module.name.as_str();
+    m.module
+        .depends
+        .iter()
+        .map(String::as_str)
+        .filter(move |d| *d != name && !active.contains(d))
 }
