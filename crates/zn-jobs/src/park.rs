@@ -9,8 +9,9 @@
 //! - **Edge:** the tenants that left the view since the last fresh read go into a pending set, and
 //!   each round drains it first, one page ([`crate::Config::bury_page`], `ZN_JOBS_BURY_PAGE`) per
 //!   round trip ([`Worker::unpark_page`]); a tenant leaves the set on a page that makes fewer jobs
-//!   ready than it may (#825). A job another transaction held or changed meanwhile can be left behind
-//!   by it; the full pass finds it. No listing is needed: their ids are known.
+//!   ready than it may (#825). A page is also short when another transaction changed one of its jobs
+//!   meanwhile; then the rest of its parked jobs wait for the next full pass, as does a job another
+//!   transaction held. No listing is needed: their ids are known.
 //! - **Full pass:** on the first round and then every [`UnparkConfig::pass`]
 //!   (`ZN_JOBS_UNPARK_PASS_S`), the tenants holding parked jobs are listed
 //!   (`zn_sql::Db::parked_tenants`, one statement per 10,000 of them, each within the visit bound

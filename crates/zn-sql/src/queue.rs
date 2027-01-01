@@ -1128,8 +1128,10 @@ fn bury_in(first: &Row) -> Result<Option<std::time::Duration>, DbError> {
 /// it costs page x tenant.
 ///
 /// A row that another transaction changed and committed after the statement's snapshot is locked but
-/// not written, because its new place is later than the snapshot. So a page that made fewer than `$2`
-/// jobs ready does not prove that none is left.
+/// not written, because its new place is later than the snapshot. It still counts in the page's limit, so
+/// a page that made fewer than `$2` jobs ready does not prove that none is left: one such row makes a
+/// page short however many parked jobs follow it. The caller then drops the tenant, and the rest of its
+/// parked jobs wait for the next full pass (zn-jobs' `Unparker`).
 pub const UNPARK: &str = "WITH m AS MATERIALIZED (SELECT ctid AS \"at\", 1 AS \"a\", 1 AS \"b\" \
      FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND \"state\" = 'parked' \
      ORDER BY \"tenant_id\", \"kind\" \

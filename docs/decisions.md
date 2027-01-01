@@ -2269,8 +2269,12 @@ only wake a worker sooner.
   the tenant's running tick, the page, the wake of its missed schedules: #994 below); a tenant leaves the set on a page that
   moves fewer jobs than it may (2027-01-01, #825; before, on a page that moved nothing, so every tenant cost a second
   transaction), a pending tenant suspended again is dropped, an error keeps the rest pending for the next
-  round. A short page does not prove that no parked job is left: it skips a job another transaction holds and leaves
-  one changed while it read. The next full pass, at most `ZN_JOBS_UNPARK_PASS_S` later, makes those ready.
+  round. A short page does not prove that no parked job is left. A job another transaction changed while the page
+  read counts in the page's limit but is not written, so one such job makes a page short however many follow it. The
+  tenant then leaves the set and the rest of its parked jobs wait for the next full pass, at most
+  `ZN_JOBS_UNPARK_PASS_S` later. A job another transaction holds is skipped, the next one takes its place in the page,
+  and it waits for that pass too. Accepted: pages of one tenant run one after another behind the tick lock and no other
+  statement of the queue writes a parked job, so it is rare.
   Rejected: burying such jobs after a grace. Work is lost when a suspension outlasts `ZN_JOBS_KEEP_DEAD_H` (a billing
   suspension can), the purge frees the idempotency keys so the same work
   can be queued twice, every reactivation needs a `zn jobs requeue`, the listing cost stays until the
@@ -3053,12 +3057,12 @@ only wake a worker sooner.
     So from about 42,000 parked jobs a page passed the visit bound (`ZN_JOBS_VISIT_MS`), rolled back and was sent
     again the same way, and a reactivated tenant's jobs stayed parked. The purge took 17 to 19 s beside 30,000 due
     jobs and takes 3 to 23 ms (4 to 85 ms at 300,000; the times by place on a loaded machine). Rejected:
-    `id = ANY (ARRAY(SELECT ...))` over the page (35.9 s for a page of 10,000 beside 300,000 parked jobs, against 0.32 s by place). Buffers are the same in the
-    good and the bad plan, so the
-    gate reads the plan: `queue_plans.rs`, 5,000 jobs of each state as the application role, four times newer than the
-    statistics (never analyzed, the tenant known, fifty large tenants, 20,000 small ones) and once analyzed themselves;
-    the page is read once, its rows by place, and no node returns more rows than the tenant has in that state.
-    Statements and round trips are unchanged. The lease's four outer writes still join by id: #1028's second part.
+    `id = ANY (ARRAY(SELECT ...))` over the page (35.9 s for a page of 10,000 beside 300,000 parked jobs, against 0.32
+    s by place). Buffers are the same in the good and the bad plan, so the gate reads the plan: `queue_plans.rs`,
+    5,000 jobs of each state as the application role, four times newer than the statistics (never analyzed, the tenant
+    known, fifty large tenants, 20,000 small ones) and once analyzed themselves; the page is read once, its rows by
+    place, and no node returns more rows than the tenant has in that state. Statements and round trips are unchanged.
+    The lease's four outer writes still join by id: #1028's second part.
     *The state index leaves* (2026-12-26, #595; framework migration `jobs-0009-drop-state-ix`, a contract
     step, risk R1 (an index drop over existing rows, section 5 "Planner risk"): `DROP INDEX
     CONCURRENTLY IF EXISTS`, no rewrite, no data change, so `SYNC_VERSION` stays):
