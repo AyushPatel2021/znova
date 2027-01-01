@@ -138,7 +138,8 @@ fn every_vector_formula_loads_and_compiles_on_its_models() {
             .find(|f| f["name"] == "total")
             .unwrap_or_else(|| panic!("total"));
         total["compute"]["formula"] = case["formula"].clone();
-        // As the build derives them: a sum of the lines' money compares their currency with the record's.
+        // As the build derives them: a sum of the lines' money compares their currency with the
+        // record's.
         let mut paths = formula.paths();
         if paths.iter().any(|p| p == "lines.charge") {
             paths.extend(["lines.currency".to_owned(), "currency".to_owned()]);

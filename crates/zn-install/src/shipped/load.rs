@@ -60,8 +60,8 @@ struct Entry {
 /// walk passes the tenant over (docs/decisions.md 2.2 "Deletes too big for one request").
 ///
 /// A total the tenant `had` whose rows mix currencies keeps its stored value and is returned beside
-/// the report ([`Effects::keep_mixed`]), once however many modules' data reach it; a new one is left
-/// to its recompute pass, and of a record the data itself creates it is `ZN-M160`.
+/// the report ([`Effects::keep_mixed`]), once however many modules' data reach it; a new one is
+/// left to its recompute pass, and of a record the data itself creates it is `ZN-M160`.
 ///
 /// # Errors
 /// `ZN-M089` broken logic constraints or a batch over the logic input limit, `ZN-M090` records the
@@ -1099,8 +1099,8 @@ fn limited(module: &str) -> impl FnOnce(LogicFault) -> InstallError + '_ {
 
 /// A failure of the data step's compute cascade: an integrity error (class `23`) writing the
 /// computed values of a model (the cascade's step is `writing <model>`) is `ZN-M160`, which holds
-/// the tenant, and so is a total whose rows mix currencies (`ZN-H871`) of a record the data creates,
-/// the one `mixed` names; anything else as before.
+/// the tenant, and so is a total whose rows mix currencies (`ZN-H871`) of a record the data
+/// creates, the one `mixed` names; anything else as before.
 fn settled(fault: LogicFault, mixed: Option<(&str, i64)>) -> InstallError {
     match fault {
         LogicFault::Db { step, error } if error.sqlstate().is_some_and(|s| s.starts_with("23")) => {

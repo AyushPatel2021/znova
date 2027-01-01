@@ -100,8 +100,8 @@ pub struct Effects<'a> {
     /// The groups with a total this run put back because its rows mix currencies, and since which
     /// nothing was written ([`Effects::may_agree_later`]).
     waiting: BTreeSet<(ModelRef, usize)>,
-    /// What an install does with a total whose rows mix currencies ([`Effects::keep_mixed`]); `None`
-    /// anywhere else, where such a total refuses the write.
+    /// What an install does with a total whose rows mix currencies ([`Effects::keep_mixed`]);
+    /// `None` anywhere else, where such a total refuses the write.
     mixed: Option<mixed::Install<'a>>,
 }
 
@@ -1943,7 +1943,7 @@ impl<O> Copy for Only<'_, O> {}
 
 impl<O: Ord> Only<'_, O> {
     /// Whether it names the group `key`.
-    fn holds(&self, key: &(O, usize)) -> bool {
+    fn holds(self, key: &(O, usize)) -> bool {
         match self {
             Self::Every => true,
             Self::Groups(groups) => groups.contains(key),
@@ -2065,10 +2065,10 @@ impl Effects<'_> {
 // ── A total whose rows mix currencies, on the install | docs/decisions.md 7.20 part 5, #996 ──
 
 impl<'a> Effects<'a> {
-    /// The write is an install's: a stored total whose rows mix currencies (`ZN-H871`) keeps its value
-    /// when the tenant `had` it before ([`Effects::kept_totals`], which starts from `kept`, what the
-    /// writes before this one left); a new one is left to its recompute pass. One of a record this
-    /// write created ends the settle ([`Effects::stopped_at`]).
+    /// The write is an install's: a stored total whose rows mix currencies (`ZN-H871`) keeps its
+    /// value when the tenant `had` it before ([`Effects::kept_totals`], which starts from `kept`,
+    /// what the writes before this one left); a new one is left to its recompute pass. One of a
+    /// record this write created ends the settle ([`Effects::stopped_at`]).
     pub fn keep_mixed(&mut self, had: &'a mixed::Had, kept: mixed::Kept) {
         self.mixed = Some(mixed::Install {
             had,
@@ -2092,11 +2092,11 @@ impl<'a> Effects<'a> {
         Some((model, *id))
     }
 
-    /// [`Effects::recompute`] of a page of `live` rows of group `at`. A page refused for a total whose
-    /// rows mix currencies is [`PageFault::Waits`] while another group of its loop may still bring them
-    /// together; after that, on an install, those records keep what is stored and the others are
-    /// computed together, in the same transaction. The refused try wrote nothing: the check runs
-    /// before the page's `UPDATE`.
+    /// [`Effects::recompute`] of a page of `live` rows of group `at`. A page refused for a total
+    /// whose rows mix currencies is [`PageFault::Waits`] while another group of its loop may still
+    /// bring them together; after that, on an install, those records keep what is stored and the
+    /// others are computed together, in the same transaction. The refused try wrote nothing: the
+    /// check runs before the page's `UPDATE`.
     async fn recompute_kept(
         &mut self,
         model: &Model,
@@ -2145,10 +2145,10 @@ impl<'a> Effects<'a> {
         Ok(done)
     }
 
-    /// Whether another group of the rank of `key` is still to run: later in this run, or due again by
-    /// what this run wrote. Such a group may be in a loop with the total `key` names and write the
-    /// currency of its rows. Totals put back since the last write do not count, so a run that writes
-    /// nothing ends the wait and the total is judged on what is stored.
+    /// Whether another group of the rank of `key` is still to run: later in this run, or due again
+    /// by what this run wrote. Such a group may be in a loop with the total `key` names and write
+    /// the currency of its rows. Totals put back since the last write do not count, so a run that
+    /// writes nothing ends the wait and the total is judged on what is stored.
     fn may_agree_later(&self, only: Only<'_>, key: (ModelRef, usize)) -> bool {
         let rank = self.plan.rank(key.0, key.1);
         let counts = |k: &(ModelRef, usize)| {
@@ -2162,11 +2162,12 @@ impl<'a> Effects<'a> {
 }
 
 impl mixed::Install<'_> {
-    /// Whether a page refused by a formula's mix check leaves the records `mixes`, found in its batch,
-    /// as they are stored: some were found, and this write created none of them (the first one it did
-    /// ends the settle: it has nothing to keep). A total the tenant had is counted as kept.
-    /// A new one is not judged here: its recompute pass runs after this step, when the currencies its
-    /// rows compute are those of the release too, and holds the tenant if they still mix.
+    /// Whether a page refused by a formula's mix check leaves the records `mixes`, found in its
+    /// batch, as they are stored: some were found, and this write created none of them (the first
+    /// one it did ends the settle: it has nothing to keep). A total the tenant had is counted as
+    /// kept. A new one is not judged here: its recompute pass runs after this step, when the
+    /// currencies its rows compute are those of the release too, and holds the tenant if they still
+    /// mix.
     fn keeps(&mut self, model: &Model, group: &Group, mixes: &[i64]) -> bool {
         if mixes.is_empty() {
             return false;

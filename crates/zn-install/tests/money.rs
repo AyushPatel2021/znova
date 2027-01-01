@@ -408,8 +408,9 @@ fn unchecked() -> String {
         .join("\n")
 }
 
-/// [`till`] at `version` with bills of charges; with a `total` bundle, a stored formula sums a bill's
-/// charges. `shipped`: also ships bill `b1` in euro with charge `c1` of that amount and `c2` of 100.
+/// [`till`] at `version` with bills of charges; with a `total` bundle, a stored formula sums a
+/// bill's charges. `shipped`: also ships bill `b1` in euro with charge `c1` of that amount and `c2`
+/// of 100.
 fn bill_path(
     path: &common::ModulePath,
     version: &str,
@@ -699,8 +700,8 @@ async fn shipped_data_that_reaches_a_new_mixed_total_holds_naming_its_record() -
     let row = format!("till:bill row {}: ", ids(t.db(), T1, &bills).await?[0]);
     assert_eq!(held.code, "ZN-M160");
     assert!(held.message.contains(&row), "{}", held.message);
-    // Its recompute pass met it, after the data step, which judges only the records it creates: what
-    // that step wrote stays, and the run after the fix moves the tenant.
+    // Its recompute pass met it, after the data step, which judges only the records it creates:
+    // what that step wrote stays, and the run after the fix moves the tenant.
     assert_eq!(
         column(t.db(), T1, &charges, "amount").await?,
         ["150.00", "100.00"]
@@ -801,8 +802,8 @@ async fn a_hold_for_a_new_total_reads_the_older_one_again_once_the_rows_are_fixe
     Ok(())
 }
 
-/// [`till`] with bills named `model`, and module `fees` at `version`, whose extension of them stores
-/// their `total` with the bundle `total`.
+/// [`till`] with bills named `model`, and module `fees` at `version`, whose extension of them
+/// stores their `total` with the bundle `total`.
 fn extended(
     path: &common::ModulePath,
     version: &str,
@@ -858,8 +859,8 @@ async fn an_extension_s_mixed_total_is_kept_when_its_model_is_renamed() -> Resul
     Ok(())
 }
 
-/// [`bill_path`] shipping `b1`, and module `more`, whose own data ships bill `b2` in euro with charge
-/// `d1` of `amount` and `d2` of 100: the data of two modules reaches the same total field.
+/// [`bill_path`] shipping `b1`, and module `more`, whose own data ships bill `b2` in euro with
+/// charge `d1` of `amount` and `d2` of 100: the data of two modules reaches the same total field.
 fn two_shipping(path: &common::ModulePath, version: &str, amount: &str) -> Result<Vec<Module>> {
     bill_path(path, version, Some(TOTAL), Some(amount))?;
     let more = json!({"format": 1,
@@ -914,8 +915,8 @@ const FOLLOWS: &str = r#"export function currencyOf(batch) {
 }
 "#;
 
-/// [`bill_path`] shipping `amount`, whose total checks and whose charges compute their currency from
-/// their bill.
+/// [`bill_path`] shipping `amount`, whose total checks and whose charges compute their currency
+/// from their bill.
 fn following(path: &common::ModulePath, version: &str, amount: &str) -> Result<Vec<Module>> {
     let code = format!("{TOTAL}{FOLLOWS}");
     bill_path(path, version, Some(&code), Some(amount))?;
@@ -939,9 +940,9 @@ fn following(path: &common::ModulePath, version: &str, amount: &str) -> Result<V
     path.load()
 }
 
-/// The data step meets a total whose rows mix, and a later pass of the same run computes those rows'
-/// currencies so that they agree: an older total is computed then and no longer said to be kept, and a
-/// new one holds nobody.
+/// The data step meets a total whose rows mix, and a later pass of the same run computes those
+/// rows' currencies so that they agree: an older total is computed then and no longer said to be
+/// kept, and a new one holds nobody.
 #[tokio::test]
 async fn a_total_the_data_step_met_is_judged_again_after_its_rows_currencies() -> Result {
     for before in [Some(TOTAL), None] {

@@ -227,14 +227,14 @@ pub fn fits_deferring_every(
 pub struct Compared<'a> {
     /// The target's currency reference; `None` for a decimal target.
     pub own: Option<&'a str>,
-    /// Each relation's path and the currency reference on its rows (`("lines", "currency")`), in the
-    /// order the sums are read; empty when nothing is compared.
+    /// Each relation's path and the currency reference on its rows (`("lines", "currency")`), in
+    /// the order the sums are read; empty when nothing is compared.
     pub rows: Vec<(&'a str, &'a str)>,
 }
 
 /// What the mix check of `formula`, stored in `field` of `model`, compares. Each relation gives its
-/// first currency field only (`ZN-E472` refuses a second). Allocates nothing for a formula without a
-/// sum of money.
+/// first currency field only (`ZN-E472` refuses a second). Allocates nothing for a formula without
+/// a sum of money.
 #[must_use]
 pub fn compared<'a>(
     reg: &'a Registry,

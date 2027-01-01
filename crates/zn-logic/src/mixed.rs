@@ -1,8 +1,9 @@
-//! A stored total whose rows mix currencies, met by an install (docs/decisions.md 7.20 part 5 "Mixing,
-//! at run time"). Such a total was stored before anything compared the currencies, so its rows are the
-//! tenant's own and only a person can say which currency is right. One the tenant had before keeps its
-//! stored value, counted and named ([`KeptTotals`]), like an amount that does not fit its currency
-//! (`ZN-H870`); one whose column is new has nothing to keep, so its tenant is held (`ZN-M160`).
+//! A stored total whose rows mix currencies, met by an install (docs/decisions.md 7.20 part 5
+//! "Mixing, at run time"). Such a total was stored before anything compared the currencies, so its
+//! rows are the tenant's own and only a person can say which currency is right. One the tenant had
+//! before keeps its stored value, counted and named ([`KeptTotals`]), like an amount that does not
+//! fit its currency (`ZN-H870`); one whose column is new has nothing to keep, so its tenant is held
+//! (`ZN-M160`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,9 +15,9 @@ use crate::plan::Group;
 /// The records a kept total names; the others are only counted.
 pub const NAMED: usize = 10;
 
-/// Whether `error`, thrown by `group` of `model`, is the mix check of a formula (`ZN-H871`, which the
-/// SDK's `records.ts` writes in front of its text). Only of a formula: a module's own function may
-/// throw any text, and that stays its own error.
+/// Whether `error`, thrown by `group` of `model`, is the mix check of a formula (`ZN-H871`, which
+/// the SDK's `records.ts` writes in front of its text). Only of a formula: a module's own function
+/// may throw any text, and that stays its own error.
 #[must_use]
 pub fn refused(model: &Model, group: &Group, error: &LogicError) -> bool {
     error.code == LogicCode::Error
@@ -55,7 +56,8 @@ impl FromIterator<(String, String)> for Had {
 /// from the `batch` its call is given (row `i` holds `ids[i]`): the build puts what the check
 /// compares into `depends`, so no statement is sent and no row is read again. The rules are the
 /// evaluators' ([`crate::formula`], the SDK's `records.ts`): into money a row in another currency
-/// than the record's, into a decimal two rows of one relation in two; an empty currency never mixes.
+/// than the record's, into a decimal two rows of one relation in two; an empty currency never
+/// mixes.
 #[must_use]
 pub fn found(
     registry: &Registry,
@@ -94,8 +96,8 @@ pub fn found(
         .collect()
 }
 
-/// Shows `see` every id `steps` reach from `row` of `batch`: a reference's own value, or the `id` of
-/// each row of a relation the batch holds nested.
+/// Shows `see` every id `steps` reach from `row` of `batch`: a reference's own value, or the `id`
+/// of each row of a relation the batch holds nested.
 fn each(batch: &Batch, row: usize, steps: &[&str], see: &mut dyn FnMut(i64)) {
     let Some((step, rest)) = steps.split_first() else {
         return;
@@ -150,13 +152,14 @@ impl Records {
     }
 }
 
-/// The totals an install left as stored because their rows mix currencies, by (model id, field name).
+/// The totals an install left as stored because their rows mix currencies, by (model id, field
+/// name).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeptTotals(BTreeMap<(String, String), Records>);
 
 impl KeptTotals {
-    /// Counts the records `ids` of `model` under each field of `group`; none of them may be here yet
-    /// (a recompute pass reads each record once).
+    /// Counts the records `ids` of `model` under each field of `group`; none of them may be here
+    /// yet (a recompute pass reads each record once).
     pub fn add(&mut self, model: &Model, group: &Group, ids: &[i64]) {
         if ids.is_empty() {
             return;
@@ -169,8 +172,9 @@ impl KeptTotals {
         }
     }
 
-    /// Takes in `found`, what the recompute pass of `group` of `model` kept, in place of what is here
-    /// for its totals: the pass reads every record, so one met earlier that it computed is kept no more.
+    /// Takes in `found`, what the recompute pass of `group` of `model` kept, in place of what is
+    /// here for its totals: the pass reads every record after its cursor, so one met earlier that
+    /// it computed is kept no more.
     pub fn replace(&mut self, model: &Model, group: &Group, found: Self) {
         self.0
             .retain(|(id, field), _| *id != model.id || !group.fields.contains(field));
@@ -199,9 +203,10 @@ impl KeptTotals {
     }
 }
 
-/// The records the settles of an install's data step left as stored, by (model id, field name): their
-/// ids, since one settle may meet a record in more than one round, and the data of two modules may
-/// reach the same total. Bounded by the records those settles met, whose ids they hold anyway.
+/// The records the settles of an install's data step left as stored, by (model id, field name):
+/// their ids, since one settle may meet a record in more than one round, and the data of two
+/// modules may reach the same total. Bounded by the records those settles met, whose ids they hold
+/// anyway.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Kept(BTreeMap<(String, String), BTreeSet<i64>>);
 
@@ -413,12 +418,14 @@ mod tests {
         for nested in [false, true] {
             let batch = six("charges", nested);
             let of = |fields: &[&str]| found(&registry, model, &group(fields), &IDS, &batch);
-            // Into money: a row in another currency than the bill's; one without a currency never mixes.
+            // Into money: a row in another currency than the bill's; one without a currency never
+            // mixes.
             assert_eq!(of(&["total"]), [12, 13], "{nested}");
             // Into a decimal: rows in two currencies, whatever the bill's.
             assert_eq!(of(&["figure"]), [12, 16], "{nested}");
             assert_eq!(of(&["total", "figure"]), [12, 13, 16], "{nested}");
-            // A function's own compute, a field the model lacks and a relation the batch does not hold.
+            // A function's own compute, a field the model lacks and a relation the batch does not
+            // hold.
             assert!(
                 of(&["noted", "gone", "shared_total"]).is_empty(),
                 "{nested}"

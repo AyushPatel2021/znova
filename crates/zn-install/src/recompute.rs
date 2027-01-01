@@ -690,8 +690,8 @@ struct Computed {
 
 /// Loads `page`'s batch and calls the group on it. When the call refuses a total whose rows mix
 /// currencies (`ZN-H871`), the records that mix were found in that same batch ([`mixed::found`]): a
-/// total the tenant had keeps its stored value for them, and the others are loaded and computed once
-/// more, together, in the same transaction (one batch and one call more for a page that mixes,
+/// total the tenant had keeps its stored value for them, and the others are loaded and computed
+/// once more, together, in the same transaction (one batch and one call more for a page that mixes,
 /// however many of its records do); a new total has nothing to keep and is the hold's error, naming
 /// the first of them.
 async fn compute_page(
@@ -767,9 +767,9 @@ fn two_currencies(
 
 /// `e`, the error of a page's compute call, as `ZN-M130` when the call ran past the logic deadline
 /// (`logic.timeout`) or out of its memory limit (`logic.memory`), naming the page's rows; as
-/// `ZN-M160` when a formula's total mixes currencies (`ZN-H871`, [`mixed::refused`]) in a record its
-/// batch does not show ([`compute_page`] finds the others), naming the page's rows: that holds the
-/// tenant, whose own rows need a person, and no other tenant waits for that; any other error
+/// `ZN-M160` when a formula's total mixes currencies (`ZN-H871`, [`mixed::refused`]) in a record
+/// its batch does not show ([`compute_page`] finds the others), naming the page's rows: that holds
+/// the tenant, whose own rows need a person, and no other tenant waits for that; any other error
 /// unchanged. The first two discard the runtime, and both usually mean the batch is too big for the
 /// function, so both halve the page alike.
 fn past_limit(
@@ -1377,11 +1377,11 @@ fn pass_fits(
     })
 }
 
-// ── Totals the tenant had before, whose rows mix currencies (docs/decisions.md 7.20 part 5) | #996 ──
+// ── Older totals whose rows mix currencies (docs/decisions.md 7.20 part 5) | #996 ──
 
-/// The stored computes of `target` whose column the tenant already has, by its record of each module
-/// (`before`): their stable id was there with a column. The stored value alone does not tell: a new
-/// required field starts at its default.
+/// The stored computes of `target` whose column the tenant already has, by its record of each
+/// module (`before`): their stable id was there with a column. The stored value alone does not
+/// tell: a new required field starts at its default.
 #[must_use]
 pub(crate) fn had_before(
     target: &[Manifest],

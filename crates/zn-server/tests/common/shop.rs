@@ -77,15 +77,15 @@
 //!   second order's terms say what the run reads back: the lists after the writes, and the code each read
 //!   of a value it cannot know throws (#980).
 //!
-//! - the computes `sales$order$compute$costs`, the sum of the lines' `cost` to two digits as the build
-//!   writes it for money: its last argument is the currencies the sum compares
-//!   (`packages/sdk/test/money.test.ts` pins that form); `costs_cut` cuts it to the order's currency,
-//!   `costs_figure` writes it into a decimal and `shared_costs` sums the lines of a `ref_many`; for the
-//!   money tests that add those fields (`tests/money.rs`, #996).
-//! - `lineCostIn` (a line's `cost_in`, its order's currency), `lineHalf` (`half`, half of its order's
-//!   `costs`), `lineLoop` (both in one function: a loop with `costs`), and `lineVia` (`via`, the
-//!   order's currency) with `lineViaIn` (`cost_in`, the line's `paid_in` or else `via`), for the same
-//!   tests.
+//! - the computes `sales$order$compute$costs`, the sum of the lines' `cost` to two digits as the
+//!   build writes it for money: its last argument is the currencies the sum compares
+//!   (`packages/sdk/test/money.test.ts` pins that form); `costs_cut` cuts it to the order's
+//!   currency, `costs_figure` writes it into a decimal and `shared_costs` sums the lines of a
+//!   `ref_many`; for the money tests that add those fields (`tests/money.rs`, #996).
+//! - `lineCostIn` (a line's `cost_in`, its order's currency), `lineHalf` (`half`, half of its
+//!   order's `costs`), `lineLoop` (both in one function: a loop with `costs`), and `lineVia`
+//!   (`via`, the order's currency) with `lineViaIn` (`cost_in`, the line's `paid_in` or else
+//!   `via`), for the same tests.
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.

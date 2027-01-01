@@ -1114,8 +1114,9 @@ fn a_window_in_every_declared_filter_is_one_f219_at_its_pointer() {
     }
 }
 
-/// The `depends` the build derives for `formula` stored in the record's `field`: a sum of the lines'
-/// money compares their currency, and into money the record's (docs/decisions.md 7.20 part 5).
+/// The `depends` the build derives for `formula` stored in the record's `field`: a sum of the
+/// lines' money compares their currency, and into money the record's
+/// (docs/decisions.md 7.20 part 5).
 fn derived(formula: &zn_engine::manifest::Formula, field: &Json) -> Vec<String> {
     let mut paths = formula.paths();
     if paths.iter().any(|p| p == "lines.charge") {

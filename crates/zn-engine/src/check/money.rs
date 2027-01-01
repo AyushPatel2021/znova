@@ -6,8 +6,8 @@
 //!   target's own currency counts as one), or money through a `ref` path, at the second money input.
 //!   A child's money in a `sum` counts as the target's currency into money and as its own currency
 //!   field into a decimal (the run-time check holds the rest), so into money too the rows of one
-//!   relation keep one currency field, the one that check compares; money read inside a sum inside a
-//!   sum is refused there, since no check covers a grandchild's currency;
+//!   relation keep one currency field, the one that check compares; money read inside a sum inside
+//!   a sum is refused there, since no check covers a grandchild's currency;
 //! - `ZN-E473`: a `money` field's or argument's currency `ref` does not point at the currency model,
 //!   is not required, or no model declares the currency capability; or a stored money field computed
 //!   by a logic function does not depend on its currency, so a currency switch would keep its old
@@ -488,9 +488,9 @@ fn computed_money(reg: &Registry, findings: &mut Vec<Finding>) {
 // ── What the run-time mix check reads (docs/decisions.md 7.20 part 5) | #996 ──
 
 /// Adds to `paths` what the mix check of `formula`, stored in `field`, compares
-/// ([`crate::money::compared`]): the currency of each relation's rows (`lines.currency`), in the order
-/// the sums are read, then into money the target's own. A path already listed stays where it is. The
-/// SDK's build derives the same list (`currencyReads` in glue.ts).
+/// ([`crate::money::compared`]): the currency of each relation's rows (`lines.currency`), in the
+/// order the sums are read, then into money the target's own. A path already listed stays where it
+/// is. The SDK's build derives the same list (`currencyReads` in glue.ts).
 pub(super) fn mix_paths(
     reg: &Registry,
     model: &Model,

@@ -331,8 +331,8 @@ pub const MAX_CURRENCY_DECIMALS: u16 = 18;
 pub struct Money<'a> {
     /// The path of the target currency's decimals (`currency.decimals`).
     pub decimals: &'a str,
-    /// The target's currency reference (`currency`); without one no sum into money is checked, and a
-    /// decimal target has none: its rows share a currency.
+    /// The target's currency reference (`currency`); without one no sum into money is checked, and
+    /// a decimal target has none: its rows share a currency.
     pub currency: Option<&'a str>,
     /// Each relation's currency reference on its rows (`("lines", "currency")`); a sum over a
     /// relation not listed is not checked.

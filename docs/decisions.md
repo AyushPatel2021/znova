@@ -23637,7 +23637,8 @@ shipped with modules; screens format in the browser, documents and mail on the s
     total as it is: the release may also compute the currencies of its rows, and a hold there would repeat on every
     run, with a computed currency nobody can edit. Only a total of a record the data itself creates holds there.
     For the same reason a pass replaces what the data step kept of its totals, with nothing too: a total it then
-    computed is not reported as kept. The hold drops the progress of the
+    computed is not reported as kept. During an install this holds outside a loop only: each group gets one pass, so a
+    total in a loop may be judged before the pass that computes its rows' currencies (#1001 is about those passes). The hold drops the progress of the
     tenant's recompute steps in its own transaction (`record::clear_recomputes`): an older total over the same rows
     may have ended its pass with the mixed value kept, and the run after the fix must read it again.
 

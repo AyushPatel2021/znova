@@ -658,8 +658,8 @@ fn a_module_language_is_a_tag_other_than_en() {
 
 /// `fixture` with `formula` as the compute of field `name` of model `model`, and its errors as
 /// `(code, pointer)`. `depends` as given, else derived as the build derives them: the formula's
-/// paths, for a sum of the lines' `charge` their currency and into money the record's, and for a cut
-/// to the currency into money its currency's decimals last.
+/// paths, for a sum of the lines' `charge` their currency and into money the record's, and for a
+/// cut to the currency into money its currency's decimals last.
 fn compute_errors(
     mut m: Json,
     model: usize,

@@ -704,7 +704,8 @@ fn a_sum_of_childrens_money_is_checked_for_mixed_currencies() {
     ]));
     assert!(eval_money(&sum("charge"), &nine, &into_decimal).is_ok());
     assert_eq!(eval_money(&sum("charge"), &other, &into_decimal), mixed);
-    // The context of a decimal names no currency of the record (the glue gives none): checked the same.
+    // The context of a decimal names no currency of the record (the glue gives none): checked the
+    // same.
     let no_owner = money(MoneyTarget::Decimal, lines, None);
     assert!(eval_money(&sum("charge"), &nine, &no_owner).is_ok());
     assert_eq!(eval_money(&sum("charge"), &other, &no_owner), mixed);
