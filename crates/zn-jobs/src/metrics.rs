@@ -26,7 +26,7 @@ use zn_obs::{Counter, Family, Finished, Gauge, Histogram, Label, Registry, Regis
 use zn_sql::across::QueueDepth;
 
 use crate::job::FRAMEWORK_KINDS;
-use crate::worker::Outcome;
+use crate::worker::{Admit, Outcome};
 
 /// Kinds labelled by name by default (`ZN_JOBS_METRIC_KINDS`).
 pub const DEFAULT_METRIC_KINDS: u32 = 32;
@@ -61,6 +61,9 @@ const FAILURES: &[&str] = &[
     "record",
     "visit_failed",
 ];
+
+/// Why a firing was put off ([`Metrics::deferred`]).
+const DEFERRALS: &[&str] = &["stale", "released"];
 
 /// Bounds of a job's run time, in seconds (a lease is five minutes by default).
 const RUN_SECONDS: &[f64] = &[
@@ -183,6 +186,13 @@ const PARKED_TENANTS: Family = Family {
     help: "Tenants holding parked jobs, as of the last full pass (ZN_JOBS_UNPARK_PASS_S), suspended \
            ones and those still to unpark alike.",
 };
+const DEFERRED: Family = Family {
+    name: "zn_jobs_firings_deferred_total",
+    help: "Schedule firings put off for half a minute to a minute instead of missed (#994), by why: \
+           stale (this worker's view of the suspended or the held tenants could not be read) or \
+           released (the view still held a tenant whose hold had ended). A growing stale says the \
+           view's reads fail.",
+};
 const BULK_PAGES: Family = Family {
     name: "zn_job_bulk_pages_total",
     help: "Pages a bulk job committed (each in its own transaction inside one lease), by kind.",
@@ -217,6 +227,10 @@ const READ: Label = Label {
 const FAILURE: Label = Label {
     name: "failure",
     values: FAILURES,
+};
+const REASON: Label = Label {
+    name: "reason",
+    values: DEFERRALS,
 };
 
 /// The labels of `values`, made the first time this process sees that list.
@@ -308,6 +322,7 @@ pub(crate) struct Metrics {
     parked: Option<Counter>,
     unparked: Option<Counter>,
     parked_tenants: Option<Gauge>,
+    deferred: Option<Counter>,
     bulk_pages: Option<Counter>,
     bulk_yields: Option<Counter>,
 }
@@ -367,6 +382,7 @@ impl Metrics {
             parked: kept(registry.counter(PARKED, &[])),
             unparked: kept(registry.counter(UNPARKED, &[])),
             parked_tenants: kept(registry.gauge(PARKED_TENANTS, &[])),
+            deferred: kept(registry.counter(DEFERRED, &[REASON])),
             bulk_pages: kept(registry.counter(BULK_PAGES, &l.kind)),
             bulk_yields: kept(registry.counter(BULK_YIELDS, &l.kind)),
             registry,
@@ -537,6 +553,18 @@ impl Metrics {
         }
     }
 
+    // ── firings put off (#994) ──
+
+    /// A tick under `admit` put `n` firings off: on a stale view ([`Admit::Unknown`]), else on one
+    /// that still held a released tenant.
+    pub(crate) fn deferred(&self, admit: Admit, n: u32) {
+        if n > 0
+            && let Some(c) = &self.deferred
+        {
+            c.add(&[usize::from(admit != Admit::Unknown)], u64::from(n));
+        }
+    }
+
     // ── bulk jobs (#833 step 5a) ──
 
     /// A bulk job of label `kind` committed a page.
@@ -689,6 +717,9 @@ mod tests {
         m.unparked(0);
         m.unparked(4);
         m.parked_tenants(2);
+        m.deferred(Admit::Unknown, 3);
+        m.deferred(Admit::Held, 0);
+        m.deferred(Admit::Held, 1);
         m.leased(m.kind("unknown:kind"), Duration::from_secs(4), true);
         let text = rendered(&m);
         for line in [
@@ -717,6 +748,8 @@ mod tests {
             "zn_jobs_parked_total 5\n",
             "zn_jobs_unparked_total 4\n",
             "zn_jobs_parked_tenants 2\n",
+            "zn_jobs_firings_deferred_total{reason=\"stale\"} 3\n",
+            "zn_jobs_firings_deferred_total{reason=\"released\"} 1\n",
             "zn_job_retries_total{kind=\"other\"} 1\n",
             "zn_job_queue_wait_seconds_bucket{kind=\"other\",le=\"5\"} 1\n",
             "zn_job_queue_wait_seconds_bucket{kind=\"other\",le=\"2.5\"} 0\n",

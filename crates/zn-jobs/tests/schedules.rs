@@ -8,7 +8,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Act, Recorder, T1, T2, database, nothing, quick, row};
+use common::{Act, Recorder, T1, T2, database, nothing, quick, row, sample};
 use zn_engine::cron::Cron;
 use zn_jobs::{
     Admit, Due, DuePage, DueTenant, Handlers, NewJob, Outcome, RunAs, Schedule, Tenants, Worker,
@@ -518,5 +518,160 @@ async fn a_held_schedule_row_fails_the_tick_fast_and_the_next_tenant_goes_on() -
         moved.next_at >= now + retry - 15,
         "T1's free row moved TICK_RETRY ahead: {moved:?} at {now}"
     );
+    Ok(())
+}
+
+// ── a refusal on an old view puts the firing off | #994 ──
+
+/// `sales:nightly` once a month, so its next regular firing is never within the minute a put-off
+/// firing waits.
+fn monthly() -> Schedule {
+    every("0 3 1 * *")
+}
+
+/// Seconds from the database's now to the state's next firing, and its mark, after one pass under
+/// `admit` over the overdue schedule.
+async fn after_refusal(
+    t: &zn_testkit::TestDb,
+    owner: &Admin,
+    worker: &Worker,
+    admit: Admit,
+) -> common::Result<(i64, bool)> {
+    overdue(owner, T1, 1).await?;
+    let (pass, sent) = zn_testkit::measure(worker.pass_admitted(T1, admit)).await;
+    let pass = pass?;
+    assert_eq!(pass.tick_error, None);
+    assert_eq!(pass.ticked.skipped, ["sales:nightly"], "{admit:?}");
+    assert!(pass.ticked.enqueued.is_empty(), "{admit:?}");
+    // The same under every refusal, since the hold is read with the states. The tick is 6 in 2: BEGIN
+    // and the tenant with the lock wait, the tick lock and the states, then the new state and COMMIT
+    // (a due tick that fires sends one more, the firings: `budget.rs`, 7 in 2). The lease that follows
+    // is the 4 in 2 of an idle visit: BEGIN, the tenant and the lease, then COMMIT.
+    zn_testkit::Budget {
+        statements: 10,
+        round_trips: 4,
+    }
+    .check(&format!("a refused firing under {admit:?}"), sent)?;
+    let tx = t.db().begin(T1).await?;
+    let now = queue::try_tick(&tx).await?.ok_or("the tick lock is free")?;
+    let states = queue::schedules(&tx).await?;
+    tx.rollback().await?;
+    let st = states.first().ok_or("no state")?;
+    Ok((st.next_at - now, st.missed))
+}
+
+/// Under `Unknown`, and under `Held` once the hold is gone, a refused firing waits 30 to 60 s with its
+/// mark as it was; a hold that is there, and a plain refusal, miss it until the next regular firing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_on_an_old_view_puts_the_firing_off() -> common::Result {
+    let t = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    // The install executor's table, as far as the tick reads it.
+    owner
+        .script("CREATE TABLE zn_tenant_hold (tenant_id bigint PRIMARY KEY)")
+        .await?;
+    let recorder = Recorder::new(Act::Succeed);
+    let handlers = Handlers::new().with("sales:nightly", recorder.clone());
+    let worker = Worker::new(t.db().clone(), handlers, vec![monthly()], quick())?;
+    worker.pass_admitted(T1, Admit::All).await?;
+    let retry = i64::try_from(zn_jobs::VIEW_RETRY.as_secs())?;
+    let soon = |s: i64| (retry - 2..=2 * retry).contains(&s);
+    let far = |s: i64| s > 2 * retry;
+
+    let (wait, missed) = after_refusal(&t, &owner, &worker, Admit::Unknown).await?;
+    assert!(soon(wait) && !missed, "stale: {wait} {missed}");
+    // Another tenant's hold is not this one's.
+    owner
+        .script("INSERT INTO zn_tenant_hold VALUES (2)")
+        .await?;
+    let (wait, missed) = after_refusal(&t, &owner, &worker, Admit::Held).await?;
+    assert!(soon(wait) && !missed, "released: {wait} {missed}");
+    owner
+        .script("INSERT INTO zn_tenant_hold VALUES (1)")
+        .await?;
+    let (wait, missed) = after_refusal(&t, &owner, &worker, Admit::Held).await?;
+    assert!(far(wait) && missed, "held: {wait} {missed}");
+    // Put off with the mark set: it stays set, so a wake still finds it.
+    let (wait, missed) = after_refusal(&t, &owner, &worker, Admit::Unknown).await?;
+    assert!(soon(wait) && missed, "stale after a miss: {wait} {missed}");
+    let (wait, missed) = after_refusal(&t, &owner, &worker, Admit::FrameworkOnly).await?;
+    assert!(far(wait) && missed, "refused: {wait} {missed}");
+    let deferred = |reason: &str| {
+        sample(
+            &worker,
+            &format!("zn_jobs_firings_deferred_total{{reason=\"{reason}\"}}"),
+        )
+    };
+    assert!((deferred("stale") - 2.0).abs() < 0.5);
+    assert!((deferred("released") - 1.0).abs() < 0.5);
+
+    // Admitted: the one run, and the mark cleared.
+    overdue(&owner, T1, 1).await?;
+    let pass = worker.pass_admitted(T1, Admit::All).await?;
+    assert_eq!(pass.outcomes.len(), 1, "{pass:?}");
+    assert_eq!(recorder.started().len(), 1);
+    assert!(state(t.db(), T1).await?.iter().all(|s| !s.missed));
+    Ok(())
+}
+
+// ── a firing missed under an old cron is not made up | #994 ──
+
+/// The one state of `T1`.
+async fn only_state(db: &zn_sql::Db) -> common::Result<queue::ScheduleState> {
+    Ok(state(db, T1).await?.pop().ok_or("no state")?)
+}
+
+/// The state of `T1` marked missed under a cron that says 03:00, its next firing far away.
+async fn missed_at_three(db: &zn_sql::Db) -> common::Result {
+    let tx = db.begin(T1).await?;
+    let now = queue::try_tick(&tx).await?.ok_or("the tick lock is free")?;
+    let marked = queue::ScheduleState {
+        name: "sales:nightly".into(),
+        cron: "0 3 * * *".into(),
+        next_at: now + 1_000_000,
+        missed: true,
+    };
+    queue::set_schedules(&tx, &[marked]).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// How many schedules a release or an unpark page would make due now.
+async fn wakes(db: &zn_sql::Db) -> common::Result<u64> {
+    let tx = db.begin(T1).await?;
+    let woken = queue::wake_missed(&tx).await?;
+    tx.rollback().await?;
+    Ok(woken)
+}
+
+/// Both places that find a changed cron clear the mark, so no later wake fires at once for a time of
+/// the old cron. A cron that did not change keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_cron_forgets_the_firing_missed_under_the_old_one() -> common::Result {
+    let t = database().await?;
+    let installed = async |cron: &str| -> common::Result<u64> {
+        let tx = t.db().begin(T1).await?;
+        let listed = [("sales:nightly".to_owned(), cron.to_owned())];
+        let pending = queue::schedule_state(&tx, &listed).await?;
+        tx.commit().await?;
+        Ok(pending)
+    };
+    // The tick of a worker that already has the new cron, before the install step or without it.
+    missed_at_three(t.db()).await?;
+    tick(t.db(), T1, &[every("0 3 * * *")]).await?;
+    assert_eq!(wakes(t.db()).await?, 1, "the same cron keeps the mark");
+    let changed = tick(t.db(), T1, &[every("0 4 * * *")]).await?;
+    assert_eq!(changed.enqueued, Vec::<i64>::new());
+    let st = only_state(t.db()).await?;
+    assert_eq!((st.cron.as_str(), st.missed), ("0 4 * * *", false));
+    assert_eq!(wakes(t.db()).await?, 0, "the tick forgot it");
+
+    // The install step.
+    missed_at_three(t.db()).await?;
+    assert_eq!(installed("0 3 * * *").await?, 0);
+    assert_eq!(wakes(t.db()).await?, 1, "the same cron keeps the mark");
+    assert_eq!(installed("0 4 * * *").await?, 1);
+    let st = only_state(t.db()).await?;
+    assert_eq!((st.cron.as_str(), st.missed), ("", false), "pending");
     Ok(())
 }
