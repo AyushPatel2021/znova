@@ -816,13 +816,21 @@ fn write_refusal(out: &mut dyn Write, refused: Option<&str>) -> Result<(), CliEr
 }
 
 /// Why nothing is planned or applied for a target that serves as it is, one line, and for the
-/// release before the way to a real downgrade.
+/// release before the way to a real downgrade; on a newer database it names the `unknown` ids.
 fn write_as_is(out: &mut dyn Write, as_is: AsIs, unknown: &[String]) -> Result<(), CliError> {
+    let newer = if unknown.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " (a newer zn migrated this database; this zn does not know {})",
+            zn_install::newer::named(unknown)
+        )
+    };
     match as_is {
         AsIs::OneBehind => writeln!(
             out,
-            "schema: these modules are the release before the installed one: nothing planned or \
-             applied, they serve against the newer schema. To downgrade for good, run zn migrate \
+            "schema: these modules are the release before the installed one{newer}: nothing planned \
+             or applied, they serve against the newer schema. To downgrade for good, run zn migrate \
              --contract with the installed release and its zn, then zn migrate --downgrade with \
              these"
         )?,
@@ -1056,6 +1064,15 @@ mod tests {
         );
         assert!(before.contains("then zn migrate --downgrade"), "{before}");
         assert!(!before.contains("schema plan"), "{before}");
+        assert!(!before.contains("does not know"), "{before}");
+        let newer = shown(&unknown, &serves(AsIs::OneBehind))?;
+        assert!(
+            newer.contains(
+                "the release before the installed one (a newer zn migrated this database; this zn \
+                 does not know later-0001-x): nothing planned"
+            ),
+            "{newer}"
+        );
         let beside = shown(&[], &serves(AsIs::Settled))?;
         assert!(
             beside.contains("a newer release stopped part way"),
