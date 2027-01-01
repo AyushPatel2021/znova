@@ -209,7 +209,11 @@ fn select_in(q: &Select, scoped: bool, lock: Lock) -> Result<Statement, RenderEr
     if q.columns.is_empty() {
         return Err(RenderError::Empty("select columns"));
     }
-    let mut w = Writer::new(q.tenant.0);
+    let mut w = if lock == Lock::None {
+        Writer::for_read(q.tenant.0)
+    } else {
+        Writer::new(q.tenant.0)
+    };
     w.enter(&q.from.alias)?;
     if scoped {
         open_scope(&mut w);
@@ -260,7 +264,7 @@ fn aggregate_in(q: &Aggregate, scoped: bool) -> Result<Statement, RenderError> {
     if q.group_by.is_empty() && q.measures.is_empty() {
         return Err(RenderError::Empty("aggregate groups and measures"));
     }
-    let mut w = Writer::new(q.tenant.0);
+    let mut w = Writer::for_read(q.tenant.0);
     w.enter(&q.from.alias)?;
     if scoped {
         open_scope(&mut w);

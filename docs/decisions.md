@@ -1130,7 +1130,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
     write, as Postgres does by itself (a visit that finds nothing uses none); the jobs they add check their
     records when they run, in a transaction that takes its id first. The read-only snapshot of the audit
     verification opens without one (`render::begin_read`).
-  - *Where the checks ride* (`zn_sql::cascade::free_row`, `free_targets`, each a `NOT EXISTS` on the work key):
+  - *Where the checks ride* (`zn_sql::cascade::free_row`, `free_targets`, each a negated `EXISTS` on the work key,
+    section 4 "Filters" *A negated `EXISTS`*):
     creates and updates in the scope check every write already ends with (`Writer::check_scopes`, so actions and
     schedules too, and import pages through the same writer once 3.1 builds them): the written row, every
     reference the write newly points at (set by a create;
@@ -6485,7 +6486,8 @@ measured unless marked as a guess.
   `ZN-F203` / `ZN-F204` for an operator the field never takes: `o.owner.gt(me.companies)` is `ZN-F203`,
   `o.name.contains(me.companies)` `ZN-F204`).
   Compiled semantics (`zn-engine::compile`): `!=`, `not_in` and `not` are two-valued, so a row
-  without a value matches them (`not` renders `(...) IS NOT TRUE`; `not_in` always adds `OR IS NULL`,
+  without a value matches them (`not` renders `(...) IS NOT TRUE`, and `NOT EXISTS` directly around an
+  `EXISTS` of a read: *A negated `EXISTS`*, below; `not_in` always adds `OR IS NULL`,
   also on required columns, which may hold nulls while a release makes them required); `in []` is false
   and `not_in []` true; a dotted path through `ref`, `ref_many` or `children` is an `EXISTS` (at most
   four hops); on `ref_many` and `children`, `=`/`in` mean "contains", `!=`/`not_in` "does not contain",
@@ -6526,6 +6528,24 @@ measured unless marked as a guess.
   Reason: `not` and the SDK's text already said this, and one path that disagrees with `not` cannot be
   reasoned about. Not chosen: `customer IS NULL OR EXISTS(...)`, which needs one more arm per hop and one
   for a target the caller cannot read, where one `NOT EXISTS` holds them all.
+  *A negated `EXISTS`* (2027-01-01, #989). A `Not` directly around an `Exists` renders `NOT EXISTS (...)` in
+  every statement that neither locks nor writes a row, and keeps `(EXISTS (...)) IS NOT TRUE` in every one
+  that does (`UPDATE`, `DELETE`, `SELECT ... FOR UPDATE` in any form). The renderer decides it once per
+  statement (`Writer::for_read` in `zn-sql`'s `render/writer.rs`, `not_exists` in `render/cond.rs`), for every
+  condition alike: a filter, a rule, a delete job's check.
+  Reason for the read form: an `EXISTS` is never null, so the two mean the same there, and only `NOT EXISTS`
+  becomes an anti join. The other form is a hashed subplan that reads every matching target before the first
+  row. Measured once as `zn_app` with row-level security (50,000 rows, 20,000 targets, half of them matching): a page
+  of 50 took 14.6 ms and takes 0.3 ms, the whole list 278 ms and now 51 ms. Gate: `zn-sql/tests/plans.rs`.
+  Reason for keeping the other form in writes: a statement that waited for another writer judges the row's new
+  version again. Postgres runs a subplan again for that version, but an anti join keeps the "no match" it found
+  for the old one. Measured: another transaction moves an order to a blocked customer while an update under the
+  rule `customer.state != "blocked"` waits for it. With `NOT EXISTS` the update, the delete and the locking read
+  all went through; with `IS NOT TRUE` each finds no row. Gate: `zn-sql/tests/writes.rs`. A new statement
+  starts from `Writer::new`, the safe form, and opts into the other.
+  Cost: the scope check at the end of every write holds one negated `EXISTS` for the written row and one per
+  table it newly points at (2.2 "Where the checks ride"). Postgres plans up to four as fast as before; eight take
+  0.7 to 1.6 ms more to plan, sixteen about 1.2 ms more.
   *The id of a related record* (2027-01-01, #989): a condition on a related record's id means what the SDK
   says: `tags.id != 5` and `o.tags.any((t) => t.id.isNot(5))` ask for some tag other than 5, compared inside
   the `EXISTS` like any other field of a related record. `tags.id = null` holds on no row (an id is never

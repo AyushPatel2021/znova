@@ -88,7 +88,8 @@ fn op(o: CmpOp) -> &'static str {
 
 /// Renders a folded condition. `Not` and a negated `Like` use `(x) IS NOT TRUE`, so a NULL column
 /// counts as "not matching" and its negation matches, as two-valued logic requires. A negated `In` is
-/// plain SQL `NOT IN` (see the `In` arm).
+/// plain SQL `NOT IN` (see the `In` arm), and a `Not` directly around an `Exists` is `NOT EXISTS` in a
+/// read ([`not_exists`]).
 pub(crate) fn cond(w: &mut Writer, c: &Cond) -> Result<(), RenderError> {
     match c {
         Cond::True => w.push("TRUE"),
@@ -148,7 +149,10 @@ pub(crate) fn cond(w: &mut Writer, c: &Cond) -> Result<(), RenderError> {
         })?,
         Cond::And(cs) => list(w, cs, " AND ")?,
         Cond::Or(cs) => list(w, cs, " OR ")?,
-        Cond::Not(inner) => negation(w, true, |w| cond(w, inner))?,
+        Cond::Not(inner) => match &**inner {
+            Cond::Exists(e) if w.is_read_only() => not_exists(w, e)?,
+            inner => negation(w, true, |w| cond(w, inner))?,
+        },
         Cond::Exists(e) => exists(w, e)?,
         Cond::Row { terms, op: o } => row(w, terms, *o)?,
         Cond::RowIn { cols, rows } => row_in(w, cols, rows)?,
@@ -291,4 +295,18 @@ fn row_in(w: &mut Writer, cols: &[Col], rows: &[Vec<Value>]) -> Result<(), Rende
     }
     w.push("))");
     Ok(())
+}
+
+/// `NOT EXISTS (...)`, only in a statement that neither locks nor writes a row ([`Writer::for_read`]).
+/// An `EXISTS` is never null, so there it means what `(EXISTS (...)) IS NOT TRUE` does, and Postgres
+/// turns it into an anti join: a page probes the target of each row it reads, where the other form is a
+/// hashed subplan that reads every matching target before the first row.
+///
+/// An `UPDATE`, `DELETE` or `SELECT ... FOR UPDATE` that waited for another writer judges the row's new
+/// version again. It runs a subplan again for that version, but an anti join keeps the "no match" it
+/// found for the old one, so a row the other writer moved out of the condition would be written. Those
+/// statements keep `IS NOT TRUE` (docs/decisions.md section 4 "Filters").
+fn not_exists(w: &mut Writer, e: &Exists) -> Result<(), RenderError> {
+    w.push("NOT ");
+    exists(w, e)
 }

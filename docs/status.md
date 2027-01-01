@@ -273,7 +273,8 @@ compute groups by the plan's rank, so each reads final values and is written onc
 Conditions mean the same everywhere (#989, #990, #991; decisions 4 "Filters"): through references `!=`, `not_in` and
 `= null` answer as `not` of their opposite, so an empty reference matches; a related record's `id` is compared as written;
 ids and ints also take their decimal text; `spec/vectors/conditions.json` holds the meaning, run against Postgres
-(`crates/zn-server/tests/conditions.rs`).
+(`crates/zn-server/tests/conditions.rs`). A negated `EXISTS` is an anti join in reads and stays a subplan in statements
+that lock or write, which judge a changed row again.
 
 ## Tooling, private research, release checklist
 
