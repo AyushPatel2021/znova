@@ -9011,7 +9011,7 @@ by part 10. Nothing here is built.
   check 3, and the rule needs no gate of its own. It holds for `views` now, for part 12's `options`, and later for
   `template` and a screen's `views`. `spec/examples`, which the gate does not install, follow the same order, since
   their writer comes after the reader.
-- **Keys read ahead of their build** (#1059 lookups, #1063 logic across modules). One reader for both designs: each
+- **Keys read ahead of their build** (#1059 lookups, #1063 logic across modules, #326 large runs). One reader for all: each
   key below is read by its name alone, its value kept as JSON and written back unchanged (`null` too), so the
   shape of a value may still change without a second reader. A name added later needs its own reader first.
 
@@ -9020,8 +9020,8 @@ by part 10. Nothing here is built.
   | model | `points`, `guards` |
   | extension | `constraints`, `overrides`, `fills`, `guards`, `steps` |
   | compute | `points` |
-  | action | `points`, `runs`, `batch`, `finds`, `then`, `changes` |
-  | schedule | `runs`, `finds`, `then`, `changes` |
+  | action | `points`, `runs`, `batch`, `finds`, `then`, `changes`, `splits` |
+  | schedule | `runs`, `finds`, `then`, `changes`, `splits` |
   | logic check | `finds` |
 
   `zn check` and the registry load refuse every one in a module on the module path (`ZN-E625`,

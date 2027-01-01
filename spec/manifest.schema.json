@@ -437,7 +437,8 @@
         "batch": { "description": "Not built yet, zn check refuses it (ZN-E625): how the action takes records another action gives it." },
         "finds": { "description": "Not built yet, zn check refuses it (ZN-E625): the lookups the function reads." },
         "then": { "description": "Not built yet, zn check refuses it (ZN-E625): the steps after this one." },
-        "changes": { "description": "Not built yet, zn check refuses it (ZN-E625): the other models the function writes." }
+        "changes": { "description": "Not built yet, zn check refuses it (ZN-E625): the other models the function writes." },
+        "splits": { "description": "Not built yet, zn check refuses it (ZN-E625): how a large run is split into parts." }
       }
     },
     "target": {
@@ -584,7 +585,8 @@
         "runs": { "description": "Not built yet, zn check refuses it (ZN-E625): the actions the function runs." },
         "finds": { "description": "Not built yet, zn check refuses it (ZN-E625): the lookups the function reads." },
         "then": { "description": "Not built yet, zn check refuses it (ZN-E625): the steps after this one." },
-        "changes": { "description": "Not built yet, zn check refuses it (ZN-E625): the other models the function writes." }
+        "changes": { "description": "Not built yet, zn check refuses it (ZN-E625): the other models the function writes." },
+        "splits": { "description": "Not built yet, zn check refuses it (ZN-E625): how a large run is split into parts." }
       }
     },
     "timeline": {

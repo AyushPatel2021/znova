@@ -262,7 +262,8 @@ mod tests {
         let action = json!({
             "name": "confirm", "label": "Confirm", "help": "Confirms orders", "function": "run",
             "ai": "confirm", "records": "many", "points": value, "runs": value, "batch": {"of": [true]},
-            "finds": value, "then": value, "changes": {"shop:line": {"set": ["price"]}}
+            "finds": value, "then": value, "changes": {"shop:line": {"set": ["price"]}},
+            "splits": value
         });
         let compute = json!({"function": "sum", "depends": ["price"], "points": value});
         let newer = json!({
@@ -285,7 +286,8 @@ mod tests {
             }],
             "schedules": [{"name": "nightly", "label": "Nightly", "help": "Every night",
                            "cron": "0 2 * * *", "function": "run", "run_as": "shop:clerk",
-                           "runs": value, "finds": value, "then": value, "changes": {"shop:line": {}}}]
+                           "runs": value, "finds": value, "then": value, "changes": {"shop:line": {}},
+                           "splits": value}]
         });
         let state = json!({
             "target": [newer], "installed": [newer], "retired_models": [], "retired_fields": [],

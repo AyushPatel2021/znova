@@ -27,10 +27,15 @@ const KEYS: &[(&str, &[&str])] = &[
     ),
     ("/extensions/0/fields/2/compute", &["points"]),
     ("/extensions/0/actions/0", ACTION),
-    ("/schedules/0", &["runs", "finds", "then", "changes"]),
+    (
+        "/schedules/0",
+        &["runs", "finds", "then", "changes", "splits"],
+    ),
 ];
 
-const ACTION: &[&str] = &["points", "runs", "batch", "finds", "then", "changes"];
+const ACTION: &[&str] = &[
+    "points", "runs", "batch", "finds", "then", "changes", "splits",
+];
 
 /// The fixture modules, `sales` with a schedule, and a computed field and an action on its extension.
 fn modules() -> Vec<Json> {

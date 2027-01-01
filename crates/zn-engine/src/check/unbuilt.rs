@@ -8,62 +8,64 @@ use std::fmt;
 
 use super::{Finding, code};
 use crate::manifest::{
-    Action, Compute, Constraint, Field, Manifest, Model, ModelExtension, Schedule,
+    Action, Compute, Constraint, Field, Manifest, Model, ModelExtension, Schedule, Unbuilt,
 };
 
-/// The keys of one object, each with whether the manifest holds it.
-type Keys<const N: usize> = [(&'static str, bool); N];
+/// A key and its value: a key of an object is one entry of the object's list below.
+type Key<'a> = (&'static str, &'a Unbuilt);
 
-const fn model(m: &Model) -> Keys<2> {
-    [
-        ("points", m.points.is_some()),
-        ("guards", m.guards.is_some()),
-    ]
+fn model(m: &Model) -> impl Iterator<Item = Key<'_>> {
+    [("points", &m.points), ("guards", &m.guards)].into_iter()
 }
 
-const fn extension(e: &ModelExtension) -> Keys<5> {
+fn extension(e: &ModelExtension) -> impl Iterator<Item = Key<'_>> {
     [
-        ("constraints", e.constraints.is_some()),
-        ("overrides", e.overrides.is_some()),
-        ("fills", e.fills.is_some()),
-        ("guards", e.guards.is_some()),
-        ("steps", e.steps.is_some()),
+        ("constraints", &e.constraints),
+        ("overrides", &e.overrides),
+        ("fills", &e.fills),
+        ("guards", &e.guards),
+        ("steps", &e.steps),
     ]
+    .into_iter()
 }
 
-const fn compute(c: &Compute) -> Keys<1> {
-    [("points", c.points.is_some())]
+fn compute(c: &Compute) -> impl Iterator<Item = Key<'_>> {
+    [("points", &c.points)].into_iter()
 }
 
-const fn action(a: &Action) -> Keys<6> {
+fn action(a: &Action) -> impl Iterator<Item = Key<'_>> {
     [
-        ("points", a.points.is_some()),
-        ("runs", a.runs.is_some()),
-        ("batch", a.batch.is_some()),
-        ("finds", a.finds.is_some()),
-        ("then", a.then.is_some()),
-        ("changes", a.changes.is_some()),
+        ("points", &a.points),
+        ("runs", &a.runs),
+        ("batch", &a.batch),
+        ("finds", &a.finds),
+        ("then", &a.then),
+        ("changes", &a.changes),
+        ("splits", &a.splits),
     ]
+    .into_iter()
 }
 
-const fn schedule(s: &Schedule) -> Keys<4> {
+fn schedule(s: &Schedule) -> impl Iterator<Item = Key<'_>> {
     [
-        ("runs", s.runs.is_some()),
-        ("finds", s.finds.is_some()),
-        ("then", s.then.is_some()),
-        ("changes", s.changes.is_some()),
+        ("runs", &s.runs),
+        ("finds", &s.finds),
+        ("then", &s.then),
+        ("changes", &s.changes),
+        ("splits", &s.splits),
     ]
+    .into_iter()
 }
 
 /// Whether the extension itself holds such a key: it is then not empty (`ZN-E153`).
 pub(super) fn on_extension(e: &ModelExtension) -> bool {
-    extension(e).iter().any(|(_, held)| *held)
+    extension(e).any(|(_, value)| !value.is_absent())
 }
 
 /// One finding per key, at the key. Pointers are built only for a finding, so a load of modules without
 /// such a key allocates nothing here.
 pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
-    let mut c = Unbuilt {
+    let mut c = Refusals {
         module: &m.module.name,
         findings,
     };
@@ -73,7 +75,7 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
         for (k, constraint) in entry.constraints.iter().enumerate() {
             if let Constraint::Logic { finds, .. } = constraint {
                 c.refuse(
-                    [("finds", finds.is_some())],
+                    [("finds", finds)].into_iter(),
                     format_args!("/models/{i}/constraints/{k}"),
                 );
             }
@@ -90,12 +92,12 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
     }
 }
 
-struct Unbuilt<'a> {
+struct Refusals<'a> {
     module: &'a str,
     findings: &'a mut Vec<Finding>,
 }
 
-impl Unbuilt<'_> {
+impl Refusals<'_> {
     fn fields(&mut self, fields: &[Field], at: fmt::Arguments<'_>) {
         for (j, field) in fields.iter().enumerate() {
             if let Some(entry) = &field.compute {
@@ -111,9 +113,9 @@ impl Unbuilt<'_> {
     }
 
     /// Refuses each key the object at `at` holds.
-    fn refuse<const N: usize>(&mut self, keys: Keys<N>, at: fmt::Arguments<'_>) {
-        for (key, held) in keys {
-            if held {
+    fn refuse<'k>(&mut self, keys: impl Iterator<Item = Key<'k>>, at: fmt::Arguments<'_>) {
+        for (key, value) in keys {
+            if !value.is_absent() {
                 self.findings.push(
                     Finding::error(
                         code::UNBUILT_KEY,

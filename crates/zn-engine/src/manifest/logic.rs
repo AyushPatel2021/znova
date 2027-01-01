@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::FieldKind;
+use super::{FieldKind, Unbuilt};
 use crate::filter::Filter;
 
 /// Where the build writes the bundle, relative to the module folder; the only value `logic.file` takes.
@@ -84,47 +84,26 @@ pub struct Action {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<Vec<String>>,
     /// Not built yet (`ZN-E625`): the points the function reads.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "super::present"
-    )]
-    pub points: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub points: Unbuilt,
     /// Not built yet (`ZN-E625`): the actions the function runs.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "super::present"
-    )]
-    pub runs: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub runs: Unbuilt,
     /// Not built yet (`ZN-E625`): how the action takes records another action gives it.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "super::present"
-    )]
-    pub batch: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub batch: Unbuilt,
     /// Not built yet (`ZN-E625`): the lookups the function reads.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "super::present"
-    )]
-    pub finds: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub finds: Unbuilt,
     /// Not built yet (`ZN-E625`): the steps after this one.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "super::present"
-    )]
-    pub then: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub then: Unbuilt,
     /// Not built yet (`ZN-E625`): the other models the function writes.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "super::present"
-    )]
-    pub changes: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub changes: Unbuilt,
+    /// Not built yet (`ZN-E625`): how a large run is split into parts.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub splits: Unbuilt,
 }
 
 /// Most arguments one action may declare (`ZN-E194`, CLAUDE.md rule 18): as many as the paths of its
@@ -251,33 +230,20 @@ pub struct Schedule {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reads: Vec<String>,
     /// Not built yet (`ZN-E625`): the actions the function runs.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "super::present"
-    )]
-    pub runs: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub runs: Unbuilt,
     /// Not built yet (`ZN-E625`): the lookups the function reads.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "super::present"
-    )]
-    pub finds: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub finds: Unbuilt,
     /// Not built yet (`ZN-E625`): the steps after this one.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "super::present"
-    )]
-    pub then: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub then: Unbuilt,
     /// Not built yet (`ZN-E625`): the other models the function writes.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "super::present"
-    )]
-    pub changes: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub changes: Unbuilt,
+    /// Not built yet (`ZN-E625`): how a large run is split into parts.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub splits: Unbuilt,
 }
 
 #[cfg(test)]

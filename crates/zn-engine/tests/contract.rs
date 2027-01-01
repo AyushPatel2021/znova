@@ -820,7 +820,9 @@ fn the_schema_lists_the_rust_model_and_logic_keys() {
                 .find(|b| b["properties"]["kind"]["const"] == "logic")
         })
         .unwrap_or_else(|| panic!("the schema has a logic branch"));
-    let step: &[&str] = &["points", "runs", "batch", "finds", "then", "changes"];
+    let step: &[&str] = &[
+        "points", "runs", "batch", "finds", "then", "changes", "splits",
+    ];
     let cases: [(&str, &Value, Vec<String>, &[&str]); 6] = [
         (
             "model",
@@ -845,7 +847,7 @@ fn the_schema_lists_the_rust_model_and_logic_keys() {
             "schedule",
             &defs["schedule"],
             rust_keys::<Schedule>(None),
-            &["runs", "finds", "then", "changes"],
+            &["runs", "finds", "then", "changes", "splits"],
         ),
         (
             "logic constraint",
