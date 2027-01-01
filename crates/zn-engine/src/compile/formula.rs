@@ -519,7 +519,7 @@ impl<'a> Compiler<'a> {
 
 /// The currency field (on `model`) of the money a sum's term `of` reads on its own row, if any:
 /// `zn check` admits money of one currency only there (`ZN-E472`), so the first one met is it.
-fn money_read<'m>(model: &'m Model, of: &Formula) -> Option<&'m str> {
+pub(crate) fn money_read<'m>(model: &'m Model, of: &Formula) -> Option<&'m str> {
     match of {
         Formula::Value(_) | Formula::Sum(_) => None,
         Formula::Field(n) if n.field.contains('.') => None,

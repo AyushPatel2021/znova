@@ -4144,7 +4144,8 @@ only wake a worker sooner.
       groups with nothing between them. A settle runs what is due of the lowest rank, notes at once what that
       made due, and takes the lowest rank again. So a group runs after everything that can still change what it
       reads, whatever was due from the start and however long the chain, and outside a loop it runs once. A loop
-      runs its groups together until none of them is due, and what reads the loop runs after it. Every settle
+      runs its groups together until none of them is due, and what reads the loop runs after it; a total in it
+      whose rows mix currencies waits for the others (7.20 part 5 "Mixing, at run time"). Every settle
       uses it: the end of a set, before a delete, a schedule and a module's shipped data.
       Before, a settle ran all due groups at once in (model, group) order, round by round. A compute due from
       the start then ran on a value about to change: it could fail there and refuse a set that ends right, it
@@ -7589,7 +7590,8 @@ measured unless marked as a guess.
     **Built, not wired (2026-12-29, #938).** No production code runs this SQL path, nor the delta recompute below:
     nothing outside tests reads `Plan::formulas`, every write sends `computed` empty, and `Recompute` and `Adjust`
     run only in tests and benches. Until it is wired, the bundle computes formulas and sums in the settle: each
-    child write recomputes the whole sum, and a mixed sum answers `422 ZN-H423` (`ZN-H871` in its message).
+    child write recomputes the whole sum, and a mixed sum answers `422 ZN-H423` (`ZN-H871` in its message; in a
+    built module since #996, 7.20 part 5 "Mixing, at run time").
   - Formula rounding modes and the shared vectors (2026-12-06, C1b part 1): `mul` with a `scale`, `div` and `round` take an optional `mode` (the six names of
     `@znova/sdk/decimal` `Rounding`), written into the manifest only when it is not `half_up`, so every
     manifest without one keeps its bytes and each formula has one form; the schema refuses it on `add`, `sub` and an exact `mul`, and an explicit `half_up` anywhere. SDK:
@@ -23740,7 +23742,14 @@ shipped with modules; screens format in the browser, documents and mail on the s
   versions (no owner approval needed, CLAUDE.md "Autopilot mode").
 - **Mixing, statically** (`ZN-E472`): a formula into a `money` or `decimal` target refuses money inputs of two
   different currency fields, and a money input reached through a `ref` path (it is in that record's currency).
-  `decimal` and `int` inputs carry no currency and mix freely.
+  `decimal` and `int` inputs carry no currency and mix freely. Into money, the rows of one relation also keep one
+  currency field, in one `sum` or in several (#996): the run-time check compares one per relation, so a second one
+  would go unchecked. For example a line with `cost` in `cost_in` and `fee` in `fee_in`: `o.lines.sum((l) =>
+  l.cost).plus(o.lines.sum((l) => l.fee))` into the order's money is refused at the second sum. The way out is to
+  store each sum in its own money field, then add the two: `costs` sums `l.cost`, `fees` sums `l.fee`, and the total is
+  `o.costs.plus(o.fees)`. Each sum is then checked against the order's currency on its own. Comparing a list of
+  currencies per relation instead would touch both evaluators, both derivations, the SQL `Mix` and the vectors, for a
+  case the two fields already cover.
 - **Mixing, at run time** (`ZN-H871`): a `sum` of a child's money field checks, in the same statement, that the
   terms do not mix currencies. Into a money target every term's currency is the owner's: the `Recompute` renders
   `bool_and(term currency = owner currency)` beside the `sum` and calls `zn_money_mixed(owner)`, which raises
@@ -23750,9 +23759,64 @@ shipped with modules; screens format in the browser, documents and mail on the s
   `count(DISTINCT term currency) > 1` raises `ZNM02`; such a sum takes the full `Recompute`, never the delta path
   (a delta cannot see the other children's currencies). Zero statements more. A `sum` of a `decimal` term has no
   check. Both statement checks here are built but not wired (2026-12-29, #938): today the bundle refuses a mixed
-  sum, `422 ZN-H423` with `ZN-H871` in its message, and recomputes the whole sum on each child write. The delta
+  sum, `422 ZN-H423` with `ZN-H871` in its message, and recomputes the whole sum on each child write. A built module
+  does so since #996: before it, the build passed the evaluator only the decimals, so its check never ran. The build
+  now derives, for a stored formula into money or a decimal, what each `sum` of its rows' money compares: the rows'
+  currency (`lines.currency`), in the order the sums are read, and into money the record's own `currency`. These
+  paths are in `depends`, after the formula's own and before a cut's decimals, so a line that changes only its
+  currency, or an order that changes its own, recomputes and checks the total; `zn check` derives the same list
+  (`ZN-E230`). The money context holds only the keys that apply. They cost no statement: one small column per row of
+  a batch already read, and they count toward the 64 paths of `ZN-E236`. The check judges what the settle has written
+  when it computes the total, so a currency a line computes from its order settles before it (2.3 "One settle
+  order": it ranks lower), and switching the order alone passes. One function that writes the line's currency
+  and also reads the order's total is a loop with it, whose groups share a rank, so the total may come first, over
+  lines still in the old currency. It waits then (2027-01-01; `Effects::may_agree_later`): a page refused for a mix
+  is put back, nothing of it written, while another group of its rank is still to run, later in the run or due
+  again by what the run wrote. Once a run wrote nothing since and only such totals are left, the total is judged on
+  what is stored, and refused if it still mixes. The 256 runs of a rank bound it as they do every loop. A page that
+  agrees pays nothing, and one that waits pays its load and call once more per run. Refusing the switch and asking
+  for a function each was written down first and dropped: the values the write leaves are valid, and nothing in
+  the answer said what to change. It judges
+  what the whole write leaves: an order with two lines in dollars is put right in one write that changes
+  both, while one that changes or deletes only one of them is refused, since the other still mixes. A delete is judged
+  on settled values (2.3), so when its rule reads a total whose rows do not agree yet, the write is refused at the
+  delete (`ZN-H871`), though a later op would have made them agree: the rule would be judged on a number that does not
+  exist. The way out is to put the delete first, or every currency change before it, that of the deleted row too: it
+  still counts at its delete. Only a formula is
+  checked: a total a `get` computes is free code, which `zn check` cannot see into, so its author compares the
+  currencies. The delta
   path stays open for `sum(lines.amount).round("currency")`: a term in the owner's currency holds
   at most its decimals, so the cut changes nothing, which the currency check guarantees.
+- **A mixed total an install meets** (#996). Before the check a stored total could add two currencies, and only a
+  person can say which one is right. The bundle refuses the whole page and names no record, but the batch the page
+  was given holds the currencies the check compares, so the install reads the records that mix from it
+  (`zn_logic::mixed::found`, the evaluators' rules over the pairs `zn_engine::money::compared` lists): no statement.
+  It then loads and computes the page's other records once more, together, in the same transaction. A page that mixes
+  costs one batch and one call more however many of its records do, and a tenant whose every record mixes costs no
+  transaction more. Halving the page down to each record was built first and dropped: 1,000,000 records that all mix
+  would have been about 2,000,000 page tries under the migration lock. Then, as for an amount that does not fit its
+  currency (`ZN-H870`, part 15):
+  - a total the tenant had before this release keeps its stored value, whatever formula gave it. The record is
+    counted, the first ten ids are logged (code `ZN-H871`) and `zn migrate` prints them (`mixed_totals` in `--json`);
+    the tenant moves. A record that the data of two modules or two rounds of one settle reach counts once
+    (`mixed::Kept`). The next write that reaches such a total answers `ZN-H871` until its rows agree.
+  - a total whose column is new has no value to keep, so the tenant is held (`ZN-M160`, naming the record), and the
+    others carry on. Its recompute pass decides that. The data step, which runs before the passes, leaves such a
+    total as it is: the release may also compute the currencies of its rows, and a hold there would repeat on every
+    run, with a computed currency nobody can edit. Only a total of a record the data itself creates holds there.
+    For the same reason a pass replaces what the data step kept of its totals, with nothing too: a total it then
+    computed is not reported as kept. During an install this holds outside a loop only: each group gets one pass, so a
+    total in a loop may be judged before the pass that computes its rows' currencies (#1001 is about those passes).
+    The hold drops the progress of the tenant's recompute steps in its own transaction (`record::clear_recomputes`):
+    an older total over the same rows may have ended its pass with the mixed value kept, and the run after the fix
+    must read it again.
+
+  Whether the column is new comes from the tenant's own record of each module (`recompute::had_before`: the field's
+  stable id was there with a column; a model or an extension's target the release renames is followed by its stable
+  id), read before the data step anyway. A stored value alone does not tell: a new
+  required field starts at its default, and that `0` would read like a total. Only a formula's refusal counts
+  (`zn_logic::mixed::refused`): a module's own function that throws the same text stops the run, like any other error
+  of its logic.
 - **SQL rendering of a currency cut.** `half_up` is `round(x, d)` and `down` `trunc(x, d)`, both taking an integer
   expression. The other four modes and `div` take `10^d` from `zn_pow10(d int)`, created by a framework migration:
   one `LANGUAGE sql IMMUTABLE PARALLEL SAFE` expression, not `STRICT` and with no `SET` clause, so the planner can
@@ -24178,8 +24242,9 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   formula that cuts to the currency gets `{ decimals: "<ref>.<decimals field>" }` as its context and that path in
   its shape, and `finish` adds the path to its `depends`, last, unless the formula reads it already (it stays where
   it is), reading the dependencies' manifests only when a formula cuts to the currency. No capability, or a money
-  field whose reference does not reach the capability's model, is `ZN-E473` at the build. The glue passes no `terms`
-  yet: the children's currencies, their recompute trigger and the SQL check come with MO2. No shipped module cuts
+  field whose reference does not reach the capability's model, is `ZN-E473` at the build. The glue passed no `terms`
+  until #996, which derives them with their recompute trigger (part 5 "Mixing, at run time"); a decimal target's
+  context names no `currency`, and both evaluators check its rows without one; the SQL check came with MO2. No shipped module cuts
   to the currency before MO2 (`ZN-E470`/`ZN-E471` still refuse one), so no shipped depends change; `modules/base`
   0.6.1 and the sales example 0.2.3 only carry the new library in their bundles. zn-engine's `ZN-E230` comparison
   (`check/authoring.rs`, a formula's `depends` equal to `Formula::paths()`) must accept this derived list, the paths

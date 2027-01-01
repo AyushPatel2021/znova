@@ -263,7 +263,7 @@ fn only_a_compute_past_the_deadline_or_the_memory_limit_becomes_a_page_limit_nam
         function: "f".into(),
         error: zn_runtime::LogicError::new(code, "x"),
     };
-    match past_limit(logic(LogicCode::Timeout), model, &page, rows) {
+    match past_limit(logic(LogicCode::Timeout), &plain(), model, &page, rows) {
         InstallError::PageLimit(p) => {
             assert_eq!(p.model, model.id);
             assert_eq!((p.module.as_str(), p.function.as_str()), ("m", "f"));
@@ -277,18 +277,18 @@ fn only_a_compute_past_the_deadline_or_the_memory_limit_becomes_a_page_limit_nam
         other => panic!("{other}"),
     }
     for code in [LogicCode::Error, LogicCode::Expired, LogicCode::Load] {
-        let kept = past_limit(logic(code), model, &page, rows);
+        let kept = past_limit(logic(code), &plain(), model, &page, rows);
         assert_eq!(kept.code(), "ZN-M081", "{code:?} stops the run as before");
     }
     // logic.memory halves like logic.timeout (decisions 5 "A page past the deadline").
-    match past_limit(logic(LogicCode::Memory), model, &page, rows) {
+    match past_limit(logic(LogicCode::Memory), &plain(), model, &page, rows) {
         InstallError::PageLimit(p) => {
             assert_eq!((p.rows, p.first, p.last), (3, 4, 12));
             assert_eq!(p.error.code, LogicCode::Memory);
         }
         other => panic!("{other}"),
     }
-    let memory_one = past_limit(logic(LogicCode::Memory), model, &one_row(), rows);
+    let memory_one = past_limit(logic(LogicCode::Memory), &plain(), model, &one_row(), rows);
     assert!(
         crate::hold::holds(&memory_one),
         "one row out of memory holds"
@@ -299,23 +299,29 @@ fn only_a_compute_past_the_deadline_or_the_memory_limit_becomes_a_page_limit_nam
         ),
         "{memory_one}"
     );
-    let memory_three = past_limit(logic(LogicCode::Memory), model, &page, rows);
+    let memory_three = past_limit(logic(LogicCode::Memory), &plain(), model, &page, rows);
     assert!(
         memory_three.to_string().contains(
             " ids 4 to 12: the call ran out of the logic memory limit on a page of 3 rows"
         ),
         "{memory_three}"
     );
-    let other = past_limit(InstallError::Record("x".into()), model, &page, rows);
+    let other = past_limit(
+        InstallError::Record("x".into()),
+        &plain(),
+        model,
+        &page,
+        rows,
+    );
     assert_eq!(other.code(), "ZN-M079");
-    let held = past_limit(logic(LogicCode::Timeout), model, &one_row(), rows);
+    let held = past_limit(logic(LogicCode::Timeout), &plain(), model, &one_row(), rows);
     assert!(crate::hold::holds(&held), "one row past the deadline holds");
     assert!(
         held.to_string()
             .contains(" row 7: the call runs past the logic deadline even on a page of one row"),
         "{held}"
     );
-    let three = past_limit(logic(LogicCode::Timeout), model, &page, rows);
+    let three = past_limit(logic(LogicCode::Timeout), &plain(), model, &page, rows);
     assert!(!crate::hold::holds(&three));
     assert!(
         three
@@ -818,4 +824,199 @@ fn a_pass_writing_a_currency_leaves_out_a_re_fit_a_later_pass_recomputes() {
     let fits = pass_fits(&registry, &plan, order, &written, &schedule[1..])
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(fits.len(), 1, "{fits:?}");
+}
+
+/// A group that names no field.
+fn plain() -> Group {
+    Group {
+        module: "m".into(),
+        function: "f".into(),
+        fields: vec![],
+        depends: vec![],
+    }
+}
+
+/// The sales example's order, with the group of a stored formula and one of a field without one.
+fn totals(registry: &Registry) -> (&Model, Group, Group) {
+    let order = registry
+        .models()
+        .iter()
+        .find(|m| m.id == "sales:order")
+        .unwrap_or_else(|| panic!("no order"));
+    let group = |formula: bool| {
+        let field = order
+            .fields()
+            .iter()
+            .find(|f| f.compute.as_ref().is_some_and(|c| c.formula.is_some()) == formula)
+            .unwrap_or_else(|| panic!("no such field: {formula}"));
+        Group {
+            fields: vec![field.name.clone()],
+            ..plain()
+        }
+    };
+    (order, group(true), group(false))
+}
+
+#[test]
+fn a_page_leaves_out_the_records_it_keeps_with_their_values() {
+    let page = || Page {
+        ids: vec![4, 7, 9, 12],
+        current: [4, 7, 9, 12]
+            .map(|id| vec![Some(Value::Int(id * 10))])
+            .into(),
+    };
+    for (mixed, stay) in [
+        (vec![], vec![4, 7, 9, 12]),
+        (vec![4, 9], vec![7, 12]),
+        (vec![12], vec![4, 7, 9]),
+        (vec![4, 7, 9, 12], vec![]),
+    ] {
+        let mut left = page();
+        left.leave_out(&mixed);
+        assert_eq!(left.ids, stay, "{mixed:?}");
+        let values: Vec<_> = stay
+            .iter()
+            .map(|id| vec![Some(Value::Int(id * 10))])
+            .collect();
+        assert_eq!(left.current, values, "{mixed:?}");
+    }
+}
+
+#[test]
+fn only_a_stored_compute_whose_column_was_there_before_can_keep_its_value() {
+    let manifest = |fields: serde_json::Value, model: &str| -> Manifest {
+        serde_json::from_value(json!({
+            "format": 1,
+            "module": {"name": "till", "version": "1.0.0", "framework": "^0.1", "label": "T",
+                       "summary": "T"},
+            "models": [{"id": model, "stable_id": 1, "label": "B", "help": "B", "fields": fields}],
+        }))
+        .unwrap_or_else(|e| panic!("{e}"))
+    };
+    let field = |name: &str, stable_id: u32, store: Option<bool>| {
+        let mut f = json!({"name": name, "stable_id": stable_id, "label": "F", "help": "F",
+                           "type": {"kind": "int"}});
+        if let Some(store) = store {
+            f["compute"] = json!({"function": "f", "store": store, "depends": []});
+        }
+        f
+    };
+    let old = manifest(
+        json!([
+            field("old_name", 1, Some(true)),
+            field("on_read", 2, Some(false)),
+            field("typed", 3, None),
+        ]),
+        "till:bill",
+    );
+    let new = manifest(
+        json!([
+            field("renamed", 1, Some(true)),
+            field("on_read", 2, Some(true)),
+            field("typed", 3, Some(true)),
+            field("added", 4, Some(true)),
+        ]),
+        "till:invoice",
+    );
+    let installed = crate::record::Installed {
+        id: 1,
+        version: "1.0.0".into(),
+        manifest_sha256: String::new(),
+        manifest: old,
+        logic_sha256: None,
+    };
+    let before = BTreeMap::from([("till".to_owned(), installed)]);
+    let target = [new];
+    let names = ["renamed", "typed"].map(|f| ("till:invoice".to_owned(), f.to_owned()));
+    assert_eq!(had_before(&target, &before), names.into_iter().collect());
+    // A tenant new to the module had nothing.
+    assert_eq!(had_before(&target, &BTreeMap::new()), mixed::Had::default());
+}
+
+#[test]
+fn a_formula_total_over_two_currencies_becomes_a_hold_and_any_other_throw_does_not() {
+    let registry = examples();
+    let rows = NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN);
+    // A new formula total over two currencies holds the tenant, naming its rows; its code only in
+    // front counts, and only from a formula: a module's own function may throw any text.
+    let thrown = |text: &str| InstallError::Logic {
+        module: "sales".into(),
+        function: "total".into(),
+        error: zn_runtime::LogicError::new(LogicCode::Error, text),
+    };
+    let (order, formula, own) = totals(&registry);
+    let mixed = "ZN-H871: two currencies";
+    match past_limit(thrown(mixed), &formula, order, &one_row(), rows) {
+        InstallError::ComputeRefused(refused) => {
+            assert_eq!(
+                (refused.model.as_str(), refused.rows),
+                ("sales:order", Some((7, 7)))
+            );
+            let text = InstallError::ComputeRefused(refused).to_string();
+            assert!(text.contains("sales:order row 7: "), "{text}");
+        }
+        e => panic!("{e}"),
+    }
+    for (group, text) in [(&formula, "not ZN-H871: another refusal"), (&own, mixed)] {
+        let e = past_limit(thrown(text), group, order, &one_row(), rows);
+        assert_eq!(e.code(), "ZN-M081", "{group:?} {text}");
+    }
+}
+
+#[test]
+fn an_extension_s_total_is_found_after_its_target_is_renamed() {
+    let manifest = |name: &str, more: serde_json::Value| -> Manifest {
+        let mut m = json!({"format": 1, "module": {"name": name, "version": "1.0.0",
+                           "framework": "^0.1", "label": "T", "summary": "T"}});
+        for (key, value) in more.as_object().into_iter().flatten() {
+            m[key] = value.clone();
+        }
+        serde_json::from_value(m).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let owner = |model: &str| {
+        let fields = json!([]);
+        manifest(
+            "till",
+            json!({"models": [{"id": model, "stable_id": 1, "label": "B", "help": "B",
+                               "fields": fields}]}),
+        )
+    };
+    let extends = |target: &str, name: &str| {
+        let fields = json!([{"name": name, "stable_id": 1, "label": "F", "help": "F",
+                             "type": {"kind": "int"},
+                             "compute": {"function": "f", "store": true, "depends": []}}]);
+        manifest(
+            "fees",
+            json!({"extensions": [{"target": target, "fields": fields}]}),
+        )
+    };
+    let installed = |m: Manifest| {
+        (
+            m.module.name.clone(),
+            crate::record::Installed {
+                id: 1,
+                version: "1.0.0".into(),
+                manifest_sha256: String::new(),
+                manifest: m,
+                logic_sha256: None,
+            },
+        )
+    };
+    let before = BTreeMap::from([
+        installed(owner("till:bill")),
+        installed(extends("till:bill", "fees")),
+    ]);
+    // The owner renames its model and the extension follows, as one release.
+    let target = [owner("till:invoice"), extends("till:invoice", "charges")];
+    let had = [("till:invoice".to_owned(), "charges".to_owned())];
+    assert_eq!(had_before(&target, &before), had.into_iter().collect());
+    // A new model of the same name as the old one is another model: nothing was there.
+    let mut other = owner("till:bill");
+    other.models[0].stable_id = 2;
+    let target = [other, extends("till:bill", "fees")];
+    let renamed = BTreeMap::from([
+        installed(owner("till:old")),
+        installed(extends("till:old", "fees")),
+    ]);
+    assert_eq!(had_before(&target, &renamed), mixed::Had::default());
 }

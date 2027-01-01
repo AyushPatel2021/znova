@@ -478,6 +478,17 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
                 t.tenant.0, t.data.halvings
             )?;
         }
+        for (model, field, records) in t.mixed.iter() {
+            let first: Vec<String> = records.first.iter().map(i64::to_string).collect();
+            writeln!(
+                out,
+                "tenant {}: {} {model} record(s) keep {field} as stored: its rows are in two \
+                 currencies (ZN-H871): first {}",
+                t.tenant.0,
+                records.count,
+                first.join(", ")
+            )?;
+        }
     }
     for h in &o.holds {
         writeln!(
@@ -589,11 +600,19 @@ pub fn migrate_json(applied: &[&str], dev: bool, o: &Outcome, sent: zn_obs::Stat
         .tenants
         .iter()
         .map(|t| {
+            let mixed: Vec<Value> = t
+                .mixed
+                .iter()
+                .map(|(model, field, r)| {
+                    json!({"model": model, "field": field, "count": r.count, "first": r.first})
+                })
+                .collect();
             json!({
                 "tenant": t.tenant.0,
                 "modules": t.modules.len(),
                 "recomputed": t.recomputed,
                 "pages": t.paging.pages,
+                "mixed_totals": mixed,
             })
         })
         .collect();
@@ -934,8 +953,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_run_prints_each_tenants_halvings_and_each_hold() -> Result<(), CliError> {
+    /// A run that moved tenant 2, with halvings and a total kept in two currencies, and holds
+    /// tenant 1.
+    fn moved_and_held() -> Outcome {
         use zn_sql::query::TenantId;
         let paging = zn_install::Paging {
             pages: 5,
@@ -959,13 +979,21 @@ mod tests {
             removed: vec![],
             recomputed: 9,
             paging,
+            mixed: zn_logic::mixed::KeptTotals::of(
+                "shop:item",
+                "total",
+                zn_logic::mixed::Records {
+                    count: 12,
+                    first: vec![4, 9],
+                },
+            ),
         };
         let hold = zn_install::Hold {
             tenant: TenantId(1),
             code: "ZN-M130".to_owned(),
             message: "ZN-M130: recomputing shop f on shop:item row 3: slow".to_owned(),
         };
-        let outcome = Outcome {
+        Outcome {
             state: State::default(),
             dev: false,
             plan: Plan {
@@ -992,7 +1020,12 @@ mod tests {
                 waited_ms: 1200,
                 refused: 2,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn a_run_prints_each_tenants_halvings_and_each_hold() -> Result<(), CliError> {
+        let outcome = moved_and_held();
         let json = migrate_json(&[], false, &outcome, zn_obs::Stats::default());
         assert_eq!(
             (&json["cascade_waited_ms"], &json["cascade_refused"]),
@@ -1106,6 +1139,27 @@ mod tests {
         assert!(!text.contains("schema plan"), "{text}");
         assert_eq!(serves_name(AsIs::Settled), "installed");
         assert_eq!(serves_name(AsIs::OneBehind), "release_before");
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_prints_the_totals_kept_in_two_currencies() -> Result<(), CliError> {
+        let outcome = moved_and_held();
+        let json = migrate_json(&[], false, &outcome, zn_obs::Stats::default());
+        assert_eq!(
+            json["tenants"][0]["mixed_totals"],
+            serde_json::json!([{"model": "shop:item", "field": "total", "count": 12, "first": [4, 9]}])
+        );
+        let mut out = Vec::new();
+        write_outcome(&mut out, &outcome)?;
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains(
+                "tenant 2: 12 shop:item record(s) keep total as stored: its rows are in two \
+                 currencies (ZN-H871): first 4, 9"
+            ),
+            "{text}"
+        );
         Ok(())
     }
 }
