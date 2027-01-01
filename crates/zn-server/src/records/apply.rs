@@ -2916,7 +2916,9 @@ impl Writer<'_> {
     /// against the related rows of before the wait, so a record moved to another owner misses there even
     /// when its new owner passes. A miss is then read once more, by a new statement that sees what was
     /// committed meanwhile. The second read follows from the rule alone, so a record the caller cannot
-    /// reach and one that is not there answer after the same statements (rule 19).
+    /// reach and one that is not there answer after the same statements (rule 19). The other way round, a
+    /// rule that asks for no related row can pass for a record moved to an owner that has one: the
+    /// `DELETE`, a later statement on a row now held, judges it again and deletes nothing.
     async fn take(
         &self,
         model: &Model,
@@ -2944,13 +2946,13 @@ impl Writer<'_> {
     }
 }
 
-/// Whether `cond` reads another table than its record's own in a subquery. A delete job's term does not
-/// count: it names the record by its id, which no change moves.
+/// Whether `cond` reads another table than its record's own in a subquery. A delete job's term counts
+/// too: it may look up what the record's references name.
 fn reads_related(cond: &Cond) -> bool {
     match cond {
         Cond::And(parts) | Cond::Or(parts) => parts.iter().any(reads_related),
         Cond::Not(c) => reads_related(c),
-        Cond::Exists(_) => true,
+        Cond::Exists(_) | Cond::Cascade(_) => true,
         Cond::True
         | Cond::False
         | Cond::Cmp { .. }
@@ -2959,8 +2961,7 @@ fn reads_related(cond: &Cond) -> bool {
         | Cond::IsNull { .. }
         | Cond::Like { .. }
         | Cond::Row { .. }
-        | Cond::RowIn { .. }
-        | Cond::Cascade(_) => false,
+        | Cond::RowIn { .. } => false,
     }
 }
 
@@ -3716,10 +3717,10 @@ mod tests {
     }
 
     /// A rule that reads another table is the one a moved record can miss after a wait, so only it is
-    /// read twice; the delete job's own term names the record itself.
+    /// read twice; a delete job's term reads the job tables.
     #[test]
     fn only_a_rule_on_another_table_is_read_again_after_a_miss() {
-        use zn_sql::query::{Col, Cond, Exists, TableRef};
+        use zn_sql::query::{CascadeTerm, Col, Cond, Exists, Jobs, TableRef, Without};
         let id = |s: &str| zn_sql::Ident::new(s).unwrap_or_else(|e| panic!("{s}: {e}"));
         let col = |a: &str, c: &str| Col {
             alias: id(a),
@@ -3729,8 +3730,11 @@ mod tests {
             col: col("a", "x"),
             negated: false,
         };
-        let job = zn_sql::cascade::free_row(&id("demo_item"), col("a", "id"))
-            .unwrap_or_else(|e| panic!("{e}"));
+        let job = Cond::Cascade(Box::new(CascadeTerm::Without(Without {
+            jobs: Jobs::Hiding,
+            row: Some((id("demo_item"), col("a", "id"))),
+            refs: vec![],
+        })));
         let other = Cond::Exists(Box::new(Exists {
             from: TableRef {
                 table: id("demo_unit"),
@@ -3743,8 +3747,7 @@ mod tests {
             Cond::True,
             Cond::False,
             own.clone(),
-            job.clone(),
-            Cond::And(vec![own.clone(), Cond::Not(Box::new(job.clone()))]),
+            Cond::And(vec![own.clone(), Cond::Not(Box::new(own.clone()))]),
         ] {
             assert!(!super::reads_related(&flat), "{flat:?}");
         }
@@ -3752,7 +3755,8 @@ mod tests {
             other.clone(),
             Cond::Not(Box::new(other.clone())),
             Cond::Or(vec![own.clone(), other.clone()]),
-            Cond::And(vec![job, Cond::Or(vec![own, other])]),
+            Cond::And(vec![own, Cond::Or(vec![Cond::False, other])]),
+            job,
         ] {
             assert!(super::reads_related(&reads), "{reads:?}");
         }

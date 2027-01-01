@@ -146,7 +146,8 @@ pub struct DbConfig {
     /// wave is refused before sending (`ZN-S334`). A protection setting, never a cap on data: a
     /// caller with more rows hands the work to a job that walks them in keyset pages. [`LOCK_CAP`]
     /// by default (the server's `ZN_LOCK_CAP`). A delete's walk locks its rows first only up to
-    /// it (`render::lock_reach`); a walk reaching more is read unlocked (#741).
+    /// it (`render::lock_reach`); a walk reaching more is read unlocked (#741), its
+    /// caller locking page by page what it reads before it deletes (#997).
     pub lock_cap: u32,
     /// Most bytes one read answer keeps, as the JSON the server writes and as wire bytes
     /// ([`MAX_ANSWER_BYTES`] by default, the server's `ZN_ANSWER_BYTES`; `db/read/size.rs`): a
