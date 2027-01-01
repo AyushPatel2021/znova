@@ -1042,6 +1042,12 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
                                                 over the page budget, its shipped data's
                                                 settle halvings (decisions 2.2 "Settle
                                                 pages"),
+                                                the totals kept as stored because their rows
+                                                are in two currencies, with their first records
+                                                (ZN-H871; --json: mixed_totals per tenant;
+                                                after a stopped run only the records of the
+                                                pages this run read, the rest in the log of
+                                                the run before),
                                                 each tenant held with its install error, and
                                                 how many tenants were already up to date,
                                                 and the time waited for delete jobs and the
