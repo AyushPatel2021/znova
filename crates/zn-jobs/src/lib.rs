@@ -145,6 +145,10 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
             id: "jobs-0014-parked-kind",
             ops: zn_sql::queue::parked_kind_index()?,
         },
+        FrameworkMigration {
+            id: "jobs-0015-drop-parked-ix",
+            ops: zn_sql::queue::parked_index_drop()?,
+        },
     ])
 }
 
@@ -200,7 +204,8 @@ mod tests {
                 ("jobs-0008-running-kind", 1),
                 ("jobs-0009-drop-state-ix", 1),
                 ("jobs-0010-parked", 3),
-                ("jobs-0014-parked-kind", 1)
+                ("jobs-0014-parked-kind", 1),
+                ("jobs-0015-drop-parked-ix", 1)
             ])
         );
         let sql: Vec<String> = list.map_or_else(
@@ -399,6 +404,33 @@ mod tests {
                  E'done', E'dead'))"
             )),
             "{first:?}"
+        );
+    }
+
+    #[test]
+    fn the_older_parked_index_is_dropped_concurrently_after_the_one_by_kind() {
+        let role = zn_sql::Ident::new("zn_app")
+            .ok()
+            .and_then(|i| AppRole::new(i).ok());
+        let Some(role) = role else {
+            panic!("role name");
+        };
+        let list = framework_migrations(&role).unwrap_or_else(|e| panic!("{e}"));
+        let at = |id: &str| list.iter().position(|m| m.id == id);
+        let drop = at("jobs-0015-drop-parked-ix");
+        assert!(at("jobs-0014-parked-kind") < drop, "the one by kind first");
+        let statements: Vec<String> = drop
+            .and_then(|at| list.get(at))
+            .map(|m| {
+                m.ops
+                    .iter()
+                    .flat_map(zn_sql::ddl::DdlOp::statements)
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            statements,
+            ["DROP INDEX CONCURRENTLY IF EXISTS \"zn_job__parked__ix\""]
         );
     }
 }

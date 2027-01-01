@@ -8,8 +8,9 @@
 //!
 //! - **Edge:** the tenants that left the view since the last fresh read go into a pending set, and
 //!   each round drains it first, one page ([`crate::Config::bury_page`], `ZN_JOBS_BURY_PAGE`) per
-//!   round trip ([`Worker::unpark_page`]); a tenant leaves the set on the page that makes no job
-//!   ready. No listing is needed: their ids are known.
+//!   round trip ([`Worker::unpark_page`]); a tenant leaves the set on a page that makes fewer jobs
+//!   ready than it may (#825). A job another transaction held or changed meanwhile can be left behind
+//!   by it; the full pass finds it. No listing is needed: their ids are known.
 //! - **Full pass:** on the first round and then every [`UnparkConfig::pass`]
 //!   (`ZN_JOBS_UNPARK_PASS_S`), the tenants holding parked jobs are listed
 //!   (`zn_sql::Db::parked_tenants`, one statement per 10,000 of them, each within the visit bound
@@ -19,6 +20,8 @@
 //!   it listed, the round still drains the pending set, and the pass is tried again after the
 //!   worker's retry window for its consecutive failures, half of it plus up to as much jitter, at
 //!   most one [`UnparkConfig::pass`], so a failing listing is never sent every round.
+//! - A failed pass and a failed page each count in `zn_jobs_failures_total{failure="unpark"}`, also
+//!   when both fail in one round, which answers only the pass's error.
 //! - Each round sends at most [`UnparkConfig::pages`] (`ZN_JOBS_UNPARK_PAGES`) unpark pages, so
 //!   a reactivation never does unbounded work in one round (rule 18); the rest wait for the next one,
 //!   starting after the tenant the last one served, so one large tenant never holds the others back.
@@ -36,6 +39,7 @@ use zn_sql::{End, Item, Opening, Wave};
 
 use crate::Worker;
 use crate::error::JobsError;
+use crate::metrics::Failure;
 
 /// Unpark pages per round by default (`ZN_JOBS_UNPARK_PAGES`).
 pub const UNPARK_PAGES: u32 = 100;
@@ -161,11 +165,15 @@ impl Unparker {
                 Err(e) => {
                     self.pass_failures = self.pass_failures.saturating_add(1);
                     self.next_pass = now.checked_add(self.pass_retry());
+                    self.worker.failed(Failure::Unpark);
                     failed = Some(e);
                 }
             }
         }
         let drained = self.drain(&mut done).await;
+        if drained.is_err() {
+            self.worker.failed(Failure::Unpark);
+        }
         done.pending = self.pending.len();
         match (failed, drained) {
             (Some(e), _) | (None, Err(e)) => Err(e),
@@ -218,8 +226,9 @@ impl Unparker {
     }
 
     /// Unpark pages for the pending tenants after the cursor, round to it, until the budget is
-    /// spent; a tenant leaves the set on a page that made nothing ready.
+    /// spent; a tenant leaves the set on a page that made fewer jobs ready than it may.
     async fn drain(&mut self, done: &mut Unparked) -> Result<(), JobsError> {
+        let page = u64::from(self.worker.inner.config.bury_page);
         let after = self.cursor.unwrap_or(i64::MIN);
         let order: Vec<i64> = self
             .pending
@@ -236,7 +245,7 @@ impl Unparker {
                 self.cursor = Some(tenant);
                 let n = self.worker.unpark_page(TenantId(tenant)).await?;
                 done.jobs += n;
-                if n == 0 {
+                if n < page {
                     self.pending.remove(&tenant);
                     break;
                 }

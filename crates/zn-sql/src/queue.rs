@@ -37,6 +37,8 @@ pub use tick::{
 // Appended: schedules keep their firings (#994).
 pub use tables::parked_kind_index;
 pub use tick::{schedules_held_item, schedules_held_of, tick_wait_item, wake_missed_item};
+// Appended: the older parked index leaves (#1028).
+pub use tables::parked_index_drop;
 
 /// The queue: one row per job.
 pub const JOB_TABLE: &str = "zn_job";
@@ -394,16 +396,27 @@ const DEFER_UNKNOWN: &str = "WITH d AS MATERIALIZED (SELECT \"name\" FROM \"zn_j
 /// Deletes up to `$4` jobs of tenant `$1` finished (`done`) more than `$2` seconds ago or buried
 /// (`dead`) more than `$3` seconds ago. Each branch names its state as a constant, so the condition
 /// implies the filter of `zn_job__finished__ix` ([`purge_index`]) and the purge reads that index.
-/// The outer `DELETE` repeats the state and time conditions (#660): Postgres rechecks only the
-/// target's own conditions on a row another transaction changed while the delete waited for it, so
-/// a row a requeue made `ready` meanwhile ([`requeue_item`]) is kept, never deleted. A page can then
-/// delete fewer than `$4` while due rows remain; the next sweep takes them.
-pub const PURGE: &str = "DELETE FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND ((\"state\" = \
-     'done' AND \"finished_at\" < now() - make_interval(secs => $2::float8)) OR (\"state\" = 'dead' \
-     AND \"finished_at\" < now() - make_interval(secs => $3::float8))) AND \"id\" IN \
-     (SELECT \"id\" FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND ((\"state\" = 'done' \
+/// The page `m` is locked first and its rows are then deleted by their place, the form of [`UNPARK`]
+/// (#1028), so the outer `DELETE` names no state.
+///
+/// `FOR UPDATE` waits for a row another transaction holds and then checks the page's conditions on
+/// the row as that transaction left it: one a requeue made `ready` meanwhile ([`requeue_item`]) drops
+/// out of the page and is kept (#660), and the next due row takes its place. A row changed but still
+/// due is locked and not deleted, because its new place is later than the statement's snapshot. A
+/// page can then delete fewer than `$4` while due rows remain; the next sweep takes them.
+///
+/// The purge and the requeue's pick by kind ([`PICK_BY_KIND`]) both wait for the rows they lock, the
+/// purge in the order of `finished_at` and the pick in the order of `id`. They stay apart because the
+/// pick takes the rows finished at or after `now() - keep` and the purge the ones before it, both with
+/// `ZN_JOBS_KEEP_DEAD_H`. A row that crosses that line between the two `now()`, or a command run with
+/// another keep, can be in both pages. Two such rows locked in opposite orders deadlock: Postgres ends
+/// one side (`40P01`), which rolls back whole, and the other goes on.
+pub const PURGE: &str = "WITH m AS MATERIALIZED (SELECT ctid AS \"at\", 1 AS \"a\", 1 AS \"b\" \
+     FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND ((\"state\" = 'done' \
      AND \"finished_at\" < now() - make_interval(secs => $2::float8)) OR (\"state\" = 'dead' \
-     AND \"finished_at\" < now() - make_interval(secs => $3::float8))) LIMIT $4::int8)";
+     AND \"finished_at\" < now() - make_interval(secs => $3::float8))) LIMIT $4::int8 FOR UPDATE) \
+     DELETE FROM \"zn_job\" AS g USING m \
+     WHERE g.\"tenant_id\" = $1::int8 AND g.ctid = m.\"at\" AND m.\"a\" = 1 AND m.\"b\" = 1";
 /// Every job of `$2` (`[{kind, payload, run_as_user, run_as_role, max_attempts, delay, key}]`) in one
 /// statement, as [`ENQUEUE`] row by row: a key the tenant already holds (or one listed twice) adds
 /// nothing. A JSON `null` payload stays one (the record reads it as SQL NULL).
@@ -1098,17 +1111,29 @@ fn bury_in(first: &Row) -> Result<Option<std::time::Duration>, DbError> {
 // ── a suspended tenant's jobs set aside | parked jobs (#753) ──
 
 /// Makes up to `$2` of the tenant's parked jobs `ready` again in place, keeping their `run_at`,
-/// attempts, payload and key: one range of `zn_job__parked__ix` ([`parked_states`]), skipping rows
-/// another transaction holds, and a state guard, so a second unpark of the same rows changes
-/// nothing. The candidates are read once (a materialized CTE, as the lease). `ORDER BY "tenant_id"`
-/// is a constant order on purpose: it keeps the range scan of the parked index (any order is fine,
-/// since `run_at` is kept), and ordering by `id` would sort every parked row of the tenant. Public so
-/// the plan gate (`tests/queue_plans.rs`) explains exactly this text.
-pub const UNPARK: &str = "WITH m AS MATERIALIZED (SELECT \"id\" FROM \"zn_job\" \
-     WHERE \"tenant_id\" = $1::int8 AND \"state\" = 'parked' ORDER BY \"tenant_id\" \
+/// attempts, payload and key: one range of `zn_job__parked_kind__ix` ([`parked_kind_index`]),
+/// skipping rows another transaction holds. `ORDER BY "tenant_id"` is a constant order on purpose: it
+/// keeps the range scan of the parked index (any order is fine, since `run_at` is kept), and ordering
+/// by `id` would sort every parked row of the tenant. Public so the plan gate
+/// (`tests/queue_plans.rs`) explains exactly this text.
+///
+/// **A page written by place** (#1028; [`PURGE`] has the same form). `m` reads the page once, locks it
+/// and keeps each row's place (`ctid`); the outer statement then fetches the rows by place. `m`'s
+/// conditions hold on the locked rows, so the outer statement names no state: a state there let
+/// Postgres read every parked job of the tenant and compare each with the page. The planner guesses
+/// how many rows the page holds. Two comparisons with a constant (`"a"`, `"b"`) make it guess one, so
+/// it always reads the page first and fetches each row by its place. Without them Postgres can read
+/// the whole table to join it with the page, or, with old statistics, turn the join round, and then
+/// it costs page x tenant.
+///
+/// A row that another transaction changed and committed after the statement's snapshot is locked but
+/// not written, because its new place is later than the snapshot. So a page that made fewer than `$2`
+/// jobs ready does not prove that none is left.
+pub const UNPARK: &str = "WITH m AS MATERIALIZED (SELECT ctid AS \"at\", 1 AS \"a\", 1 AS \"b\" \
+     FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND \"state\" = 'parked' ORDER BY \"tenant_id\" \
      LIMIT $2::int8 FOR UPDATE SKIP LOCKED) \
      UPDATE \"zn_job\" AS g SET \"state\" = 'ready' FROM m \
-     WHERE g.\"tenant_id\" = $1::int8 AND g.\"id\" = m.\"id\" AND g.\"state\" = 'parked'";
+     WHERE g.\"tenant_id\" = $1::int8 AND g.ctid = m.\"at\" AND m.\"a\" = 1 AND m.\"b\" = 1";
 
 /// One page of [`UNPARK`] for `tenant`, at most `page` jobs (kept within 1 to [`BURY_MAX`], as the
 /// burial page it is given: `ZN_JOBS_BURY_PAGE`), as a wave item answering how many it made ready

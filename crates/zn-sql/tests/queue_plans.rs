@@ -11,7 +11,10 @@
 //! due jobs of kinds no worker runs (#598), a lease of another kind reads in proportion to its limit,
 //! and one past the grace buries a page of each state and reads in proportion to it. The parked
 //! state (`jobs-0010-parked`, #753) moves none of these plans, its index serves the unpark and the
-//! parked tenants' listing, and its check is validated while a writer's transaction stays open.
+//! parked tenants' listing, and its check is validated while a writer's transaction stays open. The
+//! index by kind serves them once `jobs-0015-drop-parked-ix` dropped the older one, and the pages of
+//! the unpark, the purge and the requeue keep their plan when the statistics do not know the
+//! tenant's jobs (#1028).
 mod common;
 
 use std::error::Error;
@@ -24,7 +27,7 @@ use zn_sql::admin::Admin;
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
 use zn_sql::queue::{
-    BUSY_KINDS, FIRINGS, GIVE_BACK, LEASE, PICK_BY_ID, PICK_BY_KIND, PURGE, REQUEUE,
+    BUSY_KINDS, FIRINGS, GIVE_BACK, LEASE, PICK_BY_ID, PICK_BY_KIND, PURGE, REQUEUE, UNPARK,
 };
 use zn_testkit::TestDb;
 
@@ -1104,7 +1107,7 @@ fn readers() -> Vec<Reader> {
             name: "requeue",
             types: "",
             sql: REQUEUE,
-            args: "1, '[356600, 356602]', 2".to_owned(),
+            args: "1, '{356600,356602}', 2".to_owned(),
             reads: &["zn_job__id__pk"],
         },
         Reader {
@@ -1130,6 +1133,11 @@ fn readers() -> Vec<Reader> {
 /// without costs, so two plans compare by their shape (nodes, indexes, conditions), never by cost
 /// and row estimates that move when the statistics do (#765).
 async fn plan_of(c: &Client, reader: &Reader, mode: &str) -> Result<String> {
+    explained(c, reader, mode, "COSTS OFF").await
+}
+
+/// [`plan_of`] under other `EXPLAIN` options (`ANALYZE` runs the statement; the rollback undoes it).
+async fn explained(c: &Client, reader: &Reader, mode: &str, options: &str) -> Result<String> {
     c.batch_execute("BEGIN").await?;
     c.batch_execute(&format!(
         "SELECT set_config('{TENANT_SETTING}', '1', true); SET LOCAL plan_cache_mode = {mode}; \
@@ -1139,7 +1147,7 @@ async fn plan_of(c: &Client, reader: &Reader, mode: &str) -> Result<String> {
     .await?;
     let rows = c
         .query(
-            &format!("EXPLAIN (COSTS OFF) EXECUTE zn_t_reader({})", reader.args),
+            &format!("EXPLAIN ({options}) EXECUTE zn_t_reader({})", reader.args),
             &[],
         )
         .await;
@@ -1316,17 +1324,17 @@ async fn a_lease_that_took_nothing_says_when_its_first_unrun_job_is_buried() -> 
 
 // ── a suspended tenant's jobs parked | parked jobs (#753) ──
 
-/// The statements that read the parked index: the unpark page, the lease that parks (no kind
-/// leased but upkeep, `backlog` and the expired `gone:0` known, so parked) and the listing of the
-/// tenants holding parked jobs.
-fn parked_readers() -> Vec<Reader> {
+/// The statements that read the `parked` index: the unpark page, the lease that parks (no kind
+/// leased but upkeep, `backlog` and the expired `gone:0` known, so parked; it reads its own) and the
+/// listing of the tenants holding parked jobs.
+fn parked_readers(parked: &'static [&'static str]) -> Vec<Reader> {
     vec![
         Reader {
             name: "unpark",
             types: "",
-            sql: zn_sql::queue::UNPARK,
+            sql: UNPARK,
             args: "1, 1000".to_owned(),
-            reads: &["zn_job__parked__ix"],
+            reads: parked,
         },
         Reader {
             name: "lease that parks",
@@ -1341,7 +1349,7 @@ fn parked_readers() -> Vec<Reader> {
             types: "(int8, int4)",
             sql: across::PARKED_TENANTS_BODY,
             args: "NULL, 10000".to_owned(),
-            reads: &["zn_job__parked__ix"],
+            reads: parked,
         },
     ]
 }
@@ -1386,7 +1394,7 @@ async fn the_parked_index_serves_the_unpark_and_moves_no_other_plan() -> Result 
     )
     .await?;
     c.batch_execute("VACUUM (ANALYZE) zn_job").await?;
-    for reader in parked_readers() {
+    for reader in parked_readers(&[PARKED_INDEX]) {
         for mode in modes {
             let plan = plan_of(&c, &reader, mode).await?;
             for index in reader.reads {
@@ -1528,12 +1536,11 @@ async fn the_busy_and_firing_probes_never_walk_the_parked_jobs() -> Result {
             );
         }
     }
-    for reader in parked_readers() {
+    for reader in parked_readers(&[PARKED_INDEX]) {
         for mode in modes {
             let plan = plan_of(&c, &reader, mode).await?;
             for index in reader.reads {
-                let either =
-                    *index == "zn_job__parked__ix" && plan.contains("zn_job__parked_kind__ix");
+                let either = *index == PARKED_INDEX && plan.contains("zn_job__parked_kind__ix");
                 assert!(
                     plan.contains(index) || either,
                     "{} ({mode}) does not read {index}:\n{plan}",
@@ -1558,5 +1565,265 @@ async fn the_busy_and_firing_probes_never_walk_the_parked_jobs() -> Result {
         assert!(read < MOST, "read {read} buffers:\n{plan}");
     }
     assert_eq!(busy_of(&c, r#"["none", "aside"]"#).await?, ["aside"]);
+    Ok(())
+}
+
+// ── pages written by place, whatever the statistics know | #1028 ──
+
+/// The older parked index, which `jobs-0010-parked` builds and `jobs-0015-drop-parked-ix` drops.
+const PARKED_INDEX: &str = "zn_job__parked__ix";
+
+/// A database with the queue's indexes as this release leaves them and `zn_guard`; empty, never
+/// analyzed and never by itself. The owner's connection, then the application role's: row-level
+/// security adds its condition to the plans.
+async fn released() -> Result<(TestDb, Client, Client)> {
+    let t = TestDb::new("sqlplan", "SELECT 1").await?;
+    let app = AppRole::new(id(
+        &std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned())
+    ))?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    for (id, ops) in [
+        ("jobs-0001-queue", zn_sql::queue::tables(&app)?),
+        ("jobs-0002-lease", zn_sql::queue::lease_indexes()?),
+        ("jobs-0003-purge", zn_sql::queue::purge_index()?),
+        (
+            "jobs-0004-lease-kinds",
+            zn_sql::queue::lease_kind_indexes()?,
+        ),
+        ("jobs-0007-dead-kind", zn_sql::queue::dead_kind_index()?),
+        (
+            "jobs-0008-running-kind",
+            zn_sql::queue::running_kind_index()?,
+        ),
+        (
+            "jobs-0009-drop-state-ix",
+            zn_sql::queue::state_index_drop()?,
+        ),
+        ("jobs-0010-parked", zn_sql::queue::parked_states()?),
+        ("jobs-0014-parked-kind", zn_sql::queue::parked_kind_index()?),
+        (
+            "jobs-0015-drop-parked-ix",
+            zn_sql::queue::parked_index_drop()?,
+        ),
+    ] {
+        m.apply(&FrameworkMigration { id, ops }).await?;
+    }
+    for entry in zn_sql::wave::framework_migrations(&app)? {
+        m.apply(&entry).await?;
+    }
+    m.unlock().await?;
+    let mut clients = Vec::new();
+    for url in [t.owner_url(), t.app_url()] {
+        let (client, conn) = tokio_postgres::connect(url, NoTls).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        clients.push(client);
+    }
+    let (Some(app), Some(owner)) = (clients.pop(), clients.pop()) else {
+        return Err("two connections expected".into());
+    };
+    owner
+        .batch_execute("ALTER TABLE zn_job SET (autovacuum_enabled = off)")
+        .await?;
+    Ok((t, owner, app))
+}
+
+/// Without the older index the one by kind serves every statement that reads parked jobs, in both
+/// plan modes: the unpark page, the listing of the tenants holding some, the busy check and a tick's
+/// firings. The drop run again is a no-op.
+#[tokio::test]
+async fn the_parked_kind_index_serves_the_unpark_and_the_listing() -> Result {
+    let (_t, c, m) = every_state().await?;
+    for (id, ops) in [
+        (
+            "jobs-0009-drop-state-ix",
+            zn_sql::queue::state_index_drop()?,
+        ),
+        ("jobs-0010-parked", zn_sql::queue::parked_states()?),
+        ("jobs-0014-parked-kind", zn_sql::queue::parked_kind_index()?),
+    ] {
+        m.apply(&FrameworkMigration { id, ops }).await?;
+    }
+    c.batch_execute(
+        "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, run_at) \
+         SELECT 1, 'aside', '{}', 3, 'parked', now() FROM generate_series(1, 100000); \
+         INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, run_at) \
+         SELECT t, 'probe', '{}', 3, 'parked', now() FROM generate_series(2, 51) AS t",
+    )
+    .await?;
+    c.batch_execute("VACUUM (ANALYZE) zn_job").await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0015-drop-parked-ix",
+        ops: zn_sql::queue::parked_index_drop()?,
+    })
+    .await?;
+    for op in zn_sql::queue::parked_index_drop()? {
+        m.apply_op(&op).await?;
+    }
+    m.unlock().await?;
+    let left: i64 = c
+        .query_one(
+            "SELECT count(*) FROM pg_indexes WHERE indexname = $1",
+            &[&PARKED_INDEX],
+        )
+        .await?
+        .get(0);
+    assert_eq!(left, 0, "the drop left the index");
+    let modes = ["force_custom_plan", "force_generic_plan"];
+    for reader in parked_readers(&["zn_job__parked_kind__ix"]) {
+        for mode in modes {
+            let plan = plan_of(&c, &reader, mode).await?;
+            assert!(
+                reader.reads.iter().all(|index| plan.contains(index))
+                    && !plan.contains("Seq Scan on zn_job"),
+                "{} ({mode}):\n{plan}",
+                reader.name
+            );
+        }
+    }
+    for reader in readers().into_iter().filter(reads_parked) {
+        for mode in modes {
+            let plan = plan_of(&c, &reader, mode).await?;
+            assert!(
+                plan.contains("zn_job__parked_kind__ix") && !plan.contains("Seq Scan on zn_job"),
+                "{} ({mode}):\n{plan}",
+                reader.name
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What the statistics know of the queue when the tenant's jobs arrive: the case and the script that
+/// makes it. The first is a table never analyzed, so it comes first; in the last one the jobs are
+/// analyzed after they arrive ([`FRESH`]).
+const KNOWN: [(&str, &str); 5] = [
+    ("nothing", ""),
+    (
+        "the tenant before them",
+        "TRUNCATE zn_job RESTART IDENTITY; \
+         INSERT INTO zn_job (tenant_id, kind, payload, max_attempts) \
+         SELECT 1, 'work', '{}', 3 FROM generate_series(1, 1000); ANALYZE zn_job",
+    ),
+    (
+        "fifty large tenants, not this one",
+        "TRUNCATE zn_job RESTART IDENTITY; \
+         INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, finished_at) \
+         SELECT 2 + g % 50, 'other', '{}', 3, (ARRAY['ready', 'done', 'dead'])[1 + g % 3], \
+         CASE WHEN g % 3 > 0 THEN now() - interval '1 day' END \
+         FROM generate_series(1, 300000) AS g; ANALYZE zn_job",
+    ),
+    (
+        "one job of each of 20,000 tenants",
+        "TRUNCATE zn_job RESTART IDENTITY; \
+         INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, finished_at) \
+         SELECT 1 + g, 'other', '{}', 3, 'done', now() - interval '1 day' \
+         FROM generate_series(1, 20000) AS g; ANALYZE zn_job",
+    ),
+    (FRESH, "TRUNCATE zn_job RESTART IDENTITY"),
+];
+
+/// The case of [`KNOWN`] whose statistics hold the jobs themselves.
+const FRESH: &str = "the jobs themselves";
+
+/// Tenant 1's jobs, loaded after the script of their case: 5,000 parked, 5,000 `done` past their
+/// week and 5,000 `dead` inside their month.
+const ARRIVED: &str = "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, \
+     finished_at) SELECT 1, 'work', '{}', 3, s, CASE s WHEN 'done' THEN now() - interval '8 days' \
+     WHEN 'dead' THEN now() - interval '1 day' END \
+     FROM unnest(ARRAY['parked', 'done', 'dead']) AS s, generate_series(1, 5000)";
+
+/// The most rows one node returned from the table `zn_job` over all its runs, in a plan of `EXPLAIN
+/// (ANALYZE)`. A bitmap's index part is left out: it reads the entries once and returns no row.
+fn most_rows(plan: &str) -> Result<f64> {
+    let mut most = 0.0_f64;
+    for line in plan.lines().filter(|l| l.contains(" on zn_job ")) {
+        let Some((_, counts)) = line.split_once("rows=") else {
+            continue;
+        };
+        let Some((rows, loops)) = counts.split_once(" loops=") else {
+            continue;
+        };
+        let rows: f64 = rows.parse()?;
+        let loops: f64 = loops.trim_end_matches(')').parse()?;
+        most = most.max(rows * loops);
+    }
+    Ok(most)
+}
+
+/// The unpark and the purge read their page once and fetch each of its rows by its place, and the
+/// requeue tests its ids as a constant list, whatever the statistics know of the tenant. With a state
+/// on the outer statement old statistics make the page the inner side of the join, read once per job
+/// of the tenant (70 s at 300,000 parked jobs); without the two constants fresh ones make it a hash
+/// join over the whole table. Buffers do not show the first: the good and the bad plan read the same
+/// pages. A writer's statement is planned per call, so the requeue's constant list is checked on the
+/// custom plan, the one that runs.
+#[tokio::test]
+async fn a_page_is_written_by_place_whatever_the_statistics_know() -> Result {
+    let (_t, owner, app) = released().await?;
+    for sql in [UNPARK, PURGE] {
+        // One constant alone keeps these plans, so the text is checked too.
+        assert!(
+            sql.contains(r#"SELECT ctid AS "at", 1 AS "a", 1 AS "b" FROM"#)
+                && sql.ends_with(r#"AND g.ctid = m."at" AND m."a" = 1 AND m."b" = 1"#),
+            "{sql}"
+        );
+    }
+    let ran = "ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF";
+    let week = 7 * 86_400;
+    let pages = [
+        ("unpark", UNPARK, "1, 1000".to_owned()),
+        ("purge", PURGE, format!("1, {week}, {}, 1000", 30 * 86_400)),
+    ]
+    .map(|(name, sql, args)| Reader {
+        name,
+        types: "",
+        sql,
+        args,
+        reads: &[],
+    });
+    for (known, script) in KNOWN {
+        owner.batch_execute(script).await?;
+        owner.batch_execute(ARRIVED).await?;
+        if known == FRESH {
+            owner.batch_execute("ANALYZE zn_job").await?;
+        }
+        for page in &pages {
+            for mode in ["force_custom_plan", "force_generic_plan"] {
+                let plan = explained(&app, page, mode, ran).await?;
+                let once = plan
+                    .lines()
+                    .any(|l| l.contains("CTE Scan on m ") && l.ends_with("loops=1)"));
+                assert!(
+                    once && plan.contains("Tid Scan on zn_job g") && most_rows(&plan)? <= 1000.0,
+                    "{} ({mode}), statistics of {known}:\n{plan}",
+                    page.name
+                );
+            }
+        }
+        let ids: String = owner
+            .query_one(
+                "SELECT '{' || string_agg(id::text, ',') || '}' FROM (SELECT id FROM zn_job \
+                 WHERE tenant_id = 1 AND state = 'dead' ORDER BY id LIMIT 500) AS d",
+                &[],
+            )
+            .await?
+            .get(0);
+        let requeue = Reader {
+            name: "requeue",
+            types: "",
+            sql: REQUEUE,
+            args: format!("1, '{ids}', 500"),
+            reads: &[],
+        };
+        let plan = explained(&app, &requeue, "force_custom_plan", ran).await?;
+        assert!(
+            plan.contains("= ANY ('{") && most_rows(&plan)? <= 500.0,
+            "requeue, statistics of {known}:\n{plan}"
+        );
+    }
     Ok(())
 }
