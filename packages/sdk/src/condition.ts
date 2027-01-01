@@ -134,23 +134,35 @@ export type IdValue = number | bigint | string;
 interface Presence {
   /** The field has a value. */
   isSet(): Condition;
-  /** The field has no value (a relation: no records), or a reference on the way to it is empty. */
+  /**
+   * The field has no value (a relation: no records), or a reference on the way to it is empty, unless a list
+   * follows that reference.
+   */
   isEmpty(): Condition;
 }
 
 /** A bool: the engine compares it with one value, never with a list. */
 interface Truth extends Presence {
   is(value: boolean): Condition;
-  /** Not equal; a row without a value matches, and so does one whose reference on the way is empty. */
+  /**
+   * Not equal; a row without a value matches, and so does one whose reference on the way is empty, unless a list
+   * follows it: `o.customer.tags.name.isNot("x")` asks for a tag with another name.
+   */
   isNot(value: boolean): Condition;
 }
 
 interface Equality<V> extends Presence {
   is(value: V): Condition;
-  /** Not equal; a row without a value matches, and so does one whose reference on the way is empty. */
+  /**
+   * Not equal; a row without a value matches, and so does one whose reference on the way is empty, unless a list
+   * follows it: `o.customer.tags.name.isNot("x")` asks for a tag with another name.
+   */
   isNot(value: V): Condition;
   in(values: readonly V[]): Condition;
-  /** None of the values; a row without a value matches, and so does one whose reference on the way is empty. */
+  /**
+   * None of the values; a row without a value matches, and so does one whose reference on the way is empty, unless
+   * a list follows it.
+   */
   notIn(values: readonly V[]): Condition;
 }
 

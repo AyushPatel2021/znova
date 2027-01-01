@@ -1,11 +1,14 @@
 // The options of each view kind (decisions 4.2 part 12), read from `view-options.json`: the device classes and, per
 // kind, each option's type, default and who may change it. zn-engine reads the same file
 // (`crates/zn-engine/src/view_options.rs`, which refuses a malformed one), so `zn check` and the SDK know one table.
+// The client loads this file too (through `view-resolve.ts`), so it imports nothing of Node: the table comes by an
+// import attribute.
 
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import type { OptionScalar, OptionValueJson } from "./manifest.ts";
+import { MAX_VIEW_PAGE } from "./view-limits.ts";
+import table from "./view-options.json" with { type: "json" };
 
-import type { OptionValueJson } from "./manifest.ts";
+export type { OptionScalar, OptionValueJson };
 
 /** A device class: screens up to `max_width` CSS pixels wide and past the class before; the last has no `max_width`. */
 export interface DeviceClass {
@@ -51,4 +54,34 @@ export interface ViewOptions {
 }
 
 /** The table, read once. */
-export const VIEW_OPTIONS: ViewOptions = JSON.parse(readFileSync(fileURLToPath(new URL("./view-options.json", import.meta.url)), "utf8")) as ViewOptions;
+export const VIEW_OPTIONS: ViewOptions = table as ViewOptions;
+
+/** The identifier form an option of type `name` takes. */
+const NAME = /^[a-z][a-z0-9_]*$/;
+
+/** `map`'s own value of `name`, a name someone wrote: never what every object inherits (`constructor`). */
+export function own<T>(map: Readonly<Record<string, T>>, name: string): T | undefined {
+  return Object.hasOwn(map, name) ? map[name] : undefined;
+}
+
+/** Whether `value` is one `option` takes for one device: the build's check of what an author wrote and the reader's of what is stored, as zn-engine's `OptionType::accepts`. */
+export function accepts(option: ViewOption, value: unknown): value is OptionScalar {
+  const { type } = option;
+  switch (type.kind) {
+    case "int":
+      return whole(value, type.min, type.max);
+    case "size":
+      return whole(value, 1, MAX_VIEW_PAGE);
+    case "bool":
+      return typeof value === "boolean";
+    case "enum":
+      return typeof value === "string" && type.values.includes(value);
+    case "name":
+      return typeof value === "string" && value.length <= type.max && NAME.test(value);
+  }
+}
+
+/** Whether `value` is a whole number from `min` to `max`. */
+function whole(value: unknown, min: number, max: number): boolean {
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
+}

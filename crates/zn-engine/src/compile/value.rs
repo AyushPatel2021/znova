@@ -309,25 +309,12 @@ impl Compiler<'_> {
     /// The condition `col <op> value` for a column of `class`.
     pub(crate) fn leaf(&mut self, class: Class, col: Col, w: Walk<'_>) -> Cond {
         // The operator as written is the one checked and named, before any flip ([`Walk::compiled`]).
-        let (written, at) = (w.c, w.at);
-        if !class.ops().contains(&written.op) {
-            let valid = list(class.ops().iter().map(|o| o.as_str()));
-            let message = format!(
-                "\"{}\" does not apply to a {} field",
-                written.op.as_str(),
-                class.name()
-            );
-            self.error(
-                code::OPERATOR,
-                format!("{at}/1"),
-                message,
-                Some(format!("use one of: {valid}")),
-            );
+        if !self.takes(class, w.c.op, w.at) {
             return Cond::False;
         }
         let compiled = w.compiled();
         let c = &*compiled;
-        let vat = format!("{at}/2");
+        let vat = format!("{}/2", w.at);
         // Before any arm, the enum's among them, that would echo the value (#844).
         if let Some(pointer) = nul_at(&c.value, &vat) {
             self.error(
@@ -542,6 +529,26 @@ impl Compiler<'_> {
             )],
             Cond::True,
         ))
+    }
+
+    /// Whether a column of `class` takes the operator `op`, the one written at `at`; reported when not.
+    fn takes(&mut self, class: Class, op: Op, at: &str) -> bool {
+        if class.ops().contains(&op) {
+            return true;
+        }
+        let valid = list(class.ops().iter().map(|o| o.as_str()));
+        let message = format!(
+            "\"{}\" does not apply to a {} field",
+            op.as_str(),
+            class.name()
+        );
+        self.error(
+            code::OPERATOR,
+            format!("{at}/1"),
+            message,
+            Some(format!("use one of: {valid}")),
+        );
+        false
     }
 }
 

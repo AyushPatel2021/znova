@@ -305,7 +305,9 @@ fn row_in(w: &mut Writer, cols: &[Col], rows: &[Vec<Value>]) -> Result<(), Rende
 /// An `UPDATE`, `DELETE` or `SELECT ... FOR UPDATE` that waited for another writer judges the row's new
 /// version again. It runs a subplan again for that version, but an anti join keeps the "no match" it
 /// found for the old one, so a row the other writer moved out of the condition would be written. Those
-/// statements keep `IS NOT TRUE` (docs/decisions.md section 4 "Filters").
+/// statements keep `IS NOT TRUE` (docs/decisions.md section 4 "Filters"). A `Recompute` reads its rows in
+/// a subquery, whose version from before the wait Postgres keeps in either form; it has the safe form
+/// like every write, and its caller locks the rows first.
 fn not_exists(w: &mut Writer, e: &Exists) -> Result<(), RenderError> {
     w.push("NOT ");
     exists(w, e)

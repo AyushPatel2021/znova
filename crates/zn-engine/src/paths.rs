@@ -9,7 +9,8 @@
 //! - every term of a model's default `order` (one index covers them all, [`orders`]);
 //! - every condition of a record rule's filter or a schedule's filter that a B-tree serves: `=`,
 //!   `<`, `<=`, `>`, `>=`, `in` (and `= null`), outside any `not`; a negation (`!=`, `not_in`, a
-//!   `not`) selects most rows and renders `IS NOT TRUE`, which no index serves, so it needs none; a
+//!   `not`) selects most rows and renders `IS NOT TRUE` or `NOT EXISTS`, which no index of the
+//!   column serves, so it needs none; a
 //!   substring match (`contains`, `icontains`, `starts_with`) is a [`Cover::Substring`]; `= null`
 //!   through references (`customer.region = null`) also matches an empty reference, so it compiles to
 //!   a `NOT EXISTS` (`compile/flip.rs`) and is a negation here too;

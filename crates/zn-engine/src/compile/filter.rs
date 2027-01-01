@@ -196,8 +196,8 @@ impl<'a> Compiler<'a> {
                     _ => Cond::Or(parts),
                 }
             }
-            // Two-valued: the renderer emits `(inner) IS NOT TRUE`, so rows where `inner` is unknown
-            // (a null compared) match the negation.
+            // Two-valued: the renderer emits `(inner) IS NOT TRUE` (or `NOT EXISTS`, never unknown), so
+            // rows where `inner` is unknown (a null compared) match the negation.
             Filter::Not(inner) => {
                 let at = format!("{at}/not");
                 match self.node(model, alias, inner, &at, reader, !negated) {
@@ -564,7 +564,7 @@ fn names_user(v: &FilterValue) -> bool {
 
 /// A condition on `$ctx user` when there is no user (a run as a role): it never lets a row in, so
 /// `False`, or `True` where an odd number of `not`s enclose it and turn it into `False`. Bound as a
-/// value instead, `!=`, `not_in` and `not` would match rows (`not` renders `IS NOT TRUE`).
+/// value instead, `!=`, `not_in` and `not` would match rows (`not` is two-valued).
 fn no_user(negated: bool) -> Cond {
     if negated { Cond::True } else { Cond::False }
 }
