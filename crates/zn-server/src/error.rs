@@ -147,7 +147,7 @@ pub mod code {
     pub const RELIED: &str = "ZN-H446";
     /// `409`: an update or a delete of a record its model's `immutable_when` locks
     /// (`records/locked.rs`, docs/decisions.md 2.2 "Locked records").
-    pub const LOCKED: &str = "ZN-H449";
+    pub const IMMUTABLE: &str = "ZN-H449";
 }
 
 impl ApiError {

@@ -211,7 +211,7 @@ fn sets_off(
 fn locked(id: i64) -> ApiError {
     ApiError::new(
         StatusCode::CONFLICT,
-        code::LOCKED,
+        code::IMMUTABLE,
         format!("record {id} is locked and can no longer change"),
     )
     .fix("leave the record as it is and record the correction in another one")

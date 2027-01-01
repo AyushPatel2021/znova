@@ -2022,7 +2022,7 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
 
     | Writer | Judged |
     |---|---|
-    | record routes, actions, schedules, children written with their parent, changes of links only | yes |
+    | record routes, actions, schedules, a change of links only | yes |
     | settles: stored computes and re-fitted amounts | no: they follow their inputs, and refusing would fail a write on records its caller may not read |
     | a number drawn at the commit (7.17) | no: it belongs to the write that locked the record |
     | installs, shipped data and recomputes (5) | no: the framework writes, for no caller |

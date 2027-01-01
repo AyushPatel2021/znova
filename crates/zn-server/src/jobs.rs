@@ -279,7 +279,9 @@ pub(crate) fn failure(e: &ApiError) -> Failure {
         return Failure::Later(relied_wait());
     }
     let retry = match e.code {
-        c::VERSION | c::NO_RECORD | c::LOCKED | c::UNAVAILABLE | c::TIMEOUT | c::INTERNAL => true,
+        c::VERSION | c::NO_RECORD | c::IMMUTABLE | c::UNAVAILABLE | c::TIMEOUT | c::INTERNAL => {
+            true
+        }
         // `503` is the engine out of time, memory or threads; `422` threw, `500` broke the contract.
         c::LOGIC => e.status == axum::http::StatusCode::SERVICE_UNAVAILABLE,
         _ => e.retry_after.is_some(),
@@ -583,7 +585,7 @@ mod tests {
         let retried = [
             (StatusCode::CONFLICT, c::VERSION),
             (StatusCode::NOT_FOUND, c::NO_RECORD),
-            (StatusCode::CONFLICT, c::LOCKED),
+            (StatusCode::CONFLICT, c::IMMUTABLE),
             (StatusCode::SERVICE_UNAVAILABLE, c::UNAVAILABLE),
             (StatusCode::SERVICE_UNAVAILABLE, c::TIMEOUT),
             (StatusCode::INTERNAL_SERVER_ERROR, c::INTERNAL),
