@@ -4,13 +4,15 @@
 //! ([`zn_sql::files::blobs`], rule 7), its routes zn-server's.
 //!
 //! An upload, in order (the server's route drives it):
-//! 1. [`Files::admit`]: an upload slot of the process and of the tenant's share (`503 ZN-F236`), never
-//!    queued.
+//! 1. [`Files::admit`]: an upload slot of the process, within the tenant's and the user's share
+//!    (`503 ZN-F236`), never queued.
 //! 2. [`Files::begin`]: the tenant's uploads per minute (`429 ZN-F249`), a spool file and its first
 //!    spool step.
 //! 3. [`Upload::push`] per body chunk under the server's [`Pace`], then [`Upload::finish`].
 //! 4. [`Files::commit`]: wave 1 (1 round trip; a known blob ends here), the store write, wave 2 (1 round
-//!    trip). The spool file goes when the [`Spooled`] is dropped.
+//!    trip).
+//! 5. [`Spooled::remove`]: the spool file goes, then the slot and the spool bytes come back. An upload
+//!    that ends anywhere else is dropped, which does the same as a task of its own.
 
 #![forbid(unsafe_code)]
 
@@ -27,11 +29,17 @@ pub mod store;
 pub mod types;
 mod upload;
 
+use std::fs::File;
+use std::io;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use zn_fair::{Busy, Fair, FairStats};
 use zn_sql::query::TenantId;
+
+use crate::error::{Slots, spool_io, spool_step};
+use crate::spool::Held;
 
 pub use commit::{Meta, Stored};
 pub use error::FilesError;
@@ -64,6 +72,8 @@ impl Counters {
 pub struct FilesStats {
     /// The upload slots (`ZN_FILES_UPLOADS`, a tenant at most `ZN_FILES_UPLOADS_PER_TENANT`).
     pub uploads: FairStats,
+    /// The same slots by user (`ZN_FILES_UPLOADS_PER_USER`): a key is one user of one tenant.
+    pub uploads_user: FairStats,
     /// The spool, in 1 MiB permits (`ZN_FILES_SPOOL_BYTES`, `ZN_FILES_SPOOL_TENANT_BYTES`).
     pub spool: FairStats,
     /// The blocking file steps (`ZN_FILES_STORE_STEPS`, `ZN_FILES_STORE_STEPS_PER_TENANT`).
@@ -86,6 +96,8 @@ pub struct Files {
     pub(crate) store: Store,
     pub(crate) spool: Spool,
     slots: Fair<TenantId>,
+    /// Each user's share of their tenant's upload slots.
+    user_slots: Fair<(TenantId, i64)>,
     spool_share: Fair<TenantId>,
     /// The blocking file steps, shared with the store.
     pub(crate) steps: Steps,
@@ -111,6 +123,14 @@ impl Files {
         let steps = Fair::new(settings.store_steps, settings.store_steps_per_tenant)
             .map_err(|e| setting("ZN_FILES_STORE_STEPS_PER_TENANT", e))?;
         let steps = Steps::new(steps, Steps::wait_for(settings.store_timeout));
+        let slots = Fair::new(settings.uploads, settings.uploads_per_tenant)
+            .map_err(|e| setting("ZN_FILES_UPLOADS_PER_TENANT", e))?;
+        let user_slots = Fair::new(settings.uploads, settings.uploads_per_user)
+            .map_err(|e| setting("ZN_FILES_UPLOADS_PER_USER", e))?;
+        let (total, per_tenant) = settings.spool_permits();
+        let spool_share =
+            Fair::new(total, per_tenant).map_err(|e| setting("ZN_FILES_SPOOL_TENANT_BYTES", e))?;
+        // After every share, so a refused one leaves no directory behind.
         let spool = Spool::open(&settings.spool_dir)?;
         let store = match kind {
             StoreKind::Local { dir } => {
@@ -123,11 +143,6 @@ impl Files {
                 }
             }
         };
-        let slots = Fair::new(settings.uploads, settings.uploads_per_tenant)
-            .map_err(|e| setting("ZN_FILES_UPLOADS_PER_TENANT", e))?;
-        let (total, per_tenant) = settings.spool_permits();
-        let spool_share =
-            Fair::new(total, per_tenant).map_err(|e| setting("ZN_FILES_SPOOL_TENANT_BYTES", e))?;
         let rates = rates::Rates::new(
             settings.tenant_uploads_per_minute,
             settings.tenant_upload_bytes_per_minute,
@@ -137,6 +152,7 @@ impl Files {
             store,
             spool,
             slots,
+            user_slots,
             spool_share,
             steps,
             rates,
@@ -155,41 +171,78 @@ impl Files {
         &self.store
     }
 
-    /// An upload slot for `tenant`, now or never.
+    /// An upload slot for `user` of `tenant`, now or never. The user's share is asked first, so a user
+    /// at it never takes a slot of their tenant, not even for a moment.
     ///
     /// # Errors
-    /// `ZN-F236`, saying whether the process or the tenant's share is full.
-    pub fn admit(&self, tenant: TenantId) -> Result<Slot, FilesError> {
-        match self.slots.try_acquire(&tenant, 1) {
-            Ok(share) => Ok(Slot {
-                tenant,
-                _share: share,
-            }),
-            Err(busy) => Err(FilesError::Busy {
-                tenant: busy == Busy::Key,
-            }),
-        }
+    /// `ZN-F236`, saying whether the process, the tenant's share or the user's is full.
+    pub fn admit(&self, tenant: TenantId, user: i64) -> Result<Slot, FilesError> {
+        let refused = |busy: Busy, share: Slots| {
+            FilesError::Busy(match busy {
+                Busy::Total => Slots::Process,
+                Busy::Key => share,
+            })
+        };
+        let own = self
+            .user_slots
+            .try_acquire(&(tenant, user), 1)
+            .map_err(|busy| refused(busy, Slots::User))?;
+        let share = self
+            .slots
+            .try_acquire(&tenant, 1)
+            .map_err(|busy| refused(busy, Slots::Tenant))?;
+        Ok(Slot {
+            tenant,
+            _share: share,
+            _user: own,
+        })
     }
 
     /// Starts the upload in `slot`, of at most `limit` bytes, at `now`.
     ///
     /// # Errors
     /// `ZN-F249` past the tenant's uploads per minute, `ZN-F237` when the spool has no step free,
-    /// or a spool failure.
-    pub fn begin(&self, slot: Slot, limit: u64, now: Instant) -> Result<Upload<'_>, FilesError> {
+    /// `ZN-F250` when no file step is, or a spool failure.
+    pub async fn begin(
+        &self,
+        slot: Slot,
+        limit: u64,
+        now: Instant,
+    ) -> Result<Upload<'_>, FilesError> {
+        self.begin_with(slot, limit, now, spool::create).await
+    }
+
+    /// [`Files::begin`], the spool file made by `create` (a test stalls it there).
+    ///
+    /// The slot and the spool bytes move into the blocking step: a caller cut meanwhile leaves them
+    /// with the thread, and they come back once the file it makes is gone again. Until the step has its
+    /// permit there is no file, so a refusal gives them back at once.
+    async fn begin_with(
+        &self,
+        slot: Slot,
+        limit: u64,
+        now: Instant,
+        create: impl FnOnce(&Path) -> io::Result<File> + Send + 'static,
+    ) -> Result<Upload<'_>, FilesError> {
         self.rates.request(slot.tenant, now)?;
-        let spool = self
+        let bytes = self
             .spool_share
             .try_acquire(&slot.tenant, 1)
             .map_err(|_| FilesError::SpoolFull)?;
-        let (file, removal) = self.spool.create()?;
+        let path = self.spool.new_path()?;
+        let permit = self.steps.permit(slot.tenant).await?;
+        let steps = self.steps.clone();
+        let held = permit
+            .run(move || {
+                let file = create(&path).map_err(|e| spool_io(&e))?;
+                Ok(Held::new(file, path, bytes, slot, steps))
+            })
+            .await
+            .map_err(spool_step)?;
         Ok(Upload {
             files: self,
-            slot,
+            held,
             limit,
-            spool,
-            file: std::sync::Arc::new(file),
-            removal,
             hasher: aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256),
             len: 0,
         })
@@ -201,6 +254,7 @@ impl Files {
         let c = &self.counters;
         FilesStats {
             uploads: self.slots.stats(),
+            uploads_user: self.user_slots.stats(),
             spool: self.spool_share.stats(),
             steps: self.steps.stats(),
             hits: c.hits.load(Ordering::Relaxed),

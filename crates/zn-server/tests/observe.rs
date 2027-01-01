@@ -1436,3 +1436,45 @@ fn the_egress_client_is_scraped_once_set_and_set_once() -> Result {
         Ok(())
     })?
 }
+
+#[test]
+fn the_upload_slots_are_reported_by_tenant_and_by_user() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let root =
+            std::env::temp_dir().join(format!("zn-server-observe-files-{}", std::process::id()));
+        let settings = zn_files::Settings {
+            store: Some(zn_files::StoreKind::Local {
+                dir: root.join("files"),
+            }),
+            spool_dir: root.join("spool"),
+            uploads: 4,
+            uploads_per_tenant: 2,
+            uploads_per_user: 1,
+            ..zn_files::Settings::default()
+        };
+        s.state
+            .set_files(zn_files::Files::open(settings)?.ok_or("no store")?);
+        let files = s.state.files().ok_or("no files")?;
+        // One user at their share, refused once more: counted for the user, not for the tenant.
+        let held = files.admit(s.acme, 7)?;
+        assert!(files.admit(s.acme, 7).is_err());
+        let text = scrape(&s);
+        for pool in ["files_uploads", "files_uploads_user"] {
+            let refused = u8::from(pool == "files_uploads_user");
+            for line in [
+                format!("zn_fair_permits{{pool=\"{pool}\"}} 4"),
+                format!("zn_fair_in_use{{pool=\"{pool}\"}} 1"),
+                format!("zn_fair_keys{{pool=\"{pool}\"}} 1"),
+                format!("zn_fair_refused_total{{pool=\"{pool}\",bound=\"key\"}} {refused}"),
+                format!("zn_fair_refused_total{{pool=\"{pool}\",bound=\"total\"}} 0"),
+            ] {
+                assert!(text.lines().any(|l| l == line), "{line} in {text}");
+            }
+        }
+        drop(held);
+        files.close();
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    })?
+}

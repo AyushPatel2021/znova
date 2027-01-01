@@ -2098,7 +2098,7 @@ impl Config {
     }
 
     /// `ZN-H430` naming `ZN_BLOCKING_THREADS` when a filestore's file steps could take more than
-    /// half the blocking pool. Every blocking file step, an upload's spool writes and sniff included,
+    /// half the blocking pool. Every blocking file step, each touch of an upload's spool file included,
     /// holds one of these permits while it has a thread, and steps stuck on a stalled disk keep
     /// theirs, so the steps alone bound the threads file work can hold; an upload slot holds none
     /// between its steps, so uploads do not count.

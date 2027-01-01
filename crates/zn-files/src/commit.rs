@@ -101,7 +101,7 @@ impl Files {
             }
             let started = Instant::now();
             let source = Source {
-                path: spooled.removal.path(),
+                path: spooled.held.path(),
                 len: spooled.len,
                 sha256: &spooled.sha256,
             };
