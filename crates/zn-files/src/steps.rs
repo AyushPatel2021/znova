@@ -9,8 +9,10 @@
 //! to the blocking pool's size: password hashing, sandbox builds and the other tenants' work keep
 //! their threads. A step that gets no permit within its wait answers `503 ZN-F250`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use zn_fair::{Busy, Fair, FairStats, Share};
 use zn_sql::query::TenantId;
 
@@ -100,9 +102,31 @@ impl Permit {
     }
 }
 
+/// The turns at one spool file: one step at a time. A step moves its [`Turn`] into the blocking thread,
+/// so a turn ends with the step and not with its caller, and the removal, which takes the last turn,
+/// finds no step left on the file (`crate::spool::Held`).
+#[derive(Debug, Clone, Default)]
+pub struct Turns(Arc<Mutex<()>>);
+
+impl Turns {
+    /// The next turn, once the step before it has ended. Always asked for before the step's permit, so
+    /// that nobody waits here holding one. It has no bound of its own: the caller's timeout is its
+    /// bound, and a removal waits as long as the step it follows.
+    pub(crate) async fn take(&self) -> Turn {
+        Turn {
+            _held: self.0.clone().lock_owned().await,
+        }
+    }
+}
+
+/// One step's turn at a spool file, given up when dropped ([`Turns::take`]).
+#[derive(Debug)]
+pub(crate) struct Turn {
+    _held: OwnedMutexGuard<()>,
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 

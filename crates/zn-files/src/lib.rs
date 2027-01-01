@@ -72,7 +72,8 @@ impl Counters {
 pub struct FilesStats {
     /// The upload slots (`ZN_FILES_UPLOADS`, a tenant at most `ZN_FILES_UPLOADS_PER_TENANT`).
     pub uploads: FairStats,
-    /// The same slots by user (`ZN_FILES_UPLOADS_PER_USER`): a key is one user of one tenant.
+    /// The same slots by user (`ZN_FILES_UPLOADS_PER_USER`): a key is one user of one tenant. Its total
+    /// is twice `uploads`', so a full process is refused and counted there.
     pub uploads_user: FairStats,
     /// The spool, in 1 MiB permits (`ZN_FILES_SPOOL_BYTES`, `ZN_FILES_SPOOL_TENANT_BYTES`).
     pub spool: FairStats,
@@ -96,7 +97,7 @@ pub struct Files {
     pub(crate) store: Store,
     pub(crate) spool: Spool,
     slots: Fair<TenantId>,
-    /// Each user's share of their tenant's upload slots.
+    /// Each user's share of their tenant's upload slots; its total is no bound on the uploads.
     user_slots: Fair<(TenantId, i64)>,
     spool_share: Fair<TenantId>,
     /// The blocking file steps, shared with the store.
@@ -125,8 +126,13 @@ impl Files {
         let steps = Steps::new(steps, Steps::wait_for(settings.store_timeout));
         let slots = Fair::new(settings.uploads, settings.uploads_per_tenant)
             .map_err(|e| setting("ZN_FILES_UPLOADS_PER_TENANT", e))?;
-        let user_slots = Fair::new(settings.uploads, settings.uploads_per_user)
-            .map_err(|e| setting("ZN_FILES_UPLOADS_PER_USER", e))?;
+        // Twice the slots, so that only `slots` ever says the process is full: a user's share is taken
+        // first, and with the same total a full process would be refused and counted here instead.
+        let user_slots = Fair::new(
+            settings.uploads.saturating_mul(2),
+            settings.uploads_per_user,
+        )
+        .map_err(|e| setting("ZN_FILES_UPLOADS_PER_USER", e))?;
         let (total, per_tenant) = settings.spool_permits();
         let spool_share =
             Fair::new(total, per_tenant).map_err(|e| setting("ZN_FILES_SPOOL_TENANT_BYTES", e))?;
@@ -271,7 +277,8 @@ impl Files {
         self.spool.dir()
     }
 
-    /// Removes this instance's spool directory (at stop).
+    /// Removes this instance's spool directory (at stop, once serving has ended). The one touch of the
+    /// spool that is no file step: it blocks the thread that calls it.
     pub fn close(&self) {
         self.spool.close();
     }

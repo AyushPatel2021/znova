@@ -16116,7 +16116,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     (2027-01-01, #1008): an upload may take 90 minutes, so eight slow ones by one person kept every colleague at
     `503 ZN-F236` that long. Half leaves one person several files at once and always leaves slots to the others;
     a tenant share of one cannot be split, so there the first to come holds it. The user's share is taken first,
-    so a user at it never takes a slot of the tenant, not even for a moment. `ZN_FILES_DOWNLOADS` 256 (1 to 65536) and `ZN_FILES_DOWNLOADS_PER_TENANT` 64 (1 to 65536,
+    so a user at it never takes a slot of the tenant, not even for a moment. The pool by user has twice
+    `ZN_FILES_UPLOADS` permits: with the same total, a full process would be refused there first and never
+    counted for `files_uploads`, where an operator looks for it. `ZN_FILES_DOWNLOADS` 256 (1 to 65536) and `ZN_FILES_DOWNLOADS_PER_TENANT` 64 (1 to 65536,
     at most `ZN_FILES_DOWNLOADS`).
   - `ZN_FILES_SPOOL_BYTES` 4 GiB (64 MiB to 16 TiB) and `ZN_FILES_SPOOL_TENANT_BYTES` 1 GiB (64 MiB to
     `ZN_FILES_SPOOL_BYTES`), a tenant's share.
@@ -16466,6 +16468,8 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     the body is read (rule 9).
   - *Every step under a bound.* The body's frames wait at most to the pace's deadline; each spool write,
     the file's creation and the sniff run within the request's end (`ZN_FILES_UPLOAD_TIMEOUT_MS`, then `408 ZN-F235`);
+    the first rate window opens once the spool file is made (2027-01-01), since making it may wait half the store
+    timeout for a step, as long as a window, and a client that sent at once would be told it was too slow;
     each store call within `ZN_FILES_STORE_TIMEOUT_MS` (`503 ZN-F244`). A local store call runs on the
     blocking pool, which cannot cancel it: past its timeout the upload answers while the thread
     finishes the `fsync` or link on its own, and its slot comes back with its spool file's removal (next point).
@@ -16483,12 +16487,19 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     the spool file are such steps too* (2027-01-01, #1007): on an async thread, a hung spool disk stopped as many
     threads as there were uploads, and with them every other request. The open file, its path, the spool bytes
     and the upload slot are one value that moves into both steps, so a request cut while its file is made never
-    gives the slot back while the file exists. A stored upload's removal is awaited before the answer, so the
+    gives the slot back while the file exists. The steps on one spool file (each write, the sniff, the store's
+    `fsync` and link, the removal) take turns (`zn_files::steps::Turns`), and the turn goes with the blocking
+    thread as the permit does, so after a cut in the middle of a write the removal first waits for that write to
+    end: the slot and the bytes never come back while a step still has the file open. The turn is taken before
+    the permit, so nobody waits for a turn holding one. A stored upload's removal is awaited before the answer, so the
     client's next file finds its slot free, but for one second at most (`zn_files::spool::REMOVE_WAIT`, a constant
     and no setting: it only decides when a stored file's answer stops waiting), and it never changes the answer;
     past that, and after a refusal or a cut, the removal is a task of its own that asks for its permit until it
-    has one. Each such task holds an upload slot, so they are never more than `ZN_FILES_UPLOADS`; what a stop
-    leaves goes with the instance's directory. The cost: on a stalled disk a refused upload's slot comes back
+    has one. Each such task holds an upload slot, so they are never more than `ZN_FILES_UPLOADS`; each try that
+    gets none (one per half store timeout) is one more refusal of the pool `files_steps`, so on a stalled disk that
+    count grows with no request refused. What a stop leaves goes with the instance's directory, which
+    `Files::close` removes on the thread that stops the server, outside the steps: serving has ended by then, so
+    it holds up no request. The cost: on a stalled disk a refused upload's slot comes back
     when the disk does, which is the bound we want. Spool writes are awaited
     one at a time, and every spool write runs as one of these steps, so every write is inside the bound. Metrics:
     the pool `files_steps`, and `files_uploads` and `files_uploads_user` for the upload slots by tenant and by user

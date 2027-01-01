@@ -70,8 +70,8 @@ pub struct Settings {
     /// to a record; collection takes a file no record references only after this and an hour more.
     pub unused_grace: Duration,
     /// `ZN_FILES_STORE_STEPS` (64, 1 to 4,096): blocking file steps at once in this process (store
-    /// calls, chunk reads, a spool file made, written, sniffed or removed), each holding its permit until its thread is done
-    /// (`crate::steps`); with `ZN_FILES_UPLOADS` at most half the server's `ZN_BLOCKING_THREADS`.
+    /// calls, chunk reads, a spool file made, written, sniffed or removed), each holding its permit
+    /// until its thread is done (`crate::steps`); at most half the server's `ZN_BLOCKING_THREADS`.
     pub store_steps: u32,
     /// `ZN_FILES_STORE_STEPS_PER_TENANT` (16, 1 to `ZN_FILES_STORE_STEPS`): one tenant's share.
     pub store_steps_per_tenant: u32,

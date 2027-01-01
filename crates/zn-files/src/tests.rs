@@ -231,9 +231,13 @@ fn a_user_at_their_share_leaves_the_tenants_other_slots_to_their_colleagues() {
     assert_eq!(in_use(), (1, 1));
     drop(first);
     assert!(files.admit(T1, U1).is_ok(), "the share came back");
-    let s = files.stats().uploads_user;
-    assert_eq!((s.total, s.per_key, s.in_use), (3, 1, 0));
-    assert_eq!(s.busy_key, 1);
+    // Each refusal is counted where its bound is: the full process by the slots, never by the users'.
+    let s = files.stats();
+    let (slots, users) = (s.uploads, s.uploads_user);
+    assert_eq!((slots.total, slots.per_key, slots.in_use), (3, 2, 0));
+    assert_eq!((slots.busy_total, slots.busy_key), (1, 1));
+    assert_eq!((users.total, users.per_key, users.in_use), (6, 1, 0));
+    assert_eq!((users.busy_total, users.busy_key), (0, 1));
 }
 
 #[test]
@@ -577,6 +581,69 @@ fn a_stored_upload_never_waits_for_a_stalled_disk_to_remove_its_spool_file() {
         cleared(&files).await;
         // The same through the door the server uses.
         spooled().await.remove().await;
+        cleared(&files).await;
+    });
+}
+
+#[test]
+fn an_upload_cut_in_the_middle_of_a_step_keeps_its_slot_until_the_step_ends() {
+    let t = Temp::new("middle");
+    // Steps to spare, so nothing but the step on the file holds the removal back.
+    let files = open(settings(&t.0));
+    rt().block_on(async {
+        let up = begin(&files, T1, MIB, Instant::now())
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (release, disk) = mpsc::channel::<()>();
+        // The disk stalls in the middle of a write, and the upload is cut there.
+        tokio::select! {
+            biased;
+            early = up.held.step(move |_| {
+                let _ = disk.recv();
+                Ok(())
+            }) => panic!("the write ended on a stalled disk: {early:?}"),
+            () = until("the stalled write", || files.stats().steps.in_use == 1) => {}
+        }
+        drop(up);
+        // One thread runs the tasks in the order they were spawned: the removal had its go before this.
+        let _ = tokio::spawn(async {}).await;
+        let s = files.stats();
+        assert_eq!(
+            (s.uploads.in_use, s.uploads_user.in_use, s.spool.in_use),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            (s.steps.in_use, s.steps.waiters),
+            (1, 0),
+            "the removal takes no permit, and waits for none, before the write has ended"
+        );
+        assert_eq!(spool_files(&files), 1);
+        let _ = release.send(());
+        cleared(&files).await;
+        assert!(files.admit(T1, U1).is_ok());
+    });
+}
+
+#[test]
+fn a_cut_while_the_end_of_a_stored_upload_waits_stops_no_removal() {
+    let t = Temp::new("waiting");
+    let files = open(one_step(&t.0));
+    rt().block_on(async {
+        let up = begin(&files, T1, MIB, Instant::now())
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let spooled = up.finish().await.unwrap_or_else(|e| panic!("{e}"));
+        let release = stall(&files).await;
+        // The client leaves while its stored upload waits for the spool file to go.
+        tokio::select! {
+            biased;
+            () = spooled.held.remove(HANG) => panic!("it was removed without a file step"),
+            () = until("the waiting removal", || files.stats().steps.waiters == 1) => {}
+        }
+        assert_eq!(files.stats().steps.waiters, 1, "the removal still waits");
+        assert_eq!(files.stats().uploads.in_use, 1);
+        assert_eq!(spool_files(&files), 1);
+        drop(release);
         cleared(&files).await;
     });
 }

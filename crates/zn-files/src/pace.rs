@@ -96,6 +96,12 @@ impl Pace {
     pub fn ends(&self) -> Instant {
         self.ends
     }
+
+    /// The body is asked for from `now` on: the first window opens then, since a client is not slow while
+    /// the server still waits for its own spool disk. The end of the whole request stays.
+    pub fn opened(&mut self, now: Instant) {
+        self.window_start = now;
+    }
 }
 
 #[cfg(test)]
@@ -149,6 +155,26 @@ mod tests {
             slow(p.arrived(t0 + Duration::from_secs(45), 1)),
             "ZN_FILES_UPLOAD_TIMEOUT_MS"
         );
+    }
+
+    #[test]
+    fn the_first_window_opens_with_the_body_and_the_end_stays() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut p = Pace::with(t0, W, 100, Duration::from_secs(80));
+        // The spool file took 29 s: a client that sent at once still has its whole window.
+        p.opened(at(29));
+        assert_eq!(p.deadline(), at(59));
+        assert!(p.arrived(at(31), 100).is_ok(), "two seconds into it");
+        assert!(p.waited(at(59)).is_ok());
+        // The next window would end at 89 s, past the request's end, which did not move.
+        assert_eq!((p.deadline(), p.ends()), (at(80), at(80)));
+        assert_eq!(slow(p.waited(at(80))), "ZN_FILES_UPLOAD_TIMEOUT_MS");
+        // The window is held to its bytes as before.
+        let mut p = Pace::with(t0, W, 100, Duration::from_secs(80));
+        p.opened(at(29));
+        assert!(p.arrived(at(31), 99).is_ok());
+        assert_eq!(slow(p.waited(at(59))), "ZN_FILES_UPLOAD_MIN_RATE");
     }
 
     #[test]

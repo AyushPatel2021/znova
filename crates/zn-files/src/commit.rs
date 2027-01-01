@@ -104,6 +104,7 @@ impl Files {
                 path: spooled.held.path(),
                 len: spooled.len,
                 sha256: &spooled.sha256,
+                turns: spooled.held.turns(),
             };
             self.store
                 .put(

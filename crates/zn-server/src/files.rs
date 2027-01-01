@@ -273,6 +273,8 @@ async fn upload(
     let started = Instant::now();
     let mut pace = Pace::new(started, settings);
     let mut upload = by(pace.ends(), files.begin(slot, limit, started)).await?;
+    // Making the spool file may have waited for a busy disk, which the client's rate does not pay for.
+    pace.opened(Instant::now());
     let mut body = body;
     loop {
         let deadline = tokio::time::Instant::from_std(pace.deadline());

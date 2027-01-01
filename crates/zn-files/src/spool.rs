@@ -19,7 +19,7 @@ use zn_fair::Share;
 use zn_sql::query::TenantId;
 
 use crate::error::{FilesError, spool_io, spool_step};
-use crate::steps::Steps;
+use crate::steps::{Steps, Turns};
 use crate::upload::Slot;
 
 /// `count` random bytes as lowercase hex.
@@ -75,7 +75,8 @@ impl Spool {
         Ok(self.dir.join(random_hex(16)?))
     }
 
-    /// Removes the directory and whatever is left in it (at stop, once no upload is in flight).
+    /// Removes the directory and whatever is left in it (at stop, once no upload is in flight). It blocks
+    /// the thread that calls it: no request is served any more, so there is none to hold up.
     pub fn close(&self) {
         if let Err(e) = std::fs::remove_dir_all(&self.dir)
             && e.kind() != io::ErrorKind::NotFound
@@ -111,9 +112,15 @@ const ASK_AGAIN: Duration = Duration::from_millis(100);
 /// blocking pool under a file step's permit, and only then do the slot and the bytes come back: a disk
 /// that stalls holds up this upload's slot, never an async thread, and removals waiting for a permit are
 /// at most as many as there are slots.
+///
+/// A step that outlives its caller (a request cut in the middle of a write) still has the file open, so
+/// the removal waits for that step's turn to end before it asks for a permit: nothing comes back while
+/// any step is on the file.
 pub(crate) struct Held {
     tenant: TenantId,
     steps: Steps,
+    /// The steps on the file, one at a time, the removal last.
+    turns: Turns,
     /// `None` once the removal took them.
     parts: Option<Parts>,
 }
@@ -139,8 +146,10 @@ impl Parts {
         drop(self.slot);
     }
 
-    /// [`Parts::remove`] as a blocking file step, asked for until a permit comes free.
-    async fn remove_in_step(self, steps: Steps) {
+    /// [`Parts::remove`] as a blocking file step, once the step before it has ended, asked for until a
+    /// permit comes free.
+    async fn remove_in_step(self, steps: Steps, turns: Turns) {
+        let _turn = turns.take().await;
         let permit = loop {
             match steps.permit(self.slot.tenant).await {
                 Ok(permit) => break permit,
@@ -176,6 +185,7 @@ impl Held {
         Self {
             tenant: slot.tenant,
             steps,
+            turns: Turns::default(),
             parts: Some(Parts {
                 file: Arc::new(file),
                 path,
@@ -195,6 +205,11 @@ impl Held {
             .map_or_else(|| Path::new(""), |p| p.path.as_path())
     }
 
+    /// The turns at the file, for the store's write of it, which is a step of the driver's.
+    pub(crate) fn turns(&self) -> &Turns {
+        &self.turns
+    }
+
     /// Reserves spool bytes up to `permits` in all, now or never.
     ///
     /// # Errors
@@ -208,7 +223,8 @@ impl Held {
             .map_err(|_| FilesError::SpoolFull)
     }
 
-    /// Runs `f` on the file as one blocking step of the tenant.
+    /// Runs `f` on the file as one blocking step of the tenant, after the step before it. A caller that
+    /// lets go meanwhile leaves the file to the thread until `f` returns.
     ///
     /// # Errors
     /// `ZN-F250` when no file step is free, or the spool's own failure.
@@ -217,8 +233,15 @@ impl Held {
         f: impl FnOnce(&File) -> io::Result<T> + Send + 'static,
     ) -> Result<T, FilesError> {
         let file = self.parts.as_ref().ok_or_else(gone)?.file.clone();
+        let turn = self.turns.take().await;
         self.steps
-            .run(self.tenant, move || f(&file).map_err(|e| spool_io(&e)))
+            .run(self.tenant, move || {
+                let done = f(&file).map_err(|e| spool_io(&e));
+                // Before the turn ends, so the last close is the removal's.
+                drop(file);
+                drop(turn);
+                done
+            })
             .await
             .map_err(spool_step)
     }
@@ -236,7 +259,7 @@ impl Held {
     fn start(&mut self) -> Option<JoinHandle<()>> {
         let parts = self.parts.take()?;
         if let Ok(runtime) = Handle::try_current() {
-            Some(runtime.spawn(parts.remove_in_step(self.steps.clone())))
+            Some(runtime.spawn(parts.remove_in_step(self.steps.clone(), self.turns.clone())))
         } else {
             parts.remove();
             None

@@ -21,6 +21,7 @@ use zn_obs::queue::Memory;
 use zn_server::logging::{self, Format};
 use zn_server::metrics::{Limits, Metrics, Token};
 use zn_server::observe::{self, ROUTES, Settings, UNMATCHED};
+use zn_sql::query::TenantId;
 
 /// The log lines of this test binary, captured once.
 fn capture() -> &'static (Memory, Option<logging::Logs>) {
@@ -1457,17 +1458,25 @@ fn the_upload_slots_are_reported_by_tenant_and_by_user() -> Result {
             .set_files(zn_files::Files::open(settings)?.ok_or("no store")?);
         let files = s.state.files().ok_or("no files")?;
         // One user at their share, refused once more: counted for the user, not for the tenant.
-        let held = files.admit(s.acme, 7)?;
+        let mut held = vec![files.admit(s.acme, 7)?];
         assert!(files.admit(s.acme, 7).is_err());
+        // Then every slot of the process is taken: counted for the slots, not for the user.
+        held.push(files.admit(s.acme, 8)?);
+        held.push(files.admit(s.beta, 7)?);
+        held.push(files.admit(s.beta, 8)?);
+        assert!(files.admit(TenantId(s.beta.0 + 1), 7).is_err());
         let text = scrape(&s);
-        for pool in ["files_uploads", "files_uploads_user"] {
-            let refused = u8::from(pool == "files_uploads_user");
+        // Permits, keys, and refusals by key and by total.
+        for (pool, permits, keys, by_key, by_total) in [
+            ("files_uploads", 4, 2, 0, 1),
+            ("files_uploads_user", 8, 4, 1, 0),
+        ] {
             for line in [
-                format!("zn_fair_permits{{pool=\"{pool}\"}} 4"),
-                format!("zn_fair_in_use{{pool=\"{pool}\"}} 1"),
-                format!("zn_fair_keys{{pool=\"{pool}\"}} 1"),
-                format!("zn_fair_refused_total{{pool=\"{pool}\",bound=\"key\"}} {refused}"),
-                format!("zn_fair_refused_total{{pool=\"{pool}\",bound=\"total\"}} 0"),
+                format!("zn_fair_permits{{pool=\"{pool}\"}} {permits}"),
+                format!("zn_fair_in_use{{pool=\"{pool}\"}} 4"),
+                format!("zn_fair_keys{{pool=\"{pool}\"}} {keys}"),
+                format!("zn_fair_refused_total{{pool=\"{pool}\",bound=\"key\"}} {by_key}"),
+                format!("zn_fair_refused_total{{pool=\"{pool}\",bound=\"total\"}} {by_total}"),
             ] {
                 assert!(text.lines().any(|l| l == line), "{line} in {text}");
             }

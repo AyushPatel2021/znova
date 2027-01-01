@@ -647,7 +647,8 @@ znova/
                                   the field's `mime`, image sides), `name` (NFC and the name rules),
                                   `commit` (one round trip for known bytes, two for new ones; SQL in
                                   `zn_sql::files::blobs`), `steps` (`Steps`: every blocking file step
-                                  under a permit held until its thread is done); upload slots, spool
+                                  under a permit held until its thread is done; `Turns`: one step at a
+                                  time on a spool file, the removal last); upload slots, spool
                                   bytes and file steps on `zn-fair`;
                                   `tests/commit.rs` against Postgres; the route is zn-server's
                                   `files.rs`
