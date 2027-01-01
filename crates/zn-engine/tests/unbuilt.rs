@@ -7,13 +7,13 @@ mod common;
 
 use common::{all_json, manifest};
 use serde_json::{Value as Json, json};
-use zn_engine::check::check;
+use zn_engine::check::{check, code};
 use zn_engine::manifest::Manifest;
 use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
 
 const SALES: usize = 1;
-const UNBUILT: &str = "ZN-E625";
+const UNBUILT: &str = code::UNBUILT_KEY;
 
 /// Every key, by the pointer of the object that takes it (the objects of [`modules`]).
 const KEYS: &[(&str, &[&str])] = &[
@@ -40,7 +40,7 @@ const ACTION: &[&str] = &[
 ];
 
 /// The fixture modules, `sales` with a schedule, and a computed field, a file field and an action on its
-/// extension.
+/// extension; `sales` as the types write it, without the defaults the fixture spells out.
 fn modules() -> Vec<Json> {
     let mut m = all_json();
     let sales = &mut m[SALES];
@@ -67,6 +67,8 @@ fn modules() -> Vec<Json> {
         "name": "review", "label": "Review", "help": "Looks at a contact",
         "function": "confirmOrders", "ai": "confirm", "records": "many", "reads": ["name"]
     }]);
+    let written = serde_json::to_value(manifest(m[SALES].clone()));
+    m[SALES] = written.unwrap_or_else(|e| panic!("{e}"));
     m
 }
 

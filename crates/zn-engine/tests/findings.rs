@@ -503,6 +503,7 @@ fn every_code_has_a_test() {
         include_str!("money.rs"),
         include_str!("untrusted.rs"),
         include_str!("targets.rs"),
+        include_str!("unbuilt.rs"),
         include_str!("../src/check/view_options/tests.rs"),
     ]
     .concat();
