@@ -44,8 +44,13 @@ fn till() -> Json {
 }
 
 fn write(dir: &Path, entity: &str, records: &Json) -> Result {
+    write_of(dir, "till", entity, records)
+}
+
+/// [`write`] for a model of `module`.
+fn write_of(dir: &Path, module: &str, entity: &str, records: &Json) -> Result {
     std::fs::create_dir_all(dir.join("data"))?;
-    let body = json!({"format": 1, "model": format!("till:{entity}"), "records": records});
+    let body = json!({"format": 1, "model": format!("{module}:{entity}"), "records": records});
     std::fs::write(
         dir.join("data").join(format!("{entity}.json")),
         body.to_string(),
@@ -767,7 +772,7 @@ async fn a_hold_for_a_new_total_reads_the_older_one_again_once_the_rows_are_fixe
     let (t, executor) = database().await?;
     let path = common::ModulePath::new()?;
     let first = bill_path(&path, "1.0.0", None, None)?;
-    let outcome = executor.run(&first, &[T1], &Options::default()).await?;
+    let outcome = executor.run(&first, &[T1, T2], &Options::default()).await?;
     let (bills, charges) = (
         table(&outcome, "till:bill")?,
         table(&outcome, "till:charge")?,
@@ -775,10 +780,10 @@ async fn a_hold_for_a_new_total_reads_the_older_one_again_once_the_rows_are_fixe
     let euro = ids(t.db(), T1, &table(&outcome, "till:currency")?).await?[0];
     let (all, second) = billed(t.db(), T1, &outcome, 6, &[2]).await?;
     let old = bill_path(&path, "1.1.0", Some(&unchecked()), None)?;
-    executor.run(&old, &[T1], &Options::default()).await?;
+    executor.run(&old, &[T1, T2], &Options::default()).await?;
     // The older total passes with its mixed value kept, then the new one holds the tenant.
     let next = two_totals(&path, "1.2.0")?;
-    let outcome = executor.run(&next, &[T1], &Options::default()).await?;
+    let outcome = executor.run(&next, &[T1, T2], &Options::default()).await?;
     let [held] = outcome.held.as_slice() else {
         return Err(format!("expected one hold, got {:?}", outcome.held).into());
     };
@@ -792,7 +797,7 @@ async fn a_hold_for_a_new_total_reads_the_older_one_again_once_the_rows_are_fixe
     );
     // The rows are fixed: the next run computes both, and nothing stays in two currencies unsaid.
     recur(t.db(), T1, &charges, &[second[2]], euro).await?;
-    let outcome = executor.run(&next, &[T1], &Options::default()).await?;
+    let outcome = executor.run(&next, &[T1, T2], &Options::default()).await?;
     assert!(outcome.held.is_empty(), "{:?}", outcome.held);
     assert!(outcome.tenants[0].mixed.is_empty(), "{:?}", outcome.tenants);
     for total in ["total", "billed"] {
@@ -837,13 +842,13 @@ async fn an_extension_s_mixed_total_is_kept_when_its_model_is_renamed() -> Resul
     let (t, executor) = database().await?;
     let path = common::ModulePath::new()?;
     let first = extended(&path, "1.0.0", "till:bill", None)?;
-    let outcome = executor.run(&first, &[T1], &Options::default()).await?;
+    let outcome = executor.run(&first, &[T1, T2], &Options::default()).await?;
     let (all, _) = billed(t.db(), T1, &outcome, 4, &[1]).await?;
     let old = extended(&path, "1.1.0", "till:bill", Some(&unchecked()))?;
-    executor.run(&old, &[T1], &Options::default()).await?;
+    executor.run(&old, &[T1, T2], &Options::default()).await?;
     // One release renames the bills and checks their total: the tenant had it under the old name.
     let next = extended(&path, "1.2.0", "till:invoice", Some(TOTAL))?;
-    let outcome = executor.run(&next, &[T1], &Options::default()).await?;
+    let outcome = executor.run(&next, &[T1, T2], &Options::default()).await?;
     assert!(outcome.held.is_empty(), "{:?}", outcome.held);
     let report = outcome.tenants.first().ok_or("the tenant did not move")?;
     let kept: Vec<_> = report.mixed.iter().collect();
@@ -859,58 +864,121 @@ async fn an_extension_s_mixed_total_is_kept_when_its_model_is_renamed() -> Resul
     Ok(())
 }
 
-/// [`bill_path`] shipping `b1`, and module `more`, whose own data ships bill `b2` in euro with
-/// charge `d1` of `amount` and `d2` of 100: the data of two modules reaches the same total field.
+/// [`TOTAL`] over a bill's charges and its extras.
+const BOTH: &str = r#"export function totalOf(batch) {
+  const own = batch.cols["currency"], total = [];
+  for (let i = 0; i < batch.length; i += 1) {
+    let sum = 0;
+    for (const name of ["charges", "extras"]) {
+      const rows = batch.cols[name];
+      for (let j = rows.offsets[i]; j < rows.offsets[i + 1]; j += 1) {
+        if (rows.cols["currency"][j] !== own[i]) throw new Error("ZN-H871: a row in another currency");
+        sum += Number(rows.cols["amount"][j]);
+      }
+    }
+    total.push(sum.toFixed(2));
+  }
+  return { cols: { total } };
+}
+"#;
+
+/// [`bill_path`] shipping bills `b1` and `b2` in euro, each with two charges, all of 100 but `b1`'s
+/// first of `amount`; and module `more`, whose extras (one a bill, of `amount`) its extension of
+/// the bills adds to their `total`. Another `amount` reaches `b1` from the data of both modules and
+/// `b2` from that of `more` alone.
 fn two_shipping(path: &common::ModulePath, version: &str, amount: &str) -> Result<Vec<Module>> {
-    bill_path(path, version, Some(TOTAL), Some(amount))?;
-    let more = json!({"format": 1,
-        "module": {"name": "more", "version": version, "framework": "^0.1", "label": "More",
-                   "summary": "More bills", "depends": ["till"]}});
-    let dir = path.write(&more, None, Some(&empty_lock()))?;
-    let (euro, bill) = (json!({"$key": "till.eur"}), json!({"$key": "more.b2"}));
+    bill_path(path, version, None, None)?;
+    let till = path.path().join("till");
+    let euro = json!({"$key": "till.eur"});
+    let row = |key: &str, amount: &str, bill: &str| {
+        json!({"key": key, "values": {"currency": euro, "amount": amount,
+                                      "bill": {"$key": format!("till.{bill}")}}})
+    };
     write(
-        &dir,
+        &till,
         "bill",
-        &json!([{"key": "b2", "values": {"currency": euro}}]),
+        &json!([{"key": "b1", "values": {"currency": euro}},
+                {"key": "b2", "values": {"currency": euro}}]),
     )?;
     write(
-        &dir,
+        &till,
         "charge",
         &json!([
-            {"key": "d1", "values": {"currency": euro, "amount": amount, "bill": bill}},
-            {"key": "d2", "values": {"currency": euro, "amount": "100", "bill": bill}}]),
+            row("c1", amount, "b1"),
+            row("c2", "100", "b1"),
+            row("d1", "100", "b2"),
+            row("d2", "100", "b2")
+        ]),
+    )?;
+    let sum = |path: &str| json!({"op": "sum", "path": path, "of": {"field": "amount"}});
+    let more = json!({"format": 1,
+        "module": {"name": "more", "version": version, "framework": "^0.1", "label": "More",
+                   "summary": "Extras of bills", "depends": ["till"]},
+        "models": [{"id": "more:extra", "stable_id": 1, "label": "Extra", "help": "An amount more",
+            "fields": [
+                {"name": "currency", "stable_id": 1, "label": "Currency", "help": "Its money",
+                 "type": {"kind": "ref", "target": "till:currency"}, "required": true},
+                {"name": "amount", "stable_id": 2, "label": "Amount", "help": "Billed",
+                 "type": {"kind": "money", "currency": "currency"}},
+                {"name": "bill", "stable_id": 3, "label": "Bill", "help": "Its bill",
+                 "type": {"kind": "ref", "target": "till:bill"}}]}],
+        "extensions": [{"target": "till:bill", "fields": [
+            {"name": "extras", "stable_id": 1, "label": "Extras", "help": "Billed too",
+             "type": {"kind": "children", "target": "more:extra", "inverse": "bill"}},
+            {"name": "total", "stable_id": 2, "label": "Total", "help": "The sum",
+             "type": {"kind": "money", "currency": "currency"}, "readonly": true,
+             "compute": {"function": "totalOf", "store": true,
+                 "depends": ["charges.amount", "extras.amount", "charges.currency",
+                             "extras.currency", "currency"],
+                 "formula": {"op": "round", "scale": 2, "args": [
+                     {"op": "add", "args": [sum("charges"), sum("extras")]}]}}}]}],
+        "logic": {"file": "dist/logic.js",
+                  "sha256": zn_install::bundle::sha256_hex(BOTH.as_bytes()),
+                  "exports": ["totalOf"], "files": [{"path": "models/bill.ts", "line": 1}]}});
+    let more = path.write(&more, Some(BOTH), Some(&empty_lock()))?;
+    write_of(
+        &more,
+        "more",
+        "extra",
+        &json!([row("x1", amount, "b1"), row("x2", amount, "b2")]),
     )?;
     path.load()
 }
 
+/// The data of two modules reaches one total: a record both reach counts once, and one that a
+/// single module reaches counts too.
 #[tokio::test]
 async fn the_data_of_two_modules_reaching_one_total_counts_every_record() -> Result {
     let (t, executor) = database().await?;
     let path = common::ModulePath::new()?;
     let first = two_shipping(&path, "1.0.0", "100")?;
-    let outcome = executor.run(&first, &[T1], &Options::default()).await?;
+    let options = Options::default();
+    let outcome = executor.run(&first, &[T1, T2], &options).await?;
     assert!(outcome.held.is_empty(), "{:?}", outcome.held);
-    let charges = table(&outcome, "till:charge")?;
+    let (bills, charges) = (
+        table(&outcome, "till:bill")?,
+        table(&outcome, "till:charge")?,
+    );
     let dollar = ids(t.db(), T1, &table(&outcome, "till:currency")?).await?[1];
     let all = ids(t.db(), T1, &charges).await?;
     recur(t.db(), T1, &charges, &[all[1], all[3]], dollar).await?;
     let next = two_shipping(&path, "1.0.1", "150")?;
-    let outcome = executor.run(&next, &[T1], &Options::default()).await?;
+    let outcome = executor.run(&next, &[T1, T2], &options).await?;
     assert!(outcome.held.is_empty(), "{:?}", outcome.held);
-    let bills = table(&outcome, "till:bill")?;
-    // One bill each, met by the load of one module only.
     assert_eq!(kept(&outcome, T1)?, (2, ids(t.db(), T1, &bills).await?));
-    assert_eq!(column(t.db(), T1, &bills, "total").await?, ["200.00"; 2]);
+    assert_eq!(column(t.db(), T1, &bills, "total").await?, ["300.00"; 2]);
+    // The other tenant's rows agree, so its totals show what the data of each module reached.
+    assert_eq!(
+        column(t.db(), T2, &bills, "total").await?,
+        ["400.00", "350.00"]
+    );
     Ok(())
 }
 
-/// A charge's currency as its bill's.
+/// A charge's currency as its bill's; every charge of these tests has one.
 const FOLLOWS: &str = r#"export function currencyOf(batch) {
-  const bill = batch.cols["bill"], currency = [];
-  for (let i = 0; i < batch.length; i += 1) {
-    const j = bill.offsets[i];
-    currency.push(j < bill.offsets[i + 1] ? bill.cols["currency"][j] : null);
-  }
+  const bill = batch.cols["bill"], currency = new BigInt64Array(batch.length);
+  for (let i = 0; i < batch.length; i += 1) currency[i] = bill.cols["currency"][bill.offsets[i]];
   return { cols: { currency } };
 }
 "#;
@@ -949,12 +1017,12 @@ async fn a_total_the_data_step_met_is_judged_again_after_its_rows_currencies() -
         let (t, executor) = database().await?;
         let path = common::ModulePath::new()?;
         let first = bill_path(&path, "1.0.0", before, Some("100"))?;
-        let outcome = executor.run(&first, &[T1], &Options::default()).await?;
+        let outcome = executor.run(&first, &[T1, T2], &Options::default()).await?;
         assert!(outcome.held.is_empty(), "{:?}", outcome.held);
         let (bills, charges) = c2_in_dollars(t.db(), &outcome).await?;
         let euro = ids(t.db(), T1, &table(&outcome, "till:currency")?).await?[0];
         let next = following(&path, "1.1.0", "150")?;
-        let outcome = executor.run(&next, &[T1], &Options::default()).await?;
+        let outcome = executor.run(&next, &[T1, T2], &Options::default()).await?;
         let had = before.is_some();
         assert!(outcome.held.is_empty(), "{had}: {:?}", outcome.held);
         let mixed = &outcome
@@ -975,8 +1043,8 @@ async fn a_total_the_data_step_met_is_judged_again_after_its_rows_currencies() -
     Ok(())
 }
 
-/// A page that mixes in part sends the statements of one batch more, the bills and their charges,
-/// however many of its records mix.
+/// A page that mixes in part sends the three statements of one batch more (the bills, which charges
+/// each has, the charges), however many of its records mix.
 #[tokio::test]
 async fn a_page_that_mixes_in_part_sends_one_batch_more() -> Result {
     let mut sent = Vec::new();
@@ -984,13 +1052,13 @@ async fn a_page_that_mixes_in_part_sends_one_batch_more() -> Result {
         let (t, executor) = database().await?;
         let path = common::ModulePath::new()?;
         let first = bill_path(&path, "1.0.0", None, None)?;
-        let outcome = executor.run(&first, &[T1], &Options::default()).await?;
+        let outcome = executor.run(&first, &[T1, T2], &Options::default()).await?;
         billed(t.db(), T1, &outcome, 6, mixed).await?;
         let old = bill_path(&path, "1.1.0", Some(&unchecked()), None)?;
-        executor.run(&old, &[T1], &Options::default()).await?;
+        executor.run(&old, &[T1, T2], &Options::default()).await?;
         let next = bill_path(&path, "1.2.0", Some(TOTAL), None)?;
         let options = Options::default();
-        let run = Box::pin(executor.run(&next, &[T1], &options));
+        let run = Box::pin(executor.run(&next, &[T1, T2], &options));
         let (outcome, counts) = zn_testkit::measure(run).await;
         let outcome = outcome?;
         assert_eq!(tries(&outcome, T1)?, (1, 0, 0));
@@ -999,6 +1067,6 @@ async fn a_page_that_mixes_in_part_sends_one_batch_more() -> Result {
         }
         sent.push(counts.statements);
     }
-    assert_eq!(sent[1..], [sent[0] + 2, sent[0] + 2], "{sent:?}");
+    assert_eq!(sent[1..], [sent[0] + 3, sent[0] + 3], "{sent:?}");
     Ok(())
 }
