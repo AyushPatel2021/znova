@@ -137,8 +137,8 @@ async fn credentials(s: &Server, id: i64, count: u32) -> Result {
 }
 
 /// Waits until `n` sessions of this test's database wait for a row: the first waiter of a row waits
-/// for its holder's transaction, the next one for the row itself. One check a round trip, at most
-/// 100,000.
+/// for its holder's transaction, the next one for the row itself. Each check opens a connection of
+/// its own, at most 100,000 times.
 async fn waiting(s: &Server, n: u32) -> Result {
     let check = format!(
         "DO $zn$ BEGIN IF (SELECT count(DISTINCT l.pid) FROM pg_locks l \

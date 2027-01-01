@@ -121,15 +121,14 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
     )
     .await?;
     let user = new_id(&answer, "user")?;
+    // The module may store the login in another form than it was given, and the password write
+    // compares the stored one (decisions 7.1).
+    let login = principals(&state)?
+        .stored_login(tenant, user)
+        .await?
+        .ok_or_else(|| CliError::Bootstrap(format!("the new user {user} has no login")))?;
     let by = set_by(&operator, &shape.user_model)?;
-    let token = sign_in(
-        &state,
-        tenant,
-        (user, &request.admin),
-        &by,
-        config.audit.body,
-    )
-    .await?;
+    let token = sign_in(&state, tenant, (user, &login), &by, config.audit.body).await?;
     Ok(Created {
         tenant,
         company,
@@ -631,14 +630,14 @@ async fn holds(db: &Db, tenant: TenantId) -> Result<Holds, CliError> {
 
 // ── The administrator of zn tenant token (SDK-12) ──
 
-/// The user `request.admin` names. Through the credential first: it holds the login in the sign-in
-/// form, so any case finds every user who can sign in, also one whose record still holds a login
-/// stored before the principal module kept the sign-in form (an older `zn tenant create`, or a write
-/// before base 0.2.0). Only a user without a credential (never given a password) is looked up by
-/// the stored login, as typed or in the sign-in form. A record filter on both forms alone would miss
-/// a stored `Admin@Example.TEST` typed in any third case, which the credential finds. Answers the
-/// user's id and the login as its record stores it, whichever way it was found: a credential whose
-/// record is gone names nobody.
+/// The user whose record has the login `request.admin`: the record decides, and the credential is the
+/// quick way to it. The credential holds the login in the sign-in form, so any case finds every user
+/// who can sign in, also one whose record still holds a login stored before the principal module kept
+/// the sign-in form (an older `zn tenant create`, or a write before base 0.2.0). It counts only while
+/// its user's record has that login too. Otherwise, and for a user without a credential (never given
+/// a password), the record is looked up by the stored login, as typed or in the sign-in form. A
+/// record filter on both forms alone would miss a stored `Admin@Example.TEST` typed in any third
+/// case, which the credential finds. Answers the user's id and the login as its record stores it.
 async fn admin_user(
     state: &AppState,
     tenant: TenantId,
@@ -655,11 +654,13 @@ async fn admin_user(
             ..AuthConfig::default()
         },
     )?;
-    if let Some(user) = auth.user_of_login(tenant, &request.admin).await? {
-        // Read as the principal reader reads, not as the role: a rule narrowing the role's read of
-        // users must not hide the one who signs in.
-        let login = principals(state)?.stored_login(tenant, user).await?;
-        return Ok(login.map(|login| (user, login)));
+    // The record is read as the principal reader reads, not as the role: a rule narrowing the role's
+    // read of users must not hide the one who signs in.
+    if let Some(user) = auth.user_of_login(tenant, &request.admin).await?
+        && let Some(login) = principals(state)?.stored_login(tenant, user).await?
+        && zn_auth::normalize_login(&login).is_ok_and(|form| form == request.admin)
+    {
+        return Ok(Some((user, login)));
     }
     let mut logins = vec![request.admin.clone()];
     if request.typed != request.admin {

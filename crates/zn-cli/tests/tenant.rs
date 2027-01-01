@@ -8,7 +8,8 @@
 //!   once through the record API and ends there, after which the password signs in and a second
 //!   own set is refused (`ZN-A617`) until `zn tenant token --reset-password` re-opens it;
 //! - a host whose tenant has users is refused, and `zn tenant token` signs its administrator in
-//!   again, ending their other sessions;
+//!   again, ending their other sessions; it takes the user whose record has the login, and both
+//!   commands pass the password write the login as the record stores it;
 //! - a held tenant (its shipped data failed) is refused in-process and by `zn tenant token`, before
 //!   and after `zn tenant release` (audited, `$USER` and the reason recorded), until `zn migrate`
 //!   moves it; then a second release finds nothing held;
@@ -23,7 +24,9 @@ use std::net::Ipv4Addr;
 use zn_cli::Env;
 use zn_server::admission::Holds;
 use zn_server::local::Local;
+use zn_server::principal::Principals;
 use zn_sql::Ident;
+use zn_sql::admin::Admin;
 use zn_sql::query::{Insert, TableRef, TenantId, Update, Value};
 
 const HOST: &str = "example.test";
@@ -148,6 +151,7 @@ fn create_resume_sign_in_and_reissue() -> Result {
 
         reissues(&env, tenant, user, &secret).await?;
         finds_a_login_stored_before_the_sign_in_form(&env, tenant, user).await?;
+        names_the_user_whose_record_has_the_login(&env, tenant, user).await?;
         refuses_a_held_tenant(&env, tenant).await?;
         releases_a_held_tenant(&env, tenant).await
     })?
@@ -610,35 +614,10 @@ async fn finds_a_login_stored_before_the_sign_in_form(
 ) -> Result {
     const STORED: &str = "Admin@Example.TEST";
     let (state, _) = server(env).await?;
-    let tx = state.db().begin(tenant).await?;
-    tx.update(&Update {
-        tenant,
-        from: TableRef {
-            table: Ident::new("base_user")?,
-            alias: Ident::new("t")?,
-        },
-        columns: vec![Ident::new("login")?],
-        computed: Vec::new(),
-        rows: vec![(user, vec![Some(Value::Text(STORED.to_owned()))])],
-        filter: zn_sql::query::Cond::True,
-        old: Vec::new(),
-        money: Vec::new(),
-    })
-    .await?;
-    tx.commit().await?;
-    let token = |admin: &'static str| {
-        [
-            "tenant",
-            "token",
-            HOST,
-            "--admin",
-            admin,
-            "--reset-password",
-        ]
-    };
+    store_login(state.db(), tenant, user, STORED).await?;
     // The credential holds the sign-in form: any case finds the user.
     for typed in ["admin@example.test", "ADMIN@EXAMPLE.TEST"] {
-        let (status, out, err) = zn(&token(typed), env).await;
+        let (status, out, err) = zn(&reset(typed), env).await;
         assert_eq!((status, err.as_str()), (0, ""), "{typed}: {out}");
         assert_eq!(printed(&out)?.1, user, "{typed}");
     }
@@ -649,53 +628,18 @@ async fn finds_a_login_stored_before_the_sign_in_form(
         [user]
     );
     tx.commit().await?;
-    let (status, _, err) = zn(&token("admin@example.test"), env).await;
+    let (status, _, err) = zn(&reset("admin@example.test"), env).await;
     assert_eq!(status, 1);
     assert!(
         err.starts_with("ZN-C708: no base:user record of tenant"),
         "{err}"
     );
-    let (status, out, err) = zn(&token(STORED), env).await;
+    let (status, out, err) = zn(&reset(STORED), env).await;
     assert_eq!((status, err.as_str()), (0, ""), "{out}");
     assert_eq!(printed(&out)?.1, user);
     // The run gave the user a credential again, in the sign-in form.
-    let (status, out, err) = zn(&token("admin@example.test"), env).await;
+    let (status, out, err) = zn(&reset("admin@example.test"), env).await;
     assert_eq!((status, err.as_str()), (0, ""), "{out}");
-    // A credential whose user record is gone names nobody.
-    let (gone, login) = (user + 1_000, "gone@example.test");
-    let tx = state.db().begin(tenant).await?;
-    tx.insert(&Insert {
-        tenant,
-        table: Ident::new("zn_credential")?,
-        alias: Ident::new("zn_credential")?,
-        columns: ["user", "login", "password_hash", "auth_epoch"]
-            .into_iter()
-            .map(Ident::new)
-            .collect::<std::result::Result<_, _>>()?,
-        computed: Vec::new(),
-        rows: vec![vec![
-            Some(Value::Int(gone)),
-            Some(Value::Text(login.to_owned())),
-            Some(Value::Text("no hash".to_owned())),
-            Some(Value::Int(1)),
-        ]],
-        returning: vec![],
-        money: Vec::new(),
-    })
-    .await?;
-    tx.commit().await?;
-    let (status, _, err) = zn(&token(login), env).await;
-    assert_eq!(status, 1);
-    assert!(
-        err.starts_with("ZN-C708: no base:user record of tenant"),
-        "{err}"
-    );
-    let tx = state.db().begin(tenant).await?;
-    assert_eq!(
-        zn_auth::credential::remove_users(&tx, &[gone]).await?,
-        [gone]
-    );
-    tx.commit().await?;
     Ok(())
 }
 
@@ -780,4 +724,202 @@ async fn account_records(db: &zn_sql::Db, tenant: TenantId, user: i64) -> Result
     assert!(seen[0].2.starts_with("cli:"), "{seen:?}");
     assert_eq!(seen[0].2, seen[1].2, "{seen:?}");
     Ok(())
+}
+
+// ── The record decides whom a login names | #1006 ──
+
+/// The arguments that give the administrator `login` of [`HOST`] a new token.
+fn reset(login: &str) -> [&str; 6] {
+    [
+        "tenant",
+        "token",
+        HOST,
+        "--admin",
+        login,
+        "--reset-password",
+    ]
+}
+
+/// Gives the record of `user` another login and leaves their credential as it is.
+async fn store_login(db: &zn_sql::Db, tenant: TenantId, user: i64, login: &str) -> Result {
+    let tx = db.begin(tenant).await?;
+    tx.update(&Update {
+        tenant,
+        from: TableRef {
+            table: Ident::new("base_user")?,
+            alias: Ident::new("t")?,
+        },
+        columns: vec![Ident::new("login")?],
+        computed: Vec::new(),
+        rows: vec![(user, vec![Some(Value::Text(login.to_owned()))])],
+        filter: zn_sql::query::Cond::True,
+        old: Vec::new(),
+        money: Vec::new(),
+    })
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Adds a credential holding `login` for `user`, who need not have a record.
+async fn add_credential(db: &zn_sql::Db, tenant: TenantId, user: i64, login: &str) -> Result {
+    let tx = db.begin(tenant).await?;
+    tx.insert(&Insert {
+        tenant,
+        table: Ident::new("zn_credential")?,
+        alias: Ident::new("zn_credential")?,
+        columns: ["user", "login", "password_hash", "auth_epoch"]
+            .into_iter()
+            .map(Ident::new)
+            .collect::<std::result::Result<_, _>>()?,
+        computed: Vec::new(),
+        rows: vec![vec![
+            Some(Value::Int(user)),
+            Some(Value::Text(login.to_owned())),
+            Some(Value::Text("no hash".to_owned())),
+            Some(Value::Int(1)),
+        ]],
+        returning: vec![],
+        money: Vec::new(),
+    })
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The id of the record of `model` whose `field` is `value`, read with `session`.
+async fn id_of(
+    app: &Local,
+    session: &str,
+    model: &str,
+    (field, value): (&str, &str),
+) -> Result<i64> {
+    let path = format!("/api/v1/models/{model}/search");
+    let found = app
+        .post(
+            &path,
+            &json!({ "filter": [field, "=", value], "fields": [field], "limit": 1 }),
+            Some(session),
+        )
+        .await?;
+    assert_eq!(found.status, 200, "{}", found.text);
+    Ok(found.json["records"][0]["id"]
+        .as_i64()
+        .ok_or_else(|| format!("no {model}: {}", found.text))?)
+}
+
+/// `zn tenant token` acts on the user whose record has the login. A credential whose user's record
+/// has another login, or which has no record, names nobody: without a user of that login the command
+/// says so, and with one it is `ZN-A517` while the credential is there. Neither changes the
+/// credential or the new user. Each user is reached by the login of their record.
+async fn names_the_user_whose_record_has_the_login(
+    env: &Env,
+    tenant: TenantId,
+    user: i64,
+) -> Result {
+    const MOVED: &str = "moved@example.test";
+    const GONE: &str = "gone@example.test";
+    let (state, auth) = server(env).await?;
+    let db = state.db();
+    let (status, out, err) = zn(&reset(ADMIN), env).await;
+    assert_eq!((status, err.as_str()), (0, ""), "{out}");
+    let session = printed(&out)?.2;
+
+    let gone = user + 1_000;
+    store_login(db, tenant, user, MOVED).await?;
+    add_credential(db, tenant, gone, GONE).await?;
+    for login in [ADMIN, GONE] {
+        let (status, out, err) = zn(&reset(login), env).await;
+        assert_eq!((status, out.as_str()), (1, ""), "{login}");
+        assert!(
+            err.starts_with("ZN-C708: no base:user record of tenant"),
+            "{login}: {err}"
+        );
+    }
+
+    // New administrators with these logins, never given a password.
+    let app = Local::with_auth(state.clone(), HOST, &auth);
+    let role = id_of(&app, &session, "base:role", ("key", "base:admin")).await?;
+    let company = id_of(&app, &session, "base:company", ("name", "Example")).await?;
+    let mut added = Vec::new();
+    for login in [ADMIN, GONE] {
+        let values = json!({ "name": "Second Admin", "login": login, "roles": [role],
+            "company": company, "companies": [company] });
+        let made = app
+            .post(
+                "/api/v1/models/base:user/records",
+                &json!({ "values": values }),
+                Some(&session),
+            )
+            .await?;
+        assert_eq!(made.status, 201, "{}", made.text);
+        added.push(made.json["record"]["id"].as_i64().ok_or("no user id")?);
+        let (status, out, err) = zn(&reset(login), env).await;
+        assert_eq!((status, out.as_str()), (1, ""), "{login}");
+        assert!(err.starts_with("ZN-A517: "), "{login}: {err}");
+    }
+    // The first administrator's password was not replaced: their session goes on, read by a service
+    // that remembers nothing. The new users got no credential.
+    let (_, fresh) = server(env).await?;
+    assert_eq!(fresh.authenticate(tenant, &session).await?.user, user);
+    let tx = db.begin(tenant).await?;
+    assert_eq!(
+        zn_auth::credential::remove_users(&tx, &added).await?,
+        Vec::<i64>::new()
+    );
+    // The credential without a record goes, and with it what kept its login taken.
+    assert_eq!(
+        zn_auth::credential::remove_users(&tx, &[gone]).await?,
+        [gone]
+    );
+    tx.commit().await?;
+
+    // The first administrator is found by the login of their record, and the reset gives the
+    // credential that login, so the other one is free.
+    for (login, named) in [(MOVED, user), (ADMIN, added[0]), (GONE, added[1])] {
+        let (status, out, err) = zn(&reset(login), env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{login}: {out}");
+        assert_eq!(printed(&out)?.1, named, "{login}");
+    }
+    Ok(())
+}
+
+/// A principal module may store a login in another form than it was given; `base` refuses one, so a
+/// trigger that changes it at the commit stands in for such a module. `zn tenant create` still signs
+/// the administrator in, and `zn tenant token` finds them by the sign-in form.
+#[test]
+fn create_signs_in_a_login_stored_in_another_form() -> Result {
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let env = env(&db, &modules())?;
+        let (status, _, err) = zn(&["migrate"], &env).await;
+        assert_eq!((status, err.as_str()), (0, ""));
+        // Deferred: the record API checks the stored values before it commits.
+        Admin::connect(db.owner_url())
+            .await?
+            .script(
+                "CREATE FUNCTION t_other_form() RETURNS trigger LANGUAGE plpgsql AS $zn$ BEGIN \
+                 UPDATE base_user SET login = upper(login) \
+                   WHERE tenant_id = NEW.tenant_id AND id = NEW.id; RETURN NULL; END $zn$; \
+                 CREATE CONSTRAINT TRIGGER t_other_form AFTER INSERT ON base_user \
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION t_other_form()",
+            )
+            .await?;
+        let (status, out, err) = zn(&create(EUR), &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        let (tenant, user, token) = printed(&out)?;
+        let tenant = TenantId(tenant.ok_or("no tenant line")?);
+        let (state, auth) = server(&env).await?;
+        assert_eq!(auth.authenticate(tenant, &token).await?.user, user);
+        let stored = Principals::new(state)
+            .ok_or("no module declares the principal")?
+            .stored_login(tenant, user)
+            .await?;
+        assert_eq!(stored.as_deref(), Some("ADMIN@EXAMPLE.TEST"));
+
+        let (status, out, err) = zn(&reset(ADMIN), &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        assert_eq!(printed(&out)?.1, user);
+        Ok(())
+    })?
 }

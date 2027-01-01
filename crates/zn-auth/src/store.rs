@@ -326,8 +326,8 @@ pub(crate) async fn update_password(
     };
     match commit(db, tenant, write).await? {
         Landed::Yes => Ok(true),
-        Landed::Missed if new.setter == Setter::Own => Ok(false),
-        Landed::UserMoved | Landed::Missed => Err(AuthError::Contention),
+        Landed::Missed { .. } if new.setter == Setter::Own => Ok(false),
+        Landed::UserMoved | Landed::Missed { .. } => Err(AuthError::Contention),
     }
 }
 
@@ -372,7 +372,7 @@ async fn insert_credential(
     };
     match commit(db, tenant, write).await? {
         Landed::Yes => Ok(()),
-        Landed::UserMoved | Landed::Missed => Err(AuthError::Contention),
+        Landed::UserMoved | Landed::Missed { .. } => Err(AuthError::Contention),
     }
 }
 

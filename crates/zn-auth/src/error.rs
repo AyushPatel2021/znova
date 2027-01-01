@@ -289,7 +289,10 @@ impl AuthError {
             Self::Database(e) => format!("database error: {e}"),
             Self::Hash(e) => format!("password hashing failed: {e}"),
             Self::Corrupt(what) => format!("unexpected stored value: {what}"),
-            Self::Contention => "the update kept conflicting with concurrent writes".to_owned(),
+            Self::Contention => {
+                "the update kept conflicting with concurrent writes, or the user changed meanwhile"
+                    .to_owned()
+            }
             Self::Random => "the operating system random source failed".to_owned(),
             Self::LoginTaken => "the login is already in use".to_owned(),
             Self::Config(what) => format!("invalid configuration: {what}"),

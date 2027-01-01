@@ -539,3 +539,42 @@ async fn a_credential_is_written_only_while_the_users_record_is_as_read() -> cra
     assert_eq!(audit_seqs(db).await?.len(), 2);
     Ok(())
 }
+
+/// A wave with more than one closing check says which one failed by the op its caller gave it: the
+/// first that fails, whatever holds before it, with nothing written and no record.
+#[tokio::test]
+async fn a_failed_closing_check_is_told_by_its_op() -> crate::test_db::Result {
+    let t = database().await?;
+    let (db, n) = (t.db(), names());
+    set_password(db, &n, T1, new_password(7, "ada@example.org", "first", 1)).await?;
+    let cred = credential_by_user(db, &n, T1, 7)
+        .await?
+        .ok_or("no credential")?;
+    let holds = |op, hash: &str| Check {
+        op,
+        ..credential_holds(&n, cred.id, &n.password_hash, Value::Text(hash.to_owned()))
+    };
+    for (checks, landed) in [
+        (
+            vec![holds(3, "first"), holds(5, "other")],
+            Landed::Missed { op: 5 },
+        ),
+        (
+            vec![holds(3, "other"), holds(5, "other")],
+            Landed::Missed { op: 3 },
+        ),
+        (vec![holds(3, "first"), holds(5, "first")], Landed::Yes),
+    ] {
+        let before = audit_seqs(db).await?.len();
+        let write = CredentialWrite {
+            held: None,
+            writes: Vec::new(),
+            checks,
+            record: new_password(7, "ada@example.org", "first", 2).replaced,
+        };
+        assert_eq!(commit(db, T1, write).await, Ok(landed));
+        let recorded = usize::from(landed == Landed::Yes);
+        assert_eq!(audit_seqs(db).await?.len(), before + recorded, "{landed:?}");
+    }
+    Ok(())
+}

@@ -2,9 +2,10 @@
 //! and the credential link"): the user's record, locked and compared with what the caller read
 //! before the hash, and the closing checks. One wave, so the lock lasts one round trip.
 //!
-//! The lock order of every write that touches both is the record, then its credential, then the
-//! tenant's audit head, as a login change and a delete of the record take them (decisions 2.2
-//! "Removing users"), so two of them wait for each other and never deadlock.
+//! The lock order of every write that touches both is the record, then its credential, then a token
+//! of the user (invitations and resets, once they exist), then the tenant's audit head, as a login
+//! change and a delete of the record take them (decisions 2.2 "Removing users"), so two of them wait
+//! for each other and never deadlock.
 
 use zn_sql::audit;
 use zn_sql::principal::UserShape;
@@ -91,7 +92,8 @@ pub(crate) struct CredentialWrite {
     /// [`hold_user`]; `None` when the principal source does not say where users live.
     pub held: Option<[Item; 2]>,
     pub writes: Vec<Item>,
-    /// What must hold after the writes, in one guard statement; no check sends none.
+    /// What must hold after the writes, in one guard statement; no check sends none. A caller that
+    /// must tell them apart gives each its own [`Check::op`] ([`Landed::Missed`]).
     pub checks: Vec<Check>,
     /// The append of the change's audit record (docs/decisions.md 7.7).
     pub record: Fixed,
@@ -104,8 +106,8 @@ pub(crate) enum Landed {
     Yes,
     /// Rolled back: the user's record is gone or no longer as the caller read it.
     UserMoved,
-    /// Rolled back: a closing check failed.
-    Missed,
+    /// Rolled back: a closing check failed, the first one with this [`Check::op`].
+    Missed { op: u32 },
 }
 
 /// Sends `write` and its `COMMIT` in one round trip. A failed guard rolls everything back, the audit
@@ -143,15 +145,12 @@ pub(crate) async fn commit(
             audit::appended(answers.get(at)).map_err(AuthError::Audit)?;
             Ok(Landed::Yes)
         }
-        Err(e) if e.at.is_some() && matches!(e.error, DbError::Verdict { .. }) => {
-            if e.at == user {
-                Ok(Landed::UserMoved)
-            } else if e.at == closing {
-                Ok(Landed::Missed)
-            } else {
-                Err(write_error(e))
+        Err(e) => match e.error {
+            DbError::Verdict { .. } if e.at.is_some() && e.at == user => Ok(Landed::UserMoved),
+            DbError::Verdict { op, .. } if e.at.is_some() && e.at == closing => {
+                Ok(Landed::Missed { op })
             }
-        }
-        Err(e) => Err(write_error(e)),
+            _ => Err(write_error(e)),
+        },
     }
 }

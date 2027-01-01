@@ -13105,15 +13105,17 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   exists with the login that was read. They are two statements because one that waits for a lock reads the row as it was
   before the wait. A failed guard is `503 ZN-A515` for every setter, a user's own set included, and nothing changes: a
   retry reads the record again. The login is compared as the record stores it, not in sign-in's form, so a caller passes
-  the stored value (`zn tenant token` reads it from the record it found). zn-auth learns the table and the column from
-  `PrincipalSource::shape` (`UserShape::login`); a source without a shape (tests) sends neither statement. The lock is
-  held for one round trip, never while hashing. Lock order of every write that touches both: the record, its credential,
-  the tenant's audit head, so a delete removes the credential after the record (section 2.2 "Removing users").
+  the stored value (`zn tenant create` and `zn tenant token` read it from the record, one statement). zn-auth learns
+  the table and the column from `PrincipalSource::shape` (`UserShape::login`); a source without a shape (tests) sends
+  neither statement. The lock is held for one round trip, never while hashing. Lock order of every write that touches
+  both: the record, its credential, a token of the user (#1044, once it exists), the tenant's audit head, so a delete
+  removes the credential after the record (section 2.2 "Removing users").
   *Other ways weighed:* a foreign key (the user's table is a module's, see above), the lock before the hash (it would hold
   a writer and the row for the whole hash), and a condition on the credential's old login in the update (it does nothing
   for a user without a credential). *For later waves* that write a credential (#1044): zn-auth `store/held.rs` has
   `hold_user` (the lock and the guard, with any condition on the record) and `commit` (one wave with any writes and any
-  closing checks). Tests: `crates/zn-server/tests/password_races.rs`, zn-auth `store/tests.rs`.
+  closing checks, a failed one told by its op). Tests: `crates/zn-server/tests/password_races.rs`, zn-auth
+  `store/tests.rs`, `crates/zn-cli/tests/tenant.rs`.
 - **Principal cache** (2026-11-25, CLAUDE.md rule 17): `zn_auth::Auth` keeps, per (tenant, session
   token hash), the session row and the principal it read, and answers a request from memory (no round
   trip) until the earlier of `AuthConfig::principal_cache_ttl` (10 s by default, at most 60 s, zero
@@ -13386,7 +13388,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   (`zn_auth::Auth::user_of_login` on the normalised login; it holds the sign-in form, so any case finds
   every user who can sign in) and, when there is none, by the stored login as typed or normalised (a user
   stored before the sign-in form and without a password yet); a filter on the two forms alone would miss
-  a third spelling.
+  a third spelling. The record decides (#1006, 2027-01-01): a credential counts only while its user's record
+  has that login in sign-in's form, and any other goes on to the search by the stored login. So the command
+  acts on the user who has the login now, and answers `ZN-A517` while another user's credential holds it.
 - **Role records:** the install and upgrade executor keeps one role-model record per role an installed
   module declares, matched on the key, created when missing with the display field set to the role's
   label (unless the display is the key or there is none), never deleted (an undeclared key grants
