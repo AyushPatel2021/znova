@@ -1130,8 +1130,8 @@ fn a_caller_check_leaves_a_date_the_confirm_did_not_fill() -> Result {
 }
 
 /// An order that holds a number outside the format and no date is not numbered at its confirm, so its
-/// date is not filled: a caller check that refuses a null date judges it neither alone nor in a run
-/// with an order whose date is filled.
+/// date is not filled: a caller check that refuses a null date of an order of no company judges it
+/// neither alone nor in a run with an order whose date is filled.
 #[test]
 fn a_caller_check_leaves_the_empty_date_of_an_order_with_a_number() -> Result {
     zn_sql::block_on(async {
@@ -1139,7 +1139,8 @@ fn a_caller_check_leaves_the_empty_date_of_an_order_with_a_number() -> Result {
             numbered_number(sales)?;
             on_order(sales, &[], |order| {
                 let check = json!({ "kind": "caller", "name": "quoted",
-                    "filter": ["quoted_on", "<", "2999-01-01"],
+                    "filter": { "or": [["quoted_on", "<", "2999-01-01"],
+                                       ["company", "in", { "$ctx": "companies" }]] },
                     "message": "Not quoted", "field": "quoted_on" });
                 extend(order, "constraints", vec![check])
             })
