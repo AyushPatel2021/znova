@@ -22,6 +22,9 @@ pub struct Installed {
     pub logic_sha256: Option<String>,
 }
 
+/// What the key of a recompute step starts with ([`crate::recompute`]).
+pub(crate) const RECOMPUTE: &str = "recompute:";
+
 fn names() -> Result<Names, InstallError> {
     Names::new().map_err(|e| InstallError::Record(e.to_string()))
 }
@@ -302,6 +305,49 @@ pub async fn clear_steps(tx: &Tx, module: &str) -> Result<(), InstallError> {
         .iter()
         .filter_map(|r| match r.first() {
             Some(Some(Value::Int(id))) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    tx.delete(&Delete {
+        tenant: tx.tenant(),
+        from: table(&n, &n.step_table),
+        ids,
+        filter: Cond::True,
+    })
+    .await
+    .map(drop)
+    .map_err(InstallError::db("clearing step progress"))
+}
+
+/// Drops the progress of every recompute step of the transaction's tenant, so the next run reads
+/// each record again: a pass that ended may have kept totals whose rows someone has corrected since
+/// ([`crate::hold::hold`]). One read, and one delete when there is progress.
+///
+/// # Errors
+/// `ZN-M080`.
+pub(crate) async fn clear_recomputes(tx: &Tx) -> Result<(), InstallError> {
+    let n = names()?;
+    let q = Select {
+        tenant: tx.tenant(),
+        from: table(&n, &n.step_table),
+        columns: vec![col(&n, &n.id), col(&n, &n.step)],
+        filter: Cond::True,
+        order: vec![],
+        limit: None,
+        offset: None,
+    };
+    let ids: Vec<i64> = tx
+        .select(&q)
+        .await
+        .map_err(InstallError::db("reading step progress"))?
+        .iter()
+        .filter_map(|r| match r.as_slice() {
+            [Some(Value::Int(id)), Some(Value::Text(step))] if step.starts_with(RECOMPUTE) => {
+                Some(*id)
+            }
             _ => None,
         })
         .collect();
