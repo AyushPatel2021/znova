@@ -155,13 +155,13 @@ const DECIMAL = "@znova/sdk/decimal";
 /** The path the generated glue maps to in `logic.files`. */
 export const GLUE_PATH = "@znova/sdk/glue";
 
-/** The stripped `.ts` files of one folder (tests and `off` names left out), by name. */
+/** The stripped `.ts` files of one folder (`off` names left out), by name. */
 function readFolder(dir: string, folder: Folder, off: ReadonlySet<string>): Map<string, string> {
   const at = join(dir, folder);
   const out = new Map<string, string>();
   if (!existsSync(at)) return out;
   for (const name of readdirSync(at).sort()) {
-    if (name.endsWith(".test.ts") || off.has(name.slice(0, -".ts".length))) continue;
+    if (off.has(name.slice(0, -".ts".length))) continue;
     if (lstatSync(join(at, name)).isDirectory()) throw form(`${folder}/${name} is a folder`, `keep files directly in ${folder}/`);
     if (!(folder === "lib" ? LIB_FILE : FILE).test(name)) throw form(`${folder}/${name} is not a snake_case .ts file`, `name files after their entity, e.g. ${folder}/order_line.ts${folder === "lib" ? ", or <name>.server.ts for server-only helpers" : ""}`);
     const source = readFileSync(join(at, name), "utf8");

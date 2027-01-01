@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
@@ -447,22 +447,22 @@ test("zn test runs model and lib tests against what the bundle holds", async () 
     const files = {
       "module.ts": MODULE_TS("crm"),
       "lib/tax.ts": "export function withTax(v: string | null): string | null {\n  return v;\n}\n",
-      "lib/tax.test.ts": 'import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { withTax } from "./tax.ts";\ntest("tax", () => assert.equal(withTax("1"), "1"));\n',
+      "tests/lib/tax.test.ts": 'import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { withTax } from "../../lib/tax.ts";\ntest("tax", () => assert.equal(withTax("1"), "1"));\n',
       "models/item.ts": ITEM("const lookup = (v: string | null) => v;", "withTax(i.price)", 'import { withTax } from "../lib/tax.ts";'),
-      "models/item.test.ts": 'import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { checkOf } from "@znova/sdk/testing";\nimport { withTax } from "../lib/tax.ts";\nimport { Item } from "./item.ts";\ntest("priced", () => assert.equal(checkOf(Item, "priced")({ price: withTax("2") }), true));\n',
+      "tests/models/item.test.ts": 'import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { checkOf } from "@znova/sdk/testing";\nimport { withTax } from "../../lib/tax.ts";\nimport { Item } from "../../models/item.ts";\ntest("priced", () => assert.equal(checkOf(Item, "priced")({ price: withTax("2") }), true));\n',
     };
     const root = writeModule(join(dir, "crm"), files);
     await build({ dir: root });
     const bundle = bundleTests(root);
-    assert.deepEqual(bundle.tests, ["lib/tax.test.ts", "models/item.test.ts"]);
+    assert.deepEqual(bundle.tests, ["tests/lib/tax.test.ts", "tests/models/item.test.ts"]);
     assert.ok(bundle.files.some((f) => f.path === "@znova/sdk/testing"));
     const bad = (name: string, line: string, message: RegExp): void => {
-      writeFileSync(join(root, "models/item.test.ts"), `import { test } from "node:test";\n${line}\ntest("x", () => {});\n`);
+      writeFileSync(join(root, "tests/models/item.test.ts"), `import { test } from "node:test";\n${line}\ntest("x", () => {});\n`);
       assert.throws(() => bundleTests(root), message, name);
     };
-    bad("not exported", 'import { Nope } from "./item.ts";', /imports Nope from \.\/item\.ts, which the built bundle does not export/);
-    bad("not a file", 'import { Item } from "./order.ts";', /imports "\.\/order\.ts", which is not an enabled file of this module \(models\/order\.ts\)/);
-    bad("elsewhere", 'import { Item } from "../models/item.ts";', /is not a file of this module beside the test or in lib\//);
+    bad("not exported", 'import { Nope } from "../../models/item.ts";', /imports Nope from \.\.\/\.\.\/models\/item\.ts, which the built bundle does not export/);
+    bad("not a file", 'import { Item } from "../../models/order.ts";', /imports "\.\.\/\.\.\/models\/order\.ts", which is not an enabled file of this module \(models\/order\.ts\)/);
+    bad("elsewhere", 'import { Item } from "../models/item.ts";', /is not a models\/, lib\/ or logic\/ file of this module/);
   });
 });
 
@@ -600,8 +600,9 @@ test("logic cannot change the glue's data: __znS is frozen in the built bundle, 
   await withScratch(async (dir) => {
     const root = copyExample("sales", dir);
     // A test file shares the bundle's scope (`tests.ts`), so it reaches __znS as module code would.
+    mkdirSync(join(root, "tests/models"), { recursive: true });
     writeFileSync(
-      join(root, "models/order_line.test.ts"),
+      join(root, "tests/models/order_line.test.ts"),
       `import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -746,7 +747,7 @@ export const Item = model("crm:item", {
   computes: { amount: { formula: (i) => i.quantity.times(i.price, 2) } },
 });
 `,
-      "models/item.test.ts": `import assert from "node:assert/strict";
+      "tests/models/item.test.ts": `import assert from "node:assert/strict";
 import { test } from "node:test";
 
 test("the patches are in place", () => {

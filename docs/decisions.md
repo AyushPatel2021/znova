@@ -700,8 +700,8 @@ drift; one file of two tables keeps each PR's diff small and its test names easy
 What a module declares and ships so the framework can run its logic; checked by `zn-build` (`ZN-M038`
 to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-E136`, `ZN-E137`, `ZN-E139`).
 
-- **The bundle.** A module's `logic/*.ts` files (flat in `logic/`, `snake_case` names, `*.test.ts`
-  and files `module.ts` lists in `disabled` excluded, section 5) become one ES module, `dist/logic.js`,
+- **The bundle.** A module's `logic/*.ts` files (flat in `logic/`, `snake_case` names, files
+  `module.ts` lists in `disabled` excluded, section 5) become one ES module, `dist/logic.js`,
   built by `zn-build` inside the definition sandbox once `module.ts` is evaluated and before any model
   file runs. Trade-off (2026-11-22): `module.ts` must run first, because it says which logic files are
   disabled, so it could in principle set globals the bundle's top-level code sees, or shape the exports
@@ -6655,8 +6655,8 @@ measured unless marked as a guess.
   - Written per record, run per batch: functions take one record; the runtime calls them over the batch in
     one sandbox call with every declared `uses` path prefetched in bulk; a `batch` form stays for
     set-level logic.
-  - `models/` is flat (#647): `snake_case.ts` files and their `<name>.test.ts`, nothing else; a nested folder, another
-    file, a link or `models` not being a folder is `ZN-M038`, checked on the sandbox's copy and on the real folder.
+  - `models/` is flat (#647): `snake_case.ts` files, nothing else (tests are in `tests/`, #1033); a nested
+    folder, another file, a link or `models` not being a folder is `ZN-M038`, checked on the sandbox's copy and on the real folder.
     Reason: such a file used to drop out of the build quietly and have its lockfile entry retired.
   - Computes: `formula` (a recorded expression compiled to SQL and to browser JavaScript, no sandbox call)
     or `get` (any TypeScript, in the sandbox). Pure; computes run live in the form and again on save.
@@ -6705,8 +6705,17 @@ measured unless marked as a guess.
       `model()` / `extend()` result; `lib/<file>.ts` holds helpers model files import
       (`../lib/<file>.ts`), `lib/<file>.server.ts` helpers that run only on the server; `roles.ts` declares
       the roles (`defineRoles({ user: {...}, manager: { implies: ["user"] } })`, ids `<module>:<name>`);
-      tests sit beside what they test (`models/<entity>.test.ts`, `lib/<file>.test.ts`) and run in the
-      engine through `zn test` and in Node.js through `pnpm test`, with `@znova/sdk/testing`
+      tests live in `tests/`, which mirrors the module (owner, 2026-12-31; #1033): the test of `<path>.ts` (or
+      `<path>.vue`) is `tests/<path>.test.ts`, in every folder. A model file then holds fields, logic, checks and
+      access, and nothing else sits beside it. The build neither copies, hashes nor signs `tests/` (7.16 part 1),
+      so a changed test rebuilds nothing, and a `*.test.ts` in any other folder it copies is `ZN-M038`; one place
+      only, since two would need two of every rule. `tests/` holds `*.test.ts` files only: code tests share is a
+      `lib/` file, because a test in the engine can import only what the bundle holds. A test imports any `models/`,
+      `lib/` or `logic/` file (`../../lib/<file>.ts`): the three share the bundle's one scope. `zn test` runs
+      `tests/lib/`, `tests/models/` and `tests/logic/` in the engine and names the tests it leaves to Node.js;
+      it reads a built module, so it refuses a test beside its file, a folder of `tests/` that mirrors none of the
+      module and any other file itself (`ZN-C709`), never a run that passes with nothing run. `pnpm test` runs
+      every test in Node.js. Tests use `@znova/sdk/testing`
       (`checkOf`, `computeOf`, `defaultOf`, `ctxOf`) reaching a section by name and failing a read its
       `uses` does not declare (ZN-M052). `security.ts` is retired and refused (`ZN-M047`, #400); the `logic/`
       folder stays and still builds (the upgrade fixture's history versions use it). Schedules name an exported function
@@ -7112,8 +7121,8 @@ measured unless marked as a guess.
       other meaning (`shadow.ts`, ZN-M092): a declaration, parameter, destructured binding, alias,
       import from elsewhere, export, key, method, property assignment (`globalThis.always = ...`), use
       as a value or a call without the import is refused, so what JavaScript would call is what the
-      rule records. What the check reads, exactly: every `.ts` file of the private copy but tests
-      (`*.test.ts`, which the definitions may not load), decoded as UTF-8, stripped of its types by
+      rule records. What the check reads, exactly: every `.ts` file of the private copy (tests
+      are not in it, and the definitions may not load one), decoded as UTF-8, stripped of its types by
       Node's own `stripTypeScriptTypes` in strip mode (what Node runs when it loads the file; offsets
       and lines kept), and that JavaScript parsed by TypeScript's own parser (the native compiler
       behind `typescript/async`, handed the sources as a full request file system, which it treats as total,
@@ -7630,8 +7639,8 @@ measured unless marked as a guess.
     mail uses the codes reserved for its branch, `ZN-E300`-`E309` and `ZN-M105`-`M108`, in place of the
     design's draft E280-E289, which stay free):
     - Layout: `mail/<name>/<name>.ts` exports exactly one `mail("<module>:<name>", {...})`, beside
-      `<name>.html` and `<name>.css`, an optional `<name>.txt` (a text part written by hand, 7.24), an
-      optional `<name>.test.ts` and nothing else (ZN-M106);
+      `<name>.html` and `<name>.css`, an optional `<name>.txt` (a text part written by hand, 7.24)
+      and nothing else (ZN-M106);
       `mailboxes.ts` exports `mailbox(...)` results (ZN-M107). A role name without a module is the
       module's own. The sandbox loads the mail files like model files and the build checks again that
       every folder gave its definition.
@@ -7697,8 +7706,8 @@ measured unless marked as a guess.
     `ZN-M140`-`M144`, reserved). Modelled on mail definitions, so modules stay off the network and
     `zn check` has something to check: a module declares what to call and what to write back, never
     how to reach the network.
-    - Layout: `calls/<name>/<name>.ts` exports exactly one `call("<module>:<name>", {...})`, beside an
-      optional `<name>.test.ts` and nothing else. The functions it names are exports of a model or lib
+    - Layout: `calls/<name>/<name>.ts` exports exactly one `call("<module>:<name>", {...})`, with
+      nothing else in the folder. The functions it names are exports of a model or lib
       file, as for mailboxes.
     - Manifest (additive, format 1): top-level `calls` after `mailboxes`, sorted by id. A call holds id,
       label, help, model (its module's own or one it sees), `records` (`one`; `many` later), `roles` (at
@@ -20723,9 +20732,11 @@ declaration is inside the signed manifest.
   path once, LF endings, a final LF, ASCII only. Reason for a line format over JSON: one way to write each list
   with no canonical form to agree on, and a parser of a few dozen lines with no escapes, since every path fits the
   grammar below.
-- **Which files: all of them**, except three exclusions: `signatures` at the folder's root (part 2, it cannot
-  list itself), every entry whose name starts with `.` at any depth (`.gen/`, `.git`) and `node_modules/`. So
-  sources, tests, `schema.lock.json`, `data/`, `demo/`, `views/`, `web/`, `reports/`, `mail/`, `calls/`, `i18n/`,
+- **Which files: all of them**, except four exclusions: `signatures` at the folder's root (part 2, it cannot
+  list itself), every entry whose name starts with `.` at any depth (`.gen/`, `.git`), `node_modules/`, and `tests/` at
+  the folder's root (owner, 2026-12-31: nothing at install or run time reads it, and a release may leave it out; so run
+  a signed module's tests only from its source repository). So
+  sources, `schema.lock.json`, `data/`, `demo/`, `views/`, `web/`, `reports/`, `mail/`, `calls/`, `i18n/`,
   `migrations/`, `NOTICE` and `dist/` are all covered. Reasons: an install already reads more than `dist/` (shipped
   data, the lockfile; views, reports and mail bodies as they land), and a list of "what the installer reads" would
   drift each time a loader is added; with the sources signed too, section 10's independent rebuild can prove that
@@ -22172,7 +22183,7 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
 **2. The module declares: the inbound definition.**
 
 - **Layout and manifest.** `inhooks/<name>/<name>.ts` exports exactly one `inhook("<module>:<name>", {...})`,
-  beside an optional `<name>.test.ts` and nothing else, as for call definitions. Manifest (additive, format 1):
+  with nothing else in the folder, as for call definitions. Manifest (additive, format 1):
   top-level `inhooks` after `calls`, sorted by id. The manifest change is a contract change, made first and alone
   (IN0). An inbound definition holds:
   - `id`, `label`, `help`;
@@ -26335,7 +26346,7 @@ mail, its text part and its preview never disagree, and each writer has one esca
   breaks, a link as its text and address, a table as tab-separated lines). The subject keeps its `{path}` slots and
   compiles as a text template.
 - **Reports:** `reports/<name>/<name>.ts` exports exactly one `report("<module>:<name>", {...})` beside `<name>.html`
-  (the layout), an optional `<name>.test.ts` and an optional `assets/` folder of images (PNG, JPEG, SVG, each checked
+  (the layout) and an optional `assets/` folder of images (PNG, JPEG, SVG, each checked
   at build with 7.8's sniffing, sizes and SVG allowlist), nothing else (`ZN-E499`). A report holds id, label, help,
   model, `roles` (at least one; the caller must hold one), `records` (`one` or `many`), optional `language` (a path
   ending in a language tag, 7.20 part 8), optional `filename` (a text template with `{path}` slots, default the
@@ -27746,7 +27757,7 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
     `<module>:<entity>`, `generators/<owner>_<entity>.ts` the `extendGenerator` of `<owner>:<entity>`, like model
     files; a `generator` of a model the module does not define (another module's, or one a disabled model file
     defines) and an `extendGenerator` of a model it does not extend are `ZN-E509`, and so is anything in
-    `generators/` but snake_case `.ts` files and their `.test.ts` files (a folder, a link, a `.js` or `.md` file), so
+    `generators/` but snake_case `.ts` files (a folder, a link, a `.js` or `.md` file), so
     a recipe never drops out of the file quietly (`models/` still skips such files: #647). Reason: the file name
     says which model a recipe is for, so an extending module's patch is found without reading every file, and a
     recipe can never name fields the module has no say over. A generator of a model or extension whose file is disabled is

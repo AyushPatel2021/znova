@@ -3,7 +3,7 @@
 // result limits are settings (ZN-M122 out of range).
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -125,5 +125,44 @@ test("a sandbox out of memory at the configured heap names ZN_BUILD_SANDBOX_HEAP
     const grow = `${lead}\nconst kept: string[][] = [];\nfor (;;) kept.push(new Array<string>(1_000_000).fill("x"));\n`;
     const root = writeModule(join(dir, "m"), { "module.ts": MODULE_TS("crm"), "models/lead.ts": grow });
     await assert.rejects(() => build({ dir: root, sandboxHeapMb: 64 }), /ZN-M036: .*out of memory at ZN_BUILD_SANDBOX_HEAP_MB=64 MiB/);
+  });
+});
+
+// ── tests/ (#1033) ──
+
+test("tests/ at the top of a module folder is not copied, hashed or counted, and a link in it stops no build", async () => {
+  await withScratch(async (dir) => {
+    const root = writeModule(join(dir, "m"), { "module.ts": MODULE_TS("crm"), "models/lead.ts": lead });
+    const before = treeHash(root, MB);
+    assert.notEqual(before, undefined);
+    writeModule(root, { "tests/models/lead.test.ts": "this is not even code" });
+    big(join(root, "tests/lib/wide.test.ts"), 2 * MB);
+    symlinkSync("gone", join(root, "tests/models/link.test.ts"));
+    assert.equal(treeHash(root, MB), before, "a changed test rebuilds nothing");
+    const copy = copyDefinitions(root, MB);
+    try {
+      assert.equal(existsSync(join(copy, "models/lead.ts")), true);
+      assert.equal(existsSync(join(copy, "tests")), false);
+    } finally {
+      removeCopy(copy);
+    }
+    assert.equal(existsSync((await build({ dir: root })).manifestPath), true);
+  });
+});
+
+test("a test file anywhere else is ZN-M038, naming its place in tests/", async () => {
+  await withScratch(async (dir) => {
+    const root = writeModule(join(dir, "m"), { "module.ts": MODULE_TS("crm"), "models/lead.ts": lead });
+    const clean = treeHash(root);
+    // `web/tests/` is a folder like any other: only the top `tests/` holds tests.
+    for (const path of ["module.test.ts", "models/lead.test.ts", "lib/tax.server.test.ts", "logic/calc.test.ts", "mail/done/done.test.ts", "web/fields/range.test.ts", "web/tests/range.test.ts"]) {
+      writeModule(root, { [path]: "" });
+      const at = path.replaceAll(".", "\\.").replaceAll("/", "\\/");
+      const refusal = new RegExp(`ZN-M038: ${at} is a test outside tests\\/[^]*move it to tests\\/${at}`);
+      assert.throws(() => copyDefinitions(root), refusal, path);
+      assert.notEqual(treeHash(root), clean, `${path} is hashed, so no stamp reuses the folder`);
+      await assert.rejects(() => build({ dir: root }), refusal, path);
+      rmSync(join(root, path), { force: true });
+    }
   });
 });

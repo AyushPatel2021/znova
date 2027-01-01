@@ -103,11 +103,11 @@ test("report() refuses what zn check refuses, with ZN-E499", () => {
 
 // ── The folders ──
 
-test("the reports folder holds one snake_case folder per report with its files, an optional test and optional images", async () => {
+test("the reports folder holds one snake_case folder per report with its files and optional images", async () => {
   await withScratch(async (dir) => {
     const two = (name: string): Record<string, string> => ({ [`reports/${name}/${name}.ts`]: "", [`reports/${name}/${name}.html`]: "" });
     assert.deepEqual(reportFolders(writeModule(join(dir, "none"), { "module.ts": "" })), []);
-    const ok = writeModule(join(dir, "ok"), { ...two("sheet"), ...two("card"), "reports/card/card.test.ts": "", "reports/card/assets/logo.png": "", "reports/card/assets/seal-2.svg": "" });
+    const ok = writeModule(join(dir, "ok"), { ...two("sheet"), ...two("card"), "tests/reports/card/card.test.ts": "", "reports/card/assets/logo.png": "", "reports/card/assets/seal-2.svg": "" });
     assert.deepEqual(reportFolders(ok), ["card", "sheet"]);
     const many = Object.fromEntries(Array.from({ length: MAX_REPORT_ASSETS + 1 }, (_, i) => [`reports/sheet/assets/a${i}.png`, ""]));
     const cases: readonly [string, Record<string, string>, RegExp][] = [
@@ -115,6 +115,7 @@ test("the reports folder holds one snake_case folder per report with its files, 
       ["name", { ...two("Sheet") }, /reports\/Sheet is not a snake_case folder name/],
       ["no layout", { "reports/sheet/sheet.ts": "" }, /reports\/sheet has no sheet\.html/],
       ["extra", { ...two("sheet"), "reports/sheet/sheet.css": "" }, /reports\/sheet holds sheet\.css, which a report folder does not have/],
+      ["a test", { ...two("sheet"), "reports/sheet/sheet.test.ts": "" }, /reports\/sheet holds sheet\.test\.ts/],
       ["asset name", { ...two("sheet"), "reports/sheet/assets/Logo.PNG": "" }, /reports\/sheet\/assets\/Logo\.PNG is not an image file name/],
       ["asset kind", { ...two("sheet"), "reports/sheet/assets/font.ttf": "" }, /assets\/font\.ttf is not an image file name/],
       ["asset folder", { ...two("sheet"), "reports/sheet/assets/more/a.png": "" }, /assets\/more is not an image file name/],

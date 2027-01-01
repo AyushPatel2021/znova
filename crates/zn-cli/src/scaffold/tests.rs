@@ -96,7 +96,7 @@ fn new_model_finds_the_module_folder() -> Result<(), CliError> {
     assert_eq!((status, err.as_str()), (0, ""));
     assert_eq!(
         out,
-        "wrote crm/models/lead_source.ts\nwrote crm/models/lead_source.test.ts\n"
+        "wrote crm/models/lead_source.ts\nwrote crm/tests/models/lead_source.test.ts\n"
     );
     let model = std::fs::read_to_string(s.path().join("crm/models/lead_source.ts"))?;
     assert!(
@@ -105,11 +105,13 @@ fn new_model_finds_the_module_folder() -> Result<(), CliError> {
     );
     assert!(model.contains("\"crm:lead_source\""), "{model}");
     assert!(model.contains("label: \"Lead source\""), "{model}");
-    let test = std::fs::read_to_string(s.path().join("crm/models/lead_source.test.ts"))?;
+    let test = std::fs::read_to_string(s.path().join("crm/tests/models/lead_source.test.ts"))?;
     assert!(
         test.contains("import { test } from \"node:test\";"),
         "{test}"
     );
+    assert!(test.contains("\"../../models/lead_source.ts\""), "{test}");
+    assert!(!s.path().join("crm/models/lead_source.test.ts").exists());
     // From inside the module folder, and with --dir.
     let crm = s.path().join("crm");
     let (status, _, err) = zn(&["new", "model", "crm:lead"], &crm, &[]);
@@ -129,10 +131,14 @@ fn new_model_refusals_leave_nothing_behind() -> Result<(), CliError> {
     let s = Scratch::new("badmodel");
     new_module(s.path(), "crm", &[])?;
     let crm = s.path().join("crm");
-    std::fs::write(crm.join("models/lead.test.ts"), "")?;
+    std::fs::create_dir_all(crm.join("tests/models"))?;
+    std::fs::write(crm.join("tests/models/lead.test.ts"), "")?;
     let (status, _, err) = zn(&["new", "model", "crm:lead"], s.path(), &[]);
     assert_eq!(status, 1);
-    assert!(err.contains("lead.test.ts exists already"), "{err}");
+    assert!(
+        err.contains("tests/models/lead.test.ts exists already"),
+        "{err}"
+    );
     assert!(!crm.join("models/lead.ts").exists());
     for (args, expected) in [
         (

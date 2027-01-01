@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { decimalsInRange, loginInSignInForm, MAX_DECIMALS, signInForm } from "./checks.ts";
+import { decimalsInRange, loginInSignInForm, MAX_DECIMALS, signInForm } from "../../lib/checks.ts";
 
 test("decimals stay from 0 to 6; an empty value is left to required", () => {
   assert.equal(MAX_DECIMALS, 6n);

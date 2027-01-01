@@ -239,7 +239,8 @@ detail" (read the matching bullet before changing a gate or when one fails).
   one in `BUILD_SCRIPT_ALLOWED` and in `deny.toml`'s `[bans.build] allow-build-scripts`, whose every name is in
   `Cargo.lock`), rule 5 (no non-test framework code under `crates/` or `packages/sdk/src` reads or imports a path into
   `modules/` or depends on a module) and rule 2 (no version label for znova in any tracked text). Every `*.test.ts` is
-  one `pnpm test` runs, and every module lib file, logic file and model file with functions has its test beside it.
+  one `pnpm test` runs, every module lib file, logic file and model file with functions has its test in the module's
+  `tests/`, and `tests/` mirrors the module with `*.test.ts` files only (#1033).
   Vue (`vue`, `vue/*`, `@vue/*`) is imported only by the files of `VUE_IMPORT_ALLOWED` (today the view parser's
   wrapper, `packages/sdk/src/view-parse.ts`; decisions 4.2 part 11.1).
   Outside tests, `OVERRIDING SYSTEM VALUE` only in the files of `OVERRIDING_ALLOWED` (zn-sql's two cascade files),

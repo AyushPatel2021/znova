@@ -46,8 +46,11 @@ type LoadHook = NonNullable<Hooks["load"]>;
 
 /** A file the definitions may load: `.ts` (never `.cts`, `.mts`, `.js`, `.json`, ...). */
 const MODULE_FILE = /\.ts$/;
-/** Tests are never definitions: `shadow.ts` does not read them, so the definitions may not load them. */
-const TEST_FILE = /\.test\.ts$/;
+/**
+ * Tests are never definitions: the copy leaves `tests/` out (`copy.ts`) and `shadow.ts` does not read a `.test.ts`, so
+ * the definitions may not load them.
+ */
+const TEST_FILE = /^tests\/|\.test\.ts$/;
 
 /** `url` without its query and fragment. */
 function bare(url: string): string {
@@ -71,7 +74,7 @@ export function importHooks(scope: ImportScope): { readonly resolve: ResolveHook
       CODES.moduleFormat,
     );
   const testFile = (from: string, specifier: string): DefinitionError =>
-    new DefinitionError(`${from} imports ${JSON.stringify(specifier)}, a test file`, "tests are never definitions: move what both need to a file that is not a .test.ts", CODES.moduleFormat);
+    new DefinitionError(`${from} imports ${JSON.stringify(specifier)}, a test file`, "tests are never definitions: move what both need to a lib/ file", CODES.moduleFormat);
   const resolve: ResolveHook = (specifier, context, nextResolve) => {
     const parent = context.parentURL;
     if (parent === undefined) throw impure(`an import of ${JSON.stringify(specifier)} with no importing module`);
@@ -83,6 +86,8 @@ export function importHooks(scope: ImportScope): { readonly resolve: ResolveHook
       // whether or not the file exists.
       const target = specifier.startsWith(".") ? P.resolveUrl(specifier, parent) : undefined;
       if (target === undefined || !target.startsWith(rootUrl)) throw impure(`${from} importing ${JSON.stringify(specifier)}`);
+      // A test is not in the copy, so resolving it would only say that no such file exists.
+      if (TEST_FILE.test(bare(target).slice(rootUrl.length))) throw testFile(from, specifier);
       const resolved = nextResolve(specifier, context);
       const path = bare(resolved.url);
       if (!path.startsWith(rootUrl)) throw impure(`${from} importing ${JSON.stringify(specifier)}`);

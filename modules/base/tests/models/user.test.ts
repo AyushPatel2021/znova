@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { checkOf } from "@znova/sdk/testing";
 
-import { User } from "./user.ts";
+import { User } from "../../models/user.ts";
 
 const allowed = checkOf(User, "company_allowed");
 const ref = (id: bigint): { readonly id: bigint } => ({ id });

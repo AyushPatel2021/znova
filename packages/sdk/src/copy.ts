@@ -4,6 +4,9 @@
 //
 // Only directories and regular files with a single link are copied. Files are opened with O_NOFOLLOW and
 // checked on the open descriptor, so a file swapped for a link between listing and reading is refused.
+//
+// Tests live in `tests/`, which mirrors the module folder (decisions 4 "Module authoring"): it is never copied, and
+// a `*.test.ts` anywhere else is refused (ZN-M038), so no folder's own rules name tests.
 
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,13 +24,20 @@ export const SKIPPED = new Set(["node_modules", "dist", ".git"]);
  * copied nor counted (data is never capped, rule 18).
  */
 export const SHIPPED_DATA = new Set(["data", "demo"]);
+/**
+ * The folder at the top of a module folder that holds its tests: the test of `<path>.ts` is `tests/<path>.test.ts`.
+ * No definition may load one, so a changed test rebuilds nothing.
+ */
+export const TESTS = "tests";
+/** What a test file's name ends in. */
+export const TEST_SUFFIX = ".test.ts";
 
 /**
  * Whether `name`, found at `at` ("" is the top of the module folder), is left out of the copy and its hash: a
  * temporary lockfile a stopped build left at the top (`outputs.ts`) is not a definition either.
  */
 export function leftOut(name: string, at: string): boolean {
-  return SKIPPED.has(name) || (at === "" && (SHIPPED_DATA.has(name) || isTemporary(name)));
+  return SKIPPED.has(name) || (at === "" && (SHIPPED_DATA.has(name) || name === TESTS || isTemporary(name)));
 }
 
 /**
@@ -53,6 +63,11 @@ function unsafe(path: string, why: string): DefinitionError {
   return new DefinitionError(`${path} ${why}`, "keep only real files and folders inside the module folder", CODES.unsafeTree);
 }
 
+/** The refusal of the test file `path` (in the module folder) outside `tests/`. */
+export function misplacedTest(path: string): DefinitionError {
+  return new DefinitionError(`${path} is a test outside ${TESTS}/`, `move it to ${TESTS}/${path}`, CODES.logicForm);
+}
+
 function copyTree(from: string, to: string, at: string, budget: { bytes: number; limit: number }): void {
   for (const name of readdirSync(from).sort()) {
     if (leftOut(name, at)) continue;
@@ -64,6 +79,7 @@ function copyTree(from: string, to: string, at: string, budget: { bytes: number;
       mkdirSync(join(to, name), { recursive: true });
       copyTree(source, join(to, name), shown, budget);
     } else if (stat.isFile()) {
+      if (name.endsWith(TEST_SUFFIX)) throw misplacedTest(shown);
       writeFileSync(join(to, name), readRegular(source, shown, budget));
     } else {
       throw unsafe(shown, "is not a regular file or folder");

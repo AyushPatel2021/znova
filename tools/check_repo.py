@@ -4140,13 +4140,16 @@ def bench_baselines_self_test() -> None:
 
 # A test file that no runner reads passes by never running (#630). `pnpm test` runs the globs written in
 # package.json's "test" script, read from there so the two cannot drift; `zn test` reads the direct files of a
-# module's lib/, models/ and logic/ (packages/sdk/src/tests.ts), all within those globs, so they are the one list.
-# Structure 6.6: a module's lib file, logic file and model file with functions have their test beside them.
+# module's tests/lib/, tests/models/ and tests/logic/ (packages/sdk/src/tests.ts), all within those globs, so they are
+# the one list. Structure 3 and 6.6 (#1033): a module's tests are in its tests/, which mirrors the module folder and
+# holds *.test.ts files only. The test of <path>.ts (or <path>.vue) is tests/<path>.test.ts: a lib file, a logic file
+# and a model file with functions have one, and a test there whose file is gone mirrors nothing.
 TEST_FILE_SUFFIX = ".test.ts"
 MODULE_LIB = re.compile(r"modules/[^/]+/(lib|logic)/[^/]+\.ts$")
 MODULE_MODEL = re.compile(r"modules/[^/]+/models/[^/]+\.ts$")
 # lib/ and logic/ are flat: no runner reads a test in a folder under them, so a nested file is refused.
 NESTED_LIB = re.compile(r"modules/[^/]+/(lib|logic)/[^/]+/.+\.ts$")
+MODULE_FILE = re.compile(r"(modules/[^/]+/)(tests/)?(.+)$")
 # A `get`, `test`, `run`, `batch` or `compute` member (method, property, shorthand or quoted key) on a line that is not
 # a comment: the functions of `computes`, `defaults`, `checks` and `actions`. A field of one of those names
 # (`run: f.string(...)`) is none. It errs towards asking for a test.
@@ -4191,42 +4194,66 @@ def test_globs(package_json: str) -> list[re.Pattern]:
 def check_test_files(files: list[str], cwd: Path) -> list[str]:
     errors = []
     tests = [f for f in files if f.endswith(TEST_FILE_SUFFIX)]
+    unrun: set[str] = set()
     if tests:
         globs = test_globs(read("package.json", cwd) or "")
         if not globs:
             errors.append('package.json: cannot read the test globs from scripts.test (plain paths with `*`, a quoted '
                           '`**` or `?`), so the test file gate cannot run')
         else:
-            errors += [f"{f}: `pnpm test` never runs it: no glob in package.json's test script matches; move it or add "
-                       "the glob" for f in tests if not any(g.fullmatch(f) for g in globs)]
+            unrun = {f for f in tests if not any(g.fullmatch(f) for g in globs)}
     tracked = set(files)
     for f in files:
-        if f.endswith((TEST_FILE_SUFFIX, ".d.ts")):
+        test = f.endswith(TEST_FILE_SUFFIX)
+        parts = MODULE_FILE.match(f)
+        # One finding a file: a test outside tests/ is told its place, not that no glob reads where it is.
+        if parts and test and not parts[2]:
+            errors.append(f"{f}: a module's test is in its tests/; move it to {parts[1]}tests/{parts[3]}")
             continue
-        beside = f.removesuffix(".ts") + TEST_FILE_SUFFIX
+        if f in unrun:
+            errors.append(f"{f}: `pnpm test` never runs it: no glob in package.json's test script matches; move it or add "
+                          "the glob")
+            continue
+        if parts and parts[2]:
+            source = parts[1] + parts[3].removesuffix(TEST_FILE_SUFFIX)
+            if not test:
+                errors.append(f"{f}: a module's tests/ holds {TEST_FILE_SUFFIX} files only, and no runner reads this one; "
+                              "code that tests share goes in lib/")
+            elif not {source + ".ts", source + ".vue"} & tracked:
+                errors.append(f"{f}: tests no file of the module: neither {source}.ts nor {source}.vue is tracked")
+            continue
+        if test or f.endswith(".d.ts"):
+            continue
+        wanted = f"{parts[1]}tests/{parts[3].removesuffix('.ts')}{TEST_FILE_SUFFIX}" if parts else ""
         if nested := NESTED_LIB.match(f):
             errors.append(f"{f}: a module's {nested[1]}/ holds its files directly; move this one up")
         elif flat := MODULE_LIB.match(f):
-            if beside not in tracked:
-                errors.append(f"{f}: a module's {flat[1]} file needs its test beside it, {beside}")
-        elif MODULE_MODEL.match(f) and beside not in tracked and MODEL_FUNCTION.search(read(f, cwd) or ""):
-            errors.append(f"{f}: a model file with functions needs its test beside it, {beside}")
+            if wanted not in tracked:
+                errors.append(f"{f}: a module's {flat[1]} file needs its test, {wanted}")
+        elif MODULE_MODEL.match(f) and wanted not in tracked and MODEL_FUNCTION.search(read(f, cwd) or ""):
+            errors.append(f"{f}: a model file with functions needs its test, {wanted}")
     return errors
 
 
 def test_files_self_test() -> None:
     script = ('node --test --x=$(node -p "Math.max(2, 1)") $TEST_FLAGS "packages/sdk/test/*.test.ts" '
-              '"modules/*.test.ts" "modules/*/lib/*.test.ts"')
+              '"modules/*.test.ts" "modules/*/tests/**/*.test.ts"')
     good = {
         "package.json": json.dumps({"scripts": {"test": script}}),
         "packages/sdk/test/a.test.ts": "",
         "modules/data.test.ts": "",
         "modules/m/lib/a.ts": "",
-        "modules/m/lib/a.test.ts": "",
+        "modules/m/tests/lib/a.test.ts": "",
         "modules/m/lib/b.server.ts": "",
-        "modules/m/lib/b.server.test.ts": "",
+        "modules/m/tests/lib/b.server.test.ts": "",
         "modules/m/lib/types.d.ts": "",
         "modules/m/models/order.ts": "",
+        "modules/m/module.ts": "",
+        "modules/m/tests/module.test.ts": "",
+        "modules/m/mail/done/done.ts": "",
+        "modules/m/tests/mail/done/done.test.ts": "",
+        "modules/m/web/fields/range.vue": "",
+        "modules/m/tests/web/fields/range.test.ts": "",
     }
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -4245,24 +4272,33 @@ def test_files_self_test() -> None:
 
         assert found({}) == [], found({})
         # Outside the globs: another folder, a deeper one, a hidden file.
-        for path in ("spec/x.test.ts", "packages/sdk/test/deep/a.test.ts", "modules/m/models/a.test.ts",
-                     "modules/m/lib/.a.test.ts"):
+        for path in ("spec/x.test.ts", "packages/sdk/test/deep/a.test.ts", "modules/m/tests/lib/.a.test.ts"):
             errors = found({path: ""})
             assert len(errors) == 1 and errors[0].startswith(f"{path}: `pnpm test` never runs it"), errors
+        # A test outside tests/, its file there or not, is told its new place and nothing else.
+        for path in ("models/order.test.ts", "lib/a.test.ts", "web/tests/range.test.ts", "data/a.test.ts", "m.test.ts"):
+            errors = found({f"modules/m/{path}": ""})
+            assert errors == [f"modules/m/{path}: a module's test is in its tests/; move it to modules/m/tests/{path}"], errors
+        # tests/ holds tests only, in every folder: no runner reads another file.
+        for path in ("helper.ts", "mail/done/done.tests.ts", "models/notes.md"):
+            errors = found({f"modules/m/tests/{path}": ""})
+            assert len(errors) == 1 and errors[0].startswith(f"modules/m/tests/{path}: a module's tests/ holds"), errors
+        # A test that mirrors no file: after a rename, in a folder with a typo, nested under a flat folder.
+        for path in ("lib/gone.test.ts", "model/order.test.ts", "lib/deep/a.test.ts"):
+            errors = found({f"modules/m/tests/{path}": ""})
+            assert len(errors) == 1 and errors[0].startswith(f"modules/m/tests/{path}: tests no file"), errors
         for path in ("modules/m/lib/c.ts", "modules/m/lib/c.server.ts"):
             errors = found({path: ""})
-            assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's lib file needs"), errors
+            new = path.replace("/lib/", "/tests/lib/").removesuffix(".ts") + ".test.ts"
+            assert errors == [f"{path}: a module's lib file needs its test, {new}"], errors
         for folder in ("lib", "logic"):
             path = f"modules/m/{folder}/deep/d.ts"
             errors = found({path: ""})
             assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's {folder}/ holds"), errors
-        # With the globs of logic and model tests, so only the beside-test gate speaks.
-        globs = ' "modules/*/logic/*.test.ts" "modules/*/models/*.test.ts"'
-        wide = {"package.json": json.dumps({"scripts": {"test": script + globs}})}
         path = "modules/m/logic/e.ts"
         errors = found({path: ""})
         assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's logic file needs"), errors
-        assert found({**wide, path: "", "modules/m/logic/e.test.ts": ""}) == []
+        assert found({path: "", "modules/m/tests/logic/e.test.ts": ""}) == []
         # A model file needs a test only when it defines functions.
         path = "modules/m/models/line.ts"
         for text in ("  get: (o) => o.a,\n", "      test(order) {\n", "  run: confirm,\n",
@@ -4271,7 +4307,7 @@ def test_files_self_test() -> None:
                      "  named: { test, message },\n", "    get\n", '  "run": confirm,\n', "  'batch': all,\n"):
             errors = found({path: text})
             assert len(errors) == 1 and errors[0].startswith(f"{path}: a model file with functions"), (text, errors)
-            assert found({**wide, path: text, "modules/m/models/line.test.ts": ""}) == [], text
+            assert found({path: text, "modules/m/tests/models/line.test.ts": ""}) == [], text
         for text in ('  run: f.string("Run"),\n', "  // test: none\n", "   * get: the value\n",
                      "  ok: HEX.test(value),\n", '  label: "Run the test",\n',
                      "  // a, test: x\n", "   * of { get } and more\n", '  writes: ["run", "test"],\n',

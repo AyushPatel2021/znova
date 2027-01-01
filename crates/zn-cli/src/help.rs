@@ -69,8 +69,8 @@ new module: creates <parent>/<name>/ (the current folder by default) with module
   module (version 0.1.0, the dependencies given) and an empty models/ folder. Build it with zn build
   once it has a model; zn-build writes schema.lock.json and dist/.
 new model: creates models/<entity>.ts (model(\"<module>:<entity>\") with a required name field)
-  and models/<entity>.test.ts (a test stub zn test and node:test both run) in the module folder: --dir,
-  else ./<module> when it exists, else the current folder when its module.ts is <module>.
+  and tests/models/<entity>.test.ts (a test stub zn test and node:test both run) in the module
+  folder: --dir, else ./<module> when it exists, else the current folder when its module.ts is <module>.
 
 Names are snake_case (a lowercase letter, then lowercase letters, digits and single underscores).
 Nothing is overwritten: an existing file stops the command (ZN-C706).
@@ -155,15 +155,19 @@ Exits 1 when any finding is an error, 0 otherwise (warnings only).
 pub const TEST: &str = "\
 zn test [dir] [--json]
 
-Runs the tests of the built module in dir (the current folder by default): models/*.test.ts,
-lib/*.test.ts and logic/*.test.ts, inside QuickJS, the engine production runs logic in, against the
-module's built bundle (dist/logic.js; rebuild with zn build first). The SDK turns the tests into one
+Runs the tests of the built module in dir (the current folder by default): tests/lib/*.test.ts,
+tests/models/*.test.ts and tests/logic/*.test.ts, inside QuickJS, the engine production runs logic in,
+against the module's built bundle (dist/logic.js; rebuild with zn build first). The SDK turns the tests into one
 engine module (types stripped, line and column kept); they import node:test (test, describe, it),
-node:assert/strict, SDK libraries (@znova/sdk/decimal, @znova/sdk/testing), and what the file beside
-them exports (a model test: the model from ./<entity>.ts, helpers from ../lib/<file>.ts). Failures
-show the test file and line.
---json prints {module, passed, failed, skipped, tests: [{file, name, ok, skip, message, at}]}
-(message and at are null when there is none).
+node:assert/strict, SDK libraries (@znova/sdk/decimal, @znova/sdk/testing), and what any models/,
+lib/ or logic/ file exports (../../models/<entity>.ts, ../../lib/<file>.ts). Failures show the test
+file and line.
+tests/ mirrors the module folder: the test of <path>.ts is tests/<path>.test.ts. The tests of other
+folders need files the bundle does not hold, so they run under node --test only; they are listed after
+the results. A test beside its file, a folder of tests/ that mirrors none and a file that is not a
+*.test.ts are refused (ZN-C709).
+--json prints {module, passed, failed, skipped, tests: [{file, name, ok, skip, message, at}], node:
+[file]} (message and at are null when there is none; node holds the files only node --test runs).
 Node.js and the SDK are found as for zn build.
 The compile limits come from ZN_LOGIC_COMPILE_MS, ZN_LOGIC_COMPILE_SLOTS and ZN_LOGIC_COMPILE_BYTES
 (docs/structure.md section 7); a value outside its range refuses with ZN-H430 before any module is

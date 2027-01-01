@@ -86,7 +86,7 @@ export function sha256Hex(data: Uint8Array | string): string {
 
 /**
  * SHA-256 of the module folder `dir` as `copy.ts` copies it: every folder and regular file in sorted walk
- * order (but `node_modules`, `dist`, `.git` and the top-level `data/` and `demo/`), each file by its name and the SHA-256 of its bytes; so a
+ * order (but `node_modules`, `dist`, `.git` and the top-level `data/`, `demo/` and `tests/`), each file by its name and the SHA-256 of its bytes; so a
  * private copy and the folder it was copied from hash the same. `undefined` for a folder the copy refuses
  * (a link, a hard-linked or special file, over `limit`, default `ZN_BUILD_COPY_BYTES`): such a folder is built, and refused there.
  */

@@ -270,6 +270,10 @@ Deletes judged on settled values and one settle order (#984, #992; decisions 2.3
 its rule reads before it is judged, an unreadable record answers like a missing one there too, and every settle runs the
 compute groups by the plan's rank, so each reads final values and is written once
 (`crates/zn-server/tests/settle_order.rs`).
+Module tests (#1033; decisions 4 "Module authoring", structure 3): a module's tests are in `tests/`, which mirrors the module
+(`tests/models/user.test.ts`), and nowhere else. `zn-build` leaves `tests/` out of its copy and refuses a test in another
+folder, `zn test` runs `tests/{lib,models,logic}/` and refuses what no runner reads, `zn new model` writes the new place,
+`check_repo.py` holds the mirror both ways, and the nine tests of `modules/base` moved with no dist change.
 
 ## Tooling, private research, release checklist
 

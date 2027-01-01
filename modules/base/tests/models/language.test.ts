@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { checkOf } from "@znova/sdk/testing";
 
-import { Language } from "./language.ts";
+import { Language } from "../../models/language.ts";
 
 const format = checkOf(Language, "code_format");
 

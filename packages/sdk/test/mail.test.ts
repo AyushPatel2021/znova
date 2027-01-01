@@ -231,18 +231,18 @@ test("mailbox() refuses malformed definitions, with ZN-M107", () => {
 
 // ── The mail/ folder (ZN-M106) ──
 
-test("the mail folder holds one snake_case folder per mail with exactly its three files, an optional text part and an optional test", async () => {
+test("the mail folder holds one snake_case folder per mail with exactly its three files and an optional text part", async () => {
   await withScratch(async (dir) => {
     const three = (name: string): Record<string, string> => ({ [`mail/${name}/${name}.ts`]: "", [`mail/${name}/${name}.html`]: "", [`mail/${name}/${name}.css`]: "" });
     assert.deepEqual(mailFolders(writeModule(join(dir, "none"), { "module.ts": "" })), []);
-    assert.deepEqual(mailFolders(writeModule(join(dir, "ok"), { ...three("quote_sent"), ...three("order_done"), "mail/order_done/order_done.test.ts": "", "mail/quote_sent/quote_sent.txt": "" })), ["order_done", "quote_sent"]);
+    assert.deepEqual(mailFolders(writeModule(join(dir, "ok"), { ...three("quote_sent"), ...three("order_done"), "tests/mail/order_done/order_done.test.ts": "", "mail/quote_sent/quote_sent.txt": "" })), ["order_done", "quote_sent"]);
     const cases: readonly [string, Record<string, string>, RegExp][] = [
       ["file", { "mail/quote_sent.ts": "" }, /mail\/quote_sent\.ts is a file/],
       ["name", { ...three("QuoteSent") }, /mail\/QuoteSent is not a snake_case folder name/],
       ["no css", { "mail/quote_sent/quote_sent.ts": "", "mail/quote_sent/quote_sent.html": "" }, /mail\/quote_sent has no quote_sent\.css/],
       ["no html or css", { "mail/quote_sent/quote_sent.ts": "" }, /mail\/quote_sent has no quote_sent\.css, quote_sent\.html/],
       ["extra", { ...three("quote_sent"), "mail/quote_sent/logo.png": "" }, /mail\/quote_sent holds logo\.png, which a mail folder does not have/],
-      ["other test", { ...three("quote_sent"), "mail/quote_sent/other.test.ts": "" }, /holds other\.test\.ts/],
+      ["a test", { ...three("quote_sent"), "mail/quote_sent/quote_sent.test.ts": "" }, /holds quote_sent\.test\.ts/],
       ["other text", { ...three("quote_sent"), "mail/quote_sent/other.txt": "" }, /holds other\.txt/],
       ["nested", { ...three("quote_sent"), "mail/quote_sent/parts/a.html": "" }, /holds parts/],
     ];

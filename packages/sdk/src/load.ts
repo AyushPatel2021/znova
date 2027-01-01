@@ -201,7 +201,7 @@ export function requireDisabledFiles(dir: string, module: string, disabled: read
     const extension = folder === "views" ? ".vue" : ".ts";
     const files = existsSync(join(dir, folder))
       ? readdirSync(join(dir, folder))
-          .filter((f) => f.endsWith(extension) && !f.endsWith(".test.ts"))
+          .filter((f) => f.endsWith(extension))
           .sort()
           .map((f) => `${folder}/${f}`)
       : [];
@@ -294,10 +294,10 @@ async function importReport(url: string, module: string, name: string): Promise<
 
 // ── Volume generators (decisions 7.26 part 5) ──
 
-const GENERATOR_FOLDER_FIX = "keep one generators/<entity>.ts (or generators/<owner>_<entity>.ts) file per model directly in generators/, tests as <name>.test.ts";
+const GENERATOR_FOLDER_FIX = "keep one generators/<entity>.ts (or generators/<owner>_<entity>.ts) file per model directly in generators/";
 
 /**
- * The definition files of `dir`'s `generators/` folder (its `.test.ts` files left out), sorted; none without the
+ * The definition files of `dir`'s `generators/` folder, sorted; none without the
  * folder. Anything else there (a folder, a link, a file that is not a snake_case `.ts` file) is ZN-E509, so a
  * recipe never vanishes quietly from `dist/generators.json`. Run on both sides: the sandbox on its copy, the
  * parent on the real folder (`requireGeneratorFiles`).
@@ -335,7 +335,7 @@ async function importGenerator(url: string, file: string): Promise<Generator> {
 }
 
 /**
- * Every `generators/*.ts` file of the real folder `dir` (tests left out; anything else there is ZN-E509,
+ * Every `generators/*.ts` file of the real folder `dir` (anything else there is ZN-E509,
  * `generatorFolder`) is the file of exactly one of the
  * `generators` read back from the sandbox's report, and each of those is a file there. Run by the parent, which
  * trusts neither the reported list nor its files: a definition that silently vanished would leave recipes out of
@@ -356,12 +356,12 @@ export function requireGeneratorFiles(dir: string, generators: readonly Generato
 
 // ── Definition folders (#647) ──
 
-/** A definition file or its test: `snake_case.ts`, `snake_case.test.ts`. */
-const DEFINITION_FILE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?:\.test)?\.ts$/;
-const MODELS_FIX = "keep one models/<entity>.ts (or models/<owner>_<entity>.ts for an extension) file per model directly in models/, tests as <name>.test.ts";
+/** A definition file: `snake_case.ts`. Its test is in `tests/` (`copy.ts`). */
+const DEFINITION_FILE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*\.ts$/;
+const MODELS_FIX = "keep one models/<entity>.ts (or models/<owner>_<entity>.ts for an extension) file per model directly in models/";
 
 /**
- * The model files of `dir`'s `models/` folder (tests left out), sorted; none without the folder. Anything
+ * The model files of `dir`'s `models/` folder, sorted; none without the folder. Anything
  * else there is ZN-M038 (`definitionFolder`). Run on both sides: the sandbox on its copy, the parent on the
  * real folder (`requireModelFiles`).
  */
@@ -370,7 +370,7 @@ function modelFolder(dir: string): string[] {
 }
 
 /**
- * The definition files of the folder `dir/folder` (its `.test.ts` files left out), sorted; none without the
+ * The definition files of the folder `dir/folder`, sorted; none without the
  * folder. Anything else (`folder` not a folder, a nested folder, a link, a file that is not `snake_case.ts`)
  * is refused with `code`, so a definition never drops out of a build quietly.
  */
@@ -384,7 +384,7 @@ function definitionFolder(dir: string, folder: string, fix: string, code: Code):
     const stat = lstatSync(join(at, name));
     if (!stat.isFile()) throw new DefinitionError(`${folder}/${name} is ${stat.isDirectory() ? "a folder" : "not a regular file"}`, fix, code);
     if (!DEFINITION_FILE.test(name)) throw new DefinitionError(`${folder}/${name} is not a snake_case .ts file`, fix, code);
-    if (!name.endsWith(".test.ts")) files.push(name);
+    files.push(name);
   }
   return files;
 }

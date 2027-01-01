@@ -175,7 +175,7 @@ test("readGenerators takes back only what generator(...) writes, for the module'
 
 test("requireGeneratorFiles: every generators/ file of the real folder has its entry, and every entry its file (ZN-M036)", async () => {
   await withScratch(async (dir) => {
-    const root = writeModule(join(dir, "own"), { "generators/item.ts": "x", "generators/item.test.ts": "x" });
+    const root = writeModule(join(dir, "own"), { "generators/item.ts": "x", "tests/generators/item.test.ts": "x" });
     const item = generator("own:item", { fields: { name: recipe.fake("company") } });
     requireGeneratorFiles(root, [item]);
     assert.throws(() => requireGeneratorFiles(root, []), coded(CODES.evaluation, /reported no generator for generators\/item\.ts/));
@@ -187,6 +187,7 @@ test("requireGeneratorFiles: every generators/ file of the real folder has its e
       ["a note", { "generators/readme.md": "x" }, /generators\/readme\.md is not a snake_case \.ts file/],
       ["a nested folder", { "generators/more/item.ts": "x" }, /generators\/more is a folder/],
       ["a name in capitals", { "generators/Item.ts": "x" }, /generators\/Item\.ts is not a snake_case \.ts file/],
+      ["a test", { "generators/item.test.ts": "x" }, /generators\/item\.test\.ts is not a snake_case \.ts file/],
       ["a compiled file", { "generators/item.js": "x" }, /generators\/item\.js is not a snake_case \.ts file/],
     ];
     for (const [name, files, message] of strays) {

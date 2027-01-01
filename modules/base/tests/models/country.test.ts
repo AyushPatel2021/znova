@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { checkOf } from "@znova/sdk/testing";
 
-import { Country } from "./country.ts";
+import { Country } from "../../models/country.ts";
 
 test("country codes are two capital letters; an empty code is left to required", () => {
   const format = checkOf(Country, "code_format");
