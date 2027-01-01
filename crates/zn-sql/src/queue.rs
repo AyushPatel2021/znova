@@ -34,6 +34,9 @@ pub use tick::{
     FIRINGS, Firings, defer_due_item, defer_unknown_item, firings_item, firings_of, schedules_item,
     schedules_of, set_schedules_item, tick_item, tick_of,
 };
+// Appended: schedules keep their firings (#994).
+pub use tables::parked_kind_index;
+pub use tick::{schedules_held_item, schedules_held_of, tick_wait_item, wake_missed_item};
 
 /// The queue: one row per job.
 pub const JOB_TABLE: &str = "zn_job";
@@ -334,9 +337,10 @@ const SET_SCHEDULES: &str = "INSERT INTO \"zn_job_schedule\" (\"tenant_id\", \"n
      x.\"missed\" FROM jsonb_to_recordset($2::jsonb) AS x(\"name\" text, \"cron\" text, \
      \"next_at\" float8, \"missed\" bool) ON CONFLICT (\"tenant_id\", \"name\") DO UPDATE SET \"cron\" = EXCLUDED.\"cron\", \
      \"next_at\" = EXCLUDED.\"next_at\", \"missed\" = EXCLUDED.\"missed\"";
-/// Of the kinds `$2`, those with a job waiting or running: a schedule of such a kind skips its firing.
-/// Per kind one `LATERAL` probe with `LIMIT 1` on the ready index (`(tenant_id, kind, run_at, id)
-/// WHERE state = 'ready'`) and on the few running rows; never a scan of the tenant's backlog. Not
+/// Of the kinds `$2`, those with a job waiting, running or parked: a schedule of such a kind skips its
+/// firing. Per kind one `LATERAL` probe with `LIMIT 1` on the ready index (`(tenant_id, kind, run_at,
+/// id) WHERE state = 'ready'`), on `zn_job__running_kind__ix` and on `zn_job__parked_kind__ix`; never
+/// a scan of the tenant's backlog. Not
 /// `EXISTS ... OR EXISTS`: the planner may turn that into a hashed subplan that reads every ready row
 /// of the tenant (13,336 buffers with 1,000,000 ready jobs of another kind, `tests/queue_plans.rs`),
 /// while a `LATERAL ... LIMIT` stays a parameterized probe. The ready probe is ordered as its index:
@@ -349,11 +353,14 @@ pub const BUSY_KINDS: &str = "SELECT k.\"kind\" FROM \
      WHERE q.\"tenant_id\" = $1::int8 AND q.\"state\" = 'ready' AND q.\"kind\" = k.\"kind\" \
      ORDER BY q.\"kind\", q.\"run_at\", q.\"id\" LIMIT 1) \
      UNION ALL (SELECT 1 FROM \"zn_job\" AS x WHERE x.\"tenant_id\" = $1::int8 \
-     AND x.\"state\" = 'running' AND x.\"kind\" = k.\"kind\" LIMIT 1)) AS b LIMIT 1) AS busy";
+     AND x.\"state\" = 'running' AND x.\"kind\" = k.\"kind\" LIMIT 1) \
+     UNION ALL (SELECT 1 FROM \"zn_job\" AS y WHERE y.\"tenant_id\" = $1::int8 \
+     AND y.\"state\" = 'parked' AND y.\"kind\" = k.\"kind\" LIMIT 1)) AS b LIMIT 1) AS busy";
 /// The tenant's schedule states for exactly the schedules `$2` (`[{name, cron}]`): a missing one, or
-/// one whose cron changed, becomes pending ([`PENDING_CRON`], due now); one already at its cron, or
-/// already pending, is left alone (an overdue firing still fires once); one no longer listed is
-/// deleted, so no stale state keeps a tenant due.
+/// one whose cron changed, becomes pending ([`PENDING_CRON`], due now) with no firing missed (one
+/// missed under the old cron is not made up); one already at its cron, or already pending, is left
+/// alone (an overdue firing still fires once); one no longer listed is deleted, so no stale state
+/// keeps a tenant due.
 const SCHEDULE_STATE: &str = "WITH s AS (SELECT x.\"name\", x.\"cron\" \
      FROM jsonb_to_recordset($2::jsonb) AS x(\"name\" text, \"cron\" text)), \
      gone AS (DELETE FROM \"zn_job_schedule\" AS g WHERE g.\"tenant_id\" = $1::int8 \
@@ -363,7 +370,7 @@ const SCHEDULE_STATE: &str = "WITH s AS (SELECT x.\"name\", x.\"cron\" \
      FROM \"zn_job_schedule\" AS j WHERE j.\"tenant_id\" = $1::int8 AND j.\"name\" = s.\"name\" \
      AND (j.\"cron\" = s.\"cron\" OR j.\"cron\" = '')) \
      ON CONFLICT (\"tenant_id\", \"name\") DO UPDATE SET \"cron\" = EXCLUDED.\"cron\", \
-     \"next_at\" = EXCLUDED.\"next_at\"";
+     \"next_at\" = EXCLUDED.\"next_at\", \"missed\" = false";
 /// Makes due now every schedule of the tenant that missed a firing while it was not admitted, so the
 /// next tick runs it once (one run for every missed firing) and clears the mark.
 const WAKE_MISSED: &str = "UPDATE \"zn_job_schedule\" SET \"next_at\" = now() \
@@ -674,8 +681,9 @@ pub async fn busy_kinds(tx: &Tx, kinds: &[String]) -> Result<Vec<String>, DbErro
 
 /// Writes the tenant's schedule states for exactly `schedules` (`(name, cron)` pairs), where a
 /// schedule is born: a new or changed one becomes pending (the next tick computes its first firing,
-/// and the cross-tenant due listing finds the tenant), an unchanged one keeps its next firing, and the
-/// states of schedules no longer listed are deleted. One statement; how many states became pending.
+/// and the cross-tenant due listing finds the tenant) and loses the mark of a firing missed under its
+/// old cron, an unchanged one keeps its next firing and its mark, and the states of schedules no
+/// longer listed are deleted. One statement; how many states became pending.
 ///
 /// # Errors
 /// As [`enqueue`].
@@ -698,14 +706,7 @@ pub async fn schedule_state(tx: &Tx, schedules: &[(String, String)]) -> Result<u
 /// As [`enqueue`].
 pub async fn wake_missed(tx: &Tx) -> Result<u64, DbError> {
     let tenant = tx.tenant();
-    tx.count(
-        tenant,
-        Ok(statement(
-            WAKE_MISSED.to_owned(),
-            bound(vec![int(tenant.0)]),
-        )),
-    )
-    .await
+    tx.count(tenant, Ok(tick::wake_statement(tenant))).await
 }
 
 /// Moves every due schedule state of the tenant `secs` ahead (after a failed tick); how many.
@@ -789,12 +790,12 @@ pub async fn later(
 }
 
 /// The texts of the statements the install executor's data half sends through this module
-/// ([`schedule_state`], [`wake_missed`]): part of the key of its tenants already up to date
-/// (`docs/decisions.md` section 5 "Tenants already up to date"), so a change to either moves every
-/// tenant once more after an upgrade.
+/// ([`schedule_state`], [`wake_missed`], [`tick_wait`]): part of the key of its tenants already up to
+/// date (`docs/decisions.md` section 5 "Tenants already up to date"), so a change to one of them
+/// moves every tenant once more after an upgrade.
 #[must_use]
-pub fn install_statements() -> [&'static str; 2] {
-    [SCHEDULE_STATE, WAKE_MISSED]
+pub fn install_statements() -> [&'static str; 3] {
+    [SCHEDULE_STATE, WAKE_MISSED, TICK_WAIT]
 }
 
 // ── One lease statement and finishes in the commit's round trip (MR-5) ──
@@ -1135,6 +1136,26 @@ pub fn unparked_of(answer: Option<&Answer>) -> Result<u64, DbError> {
         Some(Answer::Count(n)) => Ok(*n),
         _ => Err(DbError::Decode("the job unpark answered no count".into())),
     }
+}
+
+// ── a release waits for the tenant's running tick | #994 ──
+
+/// The tenant's tick lock (the key of [`TICK`]) taken after waiting for it.
+const TICK_WAIT: &str = "SELECT pg_advisory_xact_lock(hashtextextended($2::int8::text, $1::int8))";
+
+/// Waits for the tenant's running tick, if there is one, and keeps the next ones out until the
+/// transaction ends (they give up at once and the next poll ticks again). The wait is bounded by the
+/// transaction's `lock_timeout` (`55P03`); a tick holds the lock for its two round trips. Its own
+/// statement, before the one that depends on what that tick wrote: under `READ COMMITTED` the next
+/// statement's snapshot is taken after the wait.
+///
+/// # Errors
+/// As [`enqueue`].
+pub async fn tick_wait(tx: &Tx) -> Result<(), DbError> {
+    let tenant = tx.tenant();
+    tx.count(tenant, Ok(tick::tick_wait_statement(tenant)))
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]

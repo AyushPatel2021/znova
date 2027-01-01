@@ -66,6 +66,44 @@ pub async fn worker_of(s: &Server, config: zn_jobs::Config) -> Result<Worker> {
     Ok(worker)
 }
 
+/// `worker`'s pool under a worker of the sweep and [`EXPIRE`] alone, which fires once a month, so its next regular firing is
+/// never within the hour a test looks at.
+pub fn monthly(s: &Server, worker: &Worker) -> Result<Worker> {
+    let cron = "0 3 1 * *";
+    let mut schedules = zn_server::jobs::schedules(s.state.registry())?;
+    schedules.retain(|x| x.name == EXPIRE || x.name == zn_jobs::SWEEP_SCHEDULE);
+    for schedule in schedules.iter_mut().filter(|x| x.name == EXPIRE) {
+        cron.clone_into(&mut schedule.cron_text);
+        schedule.cron = zn_engine::cron::Cron::parse(cron).map_err(|e| e.to_string())?;
+    }
+    let config = quick();
+    let handlers = zn_server::jobs::handlers(&s.state, AuthConfig::default(), config.sweep);
+    Ok(Worker::new(
+        worker.db().clone(),
+        handlers,
+        schedules,
+        config,
+    )?)
+}
+
+/// What the worker's due listing admits `tenant` for now (a sweep due now puts it in the listing).
+pub async fn admission(
+    state: &zn_server::state::AppState,
+    worker: &Worker,
+    tenant: TenantId,
+) -> Result<zn_jobs::Admit> {
+    use zn_jobs::Due;
+    let due = zn_server::jobs::due_listing(state.clone(), worker.db().clone(), worker.due_scan());
+    let page = due
+        .due(zn_jobs::Resume::default(), zn_jobs::DUE_PAGE)
+        .await?;
+    page.tenants
+        .iter()
+        .find(|t| t.tenant == tenant)
+        .map(|t| t.admit)
+        .ok_or_else(|| format!("tenant {} is not listed", tenant.0).into())
+}
+
 /// Enqueues `job` in `tenant`.
 pub async fn add_in(s: &Server, tenant: TenantId, job: &NewJob) -> Result<i64> {
     let tx = s.db.db().begin(tenant).await?;
