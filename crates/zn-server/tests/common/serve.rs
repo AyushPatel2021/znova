@@ -42,6 +42,17 @@ pub fn free_port() -> Result<u16> {
 /// The settings of a server on `port` over `db` with an empty module path; `extra` added or, when
 /// empty, removed.
 pub fn config(db: &TestDb, path: &Scratch, port: u16, extra: &[(&str, &str)]) -> Result<Config> {
+    let vars = vars(db, path, port, extra)?;
+    Ok(Config::from_vars(|k| vars.get(k).cloned())?)
+}
+
+/// The variables [`config`] reads, for a server in a process of its own.
+pub fn vars<'a>(
+    db: &TestDb,
+    path: &Scratch,
+    port: u16,
+    extra: &[(&'a str, &str)],
+) -> Result<HashMap<&'a str, String>> {
     let mut vars: HashMap<&str, String> = [
         ("ZN_DATABASE_URL", db.app_url().to_owned()),
         ("ZN_CONTROL_DATABASE_URL", control_url(db)?),
@@ -67,10 +78,10 @@ pub fn config(db: &TestDb, path: &Scratch, port: u16, extra: &[(&str, &str)]) ->
         if v.is_empty() {
             vars.remove(k);
         } else {
-            vars.insert(k, (*v).to_owned());
+            vars.insert(*k, (*v).to_owned());
         }
     }
-    Ok(Config::from_vars(|k| vars.get(k).cloned())?)
+    Ok(vars)
 }
 
 /// `GET path` over a fresh connection to `port`: the status and the body.
@@ -82,19 +93,28 @@ pub async fn get(port: u16, path: &str) -> Result<(u16, String)> {
     .await
 }
 
-/// `request` over a fresh connection to `port`, through a fresh zn-egress client: refused connects
-/// while a start migrates would open one client's circuit breaker for its cooldown, longer than
-/// [`until`] polls. The status and the body.
-pub async fn send(port: u16, request: &str) -> Result<(u16, String)> {
+/// A connection to `port` through a fresh zn-egress client: refused connects while a start migrates
+/// would open one client's circuit breaker for its cooldown, longer than [`until`] polls.
+pub async fn connect(port: u16) -> Result<tokio::net::TcpStream> {
     let egress = zn_egress::Egress::new()?;
     let op = zn_egress::Destination::Operator(zn_egress::Operator::new(&format!(
         "http://127.0.0.1:{port}"
     ))?);
-    let mut stream = egress
+    Ok(egress
         .connect_checked(&op, "127.0.0.1", port, Duration::from_secs(2))
         .await?
-        .into_stream();
+        .into_stream())
+}
+
+/// `request` over a fresh connection to `port` ([`connect`]). The status and the body.
+pub async fn send(port: u16, request: &str) -> Result<(u16, String)> {
+    let mut stream = connect(port).await?;
     stream.write_all(request.as_bytes()).await?;
+    answer(&mut stream).await
+}
+
+/// The answer on `stream`, read to its end. The status and the body.
+pub async fn answer(stream: &mut tokio::net::TcpStream) -> Result<(u16, String)> {
     let mut answer = Vec::new();
     stream.read_to_end(&mut answer).await?;
     let text = String::from_utf8_lossy(&answer).into_owned();
