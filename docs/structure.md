@@ -273,7 +273,9 @@ znova/
                                   `view-options.json`; its rules in `view_options/tests.rs`),
                                   `manifest/view/option.rs` (`OptionValue`: a view's `options` as
                                   written), `check/view_options.rs` (`ZN-E571`-`E574`, called by
-                                  `check/views.rs`), `ViewKind::options` in `view_types.rs`
+                                  `check/views.rs`), `ViewKind::options` in `view_types.rs`,
+                                  the keys read and not built yet (decisions 4.2 part 11.3):
+                                  `check/unbuilt.rs` (`ZN-E625`), `tests/unbuilt.rs`
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in

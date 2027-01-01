@@ -83,6 +83,48 @@ pub struct Action {
     /// target" and fail open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<Vec<String>>,
+    /// Not built yet (`ZN-E625`): the points the function reads.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::present"
+    )]
+    pub points: Option<serde_json::Value>,
+    /// Not built yet (`ZN-E625`): the actions the function runs.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::present"
+    )]
+    pub runs: Option<serde_json::Value>,
+    /// Not built yet (`ZN-E625`): how the action takes records another action gives it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::present"
+    )]
+    pub batch: Option<serde_json::Value>,
+    /// Not built yet (`ZN-E625`): the lookups the function reads.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::present"
+    )]
+    pub finds: Option<serde_json::Value>,
+    /// Not built yet (`ZN-E625`): the steps after this one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::present"
+    )]
+    pub then: Option<serde_json::Value>,
+    /// Not built yet (`ZN-E625`): the other models the function writes.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::present"
+    )]
+    pub changes: Option<serde_json::Value>,
 }
 
 /// Most arguments one action may declare (`ZN-E194`, CLAUDE.md rule 18): as many as the paths of its
@@ -208,6 +250,34 @@ pub struct Schedule {
     /// Field paths loaded into the batch besides `id`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reads: Vec<String>,
+    /// Not built yet (`ZN-E625`): the actions the function runs.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::present"
+    )]
+    pub runs: Option<serde_json::Value>,
+    /// Not built yet (`ZN-E625`): the lookups the function reads.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::present"
+    )]
+    pub finds: Option<serde_json::Value>,
+    /// Not built yet (`ZN-E625`): the steps after this one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::present"
+    )]
+    pub then: Option<serde_json::Value>,
+    /// Not built yet (`ZN-E625`): the other models the function writes.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::present"
+    )]
+    pub changes: Option<serde_json::Value>,
 }
 
 #[cfg(test)]

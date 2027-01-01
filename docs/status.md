@@ -275,8 +275,9 @@ compute groups by the plan's rank, so each reads final values and is written onc
 (`crates/zn-server/tests/settle_order.rs`).
 Logic lookups and logic across modules (#1059, #1063), the reader: the manifest keys both designs add are read by name
 with any value, kept and written back, so a server of this release runs beside a newer one; a module that uses one is
-refused (`ZN-E625`, `check/unbuilt.rs`; the list: decisions 4.2 part 11.3). No SDK type and no dist moved. Next: checks on
-another module's model, which lifts `constraints` on an extension.
+refused (`ZN-E625`, `check/unbuilt.rs`; the list: decisions 4.2 part 11.3). No SDK type and no dist moved. `contract.rs`
+now holds the schema's keys of models, extensions, computes, actions, schedules and logic checks equal to the Rust
+types'. Next: checks on another module's model, which lifts `constraints` on an extension.
 
 ## Tooling, private research, release checklist
 

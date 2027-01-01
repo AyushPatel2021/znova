@@ -72,7 +72,12 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
                 "declare these fields on the model itself, not in an extension",
             );
         }
-        if ext.fields.is_empty() && ext.actions.is_empty() && ext.disable.is_empty() {
+        // An extension that only holds a key not built yet is refused for that key (`ZN-E625`).
+        if ext.fields.is_empty()
+            && ext.actions.is_empty()
+            && ext.disable.is_empty()
+            && !super::unbuilt::on_extension(ext)
+        {
             c.error(
                 code::EXTENSION_EMPTY,
                 format!("{at}/fields"),

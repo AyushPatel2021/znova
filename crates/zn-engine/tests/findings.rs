@@ -333,6 +333,7 @@ fn only_a_where_check_is_unplanned() {
         function: "f".into(),
         depends: vec![],
         message: String::new(),
+        finds: None,
     };
     let check = Constraint::Check {
         name: "c".into(),

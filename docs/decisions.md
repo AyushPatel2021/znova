@@ -9011,6 +9011,28 @@ by part 10. Nothing here is built.
   check 3, and the rule needs no gate of its own. It holds for `views` now, for part 12's `options`, and later for
   `template` and a screen's `views`. `spec/examples`, which the gate does not install, follow the same order, since
   their writer comes after the reader.
+- **Keys read ahead of their build** (#1059 lookups, #1063 logic across modules). One reader for both designs: each
+  key below is read by its name alone, its value kept as JSON and written back unchanged (`null` too), so the
+  shape of a value may still change without a second reader. A name added later needs its own reader first.
+
+  | Object | Keys |
+  |---|---|
+  | model | `points`, `guards` |
+  | extension | `constraints`, `overrides`, `fills`, `guards`, `steps` |
+  | compute | `points` |
+  | action | `points`, `runs`, `batch`, `finds`, `then`, `changes` |
+  | schedule | `runs`, `finds`, `then`, `changes` |
+  | logic check | `finds` |
+
+  `zn check` and the registry load refuse every one in a module on the module path (`ZN-E625`,
+  `check/unbuilt.rs`), so no module is served with a rule of its own left out. A server beside a newer release is
+  not stopped by that: it builds its registry from its own modules and only reads the recorded ones. A command
+  that builds a registry from the recorded modules (`zn tenant token`) must be the newer release's `zn` once a
+  module uses such a key; before the reader it could not read them at all. The schemas list the keys as "not built
+  yet", with any value, and `contract.rs` holds the schema's keys equal to the Rust types'; the SDK has no type for
+  them and writes none. The pull request that builds a key gives it its type, takes it out of `check/unbuilt.rs`
+  and this table, and may use it in the fixture's `/2` at once; once releases are cut, its reader is one release
+  older.
 - **The same holds for a value an older release's check refuses.** `check/views.rs` runs in the registry load at
   the server's start (11.5, `ZN-H432`), so release N-1 stops serving once release N's modules hold a value N-1
   refuses, even under a key it knows: a bucket or a `|` in a default before VK2 or VK6, a view of a kind going from

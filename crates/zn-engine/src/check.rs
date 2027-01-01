@@ -48,6 +48,8 @@ mod money;
 pub(crate) mod targets;
 // Appended: a view's options against its kind's (docs/decisions.md 4.2 part 12).
 mod view_options;
+// Appended: keys read and not built yet (docs/decisions.md 4.2 part 11.3).
+mod unbuilt;
 
 /// A view merged as `zn check` merges it, for `Registry::merged`.
 pub(crate) use view_patches::merged as merged_view;
@@ -363,6 +365,9 @@ pub mod code {
     pub const VIEW_OPTION_DEVICES: &str = "ZN-E573";
     /// A retired option (a warning).
     pub const VIEW_OPTION_RETIRED: &str = "ZN-E574";
+    // Logic lookups and logic across modules (#1059, #1063).
+    /// A manifest key this release reads, so that it runs beside a newer one, and does not build.
+    pub const UNBUILT_KEY: &str = "ZN-E625";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -450,6 +455,7 @@ pub(crate) fn run(manifests: &[Manifest], catalog: &Catalog) -> (Registry, Vec<F
         local::check(manifest, &mut findings);
         bundle::check(manifest, &mut findings);
         money::language(manifest, &mut findings);
+        unbuilt::check(manifest, &mut findings);
     }
     let registry = crate::registry::build(manifests, catalog, &mut findings);
     models::check(&registry, &mut findings);

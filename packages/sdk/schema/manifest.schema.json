@@ -84,7 +84,9 @@
         "actions": { "type": "array", "items": { "$ref": "#/$defs/action" } },
         "follow": { "description": "A ref field of the model: a row is readable when the row it points at is, and writable when that row is updatable (access.follow).", "$ref": "#/$defs/snake" },
         "person": { "description": "The model represents a person: an erasure starts at one of its records (decisions 7.11).", "type": "boolean" },
-        "retention": { "$ref": "#/$defs/retention" }
+        "retention": { "$ref": "#/$defs/retention" },
+        "points": { "description": "Not built yet, zn check refuses it (ZN-E625): values this model's logic asks other modules to add to." },
+        "guards": { "description": "Not built yet, zn check refuses it (ZN-E625): checks before one of the actions." }
       }
     },
     "subject": {
@@ -115,7 +117,12 @@
         "target": { "$ref": "#/$defs/qualified" },
         "fields": { "type": "array", "items": { "$ref": "#/$defs/field" } },
         "disable": { "description": "Logic or caller checks of the target this module switches off, by name, sorted.", "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/snake" } },
-        "actions": { "description": "Actions this module adds to the target, run by its own logic bundle; a name is unique on the model across modules.", "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/action" } }
+        "actions": { "description": "Actions this module adds to the target, run by its own logic bundle; a name is unique on the model across modules.", "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/action" } },
+        "constraints": { "description": "Not built yet, zn check refuses it (ZN-E625): checks on the target." },
+        "overrides": { "description": "Not built yet, zn check refuses it (ZN-E625): changes of its stored computes." },
+        "fills": { "description": "Not built yet, zn check refuses it (ZN-E625): what this module adds to the target's points." },
+        "guards": { "description": "Not built yet, zn check refuses it (ZN-E625): checks before one of the target's actions." },
+        "steps": { "description": "Not built yet, zn check refuses it (ZN-E625): what runs after one of the target's actions." }
       }
     },
     "field": {
@@ -247,7 +254,8 @@
         "function": { "description": "Exported function of the module's logic; takes the whole batch.", "type": "string", "minLength": 1 },
         "depends": { "description": "Field paths whose change triggers recomputation.", "$ref": "#/$defs/names" },
         "store": { "type": "boolean" },
-        "formula": { "description": "A formula compute's recorded expression (decimal arithmetic on fields, sums over relations); function is the bundle's evaluation of it.", "$ref": "#/$defs/formula" }
+        "formula": { "description": "A formula compute's recorded expression (decimal arithmetic on fields, sums over relations); function is the bundle's evaluation of it.", "$ref": "#/$defs/formula" },
+        "points": { "description": "Not built yet, zn check refuses it (ZN-E625): the points the function reads." }
       }
     },
     "formula": {
@@ -381,7 +389,8 @@
             "name": { "type": "string" },
             "function": { "$ref": "#/$defs/function" },
             "depends": { "description": "Field paths the function receives; a change to one checks the row again.", "$ref": "#/$defs/names" },
-            "message": { "type": "string" }
+            "message": { "type": "string" },
+            "finds": { "description": "Not built yet, zn check refuses it (ZN-E625): the lookups the function reads." }
           }
         },
         {
@@ -422,7 +431,13 @@
         "when": { "description": "The records the action applies to; the action is refused when a record of the batch does not match.", "$ref": "filter-ast.schema.json" },
         "writes": { "description": "The fields of the model the action sets, sorted; it may set no other on the model's records. Left out when not declared, never empty.", "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 },
         "sends": { "description": "The mails the action may send (ctx.after.mail), sorted; it may send no other. Left out when it sends none, never empty; an action that sends is never ai auto.", "type": "array", "items": { "$ref": "#/$defs/qualified" }, "minItems": 1 },
-        "targets": { "description": "Where a screen the action opens may appear: the first is the default, the others are allowed and the fallback order. Left out it means [\"current\"]; never empty, no repeats.", "type": "array", "items": { "$ref": "#/$defs/target" }, "minItems": 1, "uniqueItems": true }
+        "targets": { "description": "Where a screen the action opens may appear: the first is the default, the others are allowed and the fallback order. Left out it means [\"current\"]; never empty, no repeats.", "type": "array", "items": { "$ref": "#/$defs/target" }, "minItems": 1, "uniqueItems": true },
+        "points": { "description": "Not built yet, zn check refuses it (ZN-E625): the points the function reads." },
+        "runs": { "description": "Not built yet, zn check refuses it (ZN-E625): the actions the function runs." },
+        "batch": { "description": "Not built yet, zn check refuses it (ZN-E625): how the action takes records another action gives it." },
+        "finds": { "description": "Not built yet, zn check refuses it (ZN-E625): the lookups the function reads." },
+        "then": { "description": "Not built yet, zn check refuses it (ZN-E625): the steps after this one." },
+        "changes": { "description": "Not built yet, zn check refuses it (ZN-E625): the other models the function writes." }
       }
     },
     "target": {
@@ -565,7 +580,11 @@
         "run_as": { "description": "A role the module declares or sees through depends; it must read model.", "$ref": "#/$defs/qualified" },
         "model": { "$ref": "#/$defs/qualified" },
         "filter": { "$ref": "filter-ast.schema.json" },
-        "reads": { "description": "Field paths loaded into the batch besides id.", "$ref": "#/$defs/names" }
+        "reads": { "description": "Field paths loaded into the batch besides id.", "$ref": "#/$defs/names" },
+        "runs": { "description": "Not built yet, zn check refuses it (ZN-E625): the actions the function runs." },
+        "finds": { "description": "Not built yet, zn check refuses it (ZN-E625): the lookups the function reads." },
+        "then": { "description": "Not built yet, zn check refuses it (ZN-E625): the steps after this one." },
+        "changes": { "description": "Not built yet, zn check refuses it (ZN-E625): the other models the function writes." }
       }
     },
     "timeline": {

@@ -1,7 +1,9 @@
 //! The compiled module manifest: the contract between module authoring (`@znova/sdk`), the core and
 //! every derived artifact. `spec/manifest.schema.json` describes the same shape for other languages.
 //!
-//! Unknown keys are rejected everywhere, so a typo in a manifest is an error, never a silent default.
+//! Unknown keys are rejected everywhere, so a typo in a manifest is an error, never a silent default. A
+//! key a later release builds is read here first, by name only (`present`), and refused by `zn check`
+//! (`ZN-E625`; docs/decisions.md 4.2 part 11.3).
 
 mod formula;
 mod logic;
@@ -54,6 +56,17 @@ use crate::filter::Filter;
 )]
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// Reads a key that is not built yet: any value, kept as it is written and written back unchanged, so a
+/// server of this release reads the state a newer one recorded (docs/decisions.md 4.2 part 11.3). `null`
+/// is a value too: serde would read it as an absent key, which loses it and hides it from the refusal
+/// (`ZN-E625`, `check/unbuilt.rs`).
+fn present<'de, D>(key: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(key).map(Some)
 }
 
 /// Version of the manifest format itself. Bumped only with a manifest upcaster.
@@ -175,6 +188,20 @@ pub struct Model {
     /// Records past this period are deleted or anonymised by `zn maintain` (decisions 7.11 part 6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention: Option<Retention>,
+    /// Not built yet (`ZN-E625`): values this model's logic asks other modules to add to.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub points: Option<serde_json::Value>,
+    /// Not built yet (`ZN-E625`): checks before one of the actions.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub guards: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -191,6 +218,41 @@ pub struct ModelExtension {
     /// and judged in its perspective; a name is unique on the model across modules (`ZN-E179`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Action>,
+    /// Not built yet (`ZN-E625`): checks on the target.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub constraints: Option<serde_json::Value>,
+    /// Not built yet (`ZN-E625`): changes of its stored computes.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub overrides: Option<serde_json::Value>,
+    /// Not built yet (`ZN-E625`): what this module adds to the target's points.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub fills: Option<serde_json::Value>,
+    /// Not built yet (`ZN-E625`): checks before one of the target's actions.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub guards: Option<serde_json::Value>,
+    /// Not built yet (`ZN-E625`): what runs after one of the target's actions.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub steps: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -343,6 +405,13 @@ pub struct Compute {
     /// A formula compute's recorded expression; `function` is the bundle's evaluation of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formula: Option<Formula>,
+    /// Not built yet (`ZN-E625`): the points the function reads.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub points: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,6 +486,13 @@ pub enum Constraint {
         /// Field paths the function receives; a change to one of them checks the row again.
         depends: Vec<String>,
         message: String,
+        /// Not built yet (`ZN-E625`): the lookups the function reads.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        finds: Option<serde_json::Value>,
     },
     /// A condition on the written row that names the caller (`$ctx user`, `company` or `companies`),
     /// judged under the caller's context on every created row and on an update when the op or the write
