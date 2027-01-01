@@ -96,7 +96,7 @@ export function readTemplate(value: unknown): Template {
     reachable(rule["model"], `rules/${i}.model`);
     list(rule["roles"], `rules/${i}.roles`).forEach((role, j) => reachable(role, `rules/${i}.roles/${j}`));
   });
-  // The actions of models and of extensions (decisions 4.5 "extend() takes actions") alike.
+  // The actions of models and of extensions (decisions 2.2 "Actions an extension adds") alike.
   const holders: [string, unknown][] = [
     ...list(root["models"], "models").map((m, i): [string, unknown] => [`models/${i}`, m]),
     ...list(root["extensions"], "extensions").map((e, i): [string, unknown] => [`extensions/${i}`, e]),
