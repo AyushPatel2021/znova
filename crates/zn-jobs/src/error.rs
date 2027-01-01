@@ -74,7 +74,7 @@ pub mod code {
     pub const REQUEUE_PAGE: &str = "ZN-J844";
     /// A requeue page's guarded update changed another number of rows than it locked.
     pub const REQUEUE_COUNT: &str = "ZN-J845";
-    /// The unpark statements per round (`ZN_JOBS_UNPARK_PAGES`) are outside their range.
+    /// The unpark pages per round (`ZN_JOBS_UNPARK_PAGES`) are outside their range.
     pub const UNPARK_PAGES: &str = "ZN-J747";
     /// The time between two full unpark passes (`ZN_JOBS_UNPARK_PASS_S`) is outside its range.
     pub const UNPARK_PASS: &str = "ZN-J748";
@@ -129,7 +129,7 @@ pub enum JobsError {
     Key { chars: usize, max: usize },
     /// `ZN-J731`: the limit in force and the other one asked for.
     PayloadLimit { set: usize, asked: usize },
-    /// `ZN-J747`: the unpark statements per round asked for (`crate::park::check_unpark`).
+    /// `ZN-J747`: the unpark pages per round asked for (`crate::park::check_unpark`).
     UnparkPages(u32),
     /// `ZN-J748`: the time between two full unpark passes asked for.
     UnparkPass(std::time::Duration),

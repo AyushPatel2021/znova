@@ -90,6 +90,9 @@ pub use bulk::{
     Paging, Step,
 };
 
+// Appended: a refused firing put off on an old view (#994).
+pub use schedule::VIEW_RETRY;
+
 /// The kind of the framework sweep job.
 pub const SWEEP_KIND: &str = "zn.sweep";
 /// The framework sweep's schedule: hourly, at minute 17 (away from the top of the hour).
@@ -137,6 +140,10 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
         FrameworkMigration {
             id: "jobs-0010-parked",
             ops: zn_sql::queue::parked_states()?,
+        },
+        FrameworkMigration {
+            id: "jobs-0014-parked-kind",
+            ops: zn_sql::queue::parked_kind_index()?,
         },
     ])
 }
@@ -192,7 +199,8 @@ mod tests {
                 ("jobs-0007-dead-kind", 1),
                 ("jobs-0008-running-kind", 1),
                 ("jobs-0009-drop-state-ix", 1),
-                ("jobs-0010-parked", 3)
+                ("jobs-0010-parked", 3),
+                ("jobs-0014-parked-kind", 1)
             ])
         );
         let sql: Vec<String> = list.map_or_else(

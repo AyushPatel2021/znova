@@ -44,8 +44,12 @@ pub struct Ticked {
     /// Ids of the jobs it enqueued.
     pub enqueued: Vec<i64>,
     /// Schedules whose firing was due but skipped: a job of their kind was still waiting or
-    /// running (a firing never piles up behind a slow run).
+    /// running or parked (a firing never piles up behind a slow run), or the tenant's admission did
+    /// not let it run.
     pub skipped: Vec<String>,
+    /// How many of `skipped` were put off by [`VIEW_RETRY`] instead of missed: the worker's view of
+    /// the tenant was stale, or still held a tenant whose hold had ended (#994).
+    pub deferred: u32,
 }
 
 /// The idempotency key of `schedule`'s firing at `at` (epoch seconds).
@@ -81,6 +85,13 @@ const SPREAD_PART: i64 = 6;
 /// After a failed tick, the tenant's due schedules wait this long before the next try, so no row
 /// stays overdue in the cross-tenant listing's window (docs/decisions.md 2.3, 7.1).
 pub const TICK_RETRY: Duration = Duration::from_secs(60);
+
+/// A firing refused on a view that may be wrong (a stale one, or one that still holds a tenant
+/// released since, #994) waits this long, plus up to as much jitter, before the next try. Longer
+/// than a view's refresh (every 4 to 6 s by default), so one try is usually enough; the jitter keeps
+/// the tenants an outage put off from coming back in the same second. A constant like
+/// [`TICK_RETRY`]: it changes how soon a firing is tried again, never whether it runs.
+pub const VIEW_RETRY: Duration = Duration::from_secs(30);
 
 /// The longest a tick (and its deferral) waits for a lock, set in its `BEGIN`: well below a visit's
 /// bound (10 s by default), so a held schedule row makes the tick fail with `55P03` and its
@@ -147,8 +158,14 @@ fn next_firing(
 /// schedule as for fifty. A schedule `admit` does not let run by its kind's registration in
 /// `handlers` (a module or tenant-work schedule of a suspended or held tenant) never enqueues: its state moves
 /// to the next firing, so the tenant leaves the due listing, and is marked `missed`. When the tenant
-/// is admitted again ([`queue::wake_missed`] on a hold's release, or its next firing) the schedule
-/// fires once, however many firings it missed, and the mark is cleared.
+/// is admitted again ([`queue::wake_missed`] on a hold's release or with the first unpark page after
+/// a suspension, or its next firing) the schedule fires once, however many firings it missed, and the
+/// mark is cleared.
+///
+/// A refusal that rests on an old view misses nothing (#994). Under [`Admit::Unknown`], and under
+/// [`Admit::Held`] when the states' own read finds no hold any more, the firing is put off by
+/// [`VIEW_RETRY`] and its mark left as it was: whoever released the hold already woke the schedule,
+/// and marking it missed again would lose that wake until its next regular firing.
 ///
 /// # Errors
 /// `ZN-J719` for a `spread_max` above [`MAX_SPREAD`] (no statement sent); `ZN-J701`; nothing of the
@@ -168,7 +185,12 @@ pub async fn tick_spread(
     // writes with the `COMMIT`.
     let mut opening = Wave::new();
     let lock = opening.push(Item::Fixed(queue::tick_item(tenant)));
-    let read = opening.push(Item::Fixed(queue::schedules_item(tenant)));
+    let asks_hold = admit == Admit::Held;
+    let read = opening.push(Item::Fixed(if asks_hold {
+        queue::schedules_held_item(tenant)
+    } else {
+        queue::schedules_item(tenant)
+    }));
     let (tx, answers) = db
         .open(tenant, TICK_OPENING, opening)
         .await
@@ -177,47 +199,23 @@ pub async fn tick_spread(
         tx.rollback().await?;
         return Ok(Ticked::default());
     };
-    let states = queue::schedules_of(answers.get(read))?;
-    // Per schedule: the firing due now, if any (`None` when new or its cron changed: start from now),
-    // and whether it had missed one.
-    let mut plan: Vec<(&Schedule, Option<i64>, bool)> = Vec::new();
-    for s in schedules {
-        let state = states.iter().find(|st| st.name == s.name);
-        match state {
-            Some(st) if st.cron == s.cron_text && st.next_at > now => {}
-            Some(st) if st.cron == s.cron_text => plan.push((s, Some(st.next_at), st.missed)),
-            _ => plan.push((s, None, state.is_some_and(|st| st.missed))),
-        }
+    let (states, held) = if asks_hold {
+        queue::schedules_held_of(answers.get(read))?
+    } else {
+        (queue::schedules_of(answers.get(read))?, false)
+    };
+    // The refusal rests on a view older than the database: a firing is put off, not missed (#994).
+    let outdated = admit == Admit::Unknown || (asks_hold && !held);
+    let plan = Rules {
+        tenant,
+        now,
+        spread_max,
+        admit,
+        handlers,
+        outdated,
     }
-    // The firings (their kinds checked for pending jobs in the same statement) and the new states
-    // are each written in one statement, whatever the number of schedules (rule 17).
-    let mut firings = Vec::new();
-    let mut next_states = Vec::with_capacity(plan.len());
-    // Per due schedule in order: its name, and the kind it fires (`None`: not admitted, skipped).
-    let mut due_order: Vec<(&str, Option<&str>)> = Vec::new();
-    for (s, due, had_missed) in plan {
-        let admitted = admit.kind(&s.job.kind, handlers);
-        // A due firing clears the mark when it may run and sets it when it may not; a state only
-        // recomputed keeps it.
-        let missed = if due.is_some() { !admitted } else { had_missed };
-        if let Some(at) = due {
-            if admitted {
-                firings.push(s.job.clone().key(firing_key(&s.name, at)));
-                due_order.push((&s.name, Some(&s.job.kind)));
-            } else {
-                tracing::debug!(schedule = %s.name, "not admitted for this tenant; the firing runs once on admission");
-                due_order.push((&s.name, None));
-            }
-        }
-        // A cron with no next firing is parked rather than left due (it would stay overdue).
-        next_states.push(queue::ScheduleState {
-            name: s.name.clone(),
-            cron: s.cron_text.clone(),
-            next_at: next_firing(s, tenant, now, spread_max).unwrap_or(PARKED_AT),
-            missed,
-        });
-    }
-    let rows = match queue_rows(&firings) {
+    .plan(schedules, &states);
+    let rows = match queue_rows(&plan.firings) {
         Ok(rows) => rows,
         Err(e) => {
             // Nothing was sent; the tick's lock goes with its transaction.
@@ -227,7 +225,7 @@ pub async fn tick_spread(
     };
     let mut closing = Wave::new();
     let fired = queue::firings_item(tenant, &rows).map(|item| closing.push(Item::Fixed(item)));
-    if let Some(item) = queue::set_schedules_item(tenant, &next_states) {
+    if let Some(item) = queue::set_schedules_item(tenant, &plan.next_states) {
         closing.push(Item::Fixed(item));
     }
     // States of schedules this worker does not run never stay overdue either.
@@ -247,7 +245,8 @@ pub async fn tick_spread(
         Some(at) => queue::firings_of(answers.get(at))?,
         None => queue::Firings::default(),
     };
-    let skipped = due_order
+    let skipped = plan
+        .due_order
         .into_iter()
         .filter(|(name, kind)| match kind {
             None => true,
@@ -263,6 +262,7 @@ pub async fn tick_spread(
         ran: true,
         enqueued: fired.enqueued,
         skipped,
+        deferred: plan.deferred,
     })
 }
 
@@ -299,6 +299,120 @@ pub async fn tick_or_defer(
         }
     }
     ticked
+}
+
+// ── what a tick decides for one schedule | #994 ──
+
+/// What becomes of a schedule's firing at this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// The tenant's admission lets it run.
+    Runs,
+    /// Refused: missed until the tenant is admitted again, at its next regular firing at the latest.
+    Missed,
+    /// Refused on a view older than the database: tried again after [`VIEW_RETRY`].
+    PutOff,
+}
+
+/// What a tick knows when it decides each schedule.
+struct Rules<'a> {
+    tenant: TenantId,
+    /// The database's now, epoch seconds.
+    now: i64,
+    spread_max: Duration,
+    admit: Admit,
+    handlers: &'a Handlers,
+    /// The admission rests on a view that may be wrong ([`Admit::Unknown`], or [`Admit::Held`] with
+    /// no hold in the database).
+    outdated: bool,
+}
+
+/// What a tick writes, and what it answers about each due schedule.
+#[derive(Default)]
+struct Plan<'s> {
+    /// The jobs of the firings that run, each keyed by its firing.
+    firings: Vec<NewJob>,
+    next_states: Vec<queue::ScheduleState>,
+    /// Per due schedule in order: its name, and the kind it fires (`None`: not admitted, skipped).
+    due_order: Vec<(&'s str, Option<&'s str>)>,
+    /// How many firings were put off ([`Verdict::PutOff`]).
+    deferred: u32,
+}
+
+impl Rules<'_> {
+    /// Every schedule that is due, new or whose cron changed (the last two start from now), decided.
+    /// The firings and the new states are each written in one statement, whatever the number of
+    /// schedules (rule 17).
+    fn plan<'s>(&self, schedules: &'s [Schedule], states: &[queue::ScheduleState]) -> Plan<'s> {
+        let mut plan = Plan::default();
+        for s in schedules {
+            let current = states
+                .iter()
+                .find(|st| st.name == s.name && st.cron == s.cron_text);
+            if current.is_some_and(|st| st.next_at > self.now) {
+                continue;
+            }
+            let (verdict, next) = self.decide(s, current);
+            plan.next_states.push(next);
+            let Some(at) = current.map(|st| st.next_at) else {
+                continue;
+            };
+            if verdict == Verdict::Runs {
+                plan.firings
+                    .push(s.job.clone().key(firing_key(&s.name, at)));
+                plan.due_order.push((&s.name, Some(&s.job.kind)));
+            } else {
+                plan.deferred += u32::from(verdict == Verdict::PutOff);
+                plan.due_order.push((&s.name, None));
+            }
+        }
+        plan
+    }
+
+    /// The verdict on `s`, due now by its state `current` or, without one, only to be computed (new,
+    /// or its cron changed), and its new state. A due firing clears the mark when it runs and sets it
+    /// when it is missed; one put off keeps the mark as it was. A computed state has none: a firing
+    /// missed under an old cron is not made up.
+    fn decide(
+        &self,
+        s: &Schedule,
+        current: Option<&queue::ScheduleState>,
+    ) -> (Verdict, queue::ScheduleState) {
+        let due = current.is_some();
+        let verdict = if self.admit.kind(&s.job.kind, self.handlers) {
+            Verdict::Runs
+        } else if self.outdated {
+            Verdict::PutOff
+        } else {
+            Verdict::Missed
+        };
+        let put_off = due && verdict == Verdict::PutOff;
+        if put_off {
+            tracing::debug!(tenant = self.tenant.0, schedule = %s.name, "the view of this tenant is out of date; the firing is put off");
+        } else if due && verdict == Verdict::Missed {
+            tracing::debug!(tenant = self.tenant.0, schedule = %s.name, "not admitted for this tenant; the firing runs once on admission");
+        }
+        let next_at = if put_off {
+            let wait = VIEW_RETRY + zn_sql::db::jitter(VIEW_RETRY);
+            self.now.saturating_add(i64::from(secs(wait)))
+        } else {
+            // A cron with no next firing is parked rather than left due (it would stay overdue).
+            next_firing(s, self.tenant, self.now, self.spread_max).unwrap_or(PARKED_AT)
+        };
+        let state = queue::ScheduleState {
+            name: s.name.clone(),
+            cron: s.cron_text.clone(),
+            next_at,
+            missed: current.is_some_and(|st| {
+                if put_off {
+                    st.missed
+                } else {
+                    verdict == Verdict::Missed
+                }
+            }),
+        };
+        (verdict, state)
+    }
 }
 
 #[cfg(test)]
