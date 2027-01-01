@@ -1,7 +1,8 @@
 // `@znova/sdk/api`: the record API's request and answer shapes as a client sends and reads them over HTTP
 // (`/api/v1/models/{model}/...`, decisions 7.1 "The record API" and section 3 "No data caps"; the routes are
-// in crates/zn-server/src/records/mod.rs). Types only: nothing here exists at run time, and logic never
-// imports it (logic reads records through `@znova/sdk`, in the logic encoding of decisions 2.1).
+// in crates/zn-server/src/records/mod.rs). Types only, but for the reader of a view's options at the end, pure
+// functions that run in a browser (decisions 4.2 part 12). Logic never imports this entry (logic reads records
+// through `@znova/sdk`, in the logic encoding of decisions 2.1).
 //
 // These are the envelopes every model shares: pages and their cursors (`next`, `after`), the lists a read
 // cut (`more`), the side tables (`refs`, `deferred`), the page of one related list, and the `ref_many`
@@ -272,3 +273,9 @@ export interface StartedJob {
   readonly ids: readonly RecordId[];
   readonly job: JobId;
 }
+
+// ── A view's options (decisions 4.2 part 12) ──
+
+export { deviceOf, resolveOption, resolveOptions } from "./view-resolve.ts";
+export type { OptionLayers, OptionValues } from "./view-resolve.ts";
+export type { OptionScalar, OptionValueJson } from "./view-options.ts";

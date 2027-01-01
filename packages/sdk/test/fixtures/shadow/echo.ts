@@ -2,8 +2,7 @@
 // answer it wants the build to read (a malformed one) as that file.
 import process from "node:process";
 
-process.stdin.setEncoding("utf8");
-let input = "";
-for await (const chunk of process.stdin) input += chunk;
-const request = JSON.parse(input) as { readonly files: readonly (readonly [string, string])[] };
+import { readRequest } from "../../../src/shadow-request.ts";
+
+const request = JSON.parse(await readRequest()) as { readonly files: readonly (readonly [string, string])[] };
 process.stdout.write(request.files[0]?.[1] ?? "", () => process.exit(0));
