@@ -342,7 +342,8 @@ fn a_sum_of_money_compares_its_rows_currency_with_the_target_s() {
     let into_decimal = compared(&reg, record, taxed, &charges);
     assert_eq!((into_decimal.own, into_decimal.rows), (None, rows));
     let amounts = formula("amount");
-    assert!(compared(&reg, record, total, &amounts).rows.is_empty());
+    let none: Vec<(&str, &str)> = Vec::new();
+    assert_eq!(compared(&reg, record, total, &amounts).rows, none);
     // A field that holds neither money nor a decimal compares nothing.
     let quantity = record.field("lines").unwrap();
     assert_eq!(

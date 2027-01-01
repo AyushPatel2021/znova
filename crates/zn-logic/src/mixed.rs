@@ -438,7 +438,7 @@ mod tests {
             );
         }
         assert_eq!(without(&IDS, &[12, 13]), [11, 14, 15, 16]);
-        assert!(without(&IDS, &IDS).is_empty());
+        assert_eq!(without(&IDS, &IDS), Vec::<i64>::new());
         assert_eq!(without(&IDS, &[]), IDS);
     }
 
