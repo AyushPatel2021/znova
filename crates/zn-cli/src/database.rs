@@ -750,8 +750,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_run_prints_each_tenants_halvings_and_each_hold() -> Result<(), CliError> {
+    /// A run that moved tenant 2, with halvings and a total kept in two currencies, and holds
+    /// tenant 1.
+    fn moved_and_held() -> Outcome {
         use zn_sql::query::TenantId;
         let paging = zn_install::Paging {
             pages: 5,
@@ -789,7 +790,7 @@ mod tests {
             code: "ZN-M130".to_owned(),
             message: "ZN-M130: recomputing shop f on shop:item row 3: slow".to_owned(),
         };
-        let outcome = Outcome {
+        Outcome {
             state: State::default(),
             dev: false,
             plan: Plan {
@@ -814,15 +815,16 @@ mod tests {
                 waited_ms: 1200,
                 refused: 2,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn a_run_prints_each_tenants_halvings_and_each_hold() -> Result<(), CliError> {
+        let outcome = moved_and_held();
         let json = migrate_json(&[], false, &outcome, zn_obs::Stats::default());
         assert_eq!(
             (&json["cascade_waited_ms"], &json["cascade_refused"]),
             (&serde_json::json!(1200), &serde_json::json!(2))
-        );
-        assert_eq!(
-            json["tenants"][0]["mixed_totals"],
-            serde_json::json!([{"model": "shop:item", "field": "total", "count": 12, "first": [4, 9]}])
         );
         let mut out = Vec::new();
         write_outcome(&mut out, &outcome)?;
@@ -843,13 +845,6 @@ mod tests {
         );
         assert!(
             text.contains(
-                "tenant 2: 12 shop:item record(s) keep total as stored: its rows are in two \
-                 currencies (ZN-H871): first 4, 9"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains(
                 "tenant 1 held, refused on every channel until a run moves it: ZN-M130: \
                  recomputing shop f on shop:item row 3: slow"
             ),
@@ -857,6 +852,27 @@ mod tests {
         );
         assert!(
             text.contains("delete jobs: waited 1200 ms, refused 2 held tenant job(s)"),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_prints_the_totals_kept_in_two_currencies() -> Result<(), CliError> {
+        let outcome = moved_and_held();
+        let json = migrate_json(&[], false, &outcome, zn_obs::Stats::default());
+        assert_eq!(
+            json["tenants"][0]["mixed_totals"],
+            serde_json::json!([{"model": "shop:item", "field": "total", "count": 12, "first": [4, 9]}])
+        );
+        let mut out = Vec::new();
+        write_outcome(&mut out, &outcome)?;
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains(
+                "tenant 2: 12 shop:item record(s) keep total as stored: its rows are in two \
+                 currencies (ZN-H871): first 4, 9"
+            ),
             "{text}"
         );
         Ok(())

@@ -548,11 +548,20 @@ async fn billed(
     Ok((bills, second))
 }
 
-/// The one total `report` kept: its records.
-fn kept(outcome: &zn_install::Outcome, tenant: TenantId) -> Result<(u64, Vec<i64>)> {
+/// What the run did to `tenant`, which it moved.
+fn moved(outcome: &zn_install::Outcome, tenant: TenantId) -> Result<&zn_install::TenantReport> {
     let report = outcome.tenants.iter().find(|t| t.tenant == tenant);
-    let report = report.ok_or("the tenant did not move")?;
-    match report.mixed.iter().collect::<Vec<_>>().as_slice() {
+    Ok(report.ok_or("the tenant did not move")?)
+}
+
+/// The one total the run kept for `tenant`: its records.
+fn kept(outcome: &zn_install::Outcome, tenant: TenantId) -> Result<(u64, Vec<i64>)> {
+    match moved(outcome, tenant)?
+        .mixed
+        .iter()
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
         [("till:bill", "total", r)] => Ok((r.count, r.first.clone())),
         other => Err(format!("{other:?}").into()),
     }
@@ -560,8 +569,7 @@ fn kept(outcome: &zn_install::Outcome, tenant: TenantId) -> Result<(u64, Vec<i64
 
 /// `tenant`'s recompute pages, and their tries that were rolled back (halved or a busy lock).
 fn tries(outcome: &zn_install::Outcome, tenant: TenantId) -> Result<(u64, u64, u64)> {
-    let report = outcome.tenants.iter().find(|t| t.tenant == tenant);
-    let p = report.ok_or("the tenant did not move")?.paging;
+    let p = moved(outcome, tenant)?.paging;
     Ok((p.pages, p.halvings, p.lock_retries))
 }
 
@@ -799,7 +807,8 @@ async fn a_hold_for_a_new_total_reads_the_older_one_again_once_the_rows_are_fixe
     recur(t.db(), T1, &charges, &[second[2]], euro).await?;
     let outcome = executor.run(&next, &[T1, T2], &Options::default()).await?;
     assert!(outcome.held.is_empty(), "{:?}", outcome.held);
-    assert!(outcome.tenants[0].mixed.is_empty(), "{:?}", outcome.tenants);
+    let mixed = &moved(&outcome, T1)?.mixed;
+    assert!(mixed.is_empty(), "{mixed:?}");
     for total in ["total", "billed"] {
         let values = column(t.db(), T1, &bills, total).await?;
         assert_eq!(values, ["200.00"; 6], "{total}");
@@ -850,8 +859,7 @@ async fn an_extension_s_mixed_total_is_kept_when_its_model_is_renamed() -> Resul
     let next = extended(&path, "1.2.0", "till:invoice", Some(TOTAL))?;
     let outcome = executor.run(&next, &[T1, T2], &Options::default()).await?;
     assert!(outcome.held.is_empty(), "{:?}", outcome.held);
-    let report = outcome.tenants.first().ok_or("the tenant did not move")?;
-    let kept: Vec<_> = report.mixed.iter().collect();
+    let kept: Vec<_> = moved(&outcome, T1)?.mixed.iter().collect();
     let [("till:invoice", "total", records)] = kept.as_slice() else {
         return Err(format!("{kept:?}").into());
     };
@@ -1025,11 +1033,7 @@ async fn a_total_the_data_step_met_is_judged_again_after_its_rows_currencies() -
         let outcome = executor.run(&next, &[T1, T2], &Options::default()).await?;
         let had = before.is_some();
         assert!(outcome.held.is_empty(), "{had}: {:?}", outcome.held);
-        let mixed = &outcome
-            .tenants
-            .first()
-            .ok_or("the tenant did not move")?
-            .mixed;
+        let mixed = &moved(&outcome, T1)?.mixed;
         assert!(mixed.is_empty(), "{had}: {mixed:?}");
         assert_eq!(
             column(t.db(), T1, &bills, "total").await?,
