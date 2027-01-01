@@ -2209,13 +2209,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
 - Test files (`check_test_files`, #630), reading the index: every tracked `*.test.ts` matches a glob of the
   `test` script in `package.json`, read from there (`zn test` reads `lib/`, `models/` and `logic/` of a module's
   `tests/`, all within those globs). In a module a test is in `tests/`, which holds `*.test.ts` files only, and mirrors
-  a tracked file: `tests/<path>.test.ts` needs `<path>.ts` or `<path>.vue` (#1033). Every `modules/*/lib/*.ts` and `modules/*/logic/*.ts` but a test or a `.d.ts`, and
-  every `modules/*/models/*.ts` that defines a function (a `get`, `test`, `run`, `batch` or `compute` member,
-  shorthand and quoted keys too, on a line that is not a comment; a field of such a name, `run: f.string(...)`, is
-  none), has its test there; a file
-  nested under `lib/` or `logic/` is refused. No file needs an allowlist: every one that exists has its test.
-  `spec/` is not gated, since `pnpm test` runs no test there. A script whose globs cannot be read, with an unquoted `**` or with a
-  partly quoted word, fails.
+  a tracked file: `tests/<path>.test.ts` needs `<path>.ts` or `<path>.vue` (#1033). Every `modules/*/lib/*.ts` and
+  `modules/*/logic/*.ts` but a test or a `.d.ts`, and every `modules/*/models/*.ts` that defines a function (a `get`,
+  `test`, `run`, `batch` or `compute` member, shorthand and quoted keys too, on a line that is not a comment; a field
+  of such a name, `run: f.string(...)`, is none), has its test there; a file nested under `lib/` or `logic/` is
+  refused. No file needs an allowlist: every one that exists has its test. `spec/` is not gated, since `pnpm test`
+  runs no test there. A script whose globs cannot be read, with an unquoted `**` or with a partly quoted word, fails.
 - Test reports reach the runner (#756). Under `node --test` each test file reports to the runner over its own
   stdout, so a test that replaces the writer loses reports, pass or fail (stamp.test.ts declared 14 tests and
   reported 13). `check_repo.py` `check_test_stdout`, reading the index: since a stream reaches a test under many

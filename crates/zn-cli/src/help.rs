@@ -164,8 +164,8 @@ any models/, lib/ or logic/ file exports (../../models/<entity>.ts, ../../lib/<f
 show the test file and line.
 tests/ mirrors the module folder: the test of <path>.ts is tests/<path>.test.ts. The tests of other
 folders need files the bundle does not hold, so they run under node --test only and are listed after
-the results. A test beside its file, a folder of tests/ that mirrors none and a file that is not a
-*.test.ts are refused (ZN-C709).
+the results. A test outside tests/, a folder of tests/ that mirrors none and a file there that is not
+a *.test.ts are refused (ZN-C709).
 --json prints {module, passed, failed, skipped, tests: [{file, name, ok, skip, message, at}],
 node: [file]} (message and at are null when there is none; node: the files only node --test runs).
 Node.js and the SDK are found as for zn build.

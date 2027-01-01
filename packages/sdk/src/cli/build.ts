@@ -19,7 +19,8 @@ assigns stable ids in <module-dir>/schema.lock.json (commit it). models/ holds o
 directly in the folder (anything else is ZN-M038).
 
 Tests live in <module-dir>/tests/, which mirrors the module folder: the test of models/lead.ts is
-tests/models/lead.test.ts. The build never reads tests/, and a *.test.ts anywhere else is ZN-M038.
+tests/models/lead.test.ts. The build never reads tests/, and a *.test.ts in any other folder it copies
+is ZN-M038.
 
 Several module folders build in one run: all are evaluated first, then written in dependency order
 (each after the folders of the modules its depends lists, otherwise in the order given), so a module

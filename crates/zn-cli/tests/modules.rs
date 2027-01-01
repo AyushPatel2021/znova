@@ -88,7 +88,7 @@ fn every_module_passes_its_logic_tests_in_the_engine() -> Result {
             tests - usize::try_from(report["skipped"].as_u64().unwrap_or(0))?,
             "{dir}: {out}"
         );
-        // Every test file of the three folders ran, so none is passed over without a word.
+        // Every test file of the three folders ran, but those of disabled files.
         let ran: BTreeSet<String> = report["tests"]
             .as_array()
             .into_iter()
@@ -100,8 +100,22 @@ fn every_module_passes_its_logic_tests_in_the_engine() -> Result {
     Ok(())
 }
 
-/// The test files on disk in `tests/lib/`, `tests/models/` and `tests/logic/` of the module `dir`.
+/// The test files on disk in `tests/lib/`, `tests/models/` and `tests/logic/` of the module `dir`, without the
+/// tests of the files its manifest lists in `disabled`, which `zn test` leaves out with them.
 fn engine_tests(dir: &str) -> Result<BTreeSet<String>> {
+    let manifest = std::fs::read(repo().join(dir).join("dist/manifest.json"))?;
+    let manifest: Value = serde_json::from_slice(&manifest)?;
+    let disabled: BTreeSet<String> = manifest["module"]["disabled"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            Some(format!(
+                "tests/{}.test.ts",
+                f.as_str()?.strip_suffix(".ts")?
+            ))
+        })
+        .collect();
     let mut found = BTreeSet::new();
     for folder in ["tests/lib", "tests/models", "tests/logic"] {
         let at = repo().join(dir).join(folder);
@@ -112,7 +126,7 @@ fn engine_tests(dir: &str) -> Result<BTreeSet<String>> {
             }
         }
     }
-    Ok(found)
+    Ok(&found - &disabled)
 }
 
 #[test]

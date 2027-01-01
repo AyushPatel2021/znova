@@ -221,13 +221,16 @@ test("tests/lib, tests/models and tests/logic run in that order, each importing 
   });
 });
 
-test("zn test refuses what no runner would read, in tests/ and beside a file", async () => {
+test("zn test refuses what no runner would read, in tests/ and outside it", async () => {
   const one = 'import { test } from "node:test";\ntest("a", () => {});\n';
   const refused: [Record<string, string>, RegExp][] = [
     // A built module is not copied again, so the build's ZN-M038 does not protect this run.
     [{ "logic/calc.test.ts": one }, /^ZN-M038: logic\/calc\.test\.ts is a test outside tests\/[^]*move it to tests\/logic\/calc\.test\.ts/],
     [{ "models/item.test.ts": one }, /^ZN-M038: models\/item\.test\.ts is a test outside tests\//],
     [{ "lib/tax.server.test.ts": one }, /^ZN-M038: lib\/tax\.server\.test\.ts is a test outside tests\//],
+    // In any folder, or `zn test` would pass with nothing run: a mistyped top folder, and a folder Node's tests are for.
+    [{ "test/models/item.test.ts": one }, /^ZN-M038: test\/models\/item\.test\.ts is a test outside tests\//],
+    [{ "mail/done/done.ts": "", "mail/done/done.test.ts": one }, /^ZN-M038: mail\/done\/done\.test\.ts is a test outside tests\//],
     [{ "tests/model/item.test.ts": one }, /tests\/model mirrors no folder of this module: there is no model\//],
     [{ "mail/done/done.ts": "", "tests/mail/dome/done.test.ts": one }, /tests\/mail\/dome mirrors no folder of this module/],
     [{ "logic/deep/a.ts": "", "tests/logic/deep/a.test.ts": one }, /tests\/logic\/deep is a folder/],

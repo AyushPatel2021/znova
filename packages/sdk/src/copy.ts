@@ -6,7 +6,7 @@
 // checked on the open descriptor, so a file swapped for a link between listing and reading is refused.
 //
 // Tests live in `tests/`, which mirrors the module folder (decisions 4 "Module authoring"): it is never copied, and
-// a `*.test.ts` anywhere else is refused (ZN-M038), so no folder's own rules name tests.
+// a `*.test.ts` in any other folder the build copies is refused (ZN-M038), so no folder's own rules name tests.
 
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

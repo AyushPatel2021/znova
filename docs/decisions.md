@@ -6713,7 +6713,7 @@ measured unless marked as a guess.
       `lib/` file, because a test in the engine can import only what the bundle holds. A test imports any `models/`,
       `lib/` or `logic/` file (`../../lib/<file>.ts`): the three share the bundle's one scope. `zn test` runs
       `tests/lib/`, `tests/models/` and `tests/logic/` in the engine and names the tests it leaves to Node.js;
-      it reads a built module, so it refuses a test beside its file, a folder of `tests/` that mirrors none of the
+      it reads a built module, so it refuses a test outside `tests/`, a folder of `tests/` that mirrors none of the
       module and any other file itself (`ZN-C709`), never a run that passes with nothing run. `pnpm test` runs
       every test in Node.js. Tests use `@znova/sdk/testing`
       (`checkOf`, `computeOf`, `defaultOf`, `ctxOf`) reaching a section by name and failing a read its

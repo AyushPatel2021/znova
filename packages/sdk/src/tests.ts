@@ -27,7 +27,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { blank, skipTrivia, stripQuietly } from "./bundle.ts";
-import { misplacedTest, TEST_SUFFIX, TESTS } from "./copy.ts";
+import { leftOut, misplacedTest, TEST_SUFFIX, TESTS } from "./copy.ts";
 import { DefinitionError } from "./errors.ts";
 import { HARDENER, hardenerPrelude, isLibrary, loadLibrary } from "./libraries.ts";
 import type { LogicFileJson } from "./manifest.ts";
@@ -250,15 +250,11 @@ const TESTS_FIX = `${TESTS}/ mirrors the module folder and holds only *.test.ts 
 /**
  * Every test file of the module folder `dir`: the ones the engine runs, in run order, and the rest, which only
  * `node --test` runs. `zn test` reads a built module, so the build's refusals (`copy.ts`) do not protect it: a test
- * left beside its file, a folder of `tests/` that mirrors none of the module, and a file neither runner would read
- * are refused here, never a run that passes with nothing run.
+ * outside `tests/`, in any folder the build copies, a folder of `tests/` that mirrors none of the module, and a file
+ * neither runner would read are refused here, never a run that passes with nothing run.
  */
 function testFiles(dir: string): { readonly engine: readonly string[]; readonly node: readonly string[] } {
-  for (const folder of TEST_FOLDERS) {
-    const at = join(dir, folder);
-    const left = existsSync(at) ? readdirSync(at).sort().find((name) => name.endsWith(TEST_SUFFIX)) : undefined;
-    if (left !== undefined) throw misplacedTest(`${folder}/${left}`);
-  }
+  requireNoneOutside(dir, "");
   const engine = new Map<string, string[]>(TEST_FOLDERS.map((folder) => [folder, []]));
   const node: string[] = [];
   const walk = (at: string): void => {
@@ -284,4 +280,15 @@ function testFiles(dir: string): { readonly engine: readonly string[]; readonly 
   if (root !== undefined && !root.isDirectory()) throw fail(`${TESTS} is not a folder`, TESTS_FIX);
   if (root !== undefined) walk("");
   return { engine: [...engine.values()].flat(), node };
+}
+
+/** Refuses a `*.test.ts` in the folder `at` of the module folder `dir`, at any depth, where `copyTree` would (ZN-M038). */
+function requireNoneOutside(dir: string, at: string): void {
+  for (const name of readdirSync(join(dir, at)).sort()) {
+    if (leftOut(name, at)) continue;
+    const path = at === "" ? name : `${at}/${name}`;
+    // A link is not followed: the build refuses it.
+    if (lstatSync(join(dir, path)).isDirectory()) requireNoneOutside(dir, path);
+    else if (name.endsWith(TEST_SUFFIX)) throw misplacedTest(path);
+  }
 }
