@@ -206,13 +206,23 @@ pub enum Admit {
     /// Framework upkeep only, as [`Admit::FrameworkOnly`], for a tenant the host's fresh view says
     /// is suspended (#753): each lease also parks the tenant's other jobs ([`Admit::parks`]), so the
     /// due listing stops returning it until the host makes them due again. A stale view, a held
-    /// tenant and any other refusal stay [`Admit::FrameworkOnly`] and park nothing.
+    /// tenant and any other refusal park nothing.
     Suspended,
+    /// Framework upkeep only, as [`Admit::FrameworkOnly`], because the host's view of its tenants is
+    /// too old to tell (#994): a firing it does not let run is put off by
+    /// [`crate::schedule::VIEW_RETRY`], never marked missed, so a stale view costs a delay and no
+    /// firing.
+    Unknown,
+    /// Framework upkeep only, as [`Admit::FrameworkOnly`], for a tenant the host's fresh view calls
+    /// held (#994). The view can be older than a release, so the tick asks the database whether the
+    /// hold is still there: with it a firing is missed until the release wakes it, without it the
+    /// firing is put off as under [`Admit::Unknown`].
+    Held,
 }
 
 impl Admit {
     /// Whether `kind` runs under this admission, by its registration in `handlers`: every kind for
-    /// [`Admit::All`], framework upkeep only for [`Admit::FrameworkOnly`] (a kind with no handler is
+    /// [`Admit::All`], framework upkeep only for every other admission (a kind with no handler is
     /// not upkeep).
     pub(crate) fn kind(self, kind: &str, handlers: &Handlers) -> bool {
         self == Self::All
@@ -919,7 +929,7 @@ impl Worker {
             &self.inner.handlers,
         );
         match tokio::time::timeout(self.inner.config.visit, ticked).await {
-            Ok(Ok(_)) => {}
+            Ok(Ok(ticked)) => self.inner.metrics.deferred(admit, ticked.deferred),
             Ok(Err(e)) => {
                 self.inner.metrics.failed(crate::metrics::Failure::Tick);
                 tracing::warn!(code = code::DATABASE, tenant = tenant.0, error = %e, "the owed schedule tick failed");
@@ -1895,6 +1905,7 @@ impl Worker {
             Ok(ticked) => {
                 // A tick owed to this tenant is paid.
                 self.owed().remove(&tenant);
+                self.inner.metrics.deferred(admit, ticked.deferred);
                 (ticked, None)
             }
             Err(e) => {

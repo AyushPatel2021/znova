@@ -662,7 +662,13 @@ impl Executor {
                             return Ok(());
                         }
                     }
-                    if hold::release(&self.db, tenant).await? {
+                    // It waits for the tenant's running tick, so a busy lock is tried again.
+                    let released =
+                        retrying::retrying(context.retry, "the hold's release", async || {
+                            hold::release(&self.db, tenant).await
+                        })
+                        .await?;
+                    if released {
                         tracing::info!(tenant = tenant.0, "tenant released");
                     }
                     before.remove(&tenant);

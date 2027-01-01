@@ -550,8 +550,9 @@ znova/
                                   `Worker` (lease with SKIP LOCKED, one transaction per job with its
                                   completion, retry with backoff, dead letter, timeout, panic left to
                                   its lease), schedule `tick` (a firing skipped while its kind is pending),
-                                  admission per tenant (`Admit`: a suspended one gets framework work
-                                  only), a shutdown grace, the queue migration, the framework sweep
+                                  admission per tenant (`Admit`: a suspended or held one, or any on a
+                                  view that could not be read, gets framework work only; a firing
+                                  refused on an old view is put off, not missed), a shutdown grace, the queue migration, the framework sweep
                                   (`sweep.rs`: `SweepConfig`, `Swept`, `sweep_parts`, `purge_page`); all SQL in `zn_sql::queue`; job slots on `zn-fair`
                                   (one per writer, a share per tenant), the continuous loop in
                                   `serve.rs` (`Due` listing, round robin, visit bounds, jobs cut at
@@ -1592,7 +1593,7 @@ skipped tenants, up to one wrap of the
 walk; 0: none; ZN-J721, decisions 2.3
 "Leases"),
 ZN_JOBS_UNPARK_PAGES 100 (1..10000; unpark
-statements one round sends, after each read
+pages one round sends, after each read
 of the suspended tenants, for tenants no
 longer suspended, a ZN_JOBS_BURY_PAGE of
 parked jobs each; the rest wait for the
