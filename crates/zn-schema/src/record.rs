@@ -52,12 +52,17 @@ pub fn installed_after(installed: &[Manifest], target: &[Manifest]) -> Vec<Manif
 
 /// The id `model_id` (an installed model) has among `target`: found through its owner's stable id, so
 /// a rename in the same plan is followed; `model_id` itself when the owner or the model is gone.
-fn current_id(installed: &[Manifest], target: &[Manifest], model_id: &str) -> String {
+#[must_use]
+pub fn current_id<'a>(
+    installed: impl IntoIterator<Item = &'a Manifest>,
+    target: &[Manifest],
+    model_id: &str,
+) -> String {
     let Some((owner, _)) = model_id.split_once(':') else {
         return model_id.to_owned();
     };
     let stable = installed
-        .iter()
+        .into_iter()
         .filter(|m| m.module.name == owner)
         .flat_map(|m| &m.models)
         .find(|m| m.id == model_id)

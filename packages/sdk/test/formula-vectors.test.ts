@@ -12,6 +12,8 @@ import { test } from "node:test";
 import * as decimal from "../src/decimal.ts";
 import type { Rounding } from "../src/decimal.ts";
 import { type FormulaJson, ROUNDINGS } from "../src/formula.ts";
+import { type CurrencyFields, currencyReads, type Visible } from "../src/glue.ts";
+import type { FieldJson } from "../src/manifest.ts";
 import * as records from "../src/records.ts";
 import { REPO, SPEC } from "./helpers.ts";
 
@@ -315,4 +317,47 @@ function recut(value: string, decimals: number, mode: Rounding | null): string {
 test("fit and recut give every case through the decimal library's cut", () => {
   for (const c of money.fit) assert.equal(fit(c.value, c.decimals), c.expect, where(c));
   for (const c of money.recut) assert.equal(recut(c.value, c.decimals, c.mode), c.expect, where(c));
+});
+
+// ── The context the glue derives (decisions 7.20 part 5) | #996 ──
+
+const HOLDER: readonly CurrencyFields[] = [{ model: "m:currency", decimals: "decimals" }];
+
+/** The models a currency case speaks of: its record (`m:record`), and one model per relation its inputs name. */
+function visibleOf(c: MoneyCase): Visible {
+  const models = new Map<string, Map<string, FieldJson>>();
+  const modelOf = (relation: string): string => (relation === "" ? "m:record" : /(?:^|\.)currency$/.test(relation) ? "m:currency" : `m:${relation.replaceAll(".", "_")}`);
+  for (const [path, kind] of Object.entries(c.inputs)) {
+    const cut = path.lastIndexOf(".");
+    const name = path.slice(cut + 1);
+    const type = kind.kind === "money" ? { kind: "money", currency: "currency" } : "ref children ref_many".includes(kind.kind) ? { ...kind, target: modelOf(path) } : kind;
+    const owner = modelOf(cut < 0 ? "" : path.slice(0, cut));
+    const fields = models.get(owner) ?? new Map<string, FieldJson>();
+    fields.set(name, { name, type } as unknown as FieldJson);
+    models.set(owner, fields);
+  }
+  return models;
+}
+
+test("the context the glue derives for a currency case is what the case states, as far as its formula needs it, and gives the same result", () => {
+  let mixes = 0;
+  for (const c of money.currency) {
+    const ast = c.formula as FormulaJson;
+    const type = c.field.kind === "money" ? { kind: "money", currency: "currency" } : c.field;
+    const target = { name: "result", type, compute: { function: "f", depends: [], store: true } } as unknown as FieldJson;
+    const { money: context, paths } = currencyReads(visibleOf(c), "m:record", target, ast, HOLDER, "result");
+    const stated = moneyOf(c);
+    // Every key the glue gives holds what the case states for it, and it leaves out only what the formula has no use for.
+    for (const [key, value] of Object.entries(context ?? {})) assert.deepEqual(value, stated[key as keyof typeof stated], `${key}: ${where(c)}`);
+    const summed = JSON.stringify(ast).includes('"field":"charge"');
+    const keys = [...(JSON.stringify(ast).includes('"scale":"currency"') ? ["decimals"] : []), ...(summed && c.field.kind === "money" ? ["currency"] : []), ...(summed ? ["terms", "money", "into"] : [])];
+    assert.deepEqual(Object.keys(context ?? {}), keys, where(c));
+    assert.deepEqual(paths, [...(summed ? ["lines.currency"] : []), ...(keys.includes("currency") ? ["currency"] : []), ...(keys.includes("decimals") ? ["currency.decimals"] : [])], where(c));
+    if (summed) mixes += 1;
+    const run = (): string | null => records.evaluate(ast, moneyRecord(c), decimal, context);
+    const code = c.expect === null ? undefined : REFUSAL_CODES[c.expect];
+    if (code === undefined) assert.equal(run(), c.expect, where(c));
+    else assert.throws(run, (e: unknown) => String(e).startsWith(`Error: ${code}: `), where(c));
+  }
+  assert.ok(mixes >= 30, `${mixes} cases sum money`);
 });

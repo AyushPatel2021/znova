@@ -93,6 +93,11 @@ async fn migrated(cap: u32) -> Result<(TestDb, Client, Db)> {
         ops: zn_sql::queue::parked_states()?,
     })
     .await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0014-parked-kind",
+        ops: zn_sql::queue::parked_kind_index()?,
+    })
+    .await?;
     // The dead rows by kind, which the sweep's revisit reads (#934).
     m.apply(&FrameworkMigration {
         id: "jobs-0007-dead-kind",

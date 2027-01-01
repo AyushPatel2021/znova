@@ -21,7 +21,7 @@ mod planner;
 mod record;
 mod retire;
 
-pub use record::installed_after;
+pub use record::{current_id, installed_after};
 
 pub use plan::{
     CatalogChange, DESC_MARK, Ids, LOCK_TIMEOUT_MS, PathColumn, PathIndex, Phase, Plan, PlanError,

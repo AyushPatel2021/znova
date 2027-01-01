@@ -22,9 +22,9 @@
 import { type BehaviourJson, type EntryJson, functionName } from "./behaviour.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 import { isSystemColumnName, SYSTEM_COLUMN_CLASSES } from "./fields.ts";
-import { formulaPaths, hasCurrencyCut } from "./formula.ts";
+import { formulaPaths, hasCurrencyCut, type ManifestFormulaJson } from "./formula.ts";
 import type { FieldJson, ManifestJson } from "./manifest.ts";
-import type { Col, Shape } from "./records.ts";
+import type { Col, FormulaMoney, Shape } from "./records.ts";
 
 /** The fields of every model one module can see, by model id: its own, and its direct dependencies'. */
 export type Visible = ReadonlyMap<string, ReadonlyMap<string, FieldJson>>;
@@ -154,11 +154,10 @@ export function glue(manifest: ManifestJson, behaviour: BehaviourJson, visible: 
       case "formula": {
         const target = field(visible, entry.model, entry.name, what);
         const out = at(colOf(target));
-        const decimals = hasCurrencyCut(entry.formula) ? decimalsPath(visible, entry.model, target, currency, what) : undefined;
-        const paths = decimals === undefined ? formulaPaths(entry.formula) : [...formulaPaths(entry.formula), decimals];
-        const shape = at(shapeOf(visible, entry.model, paths, what));
+        const reads = currencyReads(visible, entry.model, target, entry.formula, currency, what);
+        const shape = at(shapeOf(visible, entry.model, [...formulaPaths(entry.formula), ...reads.paths], what));
         const ast = at(entry.formula);
-        const money = decimals === undefined ? "" : `, __znS[${at({ decimals })}]`;
+        const money = reads.money === undefined ? "" : `, __znS[${at(reads.money)}]`;
         fns.push(`export function ${fn}(batch) {\n  return __znRecords.formula(__znS[${ast}], ${name}, __znS[${out}], __znS[${shape}], batch, __znDecimal${money});\n}`);
         break;
       }
@@ -259,20 +258,22 @@ export function decimalsPath(visible: Visible, model: string, target: FieldJson,
 }
 
 /**
- * `manifest` with the decimals path last in the `depends` of every formula that cuts to the currency (decisions
- * 7.20 part 5): a currency change on the record recomputes the field, and the batch read loads the decimals. A
- * path the formula reads already stays where it is. The manifest itself when no formula cuts to the currency.
+ * `manifest` with what the currencies of each formula need added to its `depends` (`currencyReads`; decisions 7.20
+ * part 5), after the formula's own paths: a currency change on the record or on a summed row recomputes the field,
+ * and the batch read loads what the check and the cut read. A path already in the list stays where it is. The
+ * manifest itself when no formula can need any.
  */
 export function withCurrencyDepends(manifest: ManifestJson, depends: readonly ManifestJson[]): ManifestJson {
-  if (!hasCurrencyCuts(manifest)) return manifest;
+  if (!mayReadCurrency(manifest)) return manifest;
   const visible = visibleFields(manifest, depends);
   const currency = currencyOf([...depends, manifest]);
   const derived = (model: string, fields: readonly FieldJson[]): FieldJson[] =>
     fields.map((f) => {
       const compute = f.compute;
-      if (compute?.formula === undefined || !hasCurrencyCut(compute.formula)) return f;
-      const path = decimalsPath(visible, model, f, currency, `computes.${f.name} of ${model}`);
-      return compute.depends.includes(path) ? f : { ...f, compute: { ...compute, depends: [...compute.depends, path] } };
+      if (compute?.formula === undefined) return f;
+      const { paths } = currencyReads(visible, model, f, compute.formula, currency, `computes.${f.name} of ${model}`);
+      const added = paths.filter((path) => !compute.depends.includes(path));
+      return added.length === 0 ? f : { ...f, compute: { ...compute, depends: [...compute.depends, ...added] } };
     });
   return {
     ...manifest,
@@ -281,10 +282,14 @@ export function withCurrencyDepends(manifest: ManifestJson, depends: readonly Ma
   };
 }
 
-/** Whether a formula of `manifest`'s models or extensions cuts to the currency. */
-export function hasCurrencyCuts(manifest: ManifestJson): boolean {
-  const cuts = (fields: readonly FieldJson[]): boolean => fields.some((f) => f.compute?.formula !== undefined && hasCurrencyCut(f.compute.formula));
-  return (manifest.models ?? []).some((m) => cuts(m.fields)) || (manifest.extensions ?? []).some((e) => cuts(e.fields));
+/**
+ * Whether a formula of `manifest`'s models or extensions may read a currency: it cuts to one, or it is stored and
+ * sums a relation, whose rows' model may live in a dependency. Only then does the build read the dependencies.
+ */
+export function mayReadCurrency(manifest: ManifestJson): boolean {
+  const may = (fields: readonly FieldJson[]): boolean =>
+    fields.some((f) => f.compute?.formula !== undefined && (hasCurrencyCut(f.compute.formula) || (f.compute.store === true && sumsOf(f.compute.formula).length > 0)));
+  return (manifest.models ?? []).some((m) => may(m.fields)) || (manifest.extensions ?? []).some((e) => may(e.fields));
 }
 
 // ── Entries resolved once | #950 ──
@@ -347,4 +352,73 @@ export function uniqueFields(manifests: readonly ManifestJson[]): UniqueFields {
     }
   }
   return out;
+}
+
+// ── A sum of money in more than one currency (decisions 7.20 part 5 "Mixing, at run time") | #996 ──
+
+/** What a formula reads of currencies besides its own operands: the paths, and the evaluator's context (`records.ts`). */
+export interface CurrencyReads {
+  readonly paths: readonly string[];
+  readonly money?: FormulaMoney;
+}
+
+/**
+ * What formula `ast` of field `target` on `model` reads of currencies. A stored one into money or a decimal: for each
+ * sum whose term reads a money field of its rows, that field's currency on the rows (`lines.currency`), in the order
+ * the sums are read, then, into money, the target's own currency. A cut to the currency: the decimals, last. zn check
+ * derives the same list (ZN-E230) and refuses what one currency per relation cannot say (ZN-E472).
+ */
+export function currencyReads(visible: Visible, model: string, target: FieldJson, ast: ManifestFormulaJson, holders: readonly CurrencyFields[], what: string): CurrencyReads {
+  const paths: string[] = [];
+  const terms: Record<string, string> = {};
+  const money: string[] = [];
+  const into = target.type.kind === "money" || target.type.kind === "decimal" ? target.type.kind : undefined;
+  if (into !== undefined && target.compute?.store === true) {
+    for (const sum of sumsOf(ast)) {
+      const rows = visible.get(relationTarget(visible, model, sum.path) ?? "");
+      for (const name of ownFields(sum.of)) {
+        const type = rows?.get(name)?.type;
+        if (type?.kind !== "money") continue;
+        if (!money.includes(`${sum.path}.${name}`)) money.push(`${sum.path}.${name}`);
+        if (Object.hasOwn(terms, sum.path)) continue;
+        terms[sum.path] = type.currency;
+        paths.push(`${sum.path}.${type.currency}`);
+      }
+    }
+  }
+  const mixes = money.length > 0;
+  const own = mixes && target.type.kind === "money" ? target.type.currency : undefined;
+  if (own !== undefined) paths.push(own);
+  const decimals = hasCurrencyCut(ast) ? decimalsPath(visible, model, target, holders, what) : undefined;
+  if (decimals !== undefined) paths.push(decimals);
+  if (!mixes && decimals === undefined) return { paths };
+  const context: FormulaMoney = {
+    ...(decimals === undefined ? {} : { decimals }),
+    ...(own === undefined ? {} : { currency: own }),
+    ...(mixes && into !== undefined ? { terms, money, into } : {}),
+  };
+  return { paths, money: context };
+}
+
+/** The sums of `ast` over its own record's relations, in reading order: money inside a sum in a sum is refused (ZN-E472). */
+function sumsOf(ast: ManifestFormulaJson): Extract<ManifestFormulaJson, { readonly op: "sum" }>[] {
+  if ("field" in ast || "value" in ast) return [];
+  return ast.op === "sum" ? [ast] : ast.args.flatMap(sumsOf);
+}
+
+/** The fields term `ast` reads on its own row, in reading order: none through a reference, none of an inner sum. */
+function ownFields(ast: ManifestFormulaJson): string[] {
+  if ("field" in ast) return ast.field.includes(".") ? [] : [ast.field];
+  if ("value" in ast || ast.op === "sum") return [];
+  return ast.args.flatMap(ownFields);
+}
+
+/** The model relation `path` of `model` leads to, or undefined when the module does not see it (`shapeOf` refuses it). */
+function relationTarget(visible: Visible, model: string, path: string): string | undefined {
+  let at: string | undefined = model;
+  for (const step of path.split(".")) {
+    const type: FieldJson["type"] | undefined = at === undefined ? undefined : visible.get(at)?.get(step)?.type;
+    at = type !== undefined && "target" in type ? type.target : undefined;
+  }
+  return at;
 }
