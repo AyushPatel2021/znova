@@ -1049,6 +1049,7 @@ mod tests {
         "jobs-0008-running-kind",
         "jobs-0009-drop-state-ix",
         "jobs-0010-parked",
+        "jobs-0014-parked-kind",
         "server-0001-tenants",
         "server-0002-control-reads",
         "server-0003-tenant-changes",
