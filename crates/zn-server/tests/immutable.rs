@@ -510,6 +510,8 @@ fn a_condition_on_a_stored_compute_reads_the_settled_value() -> Result {
         // Order 4 goes from 4 to 40, order 3 from 15 to 10.
         let over = run(&s, &json!([quantity(3, "10"), update(4, &day)])).await?;
         refused(&over, 4, "a total that rose");
+        let run_of_two = json!([quantity(3, "10"), update(4, &day), update(5, &day)]);
+        refused(&run(&s, &run_of_two).await?, 4, "the same in a run");
         let settles = s.state.run_meter().snapshot().settles_named;
         let under = run(&s, &json!([quantity(2, "1"), update(3, &day)])).await?;
         passed(&under, "a total that fell");
@@ -551,6 +553,50 @@ fn updates_that_change_what_their_lock_reads_go_op_by_op() -> Result {
         let free = run(&s, &json!([quantity(4), quantity(5)])).await?;
         passed(&free, "no condition");
         assert_eq!(s.state.run_meter().snapshot().together, 1);
+        Ok(())
+    })?
+}
+
+/// Two lines of order 5 whose own deletes lower the total that locks them, from 10 to 5: the second is
+/// judged after the first, in a run as op by op.
+#[test]
+fn deletes_that_change_what_their_lock_reads_go_op_by_op() -> Result {
+    zn_sql::block_on(async {
+        let when = json!(["order.total", "<", 8]);
+        let delete = |id: i64| json!({ "op": "delete", "model": LINE, "id": id.to_string() });
+        for cap in [LOCK_CAP, 1] {
+            let s = shop_of(cap, &|sales| lock(sales, LINE, &when)).await?;
+            let answer = run(&s, &json!([delete(4), delete(5)])).await?;
+            refused(&answer, 5, "the second line");
+            assert_eq!(s.state.run_meter().snapshot().together, 0);
+            for id in [4, 5] {
+                assert_ne!(read(&s, LINE, id).await?, Json::Null, "line {id} stays");
+            }
+        }
+        Ok(())
+    })?
+}
+
+/// A run over a record the set locked and an open one, then one over records a run locked: each is
+/// written together, and the lock judges neither.
+#[test]
+fn runs_over_records_the_set_locked_stay_runs() -> Result {
+    zn_sql::block_on(async {
+        let s = locking(ORDER, &is_final()).await?;
+        let day = json!({ "quoted_on": "2026-12-01" });
+        let post = json!({ "terms": "Final" });
+        let together = || s.state.run_meter().snapshot().together;
+        let mixed = json!([update(2, &post), update(2, &day), update(5, &day)]);
+        passed(&run(&s, &mixed).await?, "own and open records together");
+        assert_eq!(together(), 1, "the two days are one run");
+        let twice = json!([
+            update(3, &post),
+            update(1, &post),
+            update(3, &day),
+            update(1, &day)
+        ]);
+        passed(&run(&s, &twice).await?, "records a run locked");
+        assert_eq!(together(), 3, "both pairs are runs");
         Ok(())
     })?
 }

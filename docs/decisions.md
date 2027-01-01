@@ -2015,12 +2015,11 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
     create is not judged: a record may be created locked, and the set that made it may still write it. A
     condition through a relation is judged in op order: a set that changes an entry's lines and locks the entry
     writes the lines first.
-  - *Not covered yet* (the next parts of #1060). The rule judges the record a write names. Not judged so far: the
-    records a delete takes along or empties through their `on_delete`, a record created under a locked parent or
-    moved into or out of one, and a write of a record while another request is locking its parent.
+  - *Not covered yet.* Records that a delete of another record reaches, and lines of a locked record, follow in the
+    next pull requests (#1060).
   - *Stored computes* the condition reads are settled first when one is due, before an update as before a delete
-    (2.3 "Deletes judged on settled values"); nothing is sent when none is. A run of updates whose own fields can
-    change what the condition reads goes op by op.
+    (2.3 "Deletes judged on settled values"); nothing is sent when none is. A run of updates that
+    can change what the condition reads of another record of the run goes op by op.
   - *Who is judged:*
 
     | Writer | Judged |
@@ -4161,7 +4160,7 @@ only wake a worker sooner.
       own values of a row the caller reads is never refused by what is due of other rows only, and pays one
       statement for it (the next point). For an id it does not read, a failure on another row's due value, such as
       `ZN-H444`, does answer at the delete: the price of answering like a missing id.
-    - *An unreadable record answers like a missing one* (rule 19; `Writer::settle_delete`). Whether the deleted
+    - *An unreadable record answers like a missing one* (rule 19; `Writer::settle_judged`). Whether the deleted
       row's own value is due depends on that row, so a settle for it alone, its statements and its failures
       would tell a hidden record from a missing one. While a stored value the rule reads of the row itself, or
       one feeding it, is due for any row, one statement first asks which of the ids the caller reads. When it

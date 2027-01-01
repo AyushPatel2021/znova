@@ -150,16 +150,16 @@ impl Writer<'_> {
 
     /// Settles what the lock of `model` reads of the stored computes before the records `ids` are
     /// updated, so each is judged on what the ops so far leave, as a delete is
-    /// ([`Writer::settle_delete`]). Sends nothing when nothing is due.
+    /// ([`Writer::settle_judged`]). Sends nothing when nothing is due.
     ///
     /// # Errors
-    /// As [`Writer::settle_delete`].
+    /// As [`Writer::settle_judged`].
     pub(super) async fn settle_lock(&mut self, model: &Model, ids: &[i64]) -> Result<(), ApiError> {
         let rule = self.unlocked(model, ids)?;
         if rule == Cond::True {
             return Ok(());
         }
-        self.settle_delete(model, &rule, ids).await
+        self.settle_judged(model, &rule, ids).await
     }
 
     /// Whether updates of `model` writing `names` can change a stored value the lock of its records
@@ -187,8 +187,9 @@ impl Writer<'_> {
     }
 }
 
-/// Whether a write of the fields `names` of `model` (its handle and table) can make due a stored
-/// compute that `rule`, on its root row, reads, or a compute feeding one.
+/// Whether a write of the fields `names` of one record of `model` (its handle and table) can make due a
+/// stored compute that `rule` reads for another record, or a compute feeding one. A compute of the
+/// judged row that no relation feeds changes with that row alone, which its own write is past.
 fn sets_off(
     plan: &Plan,
     rule: &Cond,
@@ -197,12 +198,15 @@ fn sets_off(
 ) -> bool {
     let mut read = Reads::default();
     read.add(rule, table, &[], plan.stored_columns());
+    let own = read.own.keys().map(|&group| (group, true));
+    let related = read.related.iter().map(|&group| (group, false));
     read.unknown
-        || read.own.keys().chain(&read.related).any(|&(m, group)| {
-            plan.upstream(m, group)
-                .watches
-                .iter()
-                .any(|(at, watch)| *at == model && !watch.triggers.is_disjoint(names))
+        || own.chain(related).any(|((m, group), own)| {
+            let watches = plan.upstream(m, group).watches;
+            (!own || watches.iter().any(|(_, watch)| !watch.hops.is_empty()))
+                && watches
+                    .iter()
+                    .any(|(at, watch)| *at == model && !watch.triggers.is_disjoint(names))
         })
 }
 

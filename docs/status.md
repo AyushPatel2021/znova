@@ -274,9 +274,10 @@ its rule reads before it is judged, an unreadable record answers like a missing 
 compute groups by the plan's rank, so each reads final values and is written once
 (`crates/zn-server/tests/settle_order.rs`).
 Immutable rows refuse updates and deletes (#1060; decisions 2.2 "Locked records"): a record a model's `immutable_when`
-matches answers `409 ZN-H449`, on every write path and at no statement more for a write that succeeds. A module that
+matches answers `409 ZN-H449` to a write of it, at no statement more for a write that succeeds. A module that
 declares the condition sees the answer from now on (`crates/zn-server/tests/immutable.rs`, the refused budgets in
-`roundtrips.rs`). Next: the records a delete reaches, then the rows under a locked parent.
+`roundtrips.rs`). Records that a delete of another record reaches, and lines of a locked record, follow in the next
+pull requests.
 
 ## Tooling, private research, release checklist
 

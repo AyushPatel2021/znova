@@ -471,17 +471,8 @@ impl<'a> Writer<'a> {
             .map_err(|e| changes::db_error(&e, model, false))?;
         self.meter.answer(held, affected);
         if affected == 0 {
-            if let Some(locked) = self.locked_refusal(model, &scope.rows, id).await? {
-                return Err(locked);
-            }
-            if series_guarded && self.still_at(model, scope, id, current).await? {
-                let moved = sequence::series_moved(id);
-                self.state.sequence_meter().refused(&moved);
-                return Err(moved);
-            }
-            // Changed since the read above: refused by the guard when it no longer meets its rows.
-            let refused = self.refusal(model, &scope.rows, id).await?;
-            return Err(refused.unwrap_or_else(|| conflict(id)));
+            let at = (current, series_guarded);
+            return Err(self.update_missed(model, scope, id, at).await?);
         }
         for n in due {
             self.numbering.add(&model.table, n, &[id], Vec::new());
@@ -535,7 +526,7 @@ impl<'a> Writer<'a> {
         // A record a delete job is deleting is not this delete's (docs/decisions.md 2.2).
         let rows = Cond::And(vec![self.guarded(model, scope, id)?, free_row(model)?]);
         // Its rules are judged on the stored values the ops so far leave.
-        self.settle_delete(model, &rows, &[id]).await?;
+        self.settle_judged(model, &rows, &[id]).await?;
         if !self.matches(model, rows.clone(), id).await? {
             return match self.delete_refusal(model, scope, id).await? {
                 Some(refused) => Err(refused),
@@ -1441,7 +1432,7 @@ impl Writer<'_> {
         if self.deletes_change(model, &filter)? {
             return Ok(Ran::Unsettled);
         }
-        self.settle_delete(model, &filter, ids).await?;
+        self.settle_judged(model, &filter, ids).await?;
         if let Err(ran) = self.lock_run(model, &filter, ids, None).await? {
             return Ok(ran);
         }
@@ -2717,14 +2708,14 @@ impl Writer<'_> {
     }
 }
 
-// ── Stored values settled before a delete | docs/decisions.md 2.3 "Writes in runs" ──
+// ── Stored values settled before a judged write | docs/decisions.md 2.3 "Writes in runs" ──
 
 impl Writer<'_> {
     /// Settles what the conditions `conds`, each on the rows of its model and judging the ids
     /// beside it, read of the stored computes, so what they judge next is what the ops so far leave
     /// ([`Writer::settle_read`]). The ids must be records the set itself wrote: what is settled
     /// depends on them, which would tell an unreadable record from a missing one
-    /// ([`Writer::settle_delete`] asks first).
+    /// ([`Writer::settle_judged`] asks first).
     ///
     /// # Errors
     /// Logic failures and database errors, as [`Writer::settle`] answers them.
@@ -2744,8 +2735,8 @@ impl Writer<'_> {
     }
 
     /// Settles what `filter`, the rule a delete of the records `ids` (each once) of `model` is judged
-    /// by, reads of the stored computes ([`Writer::settle_read`]), so the rule then judges each as
-    /// always. Whether a value of the deleted row itself is due depends on that row, so a settle for
+    /// by, or the lock an update of them is ([`Writer::settle_lock`]), reads of the stored computes ([`Writer::settle_read`]), so the rule then judges each as
+    /// always. Whether a value of the judged row itself is due depends on that row, so a settle for
     /// `ids` alone, its statements and its failures would tell a record the caller cannot read from a
     /// missing one (rule 19). While such a value is due for any row, one statement asks first
     /// which of `ids` the caller reads, on the values the ops so far leave: what the read rule reads
@@ -2756,7 +2747,7 @@ impl Writer<'_> {
     /// # Errors
     /// The caller's access errors; logic failures and database errors, as [`Writer::settle`]
     /// answers them.
-    pub(super) async fn settle_delete(
+    pub(super) async fn settle_judged(
         &mut self,
         model: &Model,
         filter: &Cond,
@@ -2860,6 +2851,33 @@ impl Writer<'_> {
             })
             .await?;
         Ok(found.iter().filter_map(|r| int(r.first())).collect())
+    }
+}
+
+// ── What an update that met no row answers ──
+
+impl Writer<'_> {
+    /// The answer of an update of record `id` of `model` that met no row, though a read before it found
+    /// the record at version `current`: `ZN-H449` when it is locked, `ZN-H812` when it is as it was and
+    /// its series held it (`series_guarded`), the guard's when it no longer meets the guard's rows, else
+    /// `ZN-H415`, since it changed in between.
+    async fn update_missed(
+        &self,
+        model: &Model,
+        scope: &Scope,
+        id: i64,
+        (current, series_guarded): (i64, bool),
+    ) -> Result<ApiError, ApiError> {
+        if let Some(locked) = self.locked_refusal(model, &scope.rows, id).await? {
+            return Ok(locked);
+        }
+        if series_guarded && self.still_at(model, scope, id, current).await? {
+            let moved = sequence::series_moved(id);
+            self.state.sequence_meter().refused(&moved);
+            return Ok(moved);
+        }
+        let refused = self.refusal(model, &scope.rows, id).await?;
+        Ok(refused.unwrap_or_else(|| conflict(id)))
     }
 }
 

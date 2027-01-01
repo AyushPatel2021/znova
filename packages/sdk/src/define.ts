@@ -301,8 +301,8 @@ export interface Capabilities<F> {
    * `ZN-H449`. The row as it stood before the write decides, so the change that makes it hold passes, and
    * so does the rest of that write on the same row. A condition through a relation is judged in the order
    * of the write: change an entry's lines first and post the entry last. A create is not judged. Whoever
-   * may read and write the row learns that it is locked, whatever the condition reads. Not covered yet: rows
-   * a delete takes along or empties, and rows created under or moved into or out of a locked row.
+   * may read and write the row learns that it is locked, whatever the condition reads. Not covered yet:
+   * records that a delete of another record reaches, and lines of a locked record.
    */
   readonly immutableWhen?: ConditionOf<F>;
   /**
