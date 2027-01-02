@@ -334,6 +334,8 @@ fn only_a_where_check_is_unplanned() {
         depends: vec![],
         message: String::new(),
         finds: zn_engine::manifest::Unbuilt::default(),
+        settings: zn_engine::manifest::Unbuilt::default(),
+        settings_of: zn_engine::manifest::Unbuilt::default(),
     };
     let check = Constraint::Check {
         name: "c".into(),

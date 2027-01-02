@@ -805,9 +805,83 @@ fn rust_keys<T: serde::de::DeserializeOwned>(tag: Option<(&str, &str)>) -> Vec<S
     keys
 }
 
-/// `spec/manifest.schema.json` lists exactly the keys of a manifest, a model, an extension, a field, a
-/// file field's type, a model's capabilities, a compute, an action, its argument, a schedule and a logic check the Rust types
-/// take, the ones that are not built yet too: those take any value and say so (docs/decisions.md 4.2 part 11.3, `ZN-E625`).
+/// The keys read and not built yet, by object (docs/decisions.md 4.2 part 11.3, `ZN-E625`).
+const UNBUILT: [(&str, &[&str]); 11] = [
+    (
+        "manifest",
+        &[
+            "field_access",
+            "migrations",
+            "apps",
+            "app_extensions",
+            "setting_defaults",
+        ],
+    ),
+    ("file field", &["encodings"]),
+    (
+        "model",
+        &[
+            "points",
+            "guards",
+            "database_rules",
+            "archive",
+            "duplicate",
+            "tree",
+            "settings",
+        ],
+    ),
+    ("capabilities", &["company"]),
+    (
+        "extension",
+        &[
+            "constraints",
+            "overrides",
+            "fills",
+            "guards",
+            "steps",
+            "fits",
+            "database_rules",
+        ],
+    ),
+    (
+        "field",
+        &[
+            "fits",
+            "default_reads",
+            "duplicate",
+            "default_settings",
+            "by",
+        ],
+    ),
+    ("param", &["fits"]),
+    ("compute", &["points", "zones", "on_read"]),
+    (
+        "action",
+        &[
+            "points",
+            "runs",
+            "batch",
+            "finds",
+            "then",
+            "changes",
+            "splits",
+            "files",
+            "form",
+            "settings",
+            "settings_of",
+        ],
+    ),
+    (
+        "schedule",
+        &[
+            "runs", "finds", "then", "changes", "splits", "files", "archived",
+        ],
+    ),
+    ("logic constraint", &["finds", "settings", "settings_of"]),
+];
+
+/// `spec/manifest.schema.json` lists exactly the keys the Rust types take for each object of
+/// [`UNBUILT`], and the ones of that table as not built yet, with any value.
 #[test]
 fn the_schema_lists_the_rust_model_and_logic_keys() {
     use zn_engine::manifest::{
@@ -822,108 +896,23 @@ fn the_schema_lists_the_rust_model_and_logic_keys() {
                 .find(|b| b["properties"]["kind"]["const"] == "logic")
         })
         .unwrap_or_else(|| panic!("the schema has a logic branch"));
-    let step: &[&str] = &[
-        "points",
-        "runs",
-        "batch",
-        "finds",
-        "then",
-        "changes",
-        "splits",
-        "files",
-        "form",
-        "settings",
-        "settings_of",
+    let file = rust_keys::<FieldKind>(Some(("kind", "file")));
+    let check = rust_keys::<Constraint>(Some(("kind", "logic")));
+    // In the order of the table.
+    let objects: [(&Value, Vec<String>); UNBUILT.len()] = [
+        (&schema, rust_keys::<Manifest>(None)),
+        (&defs["kind_file"], file),
+        (&defs["model"], rust_keys::<Model>(None)),
+        (&defs["capabilities"], rust_keys::<Capabilities>(None)),
+        (&defs["extension"], rust_keys::<ModelExtension>(None)),
+        (&defs["field"], rust_keys::<Field>(None)),
+        (&defs["param"], rust_keys::<Param>(None)),
+        (&defs["compute"], rust_keys::<Compute>(None)),
+        (&defs["action"], rust_keys::<Action>(None)),
+        (&defs["schedule"], rust_keys::<Schedule>(None)),
+        (logic, check),
     ];
-    let cases: [(&str, &Value, Vec<String>, &[&str]); 11] = [
-        (
-            "manifest",
-            &schema,
-            rust_keys::<Manifest>(None),
-            &[
-                "field_access",
-                "migrations",
-                "apps",
-                "app_extensions",
-                "setting_defaults",
-            ],
-        ),
-        (
-            "file field",
-            &defs["kind_file"],
-            rust_keys::<FieldKind>(Some(("kind", "file"))),
-            &["encodings"],
-        ),
-        (
-            "model",
-            &defs["model"],
-            rust_keys::<Model>(None),
-            &[
-                "points",
-                "guards",
-                "database_rules",
-                "archive",
-                "duplicate",
-                "tree",
-                "settings",
-            ],
-        ),
-        (
-            "extension",
-            &defs["extension"],
-            rust_keys::<ModelExtension>(None),
-            &[
-                "constraints",
-                "overrides",
-                "fills",
-                "guards",
-                "steps",
-                "fits",
-                "database_rules",
-            ],
-        ),
-        (
-            "field",
-            &defs["field"],
-            rust_keys::<Field>(None),
-            &[
-                "fits",
-                "default_reads",
-                "duplicate",
-                "default_settings",
-                "by",
-            ],
-        ),
-        (
-            "capabilities",
-            &defs["capabilities"],
-            rust_keys::<Capabilities>(None),
-            &["company"],
-        ),
-        ("param", &defs["param"], rust_keys::<Param>(None), &["fits"]),
-        (
-            "compute",
-            &defs["compute"],
-            rust_keys::<Compute>(None),
-            &["points", "zones", "on_read"],
-        ),
-        ("action", &defs["action"], rust_keys::<Action>(None), step),
-        (
-            "schedule",
-            &defs["schedule"],
-            rust_keys::<Schedule>(None),
-            &[
-                "runs", "finds", "then", "changes", "splits", "files", "archived",
-            ],
-        ),
-        (
-            "logic constraint",
-            logic,
-            rust_keys::<Constraint>(Some(("kind", "logic"))),
-            &["finds", "settings", "settings_of"],
-        ),
-    ];
-    for (name, def, rust, unbuilt) in cases {
+    for ((name, unbuilt), (def, rust)) in UNBUILT.into_iter().zip(objects) {
         same_keys(name, def, &rust, unbuilt);
     }
 }
