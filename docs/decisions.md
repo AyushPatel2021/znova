@@ -29379,13 +29379,15 @@ measurement asks for one).
   a place, and a pull request opened only to compile costs a full CI run and an email to the owner when it is red. A
   manual workflow (`branch-check.yml`) runs clippy and the tests of named crates on the branch it is started on, and
   `tools/branch_check.py` starts it, waits and prints the answer. The choices:
-  - *Not a gate, and it cannot pass for one.* It starts by `workflow_dispatch` alone and its job has a name no job of
-    `ci.yml` has, because a required check is matched by name and a run by hand reports on the same commit as the pull
+  - *Not a gate, and it cannot pass for one.* It starts by `workflow_dispatch` alone and has one job under one fixed
+    name that no job of `ci.yml` has, because a required check is matched by name and a run by hand reports on the same commit as the pull
     request. CI on pull requests and on `main` is unchanged, and nothing reads a branch check's verdict but the person
     or agent who asked.
   - *Green run, verdict in a file.* A failed test there is an answer, not an accident, and every red run emails the
     owner. So the run is green, its name says "not a gate", and only the complete verdict of the pushed commit counts:
-    missing, unfinished, of another commit or of other arguments is a failure, never a pass.
+    a missing or unfinished one, or one of another commit or of other arguments, is no verdict (exit 2), never a pass.
+    So is a run whose time was up before every check ended: a cut check says nothing about the code, and read as a
+    failure it would send the reader looking for a bug that may not be there.
   - *`try/` branches skip the push hook's clippy*, which would take the lock this is there to free. Only when every
     pushed ref goes to `refs/heads/try/`; the repository checks still run, and the `repo` job fails a pull request from
     such a branch, so the work is pushed again under its own name, with clippy, before it can merge.
