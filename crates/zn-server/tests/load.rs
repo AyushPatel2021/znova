@@ -436,3 +436,125 @@ fn a_hiding_load_at_the_widest_model_stays_in_its_statements() -> Result {
         Ok(())
     })?
 }
+
+// ── required fields without a value | docs/decisions.md 5 "Logic over an empty value", #1083 ──
+
+/// What a load of `ids` of `model` says it read empty: (row, model, id, field).
+async fn read_empty(
+    s: &Server,
+    model: &str,
+    ids: &[i64],
+    paths: &[&str],
+    hidden: bool,
+) -> Result<Vec<(usize, String, i64, String)>> {
+    let registry = s.state.registry();
+    let model = registry.model(model).ok_or("no model")?;
+    let tx = s.db.db().begin(s.acme).await?;
+    let loader = Loader {
+        tx: &tx,
+        registry,
+        visible: &Trusted,
+        input_bytes: u64::MAX,
+        hidden,
+    };
+    let tree = Tree::of(paths.iter().copied());
+    let (judged, sent) = zn_testkit::measure(loader.judged(model, ids, &tree, true)).await;
+    let (plain, sent_plain) = zn_testkit::measure(loader.load(model, ids, &tree, true)).await;
+    tx.rollback().await?;
+    let (batch, empty) = judged?;
+    assert_eq!(batch, plain?, "a plain load builds the same batch");
+    assert_eq!(sent.statements, sent_plain.statements, "and sends the same");
+    Ok(empty
+        .into_iter()
+        .map(|e| (e.row, e.model, e.id, e.field))
+        .collect())
+}
+
+#[test]
+fn a_load_says_which_rows_read_a_required_field_without_a_value() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let t = s.acme.0;
+        let red = s
+            .create(ACME, MANAGER, "demo:tag", &json!({"name": "red"}))
+            .await?;
+        let blue = s
+            .create(ACME, MANAGER, "demo:tag", &json!({"name": "blue"}))
+            .await?;
+        let one = json!({"title": "One", "tags": [red, blue]});
+        let one = s.create(ACME, USER, "demo:item", &one).await?;
+        let two = s
+            .create(ACME, USER, "demo:item", &json!({"title": "Two"}))
+            .await?;
+        let note = json!({"item": one, "text": "first"});
+        let note = s.create(ACME, USER, "demo:note", &note).await?;
+        let owner = |sql: String| {
+            let s = &s;
+            async move {
+                let tenant = format!("SELECT set_config('zn.tenant_id', '{t}', false); ");
+                s.owner(&format!("{tenant}{sql}")).await
+            }
+        };
+        owner(
+            "ALTER TABLE demo_item ALTER COLUMN title DROP NOT NULL;
+             ALTER TABLE demo_tag ALTER COLUMN name DROP NOT NULL;
+             ALTER TABLE demo_note ALTER COLUMN item DROP NOT NULL;"
+                .to_owned(),
+        )
+        .await?;
+        let found = |row: usize, model: &str, id: i64, field: &str| {
+            (row, model.to_owned(), id, field.to_owned())
+        };
+        let gone = two + 1_000;
+        let ids = [one, two, one, gone];
+        let paths = ["title", "body", "unit.code", "tags.name", "notes.text"];
+        let items = || read_empty(&s, "demo:item", &ids, &paths, false);
+        // No unit, no body, no note of the second item, no row of the last id: all of it optional.
+        assert_eq!(items().await?, []);
+        // An own field, on each row of the record.
+        owner(format!(
+            "UPDATE demo_item SET title = NULL WHERE id = {one};"
+        ))
+        .await?;
+        let own = |row| found(row, "demo:item", one, "title");
+        assert_eq!(items().await?, [own(0), own(2)]);
+        // A record further down, named for the rows that read it; the own field comes first.
+        owner(format!(
+            "UPDATE demo_item SET title = 'One' WHERE id = {one};
+             UPDATE demo_item SET title = NULL WHERE id = {two};
+             UPDATE demo_tag SET name = NULL WHERE id = {blue};"
+        ))
+        .await?;
+        let tag = |row| found(row, "demo:tag", blue, "name");
+        let second = found(1, "demo:item", two, "title");
+        assert_eq!(items().await?, [tag(0), second, tag(2)]);
+        // Two levels down, through the note's item.
+        let notes = |paths: &'static [&'static str], hidden: bool| {
+            read_empty(&s, "demo:note", &[note], paths, hidden)
+        };
+        let named: &[&str] = &["item.tags.name"];
+        assert_eq!(notes(named, false).await?, [tag(0)]);
+        // A required reference that a delete job is taking reads as none, and holds its value.
+        let titled: &[&str] = &["item.title"];
+        owner(format!(
+            "WITH job AS (INSERT INTO zn_cascade (tenant_id, model, state, edges)
+                          VALUES ({t}, 'demo_item', 'deleting', decode(repeat('00', 32), 'hex'))
+                          RETURNING id)
+             INSERT INTO zn_cascade_work (tenant_id, model, id, job)
+               VALUES ({t}, 'demo_item', {one}, (SELECT id FROM job));"
+        ))
+        .await?;
+        assert_eq!(notes(titled, true).await?, []);
+        // Empty itself, it is one, read on its own or as the way to a record.
+        owner(format!(
+            "DELETE FROM zn_cascade WHERE tenant_id = {t};
+             UPDATE demo_note SET item = NULL WHERE id = {note};"
+        ))
+        .await?;
+        let item = [found(0, "demo:note", note, "item")];
+        assert_eq!(notes(titled, false).await?, item);
+        assert_eq!(notes(titled, true).await?, item);
+        assert_eq!(notes(&["item"], false).await?, item);
+        Ok(())
+    })?
+}

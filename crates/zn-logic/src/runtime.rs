@@ -599,6 +599,23 @@ mod tests {
         assert!(reply.closed());
     }
 
+    #[test]
+    fn the_records_passed_over_add_up_by_kind() {
+        let runtime = Runtime::empty();
+        assert_eq!(runtime.empty_stats(), EmptyStats::default());
+        for (computes, constraints) in [(2, 0), (1, 5)] {
+            runtime.passed_over(EmptyStats {
+                computes,
+                constraints,
+            });
+        }
+        let all = EmptyStats {
+            computes: 3,
+            constraints: 5,
+        };
+        assert_eq!(runtime.empty_stats(), all);
+    }
+
     #[tokio::test]
     async fn an_answer_in_time_is_returned_and_a_dropped_sender_is_unavailable() {
         let (tx, rx) = oneshot::channel();

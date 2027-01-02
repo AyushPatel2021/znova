@@ -566,6 +566,32 @@ mod tests {
         assert_eq!(bytes_of(3, ID_BYTES), 24);
         assert_eq!(bytes_of(usize::MAX, ID_BYTES), u64::MAX);
     }
+
+    /// What a nested batch found goes to the row that holds it: a row without children is skipped,
+    /// and so is the empty list before it.
+    #[test]
+    fn a_nested_finding_names_the_row_that_reads_it_once() {
+        let at = |row: usize, id: i64| Empty {
+            row,
+            model: "shop:unit".into(),
+            id,
+            field: "code".into(),
+        };
+        // Four rows, with two, none, none and three children.
+        let offsets = [0, 2, 2, 2, 5];
+        let mut empty = vec![at(3, 1)];
+        lift(&mut empty, vec![at(0, 20), at(1, 21), at(4, 24)], &offsets);
+        assert_eq!(empty, [at(3, 1), at(0, 20), at(0, 21), at(3, 24)]);
+        let once = one_each(empty);
+        assert_eq!(
+            once,
+            [at(0, 20), at(3, 1)],
+            "the first one met, in row order"
+        );
+        let left: Vec<&char> = others(&['a', 'b', 'c', 'd', 'e'], &once).collect();
+        assert_eq!(left, [&'b', &'c', &'e']);
+        assert_eq!(others(&[1, 2], &[]).count(), 2);
+    }
 }
 
 // ── Locked loads: an action's batch under its `when` ──

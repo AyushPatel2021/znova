@@ -147,3 +147,121 @@ pub(crate) fn required<'m>(model: &'m Model, group: &Group) -> Vec<(&'m str, &'m
         .filter_map(|f| Some((f.name.as_str(), f.column()?)))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zn_engine::manifest::Manifest;
+    use zn_engine::physical::Catalog;
+
+    fn read(row: usize) -> Empty {
+        Empty {
+            row,
+            model: "shop:unit".into(),
+            id: 70,
+            field: "code".into(),
+        }
+    }
+
+    /// A model with two computes, the first of two fields, and a logic constraint.
+    fn shop() -> Registry {
+        let field = |name: &str, id: u32, compute: &str| {
+            let mut f = serde_json::json!({"name": name, "stable_id": id, "label": name,
+                "help": name, "type": {"kind": "int"}, "required": name == "size"});
+            if !compute.is_empty() {
+                f["readonly"] = serde_json::json!(true);
+                f["compute"] =
+                    serde_json::json!({"function": compute, "depends": ["weight"], "store": true});
+            }
+            f
+        };
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "format": 1,
+            "module": {"name": "shop", "version": "1.0.0", "framework": "^0.1", "label": "Shop",
+                       "summary": "Shop"},
+            "models": [{"id": "shop:item", "stable_id": 1, "label": "Item", "help": "An item",
+                "fields": [field("weight", 1, ""), field("size", 2, "measure"),
+                           field("depth", 3, "measure"), field("rank", 4, "ranked")],
+                "constraints": [{"kind": "logic", "name": "fits", "function": "fits",
+                                 "depends": ["weight"], "message": "It fits"}]}],
+            "logic": {"file": "dist/logic.js", "sha256": "0".repeat(64),
+                      "exports": ["fits", "measure", "ranked"],
+                      "files": [{"path": "models/item.ts", "line": 1}]},
+        }))
+        .unwrap();
+        Registry::load(&[manifest], &Catalog::default()).unwrap()
+    }
+
+    #[test]
+    fn a_settle_names_what_it_left_by_field_and_by_constraint() {
+        let registry = shop();
+        let plan = Plan::new(&registry);
+        let model = registry.model("shop:item").unwrap();
+        let of = |name: &str| {
+            let groups = plan.computes(model.handle());
+            let at = groups
+                .iter()
+                .position(|g| g.fields.iter().any(|f| f == name));
+            (model.handle(), at.unwrap())
+        };
+        let mut left = Left::default();
+        left.ran(of("size"), &[4, 5, 6], vec![(4, read(0)), (6, read(2))]);
+        left.ran(of("rank"), &[4], vec![(4, read(0))]);
+        // A later group gave 4 its value, so both its computes ran; 6 was left again, once.
+        left.ran(of("size"), &[4, 6], vec![(6, read(1))]);
+        left.ran(of("rank"), &[4], Vec::new());
+        left.unjudged((model.handle(), 0), &[(5, read(0))]);
+        left.unjudged((model.handle(), 0), &[]);
+        assert_eq!(
+            left.computes().count(),
+            1,
+            "a group with nothing left is gone"
+        );
+        let mut skipped = left.take(&registry, &plan);
+        let listed = |totals: &KeptTotals| -> Vec<(String, u64, Vec<i64>)> {
+            let of = |(_, name, r): (&str, &str, &crate::mixed::Records)| {
+                (name.to_owned(), r.count, r.first.clone())
+            };
+            totals.iter().map(of).collect()
+        };
+        let totals = skipped.totals();
+        assert_eq!(
+            listed(&totals.computes),
+            [("depth".into(), 1, vec![6]), ("size".into(), 1, vec![6])]
+        );
+        assert_eq!(listed(&totals.constraints), [("fits".into(), 1, vec![5])]);
+        assert!(!totals.is_empty());
+        // Taken: the next settle starts with none, and its own are added to the ones before.
+        assert!(left.take(&registry, &plan).totals().is_empty());
+        left.unjudged((model.handle(), 0), &[(5, read(0)), (8, read(1))]);
+        skipped.extend(left.take(&registry, &plan));
+        let totals = skipped.totals();
+        assert_eq!(
+            listed(&totals.constraints),
+            [("fits".into(), 2, vec![5, 8])]
+        );
+        assert_eq!(listed(&totals.computes).len(), 2);
+    }
+
+    #[test]
+    fn only_a_required_compute_may_not_stay_without_a_value() {
+        let registry = shop();
+        let plan = Plan::new(&registry);
+        let model = registry.model("shop:item").unwrap();
+        assert!(plan.required(model.handle()));
+        let names = |at: usize| -> Vec<&str> {
+            let group = &plan.computes(model.handle())[at];
+            required(model, group).into_iter().map(|(n, _)| n).collect()
+        };
+        let all: Vec<Vec<&str>> = (0..plan.computes(model.handle()).len())
+            .map(names)
+            .collect();
+        assert!(
+            all.contains(&vec!["size"]) && all.contains(&vec![]),
+            "{all:?}"
+        );
+        let one = Some(zn_sql::query::Value::Int(1));
+        assert_eq!(unfilled(&["a", "b"], &[one.clone(), None]), Some("b"));
+        assert_eq!(unfilled(&["a", "b"], &[one.clone(), one]), None);
+    }
+}
