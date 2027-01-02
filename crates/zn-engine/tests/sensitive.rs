@@ -266,3 +266,32 @@ fn grouping_or_measuring_a_sensitive_field_is_refused() {
         );
     }
 }
+
+/// Through a reference too, where `!=` and `not_in` compile as `not` of `=` and `in`: the operator
+/// refused and named is the one the caller wrote (#989).
+#[test]
+fn a_negation_through_a_reference_is_refused_as_it_was_written() {
+    let reg = registry();
+    let ctx = common::ctx();
+    let set = reg.role_set(SALES.iter().copied());
+    for (op, value) in [("!=", json!("x")), ("not_in", json!(["x"]))] {
+        let f = json!(["customer.email", op, value]);
+        let refused = Compiler::new(&reg, &ctx)
+            .scope_json(handle(&reg, "sales:order"), &set, Operation::Read, Some(&f))
+            .err()
+            .unwrap_or_default();
+        assert_eq!(refused.len(), 1, "{f}: {refused:?}");
+        let e = &refused[0];
+        assert_eq!((e.code, e.pointer.as_str()), ("ZN-H687", "/0"), "{f}");
+        assert!(e.message.contains(&format!("{op:?}")), "{}", e.message);
+    }
+    for op in ["=", "!="] {
+        let empty = filter(
+            &reg,
+            SALES,
+            "sales:order",
+            &json!(["customer.email", op, null]),
+        );
+        assert!(empty.is_ok(), "{op}: {empty:?}");
+    }
+}

@@ -97,6 +97,7 @@ export const WrongCaller = model("test:wrong_caller", {
     total: f.decimal("Total", 16, 2).help("Total").computed(),
     line: f.ref("test:line", "Line").help("The main line"),
     code: f.string("Code").help("Set once").pii(false).readonly(),
+    done: f.bool("Done").help("Whether it is done"),
   },
   computes: { total: { uses: (o) => [o.owner], get: () => "0" } },
   checks: {
@@ -111,6 +112,11 @@ export const WrongCaller = model("test:wrong_caller", {
     through: { caller: (o, me) => o.line.kind.is("good").or(o.owner.is(me.user)), message: "x" },
     // @ts-expect-error: no children or ref_many field
     lines: { caller: (o, me) => o.lines.isEmpty().or(o.owner.is(me.user)), message: "x" },
+    done: { caller: (o, me) => o.done.is(true).or(o.done.isNot(false)).or(o.done.isSet()).or(o.owner.is(me.user)), message: "x" },
+    // @ts-expect-error: a bool is compared with one value, never with a list
+    listed: { caller: (o, me) => o.done.in([true]).or(o.owner.is(me.user)), message: "x" },
+    // @ts-expect-error: a bool is compared with one value, never with a list
+    unlisted: { caller: (o, me) => o.done.notIn([true]).or(o.owner.is(me.user)), message: "x" },
   },
 });
 

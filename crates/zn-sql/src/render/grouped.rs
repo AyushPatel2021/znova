@@ -135,7 +135,7 @@ fn grouped_in(
             got: q.records.keys.len(),
         });
     }
-    let mut w = Writer::new(g.tenant.0);
+    let mut w = Writer::for_read(g.tenant.0);
     let mark = w.sql.len();
     let scan = matches!(q.records.path, KeyPath::Scan { .. });
     if scan && !matches!(g.measures.first(), Some((Agg::Count, None))) {
