@@ -1333,9 +1333,9 @@ async fn walk_waits_for(watcher: &Admin, name: &str) -> Result {
     Err(format!("the walk never waited for {name}").into())
 }
 
-/// A walk that met a change is made again, and what it then reaches is judged again: here an open order
-/// joins the bundle while the first walk waits for the bundle, and a locked line joins that order while
-/// the second walk waits for the order. Only the second walk can have read the line.
+/// A walk that met a change is made again, and what it then reaches is judged again: an open line joins an
+/// order of the bundle while the first walk waits for the order, and becomes a locked one while the second
+/// walk waits for the line. Only the second walk can have read it locked.
 #[test]
 fn a_walk_made_again_judges_what_it_reaches_again() -> Result {
     zn_sql::block_on(async {
@@ -1345,42 +1345,55 @@ fn a_walk_made_again_judges_what_it_reaches_again() -> Result {
         .await?;
         belong(&s, "bundle", &[(3, 1)]).await?;
         let a = s.acme.0;
-        let joins = [
-            "UPDATE sales_order SET bundle = 1 WHERE id = 5".to_owned(),
-            format!(
-                "INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, \
-                 amount) VALUES ({a}, 5, 'Kept', 1, 1, 1)"
-            ),
-        ];
-        let mut sessions = Vec::new();
-        for (name, join) in ["zn_order", "zn_line"].iter().zip(joins) {
+        let session = async |name: &str| -> Result<Admin> {
             let session = Admin::connect(s.db.owner_url()).await?;
             session
                 .script(&format!("SET application_name = '{name}'"))
                 .await?;
-            session.script(&format!("BEGIN; {join}")).await?;
-            sessions.push((*name, session));
-        }
+            Ok(session)
+        };
+        let (joins, holds, locks) = (
+            session("zn_joins").await?,
+            session("zn_holds").await?,
+            session("zn_locks").await?,
+        );
+        joins
+            .script(&format!(
+                "BEGIN; INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, \
+                 price, amount) VALUES ({a}, 3, 'Joined', 1, 1, 1)"
+            ))
+            .await?;
         let watcher = Admin::connect(s.db.owner_url()).await?;
-        let (answer, joined) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let (answer, raced) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             tokio::join!(s.delete(ACME, MIA, BUNDLE, 1), async {
-                for (name, session) in &sessions {
-                    walk_waits_for(&watcher, name).await?;
-                    session.script("COMMIT").await?;
-                }
+                walk_waits_for(&watcher, "zn_joins").await?;
+                // Keeps the first walk at the order while the line, committed now, is taken: it reads the
+                // line as it joined, and the second walk waits for it.
+                holds
+                    .script("BEGIN; SELECT id FROM sales_order WHERE id = 3 FOR KEY SHARE")
+                    .await?;
+                joins.script("COMMIT").await?;
+                walk_waits_for(&watcher, "zn_holds").await?;
+                locks
+                    .script(
+                        "BEGIN; UPDATE sales_order_line SET description = 'Kept' \
+                         WHERE description = 'Joined'",
+                    )
+                    .await?;
+                holds.script("COMMIT").await?;
+                walk_waits_for(&watcher, "zn_locks").await?;
+                locks.script("COMMIT").await?;
                 Ok::<(), Box<dyn std::error::Error>>(())
             })
         })
         .await?;
-        joined?;
+        raced?;
         held(answer?, "the line that joined meanwhile");
-        for id in [3, 5] {
-            assert_ne!(
-                read(&s, ORDER, id).await?["bundle"],
-                Json::Null,
-                "order {id}"
-            );
-        }
+        assert_ne!(
+            read(&s, ORDER, 3).await?["bundle"],
+            Json::Null,
+            "the order stays in its bundle"
+        );
         Ok(())
     })?
 }

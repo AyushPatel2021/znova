@@ -3051,14 +3051,16 @@ impl Writer<'_> {
     }
 }
 
-/// Whether `cond` reads another table than its record's own in a subquery. A delete job's term counts
-/// too: it may look up what the record's references name.
+/// Whether `cond` joins its record to rows of another table ([`Cond::Exists`]), which Postgres does not join
+/// again for a record it waited for. A delete job's term, part of every scope, does not count: it looks up
+/// the work rows by the values the record has after the wait.
 fn reads_related(cond: &Cond) -> bool {
     match cond {
         Cond::And(parts) | Cond::Or(parts) => parts.iter().any(reads_related),
         Cond::Not(c) => reads_related(c),
-        Cond::Exists(_) | Cond::Cascade(_) => true,
-        Cond::True
+        Cond::Exists(_) => true,
+        Cond::Cascade(_)
+        | Cond::True
         | Cond::False
         | Cond::Cmp { .. }
         | Cond::Local { .. }
@@ -3821,7 +3823,7 @@ mod tests {
     }
 
     /// A rule that reads another table is the one a moved record can miss after a wait, so only it is
-    /// read twice; a delete job's term reads the job tables.
+    /// read twice. A delete job's term, part of every scope, is judged on the record as it is after the wait.
     #[test]
     fn only_a_rule_on_another_table_is_read_again_after_a_miss() {
         use zn_sql::query::{CascadeTerm, Col, Cond, Exists, Jobs, TableRef, Without};
@@ -3851,7 +3853,12 @@ mod tests {
             Cond::True,
             Cond::False,
             own.clone(),
-            Cond::And(vec![own.clone(), Cond::Not(Box::new(own.clone()))]),
+            job.clone(),
+            Cond::And(vec![
+                own.clone(),
+                Cond::Not(Box::new(own.clone())),
+                job.clone(),
+            ]),
         ] {
             assert!(!super::reads_related(&flat), "{flat:?}");
         }
@@ -3859,8 +3866,7 @@ mod tests {
             other.clone(),
             Cond::Not(Box::new(other.clone())),
             Cond::Or(vec![own.clone(), other.clone()]),
-            Cond::And(vec![own, Cond::Or(vec![Cond::False, other])]),
-            job,
+            Cond::And(vec![own, Cond::Or(vec![job, other])]),
         ] {
             assert!(super::reads_related(&reads), "{reads:?}");
         }

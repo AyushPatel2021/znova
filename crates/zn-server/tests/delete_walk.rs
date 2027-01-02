@@ -354,12 +354,31 @@ async fn walk_lock_waits(watcher: &zn_sql::admin::Admin) -> Result {
     Err("the walk's lock never waited".into())
 }
 
+/// Waits until a delete's first read of a shelf, which locks it, waits: as [`walk_lock_waits`].
+async fn shelf_lock_waits(watcher: &zn_sql::admin::Admin) -> Result {
+    for _ in 0..100_000 {
+        let waiting = watcher
+            .script(
+                "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() AND pid <> pg_backend_pid() \
+                 AND wait_event_type = 'Lock' AND query LIKE 'SELECT %\"sales_shelf\"%FOR UPDATE%') \
+                 THEN RAISE EXCEPTION 'nothing waits'; END IF; END $$",
+            )
+            .await;
+        if waiting.is_ok() {
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+    }
+    Err("the lock of the shelf never waited".into())
+}
+
 /// Deletes shelf 1 while another transaction, which ran `attach` (shelf 1's tenant is `{a}` in it)
-/// and holds its key lock, commits as soon as the delete's walk lock waits for it; answers what the
-/// delete sent. Order 1 keeps lines 3 and 4 after it (a total of 4 + 1) and order 2's picks of
+/// and holds its key lock, commits as soon as the delete waits for it: at its walk's lock (`walk`), or
+/// before it at the lock of the shelf itself; answers what the delete sent. Order 1 keeps lines 3 and 4 after it (a total of 4 + 1) and order 2's picks of
 /// lines 1 and 2 go, whatever the attached rows were, as long as they hang below shelf 1 and add
 /// to order 1.
-async fn delete_while_attaching(attach: &str) -> Result<Counts> {
+async fn delete_while_attaching(attach: &str, walk: bool) -> Result<Counts> {
     let s = stocked(None).await?;
     let other = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
     other
@@ -371,7 +390,11 @@ async fn delete_while_attaching(attach: &str) -> Result<Counts> {
     let watcher = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
     let (deleted, committed) =
         tokio::join!(measure(s.delete(ACME, MIA, "sales:shelf", 1)), async {
-            walk_lock_waits(&watcher).await?;
+            if walk {
+                walk_lock_waits(&watcher).await?;
+            } else {
+                shelf_lock_waits(&watcher).await?;
+            }
             other.script("COMMIT").await?;
             Ok::<(), Box<dyn std::error::Error>>(())
         });
@@ -398,11 +421,14 @@ fn a_row_attached_while_the_walk_locks_is_noted_and_its_order_recomputed() -> Re
         // A line of order 1 (amount 7) added to lot 1, whose key lock the walk's lock waits on.
         // Nothing hangs below a line, but a link (`picks`) targets lines, so the lock takes and
         // counts them too: it counted the walk before the commit, the walk after it reads one line
-        // more, and the delete walks again, as below. (A true leaf needs one walk: zn-sql's
+        // more, and the delete walks again (#741): the first walk's close, the lock, the declare and
+        // the first page in one round trip more, and its page noted again (the lines' walk back to
+        // their orders and to the orders picking them, one statement and round trip each). (A true leaf needs one walk: zn-sql's
         // `a_tag_a_link_targets_is_locked_and_counted`.)
         let line = delete_while_attaching(
             "INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, \
              amount, lot) VALUES ({a}, 1, 'E', 1, 7, 7, 1)",
+            true,
         )
         .await?;
         assert_eq!(
@@ -410,22 +436,20 @@ fn a_row_attached_while_the_walk_locks_is_noted_and_its_order_recomputed() -> Re
             (once.statements + 6, once.round_trips + 3),
             "a line attached: {line} against {once}"
         );
-        // A new lot on shelf 1 with a line of order 1 in it: the walk's lock waits on shelf 1,
-        // then counts the walk it read before the commit, without that lot; the walk after it
-        // reads one lot more than the lock counted, so the delete walks again (#741): the first
-        // walk's close, the lock, the declare and the first page in one round trip more, and its
-        // page noted again (the lines' walk back to their orders and to the orders picking them,
-        // one statement and round trip each).
+        // A new lot on shelf 1 with a line of order 1 in it: the delete locks the shelf before it
+        // walks (#997), so it waits there, and its one walk, read after the commit, finds the lot
+        // and the line. Nothing more is sent.
         let below = delete_while_attaching(
             "WITH l AS (INSERT INTO sales_lot (tenant_id, name, shelf) VALUES ({a}, 'L4', 1) \
              RETURNING id) INSERT INTO sales_order_line (tenant_id, \"order\", description, \
              quantity, price, amount, lot) SELECT {a}, 1, 'E', 1, 7, 7, id FROM l",
+            false,
         )
         .await?;
         assert_eq!(
             (below.statements, below.round_trips),
-            (once.statements + 6, once.round_trips + 3),
-            "walked again: {below} against {once}"
+            (once.statements, once.round_trips),
+            "a lot attached: {below} against {once}"
         );
         Ok(())
     })?
@@ -525,11 +549,13 @@ fn a_walk_that_changes_on_every_try_answers_409_and_deletes_nothing() -> Result 
         let s = shop_patched(zn_sql::db::LOCK_CAP, &bins).await?;
         let a = s.acme.0;
         s.owner(&format!(
-            "INSERT INTO sales_bin (tenant_id, name) VALUES ({a}, 'P')"
+            "INSERT INTO sales_bin (tenant_id, name) VALUES ({a}, 'P');
+             INSERT INTO sales_bin (tenant_id, name, parent) VALUES ({a}, 'O', 1)"
         ))
         .await?;
-        // Six other sessions, each attaching one bin in its own transaction: `t1` and `t2` below
-        // P, `t3` and `t4` below A (`t1`'s bin), `t5` below C (`t3`'s bin).
+        // Five other sessions, each attaching one bin in its own transaction: `t1` and `t2` below
+        // O, `t3` and `t4` below A (`t1`'s bin), `t5` below C (`t3`'s bin). None below P itself: the
+        // delete locks the bin it names before it walks (#997), so it would wait there instead.
         let mut t = Vec::new();
         for n in 1..=5 {
             let session = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
@@ -547,7 +573,7 @@ fn a_walk_that_changes_on_every_try_answers_409_and_deletes_nothing() -> Result 
                  FROM sales_bin WHERE tenant_id = {a} AND name = '{below}'"
             )
         };
-        t1.script(&attach("A", "P")).await?;
+        t1.script(&attach("A", "O")).await?;
         let watcher = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
         let request = axum::http::Request::builder()
             .method(axum::http::Method::DELETE)
@@ -557,11 +583,11 @@ fn a_walk_that_changes_on_every_try_answers_409_and_deletes_nothing() -> Result 
             .body(axum::body::Body::empty())?;
         // Each walk's lock waits on a key lock below it, and the bin under that lock is committed
         // while it waits, so the lock counts the walk without it and the walk after it reads it:
-        // walk 1 waits on P (`t1`, then `t2`, which joined), so `t3` can take A before walk 2
+        // walk 1 waits on O (`t1`, then `t2`, which joined), so `t3` can take A before walk 2
         // locks it; walk 2 waits on A (`t3`, then `t4`), so `t5` can take C; walk 3 waits on C.
         let (deleted, raced) = tokio::join!(measure(s.send(request)), async {
             walk_lock_blocked_by(&watcher, "zn_attach_1").await?;
-            t2.script(&attach("B", "P")).await?;
+            t2.script(&attach("B", "O")).await?;
             t1.script("COMMIT").await?;
             walk_lock_blocked_by(&watcher, "zn_attach_2").await?;
             t3.script(&attach("C", "A")).await?;
@@ -591,7 +617,7 @@ fn a_walk_that_changes_on_every_try_answers_409_and_deletes_nothing() -> Result 
         // third with the close of the walk before: eleven statements in three round trips (no
         // bin's change makes anything due, so no notes); the rest of the request in four.
         assert_eq!((sent.statements, sent.round_trips), (16, 7), "{sent}");
-        // Rolled back: P and every bin attached below it are there.
+        // Rolled back: P, O and every bin attached below it are there.
         let (status, body) = s.get(ACME, MIA, "sales:bin", 1).await?;
         assert_eq!(status, StatusCode::OK, "the root is kept: {body}");
         let (status, body) = s
@@ -611,7 +637,7 @@ fn a_walk_that_changes_on_every_try_answers_409_and_deletes_nothing() -> Result 
             .filter_map(|r| r["name"].as_str().map(str::to_owned))
             .collect();
         names.sort();
-        assert_eq!(names, ["A", "B", "C", "D", "E", "P"]);
+        assert_eq!(names, ["A", "B", "C", "D", "E", "O", "P"]);
         // Nothing of the delete holds a lock now: a bin attaches below P at once.
         s.owner(&format!(
             "SET lock_timeout = '1s'; INSERT INTO sales_bin (tenant_id, name, parent) VALUES ({a}, 'F', 1)"
@@ -881,15 +907,15 @@ const TO_PRODUCT_2: &str = "UPDATE sales_order_line SET product = 2 WHERE id = 1
     UPDATE sales_product SET sold = sold - 5 WHERE id = 1; \
     UPDATE sales_product SET sold = sold + 5 WHERE id = 2";
 
-/// Runs `write` while another session holds what `moves` changed, and commits that session once the
+/// Runs `write` while another session holds what `change` changed, and commits that session once the
 /// write waits for a row: a count of looks, not a clock.
 async fn while_moving<T>(
     s: &Server,
-    moves: &str,
+    change: &str,
     write: impl std::future::Future<Output = T>,
 ) -> Result<T> {
     let mover = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
-    mover.script(&format!("BEGIN; {moves}")).await?;
+    mover.script(&format!("BEGIN; {change}")).await?;
     let (answer, waited) = tokio::join!(write, async {
         let mut waited = false;
         for _ in 0..2_000 {
@@ -1127,7 +1153,7 @@ fn a_delete_that_deadlocks_with_a_move_answers_409_and_writes_nothing() -> Resul
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .header("x-test-user", MIA)
             .body(axum::body::Body::from(body.to_string()))?;
-        let (answer, moved) = tokio::join!(s.send(request), async {
+        let (answer, waited) = tokio::join!(s.send(request), async {
             let mut waits = false;
             for _ in 0..2_000 {
                 if common::someone_waits_for_a_row(&s).await {
@@ -1142,7 +1168,7 @@ fn a_delete_that_deadlocks_with_a_move_answers_409_and_writes_nothing() -> Resul
                 .await?;
             Ok::<bool, Box<dyn std::error::Error>>(waits)
         });
-        assert!(moved?, "the set waits for line 2");
+        assert!(waited?, "the set waits for line 2");
         let (status, headers, body) = answer?;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["code"], "ZN-H454", "{body}");
