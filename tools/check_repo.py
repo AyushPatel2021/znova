@@ -287,7 +287,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_note_dates(files, cwd, staged, base) + check_schema_copies(files, cwd)
                 + check_status_review(files, cwd, staged, base) + check_dist_versions(files, cwd, staged, base)
                 + check_migration_ids(files, cwd) + check_test_output(files, cwd)
-                + check_overriding(files, cwd))
+                + check_overriding(files, cwd) + check_branch_check(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -615,6 +615,7 @@ def self_test() -> None:
     migration_ids_self_test()
     test_output_self_test()
     overriding_self_test()
+    branch_check_self_test()
     print("check_repo self-test passed")
 
 
@@ -653,12 +654,8 @@ def check_bench_measure(files: list[str], cwd: Path) -> list[str]:
     if measure_path not in files:
         return []
     ci, measure = read(ci_path, cwd) or "", read(measure_path, cwd) or ""
-
-    def job(text: str, name: str) -> str:
-        found = re.search(rf"^  {name}:\n((?:(?:    .*|  #.*)?\n)*)", text + "\n", re.M)
-        return found[1] if found else ""
-
-    ours, theirs = bench_parts(job(measure, "measure"), measure), bench_parts(job(ci, "perf"), ci)
+    ours = bench_parts(workflow_job(measure, "measure"), measure)
+    theirs = bench_parts(workflow_job(ci, "perf"), ci)
     return [f"{measure_path}: the {part} differs from the perf job's in {ci_path} (or is missing); "
             "the two are kept the same, so the measured numbers are the ones the gate compares"
             for part in ours if not ours[part] or ours[part] != theirs[part]]
@@ -6562,6 +6559,192 @@ def overriding_self_test() -> None:
         INDEX_TEXT.pop(root, None)
         got = check_overriding(git("ls-files", cwd=root).splitlines(), root)
         assert got == [], got
+
+
+# ── Branch checks | #1090 ──
+
+def workflow_job(workflow: str, name: str) -> str:
+    """The text of one job of a workflow, without its `name:` key line; empty when there is none."""
+    found = re.search(rf"^  {name}:\n((?:(?:    .*|  #.*)?\n)*)", workflow + "\n", re.M)
+    return found[1] if found else ""
+
+
+def workflow_steps(job: str) -> list[list[str]]:
+    """A job's steps as their lines, without comments, blank lines and `timeout-minutes` (a limit changes nothing
+    a step does)."""
+    steps: list[list[str]] = []
+    for line in job.partition("    steps:\n")[2].splitlines():
+        if not line.strip() or line.lstrip().startswith("#") or re.match(r"\s+timeout-minutes:", line):
+            continue
+        if line.startswith("      - "):
+            steps.append([])
+        if steps:
+            steps[-1].append(line.rstrip())
+    return steps
+
+
+# tools/branch_check.py's workflow answers for the rust job only when it builds as that job does, and it must never
+# pass for it: a required check of main is matched by its job's name alone, and a run started by hand on a pull
+# request's commit reports there too. So: the same steps up to the fetch (`cargo fmt` aside, which pre-commit runs),
+# the same build settings, no trigger but `workflow_dispatch`, no job name ci.yml has, nothing saved to a cache. And
+# ci.yml's `repo` job refuses a pull request from a `try/` branch, which the push hook let through without clippy.
+BRANCH_FETCH = ["      - run: cargo fetch --locked"]
+BRANCH_REFUSAL = ["      - if: github.event_name == 'pull_request'", "        env:", "          HEAD_REF: ${{ github.head_ref }}",
+                  "        run: python3 tools/branch_check.py --pull-request"]
+
+
+def check_branch_check(files: list[str], cwd: Path) -> list[str]:
+    path, ci_path = ".github/workflows/branch-check.yml", ".github/workflows/ci.yml"
+    if path not in files:
+        return []
+    ci, ours = read(ci_path, cwd) or "", read(path, cwd) or ""
+    errors = []
+    job, rust = workflow_job(ours, "check"), workflow_job(ci, "rust")
+
+    def setup(text: str) -> list[list[str]]:
+        steps = workflow_steps(text)
+        return steps[:steps.index(BRANCH_FETCH) + 1] if BRANCH_FETCH in steps else []
+
+    theirs = [s for s in setup(rust) if s != ["      - run: cargo fmt --all --check"]]
+    mine = setup(job)
+    if not mine or mine != theirs:
+        at = next((i for i, (a, b) in enumerate(zip(mine, theirs)) if a != b), min(len(mine), len(theirs)))
+        named = (mine[at:at + 1] or theirs[at:at + 1] or [["the whole job"]])[0][0].strip()
+        errors.append(f"{path}: the steps up to `cargo fetch` differ from the rust job's in {ci_path} (first at: {named}); "
+                      "the two are kept the same, so a branch check builds and tests as CI does")
+    if bench_parts(job, ours)["build settings"] != bench_parts(rust, ci)["build settings"]:
+        errors.append(f"{path}: the runner or the build settings differ from the rust job's in {ci_path}")
+    on = re.search(r"^on:[^\n]*\n((?:(?:[ #].*)?\n)*)", ours + "\n", re.M)
+    if not on or re.findall(r"^  ([\w-]+):", on[1], re.M) != ["workflow_dispatch"]:
+        errors.append(f"{path}: starts by `workflow_dispatch` alone; a pull request and main are ci.yml's")
+
+    def names(workflow: str) -> set[str]:
+        """What GitHub calls the jobs' checks: each job's `name:`, or its key."""
+        jobs = workflow.partition("\njobs:\n")[2]
+        found = {}
+        for key in re.findall(r"^  ([\w-]+):\s*(?:#.*)?$", jobs, re.M):
+            named = re.search(r"^    name:\s*(.+?)\s*$", workflow_job(workflow, key), re.M)
+            found[key] = named[1].strip("\"'") if named else key
+        return set(found.values())
+
+    both = names(ours) & names(ci)
+    if both or not names(ours):
+        errors.append(f"{path}: the job name {', '.join(sorted(both)) or '(none)'} is one of {ci_path}'s: a run by hand "
+                      "would count as that check on a pull request of the same commit")
+    for step in workflow_steps("    steps:\n" + "\n".join(line for line in ours.splitlines() if line.startswith("      "))):
+        if any(re.search(r"uses:\s*actions/cache(?:/save)?@", line) for line in step):
+            errors.append(f"{path}: a branch check saves no cache; use actions/cache/restore")
+    if BRANCH_REFUSAL not in workflow_steps(workflow_job(ci, "repo")):
+        errors.append(f"{ci_path}: the repo job does not refuse a pull request from a try/ branch "
+                      "(`python3 tools/branch_check.py --pull-request` with HEAD_REF, as its own step)")
+    return errors
+
+
+def branch_check_self_test() -> None:
+    setup = ("    steps:\n      - uses: actions/checkout@x\n        timeout-minutes: 3\n      # a comment\n"
+             "      - name: Postgres\n        env:\n          PG_IMAGE: p\n        run: |\n          start\n\n          wait\n"
+             "      - uses: actions/cache/restore@x\n        with:\n          key: k\n")
+    top = 'permissions: {}\nenv:\n  CARGO_INCREMENTAL: "0"\n\njobs:\n'
+    ci = ("on:\n  push:\n" + top + "  repo:\n    name: guard\n    steps:\n" + "\n".join(BRANCH_REFUSAL) + "\n"
+          "      - run: tools/guard.sh\n\n  rust:\n    name: fmt, clippy, test\n    runs-on: ubuntu-24.04\n" + setup +
+          "      - run: cargo fmt --all --check\n      - run: cargo fetch --locked\n      - run: cargo test\n"
+          "      - uses: actions/cache/save@x\n\n  deny:\n    runs-on: ubuntu-24.04\n")
+    good = ("on:\n  workflow_dispatch:\n    inputs:\n      crates:\n        type: string\n" + top +
+            "  check:\n    name: branch check (not a gate)\n    runs-on: ubuntu-24.04\n    timeout-minutes: 65\n" +
+            setup.replace("      # a comment\n", "").replace("        env:", "        timeout-minutes: 20\n        env:") +
+            "      - run: cargo fetch --locked\n        timeout-minutes: 5\n      - name: run\n        run: x\n")
+    path = ".github/workflows/branch-check.yml"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / ".github/workflows").mkdir(parents=True)
+
+        def found(ours: str, theirs: str = ci) -> list[str]:
+            (root / ".github/workflows/ci.yml").write_text(theirs)
+            (root / path).write_text(ours)
+            git("add", ".github", cwd=root)
+            return check_branch_check(git("ls-files", cwd=root).splitlines(), root)
+
+        assert found(good) == [], found(good)
+        drift, settings, trigger = "the steps up to", "the build settings differ", "`workflow_dispatch` alone"
+        name, cache, refusal = "the job name", "saves no cache", "does not refuse"
+        for old, new, said in (
+                ("PG_IMAGE: p", "PG_IMAGE: q", drift), ("          wait\n", "", drift), ("key: k", "key: j", drift),
+                ("      - uses: actions/checkout@x\n", "      - uses: actions/checkout@y\n", drift),
+                ("cargo fetch --locked", "cargo fetch", drift), ("  check:\n", "  other:\n", drift),
+                ("      - run: cargo fetch", "      - run: extra\n      - run: cargo fetch", drift),
+                ('CARGO_INCREMENTAL: "0"', 'CARGO_INCREMENTAL: "1"', settings),
+                ('CARGO_INCREMENTAL: "0"', 'CARGO_INCREMENTAL: "0"\n  RUSTFLAGS: x', settings),
+                ("runs-on: ubuntu-24.04", "runs-on: ubuntu-26.04", settings),
+                ("  workflow_dispatch:\n", "  workflow_dispatch:\n  pull_request:\n", trigger),
+                ("  workflow_dispatch:\n", "  push:\n", trigger),
+                ("branch check (not a gate)", "fmt, clippy, test", name), ("branch check (not a gate)", "\"guard\"", name),
+                ("    name: branch check (not a gate)\n", "    name: deny\n", name),
+                ("        run: x\n", "        run: x\n      - uses: actions/cache/save@x\n", cache),
+                ("        run: x\n", "        run: x\n      - uses: actions/cache@x\n", cache)):
+            assert good.count(old) == 1, old
+            errors = found(good.replace(old, new))
+            assert any(said in e for e in errors) and (said == drift or len(errors) == 1), (old, new, errors)
+        # The rust job moving on its own, and the refusal gone, weakened or behind another condition.
+        assert len(found(good, ci.replace("          start", "          start it"))) == 1
+        for old, new in ((BRANCH_REFUSAL[-1], "        run: true"), (BRANCH_REFUSAL[0], "      - if: false"),
+                         (BRANCH_REFUSAL[-1], BRANCH_REFUSAL[-1] + "\n        continue-on-error: true"),
+                         ("github.head_ref", "github.base_ref")):
+            errors = found(good, ci.replace(old, new, 1))
+            assert len(errors) == 1 and refusal in errors[0], (old, errors)
+    push_hook_self_test()
+
+
+def push_hook_self_test() -> None:
+    """`.githooks/pre-push` as it is, in a made-up repository with stand-ins for cargo, flock and the two tools: clippy
+    is skipped only when every pushed ref goes to refs/heads/try/, and the repository checks run each time."""
+    hook = Path(__file__).resolve().parent.parent / ".githooks/pre-push"
+    clean = {k: v for k, v in os.environ.items() if k not in GIT_REPO_VARS}
+    with tempfile.TemporaryDirectory() as tmp:
+        root, fakes, said = Path(tmp) / "work", Path(tmp) / "bin", Path(tmp) / "said"
+        (root / "tools").mkdir(parents=True)
+        fakes.mkdir()
+        (root / "tools/check_repo.py").write_text(f"open({str(said)!r}, 'a').write('checks ')\n")
+        (root / "tools/push_crates.py").write_text("print('zn-a')\n")
+        # flock's own options go first: `-w SECONDS -E 75 LOCK`. The real lock is never touched.
+        for name, text in (("cargo", f"printf 'clippy ' >> '{said}'"), ("flock", 'shift 5; exec "$@"')):
+            (fakes / name).write_text(f"#!/bin/sh\n{text}\n")
+            (fakes / name).chmod(0o755)
+
+        def sh(*args: str) -> str:
+            return subprocess.run(["git", "-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                   *args], cwd=root, check=True, capture_output=True, text=True, env=clean).stdout.strip()
+
+        sh("init", "-q")
+        sh("add", ".")
+        sh("commit", "-q", "-m", "base")
+        sh("update-ref", "refs/remotes/origin/main", "HEAD")
+        (root / "a.rs").write_text("fn x() {}\n")
+        sh("add", ".")
+        sh("commit", "-q", "-m", "c")
+        head, zero = sh("rev-parse", "HEAD"), "0" * 40
+
+        def push(*refs: str, sha: str = head) -> str:
+            said.unlink(missing_ok=True)
+            lines = "".join(f"refs/heads/x {sha if not r.startswith(':') else zero} {r.lstrip(':')} {zero}\n" for r in refs)
+            done = subprocess.run(["bash", str(hook), "origin", "url"], cwd=root, input=lines, capture_output=True,
+                                  text=True, check=False, env={**clean, "PATH": f"{fakes}:{clean['PATH']}"})
+            assert done.returncode == 0, done
+            return said.read_text() if said.exists() else ""
+
+        assert push("refs/heads/try/x") == "checks ", "a try/ push runs the repository checks and no clippy"
+        assert push("refs/heads/try/a/b", "refs/heads/try/c") == "checks "
+        for refs in (("refs/heads/fix/x",), ("refs/heads/main",), ("refs/heads/trying/x",), ("refs/heads/try",),
+                     ("refs/heads/try/",), ("refs/tags/try/x",), ("refs/heads/fix/try/x",),
+                     ("refs/heads/try/x", "refs/heads/fix/x"), ("refs/heads/fix/x", "refs/heads/try/x"),
+                     ("refs/heads/try/x", ":refs/heads/fix/x"), (":refs/heads/fix/x", "refs/heads/try/x")):
+            assert push(*refs) == "checks clippy ", refs
+        # The checks failing stop a try/ push too.
+        (root / "tools/check_repo.py").write_text("raise SystemExit(1)\n")
+        stopped = subprocess.run(["bash", str(hook), "origin", "url"], cwd=root, capture_output=True, text=True,
+                                 input=f"refs/heads/x {head} refs/heads/try/x {zero}\n", check=False,
+                                 env={**clean, "PATH": f"{fakes}:{clean['PATH']}"})
+        assert stopped.returncode == 1 and "check_repo.py" in stopped.stderr, stopped
 
 
 if __name__ == "__main__":
