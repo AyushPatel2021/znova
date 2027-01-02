@@ -376,7 +376,7 @@ async fn edges_match_every_model(s: &Server, schema: &str) -> Result<usize> {
     let tx = s.db.db().begin(s.acme).await?;
     let mut checked = 0;
     for model in registry.models() {
-        let relied = relied(registry, s.state.plan(), model.handle()).ok_or("relied")?;
+        let relied = relied(registry, s.state.plan(), &[], model.handle()).ok_or("relied")?;
         assert!(
             tx.cascade_edges_match(&relied.reach(schema)).await?,
             "{}: {:?}",
@@ -1292,7 +1292,7 @@ fn refused_cleanup_crash_resume() -> Result {
 /// Whether the gate of a job of `model` passes against what Postgres holds now.
 async fn gate_passes(s: &Server, model: &str) -> Result<bool> {
     let handle = s.state.registry().model(model).ok_or("model")?.handle();
-    let relied = relied(s.state.registry(), s.state.plan(), handle).ok_or("relied")?;
+    let relied = relied(s.state.registry(), s.state.plan(), &[], handle).ok_or("relied")?;
     let tx = s.db.db().begin(s.acme).await?;
     let ok = tx.cascade_edges_match(&relied.reach("public")).await?;
     tx.rollback().await?;
@@ -1502,7 +1502,7 @@ fn a_model_without_edges_reaches_checking() -> Result {
             .model("demo:note")
             .ok_or("demo:note")?
             .handle();
-        let relied = relied(s.state.registry(), s.state.plan(), handle).ok_or("relied")?;
+        let relied = relied(s.state.registry(), s.state.plan(), &[], handle).ok_or("relied")?;
         assert!(relied.edges().is_empty(), "demo:note has no walk edges");
         let id = start_of(&s, "demo:note", &[note], 7).await?;
         let checking = drive(&s, &worker, id, in_state(JobState::Checking))

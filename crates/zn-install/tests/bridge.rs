@@ -437,6 +437,36 @@ async fn taking_a_bridge_off_the_module_path_asks_only_when_it_holds_something()
     Ok(())
 }
 
+#[tokio::test]
+async fn a_field_made_required_while_its_bridge_waits_is_refused_on_the_return() -> Result {
+    let (t, executor) = database().await?;
+    let optional = [contacts("1.0.0", TAG), sales(), joined("1.0.0", TAG, false)];
+    move_to(&executor, &optional).await?;
+    assert!(plain_tag(&t, "one").await?);
+    // Its manifest may say anything while it waits.
+    let strict = joined("1.1.0", TAG, true);
+    let held = move_to(&executor, &[contacts("1.0.0", TAG), strict.clone()]).await?;
+    assert_eq!(held.ran, 0, "{:?}", held.plan.steps);
+    assert_eq!(loose(&t).await?, [] as [String; 0]);
+    let back = run(&executor, &[contacts("1.0.0", TAG), sales(), strict]).await?;
+    let said = back.err().ok_or("it was accepted")?.to_string();
+    for part in [
+        "ZN-M020",
+        "joined becomes active with sales",
+        "contacts:tag.code",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    // Nothing of it was done, and the optional one returns.
+    move_to(
+        &executor,
+        &[optional[0].clone(), sales(), joined("1.2.0", TAG, false)],
+    )
+    .await?;
+    assert!(plain_tag(&t, "two").await?);
+    Ok(())
+}
+
 // ── logic over a required field without a value | docs/decisions.md 5 ──
 
 /// A part's tag is its box's label, or that twice: a function that takes the label for given.
