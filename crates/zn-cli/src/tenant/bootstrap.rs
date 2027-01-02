@@ -127,14 +127,7 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
         .await?
         .ok_or_else(|| CliError::Bootstrap(format!("the new user {user} has no login")))?;
     let by = set_by(&operator, &shape.user_model)?;
-    let token = sign_in(
-        &state,
-        tenant,
-        (user, &request.admin),
-        &by,
-        config.audit.body,
-    )
-    .await?;
+    let token = sign_in(&state, tenant, (user, &login), &by, config.audit.body).await?;
     Ok(Created {
         tenant,
         company,
@@ -660,6 +653,7 @@ async fn admin_user(
     // read of users must not hide the one who signs in.
     if let Some(user) = auth.user_of_login(tenant, &request.admin).await?
         && let Some(login) = principals(state)?.stored_login(tenant, user).await?
+        && zn_auth::normalize_login(&login).is_ok_and(|form| form == request.admin)
     {
         return Ok(Some((user, login)));
     }

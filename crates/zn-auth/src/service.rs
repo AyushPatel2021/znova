@@ -874,7 +874,7 @@ impl<S: PrincipalSource> Auth<S> {
             hash,
             now,
             setter: how.setter,
-            record: as_read,
+            record: as_read.filter(|_| false),
             created,
             replaced,
         };
