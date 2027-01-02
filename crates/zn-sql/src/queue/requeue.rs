@@ -3,11 +3,10 @@
 //! closing one, sent with the `COMMIT`, makes exactly the ids the caller took `ready` again in place
 //! ([`requeue_item`], guarded) beside the page's audit record.
 
-use serde_json::Value as Json;
-
 use super::{bound, cell_int, cell_text, decode, int, statement};
 use crate::db::{Answer, Fixed};
 use crate::error::DbError;
+use crate::param::id_array_text;
 use crate::query::{TenantId, Value};
 
 /// The page after `$3` of the tenant's dead jobs of kind `$2` buried at most `$4` seconds ago, in id
@@ -29,15 +28,19 @@ pub const PICK_BY_ID: &str = "SELECT \"id\", \"kind\", \"run_as_user\", \"run_as
      FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND \"state\" = 'dead' AND \"id\" = $2::int8 \
      AND \"finished_at\" >= now() - make_interval(secs => $3::float8) FOR UPDATE";
 
-/// Makes every job of `$2` (a JSON array of ids) `ready` again in place: attempts restart, it runs
+/// Makes every job of `$2` (an array of ids) `ready` again in place: attempts restart, it runs
 /// now and is no longer finished; its id, payload, principal and idempotency key stay, and so does
 /// `last_error` until its next end. Raises `ZNV01` through `zn_guard` unless it changed exactly `$3`
-/// rows, so the `COMMIT` behind it answers `ROLLBACK` and no record outlives its action. The ids reach
-/// the scan as an array (`= ANY`), a primary key probe each. Public so the plan gate
+/// rows, so the `COMMIT` behind it answers `ROLLBACK` and no record outlives its action. Its rows are
+/// the ones its pick locked in the same transaction, so it waits for nothing. Public so the plan gate
 /// (`tests/queue_plans.rs`) explains exactly this text.
+///
+/// The ids are an array parameter, and a writer's statement is planned per call (#1028), so Postgres
+/// sees a constant list and tests it by hash whichever index it picks. An array built by a sub-select
+/// is never hashed: with statistics that do not know the tenant, it was compared with every dead job.
 pub const REQUEUE: &str = "WITH u AS (UPDATE \"zn_job\" SET \"state\" = 'ready', \"attempts\" = 0, \
      \"run_at\" = now(), \"finished_at\" = NULL WHERE \"tenant_id\" = $1::int8 \
-     AND \"id\" = ANY (ARRAY(SELECT jsonb_array_elements_text($2::jsonb)::int8)) \
+     AND \"id\" = ANY ($2::int8[]) \
      AND \"state\" = 'dead' RETURNING 1) \
      SELECT zn_guard(CASE WHEN count(*) = $3::int8 THEN '{}'::int8[] ELSE ARRAY[count(*)] END, \
      'ZNV01', 0, 0) FROM u";
@@ -140,7 +143,7 @@ pub fn requeue_item(tenant: TenantId, ids: &[i64]) -> Option<Fixed> {
             REQUEUE.to_owned(),
             bound(vec![
                 int(tenant.0),
-                Value::Json(Json::from(ids.to_vec())),
+                Value::Text(id_array_text(ids)),
                 int(count),
             ]),
         ),
@@ -261,7 +264,7 @@ mod tests {
         };
         assert_eq!(
             item.statement.params,
-            bound(vec![int(7), Value::Json(Json::from(vec![5, 6, 9])), int(3)])
+            bound(vec![int(7), Value::Text("{5,6,9}".into()), int(3)])
         );
         assert!(item.rows && item.audit.is_none());
         for part in [
@@ -271,7 +274,7 @@ mod tests {
             "count(*) = $3::int8",
             "zn_guard(",
             "'ZNV01'",
-            "= ANY (ARRAY(SELECT",
+            "\"id\" = ANY ($2::int8[])",
         ] {
             assert!(item.statement.sql.contains(part), "{part}");
         }

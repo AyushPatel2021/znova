@@ -3124,6 +3124,38 @@ mod tests {
         );
     }
 
+    /// Logic is given these keys and no other, for a user and for a role: a new one is a decision (2.2
+    /// "Params"), since everything here reaches module code. Shipped data has its own params, pinned by
+    /// zn-install's `shipped_data_logic_is_given_exactly_the_fixed_params`.
+    #[test]
+    fn params_hold_exactly_their_fixed_keys() {
+        use zn_engine::registry::Registry;
+        use zn_sql::query::TenantId;
+
+        let now = std::time::UNIX_EPOCH;
+        let registry = Registry::default();
+        let role = crate::caller::Caller::role(&registry, TenantId(9), "demo:none", now);
+        let principal = zn_auth::Principal {
+            tenant: TenantId(9),
+            user: 4,
+            roles: vec!["demo:none".to_owned()],
+            company: 3,
+            companies: vec![3],
+            tz: zn_auth::UTC.to_owned(),
+        };
+        let user = crate::caller::Caller::new(&registry, principal, now, Some(0))
+            .unwrap_or_else(|| panic!("company 3 is the user's"));
+        for caller in [&role, &user] {
+            let params = super::params(caller, now);
+            let keys: Vec<&str> = params
+                .as_object()
+                .into_iter()
+                .flat_map(|map| map.keys().map(String::as_str))
+                .collect();
+            assert_eq!(keys, ["companies", "company", "now", "today", "tz", "user"]);
+        }
+    }
+
     /// The registry of the demo fixture with `fields` added to model `model`.
     fn demo_with(model: &str, fields: &serde_json::Value) -> zn_engine::registry::Registry {
         let text = include_str!("../../tests/fixtures/demo.json");

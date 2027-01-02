@@ -93,6 +93,8 @@
 //!   order's `costs`), `lineLoop` (both in one function: a loop with `costs`), and `lineVia`
 //!   (`via`, the order's currency) with `lineViaIn` (`cost_in`, the line's `paid_in` or else
 //!   `via`), for the same tests.
+//! - `showParams`, which throws the params it is given as JSON text, for the action `tests/actions.rs`
+//!   adds (#925).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -455,6 +457,9 @@ export function writeOrders(batch, params) {
     extra.name = "Changed since";
   }, true, "sales:order", __writeS[0], __writeS[1], batch, params, __writeS[2]);
 }
+export function showParams(batch, params) {
+  throw new Error(JSON.stringify(params));
+}
 "#;
 
 fn example(module: &str) -> Result<Json> {
@@ -541,6 +546,7 @@ fn manifests_patched(patch: Patch<'_>) -> Result<(Vec<Manifest>, String)> {
         json!("openSet"),
         json!("openPage"),
         json!("writeOrders"),
+        json!("showParams"),
     ]);
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     test_access(&mut sales)?;

@@ -60,6 +60,7 @@ const FAILURES: &[&str] = &[
     "release_at_shutdown",
     "record",
     "visit_failed",
+    "unpark",
 ];
 
 /// Why a firing was put off ([`Metrics::deferred`]).
@@ -159,7 +160,8 @@ const FAILED: Family = Family {
     help: "Failures the worker logs and goes on past, by kind: a visit step past the visit bound \
            (ZN-J709), a due listing that failed or timed out (ZN-J718), a schedule tick that failed, \
            jobs cut at shutdown not given back (ZN-J710), an effect job's outcomes not recorded \
-           (ZN-J714).",
+           (ZN-J714), a visit whose lease or commit failed, and a listing or a page that should have \
+           made a reactivated tenant's parked jobs ready.",
 };
 const OWED: Family = Family {
     name: "zn_jobs_owed_ticks",
@@ -342,6 +344,8 @@ pub(crate) enum Failure {
     Record,
     /// A visit's lease or its commit failed (a database error, "job visit failed"; #772).
     VisitFailed,
+    /// An unpark round's full pass failed, or one of its pages (each counted once; #825).
+    Unpark,
 }
 
 impl Metrics {
@@ -708,6 +712,7 @@ mod tests {
             Failure::ReleaseAtShutdown,
             Failure::Record,
             Failure::VisitFailed,
+            Failure::Unpark,
         ] {
             m.failed(f);
         }
@@ -744,6 +749,7 @@ mod tests {
             "zn_jobs_failures_total{failure=\"release_at_shutdown\"} 1\n",
             "zn_jobs_failures_total{failure=\"record\"} 1\n",
             "zn_jobs_failures_total{failure=\"visit_failed\"} 1\n",
+            "zn_jobs_failures_total{failure=\"unpark\"} 1\n",
             "zn_jobs_owed_ticks 3\n",
             "zn_jobs_parked_total 5\n",
             "zn_jobs_unparked_total 4\n",
