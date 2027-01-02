@@ -1102,18 +1102,19 @@ async fn dated_before(s: &Server, day: &str, orders: usize) -> Result<Vec<i64>> 
 
 /// A date the order already had is not the confirm's: a caller check that refuses it for this caller
 /// judges it neither at the confirm, alone or in a run, nor when `confirmed` is sent again. In a run
-/// with an order whose date is filled, only that one is judged.
+/// with an order whose date is filled, only that one is judged. The draw still judges its year, so
+/// the date is one of the 100 years the format's two digits number.
 #[test]
 fn a_caller_check_leaves_a_date_the_confirm_did_not_fill() -> Result {
     zn_sql::block_on(async {
         let s = shop_patched(10_000, &|sales: &mut Json| {
-            quoted_before(sales, "2999-01-01")
+            quoted_before(sales, "2070-01-01")
         })
         .await?;
-        let ids = dated_before(&s, "2999-12-03", 5).await?;
+        let ids = dated_before(&s, "2070-12-03", 5).await?;
         let state = json!({ "state": "confirmed" });
         // Named, the date is judged.
-        let refused = patch(&s, ids[0], json!({ "quoted_on": "2999-12-04" })).await?;
+        let refused = patch(&s, ids[0], json!({ "quoted_on": "2070-12-04" })).await?;
         assert_eq!(err(&refused).1, "ZN-H950", "{refused:?}");
         for _ in 0..2 {
             let (status, body) = patch(&s, ids[0], state.clone()).await?;

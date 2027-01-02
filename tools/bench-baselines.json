@@ -90,8 +90,8 @@
     "iterations": 10000
   },
   "zn-sql/sequence_draw": {
-    "blocks": 86.0,
-    "ir": 47959.5,
+    "blocks": 93.0,
+    "ir": 53059.1,
     "iterations": 10000
   },
   "zn-sql/sequence_draw_page": {

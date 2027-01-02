@@ -190,60 +190,8 @@ fn a_failed_draw_answers_by_its_cause() {
         "{:?}",
         missed.fix
     );
-    // The two-digit year and a given number's own date (#1011): a text and a fix each.
-    for (rule, message, fix) in [
-        (
-            zn_sql::sequence::YEAR_OUTSIDE,
-            "more than 50 years back or 49 ahead",
-            "check the year",
-        ),
-        (
-            zn_sql::sequence::KEPT_PARTS,
-            "shows no real date",
-            "correct the number",
-        ),
-    ] {
-        let answer = draw_error(&DbError::Series {
-            rule,
-            ids: vec![15],
-        });
-        assert_eq!(
-            (answer.status, answer.code),
-            (StatusCode::CONFLICT, code::SEQUENCE_SERIES)
-        );
-        assert_eq!(
-            answer.extra.as_deref(),
-            Some(&("id", serde_json::json!(15)))
-        );
-        assert!(answer.message.contains(message), "{}", answer.message);
-        assert!(
-            answer.fix.as_deref().is_some_and(|f| f.contains(fix)),
-            "{:?}",
-            answer.fix
-        );
-    }
     let max = draw_error(&DbError::CounterMax);
     assert_eq!((max.status, max.code), (StatusCode::CONFLICT, "ZN-S351"));
-    // A drawn number another record holds: the unique rule's code, whatever the index is called.
-    let failed = |state: &str| DbError::Query {
-        sqlstate: Some(state.to_owned()),
-        constraint: Some("sales_order__number__uq".to_owned()),
-        message: "refused".to_owned(),
-    };
-    let taken = draw_error(&failed("23505"));
-    assert_eq!(
-        (taken.status, taken.code),
-        (StatusCode::CONFLICT, code::UNIQUE)
-    );
-    assert!(
-        taken
-            .fix
-            .as_deref()
-            .is_some_and(|f| f.contains("next free number")),
-        "{:?}",
-        taken.fix
-    );
-    assert_ne!(draw_error(&failed("23514")).code, code::UNIQUE);
     let other = draw_error(&DbError::Connect("down".into()));
     assert_eq!(other.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
@@ -305,4 +253,66 @@ fn every_refusal_answer_is_counted_under_its_reason() {
     }));
     let s = meter.snapshot();
     assert_eq!((s.immutable, s.series, s.explicit), (1, 2, 0));
+}
+
+// ── The two-digit year | #1011 ──
+
+/// The two-digit year and a given number's own date: a text and a fix each.
+#[test]
+fn a_year_outside_and_a_number_of_no_real_date_say_what_to_correct() {
+    for (rule, message, fix) in [
+        (
+            zn_sql::sequence::YEAR_OUTSIDE,
+            "more than 50 years back or 49 ahead",
+            "check the year",
+        ),
+        (
+            zn_sql::sequence::KEPT_PARTS,
+            "shows no real date",
+            "correct the number",
+        ),
+    ] {
+        let answer = draw_error(&DbError::Series {
+            rule,
+            ids: vec![15],
+        });
+        assert_eq!(
+            (answer.status, answer.code),
+            (StatusCode::CONFLICT, code::SEQUENCE_SERIES)
+        );
+        assert_eq!(
+            answer.extra.as_deref(),
+            Some(&("id", serde_json::json!(15)))
+        );
+        assert!(answer.message.contains(message), "{}", answer.message);
+        assert!(
+            answer.fix.as_deref().is_some_and(|f| f.contains(fix)),
+            "{:?}",
+            answer.fix
+        );
+    }
+}
+
+/// A drawn number another record holds: the unique rule's code, whatever the index is called.
+#[test]
+fn a_taken_number_answers_the_unique_code() {
+    let failed = |state: &str| DbError::Query {
+        sqlstate: Some(state.to_owned()),
+        constraint: Some("sales_order__number__uq".to_owned()),
+        message: "refused".to_owned(),
+    };
+    let taken = draw_error(&failed("23505"));
+    assert_eq!(
+        (taken.status, taken.code),
+        (StatusCode::CONFLICT, code::UNIQUE)
+    );
+    assert!(
+        taken
+            .fix
+            .as_deref()
+            .is_some_and(|f| f.contains("next free number")),
+        "{:?}",
+        taken.fix
+    );
+    assert_ne!(draw_error(&failed("23514")).code, code::UNIQUE);
 }
