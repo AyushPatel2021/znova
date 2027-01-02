@@ -50,6 +50,13 @@ pub struct PlanInput<'a> {
     pub numbered_held: bool,
     /// How the plan makes id columns ([`Ids`], docs/decisions.md 5 "Ids generated always").
     pub ids: Ids,
+    /// Keeps every installed path index no declared path needs instead of dropping it in the
+    /// contract phase: a downgrade by an older binary on a newer database, whose planner may not
+    /// know the rule that made the index (docs/decisions.md 5 "An older binary on a newer
+    /// database"). The installed state goes on listing them, so the newer binary finds them held.
+    /// One whose field lost its bound is still dropped first in expand: a long value would make an
+    /// insert fail.
+    pub keep_path_indexes: bool,
 }
 
 /// How a plan makes the id columns of model tables (docs/decisions.md 5 "Ids generated always",
