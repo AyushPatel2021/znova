@@ -370,7 +370,7 @@ pub struct Config {
     /// `ZN_JOBS_RELIST_MAX` (10, 0 to 1,000; 0: none): extra due listings per poll after a full
     /// page of skipped tenants, up to one wrap of the walk (docs/decisions.md 2.3 "Leases", #733).
     pub jobs_relist_max: u32,
-    /// `ZN_JOBS_UNPARK_PAGES` (100, 1 to 10,000, else `ZN-J747`): the unpark statements one round
+    /// `ZN_JOBS_UNPARK_PAGES` (100, 1 to 10,000, else `ZN-J747`): the unpark pages one round
     /// sends for tenants no longer suspended; `ZN_JOBS_UNPARK_PASS_S` (60, 1 to 86,400, else
     /// `ZN-J748`): the time between two full passes over the tenants holding parked jobs
     /// (docs/decisions.md 2.3 "Parked jobs of a suspended tenant", #753).
