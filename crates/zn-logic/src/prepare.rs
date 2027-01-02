@@ -1,19 +1,24 @@
 //! A create's logic before the insert (docs/decisions.md 2.2): function defaults, then stored
 //! computes, over every row created together. A function default gives a row its value only where
 //! the row omitted the field (an explicit null stays null); computes run in dependency order on the
-//! values the rows will be inserted with, a `ref` path read through the row it names.
+//! values the rows will be inserted with, a `ref` path read through the row it names, which the create
+//! holds from that read on ([`Loader::new_rows`]) or, when its settle will write that row, from before
+//! the first read ([`hold_named`]).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::{Value as Json, json};
-use zn_engine::registry::{Model, Registry};
+use zn_engine::compile::ROOT_ALIAS;
+use zn_engine::registry::{Model, ModelRef, Registry};
 use zn_runtime::{Batch, Call, Expect, Output};
 use zn_sql::Tx;
+use zn_sql::query::{Col, Cond, Dir, OrderBy, RowLock, Select, TableRef, Value};
 
-use crate::effects::{returned, specs};
+use crate::effects::{ident, returned, specs};
 use crate::error::LogicFault;
 use crate::load::{Loader, NewRow, Tree, Trusted};
-use crate::plan::{Group, Plan};
+use crate::plan::{Group, Plan, names_rows};
 use crate::runtime::Runtime;
 
 /// What a create's logic needs besides the rows.
@@ -72,6 +77,7 @@ pub async fn prepare(c: &Create<'_>, model: &Model, rows: &mut [NewRow]) -> Resu
             }
         }
     }
+    hold_named(c, model, rows).await?;
     for group in c.plan.computes(model.handle()) {
         let tree = Tree::of(group.depends.iter().map(String::as_str));
         let loader = Loader {
@@ -90,4 +96,82 @@ pub async fn prepare(c: &Create<'_>, model: &Model, rows: &mut [NewRow]) -> Resu
         }
     }
     Ok(())
+}
+
+// ── Records a create names and its settle writes | docs/decisions.md 2.2 "Values read through references", #998 ──
+
+/// Locks the records `rows` of `model` name, when the settle after the create may take one of them alone
+/// ([`Plan::taken_alone`]); nothing is sent otherwise. Two creates that held such a record by key only
+/// would each wait for the other there, so they queue here instead.
+///
+/// One round trip, a statement per model named: first every other record, `FOR KEY SHARE` as the
+/// insert's key check takes it, then those taken alone, `FOR UPDATE`, each by model and then id. The
+/// shares come first because a change of a shared record holds it and then wants the records above the
+/// rows that name it. A reference a compute fills later is locked where it is first read.
+async fn hold_named(c: &Create<'_>, model: &Model, rows: &[NewRow]) -> Result<(), LogicFault> {
+    let alone = c.plan.taken_alone(model.handle());
+    if alone.is_empty() {
+        return Ok(());
+    }
+    let mut named: BTreeMap<(bool, ModelRef), BTreeSet<i64>> = BTreeMap::new();
+    for field in model.fields().iter().filter(|f| names_rows(&f.kind)) {
+        let Some(target) = field.target else {
+            continue;
+        };
+        let ids = named.entry((alone.contains(&target), target)).or_default();
+        for row in rows {
+            if let Some(Some(Value::Int(id))) = row.values.get(&field.name) {
+                ids.insert(*id);
+            }
+            ids.extend(row.links.get(&field.name).into_iter().flatten());
+        }
+    }
+    named.retain(|_, ids| !ids.is_empty());
+    if !named.keys().any(|(alone, _)| *alone) {
+        return Ok(());
+    }
+    let id = Col {
+        alias: ident(ROOT_ALIAS)?,
+        column: ident("id")?,
+    };
+    let mut locks = Vec::with_capacity(named.len());
+    for ((alone, target), ids) in named {
+        let target = c.registry.get(target).ok_or_else(|| LogicFault::Value {
+            model: model.id.clone(),
+            field: String::new(),
+            message: "a model handle from another registry".into(),
+        })?;
+        let lock = if alone {
+            RowLock::Update
+        } else {
+            RowLock::KeyShare
+        };
+        locks.push((
+            Select {
+                tenant: c.tx.tenant(),
+                from: TableRef {
+                    table: target.table.clone(),
+                    alias: id.alias.clone(),
+                },
+                columns: vec![id.clone()],
+                filter: Cond::In {
+                    col: id.clone(),
+                    values: ids.into_iter().map(Value::Int).collect(),
+                    negated: false,
+                },
+                order: vec![OrderBy {
+                    col: id.clone(),
+                    dir: Dir::Asc,
+                    nulls_first: false,
+                }],
+                limit: None,
+                offset: None,
+            },
+            lock,
+        ));
+    }
+    c.tx.lock_rows(&locks).await.map_err(LogicFault::db(format!(
+        "holding what a new {} names",
+        model.id
+    )))
 }

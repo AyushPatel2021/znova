@@ -25,6 +25,8 @@ use zn_engine::registry::{Model, ModelRef, Registry};
 use zn_sql::Ident;
 use zn_sql::query::Expr;
 
+use crate::effects::{Change, applies};
+
 /// The trigger of a watch only a delete of the watched rows sets off (no field has this name: `id`
 /// is a system column, never written).
 pub const DELETED: &str = "id";
@@ -65,6 +67,9 @@ pub struct Watch {
     pub target: Target,
     pub hops: Vec<Hop>,
     pub triggers: BTreeSet<String>,
+    /// Whether the last hop is a `ref` or `ref_many`: the owners read the watched rows by naming them,
+    /// so a row that names one may be open in another transaction ([`Plan::read_through`]).
+    pub named: bool,
 }
 
 /// The logic of an installation, by model. Its maps hash with a fixed seed ([`FixedSeed`]): their
@@ -101,6 +106,9 @@ pub struct Plan {
     /// Per group computing a reference that is the inverse of a `children` field: the watches that
     /// step through that field last ([`Plan::reparents`]). Nearly always empty.
     reparents: HashMap<(ModelRef, usize), Vec<usize>, FixedSeed>,
+    /// Per model: the models it refers to whose rows the settle of a create of it may lock `FOR UPDATE`
+    /// ([`Plan::taken_alone`]), sorted. Nearly always empty.
+    alone: HashMap<ModelRef, Vec<ModelRef>, FixedSeed>,
 }
 
 /// The hasher of the plan's maps: std's `SipHash` with its fixed keys (`DefaultHasher::new`), so
@@ -219,6 +227,7 @@ impl Plan {
         }
         plan.index_watchers(registry);
         plan.index_ranks(registry);
+        plan.index_alone(registry);
         plan
     }
 
@@ -244,9 +253,11 @@ impl Plan {
     fn watch(&mut self, registry: &Registry, owner: &Model, target: Target, path: &str) {
         let mut at = owner;
         let mut hops: Vec<Hop> = Vec::new();
+        // Whether the last of `hops` is a reference or a link.
+        let mut named = false;
         let parts: Vec<&str> = path.split('.').collect();
         for (i, part) in parts.iter().enumerate() {
-            self.add(at.handle(), owner.handle(), target, &hops, part);
+            self.add(at.handle(), (owner.handle(), target), (&hops, named), part);
             let Some(field) = at.field(part) else {
                 return;
             };
@@ -266,25 +277,35 @@ impl Plan {
                 field: (*part).to_owned(),
                 to: next.handle(),
             });
+            named = names_rows(&field.kind);
             // New, moved or deleted child rows show as a change of their inverse reference.
             if let FieldKind::Children { inverse, .. } = &field.kind {
-                self.add(next.handle(), owner.handle(), target, &hops, inverse);
+                let owner = (owner.handle(), target);
+                self.add(next.handle(), owner, (&hops, named), inverse);
             }
             if i + 1 == parts.len() {
                 // A path ending in a relation still reads which records it reaches: deleting one
                 // (its links cascade, or a `set_null` reference empties) makes the owner due.
-                self.add(next.handle(), owner.handle(), target, &hops, DELETED);
+                let owner = (owner.handle(), target);
+                self.add(next.handle(), owner, (&hops, named), DELETED);
                 return;
             }
             at = next;
         }
     }
 
-    /// Adds `trigger` to the watch of `owner` for `target` at `at` over `hops`, a new one when there
-    /// is none yet. The plan is built owner by owner, so `owner`'s watches at `at` are the end of
-    /// its list: the search reads those alone, never the watches of the other owners, and the
-    /// build stays linear however many owners watch `at` (#929).
-    fn add(&mut self, at: ModelRef, owner: ModelRef, target: Target, hops: &[Hop], trigger: &str) {
+    /// Adds `trigger` to the watch of `owner` for `target` at `at` over `hops` (`named`: the last is a
+    /// reference or a link, [`Watch::named`]), a new one when there is none yet. The plan is built
+    /// owner by owner, so `owner`'s watches at `at` are the end of its list: the search reads those
+    /// alone, never the watches of the other owners, and the build stays linear however many owners
+    /// watch `at` (#929).
+    fn add(
+        &mut self,
+        at: ModelRef,
+        (owner, target): (ModelRef, Target),
+        (hops, named): (&[Hop], bool),
+        trigger: &str,
+    ) {
         let list = self.watches.entry(at).or_default();
         // Exact only while each owner adds in its own turn: a later owner's watch before this one
         // would hide this owner's earlier watches from the search and duplicate them.
@@ -306,6 +327,7 @@ impl Plan {
             target,
             hops: hops.to_vec(),
             triggers: BTreeSet::from([trigger.to_owned()]),
+            named,
         });
     }
 
@@ -908,6 +930,159 @@ pub(crate) fn last_inverse<'r>(registry: &'r Registry, watch: &Watch) -> Option<
         FieldKind::Children { inverse, .. } => Some(inverse),
         _ => None,
     }
+}
+
+// ── Values read through references | docs/decisions.md 2.2 "Values read through references", #998 ──
+
+/// Whether a relation of `kind` names the rows it reaches from its own row or a link row, so that they
+/// are read by naming them: a `ref` or a `ref_many`, not a `children` field.
+pub(crate) fn names_rows(kind: &FieldKind) -> bool {
+    matches!(kind, FieldKind::Ref { .. } | FieldKind::RefMany { .. })
+}
+
+/// Whether `hop` steps to rows its own row or a link row names ([`names_rows`]).
+fn steps_by_name(registry: &Registry, hop: &Hop) -> bool {
+    registry
+        .get(hop.from)
+        .and_then(|m| m.field(&hop.field))
+        .is_some_and(|f| names_rows(&f.kind))
+}
+
+impl Plan {
+    /// Whether a stored compute or a logic constraint reads one of `fields` of rows of `model` through a
+    /// `ref` or `ref_many`. A write of such a field takes its rows alone (`FOR UPDATE`) before it looks
+    /// for the rows that name them: each of those holds its record by key from its insert on, so the look
+    /// that follows finds every one, also those another transaction had open (#998).
+    #[must_use]
+    pub fn read_through<'f>(
+        &self,
+        model: ModelRef,
+        fields: impl Iterator<Item = &'f str> + Clone,
+    ) -> bool {
+        self.watches(model)
+            .iter()
+            .any(|w| w.named && fields.clone().any(|f| w.triggers.contains(f)))
+    }
+
+    /// Whether any field of `model` is read through a reference ([`Plan::read_through`]): what a write
+    /// that does not say which fields it writes must expect.
+    #[must_use]
+    pub fn read_by_name(&self, model: ModelRef) -> bool {
+        self.watches(model)
+            .iter()
+            .any(|w| w.named && w.triggers.iter().any(|t| t != DELETED))
+    }
+
+    /// Whether group `group` of `model` computes a field read through a reference
+    /// ([`Plan::read_through`]).
+    #[must_use]
+    pub fn writes_read_through(&self, model: ModelRef, group: usize) -> bool {
+        self.computes(model)
+            .get(group)
+            .is_some_and(|g| self.read_through(model, g.fields.iter().map(String::as_str)))
+    }
+
+    /// The models `model` refers to whose rows the settle of a create of `model` may lock `FOR UPDATE`,
+    /// sorted. Two creates naming one such record would each hold it by key and each wait for the other,
+    /// so a create locks it alone from the start ([`crate::prepare`]). Nearly always empty.
+    #[must_use]
+    pub fn taken_alone(&self, model: ModelRef) -> &[ModelRef] {
+        self.alone.get(&model).map_or(&[], Vec::as_slice)
+    }
+
+    /// Fills [`Plan::taken_alone`] from the indexed watches. What can be taken alone at all is read once
+    /// over the plan; only a model that refers to such a model is walked, in the size of what its
+    /// creates set off.
+    fn index_alone(&mut self, registry: &Registry) {
+        let mut takable: BTreeSet<ModelRef> = BTreeSet::new();
+        for model in registry.models() {
+            let at = model.handle();
+            if (0..self.computes(at).len()).any(|g| self.writes_read_through(at, g)) {
+                takable.insert(at);
+            }
+            for w in self.watches(at) {
+                takable.extend(middle_by_name(registry, w));
+            }
+        }
+        if takable.is_empty() {
+            return;
+        }
+        // By group, the watches its write sets off, each on the group's own model.
+        let mut next: HashMap<(ModelRef, usize), Vec<usize>, FixedSeed> = HashMap::default();
+        for w in self.watchers.values().flatten() {
+            for &g in &w.feeders {
+                next.entry((w.at, g)).or_default().push(w.watch);
+            }
+        }
+        for model in registry.models() {
+            let mut targets: Vec<ModelRef> = model
+                .fields()
+                .iter()
+                .filter(|f| names_rows(&f.kind))
+                .filter_map(|f| f.target)
+                .filter(|t| takable.contains(t))
+                .collect();
+            if targets.is_empty() {
+                continue;
+            }
+            let taken = self.taken_after_create(registry, model.handle(), &next);
+            targets.retain(|t| taken.contains(t));
+            targets.sort_unstable();
+            targets.dedup();
+            if !targets.is_empty() {
+                self.alone.insert(model.handle(), targets);
+            }
+        }
+    }
+
+    /// The models whose rows the settle after a create of `model` may lock `FOR UPDATE`: those a group it
+    /// makes due writes a field of that is read through a reference, and those a walk back steps over by
+    /// name on its way. `next` holds the watches each group's write sets off.
+    fn taken_after_create(
+        &self,
+        registry: &Registry,
+        model: ModelRef,
+        next: &HashMap<(ModelRef, usize), Vec<usize>, FixedSeed>,
+    ) -> BTreeSet<ModelRef> {
+        let mut taken = BTreeSet::new();
+        let mut met: BTreeSet<(ModelRef, usize)> = BTreeSet::new();
+        let mut todo: Vec<(ModelRef, usize)> = Vec::new();
+        // Nothing names a new row yet, so a watch that steps back from it by name finds nothing.
+        let mut set_off: Vec<&Watch> = self
+            .watches(model)
+            .iter()
+            .filter(|w| !w.named && applies(w, &Change::Created))
+            .collect();
+        loop {
+            for w in set_off.drain(..) {
+                taken.extend(middle_by_name(registry, w));
+                if let Target::Compute(g) = w.target
+                    && met.insert((w.owner, g))
+                {
+                    todo.push((w.owner, g));
+                }
+            }
+            let Some((at, g)) = todo.pop() else {
+                break;
+            };
+            if self.writes_read_through(at, g) {
+                taken.insert(at);
+            }
+            let after = next.get(&(at, g)).into_iter().flatten();
+            set_off.extend(after.filter_map(|&k| self.watches(at).get(k)));
+        }
+        taken
+    }
+}
+
+/// The models `watch` steps back over by name between its rows and its owner: a walk back locks those
+/// rows before it looks for the rows that name them.
+fn middle_by_name(registry: &Registry, watch: &Watch) -> impl Iterator<Item = ModelRef> {
+    let middle = watch.hops.split_last().map_or(&[][..], |(_, rest)| rest);
+    middle
+        .iter()
+        .filter(move |hop| steps_by_name(registry, hop))
+        .map(|hop| hop.to)
 }
 
 #[cfg(test)]

@@ -413,8 +413,16 @@ impl<'a> Writer<'a> {
         let login = self.login_change(model, &changes);
         let login_column = login.as_ref().and_then(|(c, _)| c.as_ref());
         let refs = ref_columns(&changes);
+        let written = run_names(&changes);
+        let alone = self.taken_alone(model, &written);
         let Some(was) = self
-            .current(model, scope, id, active.as_ref(), login_column, &refs)
+            .current(
+                model,
+                scope,
+                id,
+                (active.as_ref(), login_column, &refs),
+                alone,
+            )
             .await?
         else {
             if let Some(locked) = self.locked_refusal(model, &scope.rows, id).await? {
@@ -428,9 +436,6 @@ impl<'a> Writer<'a> {
             return Err(conflict(id));
         }
         self.point_at_changed(model, &refs, &was.refs, &changes.values)?;
-        // The server bumps these on every update; computes may read them.
-        let mut written = changes.names();
-        written.extend(["version", "updated_at", "updated_by"].map(String::from));
         let names = Change::Fields(written);
         self.effects
             .note(model.handle(), &[id], &names)
@@ -1361,11 +1366,16 @@ impl Writer<'_> {
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
         self.settle_lock(model, &ids).await?;
         let refs = ref_columns(first);
-        let versions = match self.lock_run(model, &filter, &ids, Some(&refs)).await? {
+        let written = run_names(first);
+        let lock = zn_logic::written_lock(self.taken_alone(model, &written));
+        let versions = match self
+            .lock_run(model, &filter, &ids, (Some(&refs), lock))
+            .await?
+        {
             Ok(versions) => versions,
             Err(ran) => return Ok(ran),
         };
-        let names = Change::Fields(run_names(first));
+        let names = Change::Fields(written);
         self.effects.mark();
         self.effects
             .note(model.handle(), &ids, &names)
@@ -1449,7 +1459,10 @@ impl Writer<'_> {
         }
         self.settle_judged(model, &filter, ids).await?;
         self.settle_reached(&reached).await?;
-        if let Err(ran) = self.lock_run(model, &filter, ids, None).await? {
+        let held = self
+            .lock_run(model, &filter, ids, (None, RowLock::Update))
+            .await?;
+        if let Err(ran) = held {
             return Ok(ran);
         }
         self.effects.mark();
@@ -1512,10 +1525,11 @@ impl Writer<'_> {
 
     /// Locks the rows of `ids` that match `rows` and that no other transaction holds, lowest id
     /// first, without waiting, after a savepoint sent with the read: their versions by id, with the
-    /// old values of the reference columns `refs` the run writes, in their order (an update run,
-    /// locking `FOR NO KEY UPDATE` as its `UPDATE` does), or only their ids (`refs` `None`, a delete
-    /// run, locking `FOR UPDATE` as its `DELETE` does, so a row a concurrent insert
-    /// points at is skipped, never waited for by the delete). When a row is missing, rolls back to
+    /// old values of the reference columns `refs` the run writes, in their order (an update run), or only
+    /// their ids (`refs` `None`, a delete run). `lock`: an update run locks `FOR NO KEY UPDATE` as its
+    /// `UPDATE` does, or `FOR UPDATE` when it takes its rows alone ([`Writer::taken_alone`]); a delete run
+    /// `FOR UPDATE` as its `DELETE` does. A row a concurrent insert points at is then skipped, never
+    /// waited for by the run. When a row is missing, rolls back to
     /// the savepoint, so the ops that then go one at a time hold no lock the read took (a lock taken
     /// earlier in the transaction stays, as it would op by op), and says why: a row a plain read,
     /// sent with the rollback, still sees under `rows` was held by another transaction (`Skipped`),
@@ -1526,7 +1540,7 @@ impl Writer<'_> {
         model: &Model,
         rows: &Cond,
         ids: &[i64],
-        refs: Option<&[(usize, &Field)]>,
+        (refs, lock): (Option<&[(usize, &Field)]>, RowLock),
     ) -> Result<Result<BTreeMap<i64, (i64, Vec<Option<Value>>)>, Ran>, ApiError> {
         let versions = refs.is_some();
         let mut columns = vec![sys("id")?];
@@ -1554,11 +1568,6 @@ impl Writer<'_> {
             offset: None,
         };
         let savepoint = ident(RUN_SAVEPOINT)?;
-        let lock = if versions {
-            RowLock::NoKeyUpdate
-        } else {
-            RowLock::Update
-        };
         let Some(found) = self
             .tx
             .savepoint_then_select_skip_locked(&savepoint, &read, lock)
@@ -1974,14 +1983,17 @@ impl Writer<'_> {
     /// value) and the old login when it writes that (`login`, its column), in the same statement,
     /// so their audit records are written only when a value changes; `false` and `None` when not
     /// read.
+    ///
+    /// `alone`: the update writes a field read through a reference ([`Writer::taken_alone`]), so this
+    /// read takes the record `FOR UPDATE`, before anything of it is noted. Like a delete's
+    /// ([`Writer::take`]) it is then sent once more after a miss when its rule reads another table.
     async fn current(
         &mut self,
         model: &Model,
         scope: &Scope,
         id: i64,
-        active: Option<&(Ident, bool)>,
-        login: Option<&Ident>,
-        refs: &[(usize, &Field)],
+        (active, login, refs): (Option<&(Ident, bool)>, Option<&Ident>, &[(usize, &Field)]),
+        alone: bool,
     ) -> Result<Option<Was>, ApiError> {
         let mut columns = vec![sys("version")?];
         if let Some((column, _)) = active {
@@ -1996,17 +2008,29 @@ impl Writer<'_> {
                 None => return Err(ApiError::internal(&format!("{} has no column", f.name))),
             }
         }
+        let allowed = self.guarded(model, scope, id)?;
+        let again = alone && reads_related(&allowed);
         let read = Select {
             tenant: self.caller.tenant(),
             from: root(model)?,
             columns,
-            filter: Cond::And(vec![self.guarded(model, scope, id)?, id_is(id)?]),
+            filter: Cond::And(vec![allowed, id_is(id)?]),
             order: vec![],
             limit: Some(1),
             offset: None,
         };
         let tx = self.tx;
-        let rows = self.attached(tx.select(&read)).await??;
+        let rows = if alone {
+            let locked = tx.select_for_update(&read, RowLock::Update);
+            let rows = self.attached(locked).await??;
+            if rows.is_empty() && again {
+                tx.select_for_update(&read, RowLock::Update).await?
+            } else {
+                rows
+            }
+        } else {
+            self.attached(tx.select(&read)).await??
+        };
         let at_login = 1 + usize::from(active.is_some());
         let at_refs = at_login + usize::from(login.is_some());
         Ok(rows.first().and_then(|r| {
@@ -2943,6 +2967,17 @@ impl Writer<'_> {
             }
         }
         Ok(false)
+    }
+}
+
+// ── A record whose change others read through a reference | docs/decisions.md 2.2 "Values read through references", #998 ──
+
+impl Writer<'_> {
+    /// Whether an update writing `written` takes its records alone: a stored compute or a logic check
+    /// reads one of those fields through a reference ([`zn_logic::Plan::read_through`]).
+    fn taken_alone(&self, model: &Model, written: &BTreeSet<String>) -> bool {
+        let fields = written.iter().map(String::as_str);
+        self.state.plan().read_through(model.handle(), fields)
     }
 }
 

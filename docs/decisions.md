@@ -1021,7 +1021,7 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
       (`a_delete_that_deadlocks_with_a_move_answers_409_and_writes_nothing`). Before, such a pair could also meet
       in the `DELETE`.
     - *Not covered here:* a row in the middle of a longer `children` path that moves while a row below it changes
-      is #998.
+      ("Values read through references" below, #998).
   - *A computed reference that moves its row* (#999). When the reference that names a row's owner is itself
     computed, a recompute moves the row, and the walk back after the write finds only the new owner: the old one
     kept the row in its total. Before a group writes, the owners its rows leave are noted
@@ -1038,6 +1038,72 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
     `lock_timeout`, answered `ZN-H454`); security (equal statements for unreadable and missing); monitoring (the
     lock waits and deadlocks of the writer lane, as before). Does not apply: caching, queues, replication, sharding, rate limits beyond the
     write allowance a delete already pays.
+  - *Values read through references* (#998, P1). A new line computes its cost from the price of the product it
+    names. It read the price without a lock, and a price change running beside it looked for the lines of the
+    product and could not see one that had not committed. Both ended, and the line kept the cost of the old
+    price for good. The same held for a moved line, a linked product, a computed reference and a logic check.
+    Chosen: both sides meet at the record that is read.
+    - *The reader names the record first, then reads it.* A create reads the records its `ref` and `ref_many`
+      paths name `FOR KEY SHARE` (`Loader::new_rows`), the lock the insert's key check takes a moment later. Any
+      number of creates share it. A move or a new link needs nothing: its key check ends with its own statement
+      and every compute reads after it.
+    - *The writer takes the record alone.* A write of a field that a stored compute or a logic check reads
+      through a `ref` or `ref_many` as the last step (`Plan::read_through`, from the plan, for every model the
+      same) takes its rows `FOR UPDATE` at its first read of them: an update's read, an update run's, a settle's
+      page with live delete jobs and the install's recompute page. It then waits for each open row that names one
+      of them, and its look for dependents, a later statement, finds them all. Every other write keeps
+      `FOR NO KEY UPDATE`, so an edit of a field nobody reads this way still passes a create by.
+    - *A path of more steps* (`product.category.rate`). A rate change steps back over the products of the
+      category. It locks them `FOR UPDATE` before it looks for their lines (`Effects::back_over`), in a statement
+      sent with that look, whose snapshot is taken after the lock. Over a `children` step the middle row itself
+      names the next one: the look locks it `FOR NO KEY UPDATE` and answers where it is now, so an order that
+      moves to another customer while one of its lines changes leaves both customers right.
+    - *A delete that empties a reference* read this way (a category goes, its products stay) locks the rows it
+      empties with its walk (`emptied_tags`), since emptying is a write like any other.
+    - *A create whose own settle takes the record alone.* A line can read its order's total while the new line
+      changes that total, or an invoice another request has open can. Two such creates would each share the order
+      and each wait for the other. `Plan::taken_alone` lists, per model, the records its creates name whose
+      rows their settle takes `FOR UPDATE`, found once when the plan is built. Such a create first locks what it
+      names, in one round trip (`hold_named`): the shared records, then those it takes alone, each by model and id.
+      Shared first, because a price change holds the product and then wants the order.
+    - *An action with a `when`* holds its records from its load on. It takes them as its writes will want them:
+      `FOR UPDATE` when its declared `writes` hold such a field, or when it declares none and the model has one.
+    - *Pairs.*
+
+      | One request | Another | What happens |
+      |---|---|---|
+      | price change | create, move or link that names the product | one waits, the value is right in both orders |
+      | price change | edit of a line that keeps its product | no lock on the product; the change waits for the line and then reads it |
+      | create | create under the same record | both share it; when their settle takes it alone they queue at their first lock |
+      | delete of the product | create that names it | one waits; a record that is gone, or that a delete job took, is refused as before |
+      | install page writing a total | create that reads the total | the page waits for it (the page lock wait, then again) |
+
+    - *What it costs.* No round trip on a usual create, update or delete. One statement, no round trip, per step
+      back over a reference in the middle of a path and per further `ZN_LOCK_CAP` rows of it. One statement and one
+      round trip on a create that reads only the children of what it names (`customer.people.name`), since the lock
+      must come before that read, and one round trip, with a statement per model named, on a create whose settle
+      takes what it names alone. An update that misses reads once more when its rule reads another table, as a
+      delete does above. #998 asked for no round trip at all; a stored value that is wrong for good is worse, so
+      the two shapes pay, and `value_races.rs` counts them. No example or shipped module has the second shape.
+    - *Deadlocks accepted*, each answered `409 ZN-H454` with `Retry-After` and nothing written: two moves into one
+      order whose lines read its total (each holds its key share from its `UPDATE` and then wants the order
+      alone); a create after a delete in one write set beside a price change; and bulk changes that take the same
+      records in different orders, as before. Two edits of lines of one such order already deadlock without this.
+    - *Left for the lock order of a whole write* (#1025): a write set that first touches a record weakly and then
+      writes a field read through a reference raises its lock, which can deadlock; shipped data and its settle
+      read without a lock unless a delete job is live; logic checks keep `FOR NO KEY UPDATE`.
+    - *Instead of it:* `FOR UPDATE` in every create stops two lines of one product from being added together, and
+      for most models nothing is gained. Serializable transactions answer with retries for the whole write path.
+      A second look for dependents after the commit leaves a wrong value readable in between, and for good when the
+      process stops there.
+  - *Toolkit* of the above (rule 21, section 12). Applies: concurrency (the reader and the writer meet at one row
+    lock; shared before alone, each by model and id; deadlocks answered, not hidden); round trips (the lock rides in
+    the read or in its round trip, the two exceptions counted by a test); limits and paging (a step back locks a
+    `ZN_LOCK_CAP` of rows at a time, no data capped); timeouts (every wait under the lane's `lock_timeout`, the
+    install's under its page lock wait); security (the lock is taken on the rows the same read names, so what is
+    refused, and how, does not change); database index (each step back reads the index it read before); monitoring
+    (the lock waits and deadlocks of the writer lane, as before). Does not apply: caching, queues, replication,
+    sharding, rate limits, pub/sub: nothing leaves the transaction.
   - *Toolkit* of the delete walk (rule 21, section 12). Applies: round trips (one evaluation
     whatever the depth, declared with its first page in one round trip, a finished walk closed in
     the next one's round trip); database index (each edge probe uses the planner's `(tenant_id, fk)`
@@ -4028,7 +4094,8 @@ only wake a worker sooner.
   of any length never fails with `ZN-S306`. A run sends the records its values name checked in one
   statement per target model, then a savepoint and one locking read of its ids (and versions) under
   the scope and the page guard, lowest id first, that never waits and takes the row lock its write
-  takes (`FOR NO KEY UPDATE ... SKIP LOCKED` for updates, `FOR UPDATE ... SKIP LOCKED` for deletes),
+  takes (`FOR NO KEY UPDATE ... SKIP LOCKED` for updates, `FOR UPDATE ... SKIP LOCKED` for deletes and
+  for updates of a field read through a reference, "Values read through references" in section 2.2),
   the two in one round trip (`Tx::savepoint_then_select_skip_locked`), then one `UPDATE ... FROM
   (VALUES ...)` bumping each version, or one `DELETE`. Its logic is noted once for all its records,
   before and after the write (for deletes once before, with what they reach). The zn-sql calls
@@ -4076,7 +4143,8 @@ only wake a worker sooner.
   - **Locks: no more than op by op while a replay waits.** The read takes the row lock the write
     takes, so a row the write would wait for is skipped, never waited for later while the run holds
     its other rows: `FOR NO KEY UPDATE` for an update run (an `UPDATE` that changes no key column
-    takes it, and a run never writes a field of a unique rule), `FOR UPDATE` for a delete run (what a
+    takes it, and a run never writes a field of a unique rule; `FOR UPDATE` when it writes a field read
+    through a reference, as op by op does, #998), `FOR UPDATE` for a delete run (what a
     `DELETE` takes; 2026-12-19, review 2026-12-19b). Until then delete runs locked `FOR NO KEY
     UPDATE` too, which a concurrent insert's foreign key check (`FOR KEY SHARE` on the row it points
     at) does not conflict with: the read locked that row, the `DELETE` then waited for the insert
@@ -4090,8 +4158,8 @@ only wake a worker sooner.
     ops wrote and the locks the transaction took before the run, never a later row of the run, which
     another transaction takes at once; a replay adds no wait and no deadlock that op by op does not
     have. A lock taken before the savepoint stays after the rollback, also when the read locks that
-    row again: an action's batch read under `when` (`Loader::locked`, `FOR NO KEY UPDATE`, the same
-    mode) already holds the row, so the read inside the savepoint takes no new lock on it, and the
+    row again: an action's batch read under `when` (`Loader::locked`, in the mode its writes want)
+    already holds the row, so the read inside the savepoint takes no new lock on it, and the
     rollback ends only the savepoint's own. That is safe because op by op holds those locks too: they
     were taken before the run, and no op gives a lock back before the transaction ends. Each savepoint
     is a subtransaction, and Postgres keeps only 64 of a transaction's subtransactions in shared memory
@@ -7200,7 +7268,8 @@ measured unless marked as a guess.
       on a refusal, to tell the answers apart): an unreadable id is "not found" (ZN-H406), a readable one
       the condition refuses is ZN-H427, naming the record and never a field value. An action on no
       records has no `when` (ZN-E233). Inside the transaction the batch load reads the records with
-      `when` and `FOR NO KEY UPDATE` in the statement that reads their fields (`zn_logic::load::
+      `when` and `FOR NO KEY UPDATE` (`FOR UPDATE` when it may write a field read through a reference,
+      section 2.2 "Values read through references") in the statement that reads their fields (`zn_logic::load::
       Loader::locked`, `zn_sql::Tx::select_for_update`, in id order so two runs lock the records they
       share in the same order; no statement more when `reads` names an own field of the model, one
       when it names none): a record another request is changing is waited for and checked again, one that
@@ -11327,7 +11396,8 @@ election (nothing stored).
     values fit the protocol's 65,535 bind parameters (a 2,000-row page up to 31 output columns, a
     10,000-row page up to 5) and is split into more statements past that, so every allowed size works
     for every compute group. **A page locks its rows as it reads them** (`Tx::select_for_update`,
-    `FOR NO KEY UPDATE`, id order like a wave's `Lock`) and holds them until it commits. Reason: the
+    `FOR NO KEY UPDATE`, or `FOR UPDATE` when it writes a field read through a reference, section 2.2
+    "Values read through references"; id order like a wave's `Lock`) and holds them until it commits. Reason: the
     write path computes stored values too, so an edit committed between a page's read and its write
     used to be overwritten with a value computed from what the edit replaced (and an edit in flight
     went unseen when the page found nothing to change); now the edit waits for the page, or the page

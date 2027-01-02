@@ -632,3 +632,119 @@ async fn a_page_costs_the_same_statements_at_any_size_plus_one_per_extra_write()
     );
     Ok(())
 }
+
+// ── Values read through references | docs/decisions.md 2.2 "Values read through references", #998 ──
+
+/// [`bill`] whose lines also keep a copy of their invoice's total, and its logic, unlike any other `n`.
+fn bill_copied(n: u32) -> (serde_json::Value, String) {
+    let logic = format!(
+        "{BILL}export function copyTotal(batch) {{ return {{ cols: {{ billed: \
+         batch.cols[\"invoice\"].cols[\"total\"] }} }}; }}\n// build {n}\n"
+    );
+    let mut manifest = bill("lineOnce");
+    let billed = serde_json::json!({"name": "billed", "stable_id": 5, "label": "Billed",
+        "help": "The invoice's total", "type": {"kind": "decimal", "precision": 12, "scale": 2},
+        "compute": {"function": "copyTotal", "depends": ["invoice.total"], "store": true}});
+    if let Some(fields) = manifest["models"][1]["fields"].as_array_mut() {
+        fields.push(billed);
+    }
+    manifest["logic"]["exports"] =
+        serde_json::json!(["copyTotal", "lineOnce", "lineTwice", "sumLines"]);
+    manifest["logic"]["sha256"] =
+        serde_json::json!(zn_install::bundle::sha256_hex(logic.as_bytes()));
+    (manifest, logic)
+}
+
+#[tokio::test]
+async fn a_recompute_page_waits_for_a_new_row_that_reads_what_it_writes() -> Result {
+    // A request adds a line to an invoice and has read the invoice's total; it has not committed. A
+    // page that only took the invoice as an UPDATE does would pass it by, write the new total and never
+    // see that the line holds the old one. The page writes what lines read by naming the invoice, so it
+    // takes it alone: it waits for the line (and with one try and a 300 ms lock bound fails with 55P03).
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let lock = common::empty_lock();
+    let (manifest, logic) = bill_copied(1);
+    path.write(&manifest, Some(&logic), Some(&lock))?;
+    run(&executor, &path.load()?).await?;
+    let invoice = insert(
+        t.db(),
+        T1,
+        "bill_invoice",
+        &["number", "total"],
+        vec![vec![Some(txt("A")), Some(dec("1.00"))]],
+    )
+    .await?[0];
+    let columns = ["invoice", "price", "qty", "subtotal", "billed"];
+    let line = |price: &str| {
+        let price = Some(dec(price));
+        vec![
+            Some(int(invoice)),
+            price.clone(),
+            Some(int(1)),
+            price,
+            Some(dec("1.00")),
+        ]
+    };
+    insert(
+        t.db(),
+        T1,
+        "bill_invoice_line",
+        &columns,
+        vec![line("1.00")],
+    )
+    .await?;
+    let open = t.db().begin(T1).await?;
+    let table = zn_sql::Ident::new("bill_invoice_line")?;
+    open.insert(&zn_sql::query::Insert {
+        tenant: T1,
+        table: table.clone(),
+        alias: table,
+        columns: columns
+            .iter()
+            .map(|c| zn_sql::Ident::new(c))
+            .collect::<std::result::Result<_, _>>()?,
+        computed: Vec::new(),
+        rows: vec![line("2.00")],
+        returning: vec![zn_sql::Ident::new("id")?],
+        money: Vec::new(),
+    })
+    .await?;
+    let mut impatient_pool = zn_sql::DbConfig::install(t.app_url());
+    impatient_pool.write.lock = std::time::Duration::from_millis(300);
+    let impatient = zn_install::Executor::new(
+        t.owner_url(),
+        common::app_role()?,
+        zn_sql::Db::connect(&impatient_pool).await?,
+    );
+    let (manifest, logic) = bill_copied(2);
+    path.write(&manifest, Some(&logic), Some(&lock))?;
+    let rebuilt = path.load()?;
+    let tries = |attempts: u32| Options {
+        retry: zn_install::Retry {
+            attempts,
+            first_delay: std::time::Duration::from_millis(50),
+            max_delay: std::time::Duration::from_millis(200),
+        },
+        ..Options::default()
+    };
+    match impatient.run(&rebuilt, &[T1], &tries(1)).await {
+        Err(zn_install::InstallError::Db { step, error }) => {
+            assert_eq!(error.sqlstate(), Some("55P03"), "{step}: {error}");
+            assert_eq!(step, "reading bill:invoice");
+        }
+        other => panic!("expected the page to wait for the new line, got {other:?}"),
+    }
+    open.commit().await?;
+    impatient.run(&rebuilt, &[T1], &tries(30)).await?;
+    assert_eq!(
+        rows(t.db(), T1, "bill_invoice", &["total"]).await?,
+        [vec![Some(dec("3.00"))]]
+    );
+    assert_eq!(
+        rows(t.db(), T1, "bill_invoice_line", &["billed"]).await?,
+        [vec![Some(dec("3.00"))], vec![Some(dec("3.00"))]],
+        "both lines hold the total with both"
+    );
+    Ok(())
+}

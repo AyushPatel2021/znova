@@ -1118,3 +1118,243 @@ fn no_usual_plan_moves_rows_between_owners() {
         assert!(Plan::new(&reg).reparents.is_empty(), "{name}");
     }
 }
+
+// ── Values read through references | docs/decisions.md 2.2 "Values read through references", #998 ──
+
+/// A stored compute of a shape: its model, its field and what it reads.
+type Valued<'a> = (&'a str, &'a str, &'a [&'a str]);
+
+/// Lines, orders, customers, people, products and categories, each value read in one way, with the
+/// computes `more`.
+fn valued_registry(more: &[Valued<'_>]) -> Registry {
+    let number = serde_json::json!({ "kind": "decimal", "precision": 12, "scale": 2 });
+    let links = |target: &str| serde_json::json!({ "kind": "ref_many", "target": target });
+    let kept: [Valued<'_>; 8] = [
+        ("customer", "volume", &["orders.total"]),
+        ("line", "amount", &["quantity"]),
+        ("line", "cost", &["quantity", "product.price"]),
+        ("line", "duty", &["product.category.rate"]),
+        ("line", "marked", &["marks"]),
+        ("line", "weight", &["tags.weight"]),
+        ("order", "crew", &["customer.people.name"]),
+        ("order", "total", &["lines.amount"]),
+    ];
+    let computes: Vec<Valued<'_>> = kept.iter().chain(more).copied().collect();
+    let fields_of = |model: &str| match model {
+        "category" => vec![chain_field("rate", &number)],
+        "customer" => vec![
+            chain_field("limit", &number),
+            chain_field("people", &chain_children("chain:person", "customer")),
+            chain_field("orders", &chain_children("chain:order", "customer")),
+        ],
+        "invoice" => vec![chain_field("order", &chain_ref("chain:order", false))],
+        "line" => vec![
+            chain_field("order", &chain_ref("chain:order", true)),
+            chain_field("quantity", &number),
+            chain_field("product", &chain_ref("chain:product", false)),
+            chain_field("tags", &links("chain:tag")),
+            chain_field("marks", &links("chain:mark")),
+        ],
+        "order" => vec![
+            chain_field("customer", &chain_ref("chain:customer", false)),
+            chain_field("lines", &chain_children("chain:line", "order")),
+        ],
+        "person" => vec![
+            chain_field("name", &number),
+            chain_field("customer", &chain_ref("chain:customer", false)),
+        ],
+        "product" => vec![
+            chain_field("price", &number),
+            chain_field("most", &number),
+            chain_field("note", &number),
+            chain_field("category", &chain_ref("chain:category", false)),
+        ],
+        _ => vec![chain_field("weight", &number)],
+    };
+    let models: Vec<serde_json::Value> = [
+        "category", "customer", "invoice", "line", "mark", "order", "person", "product", "tag",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, name)| {
+        let mut fields = fields_of(name);
+        let own = computes.iter().filter(|(model, _, _)| model == name);
+        fields.extend(own.map(|(_, field, depends)| chain_compute(name, field, &number, depends)));
+        let mut model = chain_model(&format!("chain:{name}"), i + 1, fields);
+        if *name == "line" {
+            model["constraints"] = serde_json::json!([{
+                "kind": "logic", "name": "allowed", "function": "chain$line$check$allowed",
+                "depends": ["quantity", "product.most"], "message": "No more than the product allows",
+            }]);
+        }
+        model
+    })
+    .collect();
+    let mut exports: Vec<String> = computes
+        .iter()
+        .map(|(model, field, _)| format!("chain${model}$compute${field}"))
+        .collect();
+    exports.push("chain$line$check$allowed".to_owned());
+    exports.sort();
+    let exports: Vec<&str> = exports.iter().map(String::as_str).collect();
+    chain_module(&models, &exports)
+}
+
+/// A field is read through a reference when the last step to it names the row: a compute, a logic check
+/// or a link over one or two references, never a `children` field at the end.
+#[test]
+fn a_field_is_read_through_a_reference_when_the_last_step_names_its_row() {
+    let reg = valued_registry(&[]);
+    let plan = Plan::new(&reg);
+    for (model, field, read) in [
+        ("product", "price", true),
+        ("product", "most", true),
+        ("product", "category", true),
+        ("product", "note", false),
+        ("category", "rate", true),
+        ("tag", "weight", true),
+        ("mark", "weight", false),
+        ("order", "total", false),
+        ("order", "customer", false),
+        ("customer", "limit", false),
+        ("customer", "volume", false),
+        ("person", "name", false),
+        ("person", "customer", false),
+        ("line", "amount", false),
+        ("line", "quantity", false),
+    ] {
+        let of = |fields: &[&str]| {
+            plan.read_through(
+                handle(&reg, &format!("chain:{model}")),
+                fields.iter().copied(),
+            )
+        };
+        assert_eq!(of(&[field]), read, "{model}.{field}");
+        assert_eq!(
+            of(&["version", field]),
+            read,
+            "{model}.{field} among others"
+        );
+        assert!(!of(&[]), "{model}: nothing written");
+    }
+    // Which marks a line has is read, and no write of a mark changes that.
+    for (model, any) in [
+        ("product", true),
+        ("category", true),
+        ("tag", true),
+        ("mark", false),
+        ("order", false),
+        ("person", false),
+        ("line", false),
+    ] {
+        let m = handle(&reg, &format!("chain:{model}"));
+        assert_eq!(plan.read_by_name(m), any, "{model}");
+    }
+}
+
+/// The groups that write a value others read through a reference, in the shapes that have one.
+#[test]
+fn a_group_writes_what_is_read_through_a_reference() {
+    let writes = |more: &[Valued<'_>], model: &str, field: &str| {
+        let reg = valued_registry(more);
+        let plan = Plan::new(&reg);
+        let (m, g) = group_at(&plan, &reg, &format!("chain:{model}"), field);
+        assert!(!plan.writes_read_through(m, 99), "no such group");
+        plan.writes_read_through(m, g)
+    };
+    assert!(!writes(&[], "order", "total"));
+    assert!(!writes(&[], "line", "amount"));
+    assert!(writes(
+        &[("line", "share", &["order.total"])],
+        "order",
+        "total"
+    ));
+    let credit: &[Valued<'_>] = &[
+        ("customer", "balance", &["orders.total"]),
+        ("order", "credit", &["customer.balance"]),
+    ];
+    assert!(writes(credit, "customer", "balance"));
+    assert!(!writes(credit, "customer", "volume"));
+    assert!(!writes(credit, "order", "credit"));
+}
+
+/// The records a create takes alone from the start: those it names whose rows its settle takes
+/// `FOR UPDATE`, to write a value read through a reference or to step back over them by name.
+#[test]
+fn a_create_takes_alone_the_records_it_names_that_its_settle_will() {
+    /// The models that take records alone, with those records' models.
+    type Taken = Vec<(&'static str, Vec<&'static str>)>;
+    // A new person is counted by the orders of their customer: the walk back steps over the customer.
+    let crew = ("person", vec!["customer"]);
+    let shapes: [(&str, &[Valued<'_>], Taken); 5] = [
+        ("plain", &[], vec![crew.clone()]),
+        (
+            "a line reads the total of its order",
+            &[("line", "share", &["amount", "order.total"])],
+            vec![crew.clone(), ("line", vec!["order"])],
+        ),
+        (
+            // A new line changes the balance too, but names no customer.
+            "an order reads the balance of its customer",
+            &[
+                ("customer", "balance", &["orders.total"]),
+                ("order", "credit", &["customer.balance"]),
+            ],
+            vec![crew.clone(), ("order", vec!["customer"])],
+        ),
+        (
+            // The line reads nothing of its order; an invoice another request has open may.
+            "an invoice reads the total of its order",
+            &[("invoice", "open", &["order.total"])],
+            vec![crew.clone(), ("line", vec!["order"])],
+        ),
+        (
+            // Two steps of settle away: a line's amount, its order's total, its customer's balance.
+            "a line reads what it names and what its settle writes two steps away",
+            &[
+                ("customer", "balance", &["orders.total"]),
+                ("line", "left", &["order.total", "order.customer.balance"]),
+            ],
+            vec![crew, ("line", vec!["order"]), ("order", vec!["customer"])],
+        ),
+    ];
+    for (shape, more, expected) in shapes {
+        let reg = valued_registry(more);
+        let plan = Plan::new(&reg);
+        for model in reg.models() {
+            let name = model.id.trim_start_matches("chain:");
+            let alone: Vec<ModelRef> = expected
+                .iter()
+                .filter(|(m, _)| *m == name)
+                .flat_map(|(_, targets)| targets)
+                .map(|t| handle(&reg, &format!("chain:{t}")))
+                .collect();
+            assert_eq!(plan.taken_alone(model.handle()), alone, "{shape}: {name}");
+        }
+    }
+}
+
+/// No example creates a record under one it must take alone: their creates send what they always sent.
+/// In the chain a new line is read by the other lines of its order, over the order.
+#[test]
+fn no_usual_create_takes_a_record_alone() {
+    for (name, reg) in every_registry() {
+        let plan = Plan::new(&reg);
+        let found: Vec<(&str, Vec<&str>)> = reg
+            .models()
+            .iter()
+            .map(|m| {
+                let targets = plan.taken_alone(m.handle()).iter();
+                let ids = targets.filter_map(|t| reg.get(*t)).map(|t| t.id.as_str());
+                (m.id.as_str(), ids.collect())
+            })
+            .filter(|(_, targets): &(&str, Vec<&str>)| !targets.is_empty())
+            .collect();
+        let expected = if name == "chain" {
+            vec![("chain:line", vec!["chain:order"])]
+        } else {
+            vec![]
+        };
+        assert_eq!(found, expected, "{name}");
+    }
+}

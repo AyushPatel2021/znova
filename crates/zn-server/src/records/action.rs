@@ -40,7 +40,7 @@ use zn_engine::manifest::{Ai, Records};
 use zn_engine::registry::{Action, Model, Operation};
 use zn_logic::load::{Loader, Locked, Tree};
 use zn_runtime::{Call, Expect, Output};
-use zn_sql::query::{Cond, Select};
+use zn_sql::query::{Cond, RowLock, Select};
 use zn_sql::request_key::Stored;
 
 use super::apply::{Refused, Writer, fault, int};
@@ -298,10 +298,10 @@ async fn execute(
         hidden: false,
     };
     let batch = match when {
-        // The records are read with `when` and locked until commit: one changed meanwhile by another
-        // request is waited for and checked again.
+        // The records are read with `when` and locked until commit, as the action's writes of them will
+        // want them: one changed meanwhile by another request is waited for and checked again.
         Some(when) => match loader
-            .locked(model, ids, &tree, when)
+            .locked(model, ids, &tree, (held_as(state, model, action), when))
             .await
             .map_err(fault)?
         {
@@ -423,4 +423,23 @@ fn written(answer: &Json) -> impl Iterator<Item = &str> {
         .filter_map(|k| answer[k].as_array())
         .flatten()
         .filter_map(|op| op["model"].as_str())
+}
+
+// ── How an action holds its records | docs/decisions.md 2.2 "Values read through references", #998 ──
+
+/// The lock an action with a `when` takes of its records as it loads them: `FOR UPDATE` when it may write
+/// a field of them that is read through a reference ([`zn_logic::Plan::read_through`]; any field when it
+/// declares no `writes`), so that no later write raises the lock. A create naming one of them in between
+/// would hold it by key and wait for it at its settle, and the two would wait for each other.
+fn held_as(state: &AppState, model: &Model, action: &Action) -> RowLock {
+    let plan = state.plan();
+    let m = model.handle();
+    zn_logic::written_lock(match action.writes.as_deref() {
+        None => plan.read_by_name(m),
+        // Every update bumps these too.
+        Some(fields) => {
+            let bumped = ["version", "updated_at", "updated_by"];
+            plan.read_through(m, fields.iter().map(String::as_str).chain(bumped))
+        }
+    })
 }

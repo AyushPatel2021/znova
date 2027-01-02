@@ -956,3 +956,30 @@ fn two_moves_into_one_order_its_lines_read_can_deadlock() -> Result {
         Ok(())
     })?
 }
+
+// ── Changes that go as a run, and a reference a delete empties ──
+
+/// Two prices in one write set go as one run, whose read takes its rows without waiting: a product an open
+/// line names is left out of it, and the ops then go one at a time and wait.
+#[test]
+fn a_line_created_beside_a_run_of_price_changes_costs_the_new_price() -> Result {
+    zn_sql::block_on(async {
+        let gates = (AT_THE_CUSTOMER, AT_LINE_1);
+        let prices = Write::set(&json!([
+            {"op": "update", "model": "sales:product", "id": "1", "values": {"price": "20"}},
+            {"op": "update", "model": "sales:product", "id": "2", "values": {"price": "30"}},
+        ]));
+        both_orders(&Write::line("2"), &prices, gates, None).await
+    })?
+}
+
+/// Category 1 goes and its products stay without one: a change of what lines read through them, so the
+/// delete takes those products alone before it looks for their lines.
+#[test]
+fn a_line_created_while_the_category_of_its_product_is_deleted_is_right() -> Result {
+    zn_sql::block_on(async {
+        let gates = (AT_THE_CUSTOMER, AT_LINE_1);
+        let gone = json!([{"op": "delete", "model": "sales:category", "id": "1"}]);
+        both_orders(&Write::line("2"), &Write::set(&gone), gates, None).await
+    })?
+}

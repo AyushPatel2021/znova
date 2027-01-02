@@ -46,4 +46,4 @@ mod hide;
 pub use effects::{Only, delete_sets_off};
 
 // Appended: the rows a delete may not reach (docs/decisions.md 2.2 "Locked records").
-pub use effects::{Kept, Reached, delete_reaches};
+pub use effects::{Kept, Reached, delete_reaches, written_lock};

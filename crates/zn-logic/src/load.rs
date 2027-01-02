@@ -34,7 +34,7 @@ use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Model, Registry, Storage};
 use zn_runtime::{Batch, Children, Column, Values};
 use zn_sql::db::Cost;
-use zn_sql::query::{Col, Cond, Dir, Exists, OrderBy, Select, TableRef, Value};
+use zn_sql::query::{Col, Cond, Dir, Exists, OrderBy, RowLock, Select, TableRef, Value};
 use zn_sql::{Ident, ReadBudget, Row, Tx};
 
 use crate::error::LogicFault;
@@ -98,15 +98,15 @@ fn offset(model: &Model, field: &str, n: usize) -> Result<u32, LogicFault> {
 }
 
 /// Reads `columns` of the rows `ids` of `table` under `budget`, each row counted at `cost`; rows by
-/// id. With `lock`, only the rows that also meet it (a condition on [`ROOT_ALIAS`]), locked until
-/// the transaction ends, in id order. With `hide`, only the rows a hiding delete job leaves
+/// id. With `lock`, only the rows that also meet its condition (on [`ROOT_ALIAS`]), locked in its mode
+/// until the transaction ends, in id order. With `hide`, only the rows a hiding delete job leaves
 /// ([`crate::hide::hidden`], in the same statement).
 async fn rows_by_id(
     tx: &Tx,
     model: &Model,
     columns: &[Ident],
     ids: &[i64],
-    (lock, hide): (Option<&Cond>, Option<&Registry>),
+    (lock, hide): (Option<(RowLock, &Cond)>, Option<&Registry>),
     (budget, cost): (&mut ReadBudget, Cost<'_>),
 ) -> Result<HashMap<i64, Vec<Option<Value>>>, LogicFault> {
     let table = &model.table;
@@ -134,7 +134,7 @@ async fn rows_by_id(
             (None, None) => of_ids,
             (lock, hide) => {
                 let mut all = vec![of_ids];
-                all.extend(lock.cloned());
+                all.extend(lock.map(|(_, when)| when.clone()));
                 if let Some(registry) = hide {
                     all.push(crate::hide::hidden(registry, model, &alias, None)?);
                 }
@@ -154,7 +154,7 @@ async fn rows_by_id(
         offset: None,
     };
     let read = match lock {
-        Some(_) => tx.select_for_update_within(&q, budget, cost).await,
+        Some((lock, _)) => tx.select_for_update_within(&q, lock, budget, cost).await,
         None => tx.select_within(&q, budget, cost).await,
     };
     let rows = read
@@ -446,7 +446,8 @@ async fn assemble(
             }
             _ => None,
         };
-        let child = l.level(budget, target, &child_ids, sub, true, read).await?;
+        let own = Own::of(read);
+        let child = l.level(budget, target, &child_ids, sub, true, own).await?;
         let children = Children::new(offsets, child).map_err(|e| shape(model, name, e.message))?;
         push(&mut batch, name, Column::new(Values::Children(children)))?;
     }
@@ -639,17 +640,18 @@ impl Loader<'_> {
             count(model, &mut budget, bytes_of(ids.len(), ID_BYTES))?;
         }
         let batch = self
-            .level(&mut budget, model, ids, tree, with_id, None)
+            .level(&mut budget, model, ids, tree, with_id, Own::Plain)
             .await;
         self.fits(model, batch)
     }
 
     /// The batch of `tree` for the rows `ids` of `model` (with `id`), like [`Loader::load`], when
     /// every one of them still meets `when` (a condition on [`ROOT_ALIAS`]): the root rows are read
-    /// with `when` and `FOR NO KEY UPDATE` in the same statement as their own columns, so a row
-    /// another transaction is changing is waited for and then checked again, and none can change
-    /// before this one commits. No statement more than [`Loader::load`] when the tree reads an own
-    /// column of the model; one when it reads none.
+    /// with `when` and locked in the mode `lock` (the one the writes that follow want, so that none
+    /// raises it later) in the same statement as their own columns, so a row another transaction is
+    /// changing is waited for and then checked again, and none can change before this one commits. No
+    /// statement more than [`Loader::load`] when the tree reads an own column of the model; one when it
+    /// reads none.
     ///
     /// # Errors
     /// As [`Loader::load`].
@@ -658,7 +660,7 @@ impl Loader<'_> {
         model: &Model,
         ids: &[i64],
         tree: &Tree,
-        when: &Cond,
+        (lock, when): (RowLock, &Cond),
     ) -> Result<Locked, LogicFault> {
         let mut budget = self.budget();
         count(model, &mut budget, bytes_of(ids.len(), ID_BYTES))?;
@@ -673,7 +675,7 @@ impl Loader<'_> {
             model,
             &idents,
             &unique,
-            (Some(when), self.hidden.then_some(self.registry)),
+            (Some((lock, when)), self.hidden.then_some(self.registry)),
             (&mut budget, &cost),
         )
         .await
@@ -700,6 +702,12 @@ impl Loader<'_> {
     /// The batch of `tree` for rows not inserted yet: own columns from their values, a `ref` path
     /// through the row it names, a `ref_many` through the targets given, and `children` empty
     /// (nothing can point at a row before it exists). No `id` column.
+    ///
+    /// The rows a `ref` or `ref_many` path names are locked `FOR KEY SHARE` before or as they are read,
+    /// as the insert's key check does a moment later: a write of what is read there takes its rows alone
+    /// ([`crate::Plan::read_through`]), so it is either seen here or waits for the new rows and finds
+    /// them (docs/decisions.md 2.2 "Values read through references", #998). One statement more only for
+    /// rows no own column of which is read.
     ///
     /// # Errors
     /// As [`Loader::load`].
@@ -733,8 +741,8 @@ impl Loader<'_> {
         Ok(batch)
     }
 
-    /// One level of a load: [`Loader::load`] under the load's `budget`, its own columns from `read`
-    /// when the caller read them already ([`Loader::level_rows`]).
+    /// One level of a load: [`Loader::load`] under the load's `budget`, its own columns read as `own`
+    /// says.
     fn level<'b>(
         &'b self,
         budget: &'b mut ReadBudget,
@@ -742,20 +750,26 @@ impl Loader<'_> {
         ids: &'b [i64],
         tree: &'b Tree,
         with_id: bool,
-        read: Option<HashMap<i64, Vec<Option<Value>>>>,
+        own: Own,
     ) -> Loading<'b> {
         Box::pin(async move {
             let columns = columns_of(model, tree)?;
             let unique = unique_ids(ids);
             let times = Times::of_ids(ids);
-            let rows = if let Some(rows) = read {
-                rows
-            } else {
-                let own = (&columns[..], &unique[..], &times);
-                self.own_rows(budget, model, own, tree, with_id)
-                    .await?
-                    .unwrap_or_default()
-            };
+            let level = (&columns[..], &unique[..], &times);
+            let rows = match own {
+                Own::Read(rows) => Some(rows),
+                Own::Plain => {
+                    self.own_rows(budget, model, level, (tree, with_id), None)
+                        .await?
+                }
+                Own::Named => {
+                    let lock = Some(RowLock::KeyShare);
+                    self.own_rows(budget, model, level, (tree, with_id), lock)
+                        .await?
+                }
+            }
+            .unwrap_or_default();
             let root = Root {
                 ids,
                 unique: &unique,
@@ -826,7 +840,7 @@ impl Loader<'_> {
             count(model, budget, bytes_of(offsets.len(), OFFSET_BYTES))?;
             count(model, budget, bytes_of(child_ids.len(), ID_BYTES))?;
             let child = self
-                .level(budget, target, &child_ids, sub, true, None)
+                .level(budget, target, &child_ids, sub, true, Own::Named)
                 .await?;
             let children =
                 Children::new(offsets, child).map_err(|e| shape(model, name, e.message))?;
@@ -1032,35 +1046,57 @@ impl Loader<'_> {
         let columns = columns_of(model, tree)?;
         let unique = unique_ids(ids);
         let times = Times::of_ids(ids);
-        self.own_rows(budget, model, (&columns, &unique, &times), tree, with_id)
+        let level = (&columns[..], &unique[..], &times);
+        self.own_rows(budget, model, level, (tree, with_id), None)
             .await
     }
 
-    /// [`Loader::level_rows`] with the level's own columns, its ids once each and their repeats.
+    /// [`Loader::level_rows`] with the level's own columns, its ids once each and their repeats. With
+    /// `lock` the rows are locked in that mode, and read for it even when no own column is asked.
     async fn own_rows(
         &self,
         budget: &mut ReadBudget,
         model: &Model,
         (columns, unique, times): (&[(String, Ident)], &[i64], &Times),
-        tree: &Tree,
-        with_id: bool,
+        (tree, with_id): (&Tree, bool),
+        lock: Option<RowLock>,
     ) -> Result<Option<HashMap<i64, Vec<Option<Value>>>>, LogicFault> {
         let idents: Vec<Ident> = columns.iter().map(|(_, c)| c.clone()).collect();
-        if idents.is_empty() {
+        if idents.is_empty() && (lock.is_none() || unique.is_empty()) {
             return Ok(None);
         }
         let costs = costs(model, tree, columns, with_id);
         let cost = |row: &Row| row_cost(&costs, times, row);
         let hide = self.hidden.then_some(self.registry);
+        let every = Cond::True;
         rows_by_id(
             self.tx,
             model,
             &idents,
             unique,
-            (None, hide),
+            (lock.map(|lock| (lock, &every)), hide),
             (budget, &cost),
         )
         .await
         .map(Some)
+    }
+}
+
+// ── Rows read by naming them | docs/decisions.md 2.2 "Values read through references", #998 ──
+
+/// How one level of a load gets its own columns ([`Loader::level`]).
+enum Own {
+    /// They were read already ([`Loader::level_rows`]).
+    Read(HashMap<i64, Vec<Option<Value>>>),
+    /// A plain read, when the level reads one.
+    Plain,
+    /// The rows a new row names: read locked `FOR KEY SHARE`, also when the level reads no own column,
+    /// since what hangs from them is then read by a later statement.
+    Named,
+}
+
+impl Own {
+    fn of(read: Option<HashMap<i64, Vec<Option<Value>>>>) -> Self {
+        read.map_or(Self::Plain, Self::Read)
     }
 }

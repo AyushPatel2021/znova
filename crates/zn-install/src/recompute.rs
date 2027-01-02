@@ -7,7 +7,8 @@
 //! A data migration: keyset pages in id order, one transaction per page that writes the changed values
 //! and the step's cursor (`zn_module_step`) together, so a run that stopped resumes after the last page
 //! that committed and a second run changes nothing (only values that differ are written). A page
-//! locks its rows as it reads them (`FOR NO KEY UPDATE`, in id order like a write's wave) and holds
+//! locks its rows as it reads them (`FOR NO KEY UPDATE`, or `FOR UPDATE` when others read what it
+//! writes through a reference, [`zn_logic::written_lock`]; in id order like a write's wave) and holds
 //! them until it commits, so an edit of one of them between the read and the write waits for the
 //! page and is never overwritten with a value computed from what it replaced; an edit already in
 //! flight is waited for (at most [`crate::PageLock`], below the request writers' lock wait, then
@@ -220,7 +221,7 @@ async fn page(
     model: &Model,
     columns: &[Ident],
     after: i64,
-    rows: NonZeroU32,
+    (rows, lock): (NonZeroU32, RowLock),
 ) -> Result<Page, InstallError> {
     let alias = ident("r")?;
     let col = |c: &Ident| Col {
@@ -252,7 +253,7 @@ async fn page(
     };
     // Locked until the page commits: see the module documentation.
     let found = tx
-        .select_for_update(&q, RowLock::NoKeyUpdate)
+        .select_for_update(&q, lock)
         .await
         .map_err(InstallError::db(format!("reading {}", model.id)))?;
     let mut page = Page {
@@ -625,7 +626,12 @@ async fn one_page(
         .map_err(InstallError::db("opening a transaction"))?;
     // The page holds its first row from this read on: its hold is timed from here to the commit.
     let locking = Instant::now();
-    let page = page(&tx, model, p.columns, cursor, rows).await?;
+    // Alone when rows name these to read what the page writes: a row another request has open is then
+    // waited for, and the pass over its model that follows finds it (docs/decisions.md 2.2 "Values read
+    // through references", #998).
+    let fields = p.group.fields.iter().map(String::as_str);
+    let lock = zn_logic::written_lock(job.plan.read_through(model.handle(), fields));
+    let page = page(&tx, model, p.columns, cursor, (rows, lock)).await?;
     let Some(&last) = page.ids.last() else {
         tx.rollback()
             .await
