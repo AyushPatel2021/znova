@@ -436,3 +436,157 @@ async fn taking_a_bridge_off_the_module_path_asks_only_when_it_holds_something()
     assert_eq!(loose(&t).await?, [] as [String; 0]);
     Ok(())
 }
+
+// ── logic over a required field without a value | docs/decisions.md 5 ──
+
+/// A part's tag is its box's label, or that twice: a function that takes the label for given.
+const TAGS: &str = r#"function tags(batch, times) {
+  const box = batch.cols["box"], tag = [];
+  for (let i = 0; i < batch.length; i += 1) {
+    tag.push(box.cols["label"][box.offsets[i]].repeat(times));
+  }
+  return { cols: { tag } };
+}
+export function tagOf(batch) { return tags(batch, 1); }
+export function tagTwice(batch) { return tags(batch, 2); }
+"#;
+
+/// Module `bits` at `version`: it ships the boxes `b1` and `b2` (labels A and B) and parts, each in
+/// its box, with the stored `tag` that `function` computes.
+fn bits(
+    path: &ModulePath,
+    version: &str,
+    (function, required): (&str, bool),
+    parts: &[(&str, &str)],
+) -> Result<Vec<Module>> {
+    let mut tag = text("tag", 2, required);
+    tag["readonly"] = json!(true);
+    tag["compute"] = json!({"function": function, "store": true, "depends": ["box.label"]});
+    let part = json!([to("box", 1, "bits:box", "restrict", true), tag]);
+    let models = json!([
+        model("bits:box", 1, &json!([text("label", 1, true)])),
+        {"id": "bits:part", "stable_id": 2, "label": "Part", "help": "A part", "fields": part},
+    ]);
+    let mut manifest = module("bits", version, &[], &models, &json!([]));
+    manifest["logic"] = json!({"file": "dist/logic.js",
+        "sha256": zn_install::bundle::sha256_hex(TAGS.as_bytes()),
+        "exports": ["tagOf", "tagTwice"], "files": [{"path": "models/part.ts", "line": 1}]});
+    let dir = path
+        .write(&manifest, Some(TAGS), Some(&empty_lock()))?
+        .join("data");
+    std::fs::create_dir_all(&dir)?;
+    let boxes = json!([{"key": "b1", "values": {"label": "A"}},
+                       {"key": "b2", "values": {"label": "B"}}]);
+    let parts: Vec<Json> = parts
+        .iter()
+        .map(|(key, of)| json!({"key": key, "values": {"box": {"$key": format!("bits.{of}")}}}))
+        .collect();
+    for (name, records) in [("box", boxes), ("part", json!(parts))] {
+        let file = json!({"format": 1, "model": format!("bits:{name}"), "records": records});
+        std::fs::write(dir.join(format!("{name}.json")), file.to_string())?;
+    }
+    path.load()
+}
+
+/// The first tenant's box `b1` holds no label, as one made while a bridge waited.
+async fn unlabelled(t: &TestDb) -> Result {
+    let said = refused(
+        t,
+        "ALTER TABLE bits_box ALTER COLUMN label DROP NOT NULL; \
+         UPDATE bits_box SET label = NULL WHERE label = 'A'",
+    )
+    .await?;
+    assert_eq!(said, "");
+    Ok(())
+}
+
+async fn tags(t: &TestDb, tenant: zn_sql::query::TenantId) -> Result<Vec<Option<String>>> {
+    let read = rows(t.db(), tenant, "bits_part", &["tag"]).await?;
+    Ok(read
+        .into_iter()
+        .map(|mut r| match r.pop().flatten() {
+            Some(zn_sql::query::Value::Text(s)) => Some(s),
+            _ => None,
+        })
+        .collect())
+}
+
+fn words(of: &[&str]) -> Vec<Option<String>> {
+    of.iter().map(|s| Some((*s).to_owned())).collect()
+}
+
+#[tokio::test]
+async fn an_install_passes_over_the_records_without_a_value_and_reports_them() -> Result {
+    let (t, executor) = database().await?;
+    let path = ModulePath::new()?;
+    let two = [("p1", "b1"), ("p2", "b2")];
+    let first = bits(&path, "1.0.0", ("tagOf", false), &two)?;
+    executor.run(&first, &[T1, T2], &options()).await?;
+    assert_eq!(tags(&t, T1).await?, words(&["A", "B"]));
+    unlabelled(&t).await?;
+    // Another function, so every tag is computed again, and one more part in the same box.
+    let three = [("p1", "b1"), ("p2", "b2"), ("p3", "b1")];
+    let next = bits(&path, "1.1.0", ("tagTwice", false), &three)?;
+    let outcome = executor.run(&next, &[T1, T2], &options()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    assert_eq!(
+        tags(&t, T1).await?,
+        [Some("A".to_owned()), Some("BB".to_owned()), None]
+    );
+    assert_eq!(tags(&t, T2).await?, words(&["AA", "BB", "AA"]));
+    let parts = rows(t.db(), T1, "bits_part", &["id"]).await?;
+    let id = |at: usize| match parts[at][0] {
+        Some(zn_sql::query::Value::Int(id)) => id,
+        ref other => panic!("{other:?}"),
+    };
+    for report in &outcome.tenants {
+        let left: Vec<_> = report.empty.computes.iter().collect();
+        if report.tenant == T1 {
+            // The part the data made without a tag is counted once, by the pass that read it again.
+            let [("bits:part", "tag", records)] = left.as_slice() else {
+                return Err(format!("{left:?}").into());
+            };
+            assert_eq!((records.count, &records.first), (2, &vec![id(0), id(2)]));
+        } else {
+            assert!(left.is_empty(), "{left:?}");
+        }
+        assert!(report.empty.constraints.is_empty());
+    }
+    // The label comes back, and the next computation leaves none out.
+    let said = refused(&t, "UPDATE bits_box SET label = 'C' WHERE label IS NULL").await?;
+    assert_eq!(said, "");
+    let last = bits(&path, "1.2.0", ("tagOf", false), &three)?;
+    let outcome = executor.run(&last, &[T1, T2], &options()).await?;
+    assert!(outcome.tenants.iter().all(|t| t.empty.is_empty()));
+    assert_eq!(tags(&t, T1).await?, words(&["C", "B", "C"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shipped_record_whose_required_compute_cannot_run_holds_its_tenant() -> Result {
+    let (t, executor) = database().await?;
+    let path = ModulePath::new()?;
+    let two = [("p1", "b1"), ("p2", "b2")];
+    let first = bits(&path, "1.0.0", ("tagOf", true), &two)?;
+    executor.run(&first, &[T1, T2], &options()).await?;
+    unlabelled(&t).await?;
+    // A record of the tenant keeps the tag it has: nobody is held for it.
+    let next = bits(&path, "1.1.0", ("tagTwice", true), &two)?;
+    let outcome = executor.run(&next, &[T1, T2], &options()).await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    assert_eq!(tags(&t, T1).await?, words(&["A", "BB"]));
+    // One the release ships would be made without a tag.
+    let three = [("p1", "b1"), ("p2", "b2"), ("p3", "b1")];
+    let more = bits(&path, "1.2.0", ("tagTwice", true), &three)?;
+    let outcome = executor.run(&more, &[T1, T2], &options()).await?;
+    let [held] = outcome.held.as_slice() else {
+        return Err(format!("expected one hold, got {:?}", outcome.held).into());
+    };
+    assert_eq!((held.tenant, held.code.as_str()), (T1, "ZN-M089"));
+    for part in ["bits:part.tag", "label of bits:box"] {
+        assert!(held.message.contains(part), "{part}: {}", held.message);
+    }
+    assert_eq!(tags(&t, T1).await?, words(&["A", "BB"]), "rolled back");
+    assert_eq!(tags(&t, T2).await?, words(&["AA", "BB", "AA"]));
+    Ok(())
+}

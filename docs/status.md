@@ -286,7 +286,7 @@ A bridge whose other module is not installed waits without holding up anyone (#1
 a bridge holds from before stays until it returns (`zn_schema_release.held` and `loose`, `install-0016-held`). A delete
 follows its references as before, in the request and in a delete job (`zn_schema::held_keys`, `crates/zn-install/src/cascade.rs`,
 `crates/zn-server/src/cascade/edges.rs`). Logic passes over a record whose required field holds no value yet
-(`crates/zn-logic/src/empty.rs`). Next: the data half, which fills the stored computes of a bridge that becomes
+(`crates/zn-logic/src/empty.rs`, `crates/zn-server/tests/empty_inputs.rs`). Next: the data half, which fills the stored computes of a bridge that becomes
 active (`install-0017-active`), and a required stored compute added to a table with records.
 
 ## Tooling, private research, release checklist
