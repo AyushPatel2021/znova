@@ -1216,7 +1216,9 @@ async fn a_write_that_waited_judges_a_negated_exists_on_the_new_version_of_the_r
                         },
                         not_blue(),
                     ]);
-                    let rows = tx.select_for_update(&items(1, &["id"], only)).await?;
+                    let rows = tx
+                        .select_for_update(&items(1, &["id"], only), RowLock::NoKeyUpdate)
+                        .await?;
                     u64::try_from(rows.len()).unwrap_or(u64::MAX)
                 }
             })

@@ -120,7 +120,10 @@ fn every_statement_that_only_reads_writes_not_exists() {
 fn every_statement_that_locks_or_writes_keeps_the_subplan() {
     let plain = || sel(no_group("l"));
     let cases = [
-        ("select for update", select_for_update(&plain())),
+        (
+            "select for update",
+            select_for_update(&plain(), RowLock::NoKeyUpdate),
+        ),
         (
             "select for update skip locked",
             select_for_update_skip_locked(&plain()),
