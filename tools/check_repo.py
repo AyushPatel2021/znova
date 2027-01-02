@@ -21,10 +21,12 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
+from typing import Any
 
-CODE = re.compile(r"\bZN-[A-Z]\d{3}\b")
+# `\bZN-...`, with the boundary looked at after the plain text, which the engine then finds without trying each offset.
+CODE = re.compile(r"ZN-(?<!\wZN-)[A-Z]\d{3}\b")
 SHA_PIN = re.compile(r"^\s*-?\s*uses:\s*[\w.-]+/[\w./-]+@[0-9a-f]{40}\b")
 USES = re.compile(r"^\s*-?\s*uses:\s*(\S+)")
 EXACT = re.compile(r"^\d+\.\d+\.\d+$")
@@ -34,9 +36,17 @@ UNSAFE_CRATE = "crates/zn-runtime/Cargo.toml"
 UNSAFE_CODE = re.compile(r"\bunsafe\s*(\{|\(|fn\b|impl\b|trait\b|extern\b)|\b(allow|expect)\s*\([^)]*\bunsafe_code\b"
                          r"|\b(no_mangle|export_name|link_section)\b")
 # Comments (block comments nest, as in Rust) and string, raw-string and char literals: blanked (newlines
-# kept) by `blank_rust` before every source scan. This finds where each one starts.
-RUST_NOISE = re.compile(r"//|/\*|(?<!\w)[bc]?r(#*)\"|(?:(?<!\w)[bc])?\""
-                        r"|'(?:\\(?:u\{[0-9a-fA-F]{1,6}\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'")
+# kept) by `blank_rust` before every source scan. Each match is one whole token, its last group naming it
+# (`RUST_TOKEN_KINDS`) and, for a string, holding its body; only a block comment that nests or never ends matches as
+# its opening alone, and `rust_tokens` follows it. Every alternative starts with a plain character, so the engine
+# skips to the next one of them; a prefix's "no word character before it" is looked at after it (`b(?<!\w.)`).
+RUST_NOISE = re.compile(r"""//([^\n]*+)|/\*((?:[^*/]++|\*(?!/)|/(?!\*))*+)\*/|/(\*)"""
+                        r"""|"((?:[^"\\]++|\\.)*+\\?)(?:"|\Z)"""
+                        r"""|b(?<!\w.)"((?:[^"\\]++|\\.)*+\\?)(?:"|\Z)|c(?<!\w.)"((?:[^"\\]++|\\.)*+\\?)(?:"|\Z)"""
+                        r"""|r(?<!\w.)(#*)"(.*?)(?:"\7|\Z)|b(?<!\w.)r(#*)"(.*?)(?:"\9|\Z)|c(?<!\w.)r(#*)"(.*?)(?:"\11|\Z)"""
+                        r"""|'(\\(?:u\{[0-9a-fA-F]{1,6}\}|x[0-9a-fA-F]{2}|[^\n])|[^'\\\n])'""", re.S)
+RUST_TOKEN_KINDS = {1: "comment", 2: "comment", 3: "open", 4: "string", 5: "string", 6: "string", 8: "string",
+                    10: "string", 12: "string", 13: "char"}
 # zn-runtime's own lint table: the workspace lints with these overrides, nothing else.
 UNSAFE_CRATE_LINTS = {"rust": {"unsafe_code": "deny"}, "clippy": {"undocumented_unsafe_blocks": "deny"}}
 # CLAUDE.md rule 12: only zn-egress opens outbound connections or resolves names. Besides the four named
@@ -79,7 +89,7 @@ EGRESS_RENAME = re.compile(r"\bhyper(?:_util)?\s*::\s*\*|\b(?:use|crate)\s+(?:::
 UNBOUNDED_TYPES = {"Control": "connect", "Admin": "connect", "DbConfig": "new"}
 CFG_TEST_MOD = re.compile(r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*([;{])")
 ALIAS_AS = re.compile(r"\b(?:r#)?(\w+)\s+as\s+(?:r#)?(\w+)")
-ALIAS_TYPE = re.compile(r"\btype\s+(?:r#)?(\w+)\s*(?:<[^;{}]*?>)?\s*(?:where\b[^=;{}]*)?=\s*([^;{}]*);")
+ALIAS_TYPE = re.compile(r"type(?<!\wtype)\s+(?:r#)?(\w+)\s*(?:<[^;{}]*?>)?\s*(?:where\b[^=;{}]*)?=\s*([^;{}]*);")
 LAST_SEGMENT = re.compile(r"(?:^|::)\s*(?:r#)?(\w+)\s*$")
 # A connection opened without a lane's limits: `open_owned` only where the bounded paths and the test-only
 # owner connection are built; tokio-postgres's own connect only in db.rs (tls.rs's TLS handshake
@@ -95,8 +105,11 @@ def git(*args: str, cwd: Path) -> str:
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
 
 
-# The index's text of every tracked file while `run` checks one tree (keyed by its root), so each file is read once.
+# The index's text of every tracked file while `run` checks one tree (keyed by its root), so each file is read once:
+# INDEX_MANY as `read_many` gives it, INDEX_TEXT what `read` may answer from. The checks share these very strings, so
+# what is derived from one (`blank_rust`, `rust_literals`, `test_mod_ranges`) is worked out once per run too.
 INDEX_TEXT: dict[Path, dict[str, str]] = {}
+INDEX_MANY: dict[Path, dict[str, str]] = {}
 
 
 def read(path: str, cwd: Path) -> str | None:
@@ -192,7 +205,7 @@ def check_docs(files: list[str], cwd: Path, staged: bool, base: str | None = Non
     documented = set(CODE.findall(codes_doc))
     for f in files:
         if f.startswith(("crates/", "packages/", "modules/")):
-            for code in sorted(set(CODE.findall(read(f, cwd) or "")) - documented):
+            for code in sorted(codes_in(read(f, cwd) or "") - documented):
                 errors.append(f"{f}: {code} is not listed in docs/error-codes.md")
     register = read("DEPENDENCIES.md", cwd) or ""
     listed = set(re.findall(r"^\|\s*([@\w./-]+)\s*\|", register, re.M))
@@ -233,12 +246,13 @@ def rust_crates(files: list[str], cwd: Path) -> tuple[set[str], list[str]]:
 
 def check_unsafe(files: list[str], cwd: Path) -> list[str]:
     crates, errors = rust_crates(files, cwd)
+    in_crate = under(crates)
     for f in files:
-        if f.endswith(".rs") and f != UNSAFE_FILE and any(f.startswith(f"{d}/") for d in crates):
+        if f.endswith(".rs") and f != UNSAFE_FILE and f.startswith(in_crate):
             # The whole file with comments and literals blanked, so attributes and blocks split over lines
             # match and nothing quoted does.
             code = blank_rust(read(f, cwd) or "")
-            for m in UNSAFE_CODE.finditer(code):
+            for m in finds(UNSAFE_CODE, code):
                 n = code.count("\n", 0, m.start()) + 1
                 errors.append(f"{f}:{n}: unsafe code is allowed only in {UNSAFE_FILE}")
     workspace = tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("lints", {})
@@ -262,7 +276,8 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
     # 3,800 processes were 28 of the 52 seconds a commit waited). Held for this run only. An entry read_many gives
     # as empty (a non-blob, or an empty file) or with U+FFFD (not UTF-8, which `git show` would refuse) is left out,
     # so `read` gives it exactly as before.
-    INDEX_TEXT[cwd] = {p: t for p, t in read_many(files, cwd).items() if t and "\ufffd" not in t}
+    INDEX_MANY[cwd] = read_many(files, cwd)
+    INDEX_TEXT[cwd] = {p: t for p, t in INDEX_MANY[cwd].items() if t and "\ufffd" not in t}
     try:
         # The checks below parse the manifests: a broken one is named here instead of ending in a traceback.
         broken = check_manifests(files, cwd)
@@ -289,7 +304,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_migration_ids(files, cwd) + check_test_output(files, cwd)
                 + check_overriding(files, cwd) + check_branch_check(files, cwd))
     finally:
-        del INDEX_TEXT[cwd]
+        del INDEX_TEXT[cwd], INDEX_MANY[cwd]
 
 
 def self_test() -> None:
@@ -616,6 +631,7 @@ def self_test() -> None:
     test_output_self_test()
     overriding_self_test()
     branch_check_self_test()
+    needed_words_self_test()
     print("check_repo self-test passed")
 
 
@@ -697,11 +713,11 @@ LIMIT = "a database pool without explicit limits"
 
 def check_egress(files: list[str], cwd: Path) -> list[str]:
     crates, _ = rust_crates(files, cwd)
-    errors = []
+    errors, in_crate = [], under(crates)
     for f in files:
-        if f.endswith(".rs") and not f.startswith(EGRESS_DIR) and any(f.startswith(f"{d}/") for d in crates):
+        if f.endswith(".rs") and not f.startswith(EGRESS_DIR) and f.startswith(in_crate):
             code = blank_rust(read(f, cwd) or "")
-            for m in EGRESS_CODE.finditer(code):
+            for m in finds(EGRESS_CODE, code):
                 n = code.count("\n", 0, m.start()) + 1
                 errors.append(f"{f}:{n}: outbound network ({' '.join(m.group(0).split())}) is allowed only in "
                               f"{EGRESS_DIR} (CLAUDE.md rule 12)")
@@ -715,7 +731,7 @@ def egress_hidden(code: str) -> list[tuple[int, str]]:
     """The hyper client modules reached through a braced group, a glob or a renamed crate (`EGRESS_GROUP`,
     `EGRESS_RENAME`): each with its line."""
     found = []
-    for m in EGRESS_GROUP.finditer(code):
+    for m in finds(EGRESS_GROUP, code):
         depth, end = 1, m.end()
         while end < len(code) and depth:
             depth += {"{": 1, "}": -1}.get(code[end], 0)
@@ -723,7 +739,7 @@ def egress_hidden(code: str) -> list[tuple[int, str]]:
         inner = EGRESS_GROUP_INNER.search(code, m.end(), end)
         if inner:
             found.append((code.count("\n", 0, inner.start()) + 1, f"hyper group: {inner.group(0)}"))
-    for m in EGRESS_RENAME.finditer(code):
+    for m in finds(EGRESS_RENAME, code):
         found.append((code.count("\n", 0, m.start()) + 1, f"hyper renamed: {' '.join(m.group(0).split())}"))
     return found
 
@@ -774,25 +790,8 @@ def without_test_mods(code: str) -> tuple[str, int | None]:
     nothing before or after one is skipped. Comments and literals are blanked already, so braces count true.
     Fails closed: the second value is the line of a test module whose braces never close (nothing is blanked
     for it), else None."""
-    out = list(code)
-    for m in CFG_TEST_MOD.finditer(code):
-        if m.group(2) != "{":
-            continue
-        depth, end = 0, None
-        for i in range(m.end() - 1, len(code)):
-            if code[i] == "{":
-                depth += 1
-            elif code[i] == "}":
-                depth -= 1
-                if depth == 0:
-                    end = i + 1
-                    break
-        if end is None:
-            return code, code.count("\n", 0, m.start()) + 1
-        for i in range(m.start(), end):
-            if out[i] != "\n":
-                out[i] = " "
-    return "".join(out), None
+    ranges, open_at = test_mod_ranges(code)
+    return (code if open_at is not None else blanked(code, ranges)), open_at
 
 
 def unbounded_names(blank: dict[str, str]) -> dict[str, str]:
@@ -809,12 +808,7 @@ def alias_names(blank: dict[str, str], base: dict[str, str]) -> dict[str, str]:
     while grew:
         grew = False
         for code in blank.values():
-            pairs = ALIAS_AS.findall(code)
-            for alias, target in ALIAS_TYPE.findall(code):
-                last = LAST_SEGMENT.search(target)
-                if last:
-                    pairs.append((last.group(1), alias))
-            for name, alias in pairs:
+            for name, alias in alias_pairs(code):
                 if name in names and alias not in names:
                     names[alias] = names[name]
                     grew = True
@@ -825,35 +819,34 @@ def check_limits(files: list[str], cwd: Path) -> list[str]:
     """Outside tests, every database pool and connection is built with explicit limits (UNBOUNDED_TYPES and
     their aliases, RAW_OPEN, RAW_CONNECT)."""
     crates, _ = rust_crates(files, cwd)
+    src = under(crates, "src")
     sources = [f for f in files if f.endswith(".rs") and not f.startswith(f"crates/{TESTKIT}/")
-               and any(f.startswith(f"{d}/src/") for d in crates)]
+               and f.startswith(src)]
     blank = {f: blank_rust(read(f, cwd) or "") for f in sources}
     patterns = []
     for name, call in unbounded_names(blank).items():
         n = re.escape(name)
-        patterns.append(re.compile(rf"\b(?:r#)?{n}\s*::\s*(?:r#)?{call}\b"
-                                   rf"|<\s*(?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*(?:r#)?{n}\b"
-                                   rf"(?:\s+as\s+[\w:\s<>,]*?)?\s*>\s*::"))
-    # Files of `#[cfg(test)] mod name;`: name.rs and everything under name/ beside the declaring file.
-    test_only = []
-    for f, code in blank.items():
-        base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
-        test_only += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
+        patterns.append((name, re.compile(
+            rf"\b(?:r#)?{n}\s*::\s*(?:r#)?{call}\b"
+            rf"|<\s*(?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*(?:r#)?{n}\b"
+            rf"(?:\s+as\s+[\w:\s<>,]*?)?\s*>\s*::")))
+    in_test_mod = test_mod_files(blank)
     errors = []
     for f, code in blank.items():
-        if any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_only):
+        if in_test_mod(f):
             continue
         code, open_at = without_test_mods(code)
         if open_at is not None:
             errors.append(f"{f}:{open_at}: a #[cfg(test)] mod whose braces never close, so the limits gate "
                           "cannot tell where it ends; the whole file is checked")
-        own = list(patterns)
+        # A name's pattern holds the name itself, so a file without the name has no match.
+        own = [pattern for name, pattern in patterns if name in code]
         if f not in RAW_OPEN_FILES:
             own.append(RAW_OPEN)
         if f not in RAW_CONNECT_FILES:
             own.append(RAW_CONNECT)
         for pattern in own:
-            for m in pattern.finditer(code):
+            for m in finds(pattern, code):
                 n = code.count("\n", 0, m.start()) + 1
                 name = " ".join(m.group(0).rstrip("(").split())
                 errors.append(f"{f}:{n}: a database pool without explicit limits ({name}); use DbConfig::requests, "
@@ -970,7 +963,8 @@ CLOCK_CONDITION = re.compile(r"\b(?:while|if)\b(?!\s+let\b)[^{};]*\{")
 def split_top(code: str, at: str) -> list[str]:
     """`code` split at each `at` outside every bracket."""
     parts, depth, last = [], 0, 0
-    for k, c in enumerate(code):
+    for m in brackets_or(at).finditer(code):
+        k, c = m.start(), m.group(0)
         depth += c in "([{"
         depth -= c in ")]}"
         if c == at and depth == 0:
@@ -983,8 +977,8 @@ def top_end(code: str, start: int, stops: str) -> int:
     """The offset of the first of `stops` from `start` outside every bracket, or of the bracket that closes the
     one holding `start`, or the end of `code`."""
     depth = 0
-    for k in range(start, len(code)):
-        c = code[k]
+    for m in brackets_or(stops).finditer(code, start):
+        k, c = m.start(), m.group(0)
         if depth == 0 and (c in stops or c in ")]}"):
             return k
         depth += c in "([{"
@@ -1034,12 +1028,17 @@ def upper_bound(condition: str, names: set[str], is_measured: Callable[[str, set
 def clock_bounds(code: str) -> list[tuple[int, str]]:
     """(offset, function) of each assertion of an upper bound in blanked `code` (see CLOCK_BOUND)."""
     found: dict[int, str] = {}
+    # Without a clock word (MEASURED's) nothing is measured, so no name and no bound can be.
+    if not may_hold(MEASURED, code):
+        return []
     for f in RUST_FN.finditer(code):
         # past the parameter list: the body's brace, or `;` for a signature without one
         open_at = top_end(code, closing(code, top_end(code, f.end(), "(")) + 1, "{;")
         if open_at >= len(code) or code[open_at] != "{":
             continue
         body = code[open_at:closing(code, open_at) + 1]
+        if not may_hold(MEASURED, body):
+            continue
         names = measured_names(body[1:-1])
         for a in ASSERT_CALL.finditer(body):
             condition = body[a.end():top_end(body, a.end(), ",")]
@@ -1056,29 +1055,29 @@ def check_clock_bounds(files: list[str], cwd: Path, allowed: dict[str, tuple[int
     else:
         listed = True
     crates, _ = rust_crates(files, cwd)
-    sources = [f for f in files if f.endswith(".rs") and any(f.startswith(f"{d}/{t}/") for d in crates
-                                                             for t in ("src", "tests"))]
+    scanned, tests = under(crates, "src", "tests"), under(crates, "tests")
+    sources = [f for f in files if f.endswith(".rs") and f.startswith(scanned)]
     blank = {f: blank_rust(code) for f, code in read_many(sources, cwd).items()}
-    test_mods = []  # `#[cfg(test)] mod name;`: name.rs and everything under name/ beside the declaring file
-    for f, code in blank.items():
-        stem = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
-        test_mods += [f"{stem}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
+    in_test_mod = test_mod_files(blank)
     errors = clock_open_grown(files, cwd, base) if base else []
     matches: dict[str, list[str]] = {}
     kinds: dict[str, str] = {}  # how a finding names its unit: `fn` (Rust, a TypeScript function) or `test`
     for f, code in blank.items():
-        whole = any(f.startswith(f"{d}/tests/") for d in crates) \
-            or any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_mods)
+        if not may_hold(MEASURED, code):
+            continue
+        whole = f.startswith(tests) or in_test_mod(f)
         if not whole:
-            # Only the test modules: what without_test_mods keeps is blanked away (braces that never close
+            # Only the test modules: everything around them is blanked away (braces that never close
             # keep the whole file).
-            outside, open_at = without_test_mods(code)
+            ranges, open_at = test_mod_ranges(code)
             if open_at is None:
-                code = "".join(c if c == "\n" or c != o else " " for c, o in zip(code, outside))
+                code = only(code, ranges)
         for at, function in clock_bounds(code):
             matches.setdefault(f"{f}::{function}", []).append(f"{f}:{code.count(chr(10), 0, at) + 1}")
     # TypeScript tests (#745): every `*.test.ts`, read whole.
     for f, original in read_many([f for f in files if f.endswith(TEST_FILE_SUFFIX)], cwd).items():
+        if not may_hold(TS_CLOCK_READ, original):
+            continue  # blank_ts only takes words away, and nothing is measured without one of these
         code = blank_ts(original)
         for at, unit, kind in ts_clock_bounds(code, original):
             matches.setdefault(f"{f}::{unit}", []).append(f"{f}:{code.count(chr(10), 0, at) + 1}")
@@ -1099,7 +1098,7 @@ def check_clock_bounds(files: list[str], cwd: Path, allowed: dict[str, tuple[int
 
 def allowlist_entries(source: str, name: str) -> dict[str, tuple[int, str]] | None:
     """The allowlist `name` as written in a version of this file, or None when that version has none."""
-    for node in ast.parse(source).body:
+    for node in parsed(source).body:
         if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
             target = node.targets[0] if isinstance(node, ast.Assign) else node.target
             if getattr(target, "id", "") == name:
@@ -1307,7 +1306,7 @@ def check_vectors(files: list[str], cwd: Path) -> list[str]:
 # in code or in its comments (a `Fair` is reached through its holder's method; the file says which). A file with
 # a `Fair::new` is matched by its path, in code or comments.
 METRICS_FILE = "crates/zn-server/src/metrics.rs"
-STATS_FN = re.compile(r"\bpub\s+fn\s+(\w+)\s*(?:<[^>]*>)?\s*\(\s*&\s*self\b([^)]*)\)\s*"
+STATS_FN = re.compile(r"pub(?<!\wpub)\s+fn\s+(\w+)\s*(?:<[^>]*>)?\s*\(\s*&\s*self\b([^)]*)\)\s*"
                       r"(?:->\s*(?:[\w]+::)*(\w+))?")
 # An item `impl` starts its line (an argument's or a return's `impl Trait` does not).
 IMPL_OF = re.compile(r"^[ \t]*(?:unsafe\s+)?impl\b\s*(?:<[^{]*?>)?\s*(?:[\w:]+(?:<[^{]*?>)?\s+for\s+)?"
@@ -1336,22 +1335,20 @@ def reporting(m: re.Match, code: str = "") -> str | None:
 
 def check_stats(files: list[str], cwd: Path) -> list[str]:
     crates, _ = rust_crates(files, cwd)
-    sources = [f for f in files if f.endswith(".rs") and any(f.startswith(f"{d}/src/") for d in crates)]
+    src = under(crates, "src")
+    sources = [f for f in files if f.endswith(".rs") and f.startswith(src)]
     blank = {f: blank_rust(read(f, cwd) or "") for f in sources}
-    test_only = []
-    for f, code in blank.items():
-        base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
-        test_only += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
+    in_test_mod = test_mod_files(blank)
     named = read(METRICS_FILE, cwd) or "" if METRICS_FILE in files else ""
     named_code = blank_rust(named)
     errors = []
     for f, code in blank.items():
-        if any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_only):
+        if in_test_mod(f):
             continue
         code, _ = without_test_mods(code)
-        for m in STATS_FN.finditer(code):
+        for m in finds(STATS_FN, code):
             returned = reporting(m, code)
-            impls = list(IMPL_OF.finditer(code, 0, m.start()))
+            impls = list(IMPL_OF.finditer(code, 0, m.start())) if returned is not None else []
             if returned is None or not impls:
                 continue
             owner, method = impls[-1].group(1), m.group(1)
@@ -1366,7 +1363,7 @@ def check_stats(files: list[str], cwd: Path) -> list[str]:
                               f"(missing in {METRICS_FILE}: {', '.join(missing)}): add a Source for it there "
                               f"(CLAUDE.md rule 20)")
         if f != METRICS_FILE:
-            for m in FAIR_NEW.finditer(code):
+            for m in finds(FAIR_NEW, code):
                 if f not in named:
                     n = code.count("\n", 0, m.start()) + 1
                     errors.append(f"{f}:{n}: a fair share (Fair::new) the metrics listener does not name: give it "
@@ -1464,16 +1461,19 @@ def check_semaphores(files: list[str], cwd: Path, allowed: dict[str, str] | None
     patterns = []
     for name in names:
         n = re.escape(name)
-        patterns.append(re.compile(rf"\b(?:r#)?{n}\s*::\s*(?:r#)?\w*new\w*"
-                                   rf"|<\s*(?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*(?:r#)?{n}\b"
-                                   rf"(?:\s+as\s+[\w:\s<>,]*?)?\s*>\s*::"))
+        patterns.append((name, re.compile(
+            rf"\b(?:r#)?{n}\s*::\s*(?:r#)?\w*new\w*"
+            rf"|<\s*(?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*(?:r#)?{n}\b"
+            rf"(?:\s+as\s+[\w:\s<>,]*?)?\s*>\s*::")))
     errors, used = [], set()
     for f, code in blank.items():
         if f.startswith(FAIR_DIR):
             continue
-        found = [m for p in patterns for m in p.finditer(code)]
-        found += [m for m in ALIAS_AS.finditer(code) if m.group(1) in names]
-        for m in ALIAS_TYPE.finditer(code):
+        # Every form below holds one of the names.
+        held = any(name in code for name in names)
+        found = [m for name, p in patterns if name in code for m in p.finditer(code)]
+        found += [m for m in ALIAS_AS.finditer(code) if m.group(1) in names] if held else []
+        for m in ALIAS_TYPE.finditer(code) if held else ():
             last = LAST_SEGMENT.search(m.group(2))
             if last and last.group(1) in names:
                 found.append(m)
@@ -1530,7 +1530,10 @@ def private_paths(text: str) -> list[int]:
 
 def check_private_paths(files: list[str], cwd: Path) -> list[str]:
     """One `git grep` over the index finds the lines that mention the folder at all (binary files skipped);
-    only those lines go through the patterns, so this costs one process, not one per file."""
+    only those lines go through the patterns, so this costs one process, not one per file, and none when the text
+    `run` holds has no such line."""
+    if not grep_needed(files, cwd, lambda text: "notes/" in text and bool(private_paths(text))):
+        return []
     run_ = subprocess.run(["git", "grep", "--cached", "-I", "-n", "-F", "notes/"], cwd=cwd, capture_output=True,
                           text=True, errors="replace", check=False)
     if run_.returncode not in (0, 1):
@@ -1643,30 +1646,14 @@ def rust_tokens(code: str) -> list[tuple[int, int, str, str | None]]:
     end of the file (the compiler refuses that file anyway). `blank_rust` and `rust_literals` both read this."""
     tokens, i = [], 0
     while (m := RUST_NOISE.search(code, i)) is not None:
-        token, j, kind, body = m.group(0), m.end(), "char", None
-        if token == "//":
-            kind, j = "comment", code.find("\n", j)
-            j = len(code) if j < 0 else j
-        elif token == "/*":
+        start, i, group = m.start(), m.end(), m.lastindex or 0
+        kind = RUST_TOKEN_KINDS[group]
+        if kind == "open":
             kind, depth = "comment", 1
-            while j < len(code) and depth:
-                if code.startswith("/*", j):
-                    depth, j = depth + 1, j + 2
-                elif code.startswith("*/", j):
-                    depth, j = depth - 1, j + 2
-                else:
-                    j += 1
-        elif m.group(1) is not None:
-            close = code.find('"' + m.group(1), j)
-            kind, body = "string", code[j:len(code) if close < 0 else close]
-            j = len(code) if close < 0 else close + 1 + len(m.group(1))
-        elif token.endswith('"'):
-            start = j
-            while j < len(code) and code[j] != '"':
-                j += 2 if code[j] == "\\" else 1
-            kind, body, j = "string", code[start:j], min(j + 1, len(code))
-        tokens.append((m.start(), j, kind, body))
-        i = j
+            while depth and (edge := COMMENT_EDGE.search(code, i)) is not None:
+                depth, i = depth + (1 if edge.group(0) == "/*" else -1), edge.end()
+            i = len(code) if depth else i
+        tokens.append((start, i, kind, m.group(group) if kind == "string" else None))
     return tokens
 
 
@@ -1676,14 +1663,16 @@ def rust_literals(code: str) -> tuple[str, tuple[tuple[int, str], ...]]:
     first character of every string literal left as a quote, plus each string literal's offset and body (as
     written, escapes not decoded). Char literals are blanked and not returned. Cached (rule 7, rule 5 and the raised
     codes read the same files), so the literals come back as a tuple nobody can change."""
-    out, found = list(code), []
+    out, found, i = [], [], 0
     for start, end, kind, body in rust_tokens(code):
-        for k in range(start, end):
-            if out[k] != "\n":
-                out[k] = " "
+        out.append(code[i:start])
         if kind == "string" and body is not None:
-            out[start] = '"'
+            out.append('"' + spaces(code[start + 1:end]))
             found.append((start, body))
+        else:
+            out.append(spaces(code[start:end]))
+        i = end
+    out.append(code[i:])
     return "".join(out), tuple(found)
 
 
@@ -1700,7 +1689,10 @@ def sql_statement(body: str) -> str | None:
 
 def read_many(paths: list[str], cwd: Path) -> dict[str, str]:
     """The index's text of every path in one `git cat-file --batch` (one process, not one per file); a path not
-    in the index reads as empty."""
+    in the index reads as empty. While `run` holds the tree, its one batch answers."""
+    held = INDEX_MANY.get(cwd)
+    if held is not None and all(p in held for p in paths):
+        return {p: held[p] for p in paths}
     feed = "".join(f":{p}\n" for p in paths).encode()
     out = subprocess.run(["git", "cat-file", "--batch"], cwd=cwd, input=feed, capture_output=True, check=True).stdout
     texts, i = {}, 0
@@ -1720,28 +1712,27 @@ def read_many(paths: list[str], cwd: Path) -> dict[str, str]:
 def closing(code: str, open_at: int) -> int:
     """The offset of the bracket that closes the one at `open_at` (literals and comments blanked first, so every
     bracket counts true), or the end of `code`."""
+    if open_at < len(code) and code[open_at] not in "()[]{}":
+        return open_at
     depth = 0
-    for k in range(open_at, len(code)):
-        depth += code[k] in "([{"
-        depth -= code[k] in ")]}"
+    for m in brackets_or("").finditer(code, open_at):
+        depth += 1 if m.group(0) in "([{" else -1
         if depth == 0:
-            return k
+            return m.start()
     return len(code)
 
 
 def check_sql_text(files: list[str], cwd: Path) -> list[str]:
     crates, _ = rust_crates(files, cwd)
+    in_crate = under(crates)
     sources = [f for f in files if f.endswith(".rs") and not f.startswith(SQL_DIR)
-               and any(f.startswith(f"{d}/") for d in crates)]
+               and f.startswith(in_crate)]
     scanned = {f: rust_literals(code) for f, code in read_many(sources, cwd).items()}
-    test_dirs = tuple(f"{d}/{t}/" for d in crates for t in SQL_TEST_DIRS)
-    test_mods = []  # `#[cfg(test)] mod name;`: name.rs and everything under name/ beside the declaring file
-    for f, (masked, _) in scanned.items():
-        base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
-        test_mods += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(masked) if m.group(2) == ";"]
+    test_dirs = under(crates, *SQL_TEST_DIRS)
+    in_test_mod = test_mod_files({f: masked for f, (masked, _) in scanned.items()})
     errors = []
     for f, (masked, literals) in scanned.items():
-        if f.startswith(test_dirs) or any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_mods):
+        if f.startswith(test_dirs) or in_test_mod(f):
             continue
         outside, open_at = without_test_mods(masked)
         if open_at is not None:
@@ -1750,12 +1741,12 @@ def check_sql_text(files: list[str], cwd: Path) -> list[str]:
         literals = [(at, body) for at, body in literals if outside[at] == '"']
         # The pieces of one `concat!` are read joined; each piece is then read on its own too, once.
         groups = []
-        for m in SQL_CONCAT.finditer(outside):
+        for m in finds(SQL_CONCAT, outside):
             end = closing(outside, m.end() - 1)
             inside = [(at, body) for at, body in literals if m.end() <= at < end]
             if inside:
                 groups.append((inside[0][0], "".join(body for _, body in inside)))
-        for m in SQL_INCLUDE.finditer(outside):
+        for m in finds(SQL_INCLUDE, outside):
             end = closing(outside, m.end() - 1)
             if any(body.endswith(".sql") for at, body in literals if m.end() <= at < end):
                 n = masked.count("\n", 0, m.start()) + 1
@@ -1769,7 +1760,7 @@ def check_sql_text(files: list[str], cwd: Path) -> list[str]:
             n = masked.count("\n", 0, at) + 1
             errors.append(f"{f}:{n}: {SQL} ({statement}): build it in zn-sql (CLAUDE.md rule 7)")
     for f in files:
-        if f.endswith(".sql") and not f.startswith((SQL_DIR, *test_dirs)) and any(f.startswith(f"{d}/") for d in crates):
+        if f.endswith(".sql") and not f.startswith((SQL_DIR, *test_dirs)) and f.startswith(in_crate):
             errors.append(f"{f}: {SQL} (a .sql file): SQL files live in crates/zn-sql (CLAUDE.md rule 7)")
     shared = tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("dependencies", {})
     for d in sorted(crates):
@@ -2256,15 +2247,13 @@ def debug_secret_fields(code: str) -> list[tuple[int, str, str]]:
 def check_debug_secrets(files: list[str], cwd: Path, allowed: dict[str, str] | None = None) -> list[str]:
     allowed = DEBUG_SECRET_ALLOWED if allowed is None else allowed
     crates, _ = rust_crates(files, cwd)
-    sources = [f for f in files if f.endswith(".rs") and any(f.startswith(f"{d}/src/") for d in crates)]
+    src = under(crates, "src")
+    sources = [f for f in files if f.endswith(".rs") and f.startswith(src)]
     blank = {f: blank_rust(code) for f, code in read_many(sources, cwd).items()}
-    test_mods = []  # `#[cfg(test)] mod name;`: name.rs and everything under name/ beside the declaring file
-    for f, code in blank.items():
-        base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
-        test_mods += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
+    in_test_mod = test_mod_files(blank)
     errors, used = [], set()
     for f, code in blank.items():
-        if any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_mods):
+        if in_test_mod(f):
             continue
         outside, open_at = without_test_mods(code)
         if open_at is not None:
@@ -2724,28 +2713,28 @@ KEY_CHECK_ALLOWED = {"crates/zn-server/src/lib.rs": "the server's start, after K
 def check_key_check_store(files: list[str], cwd: Path, allowed: dict[str, str] | None = None) -> list[str]:
     allowed = KEY_CHECK_ALLOWED if allowed is None else allowed
     crates, _ = rust_crates(files, cwd)
-    sources = [f for f in files if f.endswith(".rs") and any(f.startswith(f"{d}/src/") for d in crates)]
+    src = under(crates, "src")
+    sources = [f for f in files if f.endswith(".rs") and f.startswith(src)]
     blank = {f: blank_rust(code) for f, code in read_many(sources, cwd).items()}
     names = alias_names(blank, {"Keys": "Keys"})
     patterns = []
     for name in names:
         n = re.escape(name)
-        patterns.append(re.compile(rf"\b(?:r#)?{n}\s*::\s*(?:r#)?checked\b"
-                                   rf"|<\s*(?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*(?:r#)?{n}\b"
-                                   rf"(?:\s+as\s+[\w:\s<>,]*?)?\s*>\s*::\s*(?:r#)?checked\b"))
-    test_mods = []  # `#[cfg(test)] mod name;`: name.rs and everything under name/ beside the declaring file
-    for f, code in blank.items():
-        base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
-        test_mods += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
+        patterns.append((name, re.compile(
+            rf"\b(?:r#)?{n}\s*::\s*(?:r#)?checked\b"
+            rf"|<\s*(?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*(?:r#)?{n}\b"
+            rf"(?:\s+as\s+[\w:\s<>,]*?)?\s*>\s*::\s*(?:r#)?checked\b")))
+    in_test_mod = test_mod_files(blank)
     errors, used = [], set()
     for f, code in blank.items():
-        if any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_mods):
+        if in_test_mod(f):
             continue
         outside, open_at = without_test_mods(code)
         if open_at is not None:
             errors.append(f"{f}:{open_at}: a #[cfg(test)] mod whose braces never close, so the key check gate cannot "
                           "tell where it ends; the whole file is checked")
-        found = sorted((m for p in patterns for m in p.finditer(outside)), key=lambda m: m.start())
+        found = sorted((m for name, p in patterns if name in outside for m in p.finditer(outside)),
+                       key=lambda m: m.start())
         if found:
             used.add(f)
         if f in allowed:
@@ -2851,27 +2840,23 @@ def raised_codes(files: list[str], cwd: Path) -> set[str]:
                and f != "tools/check_repo.py"]
     crates, _ = rust_crates(files, cwd)
     texts = read_many(sources, cwd)
-    rust_tests = tuple(f"{d}/{t}/" for d in crates for t in SQL_TEST_DIRS)
-    test_mods = []
-    masked_rust = {}
-    for f, code in texts.items():
-        if f.endswith(".rs"):
-            masked, literals = rust_literals(code)
-            masked_rust[f] = (masked, literals)
-            base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
-            test_mods += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(masked) if m.group(2) == ";"]
+    rust_tests = under(crates, *SQL_TEST_DIRS)
+    masked_rust = {f: rust_literals(code) for f, code in texts.items() if f.endswith(".rs")}
+    in_test_mod = test_mod_files({f: masked for f, (masked, _) in masked_rust.items()})
     raised = set()
     for f, code in texts.items():
         parts = f.split("/")
+        if not may_hold(CODE, code):
+            continue
         if f.startswith(rust_tests) or "test" in parts[:-1] or "tests" in parts[:-1] or f.endswith(".test.ts"):
             continue
         if f.endswith(".rs"):
-            if any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_mods):
+            if in_test_mod(f):
                 continue
             masked, literals = masked_rust[f]
             outside, open_at = without_test_mods(masked)
             kept = [body for at, body in literals if open_at is not None or outside[at] == '"']
-            raised |= set(CODE.findall(outside)) | {c for body in kept for c in CODE.findall(body)}
+            raised |= codes_in(outside) | {c for body in kept if may_hold(CODE, body) for c in CODE.findall(body)}
         elif f.endswith((".ts", ".js", ".mjs", ".vue")):
             raised |= set(CODE.findall(without_c_comments(code)))
         elif f.endswith(".py"):
@@ -2889,27 +2874,8 @@ def without_c_comments(code: str) -> str:
     strings kept: quotes and template literals are skipped over, so a `//` inside one is text. A removed comment
     keeps its newlines, so line numbers stay true."""
     code = re.sub(r"<!--.*?-->", lambda m: "\n" * m.group(0).count("\n") or " ", code, flags=re.S)
-    out, i, n = [], 0, len(code)
-    while i < n:
-        c = code[i]
-        if c in "'\"`":
-            j = i + 1
-            while j < n and code[j] != c:
-                j += 2 if code[j] == "\\" else 1
-            out.append(code[i:j + 1])
-            i = j + 1
-        elif code.startswith("//", i):
-            j = code.find("\n", i)
-            i = n if j < 0 else j
-        elif code.startswith("/*", i):
-            j = code.find("*/", i + 2)
-            end = n if j < 0 else j + 2
-            out.append("\n" * code.count("\n", i, end) or " ")
-            i = end
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
+    return C_TOKEN.sub(lambda m: m.group(0) if m.group(0)[0] != "/" else "" if m.group(0)[1] == "/"
+                       else "\n" * m.group(0).count("\n") or " ", code)
 
 
 def without_py_comments(code: str) -> str:
@@ -3270,22 +3236,20 @@ def check_module_imports(files: list[str], cwd: Path) -> list[str]:
     if not folders:
         errors.append("modules/: no module (a folder with a module.ts) found, so the rule 5 gate cannot run")
     crates, _ = rust_crates(files, cwd)
-    sources = [f for f in files if f.endswith(".rs") and any(f.startswith(f"{d}/") for d in crates)]
+    in_crate = under(crates)
+    sources = [f for f in files if f.endswith(".rs") and f.startswith(in_crate)]
     scanned = {f: rust_literals(code) for f, code in read_many(sources, cwd).items()}
-    test_dirs = tuple(f"{d}/{t}/" for d in crates for t in SQL_TEST_DIRS)
-    test_mods = []  # `#[cfg(test)] mod name;`: name.rs and everything under name/ beside the declaring file
-    for f, (masked, _) in scanned.items():
-        base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
-        test_mods += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(masked) if m.group(2) == ";"]
+    test_dirs = under(crates, *SQL_TEST_DIRS)
+    in_test_mod = test_mod_files({f: masked for f, (masked, _) in scanned.items()})
     for f, (masked, literals) in sorted(scanned.items()):
-        if f.startswith(test_dirs) or any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_mods):
+        if f.startswith(test_dirs) or in_test_mod(f):
             continue
         outside, open_at = without_test_mods(masked)
         if open_at is not None:
             errors.append(f"{f}:{open_at}: a #[cfg(test)] mod whose braces never close, so the rule 5 gate cannot "
                           "tell where it ends; the whole file is checked")
         for at, body in literals:
-            if outside[at] == '"' and (m := MODULE_PATH.search(body)):
+            if may_hold(MODULE_PATH, body) and outside[at] == '"' and (m := MODULE_PATH.search(body)):
                 n = masked.count("\n", 0, at) + 1
                 errors.append(f"{f}:{n}: a path into modules/ ({m.group(0)}...): {MODULE_IMPORT}")
     for d in sorted(crates):
@@ -3436,6 +3400,9 @@ VERSION_LABEL = re.compile(r"(?<![\w@/.\-])znova(?:[ \t]*-?[ \t]*v\d|[ \t]+\d+\.
                            r"(?![\d.]*[ \t]*(?:x\b|times\b|%|percent\b)))", re.I)
 VERSION_PREFILTER = "zno" + "va[[:space:]-]*v?[[:space:]]*[0-9]"
 
+# What every match of VERSION_LABEL starts like, written so that the engine finds it fast.
+VERSION_START = re.compile(r"[zZ][nN](?i:ova)[ \t-]*[vV]?\d")
+
 
 def version_labels(text: str) -> list[int]:
     """Line numbers (1-based) naming znova with a version label."""
@@ -3443,6 +3410,8 @@ def version_labels(text: str) -> list[int]:
 
 
 def check_version_labels(files: list[str], cwd: Path) -> list[str]:
+    if not grep_needed(files, cwd, lambda text: VERSION_START.search(text) is not None):
+        return []
     run_ = subprocess.run(["git", "grep", "--cached", "-I", "-n", "-i", "-E", VERSION_PREFILTER], cwd=cwd,
                           capture_output=True, text=True, errors="replace", check=False)
     if run_.returncode not in (0, 1):
@@ -3461,7 +3430,7 @@ def version_labels_self_test() -> None:
     name = "zno" + "va"
     for line in (f"{name} v2", f"the {name} V1.0 plan", f"{name}-v3", f"{name} - v3", f"{name.title()} 0.1",
                  f"{name} 1.2.3 release", f"({name} v2)", f"`{name} 2.0`", f"# {name}\tv1"):
-        assert version_labels(line) == [1], line
+        assert version_labels(line) == [1] and VERSION_START.search(line), line
     for line in ('"version": "0.1.0"', f"@{name}/sdk 0.1.0", f"{name} 2 times", f"{name} 1.5 times", f"{name} 1.5x",
                  f"{name} 2.5 % faster", f"{name}/v2", f"{name}.v1",
                  f"{name}-sdk 0.1", f"x{name} v2", f"{name}'s v2 plan", f"{name} values", f"{name} 2026-12-22",
@@ -3488,12 +3457,14 @@ def version_labels_self_test() -> None:
 # newline. Built files (`dist/`) are the build's own output and are not read.
 TS_FORMAT_SUFFIXES = (".ts", ".vue", ".css")
 TS_FORMAT_FAULTS = ((re.compile(r"[ \t]+\r?$"), "a trailing blank"), (re.compile(r"^ *\t"), "a tab indent"))
+# A line with either fault holds one of these: a tab, or a space at its end.
+TS_FORMAT_BLANK = re.compile(r"\t| (?=\r?$)", re.M)
 
 
 def check_ts_whitespace(files: list[str], cwd: Path) -> list[str]:
     errors = []
     # Line ends as the index holds them: reading text would translate CRLF away.
-    for row in git("ls-files", "--eol", "-z", cwd=cwd).split("\0"):
+    for row in git("ls-files", "--eol", "-z", "--", *(f"*{s}" for s in TS_FORMAT_SUFFIXES), cwd=cwd).split("\0"):
         info, _, f = row.partition("\t")
         if f.endswith(TS_FORMAT_SUFFIXES) and "/dist/" not in "/" + f and info.split()[0] in ("i/crlf", "i/mixed"):
             errors.append(f"{f}: CRLF line ends")
@@ -3501,7 +3472,7 @@ def check_ts_whitespace(files: list[str], cwd: Path) -> list[str]:
         if not f.endswith(TS_FORMAT_SUFFIXES) or "/dist/" in "/" + f:
             continue
         text = read(f, cwd) or ""
-        for n, line in enumerate(text.split("\n"), 1):
+        for n, line in lines_with(TS_FORMAT_BLANK, text):
             errors += [f"{f}:{n}: {what}" for pattern, what in TS_FORMAT_FAULTS if pattern.search(line)]
         if text and not text.endswith("\n"):
             errors.append(f"{f}: no newline at the end of the file")
@@ -3812,6 +3783,9 @@ PASSWORD_LITERAL = re.compile(
 # Configuration and shell files write a value without quotes.
 UNQUOTED_PASSWORD = re.compile(r"""(?i)\w*pass(?:word|wd)\w*(?:=|:[ \t]+)(?![$"'`\[{<|>&*#])[^\s"'`;|&)]{3,}""")
 ACCOUNT_FILE = re.compile(r"/etc/(?:passwd|shadow)\b")
+# Every match of the three above holds one of these, so only the lines that hold one are read with them. The group keeps
+# this line from holding such a path itself.
+PASSWORD_WORD = re.compile(r"[pP][aA](?i:ss(?:word|wd))|/etc/(?:shadow)")
 PASSWORD_ALLOWED: dict[str, tuple[int, str]] = {
     "crates/zn-auth/tests/common/mod.rs": (1, "the fixture passphrase, older than the rule (#617)"),
     "crates/zn-auth/tests/http.rs": (1, "a wrong-passphrase request body, older than the rule (#617)"),
@@ -3835,7 +3809,7 @@ def check_password_literals(files: list[str], cwd: Path, allowed: dict[str, tupl
     for f, text in read_many(files, cwd).items():
         name = f.rsplit("/", 1)[-1]
         unquoted = f.endswith((".yml", ".yaml", ".sh", ".env")) or name.startswith(".env") or f.startswith(".githooks/")
-        hits = [n for n, line in enumerate(text.split("\n"), 1)
+        hits = [n for n, line in lines_with(PASSWORD_WORD, text)
                 if PASSWORD_LITERAL.search(line) or ACCOUNT_FILE.search(line)
                 or (unquoted and UNQUOTED_PASSWORD.search(line))]
         count, reason = allowed.get(f, (0, ""))
@@ -4031,7 +4005,7 @@ def check_backend_signals(files: list[str], cwd: Path) -> list[str]:
     scanned = [f for f in files if f.endswith((".rs", ".sql", ".py", ".sh", ".ts", ".yml", ".yaml"))]
     errors = []
     for f, text in read_many(scanned, cwd).items():
-        for m in BACKEND_SIGNAL.finditer(text):
+        for m in finds(BACKEND_SIGNAL, text):
             errors.append(f"{f}:{text.count(chr(10), 0, m.start()) + 1}: a session is ended or cancelled inside a "
                           "condition, so it may run before the filters; pick the pids in a MATERIALIZED CTE first")
     return errors
@@ -4410,11 +4384,13 @@ def check_decimal_context(files: list[str], cwd: Path, allowed: dict[str, str] |
             errors.append(f"{f}: cannot read it from the index, so the decimal context gate cannot check it")
             continue
         try:
-            tree = ast.parse(source)
+            tree = parsed(source)
         except SyntaxError as e:
             errors.append(f"{f}:{e.lineno}: does not parse, so the decimal context gate cannot check it")
             continue
-        lines = [n.lineno for n in ast.walk(tree)
+        if "decimal" not in source and source.isascii():
+            continue  # an import names it in plain text (Python folds other letters into ASCII ones)
+        lines = [n.lineno for n in statements(tree)
                  if (isinstance(n, ast.Import) and any(a.name == "decimal" for a in n.names))
                  or (isinstance(n, ast.ImportFrom) and n.module == "decimal" and n.level == 0)]
         if not lines:
@@ -4581,12 +4557,12 @@ def code_settings_errors(sources: dict[str, str], known: str) -> list[str]:
     names = set(re.findall(r"\bZN_[A-Z0-9_]*[A-Z0-9]\b", known))
     errors = []
     for path, text in sorted(sources.items()):
-        for n, line in enumerate(text.splitlines(), 1):
-            for m in CODE_SETTING.finditer(line):
-                if m.group(1) not in names:
-                    errors.append(f"{path}:{n}: {m.group(1)} is read by the code but named in neither docs/structure.md's "
-                                  "settings nor CLAUDE.md's Commands; document it (a test or bench setting goes in the "
-                                  "\"Test and bench settings\" block)")
+        for m in finds(CODE_SETTING, text):
+            if m.group(1) not in names:
+                n = len(f"{text[:m.start()]}.".splitlines())
+                errors.append(f"{path}:{n}: {m.group(1)} is read by the code but named in neither docs/structure.md's "
+                              "settings nor CLAUDE.md's Commands; document it (a test or bench setting goes in the "
+                              "\"Test and bench settings\" block)")
     return errors
 
 
@@ -4663,7 +4639,8 @@ VUE_IMPORT = "Vue is read only through its wrapper, packages/sdk/src/view-parse.
 def vue_import_errors(sources: dict[str, str], allowed: dict[str, str]) -> list[str]:
     errors, importers = [], set()
     for path, text in sorted(sources.items()):
-        code = without_c_comments(text)
+        # Both patterns name the package, and taking comments out joins no two words.
+        code = without_c_comments(text) if "vue" in text else ""
         # Keyed by the specifier's opening quote, so an import form and its literal are one hit.
         hits = {m.start(1): m.group(2) for m in MODULE_SPECIFIER.finditer(code)
                 if m.group(2) == "vue" or m.group(2).startswith(("vue/", "@vue/"))}
@@ -4888,112 +4865,77 @@ def blank_ts(code: str, comments: list[tuple[int, int]] | None = None, keep_subs
     `comments`, when given, gets each comment's (start, end): a reader that needs real comments only (not text
     inside a string or a template that looks like one) takes them from there (#761). With `keep_substitutions`, the
     code of a template's `${...}` stays (its own literals blanked) and only the template's text goes (#348)."""
-    out, n = list(code), len(code)
-
-    def blank(a: int, b: int) -> None:
-        for k in range(a, min(b, n)):
-            if out[k] != "\n":
-                out[k] = " "
+    n = len(code)
+    gone: list[tuple[int, int]] = []
 
     def template(i: int) -> int:
         """From just after an opening backtick to just after its closing one; with `keep_substitutions`, it blanks
         the template's text itself and leaves each `${...}` body as `scan` left it."""
         text_from = i
-        while i < n:
-            if code[i] == "\\":
-                i += 2
-            elif code[i] == "`":
+        while True:
+            i = TS_TEMPLATE_TEXT.match(code, i).end()
+            if code.startswith("${", i):
                 if keep_substitutions:
-                    blank(text_from, i + 1)
-                return i + 1
-            elif code.startswith("${", i):
-                if keep_substitutions:
-                    blank(text_from, i + 2)
+                    gone.append((text_from, i + 2))
                 i = scan(i + 2, True)
                 if keep_substitutions:
-                    blank(i - 1, i)
+                    gone.append((i - 1, i))
                 text_from = i
-            else:
-                i += 1
-        if keep_substitutions:
-            blank(text_from, n)
-        return n
-
-    def regex_end(i: int) -> int | None:
-        """Just after the regular expression literal opening at `i`, or None when its line ends first."""
-        j, in_class = i + 1, False
-        while j < n and code[j] != "\n":
-            c = code[j]
-            if c == "\\":
-                j += 2
                 continue
-            if in_class:
-                in_class = c != "]"
-            elif c == "[":
-                in_class = True
-            elif c == "/":
-                j += 1
-                while j < n and (code[j].isalnum() or code[j] == "_"):
-                    j += 1
-                return j
-            j += 1
-        return None
+            # The closing backtick, or the end (after a lone backslash).
+            i = min(i + 1, n)
+            if keep_substitutions:
+                gone.append((text_from, i))
+            return i
 
     def scan(i: int, to_brace: bool) -> int:
         """Code from `i` to the end, or to just after the `}` that closes a template's `${` when `to_brace`."""
-        depth, last = 0, ""
-        while i < n:
-            c = code[i]
-            if c in "'\"":
-                j = i + 1
-                while j < n and code[j] != c and code[j] != "\n":
-                    j += 2 if code[j] == "\\" else 1
-                blank(i, j + 1)
-                i, last = j + 1, '"'
-            elif c == "`":
-                j = template(i + 1)
-                blank(i, i + 1 if keep_substitutions else j)
-                i, last = j, '"'
-            elif code.startswith("//", i):
-                j = code.find("\n", i)
-                j = n if j < 0 else j
-                blank(i, j)
-                if comments is not None:
-                    comments.append((i, j))
-                i = j
-            elif code.startswith("/*", i):
-                j = code.find("*/", i + 2)
-                j = n if j < 0 else j + 2
-                blank(i, j)
-                if comments is not None:
-                    comments.append((i, j))
-                i = j
-            elif c == "/" and (last == "" or last in TS_REGEX_AFTER or last in TS_REGEX_WORDS) \
-                    and (j := regex_end(i)) is not None:
-                blank(i, j)
-                i, last = j, '"'
-            else:
-                if c == "{":
-                    depth += 1
-                elif c == "}":
-                    if depth == 0 and to_brace:
-                        return i + 1
-                    depth -= 1
-                if c.isalnum() or c in "_$":
-                    j = i
-                    while j < n and (code[j].isalnum() or code[j] in "_$"):
-                        j += 1
-                    word = code[i:j]
-                    last = word if word in TS_REGEX_WORDS else "a"
-                    i = j
+        # `last` is what the code before `plain` ended with (ts_last); the code from `plain` to `i` is still to be read.
+        depth, last, plain = 0, "", i
+        stop = TS_STOP_IN_TEMPLATE if to_brace else TS_STOP
+        while (m := stop.search(code, i)) is not None:
+            at, c = m.start(), m.group(0)
+            if c in "{}":
+                if c == "}" and depth == 0:
+                    return at + 1
+                depth += 1 if c == "{" else -1
+                i = at + 1
+                continue
+            if c == "/":
+                comment = TS_COMMENT.match(code, at)
+                if comment is not None:
+                    last, plain = ts_last(code[plain:at], last), comment.end()
+                    gone.append((at, plain))
+                    if comments is not None:
+                        comments.append((at, plain))
+                    i = plain
                     continue
-                if not c.isspace():
-                    last = c
-                i += 1
+                before = ts_last(code[plain:at], last)
+                literal = TS_REGEX.match(code, at) \
+                    if before == "" or before in TS_REGEX_AFTER or before in TS_REGEX_WORDS else None
+                if literal is None:
+                    i = at + 1
+                    continue
+                end = literal.end()
+                gone.append((at, end))
+            elif c == "`":
+                end = template(at + 1)
+                gone.append((at, at + 1 if keep_substitutions else end))
+            else:
+                end = TS_STRING[c].match(code, at).end()
+                gone.append((at, end))
+            last, plain, i = '"', end, end
         return n
 
     scan(0, False)
-    return "".join(out)
+    gone.sort()
+    ranges: list[tuple[int, int]] = []
+    for start, end in gone:
+        if ranges and start < ranges[-1][1]:
+            start = ranges[-1][1]  # inside one that is gone whole: a literal of a template's code
+        if start < end:
+            ranges.append((start, end))
+    return blanked(code, tuple(ranges))
 
 
 def ts_measured(expr: str, names: set[str], starts: set[str]) -> bool:
@@ -5218,13 +5160,16 @@ TEST_STDOUT_ENTRY = re.compile(r"\s*(?:(?:get|set|async)\b\s*)?(?:\*\s*)?(\[\s*)
 TEST_STDOUT_HAND = re.compile(r"(?<![\w$])assign\s*\(\s*(?:(?<![\w$])process\s*\.\s*)?(?:stdout|stderr)(?![\w$])"
                               r"(?!\s*[.\[(])")
 
+# Every form above names a writer or a stream, and blank_ts only takes words away, so a file without one has no match.
+TEST_STDOUT_WORD = re.compile(r"write|stdout|stderr")
+
 
 def top_level_parts(code: str, open_at: int, close_at: int) -> list[tuple[int, int]]:
     """The (start, end) of each comma-separated part between the bracket at `open_at` and its closing one at
     `close_at`, split only at the commas outside every inner bracket (`code` blanked, so every bracket counts)."""
     parts, depth, start = [], 0, open_at + 1
-    for k in range(open_at + 1, close_at):
-        c = code[k]
+    for m in brackets_or(",").finditer(code, open_at + 1, close_at):
+        k, c = m.start(), m.group(0)
         if c in "([{":
             depth += 1
         elif c in ")]}":
@@ -5253,6 +5198,8 @@ def literal_writer_key(text: str, code: str, open_at: int) -> bool:
 
 def test_stdout_hits(original: str) -> list[int]:
     """The offsets in a test file's text where it replaces a stream's writer (see TEST_STDOUT)."""
+    if not may_hold(TEST_STDOUT_WORD, original):
+        return []
     comments: list[tuple[int, int]] = []
     code = blank_ts(original, comments)
     text = list(original)
@@ -5280,13 +5227,15 @@ def test_stdout_hits(original: str) -> list[int]:
             if code[a + lead:a + lead + 1] == "{" and literal_writer_key(uncommented, code, a + lead):
                 hits.add(m.start())
     # A destructuring or parenthesized target: an enclosing bracket that an `=` follows (`[s.write] = [f]`).
+    members = list(TEST_STDOUT_MEMBER.finditer(code))
     groups, stack = [], []
-    for k, c in enumerate(code):
+    for m in brackets_or("").finditer(code) if members else ():
+        k, c = m.start(), m.group(0)
         if c in "([{":
             stack.append(k)
         elif c in ")]}" and stack:
             groups.append((stack.pop(), k))
-    for m in TEST_STDOUT_MEMBER.finditer(code):
+    for m in members:
         if any(a < m.start() < b and re.match(r"\s*=(?![=>])", code[b + 1:b + 8])
                for a, b in groups):
             hits.add(m.start())
@@ -6254,30 +6203,28 @@ MIGRATION_ID = re.compile(r"([a-z][a-z0-9_]*-[0-9]{4})-[a-z0-9][a-z0-9-]*")
 MIGRATION_DEFINITION = re.compile(r"(?:\bid\s*:|\bconst\s+\w*MIGRATION\w*\s*:\s*&\s*(?:'static\s+)?str\s*=)\s*$")
 
 
-def rust_non_test(files: list[str], cwd: Path, folder: str = "src") -> dict[str, tuple[str, set[int]]]:
+def rust_non_test(files: list[str], cwd: Path, folder: str = "src") -> dict[str, tuple[str, frozenset[int]]]:
     """Each `.rs` file under a crate's `folder` that is not a file of a `#[cfg(test)] mod name;`, with its text and
     the lines of its inline test modules. A test module whose braces never close leaves the file whole."""
     crates, _ = rust_crates(files, cwd)
-    sources = [f for f in files if f.endswith(".rs") and any(f.startswith(f"{d}/{folder}/") for d in crates)]
+    src = under(crates, folder)
+    sources = [f for f in files if f.endswith(".rs") and f.startswith(src)]
     texts = {f: t for f, t in read_many(sources, cwd).items() if t is not None}
     blank = {f: blank_rust(t) for f, t in texts.items()}
-    test_mods = []
-    for f, code in blank.items():
-        stem = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
-        test_mods += [f"{stem}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
+    in_test_mod = test_mod_files(blank)
     out = {}
     for f, code in blank.items():
-        if any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_mods):
+        if in_test_mod(f):
             continue
-        kept, _ = without_test_mods(code)
-        lines = {n for n, (a, b) in enumerate(zip(code.split("\n"), kept.split("\n")), 1) if a != b}
-        out[f] = (texts[f], lines)
+        out[f] = (texts[f], test_mod_lines(code))
     return out
 
 
 def check_migration_ids(files: list[str], cwd: Path) -> list[str]:
     names: dict[str, dict[str, str]] = {}
     for f, (text, test_lines) in sorted(rust_non_test(files, cwd).items()):
+        if not may_hold(MIGRATION_DEFINITION, text):
+            continue
         for start, _, kind, body in rust_tokens(text):
             if kind != "string" or body is None or not (m := MIGRATION_ID.fullmatch(body)) \
                     or not MIGRATION_DEFINITION.search(text[max(0, start - 200):start]):
@@ -6357,14 +6304,15 @@ def check_test_output(files: list[str], cwd: Path, allowed: dict[str, str] | Non
     hits: dict[str, list[int]] = {}
     for f, (text, test_lines) in rust_non_test(files, cwd, "src").items():
         code = blank_rust(text)
-        hits[f] = [n for m in TEST_OUTPUT_RS.finditer(code) if (n := code_line(code, m.start())) in test_lines]
+        hits[f] = [n for m in finds(TEST_OUTPUT_RS, code) if (n := code_line(code, m.start())) in test_lines]
     crates, _ = rust_crates(files, cwd)
+    src, tests = under(crates, "src"), under(crates, "tests")
     test_files = [f for f in files if f.endswith(".rs")
-                  and (any(f.startswith(f"{d}/tests/") for d in crates)
-                       or (any(f.startswith(f"{d}/src/") for d in crates) and f not in hits))]
+                  and (f.startswith(tests)
+                       or (f.startswith(src) and f not in hits))]
     for f, text in read_many(test_files, cwd).items():
         code = blank_rust(text or "")
-        hits[f] = [code_line(code, m.start()) for m in TEST_OUTPUT_RS.finditer(code)]
+        hits[f] = [code_line(code, m.start()) for m in finds(TEST_OUTPUT_RS, code)]
     for f, text in read_many([f for f in files if f.endswith(TEST_FILE_SUFFIX)], cwd).items():
         hits[f] = ts_output_lines(text or "")
     errors = []
@@ -6382,6 +6330,8 @@ def check_test_output(files: list[str], cwd: Path, allowed: dict[str, str] | Non
 
 def ts_output_lines(original: str) -> list[int]:
     """The lines of a test file's text that write to the console or a standard stream (TEST_OUTPUT_TS)."""
+    if not may_hold(TEST_OUTPUT_TS, original):
+        return []  # blank_ts only takes words away
     code = blank_ts(original, keep_substitutions=True)
     lines = set()
     for m in TEST_OUTPUT_TS.finditer(code):
@@ -6478,8 +6428,11 @@ def check_overriding(files: list[str], cwd: Path, allowed: dict[str, str] | None
         listed = True
     errors, used = [], set()
     for f, (text, test_lines) in sorted(rust_non_test(files, cwd, "src").items()):
+        if not may_hold(OVERRIDING_SYSTEM, text) and not may_hold(OVERRIDING_NEVER, text):
+            continue
         for start, _, kind, body in rust_tokens(text):
-            if kind != "string" or body is None:
+            if kind != "string" or body is None \
+                    or not (may_hold(OVERRIDING_SYSTEM, body) or may_hold(OVERRIDING_NEVER, body)):
                 continue
             line = text.count("\n", 0, start) + 1
             if line in test_lines:
@@ -6745,6 +6698,290 @@ def push_hook_self_test() -> None:
                                  input=f"refs/heads/x {head} refs/heads/try/x {zero}\n", check=False,
                                  env={**clean, "PATH": f"{fakes}:{clean['PATH']}"})
         assert stopped.returncode == 1 and "check_repo.py" in stopped.stderr, stopped
+
+
+# ── One read, one blanked form per file, words before patterns | #1100 ──
+
+# Every agent's commit, every push and CI wait for this tool, so a check never walks text in Python: the pattern
+# engine finds the next character that matters, and a file without the word a pattern needs is not searched at all.
+# A block comment's edges (they nest); and one TypeScript or JavaScript string, template or comment.
+COMMENT_EDGE = re.compile(r"/\*|\*/")
+C_TOKEN = re.compile(r"""'(?:[^'\\]++|\\.)*+(?:'|\\?\Z)|"(?:[^"\\]++|\\.)*+(?:"|\\?\Z)|`(?:[^`\\]++|\\.)*+(?:`|\\?\Z)"""
+                     r"""|//[^\n]*+|/\*.*?(?:\*/|\Z)""", re.S)
+# For blank_ts: what ends a stretch of plain code; a string (which a line end closes too), a comment, a regular
+# expression literal (none when its line ends first) and the text of a template up to its `${`, backtick or end.
+TS_STOP = re.compile(r"['\"`/]")
+TS_STOP_IN_TEMPLATE = re.compile(r"['\"`/{}]")
+TS_STRING = {"'": re.compile(r"'(?:[^'\\\n]++|\\.)*+.?", re.S), '"': re.compile(r'"(?:[^"\\\n]++|\\.)*+.?', re.S)}
+TS_COMMENT = re.compile(r"//[^\n]*+|/\*.*?(?:\*/|\Z)", re.S)
+TS_REGEX = re.compile(r"/(?:[^\\\n\[/]++|\\.|\[(?:[^\\\n\]]++|\\.)*+\])*+/\w*+", re.S)
+TS_TEMPLATE_TEXT = re.compile(r"(?:[^\\`$]++|\\.|\$(?!\{))*+", re.S)
+TS_LAST_WORD = re.compile(r"[\w$]+\Z")
+# The words of a pattern: each of its matches holds at least one, as plain text (lower case for a pattern that reads
+# any case). `needed_words_self_test` proves it from the pattern itself, so a new alternative without its word fails.
+NEEDED_WORDS: dict[re.Pattern[str], tuple[str, ...]] = {
+    CODE: ("ZN-",),
+    UNSAFE_CODE: ("unsafe", "no_mangle", "export_name", "link_section"),
+    EGRESS_CODE: ("TcpStream", "lookup_host", "to_socket_addrs", "TcpSocket", "UdpSocket", "hyper", "reqwest"),
+    EGRESS_GROUP: ("hyper",),
+    EGRESS_RENAME: ("hyper",),
+    CFG_TEST_MOD: ("#[cfg(test)]",),
+    RAW_OPEN: ("open_owned",),
+    RAW_CONNECT: ("connect",),
+    MEASURED: ("elapsed", "Instant", "duration_since"),
+    STATS_FN: ("self",),
+    FAIR_NEW: ("Fair",),
+    SQL_INCLUDE: ("include_",),
+    SQL_CONCAT: ("concat",),
+    DERIVE_DEBUG: ("derive",),
+    BACKEND_SIGNAL: ("_backend",),
+    PASSWORD_WORD: ("ssw", "/etc/"),
+    MODULE_PATH: ("modules/",),
+    CODE_SETTING: ("ZN_",),
+    TS_CLOCK_READ: ("performance", "Date", "hrtime"),
+    TS_MEASURED: ("performance", "hrtime"),
+    TEST_STDOUT_WORD: ("write", "stdout", "stderr"),
+    MIGRATION_DEFINITION: ("id", "MIGRATION"),
+    TEST_OUTPUT_RS: ("eprint",),
+    TEST_OUTPUT_TS: ("console", "process"),
+    OVERRIDING_SYSTEM: ("overriding",),
+    OVERRIDING_NEVER: ("overriding", "copy"),
+}
+
+ANY_CASE = {pattern for pattern in NEEDED_WORDS if pattern.flags & re.IGNORECASE or "(?i:" in pattern.pattern}
+# The letters outside ASCII that a pattern reading any case takes for an ASCII one (a long s for an s, the Kelvin sign
+# for a k): a text with one is always searched.
+ODD_CASES = "\u017f\u0131\u0130\u212a"
+
+
+def may_hold(pattern: re.Pattern[str], text: str) -> bool:
+    """False only when `text` holds none of `pattern`'s words, so nothing in it can match; True without a word list."""
+    words = NEEDED_WORDS.get(pattern)
+    if words is None:
+        return True
+    if pattern in ANY_CASE:
+        if any(c in text for c in ODD_CASES):
+            return True
+        folded = text.encode().lower()
+        return any(word.encode() in folded for word in words)
+    return any(word in text for word in words)
+
+
+def finds(pattern: re.Pattern[str], text: str) -> Iterable[re.Match[str]]:
+    """`pattern.finditer(text)`, without the search when the text holds none of the pattern's words."""
+    return pattern.finditer(text) if may_hold(pattern, text) else ()
+
+
+def lines_with(pattern: re.Pattern[str], text: str) -> list[tuple[int, str]]:
+    """The numbered lines (from 1, as `text.split("\\n")` gives them) that hold a match of `pattern`, which never
+    spans a line end."""
+    if not may_hold(pattern, text):
+        return []
+    lines, number, counted, at = [], 1, 0, 0
+    while (m := pattern.search(text, at)) is not None:
+        start, end = text.rfind("\n", 0, m.start()) + 1, text.find("\n", m.end())
+        end = len(text) if end < 0 else end
+        number += text.count("\n", counted, start)
+        lines.append((number, text[start:end]))
+        counted, at = start, end
+    return lines
+
+
+@functools.lru_cache(maxsize=4096)
+def codes_in(text: str) -> frozenset[str]:
+    """Every error code named in `text`."""
+    return frozenset(CODE.findall(text)) if may_hold(CODE, text) else frozenset()
+
+
+@functools.lru_cache(maxsize=64)
+def parsed(source: str) -> ast.Module:
+    """A Python source's tree, which nobody changes: several checks read the same file."""
+    return ast.parse(source)
+
+
+def under(folders: Iterable[str], *parts: str) -> tuple[str, ...]:
+    """The path prefixes of `folders`, or of these `parts` of each, for one `str.startswith`."""
+    return tuple(f"{d}/{p}/" for d in folders for p in parts) if parts else tuple(f"{d}/" for d in folders)
+
+
+@functools.lru_cache(maxsize=64)
+def brackets_or(stops: str) -> re.Pattern[str]:
+    """Any bracket, or one of the characters `stops`."""
+    return re.compile(f"[()\\[\\]{{}}{re.escape(stops)}]")
+
+
+def spaces(text: str) -> str:
+    """`text` with everything but its newlines turned into spaces."""
+    return "\n".join(" " * len(line) for line in text.split("\n")) if "\n" in text else " " * len(text)
+
+
+def blanked(code: str, ranges: tuple[tuple[int, int], ...]) -> str:
+    """`code` with these ranges turned into spaces, newlines kept."""
+    out, at = [], 0
+    for start, end in ranges:
+        out += [code[at:start], spaces(code[start:end])]
+        at = end
+    return "".join([*out, code[at:]])
+
+
+def only(code: str, ranges: tuple[tuple[int, int], ...]) -> str:
+    """`code` with everything outside these ranges turned into spaces, newlines kept."""
+    out, at = [], 0
+    for start, end in ranges:
+        out += [spaces(code[at:start]), code[start:end]]
+        at = end
+    return "".join([*out, spaces(code[at:])])
+
+
+@functools.lru_cache(maxsize=4096)
+def test_mod_ranges(code: str) -> tuple[tuple[tuple[int, int], ...], int | None]:
+    """The (start, end) of every outermost inline `#[cfg(test)] mod name { ... }` of blanked `code`, in order, and
+    None; or no range and the line of a test module whose braces never close."""
+    ranges: list[tuple[int, int]] = []
+    for m in finds(CFG_TEST_MOD, code):
+        if m.group(2) != "{" or (ranges and m.start() < ranges[-1][1]):
+            continue  # one inside another closes before it does
+        end = closing_brace(code, m.end() - 1)
+        if end is None:
+            return (), code.count("\n", 0, m.start()) + 1
+        ranges.append((m.start(), end + 1))
+    return tuple(ranges), None
+
+
+def closing_brace(code: str, open_at: int) -> int | None:
+    """The offset of the brace that closes the one at `open_at`, counting braces only, or None."""
+    depth = 0
+    for m in BRACE.finditer(code, open_at):
+        depth += 1 if m.group(0) == "{" else -1
+        if depth == 0:
+            return m.start()
+    return None
+
+
+BRACE = re.compile(r"[{}]")
+
+
+@functools.lru_cache(maxsize=4096)
+def test_mod_lines(code: str) -> frozenset[int]:
+    """The lines of blanked `code` inside its inline test modules (without_test_mods), blank ones aside."""
+    kept, _ = without_test_mods(code)
+    if kept is code:
+        return frozenset()
+    return frozenset(n for n, (a, b) in enumerate(zip(code.split("\n"), kept.split("\n")), 1) if a != b)
+
+
+@functools.lru_cache(maxsize=4096)
+def declared_test_mods(code: str) -> tuple[str, ...]:
+    """The name of every `#[cfg(test)] mod name;` of blanked `code`."""
+    return tuple(m.group(1) for m in finds(CFG_TEST_MOD, code) if m.group(2) == ";")
+
+
+def test_mod_files(blank: dict[str, str]) -> Callable[[str], bool]:
+    """Whether a path is a file of a `#[cfg(test)] mod name;` of these blanked files: name.rs, and everything under
+    name/, beside the declaring file."""
+    mods = []
+    for f, code in blank.items():
+        stem = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
+        mods += [f"{stem}/{name}" for name in declared_test_mods(code)]
+    files, folders = {f"{mod}.rs" for mod in mods}, under(mods)
+    return lambda f: f in files or f.startswith(folders)
+
+
+# The word of ALIAS_AS between two blanks: no alias without it.
+AS_WORD = re.compile(r"as(?<=\sas)\s")
+
+
+@functools.lru_cache(maxsize=4096)
+def alias_pairs(code: str) -> tuple[tuple[str, str], ...]:
+    """Every (name, alias) of blanked `code`: `X as A`, then `type A = path::X;`, each in order."""
+    pairs = ALIAS_AS.findall(code) if AS_WORD.search(code) else []
+    for alias, target in ALIAS_TYPE.findall(code):
+        last = LAST_SEGMENT.search(target)
+        if last:
+            pairs.append((last.group(1), alias))
+    return tuple(pairs)
+
+
+def ts_last(plain: str, before: str) -> str:
+    """What decides whether a `/` after `plain` code opens a regular expression: its last character that is not blank,
+    or its last word (`a` for one not in TS_REGEX_WORDS); `before`, what came before it, when it is all blank."""
+    plain = plain.rstrip()
+    if not plain:
+        return before
+    word = TS_LAST_WORD.search(plain[-64:])
+    if word is None:
+        return plain[-1]
+    return word.group(0) if word.group(0) in TS_REGEX_WORDS else "a"
+
+
+def grep_needed(files: list[str], cwd: Path, holds: Callable[[str], bool]) -> bool:
+    """Whether a `git grep` over the index can find what `holds` looks for: no when `run` holds every file's text and
+    `holds` finds it in none. A path git quotes (it starts with a quote) cannot be read by name, so it always greps."""
+    held = INDEX_MANY.get(cwd)
+    return held is None or any(f.startswith('"') or f not in held or holds(held[f]) for f in files)
+
+
+def statements(tree: ast.Module) -> Iterable[ast.AST]:
+    """Every statement of a tree: an expression holds none, so only the bodies are walked."""
+    waiting: list[ast.AST] = [tree]
+    while waiting:
+        node = waiting.pop()
+        yield node
+        for name in ("body", "orelse", "finalbody", "handlers", "cases"):
+            held = getattr(node, name, None)
+            if isinstance(held, list):
+                waiting += held
+
+
+def always_holds(part: Iterable[tuple[object, Any]], words: tuple[str, ...], any_case: bool) -> bool:
+    """Whether every match of a parsed pattern (or part of one) holds one of `words` in full: in a run of plain
+    characters, in a group or a repeat that is always there, or in each of its alternatives. Says no when in doubt."""
+    run_ = ""
+    for op, value in [*part, (None, None)]:
+        name = str(op)
+        if name == "LITERAL":
+            run_ += chr(value).lower() if any_case else chr(value)
+            continue
+        if any(word in run_ for word in words):
+            return True
+        run_ = run_ if name in ("AT", "ASSERT", "ASSERT_NOT") else ""  # these take no character
+        if name == "BRANCH" and all(always_holds(one, words, any_case) for one in value[1]):
+            return True
+        if name == "SUBPATTERN" and always_holds(value[3], words, any_case):
+            return True
+        if name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT") and value[0] \
+                and always_holds(value[2], words, any_case):
+            return True
+    return False
+
+
+def needed_words_self_test() -> None:
+    from re import _parser  # the pattern as the engine reads it; only this proof needs it
+
+    for pattern, words in NEEDED_WORDS.items():
+        assert always_holds(_parser.parse(pattern.pattern, pattern.flags), words, pattern in ANY_CASE), \
+            f"self-test: a match of {pattern.pattern!r} may hold none of {words}: add the new alternative's word"
+        if pattern in ANY_CASE:
+            assert all(w == w.lower() for w in words), f"self-test: {words} must be lower case"
+    for source, words, holds in (
+            (r"\bab\s+c", ("ab",), True), (r"a(?:b|c)", ("ab",), False), (r"(?:ab|cab)x", ("ab",), True),
+            (r"(?:ab)?x", ("ab",), False), (r"(?:ab)+x", ("ab",), True), (r"(ab|cd)", ("ab",), False),
+            (r"(ab|cd)", ("ab", "cd"), True), (r"[a]b", ("ab",), True), (r"(?!ab)x", ("ab",), False),
+            (r"a\bb", ("ab",), True), (r"a.b", ("ab",), False), (r"AB", ("ab",), False)):
+        assert always_holds(_parser.parse(source), words, False) is holds, (source, words)
+    # Read in any case, a few letters outside ASCII match an ASCII one: ODD_CASES is all of them.
+    every = "".join(map(chr, range(128, 0xD800))) + "".join(map(chr, range(0xE000, 0x110000)))
+    assert set(re.findall(r"(?i)[a-z]", every)) == set(ODD_CASES), "self-test: ODD_CASES is not every such letter"
+    assert always_holds(_parser.parse("AB"), ("ab",), True)
+    for text in ("PASSWORD", "pa\u017f\u017fword", "/etc/" + "shadow"):
+        assert may_hold(PASSWORD_WORD, text), text
+    assert not may_hold(PASSWORD_WORD, "pass word") and may_hold(re.compile("no list"), "")
+    # The same lines as a walk over every line: at the edges of a text, and one line with two matches.
+    for text in ("", "a", "x\na", "a\n", "\n\na a\nb\na", "a\r\nb\x0ca\n"):
+        every = list(enumerate(text.split("\n"), 1))
+        assert lines_with(re.compile("a"), text) == [(n, line) for n, line in every if "a" in line], text
+    # check_clock_bounds asks only for the words of a clock read, so those of a measured one are among them.
+    assert set(NEEDED_WORDS[TS_MEASURED]) <= set(NEEDED_WORDS[TS_CLOCK_READ])
 
 
 if __name__ == "__main__":
