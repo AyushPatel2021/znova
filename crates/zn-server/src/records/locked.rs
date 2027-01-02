@@ -119,7 +119,7 @@ impl Writer<'_> {
         if let Some(cond) = known.get(&model.handle()) {
             return Ok(cond.clone());
         }
-        let compiler = Compiler::new(self.state.registry(), &self.caller.ctx);
+        let mut compiler = Compiler::new(self.state.registry(), &self.caller.ctx);
         let cond = if (std::env::var("ZZ_MUT").as_deref() == Ok("allowing-polarity")) {
             compiler.filter(model.handle(), filter, &model.origin.module)
         } else {
