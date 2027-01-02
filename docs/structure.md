@@ -48,6 +48,7 @@ znova/
   tools/bench.py  tools/bench-baselines.json              ● instruction and allocation gates (valgrind, CI perf job and bench-measure.yml)
   tools/push_crates.py                                    ● the crates the pre-push hook lints (RO6)
   tools/test_timings.py                                   ● each TypeScript test file's time, slowest first; --counts: every declared test reported (CI)
+  tools/branch_check.py                                   ● clippy and named crates' tests for a branch on a hosted runner, no PR (branch-check.yml)
   tools/pnpm/                                             ● the pnpm CI installs (npm ci; lockfile pins every tarball)
   .githooks/  .github/workflows/                          ● hooks; ci, scan (daily advisories); ○ nightly, release
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
@@ -2486,6 +2487,24 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   self-tested) fails when its toolchain or valgrind step, cache paths and key, runner or build settings differ
   from the perf job's. It measures the branch itself, while the gate measures the merge with `main`: bring the
   branch up to date first.
+- Branch checks, not a gate (`.github/workflows/branch-check.yml`, `workflow_dispatch`; `tools/branch_check.py`; #1090,
+  decisions 9 "Branch checks"): clippy and the tests of named crates for a branch that has no pull request yet, on a
+  hosted runner instead of this machine's cores. `tools/branch_check.py <crate> ... [--only clippy|tests] [--test
+  <target>]` pushes HEAD to `try/<branch>` (`--name`), starts the workflow on it with a random label that its run name
+  carries (a start by hand returns no run id), waits `--wait-minutes` (60, 1 to 360) and prints the failing tests and
+  the clippy findings; `--run ID` reads a run started before. A test target is a file of the crate's `tests/` or `lib`
+  (its unit tests). Names are checked against the workspace's manifests before the start and again on the runner,
+  arrive there through the environment and reach cargo as arguments, never through a shell. The run is green when a
+  check failed (a red run emails the owner) and red only on a real error, so `verdict.json` (sha, what was asked, each
+  crate's checks) is the one answer: the tool exits 0 only when it is complete, for the pushed commit and the same
+  arguments, and every check passed; 1 when one failed; 2 when there is no usable verdict. It and the full logs are the
+  artifact `branch-check` (7 days), downloaded to `target/branch-check/<run id>/`. All checks of a run share 35
+  minutes, under the step's 40 and the job's 65. `contents: read`, no secrets, caches restored and never saved.
+  `tools/check_repo.py` (`check_branch_check`, self-tested) fails when its steps up to `cargo fetch`, its runner or its
+  build settings differ from the `rust` job's (the `cargo fmt` step and time limits aside), when it gains another
+  trigger, a job name of `ci.yml` (a required check is matched by name alone) or a saved cache, and when the `repo` job
+  no longer refuses a pull request from a `try/` branch. Like the bench measurement it checks the branch itself, not
+  its merge with `main`, and the branch must hold the workflow file.
 - Tenants already up to date (CI, `cargo test -p zn-install`): every `.rs` file of `crates/zn-install/src`
   (test modules aside) is either in `zn_install::sync::SOURCES`, whose text is in the run's key so a change
   to it moves every tenant once, or in `sync/tests.rs` `OUTSIDE` with the reason it writes nothing a tenant
@@ -2538,7 +2557,11 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   so `git push` runs bare: a push inside `flock /tmp/zn-cargo.lock` is refused at once (it would wait for its own
   lock), and any other wait stops after `ZN_PUSH_LOCK_WAIT_S` (1800 s, 1 to 86400; rule 18). Before clippy, when
   the push holds HEAD, it runs `tools/check_repo.py --base origin/main` (#564: the added-files status rule passed
-  `--staged` and turned CI red in #501); a push of another ref leaves that to CI.
+  `--staged` and turned CI red in #501); a push of another ref leaves that to CI. A push whose every ref goes to
+  `refs/heads/try/` (a deletion counts as a ref) runs those checks and skips clippy, which `tools/branch_check.py`
+  runs on a hosted runner (#1090); one ref elsewhere and the whole push is linted, and the `repo` job fails a pull
+  request from a `try/` branch, so nothing reaches `main` that way. check_repo's self-test runs the hook itself in a
+  made-up repository with stand-ins for cargo and flock.
 - TypeScript lint and format (decisions 9): `pnpm lint` (`oxlint --type-aware --deny-warnings
   --report-unused-disable-directives` over `packages`,
   `spec` and `modules`, rules in `.oxlintrc.json`) runs in the CI TypeScript job after `pnpm typecheck` (which
@@ -2559,7 +2582,7 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `.ts` or `.vue` file, `.oxlintrc.json`, the root `package.json` or `pnpm-lock.yaml` is staged (`lint_paths`; a
   package manifest or a tsconfig changes what the type-aware rules see), and the
   self-test of every repository tool that is staged (`guard.sh`, `check_repo.py`, `hooks/pre_bash.py`,
-  `push_crates.py`, `code_map.py`, `bench.py`, `test_timings.py`, `upgrade_gate.py`), as CI runs them: `--staged` never runs a self-test, and an
+  `push_crates.py`, `code_map.py`, `bench.py`, `test_timings.py`, `upgrade_gate.py`, `branch_check.py`), as CI runs them: `--staged` never runs a self-test, and an
   allowlist entry the self-test's fixtures did not use once turned CI red. The self-tests run without git's
   repository variables (`GIT_DIR`, `GIT_INDEX_FILE` and kin, check_repo's `GIT_REPO_VARS`, which its self-test
   holds equal to the hook's list): in a worktree git exports them to hooks, and a self-test's temporary

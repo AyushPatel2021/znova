@@ -1,0 +1,168 @@
+# Clippy and the tests of named crates for a branch that has no pull request yet, on a hosted runner
+# (docs/decisions.md section 9 "Branch checks"). Started, awaited and read by tools/branch_check.py:
+#   python3 tools/branch_check.py <crate> ... [--only clippy|tests] [--test <target>]
+# Not a gate. The run is green when a check failed (a red run emails the owner) and red only on a real error:
+# the answer is verdict.json in the artifact, which the tool reads. No job here may carry the name of a job of
+# ci.yml, since a required check of main is matched by its name alone.
+# The steps up to `cargo fetch` and the build settings are the rust job's in ci.yml, explained there, and
+# tools/check_repo.py fails when they drift apart. Caches are restored and never saved.
+name: branch check
+run-name: "not a gate: ${{ inputs.crates }} on ${{ github.ref_name }} [${{ inputs.label }}]"
+on:
+  workflow_dispatch:
+    inputs:
+      crates:
+        description: workspace crates, separated by spaces
+        required: true
+        type: string
+      checks:
+        description: what to run
+        type: choice
+        options: [both, clippy, tests]
+        default: both
+      tests:
+        description: only these test targets (files of tests/, or lib), separated by spaces; empty for all
+        type: string
+      label:
+        description: set by tools/branch_check.py to find its run
+        type: string
+permissions: {}
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  ZN_BUILD_CACHE: "off"
+
+jobs:
+  check:
+    name: branch check (not a gate)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - name: Postgres 18 with pgvector (pinned digest, two registries)
+        timeout-minutes: 20
+        env:
+          PG_IMAGE: pgvector/pgvector:0.8.7-pg18@sha256:38681dc6eaf55308e2a4c6de392d131652dcfac70e1263e35cd9b5ea3fe39782
+        run: |
+          ref="${PG_IMAGE#*:}"; ref="${PG_IMAGE%%:*}@${ref#*@}"
+          pulled=""
+          for round in 1 2 3; do
+            for registry in mirror.gcr.io docker.io; do
+              if timeout 300 docker pull -q "$registry/$ref"; then pulled="$registry/$ref"; break 2; fi
+            done
+            [ "$round" = 3 ] || sleep $((round * 15 + RANDOM % 10))
+          done
+          [ -n "$pulled" ] || { echo "neither mirror.gcr.io nor docker.io served $ref in 3 rounds"; exit 1; }
+          echo "pulled $pulled"
+          start() {
+            docker run -d --name "$1" -p "$2:5432" -e POSTGRES_USER=znova -e POSTGRES_DB=znova \
+              -e POSTGRES_HOST_AUTH_METHOD=trust "$pulled" \
+              postgres -c max_connections=300 -c shared_preload_libraries=pg_stat_statements \
+              -c log_min_duration_statement=250ms -c log_parameter_max_length=0 -c log_lock_waits=on \
+              -c compute_query_id=on -c track_io_timing=on
+          }
+          for server in zn-postgres:54318 zn-postgres-2:54319; do
+            name="${server%:*}"; port="${server#*:}"
+            start "$name" "$port" || { docker rm -f "$name" || true; sleep 5; start "$name" "$port"; }
+            timeout 120 sh -c "until pg_isready -q -h 127.0.0.1 -p $port -U znova; do sleep 1; done" \
+              || { docker logs "$name"; echo "$name was not ready within 120 s"; exit 1; }
+          done
+      - name: room on the runner disk (hosted runner only, when under 30 GB free)
+        timeout-minutes: 5
+        if: runner.environment == 'github-hosted'
+        run: |
+          df -h /
+          free=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+          free=${free:-0}  # unreadable counts as short, so the removal runs
+          if [ "$free" -lt 30 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+              /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift
+            df -h /
+          else
+            echo "${free} GB free: no removal needed"
+          fi
+      - name: toolchain (the pinned channel, rustfmt and clippy only)
+        timeout-minutes: 5
+        run: |
+          ch=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$ch" --profile minimal --component rustfmt --component clippy
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+      - name: cargo cache (restore only here, saved on main below)
+        timeout-minutes: 5
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-rust-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-rust-trim-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
+      - name: application role (no superuser, so row-level security applies), both servers
+        timeout-minutes: 2
+        run: |
+          for port in 54318 54319; do
+            psql -h 127.0.0.1 -p "$port" -U znova -d znova -v ON_ERROR_STOP=1 -f dev/initdb/01-roles.sql
+            max=$(psql -h 127.0.0.1 -p "$port" -U znova -d znova -At -c "SHOW max_connections")
+            [ "$max" = 300 ] || { echo "max_connections on port $port is $max, not 300"; exit 1; }
+          done
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        timeout-minutes: 5
+        with:
+          node-version-file: .nvmrc
+      - name: pnpm (npm ci from tools/pnpm, every tarball checked against its committed sha512)
+        timeout-minutes: 3
+        run: |
+          npm ci --prefix tools/pnpm --ignore-scripts --no-audit --no-fund
+          echo "$GITHUB_WORKSPACE/tools/pnpm/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: pnpm store path
+        timeout-minutes: 1
+        id: pnpm-store
+        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+      - name: pnpm store cache (restore only here, saved on main below)
+        timeout-minutes: 3
+        id: pnpm-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: pnpm-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-${{ runner.os }}-
+      - name: the TypeScript workspace
+        timeout-minutes: 5
+        run: pnpm install --frozen-lockfile
+      - run: cargo fetch --locked
+        timeout-minutes: 5
+      # The inputs reach the tool through the environment; it takes only the workspace's own crate names and
+      # test targets, and gives them to cargo as arguments. It cuts its checks after 35 minutes, so the verdict
+      # is written before this step's own limit.
+      - name: run the checks and write the verdict
+        timeout-minutes: 40
+        env:
+          CRATES: ${{ inputs.crates }}
+          CHECKS: ${{ inputs.checks }}
+          TESTS: ${{ inputs.tests }}
+        run: python3 tools/branch_check.py --runner "$RUNNER_TEMP/branch-check"
+      # Also after an error of the step before: its logs, and a verdict that says it is unfinished.
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact v7.0.2
+        timeout-minutes: 5
+        with:
+          name: branch-check
+          path: ${{ runner.temp }}/branch-check
+          if-no-files-found: error
+          retention-days: 7
