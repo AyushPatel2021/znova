@@ -292,6 +292,11 @@ What reads the date a numbering fills runs in the same write (#1010; decisions 7
 names it as written on those records only, and a create gives it to its own computes before the insert. Where a
 number shows only two digits of its year, the draw numbers the 100 years around today and refuses a mistyped one, a
 number already taken answers `409 ZN-H416`, and a given number without a date field names its own period (#1011).
+Conditions mean the same everywhere (#989, #990, #991; decisions 4 "Filters"): through references `!=`, `not_in` and
+`= null` answer as `not` of their opposite, so an empty reference matches; a related record's `id` is compared as written;
+ids and ints also take their decimal text; `spec/vectors/conditions.json` holds the meaning, run against Postgres
+(`crates/zn-server/tests/conditions.rs`). A negated `EXISTS` is an anti join in reads and stays a subplan in statements
+that lock or write, which judge a changed row again.
 
 ## Tooling, private research, release checklist
 

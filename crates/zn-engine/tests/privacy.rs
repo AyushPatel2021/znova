@@ -244,6 +244,17 @@ const CASES: &[Case] = &[
         m
      },
      &[(code::ERASE_VALUE, "contacts", "/models/1/fields/8/erase")]),
+    // ZN-E266: an instant written another way, and a letter past ASCII in another case, are not sure to differ or to match.
+    ("a check on an instant another offset writes", || {
+        let mut m = people(); flag(&mut m, LAST_CONTACTED, &json!({"pii": true, "erase": "2000-01-01T00:00:00Z"}));
+        add_check(&mut m, &json!(["last_contacted", "!=", "2000-01-01T01:00:00+01:00"])); m
+     },
+     &[(code::ERASE_VALUE, "contacts", "/models/1/constraints/1/filter")]),
+    ("a check on text past ASCII, ignoring case", || {
+        let mut m = people(); flag(&mut m, NOTES, &json!({"pii": true, "erase": "\u{c9}tat"}));
+        add_check(&mut m, &json!(["notes", "icontains", "\u{e9}tat"])); m
+     },
+     &[(code::ERASE_VALUE, "contacts", "/models/1/constraints/1/filter")]),
     ("erase on a field that is not personal", || { let mut m = all_json(); flag(&mut m, IS_COMPANY, &json!({"erase": false})); m },
      &[(code::ERASE_VALUE, "contacts", "/models/1/fields/2/erase")]),
     ("erase on a link", || { let mut m = all_json(); flag(&mut m, EMPLOYER, &json!({"pii": true, "erase": 1})); m },
@@ -703,4 +714,29 @@ fn the_analytics_projection_leaves_out_sealed_and_secret_fields() {
         "{names:?}"
     );
     assert_eq!(names.len(), contact.fields().len() - 2);
+}
+
+/// Erase values a check surely holds for, each a comparison the erasure check decides itself: a whole
+/// number against its decimal text, one instant written the same way, ASCII text in another case.
+#[test]
+fn checks_the_erase_values_surely_hold_for_are_clean() {
+    for (at, erase, filter) in [
+        (OWNER, json!(7), json!(["owner", "=", "7"])),
+        (OWNER, json!(7), json!(["owner", ">", "-1"])),
+        (
+            LAST_CONTACTED,
+            json!("2000-01-01T00:00:00Z"),
+            json!(["last_contacted", "in", ["2000-01-01T00:00:00Z"]]),
+        ),
+        (
+            NOTES,
+            json!("Erased"),
+            json!(["notes", "icontains", "ERASED"]),
+        ),
+    ] {
+        let mut m = people();
+        flag(&mut m, at, &json!({"pii": true, "erase": erase}));
+        add_check(&mut m, &filter);
+        assert_eq!(findings(m), vec![], "{filter}");
+    }
 }

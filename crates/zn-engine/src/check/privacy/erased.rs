@@ -4,7 +4,8 @@
 //! would stop the erasure. Each conjunct of the check's top-level `and` that names such a field is
 //! evaluated with the written values: a conjunct naming none held before the anonymisation and still
 //! holds, since nothing it reads changes. A value the check cannot know (a field that is kept or
-//! recomputed, a context value, a relative date, an ordering under a collation) makes the conjunct
+//! recomputed, a context value, a relative date, an ordering under a collation, one instant written in
+//! two ways, a case the database folds its own way) makes the conjunct
 //! "may not hold", which is refused like "does not hold": the module gives the field an `erase` value
 //! the check accepts, or lets the check accept what is written.
 
@@ -14,6 +15,7 @@ use serde_json::Value as Json;
 
 use super::Checks;
 use crate::check::code;
+use crate::compile::int_text;
 use crate::filter::{Condition, Filter, FilterValue, Op};
 use crate::manifest::{Constraint, FieldKind};
 use crate::registry::Field;
@@ -251,6 +253,12 @@ fn condition(f: &Field, left: Leaves<'_>, c: &Condition) -> Holds {
                 return Holds::Maybe;
             };
             match left {
+                // The database folds the case of text past ASCII by its own locale.
+                Leaves::Value(Json::String(text))
+                    if c.op == Op::IContains && !(text.is_ascii() && needle.is_ascii()) =>
+                {
+                    Holds::Maybe
+                }
                 Leaves::Value(Json::String(text)) => Holds::of(match c.op {
                     Op::Contains => text.contains(needle.as_str()),
                     Op::IContains => text.to_lowercase().contains(&needle.to_lowercase()),
@@ -272,6 +280,10 @@ fn equals(f: &Field, left: Leaves<'_>, right: &FilterValue) -> Holds {
             _ => Holds::Maybe,
         },
         Leaves::Value(v) => match (v, right) {
+            // One instant has many texts (offsets, fractions): only the same text is sure.
+            (Json::String(a), FilterValue::String(b)) if f.kind == FieldKind::Datetime => {
+                if a == b { Holds::Yes } else { Holds::Maybe }
+            }
             (Json::String(a), FilterValue::String(b)) if !numeric(&f.kind) => Holds::of(a == b),
             (Json::Bool(a), FilterValue::Bool(b)) => Holds::of(a == b),
             _ => ordered(f, v, right).map_or(Holds::Maybe, |o| Holds::of(o == Ordering::Equal)),
@@ -293,6 +305,10 @@ fn numeric(kind: &FieldKind) -> bool {
 fn ordered(f: &Field, v: &Json, right: &FilterValue) -> Option<Ordering> {
     match (v, right) {
         (Json::Number(a), FilterValue::Number(b)) => number_order(a, b),
+        // A whole number may be compared with as its decimal text.
+        (Json::Number(a), FilterValue::String(b)) if f.kind == FieldKind::Int => {
+            Some(a.as_i64()?.cmp(&int_text(b)?))
+        }
         (Json::String(a), FilterValue::Number(b)) if numeric(&f.kind) => a
             .parse::<serde_json::Number>()
             .ok()
