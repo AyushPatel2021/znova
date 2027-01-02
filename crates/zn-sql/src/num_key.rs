@@ -114,8 +114,8 @@ pub(crate) fn trigger_body(key: &str, column: &str) -> String {
 }
 
 /// Whether the `pg_trigger` row `g` is a key's trigger as [`crate::ddl::DdlOp::NumberKey`] makes it, as an SQL
-/// condition that reads the framework schema from the list `fs` of the start's check. Null for some other
-/// triggers (one without columns has no `tgattr[0]`), so it is asked with `IS TRUE`.
+/// condition that reads the framework schema from the list `fs` of the start's check. The caller asks it with
+/// `IS TRUE`, so an answer of null could only refuse.
 ///
 /// Every part is needed: before each inserted or updated row, enabled as made, without arguments or a `WHEN`,
 /// for one column; its function in the framework schema, run as the writer, `plpgsql` under the fixed search
