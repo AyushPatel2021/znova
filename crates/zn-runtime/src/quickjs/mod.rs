@@ -684,3 +684,7 @@ impl Drop for Reply {
         self.0.settle(Answered::Gone);
     }
 }
+
+pub fn stored(bytes: Vec<u8>) -> crate::engine::Bytecode {
+    crate::engine::Bytecode::new("quickjs", "x", bytes)
+}
