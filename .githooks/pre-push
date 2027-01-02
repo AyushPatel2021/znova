@@ -4,14 +4,19 @@
 # origin/main (a file outside crates/ counts for each crate that compiles it in with include_str! or
 # include_bytes!), plus the members that depend on them directly (a bigger future or a changed signature
 # fails clippy in a caller, not in the crate itself). A change to the root Cargo files or the
-# toolchain lints the whole workspace. Pushes that change nothing a crate compiles skip it.
+# toolchain lints the whole workspace. Pushes that change nothing a crate compiles skip it, and so does a push whose
+# every ref goes to refs/heads/try/: those branches are for tools/branch_check.py, which lints them on a hosted runner,
+# and CI refuses a pull request from one. The repository checks run for them too.
 set -euo pipefail
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 zero=0000000000000000000000000000000000000000
 changed=""
 pushes_head=""
-while read -r _local_ref local_sha _remote_ref _remote_sha; do
+only_try=1
+while read -r _local_ref local_sha remote_ref _remote_sha; do
+  # Every ref counts, a deleted one too: one ref outside try/ and the push is linted like any other.
+  case "$remote_ref" in refs/heads/try/?*) ;; *) only_try="" ;; esac
   [ "$local_sha" = "$zero" ] && continue
   [ "$local_sha" = "$(git rev-parse HEAD)" ] && pushes_head=1
   base="$(git merge-base origin/main "$local_sha" 2>/dev/null || true)"
@@ -28,6 +33,11 @@ done
 if [ -n "$pushes_head" ]; then
   python3 "$root/tools/check_repo.py" --base origin/main \
     || { echo "pre-push: tools/check_repo.py --base origin/main failed: fix it before pushing" >&2; exit 1; }
+fi
+
+if [ -n "$only_try" ]; then
+  echo "pre-push: a try/ branch: clippy is left to tools/branch_check.py" >&2
+  exit 0
 fi
 
 crates="$(printf '%s' "$changed" | python3 "$root/tools/push_crates.py")"
