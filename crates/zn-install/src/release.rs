@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use zn_engine::manifest::Manifest;
 use zn_engine::physical::{Catalog, FieldKey, ModelKey};
-use zn_schema::{CatalogChange, PathColumn, PathIndex, Retired};
+use zn_schema::{CatalogChange, Declared, PathColumn, PathIndex, Retired};
 use zn_sql::Ident;
 
 use crate::error::InstallError;
@@ -21,7 +21,8 @@ use crate::error::InstallError;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct State {
-    pub target: Vec<Manifest>,
+    /// Every module of its module path, active or waiting ([`Declared`]).
+    pub target: Declared,
     pub installed: Vec<Manifest>,
     pub retired_models: Vec<ModelId>,
     pub retired_fields: Vec<FieldId>,
@@ -241,12 +242,19 @@ impl State {
 
     /// The state after a plan with `changes` went from this state to `target`: new tables and columns
     /// are recorded (renames and retirements keep every physical name), path indexes added and
-    /// dropped (always recorded, also when there are none), `installed` becomes `installed_after`.
+    /// dropped (always recorded, also when there are none). `installed` is what the database then
+    /// holds: a run's own is [`zn_schema::Modules::installed_after`], with the bridges that wait.
     #[must_use]
-    pub fn next(&self, target: &[Manifest], retired: &Retired, changes: &[CatalogChange]) -> Self {
+    pub fn next(
+        &self,
+        target: &[Manifest],
+        installed: Vec<Manifest>,
+        retired: &Retired,
+        changes: &[CatalogChange],
+    ) -> Self {
         let mut next = Self {
-            target: target.to_vec(),
-            installed: zn_schema::installed_after(&self.installed, target),
+            target: target.to_vec().into(),
+            installed,
             retired_models: retired.models.iter().map(Into::into).collect(),
             retired_fields: retired.fields.iter().map(Into::into).collect(),
             tables: self.tables.clone(),
@@ -320,7 +328,7 @@ impl State {
         let file = |f: &zn_engine::manifest::Field| {
             matches!(f.kind, zn_engine::manifest::FieldKind::File { .. })
         };
-        let holds_file = self.target.iter().any(|m| {
+        let holds_file = self.target.as_listed().iter().any(|m| {
             m.models.iter().flat_map(|x| &x.fields).any(file)
                 || m.extensions.iter().flat_map(|e| &e.fields).any(file)
         });
@@ -366,11 +374,11 @@ mod tests {
         ];
         let mut retired = Retired::default();
         retired.fields.insert(field.clone());
-        let next = State::default().next(&[], &retired, &changes);
+        let next = State::default().next(&[], vec![], &retired, &changes);
         assert_eq!(next.tables.len(), 1);
         assert_eq!(next.columns.len(), 1);
         assert_eq!(next.retired(), retired);
-        let again = next.next(&[], &retired, &changes);
+        let again = next.next(&[], vec![], &retired, &changes);
         assert_eq!(again.tables, next.tables, "recording twice adds nothing");
         let catalog = next.catalog().map_err(|e| e.to_string());
         assert_eq!(
@@ -426,7 +434,7 @@ mod tests {
             Ok(true),
             "not written while unknown, so the state reads as it did"
         );
-        let none = old.next(&[], &Retired::default(), &[]);
+        let none = old.next(&[], vec![], &Retired::default(), &[]);
         assert_eq!(
             none.path_indexes,
             Some(vec![]),
@@ -437,7 +445,7 @@ mod tests {
             CatalogChange::AddPathIndex(path_index("rank")),
             CatalogChange::AddPathIndex(path_index("state")),
         ];
-        let added = none.next(&[], &Retired::default(), &add);
+        let added = none.next(&[], vec![], &Retired::default(), &add);
         let held = added.held_path_indexes().map_err(|e| e.to_string());
         assert_eq!(
             held,
@@ -446,7 +454,7 @@ mod tests {
                 .collect())
         );
         let drop = [CatalogChange::DropPathIndex(path_index("state"))];
-        let dropped = added.next(&[], &Retired::default(), &drop);
+        let dropped = added.next(&[], vec![], &Retired::default(), &drop);
         assert_eq!(
             dropped.held_path_indexes().ok(),
             Some([path_index("rank")].into_iter().collect())
@@ -496,6 +504,7 @@ mod tests {
         };
         let state = State::default().next(
             &[],
+            vec![],
             &Retired::default(),
             &[CatalogChange::AddPathIndex(order.clone())],
         );
@@ -535,6 +544,7 @@ mod tests {
         };
         let before = State::default().next(
             &[],
+            vec![],
             &Retired::default(),
             &[
                 add("photo"),
@@ -544,7 +554,7 @@ mod tests {
                 },
             ],
         );
-        let moved = before.next(&[], &Retired::default(), &[add("photo__file")]);
+        let moved = before.next(&[], vec![], &Retired::default(), &[add("photo__file")]);
         assert_eq!(moved.columns.len(), 2, "{:?}", moved.columns);
         let catalog = moved.catalog().map_err(|e| e.to_string());
         let Ok(catalog) = catalog else {
@@ -553,7 +563,7 @@ mod tests {
         assert_eq!(catalog.column(&field, "photo"), Ok(ident("photo__file")));
         assert_eq!(catalog.column(&other, "name"), Ok(ident("name")));
         // Recorded twice, still one.
-        let again = moved.next(&[], &Retired::default(), &[add("photo__file")]);
+        let again = moved.next(&[], vec![], &Retired::default(), &[add("photo__file")]);
         assert_eq!(again.columns, moved.columns);
     }
 

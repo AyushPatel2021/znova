@@ -169,6 +169,7 @@ impl Delete {
         let built = Arc::new(relied_by_table(
             self.state.registry(),
             self.state.plan(),
+            self.state.held_keys(),
             table,
         )?);
         cache.insert(table.to_owned(), Arc::clone(&built));

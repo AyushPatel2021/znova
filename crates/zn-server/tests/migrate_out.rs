@@ -487,3 +487,35 @@ fn a_waiting_start_judges_the_control_role_again_once_the_schema_fits() -> Resul
         }
     })?
 }
+
+/// A start of this release before `install-0016-held` ran: the release table lacks a column the
+/// version statement names. That is behind (`ZN-H495`), not unreadable, and ends with the
+/// migration (docs/decisions.md section 5 "The columns of a release row").
+#[test]
+fn a_start_before_the_release_tables_newest_columns_is_behind() -> Result {
+    use zn_server::schema::{Check, check};
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let path = scratch()?;
+        let config = config(&db, &path, free_port()?, &[])?;
+        zn_migrate(&db, &config).await?;
+        let owner = Admin::connect(db.owner_url()).await?;
+        owner
+            .script(
+                "ALTER TABLE zn_schema_release DROP COLUMN held, DROP COLUMN loose; \
+                 DELETE FROM zn_migration WHERE id = 'install-0016-held'",
+            )
+            .await?;
+        let control = Control::connect(&config.control_database_url).await?;
+        let ids = migrate::ids(&migrate::lists(&config)?);
+        let checked = check(&control, &ids, &[]).await;
+        assert!(
+            matches!(&checked, Check::Behind(why) if why.contains("pending framework migration")),
+            "{checked:?}"
+        );
+        zn_migrate(&db, &config).await?;
+        let checked = check(&control, &ids, &[]).await;
+        assert!(matches!(checked, Check::Ready(_)), "{checked:?}");
+        Ok(())
+    })?
+}

@@ -412,7 +412,12 @@ async fn a_release_an_older_framework_left_expanding_is_finished_without_them() 
         &retired,
         &common::app_role()?,
     ))?;
-    let mut recorded = state.next(&target, &retired, &older.catalog);
+    let mut recorded = state.next(
+        &target,
+        zn_schema::installed_after(&state.installed, &target),
+        &retired,
+        &older.catalog,
+    );
     recorded.path_indexes = None;
     let sha = zn_install::plan_sha256(&older);
     let id = m

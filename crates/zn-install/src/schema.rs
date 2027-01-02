@@ -222,6 +222,12 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
             id: STEPS_MIGRATION,
             ops: zn_sql::control::migrator::release_steps_column()?,
         },
+        // The bridges each release holds and its required columns without a `NOT NULL`, so the
+        // release before still reads the state (docs/decisions.md 5 "A held bridge", #1083).
+        FrameworkMigration {
+            id: HELD_MIGRATION,
+            ops: zn_sql::control::migrator::release_held_columns()?,
+        },
     ])
 }
 
@@ -508,6 +514,13 @@ pub const IDS_MIGRATION: &str = "install-0010-ids";
 /// and is planned again).
 pub const STEPS_MIGRATION: &str = "install-0013-steps";
 
+// ── the bridges a release holds (docs/decisions.md 5 "A held bridge", #1083) ──
+
+/// The framework migration that adds `zn_schema_release.held` and `.loose` (risk R0: two nullable
+/// columns with no default on a control table, metadata only, nothing backfilled; a release before
+/// it reads null, as one of a framework that did not know of held bridges).
+pub const HELD_MIGRATION: &str = "install-0016-held";
+
 /// The framework migration that creates `zn_schema_release`: before it nothing is installed.
 pub const RELEASE_MIGRATION: &str = "install-0001-release";
 
@@ -538,7 +551,8 @@ mod tests {
                 "sql-0011-cascade",
                 "install-0009-release-sync",
                 "install-0010-ids",
-                "install-0013-steps"
+                "install-0013-steps",
+                "install-0016-held"
             ]
         );
         let relaxed: Vec<String> = lists[6].ops.iter().flat_map(DdlOp::statements).collect();
@@ -710,6 +724,30 @@ mod tests {
                 vec!["ALTER TABLE \"zn_schema_release\" ADD COLUMN \"steps\" jsonb".to_owned()]
             )),
             "metadata only: every release before it reads null"
+        );
+    }
+
+    // ── the bridges a release holds (#1083) ──
+
+    #[test]
+    fn the_held_and_loose_columns_are_nullable() {
+        let role = Ident::new("zn_app").ok().and_then(|i| AppRole::new(i).ok());
+        let Some(role) = role else {
+            panic!("role");
+        };
+        let lists = framework_migrations(&role).unwrap_or_else(|e| panic!("{e}"));
+        let held: Vec<String> = lists
+            .iter()
+            .filter(|m| m.id == HELD_MIGRATION)
+            .flat_map(|m| m.ops.iter().flat_map(DdlOp::statements))
+            .collect();
+        assert_eq!(
+            held,
+            [
+                "ALTER TABLE \"zn_schema_release\" ADD COLUMN \"held\" jsonb",
+                "ALTER TABLE \"zn_schema_release\" ADD COLUMN \"loose\" jsonb",
+            ],
+            "metadata only: every release before them reads null"
         );
     }
 }

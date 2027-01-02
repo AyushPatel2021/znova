@@ -32,7 +32,7 @@ const SYSTEM: [&str; 7] = [
     "updated_by",
 ];
 
-/// Checks `raw` against `registry`; the files in load order (modules in install order, each module's
+/// Checks the files of `raw` whose module `registry` has; the files in load order (modules in install order, each module's
 /// `data/` files and then its `demo/` files, a file after those it references).
 ///
 /// # Errors
@@ -40,8 +40,12 @@ const SYSTEM: [&str; 7] = [
 pub fn check(raw: &[RawFile], registry: &Registry) -> Result<Vec<File>, InstallError> {
     let mut findings = Vec::new();
     let refused = refused(registry);
+    // A bridge that waits ships nothing yet: its files name models that are not loaded. They are
+    // checked and loaded when it is active.
+    let active: BTreeSet<&str> = registry.modules().iter().map(|m| m.name.as_str()).collect();
     let files: Vec<File> = raw
         .iter()
+        .filter(|r| active.contains(r.module.as_str()))
         .filter_map(|r| parse(r, registry, &refused, &mut findings))
         .collect();
     for file in &files {

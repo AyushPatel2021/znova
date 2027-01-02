@@ -28,6 +28,7 @@
 #![forbid(unsafe_code)]
 
 pub mod apply;
+mod bridges;
 pub mod bundle;
 pub mod cascade;
 pub mod error;
@@ -1187,6 +1188,7 @@ impl Executor {
             numbered_held: releases.numbered.settled,
             ids: apply::settled_ids(releases.ids.settled),
             pending: apply::pending_contract(&releases, &self.app_role),
+            kept: releases.kept,
             state: releases.state,
         })
     }
@@ -1207,6 +1209,8 @@ pub struct Installed {
     pub ids: zn_schema::Ids,
     /// The contract still waiting, which a new release runs first (#985).
     pub pending: Option<PendingContract>,
+    /// What the settled release recorded of the bridges that waited, and its loose columns.
+    kept: bridges::Recorded,
 }
 
 impl Installed {
@@ -1219,6 +1223,7 @@ impl Installed {
             numbered_held: false,
             ids: zn_schema::Ids::Adopt,
             pending: None,
+            kept: bridges::Recorded::default(),
         }
     }
 
@@ -1234,7 +1239,15 @@ impl Installed {
         app_role: &AppRole,
     ) -> Result<zn_schema::Plan, InstallError> {
         let how = (false, self.numbered_held, self.ids);
-        apply::plan_next(&self.state, target, retired, app_role, how)
+        let from = (&self.state, &self.kept);
+        apply::plan_next(from, target, retired, app_role, how)
+    }
+
+    /// The bridges of `target` that wait, each with the modules it waits for, as a run would take
+    /// them (docs/decisions.md 5 "A held bridge").
+    #[must_use]
+    pub fn waiting(&self, target: &[Manifest]) -> Vec<zn_schema::Held> {
+        self.kept.modules(&self.state, target).held().to_vec()
     }
 }
 

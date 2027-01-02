@@ -267,7 +267,7 @@ async fn a_new_key_into_a_table_a_live_job_deletes_from_waits_and_refuses_with_n
     // Nothing of the release: the installed state is the one before, no key was added.
     let (state, _) = f.executor.installed().await?;
     assert!(
-        state.target.iter().any(|m| m.module.version == "1.0.0"),
+        state.target.versions().any(|(_, v)| v == "1.0.0"),
         "still the release before"
     );
     assert!(!f.edge_held().await?, "no key left after a refusal");
@@ -502,7 +502,7 @@ async fn a_contract_asked_for_is_refused_while_a_tenant_would_be_passed_over() -
     );
     // Nothing changed: the release before is still installed, nothing recorded or contracted.
     let (state, _) = f.executor.installed().await?;
-    assert!(state.target.iter().any(|m| m.module.version == "1.0.0"));
+    assert!(state.target.versions().any(|(_, v)| v == "1.0.0"));
     // Without --contract the same run moves tenant 2 and ends with ZN-M096 naming tenant 1.
     let result = f.upgrade(&waiting(0)?).await;
     assert!(refused(&result, &[1], &[], false), "{result:?}");
@@ -555,7 +555,7 @@ async fn a_move_into_checking_in_flight_makes_the_contract_wait_then_refuse() ->
     // moved no tenant, so the next run asked to contract is refused for both (#849); a run
     // without --contract moves them, and the one after contracts it.
     let (state, _) = f.executor.installed().await?;
-    assert!(state.target.iter().any(|m| m.module.version == "1.1.0"));
+    assert!(state.target.versions().any(|(_, v)| v == "1.1.0"));
     let result = f.upgrade(&contract(0)?).await;
     assert!(
         matches!(&result, Err(InstallError::ContractBehind { release: r, tenants, new_target: false }) if *r == release && tenants == &[1, 2]),
@@ -612,7 +612,7 @@ async fn a_new_target_runs_the_pending_contract_under_the_lock_and_a_live_job_re
     // Nothing changed: the notes release is still the installed target, still expanded, and no
     // release of the new target was recorded (#793).
     let (state, _) = f.executor.installed().await?;
-    assert!(state.target.iter().any(|m| m.module.version == "1.1.0"));
+    assert!(state.target.versions().any(|(_, v)| v == "1.1.0"));
     assert!(
         expanded_newest(&f.probe, pending).await?,
         "the notes release expanded and newest"
@@ -649,7 +649,7 @@ async fn a_new_target_runs_the_pending_contract_under_the_lock_and_a_live_job_re
     assert!(outcome.release.is_some_and(|r| r != pending), "{outcome:?}");
     assert_eq!(outcome.tenants.len(), 2, "{outcome:?}");
     let (state, _) = f.executor.installed().await?;
-    assert!(state.target.iter().any(|m| m.module.version == "1.2.0"));
+    assert!(state.target.versions().any(|(_, v)| v == "1.2.0"));
     assert!(
         f.probe.try_contract_lock().await?,
         "free after the contract"
@@ -734,7 +734,7 @@ async fn a_tenant_left_behind_refuses_the_pending_contract_on_every_path_until_i
     assert!(behind(&result, false), "{result:?}");
     // Nothing changed: the notes release installed, expanded and newest, the lock free.
     let (state, _) = f.executor.installed().await?;
-    assert!(state.target.iter().any(|m| m.module.version == "1.1.0"));
+    assert!(state.target.versions().any(|(_, v)| v == "1.1.0"));
     assert!(expanded_newest(&f.probe, pending).await?);
     assert!(f.probe.try_contract_lock().await?, "free after the refusal");
     assert!(f.probe.unlock_contract().await?);
@@ -747,7 +747,7 @@ async fn a_tenant_left_behind_refuses_the_pending_contract_on_every_path_until_i
     let outcome = f.executor.run(&modules, &BOTH, &waiting(0)?).await?;
     assert_eq!(outcome.contracted, Some(pending), "{outcome:?}");
     let (state, _) = f.executor.installed().await?;
-    assert!(state.target.iter().any(|m| m.module.version == "1.2.0"));
+    assert!(state.target.versions().any(|(_, v)| v == "1.2.0"));
     Ok(())
 }
 
@@ -816,7 +816,7 @@ async fn a_run_for_some_tenants_is_refused_for_a_tenant_outside_it_that_is_behin
         "{result:?}"
     );
     let (state, _) = f.executor.installed().await?;
-    assert!(state.target.iter().any(|m| m.module.version == "1.1.0"));
+    assert!(state.target.versions().any(|(_, v)| v == "1.1.0"));
     assert!(expanded_newest(&f.probe, pending).await?);
     assert!(
         f.probe.try_contract_lock().await?,
@@ -921,7 +921,7 @@ async fn held_behind(code: &str, release: bool, named: &Named) -> Result {
         );
     }
     let (state, _) = f.executor.installed().await?;
-    assert!(state.target.iter().any(|m| m.module.version == "1.1.0"));
+    assert!(state.target.versions().any(|(_, v)| v == "1.1.0"));
     assert!(expanded_newest(&f.probe, pending).await?);
     if *named == Named::Behind {
         f.executor

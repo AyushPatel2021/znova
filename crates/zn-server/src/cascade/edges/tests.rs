@@ -17,7 +17,7 @@ fn registry() -> Registry {
 fn of(reg: &Registry, id: &str) -> Relied {
     let plan = Plan::new(reg);
     let model = reg.model(id).unwrap_or_else(|| panic!("no {id}"));
-    relied(reg, &plan, model.handle()).unwrap_or_else(|| panic!("{id}"))
+    relied(reg, &plan, &[], model.handle()).unwrap_or_else(|| panic!("{id}"))
 }
 
 fn table(reg: &Registry, id: &str) -> String {
@@ -123,10 +123,10 @@ fn a_model_by_its_table_and_none_for_a_table_no_model_holds() {
     let plan = Plan::new(&reg);
     let item = table(&reg, "demo:item");
     assert_eq!(
-        relied_by_table(&reg, &plan, &item),
+        relied_by_table(&reg, &plan, &[], &item),
         Some(of(&reg, "demo:item"))
     );
-    assert_eq!(relied_by_table(&reg, &plan, "zt_gone"), None);
+    assert_eq!(relied_by_table(&reg, &plan, &[], "zt_gone"), None);
 }
 
 #[test]
@@ -140,4 +140,102 @@ fn the_reach_and_the_edges_as_the_statements_take_them() {
     let edges = item.edges();
     assert_eq!(edges.len(), 1);
     assert_eq!(edges.first().map(|e| e.column.as_str()), Some("item"));
+}
+
+/// The reference `column` of `table` to `target`, as a bridge that waits keeps it.
+fn held(table: &str, column: &str, target: &str, on_delete: OnDelete, link: bool) -> HeldKey {
+    let ident = |name: &str| Ident::new(name).unwrap_or_else(|e| panic!("{e}"));
+    HeldKey {
+        table: ident(table),
+        column: ident(column),
+        target: ident(target),
+        on_delete,
+        link,
+    }
+}
+
+/// A bridge that waits keeps, on the item, a model of its own with a cascade to it, a second one
+/// with a cascade to the first, a restrict to the note and a link from the first to the unit.
+#[test]
+fn the_references_of_a_bridge_that_waits_are_relied_on_and_walked() {
+    let reg = registry();
+    let plan = Plan::new(&reg);
+    let (item, note) = (table(&reg, "demo:item"), table(&reg, "demo:note"));
+    let unit = table(&reg, "demo:unit");
+    let waiting = [
+        held("joined_sheet", "item", &item, OnDelete::Cascade, false),
+        held(
+            "joined_line",
+            "sheet",
+            "joined_sheet",
+            OnDelete::Cascade,
+            false,
+        ),
+        held("joined_line", "note", &note, OnDelete::Restrict, false),
+        held(
+            "joined_sheet__units",
+            "source",
+            "joined_sheet",
+            OnDelete::Cascade,
+            true,
+        ),
+        held(
+            "joined_sheet__units",
+            "target",
+            &unit,
+            OnDelete::Cascade,
+            true,
+        ),
+        held(
+            "joined_other",
+            "item",
+            "joined_gone",
+            OnDelete::Cascade,
+            false,
+        ),
+    ];
+    let with = relied_by_table(&reg, &plan, &waiting, &item).unwrap_or_else(|| panic!("{item}"));
+    let without = of(&reg, "demo:item");
+    let added = |all: &[String], known: &[String]| -> Vec<String> {
+        let mut added = all.to_vec();
+        added.retain(|x| !known.contains(x));
+        added
+    };
+    assert_eq!(
+        added(&with.tables, &without.tables),
+        ["joined_line", "joined_sheet", "joined_sheet__units"]
+    );
+    assert_eq!(
+        added(&with.expected, &without.expected),
+        [
+            "joined_line__note__fk:r",
+            "joined_line__sheet__fk:c",
+            "joined_sheet__item__fk:c",
+            "joined_sheet__units__source__fk:c",
+        ]
+    );
+    let walk: Vec<(&str, &str)> = with
+        .walk
+        .iter()
+        .map(|e| (e.from.as_str(), e.table.as_str()))
+        .collect();
+    assert_eq!(
+        walk,
+        [
+            (item.as_str(), note.as_str()),
+            (item.as_str(), "joined_sheet"),
+            ("joined_sheet", "joined_line"),
+        ]
+    );
+    assert_ne!(
+        with.digest, without.digest,
+        "another release's job is adopted"
+    );
+    // The target of a link that waits: its rows go with the unit's.
+    let of_unit = relied_by_table(&reg, &plan, &waiting, &unit).unwrap_or_else(|| panic!("{unit}"));
+    assert_eq!(
+        added(&of_unit.expected, &of(&reg, "demo:unit").expected),
+        ["joined_sheet__units__target__fk:c"]
+    );
+    assert!(of_unit.tables.contains(&"joined_sheet__units".to_owned()));
 }

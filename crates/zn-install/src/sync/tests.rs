@@ -122,8 +122,12 @@ fn parts_never_run_together() {
 
 /// The files of this crate's `src/` outside the data half, each with the reason it writes nothing a
 /// tenant keeps (or nothing a run of the same target could write differently).
-const OUTSIDE: [(&str, &str); 11] = [
+const OUTSIDE: [(&str, &str); 12] = [
     ("apply.rs", "the schema half: once per database, every run"),
+    (
+        "bridges.rs",
+        "what a release records of waiting bridges, for the schema half",
+    ),
     (
         "bundle.rs",
         "checks a bundle; its text is in the key through logic.sha256",

@@ -154,6 +154,7 @@ fn plan_of(steps: Vec<Step>) -> Plan {
         catalog: vec![],
         warnings: vec![],
         disabled: vec![],
+        loose: vec![],
     }
 }
 

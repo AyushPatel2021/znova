@@ -1,7 +1,10 @@
 use zn_sql::Ident;
 use zn_sql::ddl::{ForeignKey, OnDelete};
 
-use super::{CascadeWait, EdgeHold, EdgeSteps, changes, edge_steps, letter};
+use super::{
+    Action, BTreeSet, CascadeWait, EdgeHold, EdgeSteps, HashSet, HeldKey, Registry, changes,
+    edge_steps, letter, roots,
+};
 
 fn id(name: &str) -> Ident {
     Ident::new(name).unwrap_or_else(|e| panic!("{name}: {e}"))
@@ -143,9 +146,10 @@ async fn the_schema_half_sends_nothing_without_a_trigger_and_four_statements_wit
         catalog: vec![],
         warnings: vec![],
         disabled: vec![],
+        loose: vec![],
     };
     let installed = crate::release::State::default();
-    let (found, sent) = zn_testkit::measure(edge_steps(&m, &plan, &installed)).await;
+    let (found, sent) = zn_testkit::measure(edge_steps(&m, &plan, &installed, &[])).await;
     assert!(found?.is_none());
     zn_testkit::Budget {
         statements: 0,
@@ -201,6 +205,7 @@ async fn a_step_that_fails_after_the_take_releases_the_edge_key() -> TestResult 
         catalog: vec![],
         warnings: vec![],
         disabled: vec![],
+        loose: vec![],
     };
     let gate = crate::apply::Gate {
         allowed: zn_schema::Risk::R3,
@@ -464,6 +469,7 @@ async fn a_contract_step_that_fails_releases_the_contract_lock() -> TestResult {
         catalog: vec![],
         warnings: vec![],
         disabled: vec![],
+        loose: vec![],
     };
     let gate = crate::apply::Gate {
         allowed: zn_schema::Risk::R3,
@@ -527,6 +533,7 @@ async fn the_expand_adds_its_waits_to_the_contract_locks_wait_before_it() -> Tes
         catalog: vec![],
         warnings: vec![],
         disabled: vec![],
+        loose: vec![],
     };
     let view = crate::apply::View::new(&gate, None);
     let (ran, sent) = zn_testkit::measure(crate::apply::expand(
@@ -998,4 +1005,65 @@ async fn an_asked_contract_on_a_new_target_refuses_after_the_wait_or_at_once_for
     assert!(waits.waited_ms >= 300, "{waits:?}");
     assert!(!contract_held(&probe).await?, "free after the wait ran out");
     Ok(())
+}
+
+// ── the references of a bridge that waits | docs/decisions.md 5 "A held bridge" (#1083) ──
+
+#[test]
+fn a_delete_reaches_a_table_through_the_references_of_a_waiting_bridge() {
+    let model = |id: &str, stable_id: u32| {
+        serde_json::json!({"id": id, "stable_id": stable_id, "label": id, "help": "A model",
+            "fields": [{"name": "name", "stable_id": 1, "label": "Name", "help": "A name",
+                        "type": {"kind": "string", "max": 40}, "pii": false}]})
+    };
+    let contacts: zn_engine::manifest::Manifest = serde_json::from_value(serde_json::json!({
+        "format": 1,
+        "module": {"name": "contacts", "version": "1.0.0", "framework": "^0.1",
+                   "label": "Contacts", "summary": "Contacts"},
+        "models": [model("contacts:contact", 1), model("contacts:tag", 2),
+                   model("contacts:note", 3)]
+    }))
+    .unwrap_or_else(|e| panic!("{e}"));
+    let registry = Registry::load(&[contacts], &zn_engine::physical::Catalog::default())
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let ident = |name: &str| zn_sql::Ident::new(name).unwrap_or_else(|e| panic!("{e}"));
+    let key = |table: &str, target: &str, on_delete: Action, link: bool| HeldKey {
+        table: ident(table),
+        column: ident("at"),
+        target: ident(target),
+        on_delete,
+        link,
+    };
+    let installed = HashSet::from([
+        "contacts_contact",
+        "contacts_tag",
+        "contacts_note",
+        "joined_link",
+    ]);
+    let into = BTreeSet::from(["contacts_tag"]);
+    // Without the bridge's references only its own table is listed beside the one asked for.
+    assert_eq!(
+        roots(&registry, &[], &into, &installed),
+        ["contacts_tag", "joined_link"]
+    );
+    // A note takes the bridge's links with it, and a link the tag: a chain no registry knows.
+    let chain = [
+        key("contacts_tag", "joined_link", Action::Cascade, false),
+        key("joined_link", "contacts_note", Action::Cascade, false),
+        key("joined_link", "joined_link", Action::Cascade, false),
+    ];
+    assert_eq!(
+        roots(&registry, &chain, &into, &installed),
+        ["contacts_note", "contacts_tag", "joined_link"]
+    );
+    // A reference that deletes nothing, and a link table's own, lead nowhere.
+    let none = [
+        key("contacts_tag", "contacts_contact", Action::Restrict, false),
+        key("contacts_tag", "contacts_contact", Action::SetNull, false),
+        key("contacts_tag", "contacts_contact", Action::Cascade, true),
+    ];
+    assert_eq!(
+        roots(&registry, &none, &into, &installed),
+        ["contacts_tag", "joined_link"]
+    );
 }

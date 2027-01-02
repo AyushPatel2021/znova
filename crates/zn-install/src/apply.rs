@@ -36,11 +36,17 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use zn_engine::manifest::Manifest;
-use zn_schema::{CatalogChange, Ids, PathIndex, Phase, Plan, PlanInput, Retired, Risk, Step};
+use zn_schema::{
+    Bridges, CatalogChange, Held, Ids, Loose, PathIndex, Phase, Plan, PlanInput, Retired, Risk,
+    Step,
+};
 use zn_sql::DbError;
-use zn_sql::control::{DEV, Mark, Migrator, RelaxedColumn, Release, ReleasePhase, Seen};
+use zn_sql::control::{
+    DEV, Mark, Migrator, NewRelease, RelaxedColumn, Release, ReleasePhase, Seen,
+};
 use zn_sql::ddl::{AppRole, DdlOp, IndexFilter, PartialIndex};
 
+use crate::bridges::{self, Recorded};
 use crate::bundle::sha256_hex;
 use crate::error::{InstallError, RelaxCause};
 use crate::release::State;
@@ -215,6 +221,9 @@ pub(crate) struct Releases {
     /// The state of the release before `settled`, which its contract is planned from when it
     /// recorded no steps.
     pub before: State,
+    /// What `settled` recorded of its bridges and loose columns, and the release before it.
+    pub kept: Recorded,
+    pub kept_before: Recorded,
     /// A release whose expand steps stopped part way.
     pub expanding: Option<Expanding>,
     /// Which of these releases a framework recorded that builds the installed numbered fields'
@@ -235,6 +244,8 @@ pub(crate) struct Expanding {
     pub state: State,
     /// Its plan's steps as stored ([`Release::steps`]).
     pub steps: Option<serde_json::Value>,
+    /// What it recorded of its bridges and loose columns.
+    pub kept: Recorded,
 }
 
 /// A flag of each release a run starts from ([`Release::numbered_indexes`],
@@ -266,6 +277,7 @@ pub(crate) fn from_rows(latest: Vec<Release>) -> Result<Releases, InstallError> 
             numbered.expanding = r.numbered_indexes;
             ids.expanding = r.ids_always;
             Some(Expanding {
+                kept: Recorded::of(&r)?,
                 id: r.id,
                 sha: r.plan_sha256,
                 state: State::from_json(r.state)?,
@@ -275,10 +287,12 @@ pub(crate) fn from_rows(latest: Vec<Release>) -> Result<Releases, InstallError> 
         None => None,
     };
     let settled = latest.next();
+    let (mut kept, mut kept_before) = (Recorded::default(), Recorded::default());
     let state = match &settled {
         Some(r) => {
             numbered.settled = r.numbered_indexes;
             ids.settled = r.ids_always;
+            kept = Recorded::of(r)?;
             State::from_json(r.state.clone())?
         }
         None => State::default(),
@@ -287,6 +301,7 @@ pub(crate) fn from_rows(latest: Vec<Release>) -> Result<Releases, InstallError> 
         Some(r) => {
             numbered.before = r.numbered_indexes;
             ids.before = r.ids_always;
+            kept_before = Recorded::of(&r)?;
             State::from_json(r.state)?
         }
         None => State::default(),
@@ -295,6 +310,8 @@ pub(crate) fn from_rows(latest: Vec<Release>) -> Result<Releases, InstallError> 
         settled,
         state,
         before,
+        kept,
+        kept_before,
         expanding,
         numbered,
         ids,
@@ -351,6 +368,7 @@ pub(crate) async fn schema(
     let (r, mark) = releases_marked(m).await?;
     let (newest, view) = (newest(&r), View::new(gate, mark));
     let state = r.state.clone();
+    list_loose(m, newest, &r.kept.loose).await?;
     let mut out = Schema {
         state: state.clone(),
         dev,
@@ -364,7 +382,7 @@ pub(crate) async fn schema(
         repeats: None,
         cascade: crate::cascade::CascadeWaits::default(),
     };
-    if serves_as_is(&r, &state, target, gate)? {
+    if serves_as_is(&r, target, gate)? {
         out.older = true;
         return marked(m, out, newest, &view).await;
     }
@@ -424,7 +442,7 @@ pub(crate) async fn schema(
         let waits = &mut out.cascade;
         out.ran += locked(m, &check, release.id, &previous, gate, waits).await?;
         // Forgotten first: once its contract steps ran, no server of the release before serves.
-        forget_relaxed(m, release.id).await?;
+        forget_relaxed(m, release.id, &r.kept.loose).await?;
         out.contracted = Some(release.id);
         if !changed {
             // The run's finish, and the mark in the same statement.
@@ -438,24 +456,34 @@ pub(crate) async fn schema(
     }
     // A foreign key into a table a live delete job may delete from waits for the job, before the
     // release is recorded (docs/decisions.md 5 "The install waits for delete jobs").
-    let edges = prechecked(m, &plan, &state, holds.db(), gate, &mut out.cascade).await?;
-    let (id, next) = if let Some(e) = &r.expanding {
+    let modules = r.kept.modules(&state, target);
+    // The ones that waited before this run, and the ones that wait now: their references hold.
+    let waiting: Vec<&Held> = r.kept.held().iter().chain(modules.held()).collect();
+    let (db, waits) = (holds.db(), &mut out.cascade);
+    let edges = prechecked(m, &plan, (&state, &waiting), db, gate, waits).await?;
+    let (id, next, loose) = if let Some(e) = &r.expanding {
         // The state it recorded, never one this planner would make.
-        (e.id, e.state.clone())
+        (e.id, e.state.clone(), e.kept.loose.as_slice())
     } else {
         // Recorded first, so a run that stops part way can only be resumed toward this target.
         // Marked in the same statement, so a run that stops right after resumes it as this
         // framework's own release.
-        let next = state.next(target, retired, &plan.catalog);
-        let recorded = (next.to_json()?, steps::to_json(&plan, &sha)?);
+        let installed = modules.installed_after();
+        let next = state.next(target, installed, retired, &plan.catalog);
+        let recorded = NewRelease {
+            state: next.to_json()?,
+            steps: steps::to_json(&plan, &sha)?,
+            held: bridges::document(modules.held())?,
+            loose: bridges::document(&plan.loose)?,
+        };
         let id = record(m, (&sha, &gate.sync_key), recorded, view.own_ms).await?;
-        (id, next)
+        (id, next, plan.loose.as_slice())
     };
     out.ran += expand(m, &plan, (id, &view), gate, edges, &mut out.cascade).await?;
     (out.release, out.numbered) = (Some(id), r.expanding.is_none() || r.numbered.expanding);
     let own = (gate.contract && !blocked)
         .then(|| contract_check(holds, &state, Some(&next), gate, false));
-    close_own(m, (id, &view), &plan, gate, own.as_ref(), &mut out).await?;
+    close_own(m, (id, &view), (&plan, loose), gate, own.as_ref(), &mut out).await?;
     out.state = next;
     Ok(out)
 }
@@ -493,6 +521,7 @@ fn empty_plan() -> Plan {
         catalog: vec![],
         warnings: vec![],
         disabled: vec![],
+        loose: vec![],
     }
 }
 
@@ -509,9 +538,10 @@ fn changes_path_indexes(plan: &Plan) -> bool {
 /// handles when `older_files` (a release a framework from before file references recorded,
 /// resumed); the installed numbered fields' indexes unless `numbered` (the state's release says
 /// they are built, or a release recorded before they were planned is resumed); ids as `ids` says
-/// ([`settled_ids`] of the state's release).
+/// ([`settled_ids`] of the state's release); the bridges judged from what that release recorded of
+/// them (`kept`), which also names the loose columns.
 pub(crate) fn plan_next(
-    state: &State,
+    (state, kept): (&State, &Recorded),
     target: &[Manifest],
     retired: &Retired,
     app_role: &AppRole,
@@ -519,8 +549,8 @@ pub(crate) fn plan_next(
 ) -> Result<Plan, InstallError> {
     let held = state.held_path_indexes()?;
     plan_for(
-        state,
-        target,
+        (state, kept),
+        (target, kept.judged()),
         retired,
         app_role,
         ((Some(&held), None), ids),
@@ -534,9 +564,11 @@ pub(crate) fn plan_next(
 /// `file` fields as handles when a framework from before file references recorded it (7.8), and
 /// the installed numbered fields' indexes only when it built them over a release that had not
 /// (`(before, state)` of [`Release::numbered_indexes`]; 7.17 part 4, #573), and its ids as it made
-/// them (`ids`: [`recorded_ids`], decisions 5 "Ids generated always").
+/// them (`ids`: [`recorded_ids`], decisions 5 "Ids generated always"), and its bridges as it took
+/// them ([`Recorded::as_planned`]).
 fn plan_recorded(
-    (before, state): (&State, &State),
+    (before, kept_before): (&State, &Recorded),
+    (state, kept): (&State, &Recorded),
     ((numbered_before, numbered_state), ids): ((bool, bool), Ids),
     app_role: &AppRole,
 ) -> Result<Plan, InstallError> {
@@ -544,12 +576,12 @@ fn plan_recorded(
     let path_indexes = state.path_indexes.is_some().then_some(&held);
     let numbered = !numbered_state || numbered_before;
     plan_for(
-        before,
-        &state.target,
+        (before, kept_before),
+        (state.target.as_listed(), kept_before.as_planned(kept)),
         &state.retired(),
         app_role,
         ((path_indexes, Some(&recorded)), ids),
-        (state.file_handles(), numbered),
+        (kept.file_handles(state), numbered),
     )
 }
 
@@ -560,11 +592,12 @@ type Paths<'a> = (
     Option<&'a BTreeSet<PathIndex>>,
 );
 
-/// `(paths, ids)`: [`Paths`] and [`PlanInput::ids`]; `(older_files,
-/// numbered_held)`: [`PlanInput::older_files`] and [`PlanInput::numbered_held`].
+/// `(target, bridges)`: [`PlanInput::target`] and [`PlanInput::bridges`]; `(paths, ids)`: [`Paths`]
+/// and [`PlanInput::ids`]; `(older_files, numbered_held)`: [`PlanInput::older_files`] and
+/// [`PlanInput::numbered_held`].
 fn plan_for(
-    state: &State,
-    target: &[Manifest],
+    (state, kept): (&State, &Recorded),
+    (target, bridges): (&[Manifest], Bridges<'_>),
     retired: &Retired,
     app_role: &AppRole,
     ((path_indexes, path_indexes_recorded), ids): (Paths<'_>, Ids),
@@ -577,6 +610,11 @@ fn plan_for(
         older_files,
         numbered_held,
         ids,
+        bridges,
+        loose: match bridges {
+            Bridges::Judged(_) => &kept.loose,
+            Bridges::AsListed => &[],
+        },
         ..PlanInput::new(&state.installed, &catalog, target, retired, app_role)
     })
     .map_err(InstallError::Plan)
@@ -653,13 +691,8 @@ async fn apply(m: &Migrator, step: &Step, gate: &Gate) -> Result<bool, InstallEr
 
 /// Whether `target` is the settled release or an older one that must serve without planning, and
 /// the refusals for targets that drop, lower or race installed modules.
-fn serves_as_is(
-    r: &Releases,
-    state: &State,
-    target: &[Manifest],
-    gate: &Gate,
-) -> Result<bool, InstallError> {
-    let compared = versions(&state.installed, target);
+fn serves_as_is(r: &Releases, target: &[Manifest], gate: &Gate) -> Result<bool, InstallError> {
+    let (state, compared) = (&r.state, r.compared(target));
     let only_lower =
         compared.removed.is_empty() && compared.higher.is_empty() && !compared.lower.is_empty();
     if let Some(newer) = &r.expanding
@@ -711,7 +744,10 @@ fn plan_toward(
     // Built when the settled release says they are not, unless an older framework's release resumes.
     let numbered = r.numbered.settled || older_numbered;
     // A release a framework from before file references recorded resumes as it was planned.
-    let older_files = resumed.is_some_and(State::file_handles);
+    let older_files = r
+        .expanding
+        .as_ref()
+        .is_some_and(|e| e.kept.file_handles(&e.state));
     let ids = if older_ids(r) {
         Ids::Older
     } else {
@@ -719,9 +755,13 @@ fn plan_toward(
     };
     let held = r.state.held_path_indexes()?;
     let recorded = resumed.map(State::held_path_indexes).transpose()?;
+    let bridges = match &r.expanding {
+        Some(e) => r.kept.as_planned(&e.kept),
+        None => r.kept.judged(),
+    };
     plan_for(
-        &r.state,
-        target,
+        (&r.state, &r.kept),
+        (target, bridges),
         retired,
         app_role,
         (((!older).then_some(&held), recorded.as_ref()), ids),
@@ -845,9 +885,10 @@ async fn relax(
 }
 
 /// Forgets the relaxed columns of release `id` and older, once its contract ran: no server of the
-/// release before it serves any more.
-async fn forget_relaxed(m: &Migrator, id: i64) -> Result<(), InstallError> {
-    m.prune_relaxed(id)
+/// release before it serves any more. The ones of `loose`, its loose columns, stay listed: records
+/// may hold no value in them for as long as they have no `NOT NULL`.
+async fn forget_relaxed(m: &Migrator, id: i64, loose: &[Loose]) -> Result<(), InstallError> {
+    m.prune_relaxed(id, &bridges::columns(loose))
         .await
         .map_err(InstallError::db("forgetting the relaxed columns"))
 }
@@ -1079,9 +1120,12 @@ impl Eq for RelaxSleep {}
 /// A plan that changes the database even with the same target: its path indexes change (a database
 /// installed before them gets them on the next run; docs/decisions.md section 5 "Indexes for
 /// declared paths"), its file handles move to references (7.8), it builds a numbered field's
-/// unique index (7.17 part 4, #573), or it makes installed ids generated always ([`flips_ids`]).
+/// unique index (7.17 part 4, #573), it makes installed ids generated always ([`flips_ids`]), or it
+/// frees the required columns of a bridge that waits (a database whose releases did not know of
+/// held bridges, decisions 5 "A held bridge"): with the same target nothing else drops a `NOT NULL`.
 fn changes_alone(plan: &Plan) -> bool {
     changes_path_indexes(plan)
+        || !relaxed(plan).is_empty()
         || builds_numbered_indexes(plan)
         || moves_file_handles(plan)
         || flips_ids(plan)
@@ -1180,7 +1224,7 @@ pub(crate) async fn without_numbered(
     };
     let (id, recorded) = (e.id, e.sha);
     let (full, reduced) = if let Ok(steps) = steps::read(&recorded, e.steps.as_ref()) {
-        let full = recorded_plan(steps, target);
+        let full = recorded_plan(steps, zn_schema::dev_builds(target));
         let mut reduced = full.clone();
         reduced
             .steps
@@ -1269,7 +1313,8 @@ async fn while_repeating(
         return Ok((plan, None));
     }
     let ids = settled_ids(r.ids.settled);
-    let reduced = plan_next(&r.state, target, retired, app_role, (false, true, ids))?;
+    let from = (&r.state, &r.kept);
+    let reduced = plan_next(from, target, retired, app_role, (false, true, ids))?;
     if changes_alone(&reduced) {
         return Ok((plan, None));
     }
@@ -1354,12 +1399,12 @@ fn log_repeats(step: &Step, repeated: &[(i64, u64)]) {
 async fn prechecked<'d>(
     m: &Migrator,
     plan: &Plan,
-    installed: &State,
+    (installed, waiting): (&State, &[&Held]),
     db: &'d zn_sql::Db,
     gate: &Gate,
     cascade: &mut crate::cascade::CascadeWaits,
 ) -> Result<Option<crate::cascade::EdgeHold<'d>>, InstallError> {
-    let Some(steps) = crate::cascade::edge_steps(m, plan, installed).await? else {
+    let Some(steps) = crate::cascade::edge_steps(m, plan, installed, waiting).await? else {
         return Ok(None);
     };
     let mut hold = crate::cascade::EdgeHold::new(db, steps, gate.cascade_wait);
@@ -1450,7 +1495,7 @@ pub(crate) async fn locked(
 async fn close_own(
     m: &Migrator,
     (id, view): (i64, &View),
-    plan: &Plan,
+    (plan, loose): (&Plan, &[Loose]),
     gate: &Gate,
     check: Option<&crate::cascade::ContractCheck<'_>>,
     out: &mut Schema,
@@ -1465,7 +1510,7 @@ async fn close_own(
     let closed = async {
         set_phase(m, id, ReleasePhase::Expanded).await?;
         let ran = run(m, plan, Phase::Contract, gate, None).await?;
-        forget_relaxed(m, id).await?;
+        forget_relaxed(m, id, loose).await?;
         finish(m, id, ReleasePhase::Contracted, id, view).await?;
         Ok::<_, InstallError>(ran)
     }
@@ -1519,7 +1564,7 @@ async fn refuse_behind(
     })
 }
 
-/// Records the release of plan `sha` expanding toward `state` with its plan's `steps`, the key of the run's target
+/// Records the release of plan `sha` as expanding, with the documents of `new` and the key of the run's target
 /// (`key`: a tenant whose finished target holds it is not behind this release) and the framework's
 /// mark of G `wait_ms`, in one statement; its id.
 ///
@@ -1528,10 +1573,10 @@ async fn refuse_behind(
 async fn record(
     m: &Migrator,
     (sha, key): (&str, &str),
-    recorded: (serde_json::Value, serde_json::Value),
+    new: NewRelease,
     wait_ms: i64,
 ) -> Result<i64, InstallError> {
-    m.insert_release_marked((ReleasePhase::Expanding, sha, key), recorded, wait_ms)
+    m.insert_release_marked((ReleasePhase::Expanding, sha, key), new, wait_ms)
         .await
         .map_err(InstallError::db("recording the schema release"))
 }
@@ -1572,7 +1617,7 @@ async fn behind(
 }
 
 /// Before a run of the installed target whose only change is its own work (path indexes, file
-/// handles, the numbered fields' index builds: [`changes_alone`]), not asked to contract, with no
+/// handles, a held bridge's required columns, the numbered fields' index builds: [`changes_alone`]), not asked to contract, with no
 /// release expanding and the settled one `pending` expanded: the tenants behind that release
 /// ([`behind`]). Such a run would contract the pending release first, and the contract refuses
 /// while a tenant is behind (`ZN-M091`) before any walk could move it, on every run: so while one
@@ -1656,13 +1701,7 @@ fn flips_ids(plan: &Plan) -> bool {
 
 /// The recorded `steps` as the plan a run applies toward `target`, whose dev builds a run still
 /// refuses (`ZN-M070`). What the plan changed in the catalog is in the state the release recorded.
-fn recorded_plan(steps: Vec<Step>, target: &[Manifest]) -> Plan {
-    let mut disabled: Vec<String> = target
-        .iter()
-        .filter(|m| m.is_dev_build())
-        .map(|m| m.module.name.clone())
-        .collect();
-    disabled.sort();
+fn recorded_plan(steps: Vec<Step>, disabled: Vec<String>) -> Plan {
     Plan {
         steps,
         disabled,
@@ -1685,13 +1724,14 @@ fn pending_plan(
     let why = match steps::read(&release.plan_sha256, release.steps.as_ref()) {
         Ok(steps) => {
             steps::same_role(release.id, &steps, app_role)?;
-            return Ok((recorded_plan(steps, &r.state.target), None));
+            return Ok((recorded_plan(steps, r.state.target.dev_builds()), None));
         }
         Err(why) => why,
     };
     let numbered = (r.numbered.before, r.numbered.settled);
     let ids = recorded_ids(r.ids.settled, r.ids.before);
-    let plan = plan_recorded((&r.before, &r.state), (numbered, ids), app_role)?;
+    let before = (&r.before, &r.kept_before);
+    let plan = plan_recorded(before, (&r.state, &r.kept), (numbered, ids), app_role)?;
     if plan_sha256(&plan) != release.plan_sha256 {
         return Err(InstallError::Record(format!(
             "the contract of release {} planned again differs from the plan it recorded ({}); run \
@@ -1721,7 +1761,7 @@ fn resumed_plan(
                 return Err(unfinished);
             }
             steps::same_role(e.id, &steps, app_role)?;
-            Ok(recorded_plan(steps, target))
+            Ok(recorded_plan(steps, zn_schema::dev_builds(target)))
         }
         Err(why) => {
             warn_again(e.id, &why);
@@ -1764,6 +1804,32 @@ fn builds_installed_number(op: &DdlOp, installed: &State) -> bool {
                     && c.column == column.as_str()
             })
         })
+}
+
+// ── the bridges that wait, and the loose columns | docs/decisions.md 5 "A held bridge" (#1083) ──
+
+impl Releases {
+    /// [`versions`] of the settled release and `target`. A bridge that waited and held nothing is no
+    /// removal when it is taken off the module path.
+    pub(crate) fn compared(&self, target: &[Manifest]) -> Versions {
+        let mut compared = versions(&self.state.installed, target);
+        compared.removed.retain(|m| !self.kept.held_nothing(m));
+        compared
+    }
+}
+
+/// Lists the loose columns of the settled release as relaxed again, under the newest release
+/// (`newest`), so a server reads a page sorted by one of them safely. A framework from before #1083
+/// empties the list with its contract; this one keeps them ([`forget_relaxed`]), so the write
+/// matters only after a run of an older one, which nothing recorded tells. Nothing is sent without
+/// a loose column. No wait: their `NOT NULL` is gone already.
+async fn list_loose(m: &Migrator, newest: i64, loose: &[Loose]) -> Result<(), InstallError> {
+    if loose.is_empty() {
+        return Ok(());
+    }
+    m.record_relaxed(newest, &bridges::columns(loose))
+        .await
+        .map_err(InstallError::db("listing the loose columns"))
 }
 
 /// The contract a run would run first, as `zn plan` shows it

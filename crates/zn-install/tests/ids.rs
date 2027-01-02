@@ -151,7 +151,12 @@ async fn a_release_an_older_framework_left_expanding_is_finished_as_planned_then
     let v2 = path.shop(Shop::V2)?;
     let target: Vec<_> = v2.iter().map(|m| m.manifest.clone()).collect();
     let older = older_plan(&state, &v2)?;
-    let recorded = state.next(&target, &zn_install::source::retired(&v2), &older.catalog);
+    let recorded = state.next(
+        &target,
+        zn_schema::installed_after(&state.installed, &target),
+        &zn_install::source::retired(&v2),
+        &older.catalog,
+    );
     let sha = zn_install::plan_sha256(&older);
     let id = m
         .insert_release(ReleasePhase::Expanding, &sha, recorded.to_json()?)
@@ -218,7 +223,12 @@ async fn a_release_an_older_binary_records_after_the_flips_is_flipped_again_once
     let v2 = path.shop(Shop::V2)?;
     let target: Vec<_> = v2.iter().map(|m| m.manifest.clone()).collect();
     let older = older_plan(&state, &v2)?;
-    let recorded = state.next(&target, &zn_install::source::retired(&v2), &older.catalog);
+    let recorded = state.next(
+        &target,
+        zn_schema::installed_after(&state.installed, &target),
+        &zn_install::source::retired(&v2),
+        &older.catalog,
+    );
     let id = m
         .insert_release(
             ReleasePhase::Expanding,

@@ -28,6 +28,9 @@ use crate::{harden, health};
 
 /// SQLSTATE `undefined_table`: a database never migrated.
 const UNDEFINED_TABLE: &str = "42P01";
+/// SQLSTATE `undefined_column`: the release table lacks a column this release reads, so the
+/// framework migration that adds it is pending.
+const UNDEFINED_COLUMN: &str = "42703";
 /// SQLSTATE `insufficient_privilege`: the control role's reads are not granted yet.
 const NO_PRIVILEGE: &str = "42501";
 /// The first pause between two checks; it doubles up to `ZN_SCHEMA_CHECK_MAX_MS`.
@@ -65,7 +68,8 @@ pub enum Check {
 
 /// One check, one statement on `control`: which of `ids` (this binary's framework migrations) are
 /// applied, and how the installed release fits `target` (the module path's manifests). A database
-/// never migrated (`42P01`) or whose control role was not granted its reads yet (`42501`) is behind.
+/// never migrated (`42P01`), one whose release table lacks a column this release reads (`42703`) or
+/// whose control role was not granted its reads yet (`42501`) is behind.
 pub async fn check(control: &Control, ids: &[&str], target: &[Manifest]) -> Check {
     match control.schema_version(ids).await {
         Ok(version) => judge(version, target),
@@ -76,6 +80,9 @@ pub async fn check(control: &Control, ids: &[&str], target: &[Manifest]) -> Chec
 fn unreadable(e: &DbError) -> Check {
     match e.sqlstate() {
         Some(UNDEFINED_TABLE) => Check::Behind(format!("the framework tables do not exist ({e})")),
+        Some(UNDEFINED_COLUMN) => Check::Behind(format!(
+            "the release table lacks a column of a pending framework migration ({e})"
+        )),
         Some(NO_PRIVILEGE) => Check::Behind(format!(
             "the control role cannot read the schema version ({e}); the framework migrations grant \
              it to the ZN_CONTROL_ROLE they ran with"
@@ -212,7 +219,7 @@ mod tests {
     fn version(missing: &[&str], target: Option<&[Manifest]>) -> SchemaVersion {
         let releases = target.map_or_else(Vec::new, |t| {
             let state = State {
-                target: t.to_vec(),
+                target: t.to_vec().into(),
                 installed: t.to_vec(),
                 ..State::default()
             };
@@ -224,6 +231,8 @@ mod tests {
                 numbered_indexes: true,
                 ids_always: true,
                 steps: None,
+                held: None,
+                loose: None,
             }]
         });
         SchemaVersion {
@@ -305,6 +314,10 @@ mod tests {
         );
         assert!(
             matches!(unreadable(&query("42501")), Check::Behind(w) if w.contains("ZN_CONTROL_ROLE"))
+        );
+        // A column this release reads is still to come: behind, never "could not be read".
+        assert!(
+            matches!(unreadable(&query("42703")), Check::Behind(w) if w.contains("pending framework"))
         );
         assert!(matches!(unreadable(&query("57014")), Check::Failed(_)));
         assert!(matches!(

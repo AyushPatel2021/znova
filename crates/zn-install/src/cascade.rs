@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 use zn_engine::manifest::{FieldKind, OnDelete as Action};
-use zn_engine::registry::{Model, ModelRef, Registry};
-use zn_schema::{Phase, Plan};
+use zn_engine::registry::{ModelRef, Registry};
+use zn_schema::{Held, HeldKey, Phase, Plan};
 use zn_sql::Db;
 use zn_sql::across::{MAX_CASCADE_LIMIT, MAX_HELD_LIMIT};
 use zn_sql::cascade::{BEFORE_NO_RETURN, JOB_TABLE, LIVE, PHASE, WORK_TABLE};
@@ -156,12 +156,17 @@ fn changes(fk: &ForeignKey, action: Option<char>) -> bool {
 /// a plan that adds no key into an installed table and one per such key otherwise (the read the
 /// step's own presence check makes).
 ///
+/// A delete also follows the references of the bridges that wait (`waiting`), which the installed
+/// registry does not know.
+///
 /// # Errors
-/// `ZN-M080` for a database error; `ZN-M077` when the installed manifests do not load.
+/// `ZN-M080` for a database error; `ZN-M077` when the installed manifests do not load; `ZN-M079`
+/// when a recorded name is no identifier.
 pub(crate) async fn edge_steps(
     m: &Migrator,
     plan: &Plan,
     installed: &State,
+    waiting: &[&Held],
 ) -> Result<Option<EdgeSteps>, InstallError> {
     let tables: HashSet<&str> = installed.tables.iter().map(|t| t.table.as_str()).collect();
     let mut found: Vec<(usize, &ForeignKey)> = Vec::new();
@@ -184,11 +189,16 @@ pub(crate) async fn edge_steps(
     let (Some(&(first, _)), Some(&(last, _))) = (found.first(), found.last()) else {
         return Ok(None);
     };
-    let registry = Registry::load(&installed.target, &installed.catalog()?)
+    let catalog = installed.catalog()?;
+    let registry = installed
+        .target
+        .registry(&catalog)
         .map_err(InstallError::Manifests)?;
+    let held = zn_schema::held_keys(waiting.iter().copied(), &catalog)
+        .map_err(|e| InstallError::Record(format!("a waiting bridge's reference: {e}")))?;
     let into: BTreeSet<&str> = found.iter().map(|(_, fk)| fk.ref_table.as_str()).collect();
     Ok(Some(EdgeSteps {
-        models: roots(&registry, &into, &tables),
+        models: roots(&registry, &held, &into, &tables),
         names: found
             .iter()
             .map(|(_, fk)| fk.name.as_str().to_owned())
@@ -199,11 +209,22 @@ pub(crate) async fn edge_steps(
 }
 
 /// The tables of the root models whose delete reaches a table of `into` (the model itself, and
-/// every model a chain of `cascade` references from it leads to), from the installed registry,
-/// plus every installed table no model of the registry holds (a model retired but kept, whose
-/// jobs an older release may have started). Sorted.
-fn roots(registry: &Registry, into: &BTreeSet<&str>, installed: &HashSet<&str>) -> Vec<String> {
-    let mut up: HashMap<ModelRef, Vec<ModelRef>> = HashMap::new();
+/// every model a chain of `cascade` references from it leads to), from the installed registry and
+/// the references `held` of the bridges that wait, plus every installed table no model of the
+/// registry holds (a model retired but kept, whose jobs an older release may have started, or a
+/// waiting bridge's own). By table, since a waiting bridge's model is in no registry. Sorted.
+fn roots(
+    registry: &Registry,
+    held: &[HeldKey],
+    into: &BTreeSet<&str>,
+    installed: &HashSet<&str>,
+) -> Vec<String> {
+    let tables: HashMap<ModelRef, &str> = registry
+        .models()
+        .iter()
+        .map(|m| (m.handle(), m.table.as_str()))
+        .collect();
+    let mut up: HashMap<&str, Vec<&str>> = HashMap::new();
     for model in registry.models() {
         for f in model.fields() {
             if let (
@@ -212,42 +233,30 @@ fn roots(registry: &Registry, into: &BTreeSet<&str>, installed: &HashSet<&str>) 
                     ..
                 },
                 Some(target),
-            ) = (&f.kind, f.target)
+            ) = (&f.kind, f.target.and_then(|t| tables.get(&t)))
             {
-                up.entry(model.handle()).or_default().push(target);
+                up.entry(model.table.as_str()).or_default().push(target);
             }
         }
     }
-    let table = |r: ModelRef| {
-        registry
-            .models()
-            .iter()
-            .find(|m| m.handle() == r)
-            .map(|m| m.table.as_str().to_owned())
-    };
-    let mut seen: HashSet<ModelRef> = registry
-        .models()
-        .iter()
-        .filter(|m| into.contains(m.table.as_str()))
-        .map(Model::handle)
-        .collect();
-    let mut todo: Vec<ModelRef> = seen.iter().copied().collect();
+    for key in held {
+        if !key.link && key.on_delete == Action::Cascade {
+            let targets = up.entry(key.table.as_str()).or_default();
+            targets.push(key.target.as_str());
+        }
+    }
+    let mut seen: BTreeSet<&str> = into.clone();
+    let mut todo: Vec<&str> = seen.iter().copied().collect();
     while let Some(next) = todo.pop() {
-        for &parent in up.get(&next).map_or(&[][..], Vec::as_slice) {
+        for &parent in up.get(next).map_or(&[][..], Vec::as_slice) {
             if seen.insert(parent) {
                 todo.push(parent);
             }
         }
     }
-    let held: HashSet<&str> = registry.models().iter().map(|m| m.table.as_str()).collect();
-    let mut out: BTreeSet<String> = seen.into_iter().filter_map(table).collect();
-    out.extend(
-        installed
-            .iter()
-            .filter(|t| !held.contains(**t))
-            .map(|t| (*t).to_owned()),
-    );
-    out.into_iter().collect()
+    let known: HashSet<&str> = tables.values().copied().collect();
+    seen.extend(installed.iter().copied().filter(|t| !known.contains(t)));
+    seen.into_iter().map(str::to_owned).collect()
 }
 
 /// The schema half's hold of one run: the steps, the data connection the listings run on, the

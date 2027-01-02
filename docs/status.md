@@ -280,9 +280,10 @@ compute groups by the plan's rank, so each reads final values and is written onc
 
 A bridge whose other module is not installed waits without holding up anyone (#1083; decisions 5 "A held bridge"):
 `zn_schema::modules` is the one answer to which modules are active, the planner compares the active ones only, and what
-a bridge holds from before stays until it returns (`zn_schema_release.held` and `loose`, `install-0016-held`). Next: the
-data half, which fills the stored computes of a bridge that becomes active (`install-0017-active`), and a required stored
-compute added to a table with records.
+a bridge holds from before stays until it returns (`zn_schema_release.held` and `loose`, `install-0016-held`). A delete
+follows its references as before, in the request and in a delete job (`zn_schema::held_keys`, `crates/zn-install/src/cascade.rs`,
+`crates/zn-server/src/cascade/edges.rs`). Next: the data half, which fills the stored computes of a bridge that becomes
+active (`install-0017-active`), and a required stored compute added to a table with records.
 
 ## Tooling, private research, release checklist
 

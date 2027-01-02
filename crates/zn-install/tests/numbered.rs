@@ -358,7 +358,12 @@ async fn a_release_an_older_framework_left_expanding_is_finished_without_them() 
             &common::app_role()?,
         )
     })?;
-    let recorded = state.next(&target, &retired, &older.catalog);
+    let recorded = state.next(
+        &target,
+        zn_schema::installed_after(&state.installed, &target),
+        &retired,
+        &older.catalog,
+    );
     let sha = zn_install::plan_sha256(&older);
     let id = m
         .insert_release(ReleasePhase::Expanding, &sha, recorded.to_json()?)

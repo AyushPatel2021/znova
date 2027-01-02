@@ -176,7 +176,12 @@ async fn a_release_an_older_framework_left_expanding_keeps_its_file_handle() -> 
             &common::app_role()?,
         )
     })?;
-    let recorded = state.next(&target, &retired, &older.catalog);
+    let recorded = state.next(
+        &target,
+        zn_schema::installed_after(&state.installed, &target),
+        &retired,
+        &older.catalog,
+    );
     assert!(recorded.file_handles());
     let sha = zn_install::plan_sha256(&older);
     let id = m

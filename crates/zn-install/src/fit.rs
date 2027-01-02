@@ -7,7 +7,7 @@ use std::fmt;
 use zn_engine::manifest::Manifest;
 use zn_sql::control::Release;
 
-use crate::apply::{from_rows, versions};
+use crate::apply::from_rows;
 use crate::error::InstallError;
 use crate::release::State;
 
@@ -94,7 +94,7 @@ impl fmt::Display for Behind {
 /// `ZN-M080` for a release state this code cannot read.
 pub fn fit(latest: Vec<Release>, target: &[Manifest]) -> Result<(Fit, State), InstallError> {
     let r = from_rows(latest)?;
-    let compared = versions(&r.state.installed, target);
+    let compared = r.compared(target);
     let only_lower =
         compared.removed.is_empty() && compared.higher.is_empty() && !compared.lower.is_empty();
     let fit = if let Some(newer) = &r.expanding {
@@ -141,7 +141,7 @@ mod tests {
 
     fn release(id: i64, phase: ReleasePhase, target: &[Manifest]) -> Release {
         let state = State {
-            target: target.to_vec(),
+            target: target.to_vec().into(),
             installed: target.to_vec(),
             ..State::default()
         };
@@ -153,6 +153,8 @@ mod tests {
             numbered_indexes: true,
             ids_always: true,
             steps: None,
+            held: None,
+            loose: None,
         }
     }
 
@@ -250,7 +252,50 @@ mod tests {
             numbered_indexes: true,
             ids_always: true,
             steps: None,
+            held: None,
+            loose: None,
         };
         assert!(fit(vec![bad], &[]).is_err());
+    }
+
+    /// A release that raises only the version of a bridge that waits, active before (`kept`) or
+    /// never: an older server beside it serves, and a newer one waits for its run. Its entry in the
+    /// record is its header alone.
+    #[test]
+    fn a_waiting_bridges_version_is_compared_like_any_other() {
+        let bridge = |version: &str| {
+            let mut bridge = manifest("joined", version);
+            bridge.module.bridge = true;
+            bridge.module.depends = vec!["sales".to_owned()];
+            bridge
+        };
+        let set = |version: &str| [manifest("contacts", "1.0.0"), bridge(version)];
+        for kept in [
+            json!(null),
+            json!({"manifest": bridge("1.0.0"), "owners": {}}),
+        ] {
+            let settled = |version: &str| {
+                let held = json!([{"name": "joined", "version": version, "missing": ["sales"],
+                                   "kept": kept}]);
+                vec![Release {
+                    held: Some(held),
+                    ..release(1, ReleasePhase::Expanded, &set(version))
+                }]
+            };
+            assert_eq!(of(settled("1.0.0"), &set("1.0.0")), Fit::Same);
+            assert_eq!(of(settled("1.1.0"), &set("1.0.0")), Fit::Older);
+            assert_eq!(
+                of(settled("1.0.0"), &set("1.1.0")),
+                Fit::Behind(Behind::Target)
+            );
+            // Taken off the module path: a removal only when it held something.
+            let without = of(settled("1.0.0"), &set("1.0.0")[..1]);
+            let removed = Fit::Behind(Behind::Removed(vec!["joined".to_owned()]));
+            if kept.is_null() {
+                assert_eq!(without, Fit::Behind(Behind::Target));
+            } else {
+                assert_eq!(without, removed);
+            }
+        }
     }
 }

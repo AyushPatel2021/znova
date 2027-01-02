@@ -82,7 +82,7 @@ pub async fn start(
     ids: &[i64],
     starter: Option<i64>,
 ) -> Result<Answer, ApiError> {
-    let Some(relied) = relied(state.registry(), state.plan(), root) else {
+    let Some(relied) = relied(state.registry(), state.plan(), state.held_keys(), root) else {
         return Err(ApiError::internal("a delete job's root is no model"));
     };
     let Some(schema) = state.cascade_schema() else {

@@ -105,6 +105,9 @@ struct Inner {
     /// The schema the planner creates module tables in, read by the role check at start
     /// ([`AppState::set_cascade_schema`]); a delete job's edge gate names it.
     cascade_schema: OnceLock<String>,
+    /// The references of the bridges that wait ([`AppState::set_held_keys`]); a delete job relies on
+    /// them like on the registry's.
+    held_keys: OnceLock<Vec<zn_schema::HeldKey>>,
     /// How a bulk job's run is paced ([`AppState::set_bulk_pace`], `ZN_BULK_RUN_S`,
     /// `ZN_BULK_PAUSE_MS`).
     bulk_pace: OnceLock<zn_jobs::Pace>,
@@ -187,6 +190,7 @@ impl AppState {
                 cascade_live_jobs: OnceLock::new(),
                 cascade_revivals: OnceLock::new(),
                 cascade_schema: OnceLock::new(),
+                held_keys: OnceLock::new(),
                 bulk_pace: OnceLock::new(),
                 cascade_jobs: crate::cascade::job::Counters::default(),
                 egress: OnceLock::new(),
@@ -837,5 +841,26 @@ impl AppState {
     #[must_use]
     pub fn egress(&self) -> Option<&zn_egress::Egress> {
         self.inner.egress.get()
+    }
+}
+
+// ── the references of the bridges that wait | #1083 ──
+
+impl AppState {
+    /// Sets the references the database holds for bridges that wait ([`zn_schema::held_keys`] of
+    /// the release the start serves, decisions 5 "A held bridge"); call it before the first request.
+    /// Only the first call counts.
+    pub fn set_held_keys(&self, keys: Vec<zn_schema::HeldKey>) {
+        if self.inner.held_keys.set(keys).is_err() {
+            tracing::warn!(
+                "the waiting bridges' references were already set; the later is ignored"
+            );
+        }
+    }
+
+    /// The references of the bridges that wait; none until the start set them.
+    #[must_use]
+    pub fn held_keys(&self) -> &[zn_schema::HeldKey] {
+        self.inner.held_keys.get().map_or(&[], Vec::as_slice)
     }
 }
