@@ -22,7 +22,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 4.3 Client paths: `/<app>/<screen>[/<id>|/new]`, the entry page for every extensionless `GET` outside the server's roots (the same bytes for every path, no record read), path segments declared by apps and screens in `apps.ts` (grammar, defaults, unique, former segments, kept across a model rename), the kind a screen path opens (the user's last, else the screen's first), the screen a reference opens under (the current app, else the model's home), the id segment (a positive safe integer), the build plan.
   - 4.4 The views pipeline: each view's template tree in the manifest (`template`, nodes with lines), module patches (`view_patches`: add, swap, remove, set, move, wrap) merged by zn-engine in module order with stand-ins, slots and each module's perspective, conflicts refused whatever the order, ids, the element and URL policy shared by the build and `zn check`, the components registry, the bounds, `ZN-E530`-`ZN-E539`, the build plan; the client compile left to the frontend phase.
   - 4.5 Where an opened screen appears: the six targets (`current`, `new`, `main`, `pane`, `fullscreen`, `inline`) in one table shared by zn-engine and the SDK, an ordered set declared by an action (the first the default, the rest allowed and the fallback order, `current` when left out), narrowing by a view's `action-button` and by the answer's `open`, never widening, the answer's `open` checked in process (`zn check` `ZN-E564`-`ZN-E566`, the SDK's mirror `ZN-M221`-`ZN-M223`, run time `ZN-L630`-`ZN-L633`), the client's order and fallbacks, the build plan.
-- 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
+- 5. Migrations and upgrades: planner, indexes for declared paths, install executor, an older binary on a newer database, the release before, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
   - 7.1 Framework tables, tenants and the caller: control tables, roles and connections, tenant resolution, sign-in, caches, holds, principal.
@@ -719,8 +719,8 @@ drift; one file of two tables keeps each PR's diff small and its test names easy
 What a module declares and ships so the framework can run its logic; checked by `zn-build` (`ZN-M038`
 to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-E136`, `ZN-E137`, `ZN-E139`).
 
-- **The bundle.** A module's `logic/*.ts` files (flat in `logic/`, `snake_case` names, `*.test.ts`
-  and files `module.ts` lists in `disabled` excluded, section 5) become one ES module, `dist/logic.js`,
+- **The bundle.** A module's `logic/*.ts` files (flat in `logic/`, `snake_case` names, files
+  `module.ts` lists in `disabled` excluded, section 5) become one ES module, `dist/logic.js`,
   built by `zn-build` inside the definition sandbox once `module.ts` is evaluated and before any model
   file runs. Trade-off (2026-11-22): `module.ts` must run first, because it says which logic files are
   disabled, so it could in principle set globals the bundle's top-level code sees, or shape the exports
@@ -1824,8 +1824,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
   - *When it runs.* On every created row. On an update or a write-set op, only for rows whose op sets a field
     the condition names: the verdict depends on who writes, and judging untouched fields again would stop a
     colleague with fewer companies from editing a note. A field is set when the op names it, even with the value
-    it already holds, so no old value is read (lead, 2026-12-26). System columns count when the write path sets
-    them: `created_by` and `created_at` on a create, `version`, `updated_at` and `updated_by` on every update, so
+    it already holds, so no old value is read (lead, 2026-12-26). A series date counts on a record whose date the
+    write fills (7.17 part 2, #1010), never one that had it: that date is an untouched field, and the read of
+    the record's version tells which it is. System columns count when the write path sets them: `created_by` and
+    `created_at` on a create, `version`, `updated_at` and `updated_by` on every update, so
     a check naming `updated_by` runs on every update. A relation delta that sets a child's inverse field sets it on the
     child. Shipped data, demo data, generators and the install's recomputes have no caller, so caller checks
     never run there. Every channel with a caller (UI, API, import, AI proposals, actions, jobs) runs them
@@ -6743,8 +6745,8 @@ measured unless marked as a guess.
   - Written per record, run per batch: functions take one record; the runtime calls them over the batch in
     one sandbox call with every declared `uses` path prefetched in bulk; a `batch` form stays for
     set-level logic.
-  - `models/` is flat (#647): `snake_case.ts` files and their `<name>.test.ts`, nothing else; a nested folder, another
-    file, a link or `models` not being a folder is `ZN-M038`, checked on the sandbox's copy and on the real folder.
+  - `models/` is flat (#647): `snake_case.ts` files, nothing else (tests are in `tests/`, #1033); a nested
+    folder, another file, a link or `models` not being a folder is `ZN-M038`, checked on the sandbox's copy and on the real folder.
     Reason: such a file used to drop out of the build quietly and have its lockfile entry retired.
   - Computes: `formula` (a recorded expression compiled to SQL and to browser JavaScript, no sandbox call)
     or `get` (any TypeScript, in the sandbox). Pure; computes run live in the form and again on save.
@@ -6793,8 +6795,17 @@ measured unless marked as a guess.
       `model()` / `extend()` result; `lib/<file>.ts` holds helpers model files import
       (`../lib/<file>.ts`), `lib/<file>.server.ts` helpers that run only on the server; `roles.ts` declares
       the roles (`defineRoles({ user: {...}, manager: { implies: ["user"] } })`, ids `<module>:<name>`);
-      tests sit beside what they test (`models/<entity>.test.ts`, `lib/<file>.test.ts`) and run in the
-      engine through `zn test` and in Node.js through `pnpm test`, with `@znova/sdk/testing`
+      tests live in `tests/`, which mirrors the module (owner, 2026-12-31; #1033): the test of `<path>.ts` (or
+      `<path>.vue`) is `tests/<path>.test.ts`, in every folder. A model file then holds fields, logic, checks and
+      access, and nothing else sits beside it. The build neither copies, hashes nor signs `tests/` (7.16 part 1),
+      so a changed test rebuilds nothing, and a `*.test.ts` in any other folder it copies is `ZN-M038`; one place
+      only, since two would need two of every rule. `tests/` holds `*.test.ts` files only: code tests share is a
+      `lib/` file, because a test in the engine can import only what the bundle holds. A test imports any `models/`,
+      `lib/` or `logic/` file (`../../lib/<file>.ts`): the three share the bundle's one scope. `zn test` runs
+      `tests/lib/`, `tests/models/` and `tests/logic/` in the engine and names the tests it leaves to Node.js;
+      it reads a built module, so it refuses a test outside `tests/`, a folder of `tests/` that mirrors none of the
+      module and any other file itself (`ZN-C709`), never a run that passes with nothing run. `pnpm test` runs
+      every test in Node.js. Tests use `@znova/sdk/testing`
       (`checkOf`, `computeOf`, `defaultOf`, `ctxOf`) reaching a section by name and failing a read its
       `uses` does not declare (ZN-M052). `security.ts` is retired and refused (`ZN-M047`, #400); the `logic/`
       folder stays and still builds (the upgrade fixture's history versions use it). Schedules name an exported function
@@ -7200,8 +7211,8 @@ measured unless marked as a guess.
       other meaning (`shadow.ts`, ZN-M092): a declaration, parameter, destructured binding, alias,
       import from elsewhere, export, key, method, property assignment (`globalThis.always = ...`), use
       as a value or a call without the import is refused, so what JavaScript would call is what the
-      rule records. What the check reads, exactly: every `.ts` file of the private copy but tests
-      (`*.test.ts`, which the definitions may not load), decoded as UTF-8, stripped of its types by
+      rule records. What the check reads, exactly: every `.ts` file of the private copy (tests
+      are not in it, and the definitions may not load one), decoded as UTF-8, stripped of its types by
       Node's own `stripTypeScriptTypes` in strip mode (what Node runs when it loads the file; offsets
       and lines kept), and that JavaScript parsed by TypeScript's own parser (the native compiler
       behind `typescript/async`, handed the sources as a full request file system, which it treats as total,
@@ -7724,8 +7735,8 @@ measured unless marked as a guess.
     mail uses the codes reserved for its branch, `ZN-E300`-`E309` and `ZN-M105`-`M108`, in place of the
     design's draft E280-E289, which stay free):
     - Layout: `mail/<name>/<name>.ts` exports exactly one `mail("<module>:<name>", {...})`, beside
-      `<name>.html` and `<name>.css`, an optional `<name>.txt` (a text part written by hand, 7.24), an
-      optional `<name>.test.ts` and nothing else (ZN-M106);
+      `<name>.html` and `<name>.css`, an optional `<name>.txt` (a text part written by hand, 7.24)
+      and nothing else (ZN-M106);
       `mailboxes.ts` exports `mailbox(...)` results (ZN-M107). A role name without a module is the
       module's own. The sandbox loads the mail files like model files and the build checks again that
       every folder gave its definition.
@@ -7791,8 +7802,8 @@ measured unless marked as a guess.
     `ZN-M140`-`M144`, reserved). Modelled on mail definitions, so modules stay off the network and
     `zn check` has something to check: a module declares what to call and what to write back, never
     how to reach the network.
-    - Layout: `calls/<name>/<name>.ts` exports exactly one `call("<module>:<name>", {...})`, beside an
-      optional `<name>.test.ts` and nothing else. The functions it names are exports of a model or lib
+    - Layout: `calls/<name>/<name>.ts` exports exactly one `call("<module>:<name>", {...})`, with
+      nothing else in the folder. The functions it names are exports of a model or lib
       file, as for mailboxes.
     - Manifest (additive, format 1): top-level `calls` after `mailboxes`, sorted by id. A call holds id,
       label, help, model (its module's own or one it sees), `records` (`one`; `many` later), `roles` (at
@@ -10328,7 +10339,8 @@ election (nothing stored).
   When the owner replaces an extended model (same id, new stable id) the build stops (`ZN-M031`) until
   `--retire <model id>` confirms. Every copy of the owner's lockfile on the module path must agree.
 - Drops are soft: retire first, archive values for 30 days, purge only in an explicit, human-approved step.
-- Every release is expand, then backfill, then contract. Release N works against schema N-1 and N.
+- Every release is expand, then backfill, then contract. Release N works against schema N-1 and N. The bound is one
+  release, and it ends with the contract of N ("The release before serves until the contract" below).
   Start checks that refuse what they do not know honour this too: the across role check tolerates a
   reviewed-shape definer a newer release added (section 7.1 "Held tenants listed across tenants").
   `lock_timeout` 3 s with five retries and jitter (section 8 "Limits per lane"), `CONCURRENTLY` (its steps
@@ -10387,10 +10399,11 @@ election (nothing stored).
     `server-0002-control-reads`, last in the order; they hold no row data and no secret, the control
     role already lists the tenants, and the application role still reaches none of them (`ZN-H434`). A fresh database (`42P01`) or the grant not yet applied
     (`42501`) reads as "not migrated". `zn_install::fit` (pure, the executor's own rules) compares the
-    installed state with the module path: the same target, or an older release of the installed modules
-    (only lower versions: during a rolling deploy release N-1 runs against schema N, above),
-    serves; a release toward another target still `expanding` serves only when the settled
-    one is this target or newer, as the executor's start does today. Anything else is **behind**:
+    installed state with the module path: the same target, or the release directly before the installed
+    one until the contract ran ("The release before serves until the contract" below: during a rolling
+    deploy release N-1 runs against schema N),
+    serves; beside a release toward another target still `expanding` only the settled one's own target
+    serves, as in the executor (an older one is `ZN-M085`: the contract it needed kept has run). Anything else is **behind**:
     framework migrations pending, nothing installed, a target not installed yet, this target's own
     release still expanding, a module removed, or **this target while a run holds the migration lock**
     (`Behind::Running`): the executor records the release `expanded` before its data half (recompute,
@@ -10399,8 +10412,9 @@ election (nothing stored).
     to the end. A newer release (an older binary in a rolling deploy) still serves while a run holds
     the lock, so the pods of the previous release keep their capacity. Behind, the server binds its API
     listener and serves a waiting router: `/health/live` answers `200`, `/health/ready` and every other
-    path `503 ZN-H495` with a generic message ("not one this release serves; run zn migrate"): the
-    readiness route is unauthenticated, so what is behind is named only in the log. It checks again with backoff (1 s, doubling,
+    path `503 ZN-H495` with a generic message ("not one this release serves; the server's log says what to run"): the
+    readiness route is unauthenticated, so what is behind and which command helps are only in the log (on a newer
+    database this release's own `zn migrate` would refuse too, #986). It checks again with backoff (1 s, doubling,
     jittered, at most `ZN_SCHEMA_CHECK_MAX_MS`, 30 s by default, 1,000 to 600,000, `ZN-H501` inside
     `ZN-H430`); a check that fails on the database is logged (`ZN-H502`) and tried again. It never
     takes the migration lock and never waits on DDL. Once the schema fits, the start goes on as today
@@ -11143,9 +11157,10 @@ election (nothing stored).
     script, a newline and the contract script) approved by a human (`ZN-M071`). A target that no longer
     holds an installed module is refused (`ZN-M084`), and so is one that lowers a module's version while
     raising another (`ZN-M085`), unless `Options::downgrade` (an explicit `zn` decision, never startup).
-    Reason: an empty or mistyped module path would otherwise retire every model with an R0 plan. A
-    target that only lowers versions is an older release starting during a rolling deploy: it plans,
-    applies and syncs nothing and serves against the installed (newer, not yet contracted) schema. A
+    Reason: an empty or mistyped module path would otherwise retire every model with an R0 plan. The
+    release directly before the installed one, until the contract ran, is a rolling deploy's: it plans,
+    applies and syncs nothing and serves against the installed schema ("The release before serves until
+    the contract" below); any other target that only lowers versions is `ZN-M085` too. A
     module with models or extensions must ship its `schema.lock.json` (`ZN-M082`), since the retired ids
     tell a retirement from an unrecorded rename. The data connection must be a role row-level security
     filters (`ZN-M087`).
@@ -11155,12 +11170,71 @@ election (nothing stored).
     over about half a minute). The release row is written `expanding` before the first step, with the
     state it leads to, and becomes `expanded` once every step is in place. A run that stopped resumes on
     the next run, but only toward the same target and plan (`ZN-M086`): ops are skipped by name, so a
-    different target could bind to half-built objects of the first one. The settled release, or an
-    older one, still starts meanwhile and serves without planning (a half-applied expand only adds). Reason for recording first: the reviewer
+    different target could bind to half-built objects of the first one. The settled release still
+    starts meanwhile and serves without planning (a half-applied expand only adds); the release before it
+    does not, since the settled one was contracted before the new one was recorded. Reason for recording first: the reviewer
     of PR #19 found that otherwise an edited target after a failed install silently reuses them. Its contract steps run when the
     next, different target is applied (the release before it has stopped by then), or at once when
     asked (`Options::contract`: one process, or `zn migrate --contract`); then it is `contracted`. The
     server's startup applies expand only, because an older release may still be serving.
+  - **The release before serves until the contract (lead, 2026-12-31, #265).** A target serves with nothing planned,
+    applied or synced when it is the release directly before the installed one, and only while the installed one is
+    `expanded`. Until then any target that only lowered versions served, however old.
+    - *Why one release.* The contract of release N runs once N-1 stopped, and drops what only N-1 needed. A release two
+      behind reads columns the first contract already dropped, so it would start and then fail on its first request. A
+      wait not ready with the reason in the log is better than a server that answers `500`.
+    - *The proof that it is older* (`zn_install`'s `stand.rs`, one pure function for the executor and for `fit`): a
+      release was recorded before the installed one (never the empty state of a first release) and went to exactly
+      these modules; the installed one is `expanded` and nothing expands after it; no module of the target has a higher
+      version, and at least one has a lower one or is missing. A V2 that only added a module can so be rolled back
+      too. An edit undone at the same version is a new plan, since nothing shows which of the two is older.
+    - *Past it* the answer is `ZN-M085` (`ZN-M084` for a missing module), and a server that does not migrate waits
+      (`ZN-H495`). The newest three releases a run and a start read anyway decide it: no statement more.
+    - *`--downgrade` one step back answers as without it.* It serves, nothing is contracted, and the output names the
+      way to a real downgrade: `zn migrate --contract` with the installed release and its `zn`, then `zn migrate
+      --downgrade` with the older one. A rollback must never force the contract that drops what the older release
+      needs. `zn migrate --contract` says before it runs that the release before cannot start afterwards.
+  - **An older binary on a newer database (lead, 2026-12-31, #986).** A database is newer when `zn_migration` holds ids
+    the binary does not know. Its planner is then older than the one that made the schema, so what it calls unwanted
+    may be the newer one's own work: before this, an older `zn` with the same modules planned to drop the path indexes
+    a newer planner had added, and a start that migrates recorded that plan unasked. Now such a binary plans only a downgrade
+    asked for.
+
+    | Target on a newer database | `zn migrate`, a start | with `--downgrade` |
+    |---|---|---|
+    | the installed modules, also while a later release is part way | serves, nothing planned | the same |
+    | the release before, until the contract | serves, nothing planned | the same |
+    | other modules, the installed release contracted | `ZN-M114` | plans and expands |
+    | other modules, the installed release `expanded` | `ZN-M114` | `ZN-M114`: the newer `zn` contracts first |
+    | anything else while a release is part way | `ZN-M114`: the newer `zn` finishes it | the same |
+
+    - *Serving writes nothing*: no release, no relaxed-column mark, no tenant moved. A tenant the newer run had not
+      reached stays where it is. The partition step still runs, on purpose: the partitions of the coming months are
+      needed whichever `zn` runs, and making one only adds.
+    - *`--contract` is refused for every target.* A contract runs the steps of the newer `zn`'s release and closes what
+      its servers may still need. A release the newer `zn` left part way is never finished by the older one either,
+      also when its steps could be read.
+    - *A downgrade keeps the path indexes it does not know* (`PlanInput::keep_path_indexes`): they stay in the database
+      and in the recorded state, so the newer `zn` rebuilds none when it comes back. An index whose field lost its
+      bound is still dropped, since a long value would make an insert fail. That promise is for path indexes only:
+      the plain and unique indexes of fields the older modules do not have go with the downgrade's own contract, and
+      the newer release builds them again.
+    - *Diverged histories.* A binary that has framework migrations of its own to apply while the ledger holds unknown
+      ones comes from another line of development. The runner refuses before the first entry (`ZN-M114`), and a start
+      that migrates nothing waits.
+    - *How it is known.* The run's first statement and the start's one statement return the unknown ids, so nothing is
+      sent more; an idle `zn migrate` stays at 7 statements. `Executor::with_framework` gives the executor the list of
+      its binary, through `zn_server::startup::executor` everywhere outside tests.
+    - *The id is the signal.* A `zn` that is newer only in its planner adds no migration, so an older one does not see
+      it. A planner change an older planner would undo therefore ships with a framework migration of its own.
+    - *An id is never removed or renamed* once it is on `main`, also when its migration does nothing any more: the
+      ledger of every upgraded database keeps the id, so a binary without it would read each of them as newer and
+      refuse the next target. A pinned list of every id holds it (`migrate.rs`,
+      `a_framework_migration_id_is_never_removed_or_renamed`); a new id is added to it, none leaves it.
+    - *`zn plan` shows no plan that no run would apply.* It names the refusal of `zn migrate` and, when `--downgrade`
+      is refused too, that one as well with no steps; otherwise the plan is the one `--downgrade` starts from.
+    - *Rejected:* a version number in the database (the ledger already says it, and two numbers can disagree), and
+      refusing every start of an older binary, which would end the rolling deploy and the rollback.
   - **The dev flag** is a row `dev` in the control table `zn_flag (name, set_at)` (owner only, a check
     allows only known names), set by an explicit owner action (`Executor::mark_dev`, later a `zn`
     command), never from the environment or a default. The application role reaching `zn_flag` or
@@ -11571,7 +11645,9 @@ election (nothing stored).
       (a role record relabelled by hand, a schedule state deleted) is repaired at the next change of
       the key, or at once by `zn migrate --all-tenants` (`zn_install::Tenants::All`: the finished
       targets are not read and every tenant moves and is recorded again).
-    - *An older binary* (2026-12-15): a binary from before `zn_tenant_sync` (or after a change in
+    - *An older binary* (2026-12-15; since #986 one that finds framework migrations it does not know moves no
+      tenant at all, "An older binary on a newer database", so this is for the binaries before that and for two
+      binaries with the same migrations): a binary from before `zn_tenant_sync` (or after a change in
       another crate shipped without raising `SYNC_VERSION`) that runs against the database after it
       walks every tenant with its own code
       (its schedule list may delete a newer schedule, say) and leaves the rows as they were, so the
@@ -13798,7 +13874,13 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   and the user it creates carry `created_by = 0`, which marks bootstrap records. The tenant and its
   host are created in one statement (`Control::create_tenant_with_host`), and a tenant is added only
   to the installed release (`zn migrate` first; an older module path is refused), so creating one
-  never changes the schema the other tenants run on. The user's credential gets a random
+  never changes the schema the other tenants run on. For the same reason it applies no framework migration (lead,
+  2026-12-31, #986): it reads the ledger under the migration lock before the tenant row is written and refuses while
+  one is pending (`ZN-C708`) or when a newer `zn` applied one this `zn` does not know (`ZN-M114`). A release still
+  expanding, toward these modules or others, refuses the create too, before the row (`ZN-C708`, naming the release to
+  finish first): the tenant's run would move nothing, or finish that release for every tenant. If another release came
+  in between these checks and the tenant's own run, the run moves nothing and the answer is `ZN-M114`, or `ZN-C708`
+  while that release is not finished; the same host resumes later. The user's credential gets a random
   43-character password nobody sees, and one sign-in makes a full administrator session whose token
   is printed once on stdout only (never logged, redacted from `Debug`). It lasts 60 minutes unused;
   once used it lasts like any session (8 h idle, 7 days at most), and setting the password ends it,
@@ -20847,9 +20929,11 @@ declaration is inside the signed manifest.
   path once, LF endings, a final LF, ASCII only. Reason for a line format over JSON: one way to write each list
   with no canonical form to agree on, and a parser of a few dozen lines with no escapes, since every path fits the
   grammar below.
-- **Which files: all of them**, except three exclusions: `signatures` at the folder's root (part 2, it cannot
-  list itself), every entry whose name starts with `.` at any depth (`.gen/`, `.git`) and `node_modules/`. So
-  sources, tests, `schema.lock.json`, `data/`, `demo/`, `views/`, `web/`, `reports/`, `mail/`, `calls/`, `i18n/`,
+- **Which files: all of them**, except four exclusions: `signatures` at the folder's root (part 2, it cannot
+  list itself), every entry whose name starts with `.` at any depth (`.gen/`, `.git`), `node_modules/`, and `tests/` at
+  the folder's root (owner, 2026-12-31: nothing at install or run time reads it, and a release may leave it out; so run
+  a signed module's tests only from its source repository). So
+  sources, `schema.lock.json`, `data/`, `demo/`, `views/`, `web/`, `reports/`, `mail/`, `calls/`, `i18n/`,
   `migrations/`, `NOTICE` and `dist/` are all covered. Reasons: an install already reads more than `dist/` (shipped
   data, the lockfile; views, reports and mail bodies as they land), and a list of "what the installer reads" would
   drift each time a loader is added; with the sources signed too, section 10's independent rebuild can prove that
@@ -21170,7 +21254,7 @@ declaration is inside the signed manifest.
   unapproved growth (`ZN-H804`, naming the command to run). Narrowing needs no new approval. Reason for a gate of its own over
   a migration risk level: risk levels grade what a plan does to data; folding trust into them would make an R0 plan
   ask for a typed confirmation, or let a new reach pass as R0.
-- **Every load checks the approval, in either direction.** Section 5 serves a target that only lowers versions
+- **Every load checks the approval, in either direction.** Section 5 serves the release before the installed one
   without a plan or an apply, and a start without `ZN_MIGRATE_ON_START` runs no install at all; a check made only
   when an install grows the needs would let an older signed release with wider needs be served. So every load (a
   start, migrating or not, and `zn migrate`, for an upgrade, a downgrade or the same version re-signed) checks that
@@ -21409,7 +21493,8 @@ time zone.
   sets `<date> = COALESCE(<date>, <today>)` on the rows it leaves at a `when` value whose number is still null (a
   `CASE` in its `SET`, so other rows keep their date), so the fill is an
   ordinary value of the caller's own statement, written before the recomputes. A stored compute that reads the date
-  (a due date 30 days on, a period label) therefore sees the filled value in the same transaction, and the change
+  (a due date 30 days on, a period label) therefore sees the filled value in the same transaction ("As built",
+  "What reads a filled date", #1010), and the change
   log, the version and realtime see the fill as one more field of that write (part 3 "What the draw writes"). Chosen
   over refusing the write: a quotation saved without a date can still be confirmed, and the record then shows the
   date its number's period came from, so an auditor never sees `ORD-2612-0001` beside an empty date or a date in
@@ -21432,7 +21517,8 @@ time zone.
   adds no column and no setting of its own, and validating a zone name is 7.20's. Until 7.20 is built, the zone is
   UTC. `<today>` is read inside the writing statement itself (the insert or update that fills a date, and the draw):
   the scalar subquery `(now() AT TIME ZONE COALESCE((SELECT tz FROM zn_tenant_locale WHERE tenant_id = $tenant),
-  'UTC'))::date` on the table's tenant-led key, `now()` being the transaction's start. So it costs 0 statements, is
+  'UTC'))::date` on the table's tenant-led key, `now()` being the transaction's start. So it costs 0 statements
+  (but one on a create whose own stored computes read the date: "As built", "What reads a filled date"), is
   the same for every writer (a person, a role run, a job, an import page, shipped data, a 7.14 or 7.18 run, with a
   principal or without one), and two instances never disagree: no cached zone, no TTL skew (review of 2026-12-23,
   replacing a zone carried by the principal, which role runs, imports and shipped data do not have). Control tables (7.10) are not used: they are
@@ -22001,6 +22087,37 @@ counts, the measured contention, the names of the functions and settings it adde
   a second run plans nothing); consistency (what the releases record is the planner's only input); limits and timeouts (each count statement bounded, pages of
   500 tenants, two round trips each); scale (O(tenants) only on this failure path, the concurrent build never
   blocks writers); cache, queue, shard, replication: none.
+- What reads a filled date (#1010; lead, 2026-12-31). A write that fills a date names it as a field it wrote, so
+  everything that reads it runs; before, a due date computed from it stayed empty for good.
+  - *An update* (the record API, an op of a write set, a run, shipped data) that sets the `when` field to one of
+    its values (`Model::date_fills`) reads the date and the number in the statement that reads the record's version
+    (a run's locking read), which the version compare or the lock keeps true until the write. Both null, the write
+    fills the date (the same test as the fill in its SQL, `DateFill::fills`), and stored computes, logic constraints
+    and the caller checks (2.2) that read it follow on that record. Otherwise the date is a field the write did not
+    touch, and nothing is recomputed or judged for it: one that was set, and an empty one beside a number outside the
+    format that an administrator gave (`LEGACY-7`), which the draw skips. Refused (lead, 2026-12-31): naming the
+    date whatever it held. A clerk confirming an order a manager had dated would then be refused for a date the
+    clerk never touched, and so would sending `confirmed` again to a numbered order. In a run each record is taken
+    alone, and a relation is still walked once for the run (`Effects::note_filling`).
+  - Two questions are asked before that read and count a date the write may fill: whether a run's records go
+    together (2.3 "Writes in runs") and whether a later op may still change an amount (7.20 part 4). Their only
+    cost is a run that goes op by op, or a re-fit that waits for the settle.
+  - *A create* gives the date before its stored computes run, inside `zn_logic::prepare`, after the function
+    defaults: a default of the date wins, and a default of the `when` field makes the row due. A row that gives no
+    number, draws at this insert and has no date gets the day `Tx::today` reads with the expression the insert fills
+    with, never a time zone rule in Rust; `now()` is fixed in a transaction, so both agree. So a required computed
+    date, or a compute that refuses an empty one, works on a create straight into the numbered state. Constraints,
+    caller checks and other models' computes run after the insert and read the stored date. The insert's own fill
+    stays: it keeps a value and fills the rest. Refused: noting the filled rows after the insert (a required value
+    would have failed already, and every relation would be walked twice).
+  - *Statements* (rule 17): none where nothing reads the date. A create whose own stored computes read it: one,
+    for the day, once per transaction whatever the number of creates. A confirm that fills a date a caller check
+    reads: that check's one; none when the order had its date. Else the recompute that was missing. A bulk confirm
+    goes op by op when a logic path from the date passes the model twice (2.3 "Writes in runs"), as for any written
+    field.
+  - Shipped data records only what the module ships, so a filled date stays the tenant's own. Values left stale
+    before this change are not repaired: they heal when an input changes. No `SYNC_VERSION` raise by hand:
+    `load.rs` is one of the sources its key hashes.
 - Repeated numbers name their tenants, and hold them (2026-12-25, lead under autopilot; hardening). (1) Built:
   the run logs each tenant whose rows repeat numbers with its count (a warning with the tenant id, the field and
   the count, never a value), from the same per-tenant read (`Migrator::numbered_duplicates` returns the tenants
@@ -22296,7 +22413,7 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
 **2. The module declares: the inbound definition.**
 
 - **Layout and manifest.** `inhooks/<name>/<name>.ts` exports exactly one `inhook("<module>:<name>", {...})`,
-  beside an optional `<name>.test.ts` and nothing else, as for call definitions. Manifest (additive, format 1):
+  with nothing else in the folder, as for call definitions. Manifest (additive, format 1):
   top-level `inhooks` after `calls`, sorted by id. The manifest change is a contract change, made first and alone
   (IN0). An inbound definition holds:
   - `id`, `label`, `help`;
@@ -26522,7 +26639,7 @@ mail, its text part and its preview never disagree, and each writer has one esca
   breaks, a link as its text and address, a table as tab-separated lines). The subject keeps its `{path}` slots and
   compiles as a text template.
 - **Reports:** `reports/<name>/<name>.ts` exports exactly one `report("<module>:<name>", {...})` beside `<name>.html`
-  (the layout), an optional `<name>.test.ts` and an optional `assets/` folder of images (PNG, JPEG, SVG, each checked
+  (the layout) and an optional `assets/` folder of images (PNG, JPEG, SVG, each checked
   at build with 7.8's sniffing, sizes and SVG allowlist), nothing else (`ZN-E499`). A report holds id, label, help,
   model, `roles` (at least one; the caller must hold one), `records` (`one` or `many`), optional `language` (a path
   ending in a language tag, 7.20 part 8), optional `filename` (a text template with `{path}` slots, default the
@@ -27933,7 +28050,7 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
     `<module>:<entity>`, `generators/<owner>_<entity>.ts` the `extendGenerator` of `<owner>:<entity>`, like model
     files; a `generator` of a model the module does not define (another module's, or one a disabled model file
     defines) and an `extendGenerator` of a model it does not extend are `ZN-E509`, and so is anything in
-    `generators/` but snake_case `.ts` files and their `.test.ts` files (a folder, a link, a `.js` or `.md` file), so
+    `generators/` but snake_case `.ts` files (a folder, a link, a `.js` or `.md` file), so
     a recipe never drops out of the file quietly (`models/` still skips such files: #647). Reason: the file name
     says which model a recipe is for, so an extending module's patch is found without reading every file, and a
     recipe can never name fields the module has no say over. A generator of a model or extension whose file is disabled is
@@ -29287,6 +29404,27 @@ measurement asks for one).
   turned a run red. The check that each member's library builds alone is its own job, `members`, beside `rust`
   (2026-12-24, measured review: it took 56 s on the rust job's critical path). It restores the rust job's cargo
   cache and never saves it. It is a required check of `main` (owner, 2026-12-29).
+- **Branch checks: a hosted runner compiles for a branch before its pull request** (#1090, lead, 2027-01-02). The
+  builders' machine has room for two compiling Rust builders and one build lock, so finished branches waited hours for
+  a place, and a pull request opened only to compile costs a full CI run and an email to the owner when it is red. A
+  manual workflow (`branch-check.yml`) runs clippy and the tests of named crates on the branch it is started on, and
+  `tools/branch_check.py` starts it, waits and prints the answer. The choices:
+  - *Not a gate, and it cannot pass for one.* It starts by `workflow_dispatch` alone and its job has a name no job of
+    `ci.yml` has, because a required check is matched by name and a run by hand reports on the same commit as the pull
+    request. CI on pull requests and on `main` is unchanged, and nothing reads a branch check's verdict but the person
+    or agent who asked.
+  - *Green run, verdict in a file.* A failed test there is an answer, not an accident, and every red run emails the
+    owner. So the run is green, its name says "not a gate", and only the complete verdict of the pushed commit counts:
+    missing, unfinished, of another commit or of other arguments is a failure, never a pass.
+  - *`try/` branches skip the push hook's clippy*, which would take the lock this is there to free. Only when every
+    pushed ref goes to `refs/heads/try/`; the repository checks still run, and the `repo` job fails a pull request from
+    such a branch, so the work is pushed again under its own name, with clippy, before it can merge.
+  - *The same build as CI:* its steps are the `rust` job's, held equal by `tools/check_repo.py`. Rejected: one reusable
+    workflow for both, which would rename the required check "fmt, clippy, test" (`caller / called`) and put the
+    required job's steps behind inputs. Caches are restored and never saved, so these runs cannot push `main`'s out of
+    the repository's cache limit.
+  - Rejected: a draft pull request per branch (the whole suite, and red emails), a second machine (money and care), and
+    dropping the hook's clippy for every branch (it stopped red runs that happened twice).
 - **Scheduled whole-system reviews, read-only and measured in turns** (owner, 2026-12-14). Agents building
   one feature at a time each see only their part, so problems between parts and slow drift from these rules
   go unseen. Reviews run on a clock (owner, 2026-12-29): a read-only code review every 3 to 4 days and a measured

@@ -194,7 +194,7 @@ test("the build bundles logic/*.ts, records it and checks every function the man
       "schedules.ts": SCHEDULE("score"),
       "logic/lead.ts": 'import type { Batch } from "@znova/sdk";\nimport { half } from "./math.ts";\n\nexport function score(batch: Batch) {\n  return { cols: { score: new BigInt64Array(batch.length).fill(half(2n)) } };\n}\nexport class Helper {}\nexport const LIMIT = 3;\n',
       "logic/math.ts": "export function half(n: bigint): bigint {\n  return n / 2n;\n}\n",
-      "logic/lead.test.ts": "this is not even code",
+      "tests/logic/lead.test.ts": "this is not even code",
     });
     const result = await build({ dir: root });
     const text = readFileSync(join(root, "dist/logic.js"), "utf8");

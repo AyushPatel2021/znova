@@ -4,6 +4,7 @@ fn module(text: &str) -> TestModule {
     TestModule {
         text: text.to_owned(),
         files: vec![("logic/a.test.js".to_owned(), 1)],
+        node: Vec::new(),
     }
 }
 
@@ -98,15 +99,18 @@ fn listed_cases_without_names_get_empty_ones() {
 
 #[test]
 fn the_sdk_module_json_is_parsed_or_refused() {
-    let m = parse_module(br#"{"text":"x","files":[{"path":"logic/a.js","line":3}],"tests":1}"#)
+    let m = parse_module(br#"{"text":"x","files":[{"path":"logic/a.js","line":3}],"tests":1,"node":["tests/mail/a/a.test.ts"]}"#)
         .expect("parses");
     assert_eq!(m.text, "x");
     assert_eq!(m.files, [("logic/a.js".to_owned(), 3)]);
+    assert_eq!(m.node, ["tests/mail/a/a.test.ts"]);
 
     for bad in [
         &b"not json"[..],
         br#"{"files":[]}"#,
         br#"{"text":"x"}"#,
+        br#"{"text":"x","files":[]}"#,
+        br#"{"text":"x","files":[],"node":[1]}"#,
         br#"{"text":"x","files":[{"line":1}]}"#,
         br#"{"text":"x","files":[{"path":"a","line":-1}]}"#,
         br#"{"text":"x","files":[{"path":"a","line":99999999999}]}"#,
@@ -160,4 +164,25 @@ fn a_compile_setting_out_of_range_is_refused() {
     };
     let refused = run(&[], &env, &mut io).map_err(|e| e.code());
     assert_eq!(refused, Err("ZN-H430"));
+}
+
+/// A failure is placed in the test file itself, in `tests/` beside no model (#1033): the frame of the test
+/// comes before the frame of the model file that called it.
+#[test]
+fn a_failure_in_a_tests_file_shows_its_own_line() {
+    let text = "export function __znLoad() { return [{ file: \"tests/models/a.test.ts\", name: \"fails\" }]; }\n\
+                function inTest() {\n  throw new Error(\"wrong\");\n}\n\
+                export function __znCase() {\n  inTest();\n}\n";
+    let out = execute(&TestModule {
+        text: text.to_owned(),
+        files: vec![
+            ("@znova/sdk/test".to_owned(), 1),
+            ("tests/models/a.test.ts".to_owned(), 2),
+            ("models/a.ts".to_owned(), 5),
+        ],
+        node: Vec::new(),
+    })
+    .expect("runs");
+    let at = out[0].at.as_deref().expect("a source frame");
+    assert!(at.starts_with("tests/models/a.test.ts:2:"), "{at}");
 }

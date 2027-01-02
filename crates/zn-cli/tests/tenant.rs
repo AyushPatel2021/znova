@@ -744,3 +744,94 @@ async fn account_records(db: &zn_sql::Db, tenant: TenantId, user: i64) -> Result
     assert_eq!(seen[0].2, seen[1].2, "{seen:?}");
     Ok(())
 }
+
+// ── a create applies no framework migration | #986 ──
+
+/// With one framework migration out of the ledger the create is refused (`ZN-C708`) and applies
+/// nothing; on a database a newer `zn` migrated it is refused too (`ZN-M114`). Neither leaves a
+/// tenant, and once the ledger is this `zn`'s again the same create passes.
+#[test]
+fn a_create_applies_no_framework_migration() -> Result {
+    const LAST: &str = "install-0013-steps";
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let env = env(&db, &modules())?;
+        let (status, out, err) = zn(&["migrate"], &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        let control = control(&env).await?;
+        let owner = zn_sql::admin::Admin::connect(db.owner_url()).await?;
+        let refused = async |code: &str, named: &str| -> Result {
+            let (status, out, err) = zn(&create(EUR), &env).await;
+            assert_eq!((status, out.as_str()), (1, ""), "{err}");
+            assert!(err.starts_with(code), "{err}");
+            assert!(err.contains(named), "{err}");
+            assert_eq!(control.tenant_ids().await?, [], "no tenant row is left");
+            Ok(())
+        };
+
+        owner
+            .script(&format!("DELETE FROM zn_migration WHERE id = '{LAST}'"))
+            .await?;
+        refused("ZN-C708: ", LAST).await?;
+        let still = format!(
+            "DO $$ BEGIN IF EXISTS (SELECT 1 FROM zn_migration WHERE id = '{LAST}') \
+             THEN RAISE EXCEPTION 'applied'; END IF; END $$"
+        );
+        owner.script(&still).await?;
+
+        owner
+            .script(&format!(
+                "INSERT INTO zn_migration (id) VALUES ('{LAST}'), ('later-0001-x')"
+            ))
+            .await?;
+        refused("ZN-M114: ", "later-0001-x").await?;
+
+        owner
+            .script("DELETE FROM zn_migration WHERE id = 'later-0001-x'")
+            .await?;
+        let (status, out, err) = zn(&create(EUR), &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        assert_eq!(control.tenant_ids().await?.len(), 1);
+        Ok(())
+    })?
+}
+
+/// While a release is expanding, toward other modules or the installed ones, a create is refused
+/// (`ZN-C708`, which names the release) before any tenant row is written; once it is gone the same
+/// create passes.
+#[test]
+fn a_create_waits_for_a_release_that_is_not_finished() -> Result {
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let env = env(&db, &modules())?;
+        let (status, out, err) = zn(&["migrate"], &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        let control = control(&env).await?;
+        let owner = zn_sql::admin::Admin::connect(db.owner_url()).await?;
+        for state in [
+            "jsonb_set(state, '{target,0,module,version}', '\"9.9.9\"')",
+            "state",
+        ] {
+            owner
+                .script(&format!(
+                    "INSERT INTO zn_schema_release \
+                     (phase, plan_sha256, state, numbered_indexes, ids_always) \
+                     SELECT 'expanding', repeat('0', 64), {state}, numbered_indexes, ids_always \
+                     FROM zn_schema_release WHERE id = 1"
+                ))
+                .await?;
+            let (status, out, err) = zn(&create(EUR), &env).await;
+            assert_eq!((status, out.as_str()), (1, ""), "{err}");
+            assert!(err.starts_with("ZN-C708: release "), "{err}");
+            assert!(err.contains("is not finished"), "{err}");
+            assert_eq!(control.tenant_ids().await?, [], "no tenant row is left");
+            owner
+                .script("DELETE FROM zn_schema_release WHERE id > 1")
+                .await?;
+        }
+        let (status, out, err) = zn(&create(EUR), &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        assert_eq!(control.tenant_ids().await?.len(), 1);
+        Ok(())
+    })?
+}

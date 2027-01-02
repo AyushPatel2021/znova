@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { checkOf } from "@znova/sdk/testing";
 
-import { Company } from "./company.ts";
+import { Company } from "../../models/company.ts";
 
 test("brand colours are # and six hex digits, or empty", () => {
   for (const [name, field] of [["color_format", "color"], ["accent_format", "accent"]] as const) {

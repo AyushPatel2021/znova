@@ -15,8 +15,12 @@ import { cacheFolder, CHECK_ANSWER_BYTES, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS
 export const HELP = `usage: zn-build <module-dir>... [--rename OLD=NEW]... [--retire KEY]... [--frozen] [--rebuild] [--module-path DIR]...
 
 Compiles <module-dir>/module.ts, models/*.ts and roles.ts to <module-dir>/dist/manifest.json and
-assigns stable ids in <module-dir>/schema.lock.json (commit it). models/ holds only snake_case .ts files
-and their .test.ts, directly in the folder (anything else is ZN-M038).
+assigns stable ids in <module-dir>/schema.lock.json (commit it). models/ holds only snake_case .ts files,
+directly in the folder (anything else is ZN-M038).
+
+Tests live in <module-dir>/tests/, which mirrors the module folder: the test of models/lead.ts is
+tests/models/lead.test.ts. The build never reads tests/, and a *.test.ts in any other folder it copies
+is ZN-M038.
 
 Several module folders build in one run: all are evaluated first, then written in dependency order
 (each after the folders of the modules its depends lists, otherwise in the order given), so a module
@@ -28,7 +32,7 @@ Definitions are evaluated from a private copy of the module folder (links refuse
 sandboxed Node process that can only read that copy: any I/O fails the build (ZN-M034). Needs prlimit
 (util-linux) to cap the sandbox's memory.
 
-Bundles <module-dir>/logic/*.ts (not *.test.ts) into <module-dir>/dist/logic.js: types stripped in
+Bundles <module-dir>/logic/*.ts into <module-dir>/dist/logic.js: types stripped in
 place, the named imports between logic files at the top of each file blanked, the files joined in import
 order (ZN-M038 for other imports, ZN-M040 when the bundle does not load). Every function a compute,
 function default, logic constraint or action names must be exported (ZN-M039). The manifest records the
@@ -39,7 +43,7 @@ the manifest and the bundle: one entry per generator(...) or extendGenerator(...
 file, each file exporting exactly one, named after its model (generators/<entity>.ts for a model of the
 module, generators/<owner>_<entity>.ts for a model it extends) and exporting every function its fn
 recipes name. A malformed recipe is ZN-E505; a malformed definition or file, anything in generators/ but
-snake_case .ts files (and their .test.ts files), a generator of a model the module does not define or an
+snake_case .ts files, a generator of a model the module does not define or an
 extendGenerator of one it does not extend ZN-E509. Without generators the
 file is not written (and an old one is removed).
 

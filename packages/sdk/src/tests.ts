@@ -1,8 +1,10 @@
 // The test module `zn test` runs in the logic engine (docs/structure.md section 3: logic tests run inside
 // the real engine). Built from a module's committed bundle and its test files, never by evaluating them
-// here: Node.js only strips types. Test files sit beside what they test: `models/<model>.test.ts` imports
-// the model's export from `./<model>.ts` and calls its sections (`Order.def.checks.x.test(row)`),
-// `lib/<file>.test.ts` the helpers of `./<file>.ts`, `logic/<file>.test.ts` the functions of a logic file.
+// here: Node.js only strips types. Tests live in `tests/`, which mirrors the module folder: the test of
+// `<path>.ts` is `tests/<path>.test.ts` (decisions 4 "Module authoring"). `tests/lib/`, `tests/models/` and
+// `tests/logic/` run here, and each may import what any file of those three folders exports
+// (`../../models/<model>.ts`). Every other test needs files the bundle does not hold: it is named in `node`
+// and runs under `node --test` only. What no runner would read is refused, never passed over.
 //
 //   <dist/logic.js, unchanged>                      the code under test, as installed
 //   const __znH = (() => {<test-engine.ts>return createHarness();
@@ -10,21 +12,22 @@
 //   const __znLib0 = (() => {<an SDK library>return { ... };
 //   })();                                           a library a test imports, in its own scope
 //   function __znFile0(__zn) {<bindings of the file's imports>
-//   <logic/a.test.ts, types stripped, imports blanked: every line where it was>
+//   <tests/logic/a.test.ts, types stripped, imports blanked: every line where it was>
 //   }
 //   export function __znLoad() { ... }               registers every file's tests
 //   export function __znCase(batch, params) { ... }  runs test number params.index
 //
 // Each test file runs inside its own function, so its names never clash with the bundle's or another
-// file's; the functions it imports from `./<file>.ts` are the bundle's own (the import is blanked, the
+// file's; the names it imports from a file of the module are the bundle's own (the import is blanked, the
 // name already in scope), so the tests exercise exactly the code that is installed. `files` maps every
-// line back to its source, like a manifest's `logic.files`, so failures point at `logic/<x>.test.ts`.
+// line back to its source, like a manifest's `logic.files`, so failures point at `tests/logic/<x>.test.ts`.
 
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { blank, skipTrivia, stripQuietly } from "./bundle.ts";
+import { leftOut, misplacedTest, TEST_SUFFIX, TESTS } from "./copy.ts";
 import { DefinitionError } from "./errors.ts";
 import { HARDENER, hardenerPrelude, isLibrary, loadLibrary } from "./libraries.ts";
 import type { LogicFileJson } from "./manifest.ts";
@@ -35,8 +38,10 @@ export interface TestBundle {
   readonly text: string;
   /** Its sources in order with the line each starts on (`logic.files` form). */
   readonly files: readonly LogicFileJson[];
-  /** The test files, `logic/<name>.test.ts`, in run order. */
+  /** The test files, `tests/logic/<name>.test.ts`, in run order. */
   readonly tests: readonly string[];
+  /** The other files of `tests/`, which only `node --test` runs. */
+  readonly node: readonly string[];
 }
 
 /** The path the harness's lines map to. */
@@ -49,10 +54,9 @@ const ASSERTIONS = new Set([
   "ok", "equal", "notEqual", "strictEqual", "notStrictEqual", "deepEqual", "notDeepEqual", "deepStrictEqual",
   "notDeepStrictEqual", "throws", "doesNotThrow", "match", "doesNotMatch", "fail", "strict", "AssertionError",
 ]);
-const FIX = 'import test, it, describe from "node:test", assert from "node:assert/strict", what "./<file>.ts" (or "../lib/<file>.ts" beside a model) exports, and SDK libraries such as "@znova/sdk/decimal" and "@znova/sdk/date"; types with import type';
-/** The folders that hold tests, in run order. */
+const FIX = 'import test, it, describe from "node:test", assert from "node:assert/strict", what "../../models/<file>.ts", "../../lib/<file>.ts" or "../../logic/<file>.ts" exports, and SDK libraries such as "@znova/sdk/decimal" and "@znova/sdk/date"; types with import type';
+/** The folders of `tests/` whose tests run in the engine, in run order: the bundle holds the files they test. */
 const TEST_FOLDERS = ["lib", "models", "logic"] as const;
-type TestFolder = (typeof TEST_FOLDERS)[number];
 
 const fail = (reason: string, fix: string = FIX): DefinitionError => new DefinitionError(reason, fix);
 
@@ -164,20 +168,18 @@ export function bundleTests(dir: string): TestBundle {
   const disabled = new Set(manifest.module.disabled ?? []);
   const bundled = new Set((manifest.logic?.files ?? []).map((f) => f.path));
   const exports = new Set(manifest.logic?.exports ?? []);
+  const { engine, node } = testFiles(dir);
   // A test of a disabled file is skipped with it.
-  const tests = TEST_FOLDERS.flatMap((folder) => {
-    const at = join(dir, folder);
-    const present = existsSync(at) ? readdirSync(at).sort() : [];
-    return present.filter((n) => n.endsWith(".test.ts") && !disabled.has(`${folder}/${n.slice(0, -".test.ts".length)}.ts`)).map((n) => ({ folder, file: `${folder}/${n}` }));
-  });
-  const parsed = tests.map(({ folder, file }) => {
+  const tests = engine.filter((file) => !disabled.has(`${file.slice(TESTS.length + 1, -TEST_SUFFIX.length)}.ts`));
+  const resolve = resolver(dir, bundled, exports, disabled);
+  const parsed = tests.map((file) => {
     let stripped: string;
     try {
       stripped = stripQuietly(readFileSync(join(dir, file), "utf8"));
     } catch (error) {
       throw fail(`${file} cannot be stripped to JavaScript: ${error instanceof Error ? error.message : String(error)}`, "use erasable TypeScript only: no enum, namespace or parameter properties");
     }
-    return { file, ...parseTest(file, stripped, resolver(dir, folder, bundled, exports, disabled)) };
+    return { file, ...parseTest(file, stripped, resolve) };
   });
   const bundle = manifest.logic === undefined ? "" : withBreak(readFileSync(join(dir, manifest.logic.file), "utf8"));
   const files: LogicFileJson[] = [...(manifest.logic?.files ?? [])];
@@ -212,31 +214,81 @@ export function bundleTests(dir: string): TestBundle {
   });
   const list = parsed.map((p, i) => `[${JSON.stringify(p.file)}, __znFile${i}]`).join(", ");
   add(undefined, `export function __znLoad() { return __znH.load([${list}]); }\nexport function __znCase(batch, params) { return __znH.run(params.index); }\n`);
-  return { text, files, tests: tests.map((t) => t.file) };
+  return { text, files, tests, node };
 }
 
-// ── What a test file may import | models/*.test.ts ──
+// ── What a test file may import ──
 
-const SOURCE = /^\.\/([a-z][a-z0-9_]*(?:\.server)?)\.ts$/;
-const LIB_SOURCE = /^\.\.\/lib\/([a-z][a-z0-9_]*(?:\.server)?)\.ts$/;
+/** A file the bundle holds, as a test in `tests/<folder>/` names it. */
+const SOURCE = /^\.\.\/\.\.\/((?:models|lib|logic)\/[a-z][a-z0-9_]*(?:\.server)?\.ts)$/;
 /** Top-level names a model or lib file exports: `export const|function|class <name>`. */
 const EXPORTED = /^export\s+(?:const|let|function|class)\s+([A-Za-z_$][\w$]*)/gm;
 
 /**
- * The resolver of a test in `folder`: `./<file>.ts` beside it (a logic file: the bundle's function
- * exports; a model or lib file: its top-level exports, which share the bundle's scope), and from a
- * model test `../lib/<file>.ts`. The file must be enabled and in the built bundle.
+ * The resolver of a test's imports: `../../<folder>/<file>.ts`, any models/, lib/ or logic/ file, whichever of the
+ * three the test is in, since they share the bundle's scope (a logic file: the bundle's function exports; a model or
+ * lib file: its top-level exports). The file must be enabled and in the built bundle.
  */
-function resolver(dir: string, folder: TestFolder, bundled: ReadonlySet<string>, exports: ReadonlySet<string>, disabled: ReadonlySet<string>): Resolve {
+function resolver(dir: string, bundled: ReadonlySet<string>, exports: ReadonlySet<string>, disabled: ReadonlySet<string>): Resolve {
   return (specifier) => {
-    const local = SOURCE.exec(specifier)?.[1];
-    const lib = folder === "models" ? LIB_SOURCE.exec(specifier)?.[1] : undefined;
-    const file = local !== undefined ? `${folder}/${local}.ts` : lib !== undefined ? `lib/${lib}.ts` : undefined;
-    if (file === undefined) return `is not a file of this module beside the test${folder === "models" ? ' or in lib/ ("../lib/<file>.ts")' : ""}`;
+    const file = SOURCE.exec(specifier)?.[1];
+    if (file === undefined) return "is not a models/, lib/ or logic/ file of this module";
     if (disabled.has(file) || !existsSync(join(dir, file))) return `is not an enabled file of this module (${file})`;
     if (!bundled.has(file)) return `is not in the built bundle: ${file} runs nothing (rebuild with zn build)`;
     if (file.startsWith("logic/")) return { file, exports };
     const names = new Set([...readFileSync(join(dir, file), "utf8").matchAll(EXPORTED)].map((m) => m[1] ?? ""));
     return { file, exports: names };
   };
+}
+
+// ── The tests/ folder ──
+
+/** A test the engine runs: the name of a bundled file, then `.test.ts`. */
+const ENGINE_TEST = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?:\.server)?\.test\.ts$/;
+const TESTS_FIX = `${TESTS}/ mirrors the module folder and holds only *.test.ts files: the test of <path>.ts is ${TESTS}/<path>.test.ts; code that tests share goes in lib/`;
+
+/**
+ * Every test file of the module folder `dir`: the ones the engine runs, in run order, and the rest, which only
+ * `node --test` runs. `zn test` reads a built module, so the build's refusals (`copy.ts`) do not protect it: a test
+ * outside `tests/`, in any folder the build copies, a folder of `tests/` that mirrors none of the module, and a file
+ * neither runner would read are refused here, never a run that passes with nothing run.
+ */
+function testFiles(dir: string): { readonly engine: readonly string[]; readonly node: readonly string[] } {
+  requireNoneOutside(dir, "");
+  const engine = new Map<string, string[]>(TEST_FOLDERS.map((folder) => [folder, []]));
+  const node: string[] = [];
+  const walk = (at: string): void => {
+    const run = engine.get(at);
+    for (const name of readdirSync(join(dir, TESTS, at)).sort()) {
+      const path = at === "" ? name : `${at}/${name}`;
+      const shown = `${TESTS}/${path}`;
+      const stat = lstatSync(join(dir, TESTS, path));
+      if (stat.isDirectory()) {
+        if (run !== undefined) throw fail(`${shown} is a folder`, TESTS_FIX);
+        if (lstatSync(join(dir, path), { throwIfNoEntry: false })?.isDirectory() !== true) throw fail(`${shown} mirrors no folder of this module: there is no ${path}/`, TESTS_FIX);
+        walk(path);
+      } else if (!stat.isFile()) {
+        throw fail(`${shown} is not a regular file`, TESTS_FIX);
+      } else if (!(run === undefined ? name.endsWith(TEST_SUFFIX) : ENGINE_TEST.test(name))) {
+        throw fail(`${shown} is not a ${run === undefined ? "" : "snake_case "}.test.ts file`, TESTS_FIX);
+      } else {
+        (run ?? node).push(shown);
+      }
+    }
+  };
+  const root = lstatSync(join(dir, TESTS), { throwIfNoEntry: false });
+  if (root !== undefined && !root.isDirectory()) throw fail(`${TESTS} is not a folder`, TESTS_FIX);
+  if (root !== undefined) walk("");
+  return { engine: [...engine.values()].flat(), node };
+}
+
+/** Refuses a `*.test.ts` in the folder `at` of the module folder `dir`, at any depth, where `copyTree` would (ZN-M038). */
+function requireNoneOutside(dir: string, at: string): void {
+  for (const name of readdirSync(join(dir, at)).sort()) {
+    if (leftOut(name, at)) continue;
+    const path = at === "" ? name : `${at}/${name}`;
+    // A link is not followed: the build refuses it.
+    if (lstatSync(join(dir, path)).isDirectory()) requireNoneOutside(dir, path);
+    else if (name.endsWith(TEST_SUFFIX)) throw misplacedTest(path);
+  }
 }

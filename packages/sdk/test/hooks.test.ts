@@ -64,6 +64,9 @@ test("a module file imports the SDK and .ts files of its folder that module.ts d
   assert.throws(() => resolve("../../x.ts", `${ROOT}models/lead.ts`), /ZN-M034/);
   assert.throws(() => resolve("../lib/a.js", `${ROOT}models/lead.ts`), /ZN-M094/);
   assert.throws(() => resolve("./lead.test.ts", `${ROOT}models/lead.ts`), /ZN-M094: models\/lead\.ts imports "\.\/lead\.test\.ts", a test file/);
+  // tests/ is not in the copy, so the author reads this and not "module not found".
+  assert.throws(() => resolve("../tests/models/lead.test.ts", `${ROOT}models/lead.ts`), /ZN-M094: models\/lead\.ts imports "\.\.\/tests\/models\/lead\.test\.ts", a test file/);
+  assert.throws(() => resolve("../tests/helper.ts?a", `${ROOT}models/lead.ts`), /ZN-M094: models\/lead\.ts imports "\.\.\/tests\/helper\.ts\?a", a test file[^]*move what both need to a lib\/ file/);
   // Decoded as Node opens it: a percent-encoded test file is still a test file.
   assert.throws(() => resolve("./lead.tes%74.ts", `${ROOT}models/lead.ts`), /ZN-M094: models\/lead\.ts imports "\.\/lead\.tes%74\.ts", a test file/);
   assert.throws(() => resolve("./off.ts", `${ROOT}models/lead.ts`), /ZN-M042: models\/lead\.ts imports models\/off\.ts, which module.ts disables/);
@@ -75,6 +78,7 @@ test("load runs only module-folder .ts files as ES modules, and trusted code", (
   assert.equal(hooks.load("node:fs", {}, next).format, "module");
   assert.throws(() => hooks.load(`${ROOT}x.js`, {}, next), /ZN-M094/);
   assert.throws(() => hooks.load(`${ROOT}models/lead.test.ts`, {}, next), /ZN-M094: models\/lead\.test\.ts imports/);
+  assert.throws(() => hooks.load(`${ROOT}tests/helper.ts`, {}, next), /ZN-M094: tests\/helper\.ts imports/);
   assert.throws(() => hooks.load(`${ROOT}models/lead.tes%74.ts`, {}, next), /ZN-M094: models\/lead\.test\.ts imports/);
   assert.throws(() => hooks.load(`${ROOT}cjs.ts`, {}, () => ({ format: "commonjs-typescript", source: "" })), /ZN-M094: cjs\.ts would load as commonjs-typescript/);
   // The bytes the parent checked, as a string or as bytes, and a percent-encoded name.

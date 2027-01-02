@@ -84,6 +84,7 @@ the hour.
   --check`, `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo test -p <crate>`,
   `tools/guard.sh`, `python3 tools/check_repo.py` (plus `pnpm typecheck && pnpm lint && pnpm test` for TypeScript).
   The full workspace tests, cargo-deny and the long database proofs run in CI on the pull request.
+  When no compile place is free, `tools/branch_check.py` runs the same clippy and tests on a hosted runner (#1090).
   Do not spend time running the whole suite locally (owner, 2026-11-25): test what you changed and what
   directly depends on it (a crate's own tests, its callers' tests when a public signature changes, the
   one integration test file that covers the path), and let GitHub CI run everything else. Reviewers
@@ -239,7 +240,8 @@ detail" (read the matching bullet before changing a gate or when one fails).
   one in `BUILD_SCRIPT_ALLOWED` and in `deny.toml`'s `[bans.build] allow-build-scripts`, whose every name is in
   `Cargo.lock`), rule 5 (no non-test framework code under `crates/` or `packages/sdk/src` reads or imports a path into
   `modules/` or depends on a module) and rule 2 (no version label for znova in any tracked text). Every `*.test.ts` is
-  one `pnpm test` runs, and every module lib file, logic file and model file with functions has its test beside it.
+  one `pnpm test` runs, every module lib file, logic file and model file with functions has its test in the module's
+  `tests/`, and `tests/` mirrors the module with `*.test.ts` files only (#1033).
   Vue (`vue`, `vue/*`, `@vue/*`) is imported only by the files of `VUE_IMPORT_ALLOWED` (today the view parser's
   wrapper, `packages/sdk/src/view-parse.ts`; decisions 4.2 part 11.1).
   Outside tests, `OVERRIDING SYSTEM VALUE` only in the files of `OVERRIDING_ALLOWED` (zn-sql's two cascade files),
@@ -299,7 +301,9 @@ detail" (read the matching bullet before changing a gate or when one fails).
 - `.githooks/pre-push`: `cargo clippy --all-targets -- -D warnings` over the members the pushed commits change and
   their direct dependents (`tools/push_crates.py`). It takes `/tmp/zn-cargo.lock` itself, so `git push` runs bare:
   never inside `flock /tmp/zn-cargo.lock` (refused at once); any other wait stops after `ZN_PUSH_LOCK_WAIT_S`.
-  When the push holds HEAD it first runs `tools/check_repo.py --base origin/main` (#564).
+  When the push holds HEAD it first runs `tools/check_repo.py --base origin/main` (#564). Only a push whose every ref
+  goes to `refs/heads/try/` skips clippy (`tools/branch_check.py` runs it on a hosted runner, #1090), and the `repo` job
+  fails a pull request from a `try/` branch.
 - `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, the
   self-test of every staged repository tool (`--staged` never runs a self-test), CI's `pnpm typecheck` on the
   `.nvmrc` Node (another Node is refused) when a `.ts`, `.vue` or `tsconfig*.json` under `packages/`, `modules/` or
@@ -362,6 +366,12 @@ gh workflow run bench-measure.yml --ref <branch> measure a branch in CI, compari
                                                  count; for new or moved baselines); then gh run list
                                                  --workflow bench-measure.yml and gh run download <id> -n
                                                  bench-measured
+tools/branch_check.py <crate> ... [--only clippy|tests] [--test TARGET]
+                                                 clippy and the tests of these crates for HEAD on a hosted
+                                                 runner, without a pull request and without the build lock:
+                                                 pushes try/<branch>, waits, prints the failures (exit 0
+                                                 passed, 1 failed, 2 no verdict). Not a gate: CI on the pull
+                                                 request still decides (docs/structure.md section 8)
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
                                                  tenant create|token|release, secret
                                                  keygen|set|list|delete, serve, maintain

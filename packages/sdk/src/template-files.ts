@@ -4,7 +4,7 @@
 // the manifest, the one artifact `zn check`, the registry, the install and the upgrade gate carry. What
 // the text says is `zn check`'s (zn-template, ZN-E495-ZN-E499).
 //
-//   reports/<name>/<name>.ts     report(...), beside <name>.html (the layout), optional <name>.test.ts
+//   reports/<name>/<name>.ts     report(...), beside <name>.html (the layout)
 //   reports/<name>/assets/       optional images, PNG, JPEG or SVG
 //   partials/<name>.html         <z-partial of="<model>" public="true">...</z-partial>
 //   patches/<name>.html          <z-patch template="<id>">...</z-patch>
@@ -18,7 +18,7 @@ import { MAX_CSS_BYTES, MAX_REPORT_ASSETS, MAX_TEMPLATE_BYTES, MAX_TEMPLATE_FILE
 
 /** An asset's file name: lowercase letters, digits, `_` and `-`, then `.png`, `.jpg`, `.jpeg` or `.svg` (zn-template `is_asset_name`). */
 const ASSET = /^[a-z0-9][a-z0-9_-]*\.(?:png|jpe?g|svg)$/;
-const REPORT_FIX = "keep one folder per report in reports/, named after it, with <name>.ts and <name>.html, an optional <name>.test.ts and an optional assets/ folder of images";
+const REPORT_FIX = "keep one folder per report in reports/, named after it, with <name>.ts and <name>.html, and an optional assets/ folder of images";
 
 function refuse(why: string, fix: string, code: Code): never {
   throw new DefinitionError(why, fix, code);
@@ -41,9 +41,9 @@ export function reportFolders(dir: string): string[] {
     const wanted = [`${name}.html`, `${name}.ts`];
     const missing = wanted.filter((f) => !files.includes(f));
     if (missing.length > 0) refuse(`reports/${name} has no ${missing.join(", ")}`, REPORT_FIX, CODES.report);
-    const extra = files.filter((f) => !wanted.includes(f) && f !== `${name}.test.ts` && f !== "assets");
+    const extra = files.filter((f) => !wanted.includes(f) && f !== "assets");
     if (extra.length > 0) refuse(`reports/${name} holds ${extra.join(", ")}, which a report folder does not have`, REPORT_FIX, CODES.report);
-    for (const f of [...wanted, ...files.filter((f) => f === `${name}.test.ts`)]) {
+    for (const f of wanted) {
       if (!isFile(join(at, f))) refuse(`reports/${name}/${f} is not a file`, REPORT_FIX, CODES.report);
     }
     if (files.includes("assets")) reportAssets(dir, name);

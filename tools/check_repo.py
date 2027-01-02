@@ -287,7 +287,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_note_dates(files, cwd, staged, base) + check_schema_copies(files, cwd)
                 + check_status_review(files, cwd, staged, base) + check_dist_versions(files, cwd, staged, base)
                 + check_migration_ids(files, cwd) + check_test_output(files, cwd)
-                + check_overriding(files, cwd))
+                + check_overriding(files, cwd) + check_branch_check(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -615,6 +615,7 @@ def self_test() -> None:
     migration_ids_self_test()
     test_output_self_test()
     overriding_self_test()
+    branch_check_self_test()
     print("check_repo self-test passed")
 
 
@@ -653,12 +654,8 @@ def check_bench_measure(files: list[str], cwd: Path) -> list[str]:
     if measure_path not in files:
         return []
     ci, measure = read(ci_path, cwd) or "", read(measure_path, cwd) or ""
-
-    def job(text: str, name: str) -> str:
-        found = re.search(rf"^  {name}:\n((?:(?:    .*|  #.*)?\n)*)", text + "\n", re.M)
-        return found[1] if found else ""
-
-    ours, theirs = bench_parts(job(measure, "measure"), measure), bench_parts(job(ci, "perf"), ci)
+    ours = bench_parts(workflow_job(measure, "measure"), measure)
+    theirs = bench_parts(workflow_job(ci, "perf"), ci)
     return [f"{measure_path}: the {part} differs from the perf job's in {ci_path} (or is missing); "
             "the two are kept the same, so the measured numbers are the ones the gate compares"
             for part in ours if not ours[part] or ours[part] != theirs[part]]
@@ -4142,13 +4139,16 @@ def bench_baselines_self_test() -> None:
 
 # A test file that no runner reads passes by never running (#630). `pnpm test` runs the globs written in
 # package.json's "test" script, read from there so the two cannot drift; `zn test` reads the direct files of a
-# module's lib/, models/ and logic/ (packages/sdk/src/tests.ts), all within those globs, so they are the one list.
-# Structure 6.6: a module's lib file, logic file and model file with functions have their test beside them.
+# module's tests/lib/, tests/models/ and tests/logic/ (packages/sdk/src/tests.ts), all within those globs, so they are
+# the one list. Structure 3 and 6.6 (#1033): a module's tests are in its tests/, which mirrors the module folder and
+# holds *.test.ts files only. The test of <path>.ts (or <path>.vue) is tests/<path>.test.ts: a lib file, a logic file
+# and a model file with functions have one, and a test there whose file is gone mirrors nothing.
 TEST_FILE_SUFFIX = ".test.ts"
 MODULE_LIB = re.compile(r"modules/[^/]+/(lib|logic)/[^/]+\.ts$")
 MODULE_MODEL = re.compile(r"modules/[^/]+/models/[^/]+\.ts$")
 # lib/ and logic/ are flat: no runner reads a test in a folder under them, so a nested file is refused.
 NESTED_LIB = re.compile(r"modules/[^/]+/(lib|logic)/[^/]+/.+\.ts$")
+MODULE_FILE = re.compile(r"(modules/[^/]+/)(tests/)?(.+)$")
 # A `get`, `test`, `run`, `batch` or `compute` member (method, property, shorthand or quoted key) on a line that is not
 # a comment: the functions of `computes`, `defaults`, `checks` and `actions`. A field of one of those names
 # (`run: f.string(...)`) is none. It errs towards asking for a test.
@@ -4193,42 +4193,66 @@ def test_globs(package_json: str) -> list[re.Pattern]:
 def check_test_files(files: list[str], cwd: Path) -> list[str]:
     errors = []
     tests = [f for f in files if f.endswith(TEST_FILE_SUFFIX)]
+    unrun: set[str] = set()
     if tests:
         globs = test_globs(read("package.json", cwd) or "")
         if not globs:
             errors.append('package.json: cannot read the test globs from scripts.test (plain paths with `*`, a quoted '
                           '`**` or `?`), so the test file gate cannot run')
         else:
-            errors += [f"{f}: `pnpm test` never runs it: no glob in package.json's test script matches; move it or add "
-                       "the glob" for f in tests if not any(g.fullmatch(f) for g in globs)]
+            unrun = {f for f in tests if not any(g.fullmatch(f) for g in globs)}
     tracked = set(files)
     for f in files:
-        if f.endswith((TEST_FILE_SUFFIX, ".d.ts")):
+        test = f.endswith(TEST_FILE_SUFFIX)
+        parts = MODULE_FILE.match(f)
+        # One finding a file: a test outside tests/ is told its place, not that no glob reads where it is.
+        if parts and test and not parts[2]:
+            errors.append(f"{f}: a module's test is in its tests/; move it to {parts[1]}tests/{parts[3]}")
             continue
-        beside = f.removesuffix(".ts") + TEST_FILE_SUFFIX
+        if f in unrun:
+            errors.append(f"{f}: `pnpm test` never runs it: no glob in package.json's test script matches; move it or add "
+                          "the glob")
+            continue
+        if parts and parts[2]:
+            source = parts[1] + parts[3].removesuffix(TEST_FILE_SUFFIX)
+            if not test:
+                errors.append(f"{f}: a module's tests/ holds {TEST_FILE_SUFFIX} files only, and no runner reads this one; "
+                              "code that tests share goes in lib/")
+            elif not {source + ".ts", source + ".vue"} & tracked:
+                errors.append(f"{f}: tests no file of the module: neither {source}.ts nor {source}.vue is tracked")
+            continue
+        if test or f.endswith(".d.ts"):
+            continue
+        wanted = f"{parts[1]}tests/{parts[3].removesuffix('.ts')}{TEST_FILE_SUFFIX}" if parts else ""
         if nested := NESTED_LIB.match(f):
             errors.append(f"{f}: a module's {nested[1]}/ holds its files directly; move this one up")
         elif flat := MODULE_LIB.match(f):
-            if beside not in tracked:
-                errors.append(f"{f}: a module's {flat[1]} file needs its test beside it, {beside}")
-        elif MODULE_MODEL.match(f) and beside not in tracked and MODEL_FUNCTION.search(read(f, cwd) or ""):
-            errors.append(f"{f}: a model file with functions needs its test beside it, {beside}")
+            if wanted not in tracked:
+                errors.append(f"{f}: a module's {flat[1]} file needs its test, {wanted}")
+        elif MODULE_MODEL.match(f) and wanted not in tracked and MODEL_FUNCTION.search(read(f, cwd) or ""):
+            errors.append(f"{f}: a model file with functions needs its test, {wanted}")
     return errors
 
 
 def test_files_self_test() -> None:
     script = ('node --test --x=$(node -p "Math.max(2, 1)") $TEST_FLAGS "packages/sdk/test/*.test.ts" '
-              '"modules/*.test.ts" "modules/*/lib/*.test.ts"')
+              '"modules/*.test.ts" "modules/*/tests/**/*.test.ts"')
     good = {
         "package.json": json.dumps({"scripts": {"test": script}}),
         "packages/sdk/test/a.test.ts": "",
         "modules/data.test.ts": "",
         "modules/m/lib/a.ts": "",
-        "modules/m/lib/a.test.ts": "",
+        "modules/m/tests/lib/a.test.ts": "",
         "modules/m/lib/b.server.ts": "",
-        "modules/m/lib/b.server.test.ts": "",
+        "modules/m/tests/lib/b.server.test.ts": "",
         "modules/m/lib/types.d.ts": "",
         "modules/m/models/order.ts": "",
+        "modules/m/module.ts": "",
+        "modules/m/tests/module.test.ts": "",
+        "modules/m/mail/done/done.ts": "",
+        "modules/m/tests/mail/done/done.test.ts": "",
+        "modules/m/web/fields/range.vue": "",
+        "modules/m/tests/web/fields/range.test.ts": "",
     }
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -4247,24 +4271,33 @@ def test_files_self_test() -> None:
 
         assert found({}) == [], found({})
         # Outside the globs: another folder, a deeper one, a hidden file.
-        for path in ("spec/x.test.ts", "packages/sdk/test/deep/a.test.ts", "modules/m/models/a.test.ts",
-                     "modules/m/lib/.a.test.ts"):
+        for path in ("spec/x.test.ts", "packages/sdk/test/deep/a.test.ts", "modules/m/tests/lib/.a.test.ts"):
             errors = found({path: ""})
             assert len(errors) == 1 and errors[0].startswith(f"{path}: `pnpm test` never runs it"), errors
+        # A test outside tests/, its file there or not, is told its new place and nothing else.
+        for path in ("models/order.test.ts", "lib/a.test.ts", "web/tests/range.test.ts", "data/a.test.ts", "m.test.ts"):
+            errors = found({f"modules/m/{path}": ""})
+            assert errors == [f"modules/m/{path}: a module's test is in its tests/; move it to modules/m/tests/{path}"], errors
+        # tests/ holds tests only, in every folder: no runner reads another file.
+        for path in ("helper.ts", "mail/done/done.tests.ts", "models/notes.md"):
+            errors = found({f"modules/m/tests/{path}": ""})
+            assert len(errors) == 1 and errors[0].startswith(f"modules/m/tests/{path}: a module's tests/ holds"), errors
+        # A test that mirrors no file: after a rename, in a folder with a typo, nested under a flat folder.
+        for path in ("lib/gone.test.ts", "model/order.test.ts", "lib/deep/a.test.ts"):
+            errors = found({f"modules/m/tests/{path}": ""})
+            assert len(errors) == 1 and errors[0].startswith(f"modules/m/tests/{path}: tests no file"), errors
         for path in ("modules/m/lib/c.ts", "modules/m/lib/c.server.ts"):
             errors = found({path: ""})
-            assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's lib file needs"), errors
+            new = path.replace("/lib/", "/tests/lib/").removesuffix(".ts") + ".test.ts"
+            assert errors == [f"{path}: a module's lib file needs its test, {new}"], errors
         for folder in ("lib", "logic"):
             path = f"modules/m/{folder}/deep/d.ts"
             errors = found({path: ""})
             assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's {folder}/ holds"), errors
-        # With the globs of logic and model tests, so only the beside-test gate speaks.
-        globs = ' "modules/*/logic/*.test.ts" "modules/*/models/*.test.ts"'
-        wide = {"package.json": json.dumps({"scripts": {"test": script + globs}})}
         path = "modules/m/logic/e.ts"
         errors = found({path: ""})
         assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's logic file needs"), errors
-        assert found({**wide, path: "", "modules/m/logic/e.test.ts": ""}) == []
+        assert found({path: "", "modules/m/tests/logic/e.test.ts": ""}) == []
         # A model file needs a test only when it defines functions.
         path = "modules/m/models/line.ts"
         for text in ("  get: (o) => o.a,\n", "      test(order) {\n", "  run: confirm,\n",
@@ -4273,7 +4306,7 @@ def test_files_self_test() -> None:
                      "  named: { test, message },\n", "    get\n", '  "run": confirm,\n', "  'batch': all,\n"):
             errors = found({path: text})
             assert len(errors) == 1 and errors[0].startswith(f"{path}: a model file with functions"), (text, errors)
-            assert found({**wide, path: text, "modules/m/models/line.test.ts": ""}) == [], text
+            assert found({path: text, "modules/m/tests/models/line.test.ts": ""}) == [], text
         for text in ('  run: f.string("Run"),\n', "  // test: none\n", "   * get: the value\n",
                      "  ok: HEX.test(value),\n", '  label: "Run the test",\n',
                      "  // a, test: x\n", "   * of { get } and more\n", '  writes: ["run", "test"],\n',
@@ -6564,6 +6597,192 @@ def overriding_self_test() -> None:
         INDEX_TEXT.pop(root, None)
         got = check_overriding(git("ls-files", cwd=root).splitlines(), root)
         assert got == [], got
+
+
+# ── Branch checks | #1090 ──
+
+def workflow_job(workflow: str, name: str) -> str:
+    """The text of one job of a workflow, without its `name:` key line; empty when there is none."""
+    found = re.search(rf"^  {name}:\n((?:(?:    .*|  #.*)?\n)*)", workflow + "\n", re.M)
+    return found[1] if found else ""
+
+
+def workflow_steps(job: str) -> list[list[str]]:
+    """A job's steps as their lines, without comments, blank lines and `timeout-minutes` (a limit changes nothing
+    a step does)."""
+    steps: list[list[str]] = []
+    for line in job.partition("    steps:\n")[2].splitlines():
+        if not line.strip() or line.lstrip().startswith("#") or re.match(r"\s+timeout-minutes:", line):
+            continue
+        if line.startswith("      - "):
+            steps.append([])
+        if steps:
+            steps[-1].append(line.rstrip())
+    return steps
+
+
+# tools/branch_check.py's workflow answers for the rust job only when it builds as that job does, and it must never
+# pass for it: a required check of main is matched by its job's name alone, and a run started by hand on a pull
+# request's commit reports there too. So: the same steps up to the fetch (`cargo fmt` aside, which pre-commit runs),
+# the same build settings, no trigger but `workflow_dispatch`, no job name ci.yml has, nothing saved to a cache. And
+# ci.yml's `repo` job refuses a pull request from a `try/` branch, which the push hook let through without clippy.
+BRANCH_FETCH = ["      - run: cargo fetch --locked"]
+BRANCH_REFUSAL = ["      - if: github.event_name == 'pull_request'", "        env:", "          HEAD_REF: ${{ github.head_ref }}",
+                  "        run: python3 tools/branch_check.py --pull-request"]
+
+
+def check_branch_check(files: list[str], cwd: Path) -> list[str]:
+    path, ci_path = ".github/workflows/branch-check.yml", ".github/workflows/ci.yml"
+    if path not in files:
+        return []
+    ci, ours = read(ci_path, cwd) or "", read(path, cwd) or ""
+    errors = []
+    job, rust = workflow_job(ours, "check"), workflow_job(ci, "rust")
+
+    def setup(text: str) -> list[list[str]]:
+        steps = workflow_steps(text)
+        return steps[:steps.index(BRANCH_FETCH) + 1] if BRANCH_FETCH in steps else []
+
+    theirs = [s for s in setup(rust) if s != ["      - run: cargo fmt --all --check"]]
+    mine = setup(job)
+    if not mine or mine != theirs:
+        at = next((i for i, (a, b) in enumerate(zip(mine, theirs)) if a != b), min(len(mine), len(theirs)))
+        named = (mine[at:at + 1] or theirs[at:at + 1] or [["the whole job"]])[0][0].strip()
+        errors.append(f"{path}: the steps up to `cargo fetch` differ from the rust job's in {ci_path} (first at: {named}); "
+                      "the two are kept the same, so a branch check builds and tests as CI does")
+    if bench_parts(job, ours)["build settings"] != bench_parts(rust, ci)["build settings"]:
+        errors.append(f"{path}: the runner or the build settings differ from the rust job's in {ci_path}")
+    on = re.search(r"^on:[^\n]*\n((?:(?:[ #].*)?\n)*)", ours + "\n", re.M)
+    if not on or re.findall(r"^  ([\w-]+):", on[1], re.M) != ["workflow_dispatch"]:
+        errors.append(f"{path}: starts by `workflow_dispatch` alone; a pull request and main are ci.yml's")
+
+    def names(workflow: str) -> set[str]:
+        """What GitHub calls the jobs' checks: each job's `name:`, or its key."""
+        jobs = workflow.partition("\njobs:\n")[2]
+        found = {}
+        for key in re.findall(r"^  ([\w-]+):\s*(?:#.*)?$", jobs, re.M):
+            named = re.search(r"^    name:\s*(.+?)\s*$", workflow_job(workflow, key), re.M)
+            found[key] = named[1].strip("\"'") if named else key
+        return set(found.values())
+
+    both = names(ours) & names(ci)
+    if both or not names(ours):
+        errors.append(f"{path}: the job name {', '.join(sorted(both)) or '(none)'} is one of {ci_path}'s: a run by hand "
+                      "would count as that check on a pull request of the same commit")
+    for step in workflow_steps("    steps:\n" + "\n".join(line for line in ours.splitlines() if line.startswith("      "))):
+        if any(re.search(r"uses:\s*actions/cache(?:/save)?@", line) for line in step):
+            errors.append(f"{path}: a branch check saves no cache; use actions/cache/restore")
+    if BRANCH_REFUSAL not in workflow_steps(workflow_job(ci, "repo")):
+        errors.append(f"{ci_path}: the repo job does not refuse a pull request from a try/ branch "
+                      "(`python3 tools/branch_check.py --pull-request` with HEAD_REF, as its own step)")
+    return errors
+
+
+def branch_check_self_test() -> None:
+    setup = ("    steps:\n      - uses: actions/checkout@x\n        timeout-minutes: 3\n      # a comment\n"
+             "      - name: Postgres\n        env:\n          PG_IMAGE: p\n        run: |\n          start\n\n          wait\n"
+             "      - uses: actions/cache/restore@x\n        with:\n          key: k\n")
+    top = 'permissions: {}\nenv:\n  CARGO_INCREMENTAL: "0"\n\njobs:\n'
+    ci = ("on:\n  push:\n" + top + "  repo:\n    name: guard\n    steps:\n" + "\n".join(BRANCH_REFUSAL) + "\n"
+          "      - run: tools/guard.sh\n\n  rust:\n    name: fmt, clippy, test\n    runs-on: ubuntu-24.04\n" + setup +
+          "      - run: cargo fmt --all --check\n      - run: cargo fetch --locked\n      - run: cargo test\n"
+          "      - uses: actions/cache/save@x\n\n  deny:\n    runs-on: ubuntu-24.04\n")
+    good = ("on:\n  workflow_dispatch:\n    inputs:\n      crates:\n        type: string\n" + top +
+            "  check:\n    name: branch check (not a gate)\n    runs-on: ubuntu-24.04\n    timeout-minutes: 65\n" +
+            setup.replace("      # a comment\n", "").replace("        env:", "        timeout-minutes: 20\n        env:") +
+            "      - run: cargo fetch --locked\n        timeout-minutes: 5\n      - name: run\n        run: x\n")
+    path = ".github/workflows/branch-check.yml"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / ".github/workflows").mkdir(parents=True)
+
+        def found(ours: str, theirs: str = ci) -> list[str]:
+            (root / ".github/workflows/ci.yml").write_text(theirs)
+            (root / path).write_text(ours)
+            git("add", ".github", cwd=root)
+            return check_branch_check(git("ls-files", cwd=root).splitlines(), root)
+
+        assert found(good) == [], found(good)
+        drift, settings, trigger = "the steps up to", "the build settings differ", "`workflow_dispatch` alone"
+        name, cache, refusal = "the job name", "saves no cache", "does not refuse"
+        for old, new, said in (
+                ("PG_IMAGE: p", "PG_IMAGE: q", drift), ("          wait\n", "", drift), ("key: k", "key: j", drift),
+                ("      - uses: actions/checkout@x\n", "      - uses: actions/checkout@y\n", drift),
+                ("cargo fetch --locked", "cargo fetch", drift), ("  check:\n", "  other:\n", drift),
+                ("      - run: cargo fetch", "      - run: extra\n      - run: cargo fetch", drift),
+                ('CARGO_INCREMENTAL: "0"', 'CARGO_INCREMENTAL: "1"', settings),
+                ('CARGO_INCREMENTAL: "0"', 'CARGO_INCREMENTAL: "0"\n  RUSTFLAGS: x', settings),
+                ("runs-on: ubuntu-24.04", "runs-on: ubuntu-26.04", settings),
+                ("  workflow_dispatch:\n", "  workflow_dispatch:\n  pull_request:\n", trigger),
+                ("  workflow_dispatch:\n", "  push:\n", trigger),
+                ("branch check (not a gate)", "fmt, clippy, test", name), ("branch check (not a gate)", "\"guard\"", name),
+                ("    name: branch check (not a gate)\n", "    name: deny\n", name),
+                ("        run: x\n", "        run: x\n      - uses: actions/cache/save@x\n", cache),
+                ("        run: x\n", "        run: x\n      - uses: actions/cache@x\n", cache)):
+            assert good.count(old) == 1, old
+            errors = found(good.replace(old, new))
+            assert any(said in e for e in errors) and (said == drift or len(errors) == 1), (old, new, errors)
+        # The rust job moving on its own, and the refusal gone, weakened or behind another condition.
+        assert len(found(good, ci.replace("          start", "          start it"))) == 1
+        for old, new in ((BRANCH_REFUSAL[-1], "        run: true"), (BRANCH_REFUSAL[0], "      - if: false"),
+                         (BRANCH_REFUSAL[-1], BRANCH_REFUSAL[-1] + "\n        continue-on-error: true"),
+                         ("github.head_ref", "github.base_ref")):
+            errors = found(good, ci.replace(old, new, 1))
+            assert len(errors) == 1 and refusal in errors[0], (old, errors)
+    push_hook_self_test()
+
+
+def push_hook_self_test() -> None:
+    """`.githooks/pre-push` as it is, in a made-up repository with stand-ins for cargo, flock and the two tools: clippy
+    is skipped only when every pushed ref goes to refs/heads/try/, and the repository checks run each time."""
+    hook = Path(__file__).resolve().parent.parent / ".githooks/pre-push"
+    clean = {k: v for k, v in os.environ.items() if k not in GIT_REPO_VARS}
+    with tempfile.TemporaryDirectory() as tmp:
+        root, fakes, said = Path(tmp) / "work", Path(tmp) / "bin", Path(tmp) / "said"
+        (root / "tools").mkdir(parents=True)
+        fakes.mkdir()
+        (root / "tools/check_repo.py").write_text(f"open({str(said)!r}, 'a').write('checks ')\n")
+        (root / "tools/push_crates.py").write_text("print('zn-a')\n")
+        # flock's own options go first: `-w SECONDS -E 75 LOCK`. The real lock is never touched.
+        for name, text in (("cargo", f"printf 'clippy ' >> '{said}'"), ("flock", 'shift 5; exec "$@"')):
+            (fakes / name).write_text(f"#!/bin/sh\n{text}\n")
+            (fakes / name).chmod(0o755)
+
+        def sh(*args: str) -> str:
+            return subprocess.run(["git", "-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                   *args], cwd=root, check=True, capture_output=True, text=True, env=clean).stdout.strip()
+
+        sh("init", "-q")
+        sh("add", ".")
+        sh("commit", "-q", "-m", "base")
+        sh("update-ref", "refs/remotes/origin/main", "HEAD")
+        (root / "a.rs").write_text("fn x() {}\n")
+        sh("add", ".")
+        sh("commit", "-q", "-m", "c")
+        head, zero = sh("rev-parse", "HEAD"), "0" * 40
+
+        def push(*refs: str, sha: str = head) -> str:
+            said.unlink(missing_ok=True)
+            lines = "".join(f"refs/heads/x {sha if not r.startswith(':') else zero} {r.lstrip(':')} {zero}\n" for r in refs)
+            done = subprocess.run(["bash", str(hook), "origin", "url"], cwd=root, input=lines, capture_output=True,
+                                  text=True, check=False, env={**clean, "PATH": f"{fakes}:{clean['PATH']}"})
+            assert done.returncode == 0, done
+            return said.read_text() if said.exists() else ""
+
+        assert push("refs/heads/try/x") == "checks ", "a try/ push runs the repository checks and no clippy"
+        assert push("refs/heads/try/a/b", "refs/heads/try/c") == "checks "
+        for refs in (("refs/heads/fix/x",), ("refs/heads/main",), ("refs/heads/trying/x",), ("refs/heads/try",),
+                     ("refs/heads/try/",), ("refs/tags/try/x",), ("refs/heads/fix/try/x",),
+                     ("refs/heads/try/x", "refs/heads/fix/x"), ("refs/heads/fix/x", "refs/heads/try/x"),
+                     ("refs/heads/try/x", ":refs/heads/fix/x"), (":refs/heads/fix/x", "refs/heads/try/x")):
+            assert push(*refs) == "checks clippy ", refs
+        # The checks failing stop a try/ push too.
+        (root / "tools/check_repo.py").write_text("raise SystemExit(1)\n")
+        stopped = subprocess.run(["bash", str(hook), "origin", "url"], cwd=root, capture_output=True, text=True,
+                                 input=f"refs/heads/x {head} refs/heads/try/x {zero}\n", check=False,
+                                 env={**clean, "PATH": f"{fakes}:{clean['PATH']}"})
+        assert stopped.returncode == 1 and "check_repo.py" in stopped.stderr, stopped
 
 
 if __name__ == "__main__":

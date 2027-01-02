@@ -123,6 +123,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # A `try/` branch is pushed without clippy, for tools/branch_check.py only: no pull request comes from one.
+      - if: github.event_name == 'pull_request'
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: python3 tools/branch_check.py --pull-request
       - run: tools/guard.sh --self-test
       - run: tools/guard.sh
       - run: tools/guard.sh --history
@@ -140,6 +145,7 @@ jobs:
       - run: python3 tools/code_map.py --stdout >/dev/null
       - run: python3 tools/test_timings.py --self-test
       - run: python3 tools/upgrade_gate.py --self-test
+      - run: python3 tools/branch_check.py --self-test
       - run: python3 tools/date_vectors.py --self-test
       # The upgrade gate's seed names only models and fields the head's manifests have, and every file a crate
       # compiles in is among the old binary's cache inputs (docs/decisions.md 5 "RO2 gate").

@@ -48,6 +48,8 @@ pub struct Outcome {
 pub struct TestModule {
     pub text: String,
     pub files: Vec<(String, u32)>,
+    /// The module's other test files, which only `node --test` runs.
+    pub node: Vec<String>,
 }
 
 /// `zn test`.
@@ -77,10 +79,13 @@ pub fn run(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, CliError> 
             })
             .collect();
         let report = json!({"module": module.name(), "passed": passed, "failed": failed,
-                            "skipped": skipped, "tests": tests});
+                            "skipped": skipped, "tests": tests, "node": test_module.node});
         writeln!(io.out, "{report}")?;
     } else {
         write_text(io.out, &outcomes)?;
+        for file in &test_module.node {
+            writeln!(io.out, "{file}\n  runs under node --test only")?;
+        }
         writeln!(
             io.out,
             "{passed} passed, {failed} failed, {skipped} skipped ({} in the engine)",
@@ -131,7 +136,7 @@ pub fn build(env: &Env, dir: &Path) -> Result<TestModule, CliError> {
     parse_module(&out.stdout)
 }
 
-/// The JSON the SDK prints: `{ text, files: [{path, line}], tests }`.
+/// The JSON the SDK prints: `{ text, files: [{path, line}], tests, node }`.
 ///
 /// # Errors
 /// `ZN-C709` when it is not that.
@@ -150,7 +155,14 @@ pub fn parse_module(bytes: &[u8]) -> Result<TestModule, CliError> {
         })
         .collect::<Option<Vec<_>>>()
         .ok_or_else(bad)?;
-    Ok(TestModule { text, files })
+    let node = v["node"]
+        .as_array()
+        .ok_or_else(bad)?
+        .iter()
+        .map(|f| f.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(bad)?;
+    Ok(TestModule { text, files, node })
 }
 
 /// A case `__znLoad` registered.
@@ -230,7 +242,7 @@ fn first_source(map: &SourceMap, frames: &[zn_runtime::Frame]) -> Option<String>
         .iter()
         .map(|f| map.frame(f))
         .find(|f| {
-            ["logic/", "models/", "lib/"]
+            ["tests/", "logic/", "models/", "lib/"]
                 .iter()
                 .any(|folder| f.file.starts_with(folder))
                 && f.file != TEST_FILE

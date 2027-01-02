@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { checkOf, ctxOf, defaultOf } from "@znova/sdk/testing";
 
-import { UserPreference } from "./user_preference.ts";
+import { UserPreference } from "../../models/user_preference.ts";
 
 test("new preferences belong to the calling user; a job has no user to give", () => {
   const user = defaultOf(UserPreference, "user");

@@ -218,6 +218,8 @@ async fn a_step_that_fails_after_the_take_releases_the_edge_key() -> TestResult 
         statement: zn_sql::partition::StatementLimit::default(),
         cascade_wait: std::time::Duration::from_secs(1),
         sync_key: String::new(),
+        newer: vec![],
+        resumes: None,
     };
     let mut hold = EdgeHold::new(t.db(), steps(), gate.cascade_wait);
     let ran = crate::apply::run(&m, &plan, zn_schema::Phase::Expand, &gate, Some(&mut hold)).await;
@@ -481,6 +483,8 @@ async fn a_contract_step_that_fails_releases_the_contract_lock() -> TestResult {
         statement: zn_sql::partition::StatementLimit::default(),
         cascade_wait: std::time::Duration::ZERO,
         sync_key: String::new(),
+        newer: vec![],
+        resumes: None,
     };
     let mut waits = super::CascadeWaits::default();
     let ran = crate::apply::locked(&m, &check, 5, &plan, &gate, &mut waits).await;
@@ -509,6 +513,8 @@ async fn the_expand_adds_its_waits_to_the_contract_locks_wait_before_it() -> Tes
         statement: zn_sql::partition::StatementLimit::default(),
         cascade_wait: std::time::Duration::ZERO,
         sync_key: String::new(),
+        newer: vec![],
+        resumes: None,
     };
     // The pending release's contract lock waited first in the run; then the expand's edge hold
     // drained and refused held tenants' jobs. A plan without steps: nothing is sent.

@@ -157,6 +157,16 @@ test("a stale, broken or misplaced stamp never lets a changed module pass", asyn
     assert.deepEqual(await reused([base, contacts]), [true, false]);
     writeFileSync(join(contacts, "dist", "extra.txt"), "x\n");
     assert.deepEqual(await reused([base, contacts]), [true, true]);
+    // A test is no input either: a new or changed one in tests/ reuses the stamp, and one beside its file is refused.
+    for (const text of ["a", "b"]) {
+      writeModule(contacts, { "tests/models/contact.test.ts": text });
+      assert.deepEqual(await reused([base, contacts]), [true, true]);
+    }
+    const misplaced = join(contacts, "models/contact.test.ts");
+    writeFileSync(misplaced, "a");
+    await assert.rejects(() => buildMany(options([contacts])), /ZN-M038: models\/contact\.test\.ts is a test outside tests\//);
+    rmSync(misplaced, { force: true });
+    assert.deepEqual(await reused([base, contacts]), [true, true]);
     // Broken stamps are misses, and are replaced.
     const stamps = stampFolder(cache);
     const entries = (): string[] => readdirSync(stamps).filter((name) => name.endsWith(".json"));

@@ -1,4 +1,4 @@
-// `models/` holds only `snake_case.ts` files and their `.test.ts` (#647): anything else is ZN-M038, on the
+// `models/` holds only `snake_case.ts` files (#647; tests are in `tests/`, #1033): anything else is ZN-M038, on the
 // parent's real folder and in the sandbox, so a model never drops out of a build quietly.
 
 import assert from "node:assert/strict";
@@ -17,9 +17,9 @@ function moduleWith(dir: string, extra: Readonly<Record<string, string>> = {}): 
   return writeModule(join(dir, "crm"), { "module.ts": MODULE_TS("crm"), "models/lead.ts": LEAD, ...extra });
 }
 
-test("the parent refuses everything in models/ but definition files and their tests", async () => {
+test("the parent refuses everything in models/ but definition files", async () => {
   await withScratch(async (dir) => {
-    const root = moduleWith(dir, { "models/lead.test.ts": "", "models/order_line2.test.ts": "" });
+    const root = moduleWith(dir, { "tests/models/lead.test.ts": "", "tests/models/order_line2.test.ts": "" });
     requireModelFiles(root, TEMPLATE);
     const strays: readonly (readonly [string, RegExp])[] = [
       ["sub/note.ts", /ZN-M038: models\/sub is a folder/],
@@ -29,7 +29,7 @@ test("the parent refuses everything in models/ but definition files and their te
       ["README.md", /ZN-M038: models\/README\.md is not a snake_case \.ts file/],
       ["note.js", /ZN-M038: models\/note\.js is not a snake_case \.ts file/],
       ["Note.ts", /ZN-M038: models\/Note\.ts is not a snake_case \.ts file/],
-      ["Note.test.ts", /ZN-M038: models\/Note\.test\.ts is not a snake_case \.ts file/],
+      ["note.test.ts", /ZN-M038: models\/note\.test\.ts is not a snake_case \.ts file/],
       ["note.d.ts", /ZN-M038: models\/note\.d\.ts is not a snake_case \.ts file/],
       [".note.ts", /ZN-M038: models\/\.note\.ts is not a snake_case \.ts file/],
     ];
@@ -63,7 +63,7 @@ test("models itself must be a folder", async () => {
 
 test("a build refuses a nested model file instead of retiring its lockfile entry", async () => {
   await withScratch(async (dir) => {
-    const root = moduleWith(dir, { "models/note.ts": MODEL_TS("crm:note", ["body"]), "models/lead.test.ts": "" });
+    const root = moduleWith(dir, { "models/note.ts": MODEL_TS("crm:note", ["body"]), "tests/models/lead.test.ts": "" });
     const first = await build({ dir: root });
     const lock = readFileSync(first.lockPath, "utf8");
     rmSync(join(root, "models/note.ts"), { force: true });

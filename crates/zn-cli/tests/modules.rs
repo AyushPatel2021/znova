@@ -3,7 +3,7 @@
 //! passes. Needs the Node.js pinned in `.nvmrc` (CI installs it in the rust job), since the SDK builds
 //! the test module.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -88,8 +88,45 @@ fn every_module_passes_its_logic_tests_in_the_engine() -> Result {
             tests - usize::try_from(report["skipped"].as_u64().unwrap_or(0))?,
             "{dir}: {out}"
         );
+        // Every test file of the three folders ran, but those of disabled files.
+        let ran: BTreeSet<String> = report["tests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["file"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(ran, engine_tests(&dir)?, "{dir}: {out}");
     }
     Ok(())
+}
+
+/// The test files on disk in `tests/lib/`, `tests/models/` and `tests/logic/` of the module `dir`, without the
+/// tests of the files its manifest lists in `disabled`, which `zn test` leaves out with them.
+fn engine_tests(dir: &str) -> Result<BTreeSet<String>> {
+    let manifest = std::fs::read(repo().join(dir).join("dist/manifest.json"))?;
+    let manifest: Value = serde_json::from_slice(&manifest)?;
+    let disabled: BTreeSet<String> = manifest["module"]["disabled"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            Some(format!(
+                "tests/{}.test.ts",
+                f.as_str()?.strip_suffix(".ts")?
+            ))
+        })
+        .collect();
+    let mut found = BTreeSet::new();
+    for folder in ["tests/lib", "tests/models", "tests/logic"] {
+        let at = repo().join(dir).join(folder);
+        if at.is_dir() {
+            for entry in std::fs::read_dir(at)? {
+                let name = entry?.file_name();
+                found.insert(format!("{folder}/{}", name.to_string_lossy()));
+            }
+        }
+    }
+    Ok(&found - &disabled)
 }
 
 #[test]
@@ -101,7 +138,7 @@ fn a_failing_logic_test_fails_zn_test_at_its_line() -> Result {
     let copy = root.join("modules/base");
     std::fs::create_dir_all(&copy)?;
     let base = repo().join("modules/base");
-    for sub in ["dist", "lib", "models"] {
+    for sub in ["dist", "lib", "models", "tests/lib", "tests/models"] {
         std::fs::create_dir_all(copy.join(sub))?;
         for entry in std::fs::read_dir(base.join(sub))? {
             let entry = entry?;
@@ -112,7 +149,7 @@ fn a_failing_logic_test_fails_zn_test_at_its_line() -> Result {
         std::fs::copy(base.join(file), copy.join(file))?;
     }
     std::fs::write(
-        copy.join("models/zz_broken.test.ts"),
+        copy.join("tests/models/zz_broken.test.ts"),
         "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\n\ntest(\"is false\", () => {\n  assert.equal(1, 2);\n});\n",
     )?;
     // The SDK is found from the module folder upwards.
@@ -123,10 +160,13 @@ fn a_failing_logic_test_fails_zn_test_at_its_line() -> Result {
     let (status, out, err) = zn(&["test", &dir]);
     assert_eq!((status, err.as_str()), (1, ""), "{out}");
     assert!(
-        out.contains("models/zz_broken.test.ts\n  FAIL is false\n"),
+        out.contains("tests/models/zz_broken.test.ts\n  FAIL is false\n"),
         "{out}"
     );
-    assert!(out.contains("at models/zz_broken.test.ts:5:"), "{out}");
+    assert!(
+        out.contains("at tests/models/zz_broken.test.ts:5:"),
+        "{out}"
+    );
     assert!(
         out.contains(" 1 failed, 0 skipped (base in the engine)\n"),
         "{out}"

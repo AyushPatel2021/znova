@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { checkOf } from "@znova/sdk/testing";
 
-import { Currency } from "./currency.ts";
+import { Currency } from "../../models/currency.ts";
 
 test("currency codes are three capital letters; an empty code is left to required", () => {
   const format = checkOf(Currency, "code_format");

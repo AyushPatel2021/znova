@@ -1,10 +1,10 @@
-// `@znova/sdk/testing`: helpers for model tests (`models/<model>.test.ts`, decisions 4 "Module
+// `@znova/sdk/testing`: helpers for model tests (`tests/models/<model>.test.ts`, decisions 4 "Module
 // authoring"). They reach a section of an authored model by name, so a test calls exactly the function
 // the bundle runs, and they track what it reads: a field the section's `uses` does not declare fails
 // the test (ZN-M052), because the runtime prefetches only what `uses` declares.
 //
 //   import { checkOf } from "@znova/sdk/testing";
-//   import { Currency } from "./currency.ts";
+//   import { Currency } from "../../models/currency.ts";
 //   const codeFormat = checkOf(Currency, "code_format");
 //   assert.equal(codeFormat({ code: "EUR" }), true);
 //

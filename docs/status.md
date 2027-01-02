@@ -57,7 +57,8 @@ leaks data. Within a milestone the order is dependencies first, then P1 by risk,
 
 The owner's standing order (2026-12-14: "whatever is best for speed and good in design"): each issue is its own
 pull request in the standard flow, with its docs in the same commit. One compiling Rust builder at a time with a
-TypeScript builder beside it (on the VM up to two Rust builders, owner 2026-12-22). Speed issues are measured
+TypeScript builder beside it (on the VM up to two Rust builders, owner 2026-12-22); a branch that waits for a place is
+compiled and tested on a hosted runner with `tools/branch_check.py` (#1090). Speed issues are measured
 before and after (statement counts, bench gate numbers, memory); a cache or a rewrite is never built on a guess.
 Migrations and module version bumps do not wait for the owner (owner, 2026-12-15; CLAUDE.md "Autopilot mode").
 
@@ -254,7 +255,12 @@ sales example 0.2.8.
 A release runs the steps it recorded (#985; decisions 5 "The install executor", *The recorded steps*): `zn_schema_release.steps`
 (`install-0013-steps`, `zn_install::steps`) holds its plan's steps, so a later planner no longer strands a pending contract
 or a stopped upgrade; `zn plan` shows the pending contract, and the upgrade gate finishes a stopped run of the release
-before and runs the contract it left. #982, #987 and #906 build on it; an older `zn` planning on a newer database is #986.
+before and runs the contract it left. #982, #987 and #906 build on it.
+An older `zn` on a newer database (#986, with #265; decisions 5 "An older binary on a newer database" and "The release
+before serves until the contract"): it names the ledger ids it does not know, serves the installed modules and the
+release before them with nothing planned, and refuses the rest (`ZN-M114`; `zn_install::newer`, `stand.rs`); only the
+release directly before the installed one serves, until the contract (`ZN-M085` past it); `zn tenant create` applies no
+framework migration and waits for a release that is not finished. A framework migration id is never removed or renamed.
 The build's check (#956; decisions 4): its parser ends itself and its compiler when the build is gone, however it went
 (`shadow-request.ts`), and the startup probe gets the built-ins to find absent from `PROBE_ABSENT`, the one list.
 The date library (#1062 PR 1; decisions 2.1, *Dates and instants are plain numbers*): `@znova/sdk/date` computes with the
@@ -280,6 +286,13 @@ Deletes judged on settled values and one settle order (#984, #992; decisions 2.3
 its rule reads before it is judged, an unreadable record answers like a missing one there too, and every settle runs the
 compute groups by the plan's rank, so each reads final values and is written once
 (`crates/zn-server/tests/settle_order.rs`).
+Module tests (#1033; decisions 4 "Module authoring", structure 3): a module's tests are in `tests/`, which mirrors the module
+(`tests/models/user.test.ts`), and nowhere else. `zn-build` leaves `tests/` out of its copy and refuses a test in another
+folder, `zn test` runs `tests/{lib,models,logic}/` and refuses what no runner reads, `zn new model` writes the new place,
+`check_repo.py` holds the mirror both ways, and the nine tests of `modules/base` moved with no dist change.
+What reads the date a numbering fills runs in the same write (#1010; decisions 7.17 "As built"): an update that fills it
+names it as written on those records only, and a create gives it to its own computes before the insert. Next on
+sequences: #1011.
 
 ## Tooling, private research, release checklist
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The bundling step of `zn test` (crates/zn-cli): prints the test module of the built module in the
-// folder given, as JSON `{ text, files, tests }` (tests.ts). Nothing of the module is evaluated here;
+// folder given, as JSON `{ text, files, tests, node }` (tests.ts). Nothing of the module is evaluated here;
 // the `zn` CLI runs the result in the logic engine.
 
 import process from "node:process";

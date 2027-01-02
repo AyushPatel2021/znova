@@ -20,7 +20,7 @@ import {
   SORT_TERMS_PER_SCREEN,
   type DeviceEntry,
   type Layouts,
-} from "./layout.ts";
+} from "../../lib/layout.ts";
 
 /** `n` device entries `d0`..`d<n-1>`, each a table, used on `used`. */
 function devices(n: number, used = "2026-12-01"): Record<string, DeviceEntry> {

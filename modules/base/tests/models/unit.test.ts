@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { checkOf, computeOf } from "@znova/sdk/testing";
 
-import { Unit } from "./unit.ts";
+import { Unit } from "../../models/unit.ts";
 
 test("unit factors are above zero", () => {
   const positive = checkOf(Unit, "factor_positive");

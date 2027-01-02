@@ -211,7 +211,7 @@ test("definitions cannot empty the disabled list to have a disabled model retire
 
 test("the parent refuses a template that lost a model file which is not disabled", async () => {
   await withScratch(async (dir) => {
-    const root = writeModule(join(dir, "crm"), { "models/lead.ts": "", "models/note.ts": "", "models/contacts_contact.ts": "", "models/lead.test.ts": "" });
+    const root = writeModule(join(dir, "crm"), { "models/lead.ts": "", "models/note.ts": "", "models/contacts_contact.ts": "", "tests/models/lead.test.ts": "" });
     const template = { name: "crm", models: [{ id: "crm:lead" }], extensions: [{ target: "contacts:contact" }], disabled: [] as string[] };
     assert.throws(() => requireModelFiles(root, template), /ZN-M036: the sandbox reported no definition for models\/note\.ts, which module\.ts does not disable/);
     requireModelFiles(root, { ...template, disabled: ["models/note.ts"] });

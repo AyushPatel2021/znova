@@ -230,9 +230,7 @@ fn logic(dir: &Path, manifest: &Value, segments: &[String]) -> Option<Place> {
             .ok()?
             .filter_map(Result::ok)
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| {
-                Path::new(n).extension().is_some_and(|e| e == "ts") && !n.contains(".test.")
-            })
+            .filter(|n| Path::new(n).extension().is_some_and(|e| e == "ts"))
             .collect();
         files.sort();
         files.into_iter().find_map(|file| {
