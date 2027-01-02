@@ -276,7 +276,7 @@ znova/
                                   written), `check/view_options.rs` (`ZN-E571`-`E574`, called by
                                   `check/views.rs`), `ViewKind::options` in `view_types.rs`,
                                   the keys read and not built yet (decisions 4.2 part 11.3):
-                                  `manifest/unbuilt.rs` (`Unbuilt`, any value kept as written),
+                                  `manifest/unbuilt.rs` (`Unbuilt`, any value kept as the same value),
                                   `check/unbuilt.rs` (`ZN-E625`), `tests/unbuilt.rs`
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /

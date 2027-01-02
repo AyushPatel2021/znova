@@ -883,31 +883,37 @@ fn the_schema_lists_the_rust_model_and_logic_keys() {
         ),
     ];
     for (name, def, rust, unbuilt) in cases {
-        let listed = def["properties"]
-            .as_object()
-            .unwrap_or_else(|| panic!("{name} has properties"));
-        let mut keys: Vec<String> = listed.keys().cloned().collect();
-        keys.sort();
+        same_keys(name, def, &rust, unbuilt);
+    }
+}
+
+/// The object `def` of the schema lists exactly the keys `rust`, and of them exactly `unbuilt` as not
+/// built yet, with any value.
+fn same_keys(name: &str, def: &Value, rust: &[String], unbuilt: &[&str]) {
+    let listed = def["properties"]
+        .as_object()
+        .unwrap_or_else(|| panic!("{name} has properties"));
+    let mut keys: Vec<String> = listed.keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys, rust,
+        "manifest.schema.json {name} keys differ from Rust"
+    );
+    for (key, value) in listed {
+        let text = value["description"].as_str().unwrap_or_default();
         assert_eq!(
-            keys, rust,
-            "manifest.schema.json {name} keys differ from Rust"
+            text.starts_with("Not built yet"),
+            unbuilt.contains(&key.as_str()),
+            "{name} {key}"
         );
-        for (key, value) in listed {
-            let text = value["description"].as_str().unwrap_or_default();
-            assert_eq!(
-                text.starts_with("Not built yet"),
-                unbuilt.contains(&key.as_str()),
-                "{name} {key}"
-            );
-            if unbuilt.contains(&key.as_str()) {
-                let only: Vec<&String> = value
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .map(|(k, _)| k)
-                    .collect();
-                assert_eq!(only, ["description"], "{name} {key} takes any value");
-            }
+        if unbuilt.contains(&key.as_str()) {
+            let only: Vec<&String> = value
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, _)| k)
+                .collect();
+            assert_eq!(only, ["description"], "{name} {key} takes any value");
         }
     }
 }

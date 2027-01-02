@@ -9039,13 +9039,14 @@ by part 10. Nothing here is built.
 
   `zn check` and the registry load refuse every one in a module on the module path (`ZN-E625`,
   `check/unbuilt.rs`), so no module is served with a rule of its own left out. A server beside a newer release is
-  not stopped by that: it builds its registry from its own modules and only reads the recorded ones. A command
-  that builds a registry from the recorded modules (`zn tenant token`) must be the newer release's `zn` once a
-  module uses such a key; before the reader it could not read them at all. The schemas list the keys as "not built
-  yet", with any value, and `contract.rs` holds the schema's keys equal to the Rust types'; the SDK has no type for
-  them and writes none. The pull request that builds a key gives it its type, takes it out of `check/unbuilt.rs`
-  and this table, and may use it in the fixture's `/2` at once; once releases are cut, its reader is one release
-  older.
+  not stopped by that: it builds its registry from its own modules and only reads the recorded ones. A command that
+  builds a registry from the recorded modules must be the newer release's `zn` once a module uses such a key: `zn
+  tenant token`, and `zn migrate --downgrade` when its plan adds a foreign key into an installed table or changes
+  one's delete rule (`edge_steps` of `zn-install`'s `cascade.rs`). Before the reader they could not read them at all.
+  The schemas list the keys as "not built yet", with any value, and `contract.rs` holds the schema's keys equal to the
+  Rust types'; the SDK has no type for them and writes none. The pull request that builds a key gives it its type,
+  takes it out of `check/unbuilt.rs` and this table, and may use it in the fixture's `/2` at once; once releases are
+  cut, its reader is one release older.
 - **The same holds for a value an older release's check refuses.** `check/views.rs` runs in the registry load at
   the server's start (11.5, `ZN-H432`), so release N-1 stops serving once release N's modules hold a value N-1
   refuses, even under a key it knows: a bucket or a `|` in a default before VK2 or VK6, a view of a kind going from
