@@ -10135,7 +10135,7 @@ build per file and by `zn check` on every tree and every op's content (`ZN-E530`
 - **The components registry**, `crates/zn-engine/src/view_components.rs`, typed and versioned like `view_types.rs`:
   each entry has `name` (`field`, `group`, `tabs`, `tab`, `action-button`, `role-only`, `part`, `parts` and the rest
   the client ships), `version`, `props` (name, required or not, kind: text, field name, action name, role list, view
-  id, URL), `names_by` (an attribute, or for `part` its view's name), `children` (none, any, or some tags) and `scope`
+  id, URL, an action's target), `names_by` (an attribute, or for `part` its view's name), `children` (none, any, or some tags) and `scope`
   (whether its children read another model, as a `field` on a `children` or `ref_many` field does). Owned values,
   not a closed enum: module components join as entries named after their module (`<module>-<name>`, 11.2's rule for
   kinds) with the client build and the `client` need; until then any other tag is `ZN-E531`. A golden test holds each
@@ -10145,7 +10145,9 @@ build per file and by `zn check` on every tree and every op's content (`ZN-E530`
 - `ZN-E532`, judged against the module that wrote it, the element's origin or for a key a `set` wrote its setter: a
   `field` not on the model in scope (the view's, or a relation's target inside a scoping `field`) or not visible to
   that module; a `widget` unknown or not fitting the field's kind; an action not of the model in scope or not
-  visible; a role unknown or not visible. Reason: a module that adds a field to another's view, or sets a widget or
+  visible; a role unknown or not visible. A widget is judged with its field and an action's target (`ZN-E566`, 4.5 part
+  3) with its action; when a later module's `set` changed the field or the action beside one that held, that module is
+  blamed, at its key (2027-01-02). A reference is never bound, by `:name` or by `v-model:name`. Reason: a module that adds a field to another's view, or sets a widget or
   action on it, must see it itself.
 - What a view reads: the merged tree's fields per scope, the input of 4.1 part 3's screen index; dynamic access stays
   lazy (4 "Views").
@@ -10389,7 +10391,11 @@ the set is what the module promised at build time.
 
 **3. Narrowing, never widening.** An `action-button` may pick one declared target (`target="pane"`, plain text;
 `ZN-E566` (SDK `ZN-M223`) for an undeclared or bound one, judged like `ZN-E532` against the module that wrote
-it). The answer may name one (`open.target`, `ZN-L630` otherwise, 2.2). The client may map a user's gesture to a
+it, or the later module whose `set` named another action beside it). It is a prop of its own kind (`PropKind::Target`
+in the components registry, `action-button` at version 2), judged with the element's prop of the kind `Action`, so a
+later component that runs an action takes `target` by declaring both props. The build judges the actions its module
+declares, on the model the element reads, and a bound target wherever it is written; the rest is `zn check`'s. A patch
+file changes a target with a `swap`: in a `<set>` the plain `target` is the op's own, and a bound one is refused. The answer may name one (`open.target`, `ZN-L630` otherwise, 2.2). The client may map a user's gesture to a
 declared target only. Placement is never access: the opened screen reads through the one access path (rule 9),
 and a missing or unreadable record shows the one notice and the model's list whatever the target.
 
@@ -10426,7 +10432,7 @@ inbound hook), `ZN-L632` `logic.open_unresolved` (an `open` that does not resolv
 check (`ZN-L630`-`ZN-L632`) in the shared write path for actions and every other write-set caller (a schedule
 refused), request keys; 2b, the SDK: the glue's `ctx.open` and `ZN-L633`, the action's targets passed to its glue
 entry, the schema's action text naming `open`, a spec example using it, and the end-to-end test. Dry runs check
-`open` when the proposal path (7.19) is built. PR 3, beside PR 2: the `action-button` `target` prop, `ZN-E566` and `ZN-M223`. With the
+`open` when the proposal path (7.19) is built. PR 3, beside PR 2: the `action-button` `target` prop, `ZN-E566` and `ZN-M223` (built, 2027-01-02). With the
 client: part 4. Each later trigger's design adds `targets` with part 2's check.
 
 **Section 12 concepts.** Apply: caching (registry and screen index, nothing per request); SQL transactions (a

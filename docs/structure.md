@@ -274,7 +274,8 @@ znova/
                                   and the checked set `Targets`; its test reads the SDK's mirror
                                   `targets.ts`), `check/targets.rs` (`ZN-E564`, `E565`, run while the
                                   registry is built), `tests/targets.rs` (with the actions an extension
-                                  adds, `registry/actions.rs`), view options (decisions 4.2 part 12):
+                                  adds, `registry/actions.rs`, and the target a view picks, `ZN-E566`,
+                                  judged in `check/view_patches.rs`), view options (decisions 4.2 part 12):
                                   `view_options.rs` (`ViewOptions`, the typed reader of the SDK's
                                   `view-options.json`; its rules in `view_options/tests.rs`),
                                   `manifest/view/option.rs` (`OptionValue`: a view's `options` as
@@ -717,7 +718,8 @@ znova/
                                   manifest.ts, decisions 4.4), and
                                   mailboxes (mailbox.ts), the action targets (targets.ts, `TARGET_NAMES`
                                   and `Target`, no imports so the client reads it too; zn-engine's
-                                  `targets.rs` is the contract, decisions 4.5), the typed registry (`zn-types`, registry.ts),
+                                  `targets.rs` is the contract, decisions 4.5; the target a view's element
+                                  picks, view-targets.ts, `ZN-M223`), the typed registry (`zn-types`, registry.ts),
                                   the source positions of the declarations (positions.ts, read in the
                                   check's parser child; joined to the manifest and written to
                                   dist/sources.json by sources.ts, decisions 4 "Source positions");

@@ -409,18 +409,7 @@ impl<'a> Policy<'a> {
                 if let Err(p) = self.allows(what, tag, argument, true, at) {
                     return Some(p);
                 }
-                if let Some(kind) = prop_kind(what, argument).filter(|k| is_reference(*k)) {
-                    return Some(problem(
-                        code::VIEW_REFERENCE,
-                        at.to_owned(),
-                        format!(
-                            "{shown} binds a {} reference, which zn check cannot see",
-                            reference_name(kind)
-                        ),
-                        format!("write {argument}=\"...\" as a static value"),
-                    ));
-                }
-                None
+                bound_reference(what, argument, shown, at)
             }
             "slot" | "model" if matches!(what, What::Html(_)) => refuse(
                 format!("{shown} on the HTML element <{tag}>"),
@@ -430,6 +419,8 @@ impl<'a> Policy<'a> {
                 format!("{shown} on a <template>"),
                 "use v-model on a component",
             ),
+            // `v-model:name` binds the prop it names, as `:name` does.
+            "model" => bound_reference(what, d.argument.as_deref()?, shown, at),
             _ => None,
         }
     }
@@ -755,13 +746,41 @@ fn prop_kind(what: What<'_>, name: &str) -> Option<PropKind> {
     }
 }
 
-/// Whether a prop of `kind` names something `zn check` judges (`ZN-E532`).
+/// Whether a prop of `kind` names something `zn check` judges ([`reference_code`]).
 #[must_use]
 pub fn is_reference(kind: PropKind) -> bool {
     matches!(
         kind,
-        PropKind::Field | PropKind::Widget | PropKind::Action | PropKind::Roles | PropKind::View
+        PropKind::Field
+            | PropKind::Widget
+            | PropKind::Action
+            | PropKind::Roles
+            | PropKind::View
+            | PropKind::Target
     )
+}
+
+/// The code of a reference of `kind` that does not hold: a target's is its own (decisions 4.5 part 7).
+#[must_use]
+pub fn reference_code(kind: PropKind) -> &'static str {
+    match kind {
+        PropKind::Target => code::VIEW_TARGET,
+        _ => code::VIEW_REFERENCE,
+    }
+}
+
+/// The problem of binding `argument` on this element, when it is a prop that names a reference.
+fn bound_reference(what: What<'_>, argument: &str, shown: &str, at: &str) -> Option<Problem> {
+    let kind = prop_kind(what, argument).filter(|k| is_reference(*k))?;
+    Some(problem(
+        reference_code(kind),
+        at.to_owned(),
+        format!(
+            "{shown} binds a {} reference, which zn check cannot see",
+            reference_name(kind)
+        ),
+        format!("write {argument}=\"...\" as a static value"),
+    ))
 }
 
 fn reference_name(kind: PropKind) -> &'static str {
@@ -771,6 +790,7 @@ fn reference_name(kind: PropKind) -> &'static str {
         PropKind::Action => "action",
         PropKind::Roles => "role",
         PropKind::View => "view",
+        PropKind::Target => "target",
         PropKind::Text | PropKind::Flag | PropKind::Url => "value",
     }
 }

@@ -240,8 +240,9 @@ moved. PR 2a, the host: a write set's `open` is checked in the shared write path
 resolved, no statement added. PR 2b, the SDK: `ctx.open` writes the write set's `open` with the action's declared
 targets (the glue's one options object), refusing a second call, an undeclared target, a record with a filter, a
 record whose model it cannot tell, or a filter that is not JSON data (`ZN-L633`, 422); the sales example's
-`duplicate` opens its copy, end to end in `tests/actions.rs`. Next: PR 3 (the `action-button` `target`,
-`ZN-E566`) and typed run-time filters (#961).
+`duplicate` opens its copy, end to end in `tests/actions.rs`. PR 3: an `action-button` picks one of its action's
+targets with `target` (`ZN-E566`, in zn-build `ZN-M223`). No view uses it yet, so no dist moved. Next: typed run-time
+filters (#961), and the client's order and fallbacks with the client.
 The SDK's licence notice in built modules (owner, 2026-12-30; decisions 9): a bundle holding SDK code opens with a
 one-line comment and `zn-build` writes `dist/NOTICE` from `packages/sdk/NOTICE`; since base 0.6.4 and the sales example 0.2.6.
 The records runtime's writes (#977, #980; decisions 4 "What an action writes, and in which order"): `ctx.delete` names the

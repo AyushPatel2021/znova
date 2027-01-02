@@ -589,7 +589,7 @@ fn the_framework_components_are_these() {
             "field 1 [name!:Field label:Text help:Text placeholder:Text widget:Widget readonly:Flag required:Flag] attribute name any scoped",
             "tabs 1 [] position only tab",
             "tab 1 [label:Text] position any",
-            "action-button 1 [action!:Action label:Text] position any",
+            "action-button 2 [action!:Action label:Text target:Target] position any",
             "role-only 1 [roles!:Roles] position any",
             "part 1 [view!:View] view name view none",
             "parts 1 [] position only part",
