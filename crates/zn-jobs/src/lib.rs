@@ -419,15 +419,12 @@ mod tests {
         let at = |id: &str| list.iter().position(|m| m.id == id);
         let drop = at("jobs-0015-drop-parked-ix");
         assert!(at("jobs-0014-parked-kind") < drop, "the one by kind first");
-        let statements: Vec<String> = drop
-            .and_then(|at| list.get(at))
-            .map(|m| {
-                m.ops
-                    .iter()
-                    .flat_map(zn_sql::ddl::DdlOp::statements)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let statements: Vec<String> = drop.and_then(|at| list.get(at)).map_or_default(|m| {
+            m.ops
+                .iter()
+                .flat_map(zn_sql::ddl::DdlOp::statements)
+                .collect()
+        });
         assert_eq!(
             statements,
             ["DROP INDEX CONCURRENTLY IF EXISTS \"zn_job__parked__ix\""]
