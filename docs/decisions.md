@@ -994,9 +994,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
       `a_record_moved_out_of_scope_while_deleted_reads_missing`). It costs one statement and one round trip, and
       only a delete that is refused or raced pays it. A record that another request moves again while the second
       read waits can miss twice and answer "not found"; a third read would only move that limit, and the caller's
-      next try finds it. A delete job's term, part of every scope, is not such a rule: it looks up the job's rows by
-      the values the record has after the wait (tried on Postgres 18 too), so a delete under a rule on the record
-      alone reads once. The other way round, a rule that asks for no related row can pass for a moved record: the
+      next try finds it. A model that follows its parent's rules always has such a rule; a delete job's term is none:
+      it looks up the job's rows by the values the record has after the wait (tried on Postgres 18 too). The other
+      way round, a rule that asks for no related row can pass for a moved record: the
       `DELETE` judges it again, as a later statement on a row now held, and deletes nothing.
     - *Rows below the record.* The walk's lock also takes the rows of each tag whose rows name an owner in a
       reference other than the one edge that leads to the tag (`owner_tags` in `zn_logic::effects`): a shelf's

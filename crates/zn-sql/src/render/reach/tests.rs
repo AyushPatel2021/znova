@@ -616,12 +616,9 @@ fn judged_rows_are_in_the_tally_only_when_they_fit_beside_the_walks_own() -> Res
     // Without judged tags: the walk's own count and mark, none past the cap.
     assert_eq!(reached(&row(&[3, 9, 3]), 3)?, (tally(3, 9), false));
     assert_eq!(reached(&row(&[4, 0, 0]), 3)?, (None, false));
-    // With them: both, while they fit together; the walk's own alone past that; none when it alone
-    // is past the cap.
-    assert_eq!(
-        reached(&row(&[3, 9, 5, 2, 12]), 5)?,
-        (tally(5, 9 ^ 12), true)
-    );
+    // With them: both (the marks 9 and 12 give 5), while they fit together; the walk's own alone past
+    // that; none when it alone is past the cap.
+    assert_eq!(reached(&row(&[3, 9, 5, 2, 12]), 5)?, (tally(5, 5), true));
     assert_eq!(reached(&row(&[3, 9, 3, 2, 0]), 4)?, (tally(3, 9), false));
     assert_eq!(reached(&row(&[3, 9, 3, 0, 0]), 3)?, (tally(3, 9), true));
     assert_eq!(reached(&row(&[5, 0, 0, 0, 0]), 4)?, (None, false));

@@ -1084,15 +1084,17 @@ fn a_moved_line_is_judged_by_a_rule_on_its_new_order() -> Result {
 #[test]
 fn a_record_moved_out_of_scope_while_deleted_reads_missing() -> Result {
     zn_sql::block_on(async {
-        let gone = async |s: &Server, id: i64| -> Result<((StatusCode, Json), (u32, u32))> {
-            let (answer, sent) = measure(s.delete(ACME, MIA, "sales:order_line", id)).await;
-            let (status, mut body) = answer?;
-            if let Some(text) = body["message"].as_str() {
-                body["message"] = json!(text.replace(&format!("record {id} "), "record ? "));
-            }
-            body["request"] = Json::Null;
-            Ok(((status, body), (sent.statements, sent.round_trips)))
-        };
+        let of =
+            async |s: &Server, model: &str, id: i64| -> Result<((StatusCode, Json), (u32, u32))> {
+                let (answer, sent) = measure(s.delete(ACME, MIA, model, id)).await;
+                let (status, mut body) = answer?;
+                if let Some(text) = body["message"].as_str() {
+                    body["message"] = json!(text.replace(&format!("record {id} "), "record ? "));
+                }
+                body["request"] = Json::Null;
+                Ok(((status, body), (sent.statements, sent.round_trips)))
+            };
+        let gone = async |s: &Server, id: i64| of(s, "sales:order_line", id).await;
         let missing = 999_999;
         let mine = json!(["order.salesperson", "=", { "$ctx": "user" }]);
         let s = selling(zn_sql::db::LOCK_CAP, Some(&mine)).await?;
@@ -1107,19 +1109,19 @@ fn a_record_moved_out_of_scope_while_deleted_reads_missing() -> Result {
         assert_eq!(gone(&s, 3).await?, (answer, sent), "never in it");
         holding(&s, "{10,9,0}", "{15,4}", "nothing deleted").await;
 
-        // A rule on the line alone is judged on the row the lock waited for: one read.
-        let own = json!(["description", "!=", "C"]);
-        let s = selling(zn_sql::db::LOCK_CAP, Some(&own)).await?;
-        gone(&s, missing).await?;
-        let (answer, once) = gone(&s, missing).await?;
+        // An order follows nothing and its delete rule (not a confirmed one) reads the order alone: it is
+        // judged on the row the lock waited for, in one read.
+        let order = async |id: i64| of(&s, "sales:order", id).await;
+        order(missing).await?;
+        let (answer, once) = order(missing).await?;
         assert_eq!(
             sent,
             (once.0 + 1, once.1 + 1),
             "one read more under the rule on the order"
         );
-        let renamed = "UPDATE sales_order_line SET description = 'C' WHERE id = 1";
-        let moved = while_moving(&s, renamed, gone(&s, 1)).await??;
-        assert_eq!(moved, (answer, once), "renamed out of scope");
+        let confirmed = "UPDATE sales_order SET state = 'confirmed' WHERE id = 1";
+        let left = while_moving(&s, confirmed, order(1)).await??;
+        assert_eq!(left, (answer, once), "confirmed out of scope");
         Ok(())
     })?
 }
