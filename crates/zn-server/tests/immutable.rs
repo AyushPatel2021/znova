@@ -557,6 +557,58 @@ fn updates_that_change_what_their_lock_reads_go_op_by_op() -> Result {
     })?
 }
 
+/// Two undated orders of one customer whose numbering fills their date, which locks the customer's
+/// other orders: the date is written by no op, and still the second is judged after the first.
+#[test]
+fn a_date_a_numbering_fills_counts_as_written_by_its_run() -> Result {
+    zn_sql::block_on(async {
+        for cap in [LOCK_CAP, 1] {
+            let s = shop_patched(cap, &|sales| {
+                numbered_number(sales)?;
+                sales["extensions"]
+                    .as_array_mut()
+                    .and_then(|e| e.iter_mut().find(|e| e["target"] == "contacts:contact"))
+                    .and_then(|contact| contact["fields"].as_array_mut())
+                    .ok_or("no contact extension")?
+                    .push(json!({
+                        "name": "dated_orders", "stable_id": 3, "label": "Dated orders",
+                        "help": "How many orders have a date", "type": { "kind": "int" },
+                        "readonly": true,
+                        "compute": { "function": "datedOrders", "depends": ["orders.quoted_on"],
+                                     "store": true },
+                    }));
+                let exports = sales["logic"]["exports"]
+                    .as_array_mut()
+                    .ok_or("no exports")?;
+                exports.push(json!("datedOrders"));
+                exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                lock(sales, ORDER, &json!(["customer.dated_orders", ">", 0]))
+            })
+            .await?;
+            let mut undated = quote();
+            undated["quoted_on"] = Json::Null;
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                ids.push(s.create(ACME, ALICE, ORDER, &undated).await?);
+            }
+            let confirm = |id| update(id, &json!({ "state": "confirmed" }));
+            let both = json!([confirm(ids[0]), confirm(ids[1])]);
+            refused(&run(&s, &both).await?, ids[1], "the second order");
+            assert_eq!(s.state.run_meter().snapshot().together, 0);
+            for &id in &ids {
+                let order = read(&s, ORDER, id).await?;
+                assert_eq!(
+                    (&order["number"], &order["quoted_on"]),
+                    (&Json::Null, &Json::Null)
+                );
+            }
+            passed(&run(&s, &json!([confirm(ids[0])])).await?, "one alone");
+            assert!(read(&s, ORDER, ids[0]).await?["quoted_on"].is_string());
+        }
+        Ok(())
+    })?
+}
+
 /// Two lines of order 5 whose own deletes lower the total that locks them, from 10 to 5: the second is
 /// judged after the first, in a run as op by op.
 #[test]

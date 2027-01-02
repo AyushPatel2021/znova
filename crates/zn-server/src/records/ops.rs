@@ -15,7 +15,7 @@ use serde_json::{Map, Value as Json, json};
 use zn_engine::compile::{ROOT_ALIAS, Scope};
 use zn_engine::manifest::FieldKind;
 use zn_engine::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
-use zn_logic::{LogicFault, StoredColumns};
+use zn_logic::{Filled, LogicFault, StoredColumns};
 use zn_runtime::{IdRef, Labels, LogicCode, LogicError, WriteOp, WriteSet};
 use zn_sql::Ident;
 use zn_sql::query::{Col, Cond, Value};
@@ -612,11 +612,18 @@ impl<'s> Run<'s> {
         if let Some(last) = self.items.last() {
             w.coming_from(last.op + 1);
         }
+        let mut filled = Filled::new();
         let ran = if self.items.len() < 2 {
             None
         } else {
             Some(match &first.write {
-                Write::Update { .. } => self.update(w).await?,
+                Write::Update { .. } => match self.update(w).await? {
+                    Ok(dates) => {
+                        filled = dates;
+                        Ran::Together
+                    }
+                    Err(ran) => ran,
+                },
                 Write::Delete => {
                     let ids: Vec<i64> = self.items.iter().map(|i| i.id).collect();
                     w.delete_run(model, &first.scope, &ids).await?
@@ -639,11 +646,15 @@ impl<'s> Run<'s> {
                 Write::Update { changes, .. } => Some(callers::on_update(model, changes)),
                 Write::Delete => None,
             };
-            if !together {
+            let dates: Vec<&str> = if together {
+                let on_it = filled.iter().filter(|(_, ids)| ids.contains(&id));
+                on_it.map(|(date, _)| *date).collect()
+            } else {
                 w.coming_from(op + 1);
-                write_one(w, model, &scope, id, write).await?;
-            }
-            if let Some(fires) = fires {
+                write_one(w, model, &scope, id, write).await?
+            };
+            if let Some(mut fires) = fires {
+                callers::on_filled(model, &mut fires, &dates);
                 applied.updated.push((model.id.clone(), id));
                 checks.check(Judged {
                     model,
@@ -660,24 +671,25 @@ impl<'s> Run<'s> {
         Ok(())
     }
 
-    /// Writes an update run together, or says why it goes op by op, with nothing written. The
-    /// records the run's values name are checked in one statement per target model; a target that
-    /// is the run's own model, or whose read scope reads its table, goes op by op, since an earlier
-    /// op of the run could change what the caller reads there.
-    async fn update(&self, w: &mut Writer<'s>) -> Result<Ran, ApiError> {
+    /// Writes an update run together and answers the series dates it filled
+    /// ([`Writer::update_run`]), or says why it goes op by op, with nothing written. The records the
+    /// run's values name are checked in one statement per target model; a target that is the run's
+    /// own model, or whose read scope reads its table, goes op by op, since an earlier op of the run
+    /// could change what the caller reads there.
+    async fn update(&self, w: &mut Writer<'s>) -> Result<Result<Filled<'s>, Ran>, ApiError> {
         let (Some(first), Some(rows)) = (self.items.first(), self.rows()) else {
-            return Ok(Ran::Static);
+            return Ok(Err(Ran::Static));
         };
         let model = first.model;
         let mut named: Vec<(ModelRef, Vec<i64>, HashSet<i64>)> = Vec::new();
         for item in &self.items {
             let Write::Update { refs, .. } = &item.write else {
-                return Ok(Ran::Static);
+                return Ok(Err(Ran::Static));
             };
             for (field, ids) in refs {
                 let Some(target) = field.target else { continue };
                 if target == model.handle() {
-                    return Ok(Ran::Static);
+                    return Ok(Err(Ran::Static));
                 }
                 let at = if let Some(at) = named.iter().position(|(t, ..)| *t == target) {
                     at
@@ -691,19 +703,19 @@ impl<'s> Run<'s> {
             }
         }
         let Some(filter) = w.update_run_rows(model, &first.scope, &rows)? else {
-            return Ok(Ran::Static);
+            return Ok(Err(Ran::Static));
         };
         for (target, ..) in &named {
             if let Some(read) = related_scope(w.state, w.caller, *target, Operation::Read)?
                 && reads_any(&read.rows, &[&model.table])
             {
-                return Ok(Ran::Static);
+                return Ok(Err(Ran::Static));
             }
         }
         for (target, ids, _) in &named {
             let seen: HashSet<i64> = w.readable(*target, ids).await?.into_iter().collect();
             if ids.iter().any(|id| !seen.contains(id)) {
-                return Ok(Ran::Unreadable);
+                return Ok(Err(Ran::Unreadable));
             }
         }
         w.update_run(model, filter, &rows).await
@@ -800,14 +812,14 @@ impl RunMeter {
 }
 
 /// Writes one update or delete of record `id` as the op it is, after checking the records its
-/// values name.
-async fn write_one(
+/// values name; answers the series dates an update filled ([`Writer::update`]).
+async fn write_one<'m>(
     w: &mut Writer<'_>,
-    model: &Model,
+    model: &'m Model,
     scope: &Scope,
     id: i64,
     write: Write<'_>,
-) -> Result<(), ApiError> {
+) -> Result<Vec<&'m str>, ApiError> {
     match write {
         Write::Update { changes, refs } => {
             check_refs(w, &refs).await?;
@@ -815,7 +827,7 @@ async fn write_one(
         }
         Write::Delete => {
             if w.delete(model, scope, id).await? {
-                Ok(())
+                Ok(Vec::new())
             } else {
                 Err(ApiError::no_record(id))
             }
@@ -1025,7 +1037,7 @@ impl Reads {
 
 /// The writes of `set` by op, for [`Writer::coming_from`]: an op naming a model that is not
 /// installed, or sending mail, writes nothing (the first stops the set).
-fn coming(registry: &Registry, set: &WriteSet) -> Coming {
+pub(super) fn coming(registry: &Registry, set: &WriteSet) -> Coming {
     let mut coming = Coming::default();
     for (i, op) in set.ops.iter().enumerate() {
         match op {
@@ -1036,7 +1048,11 @@ fn coming(registry: &Registry, set: &WriteSet) -> Coming {
             }
             WriteOp::Update { model, values, .. } => {
                 if let Some(m) = registry.model(model) {
-                    coming.fields(i, m.handle(), values.keys());
+                    // What a record holds is not read here, so a date the op may fill counts.
+                    let fills = m.date_fills(|name| values.get(name).and_then(Json::as_str));
+                    let dates = fills.map(|f| f.date.name.as_str());
+                    let names = values.keys().map(String::as_str);
+                    coming.fields(i, m.handle(), names.chain(dates));
                 }
             }
             WriteOp::SendMail { .. } => {}
