@@ -488,7 +488,7 @@ async fn start(config: Config) -> Result<Ready, StartError> {
                     &control,
                     &config.control_role,
                     &config.app_role,
-                    served.newer,
+                    !served.newer.is_empty(),
                 ),
             )?;
             (served, Some(bound), ledger)
@@ -498,7 +498,7 @@ async fn start(config: Config) -> Result<Ready, StartError> {
         &config,
         &control,
         &ledger.writers,
-        served.newer,
+        !served.newer.is_empty(),
     ))
     .await?;
     let installed = Box::pin(startup::attach(&control, &pool.db, modules, served)).await?;
