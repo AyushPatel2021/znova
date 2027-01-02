@@ -24,9 +24,11 @@ use zn_engine::money::Write;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{DateFill, Field, Model, ModelRef, Storage};
 use zn_logic::mixed::{Had, Kept, KeptTotals};
-use zn_logic::{Broken, Change, Create, Effects, Halving, LogicFault, NewRow, prepare, values};
+use zn_logic::{
+    Broken, Change, Create, Effects, Halving, LogicFault, NewRow, Plan, prepare, values,
+};
 use zn_sql::query::{
-    CmpOp, Col, Cond, DeleteLinks, Insert, Select, TableRef, TenantId, Update, Value,
+    CmpOp, Col, Cond, DeleteLinks, Insert, RowLock, Select, TableRef, TenantId, Update, Value,
 };
 use zn_sql::sequence::{self, InsertFill, Numbered, Numbering};
 use zn_sql::{DbError, Ident, Tx};
@@ -830,23 +832,29 @@ impl<'a> Load<'a> {
         let moved = series_moved(model, &columns)?;
         let reads = fill_reads(model, &columns);
         let select = current_columns(&columns, &moved, &reads)?;
+        // Held from this read on: what the tenant changes meanwhile is waited for and kept, and when others
+        // read one of these fields by naming the record, so is every open record that names it
+        // (docs/decisions.md 2.2 "Values read through references", #998).
+        let lock = update_lock(self.c.plan, model, changed, &columns);
+        let current = Select {
+            tenant: self.tx.tenant(),
+            from: root(model)?,
+            columns: select,
+            filter: Cond::Cmp {
+                col: col("id")?,
+                op: CmpOp::Eq,
+                value: Value::Int(id),
+            },
+            order: vec![],
+            limit: Some(1),
+            offset: None,
+        };
+        let step = format!("reading the shipped {} records", model.id);
         let found = self
             .tx
-            .select(&Select {
-                tenant: self.tx.tenant(),
-                from: root(model)?,
-                columns: select,
-                filter: Cond::Cmp {
-                    col: col("id")?,
-                    op: CmpOp::Eq,
-                    value: Value::Int(id),
-                },
-                order: vec![],
-                limit: Some(1),
-                offset: None,
-            })
+            .select_for_update(&current, lock)
             .await
-            .map_err(InstallError::db(format!("reading {}", model.id)))?;
+            .map_err(InstallError::db(step))?;
         let Some(current) = found.into_iter().next() else {
             return Ok(Vec::new());
         };
@@ -1454,4 +1462,18 @@ fn filled(
         .filter(|fill| fill.fills(unset))
         .map(|fill| fill.date.name.clone())
         .collect()
+}
+
+/// The lock a shipped change of `changed` (`columns` those with a column) takes of its record: as the
+/// request writers' ([`zn_logic::written_lock`]), the series dates it may fill counted as written.
+fn update_lock(plan: &Plan, model: &Model, changed: &[&Field], columns: &[&Field]) -> RowLock {
+    let writes = |name: &str| columns.iter().any(|f| f.name == name);
+    let dates: Vec<&str> = model
+        .date_fills_of(writes)
+        .map(|fill| fill.date.name.as_str())
+        .collect();
+    let written = changed.iter().map(|f| f.name.as_str());
+    let bumped = ["version", "updated_at", "updated_by"];
+    let names = written.chain(bumped).chain(dates.iter().copied());
+    zn_logic::written_lock(plan.read_through(model.handle(), names))
 }

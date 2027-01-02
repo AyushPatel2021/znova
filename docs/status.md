@@ -299,8 +299,8 @@ What reads the date a numbering fills runs in the same write (#1010; decisions 7
 names it as written on those records only, and a create gives it to its own computes before the insert. Next on
 sequences: #1011.
 Values read through references (#998; decisions 2.2 "Values read through references"): a create locks the records it
-names before it reads them, and a change of a field others read through a reference locks its rows alone, so a stored
-value never keeps what its record held before (`crates/zn-server/tests/value_races.rs`).
+names before it reads them, and a change of a field others read through a reference locks its rows alone, shipped
+data included, so a stored value never keeps what its record held before (`crates/zn-server/tests/value_races.rs`).
 Conditions mean the same everywhere (#989, #990, #991; decisions 4 "Filters"): through references `!=`, `not_in` and
 `= null` answer as `not` of their opposite, so an empty reference matches; a related record's `id` is compared as written;
 ids and ints also take their decimal text; `spec/vectors/conditions.json` holds the meaning, run against Postgres

@@ -1373,3 +1373,38 @@ fn no_usual_create_takes_a_record_alone() {
         assert_eq!(found, expected, "{name}");
     }
 }
+
+/// What reads a field two steps or more away locks the rows between, whatever the last step is; one step
+/// away there is none between.
+#[test]
+fn a_field_read_two_steps_away_is_found_over_other_rows() {
+    let reg = valued_registry(&[("customer", "sold", &["orders.lines.quantity"])]);
+    let plan = Plan::new(&reg);
+    for (model, field, over) in [
+        ("category", "rate", true),
+        ("person", "name", true),
+        ("person", "customer", true),
+        ("line", "quantity", true),
+        ("line", "order", true),
+        ("line", "amount", false),
+        ("order", "customer", false),
+        ("order", "total", false),
+        ("product", "price", false),
+        ("product", "category", false),
+        ("customer", "limit", false),
+    ] {
+        let of = |fields: &[&str]| {
+            plan.steps_over(
+                handle(&reg, &format!("chain:{model}")),
+                fields.iter().copied(),
+            )
+        };
+        assert_eq!(of(&[field]), over, "{model}.{field}");
+        assert_eq!(
+            of(&["version", field]),
+            over,
+            "{model}.{field} among others"
+        );
+        assert!(!of(&[]), "{model}: nothing written");
+    }
+}

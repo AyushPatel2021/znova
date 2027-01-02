@@ -972,6 +972,22 @@ impl Plan {
             .any(|w| w.named && w.triggers.iter().any(|t| t != DELETED))
     }
 
+    /// Whether what reads one of `fields` of rows of `model` is two steps or more away. The look for it locks
+    /// the rows in the middle ([`crate::Effects::note`]), so a write holds its own rows before it looks, as
+    /// a delete, a run and a settle hold theirs: else it would hold the record above its row and want the
+    /// row, and they the other way round.
+    #[must_use]
+    pub fn steps_over<'f>(
+        &self,
+        model: ModelRef,
+        mut fields: impl Iterator<Item = &'f str>,
+    ) -> bool {
+        let far: Vec<&Watch> = (self.watches(model).iter())
+            .filter(|w| w.hops.len() > 1)
+            .collect();
+        fields.any(|f| far.iter().any(|w| w.triggers.contains(f)))
+    }
+
     /// Whether group `group` of `model` computes a field read through a reference
     /// ([`Plan::read_through`]).
     #[must_use]

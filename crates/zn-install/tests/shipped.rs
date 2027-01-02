@@ -1586,3 +1586,162 @@ async fn a_release_judges_no_empty_date_beside_a_number() -> Result {
     );
     Ok(())
 }
+
+// ── A shipped change beside a request | docs/decisions.md 2.2 "Values read through references", #998 ──
+
+const TARIFF: &str = r#"export function copyAmount(batch) { return { cols: { paid: batch.cols["rate"].cols["amount"] } }; }
+"#;
+
+/// Module `tariff`: a rate, shipped with `amount`, and uses that store the amount of the rate they name.
+fn tariff_path(path: &common::ModulePath, amount: &str) -> Result<Vec<Module>> {
+    let name = json!({"name": "name", "stable_id": 1, "label": "Name", "help": "Its name",
+                      "type": {"kind": "string", "max": 40}, "required": true, "pii": false});
+    let figure = |name: &str, id: u32| {
+        json!({"name": name, "stable_id": id, "label": "Amount", "help": "An amount",
+               "type": {"kind": "decimal", "precision": 12, "scale": 2}})
+    };
+    let mut paid = figure("paid", 3);
+    paid["compute"] = json!({"function": "copyAmount", "depends": ["rate.amount"], "store": true});
+    let module = json!({"format": 1,
+        "module": {"name": "tariff", "version": "1.0.0", "framework": "^0.1", "label": "Tariff",
+                   "summary": "Rates and their uses"},
+        "models": [
+            {"id": "tariff:rate", "stable_id": 1, "label": "Rate", "help": "A rate",
+             "fields": [name.clone(), figure("amount", 2)]},
+            {"id": "tariff:use", "stable_id": 2, "label": "Use", "help": "A use of a rate",
+             "fields": [name,
+                {"name": "rate", "stable_id": 2, "label": "Rate", "help": "Its rate",
+                 "type": {"kind": "ref", "target": "tariff:rate"}, "required": true},
+                paid]}],
+        "logic": {"file": "dist/logic.js", "sha256": zn_install::bundle::sha256_hex(TARIFF.as_bytes()),
+                  "exports": ["copyAmount"], "files": [{"path": "logic/use.ts", "line": 1}]}});
+    let dir = path.write(&module, Some(TARIFF), Some(&empty_lock()))?;
+    std::fs::create_dir_all(dir.join("data"))?;
+    let body = json!({"format": 1, "model": "tariff:rate", "records": [
+        {"key": "base", "values": {"name": "Base", "amount": amount}}]});
+    std::fs::write(dir.join("data/rate.json"), body.to_string())?;
+    path.load()
+}
+
+/// A request has read the shipped rate and adds a use of it, not committed. A load that only took the rate
+/// as its `UPDATE` does would pass it by, look for the uses, miss it and leave it at the old amount for good.
+#[tokio::test]
+async fn a_shipped_value_waits_for_an_open_record_that_reads_it() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let outcome = run(&executor, &tariff_path(&path, "1.00")?).await?;
+    let base = record_id(t.db(), &outcome.registry, T1, "tariff:rate", "base")
+        .await?
+        .ok_or("no rate")?;
+    let (uses, columns) = (table(&outcome, "tariff:use")?, ["name", "rate", "paid"]);
+    let a_use = |name: &str| vec![Some(txt(name)), Some(int(base)), Some(common::dec("1.00"))];
+    common::insert(t.db(), T1, &uses, &columns, vec![a_use("First")]).await?;
+    let open = t.db().begin(T1).await?;
+    open.insert(&zn_sql::query::Insert {
+        tenant: T1,
+        table: Ident::new(&uses)?,
+        alias: Ident::new(&uses)?,
+        columns: columns
+            .iter()
+            .map(|c| Ident::new(c))
+            .collect::<std::result::Result<_, _>>()?,
+        computed: Vec::new(),
+        rows: vec![a_use("Second")],
+        returning: vec![Ident::new("id")?],
+        money: Vec::new(),
+    })
+    .await?;
+    let mut impatient_pool = zn_sql::DbConfig::install(t.app_url());
+    impatient_pool.write.lock = std::time::Duration::from_millis(300);
+    let quick = Db::connect(&impatient_pool).await?;
+    let impatient = zn_install::Executor::new(t.owner_url(), common::app_role()?, quick);
+    let once = Options {
+        retry: zn_install::Retry {
+            attempts: 1,
+            ..zn_install::Retry::DEFAULT
+        },
+        ..Options::default()
+    };
+    let dearer = tariff_path(&path, "2.00")?;
+    match impatient.run(&dearer, &[T1], &once).await {
+        Err(zn_install::InstallError::Db { step, error }) => {
+            assert_eq!(error.sqlstate(), Some("55P03"), "{step}: {error}");
+            assert_eq!(step, "reading the shipped tariff:rate records");
+        }
+        other => {
+            return Err(format!("expected the load to wait for the use, got {other:?}").into());
+        }
+    }
+    open.commit().await?;
+    executor.run(&dearer, &[T1], &Options::default()).await?;
+    let two = || vec![Some(common::dec("2.00"))];
+    assert_eq!(
+        rows(t.db(), T1, &uses, &["paid"]).await?,
+        [two(), two()],
+        "both uses hold the shipped amount"
+    );
+    Ok(())
+}
+
+/// The tenant edits a shipped record while the load waits for it: the load judges the record as the edit
+/// left it and keeps the tenant's value.
+#[tokio::test]
+async fn an_edit_a_shipped_change_waited_for_stays() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let first = atlas_path(&path, &currencies("Euro", "Dollar", None))?;
+    let outcome = executor.run(&first, &[T1], &Options::default()).await?;
+    let money = table(&outcome, "atlas:currency")?;
+    let eur = currency(t.db(), &outcome, "eur").await?;
+    let edit = t.db().begin(T1).await?;
+    edit.update(&Update {
+        tenant: T1,
+        from: TableRef {
+            table: Ident::new(&money)?,
+            alias: Ident::new("t")?,
+        },
+        columns: vec![Ident::new("name")?],
+        computed: Vec::new(),
+        rows: vec![(eur, vec![Some(txt("Mine"))])],
+        filter: zn_sql::query::Cond::True,
+        old: Vec::new(),
+        money: Vec::new(),
+    })
+    .await?;
+    let modules = atlas_path(&path, &currencies("Euro (EU)", "Dollar", None))?;
+    let options = Options::default();
+    let commits = async {
+        until_a_session_waits(&t).await?;
+        edit.commit().await?;
+        common::Result::Ok(())
+    };
+    let (ran, committed) = tokio::join!(executor.run(&modules, &[T1], &options), commits);
+    committed?;
+    let data = ran?.tenants[0].data;
+    assert_eq!((data.updated, data.kept), (0, 1), "{data:?}");
+    let names = rows(t.db(), T1, &money, &["id", "name"]).await?;
+    assert!(
+        names.contains(&vec![Some(int(eur)), Some(txt("Mine"))]),
+        "{names:?}"
+    );
+    Ok(())
+}
+
+/// Resolves once a session of `t` waits for a row another transaction holds; a hang guard of 3,000 looks.
+async fn until_a_session_waits(t: &zn_testkit::TestDb) -> Result {
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    for _ in 0..3_000 {
+        let seen = owner
+            .script(
+                "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a \
+                 ON a.pid = l.pid WHERE a.datname = current_database() AND NOT l.granted \
+                 AND l.locktype = 'transactionid') THEN RAISE EXCEPTION 'none'; END IF; END $$",
+            )
+            .await;
+        if seen.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    Err("nothing ever waited for the row".into())
+}

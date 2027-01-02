@@ -976,6 +976,27 @@ fn a_create_that_waited_for_a_record_a_job_took_is_refused() -> Result {
     })?
 }
 
+/// A line that moves steps back over its old order to the customer. It holds the line before that order,
+/// as a delete and a run of the line do: each of them waits for it at the line, holding nothing.
+#[test]
+fn a_single_edit_takes_its_row_before_the_middle_row() -> Result {
+    zn_sql::block_on(async {
+        let moved = Write::Patch("sales:order_line", 1, json!({"order": 2}));
+        let gone = json!([{"op": "delete", "model": "sales:order_line", "id": "1"}]);
+        let priced_at_6 = |id: &str| json!({"op": "update", "model": "sales:order_line", "id": id, "values": {"price": "6"}});
+        let run = json!([priced_at_6("1"), priced_at_6("2")]);
+        for ops in [gone, run] {
+            let s = priced(Shape::Plain, None).await?;
+            let raced = race(&s, AT_ORDER_1, &moved, &Write::set(&ops)).await?;
+            assert_eq!(raced.first.0, StatusCode::OK, "{ops}: {}", raced.first.1);
+            assert_eq!(raced.second.0, StatusCode::OK, "{ops}: {}", raced.second.1);
+            assert_eq!(raced.deadlocks, 0, "{ops}");
+            right(&s, Shape::Plain, &ops.to_string()).await;
+        }
+        Ok(())
+    })?
+}
+
 // ── Known deadlocks: one of the two is refused and may try again ──
 
 /// Runs `write` against a session that holds what `holds` took and, once the write waits for it, wants
@@ -1049,6 +1070,56 @@ fn two_moves_into_one_order_its_lines_read_can_deadlock() -> Result {
         )
         .await?;
         right(&s, Shape::Share, "nothing written").await;
+        Ok(())
+    })?
+}
+
+/// Accepted until a write set walks back once, at its settle (decisions 2.2, #1025): ops that form no run go
+/// one at a time, and each holds the order its line leaves. A set over lines 2 and 3 holds order 2 when it
+/// wants line 3; an edit of line 3 that wants order 2 holds the line.
+#[test]
+fn a_set_of_two_lines_can_lose_to_an_edit_of_the_second() -> Result {
+    zn_sql::block_on(async {
+        let s = priced(Shape::Plain, None).await?;
+        let set = Write::set(&json!([
+            {"op": "update", "model": "sales:order_line", "id": "2", "values": {"order": "1"}},
+            {"op": "update", "model": "sales:order_line", "id": "3", "values": {"description": "C3"}},
+        ]));
+        refused(
+            &s,
+            "SELECT id FROM sales_order_line WHERE id = 3 FOR NO KEY UPDATE",
+            "SELECT id FROM sales_order WHERE id = 2 FOR NO KEY UPDATE",
+            &set,
+        )
+        .await?;
+        right(&s, Shape::Plain, "nothing written").await;
+        let kept = "(SELECT \"order\" = 2 FROM sales_order_line WHERE id = 2)";
+        assert!(common::settle::holds(&s, kept).await, "nothing written");
+        Ok(())
+    })?
+}
+
+/// Accepted until then too: two sets over lines of orders 1 and 2, in the other order each. Each holds the
+/// order its first line leaves and wants the other's.
+#[test]
+fn two_sets_whose_orders_cross_can_deadlock() -> Result {
+    zn_sql::block_on(async {
+        let s = priced(Shape::Plain, None).await?;
+        let set = Write::set(&json!([
+            {"op": "update", "model": "sales:order_line", "id": "1", "values": {"order": "3"}},
+            {"op": "update", "model": "sales:order_line", "id": "2",
+             "values": {"order": "3", "description": "B2"}},
+        ]));
+        refused(
+            &s,
+            "SELECT id FROM sales_order WHERE id = 2 FOR NO KEY UPDATE",
+            "SELECT id FROM sales_order WHERE id = 1 FOR NO KEY UPDATE",
+            &set,
+        )
+        .await?;
+        right(&s, Shape::Plain, "nothing written").await;
+        let kept = "(SELECT \"order\" = 1 FROM sales_order_line WHERE id = 1)";
+        assert!(common::settle::holds(&s, kept).await, "nothing written");
         Ok(())
     })?
 }

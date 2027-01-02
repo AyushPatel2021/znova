@@ -429,14 +429,14 @@ impl<'a> Writer<'a> {
         let login = self.login_change(model, &changes);
         let login_column = login.as_ref().and_then(|(c, _)| c.as_ref());
         let olds = Olds::of(model, &[(id, &changes)]);
-        let alone = self.taken_alone(model, &olds.names(&changes));
+        let held = self.held_first(model, &olds.names(&changes));
         let Some(was) = self
             .current(
                 model,
                 scope,
                 id,
                 (active.as_ref(), login_column, &olds),
-                alone,
+                held,
             )
             .await?
         else {
@@ -2114,16 +2114,16 @@ impl Writer<'_> {
     /// so their audit records are written only when a value changes; `false` and `None` when not
     /// read. The columns `olds` are read with them.
     ///
-    /// `alone`: the update writes a field read through a reference ([`Writer::taken_alone`]), so this
-    /// read takes the record `FOR UPDATE`, before anything of it is noted. Like a delete's
-    /// ([`Writer::take`]) it is then sent once more after a miss when its rule reads another table.
+    /// `held`: the lock this read takes of the record, before anything of it is noted
+    /// ([`Writer::held_first`]). Like a delete's ([`Writer::take`]) it is then sent once more after a
+    /// miss when its rule reads another table.
     async fn current(
         &mut self,
         model: &Model,
         scope: &Scope,
         id: i64,
         (active, login, olds): (Option<&(Ident, bool)>, Option<&Ident>, &Olds<'_, '_>),
-        alone: bool,
+        held: Option<RowLock>,
     ) -> Result<Option<Was>, ApiError> {
         let mut columns = vec![sys("version")?];
         if let Some((column, _)) = active {
@@ -2134,7 +2134,7 @@ impl Writer<'_> {
         }
         columns.extend(olds.columns()?);
         let allowed = self.guarded(model, scope, id)?;
-        let again = alone && reads_related(&allowed);
+        let again = held.is_some() && reads_related(&allowed);
         let read = Select {
             tenant: self.caller.tenant(),
             from: root(model)?,
@@ -2145,11 +2145,10 @@ impl Writer<'_> {
             offset: None,
         };
         let tx = self.tx;
-        let rows = if alone {
-            let locked = tx.select_for_update(&read, RowLock::Update);
-            let rows = self.attached(locked).await??;
+        let rows = if let Some(lock) = held {
+            let rows = (self.attached(tx.select_for_update(&read, lock))).await??;
             if rows.is_empty() && again {
-                tx.select_for_update(&read, RowLock::Update).await?
+                tx.select_for_update(&read, lock).await?
             } else {
                 rows
             }
@@ -3132,6 +3131,17 @@ impl Writer<'_> {
     fn taken_alone(&self, model: &Model, written: &BTreeSet<String>) -> bool {
         let fields = written.iter().map(String::as_str);
         self.state.plan().read_through(model.handle(), fields)
+    }
+
+    /// The lock a single update writing `written` takes of its record at its first read, before it looks for
+    /// what reads it: `FOR UPDATE` when it takes it alone, what its `UPDATE` takes when that look locks other
+    /// rows on its way ([`zn_logic::Plan::steps_over`]), so that every write holds its own record before the
+    /// ones above it. `None` when its `UPDATE` is the first lock.
+    fn held_first(&self, model: &Model, written: &BTreeSet<String>) -> Option<RowLock> {
+        let alone = self.taken_alone(model, written);
+        let fields = written.iter().map(String::as_str);
+        let over = || self.state.plan().steps_over(model.handle(), fields);
+        (alone || over()).then(|| zn_logic::written_lock(alone))
     }
 
     /// The answer for an update whose read ([`Writer::current`]) found no record `id`: that it is locked,

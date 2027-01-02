@@ -1055,17 +1055,22 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
       and every compute reads after it.
     - *The writer takes the record alone.* A write of a field that a stored compute or a logic check reads
       through a `ref` or `ref_many` as the last step (`Plan::read_through`, from the plan, for every model the
-      same) takes its rows `FOR UPDATE` at its first read of them: an update's read, an update run's, a settle's
-      page with live delete jobs and the install's recompute page. It then waits for each open row that names one
-      of them, and its look for dependents, a later statement, finds them all. Every other write keeps
-      `FOR NO KEY UPDATE`, so an edit of a field nobody reads this way still passes a create by. A series date
-      the update may fill (7.17 part 2, #1010) counts as written: only the read that takes the lock tells whether
-      the date was empty, so the lock is chosen for every date the update can fill.
+      same) takes its rows `FOR UPDATE` at its first read of them: an update's read, an update run's, each page a
+      request's settle recomputes, the install's recompute page and its read of a record it ships a change of. It
+      then waits for each open row that names one of them, and its look for dependents, a later statement, finds
+      them all. Every other write keeps `FOR NO KEY UPDATE`, so an edit of a field nobody reads this way still
+      passes a create by. A series date the update may fill (7.17 part 2, #1010) counts as written: only the read
+      that takes the lock tells whether the date was empty, so the lock is chosen for every date the update can
+      fill.
     - *A path of more steps* (`product.category.rate`). A rate change steps back over the products of the
       category. It locks them `FOR UPDATE` before it looks for their lines (`Effects::back_over`), in a statement
       sent with that look, whose snapshot is taken after the lock. Over a `children` step the middle row itself
       names the next one: the look locks it `FOR NO KEY UPDATE` and answers where it is now, so an order that
       moves to another customer while one of its lines changes leaves both customers right.
+    - *A write holds its own record before those in the middle* (`Writer::held_first`, `Plan::steps_over`). A
+      single update looks for what reads it before its `UPDATE`. When that look steps over other rows, its first
+      read takes the record as the `UPDATE` would: a delete, a run and a settle hold theirs by then, and a line's
+      edit that held the order and wanted the line would deadlock with each of them. No statement more.
     - *A delete that empties a reference* read this way (a category goes, its products stay) locks the rows it
       empties with its walk (`emptied_tags`), since emptying is a write like any other.
     - *A create whose own settle takes the record alone.* A line can read its order's total while the new line
@@ -1084,23 +1089,34 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
       | price change | create, move or link that names the product | one waits, the value is right in both orders |
       | price change | edit of a line that keeps its product | no lock on the product; the change waits for the line and then reads it |
       | create | create under the same record | both share it; when their settle takes it alone they queue at their first lock |
+      | move of a line whose order a customer's total reads over | delete or run of the same line | the second waits at the line, holding nothing |
       | delete of the product | create that names it | one waits; a record that is gone, or that a delete job took, is refused as before |
       | install page writing a total | create that reads the total | the page waits for it (the page lock wait, then again) |
+      | shipped change of a price | create that names the product | the load waits for it (the writers' lock wait, then the module again) |
+      | shipped change of a record | edit of it | the load waits and then keeps what the tenant wrote |
 
     - *What it costs.* No round trip on a usual create, update or delete. One statement, no round trip, per step
       back over a reference in the middle of a path and per further `ZN_LOCK_CAP` rows of it. One statement and one
       round trip on a create that reads only the children of what it names (`customer.people.name`), since the lock
       must come before that read, and one round trip, with a statement per model named, on a create whose settle
-      takes what it names alone. An update that misses reads once more when its rule reads another table, as a
-      delete does above. #998 asked for no round trip at all; a stored value that is wrong for good is worse, so
-      the two shapes pay, and `value_races.rs` counts them. No example or shipped module has the second shape.
+      takes what it names alone. An update that locks at its first read and misses reads once more when its rule
+      reads another table, as a delete does above. #998 asked for no round trip at all; a stored value that is
+      wrong for good is worse, so the two shapes pay, and `value_races.rs` counts them. No example or shipped
+      module has the second shape.
     - *Deadlocks accepted*, each answered `409 ZN-H454` with `Retry-After` and nothing written: two moves into one
       order whose lines read its total (each holds its key share from its `UPDATE` and then wants the order
       alone); a create after a delete in one write set beside a price change; and bulk changes that take the same
       records in different orders, as before. Two edits of lines of one such order already deadlock without this.
+      Two more come from locking the middle rows, until a write set walks back once, at its settle (#1025). Ops
+      that form no run go one at a time, each holding the order its line leaves:
+      - a set over two lines of one order beside an edit of the second line, which holds that line and wants the
+        order (`a_set_of_two_lines_can_lose_to_an_edit_of_the_second`);
+      - two sets over lines of the same two orders, one the other way round
+        (`two_sets_whose_orders_cross_can_deadlock`).
     - *Left for the lock order of a whole write* (#1025): a write set that first touches a record weakly and then
-      writes a field read through a reference raises its lock, which can deadlock; shipped data and its settle
-      read without a lock unless a delete job is live; logic checks keep `FOR NO KEY UPDATE`.
+      writes a field read through a reference raises its lock, which can deadlock; a request's settle locks every
+      page before it loads it, but the settle after an install's shipped data never does, and that load takes its
+      records one by one, not all of a module at once; logic checks keep `FOR NO KEY UPDATE`.
     - *Instead of it:* `FOR UPDATE` in every create stops two lines of one product from being added together, and
       for most models nothing is gained. Serializable transactions answer with retries for the whole write path.
       A second look for dependents after the commit leaves a wrong value readable in between, and for good when the
@@ -11971,7 +11987,8 @@ election (nothing stored).
   `zn_module_data (tenant_id, module, model, key) -> record id` with the values last shipped per field
   records what was loaded. Install creates every record. Upgrade creates missing keys and, for a key
   already loaded, writes only the fields whose shipped value changed since the last load, so a tenant's
-  edits to other fields stay. A key that leaves the file is forgotten, never deleted; a record the tenant
+  edits to other fields stay; the read that tells them apart locks the record (#998), so an edit made at the same
+  moment is waited for and stays too. A key that leaves the file is forgotten, never deleted; a record the tenant
   deleted is not created again. A module ships records of its own models only (changed in the
   review of this entry: a file for a dependency's model would let any module, also a third-party one, create rows
   there in every tenant as a trusted write, past the owner's access rules, such as companies or
