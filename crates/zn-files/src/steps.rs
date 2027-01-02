@@ -1,7 +1,7 @@
 //! The file steps on the blocking pool (docs/decisions.md 7.8 "Limits"): every blocking file step
-//! (a store call of the local driver, a chunk read, a spool write, the type sniff) runs through
-//! [`Steps::run`], which takes a permit of the process's `ZN_FILES_STORE_STEPS` and of the tenant's
-//! `ZN_FILES_STORE_STEPS_PER_TENANT` first and hands it to the blocking thread.
+//! (a store call of the local driver, a chunk read, a spool file made, written, sniffed or removed)
+//! runs through [`Steps::run`], which takes a permit of the process's `ZN_FILES_STORE_STEPS` and of
+//! the tenant's `ZN_FILES_STORE_STEPS_PER_TENANT` first and hands it to the blocking thread.
 //!
 //! A blocking task cannot be cancelled: a caller past its timeout lets go, while the thread finishes
 //! the step (an `fsync` on a stalled disk) on its own. The permit goes with the thread and comes back
@@ -9,9 +9,11 @@
 //! to the blocking pool's size: password hashing, sandbox builds and the other tenants' work keep
 //! their threads. A step that gets no permit within its wait answers `503 ZN-F250`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use zn_fair::{Busy, Fair, FairStats};
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use zn_fair::{Busy, Fair, FairStats, Share};
 use zn_sql::query::TenantId;
 
 use crate::error::FilesError;
@@ -49,20 +51,21 @@ impl Steps {
         tenant: TenantId,
         f: impl FnOnce() -> Result<T, FilesError> + Send + 'static,
     ) -> Result<T, FilesError> {
-        let permit = self
-            .fair
-            .acquire(&tenant, 1, self.wait)
-            .await
-            .map_err(|busy| FilesError::Steps {
+        self.permit(tenant).await?.run(f).await
+    }
+
+    /// One of `tenant`'s permits, for a caller whose step owns what it must not lose when none comes
+    /// free (an upload's slot): it builds the step only once the permit is there.
+    ///
+    /// # Errors
+    /// `ZN-F250` when no permit came free within the wait.
+    pub(crate) async fn permit(&self, tenant: TenantId) -> Result<Permit, FilesError> {
+        match self.fair.acquire(&tenant, 1, self.wait).await {
+            Ok(share) => Ok(Permit { _share: share }),
+            Err(busy) => Err(FilesError::Steps {
                 tenant: busy == Busy::Key,
-            })?;
-        tokio::task::spawn_blocking(move || {
-            let done = f();
-            drop(permit);
-            done
-        })
-        .await
-        .map_err(|e| FilesError::Store(zn_sql::task::stopped(&e).to_owned()))?
+            }),
+        }
     }
 
     /// The permits: in use, waiting, tenants holding some, refusals (rule 20; reported through
@@ -73,9 +76,57 @@ impl Steps {
     }
 }
 
+/// The right to run one blocking file step ([`Steps::permit`]).
+#[derive(Debug)]
+pub(crate) struct Permit {
+    _share: Share<TenantId>,
+}
+
+impl Permit {
+    /// Runs `f` on the blocking pool under this permit, held until `f` returns. A caller that lets go
+    /// meanwhile stops nothing: `f` still runs to its end, and its result is dropped on that thread.
+    ///
+    /// # Errors
+    /// `ZN-F244` when the step panicked; `f`'s own error.
+    pub(crate) async fn run<T: Send + 'static>(
+        self,
+        f: impl FnOnce() -> Result<T, FilesError> + Send + 'static,
+    ) -> Result<T, FilesError> {
+        tokio::task::spawn_blocking(move || {
+            let done = f();
+            drop(self);
+            done
+        })
+        .await
+        .map_err(|e| FilesError::Store(zn_sql::task::stopped(&e).to_owned()))?
+    }
+}
+
+/// The turns at one spool file: one step at a time. A step moves its [`Turn`] into the blocking thread,
+/// so a turn ends with the step and not with its caller, and the removal, which takes the last turn,
+/// finds no step left on the file (`crate::spool::Held`).
+#[derive(Debug, Clone, Default)]
+pub struct Turns(Arc<Mutex<()>>);
+
+impl Turns {
+    /// The next turn, once the step before it has ended. Always asked for before the step's permit, so
+    /// that nobody waits here holding one. It has no bound of its own: the caller's timeout is its
+    /// bound, and a removal waits as long as the step it follows.
+    pub(crate) async fn take(&self) -> Turn {
+        Turn {
+            _held: self.0.clone().lock_owned().await,
+        }
+    }
+}
+
+/// One step's turn at a spool file, given up when dropped ([`Turns::take`]).
+#[derive(Debug)]
+pub(crate) struct Turn {
+    _held: OwnedMutexGuard<()>,
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
