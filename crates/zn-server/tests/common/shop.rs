@@ -974,7 +974,13 @@ pub async fn shop_patched(lock_cap: u32, patch: Patch<'_>) -> Result<Server> {
     let (s, _) = shop_pooled(
         false,
         config,
-        Some(&|c| c.lock_cap = lock_cap),
+        Some(&|c| {
+            c.lock_cap = lock_cap;
+            c.writers = std::env::var("ZZ_WRITERS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(4);
+        }),
         patch,
         zn_auth::BreachedFile::Off,
     )

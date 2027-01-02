@@ -421,7 +421,7 @@ impl<'a> Writer<'a> {
         let login = self.login_change(model, &changes);
         let login_column = login.as_ref().and_then(|(c, _)| c.as_ref());
         let olds = Olds::of(model, &[(id, &changes)]);
-        let alone = self.taken_alone(model, &olds.names(&changes));
+        let alone = !zn_logic::zz("plain-update") && self.taken_alone(model, &olds.names(&changes));
         let Some(was) = self
             .current(
                 model,
@@ -1268,7 +1268,17 @@ impl<'c, 'm> Olds<'c, 'm> {
     /// The fields an update writing `changes` may write ([`run_names`]), every series date it may fill
     /// among them: which it does fill is known only from the read that takes its lock.
     fn names(&self, changes: &Changes<'_>) -> BTreeSet<String> {
-        run_names(changes, self.dates.iter().copied())
+        run_names(
+            changes,
+            self.dates
+                .iter()
+                .copied()
+                .take(if zn_logic::zz("no-filled-date") {
+                    0
+                } else {
+                    99
+                }),
+        )
     }
 
     /// Their columns, in order.
@@ -1493,7 +1503,9 @@ impl Writer<'_> {
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
         self.settle_lock(model, &ids).await?;
         let olds = Olds::of(model, rows);
-        let lock = zn_logic::written_lock(self.taken_alone(model, &olds.names(first)));
+        let lock = zn_logic::written_lock(
+            !zn_logic::zz("weak-run") && self.taken_alone(model, &olds.names(first)),
+        );
         let versions = match self
             .lock_run(model, &filter, &ids, (Some(&olds), lock))
             .await?
@@ -2138,7 +2150,14 @@ impl Writer<'_> {
         };
         let tx = self.tx;
         let rows = if alone {
-            let locked = tx.select_for_update(&read, RowLock::Update);
+            let locked = tx.select_for_update(
+                &read,
+                if zn_logic::zz("weak-update") {
+                    RowLock::NoKeyUpdate
+                } else {
+                    RowLock::Update
+                },
+            );
             let rows = self.attached(locked).await??;
             if rows.is_empty() && again {
                 tx.select_for_update(&read, RowLock::Update).await?

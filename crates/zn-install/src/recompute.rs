@@ -630,7 +630,9 @@ async fn one_page(
     // waited for, and the pass over its model that follows finds it (docs/decisions.md 2.2 "Values read
     // through references", #998).
     let fields = p.group.fields.iter().map(String::as_str);
-    let lock = zn_logic::written_lock(job.plan.read_through(model.handle(), fields));
+    let lock = zn_logic::written_lock(
+        !zn_logic::zz("weak-page") && job.plan.read_through(model.handle(), fields),
+    );
     let page = page(&tx, model, p.columns, cursor, (rows, lock)).await?;
     let Some(&last) = page.ids.last() else {
         tx.rollback()

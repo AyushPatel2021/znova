@@ -47,3 +47,23 @@ pub use effects::{Filled, Only, delete_sets_off};
 
 // Appended: the rows a delete may not reach (docs/decisions.md 2.2 "Locked records").
 pub use effects::{Kept, Reached, delete_reaches, written_lock};
+
+/// Whether this process runs as the mutant `name`.
+pub fn zz(name: &str) -> bool {
+    std::env::var("ZZ_MUT").is_ok_and(|m| m == name || (m == "before" && ZZ_BEFORE.contains(&name)))
+}
+
+/// The switches that together make the code of before #998, for the measurement.
+const ZZ_BEFORE: [&str; 11] = [
+    "weak-run",
+    "weak-page",
+    "step-over-unlocked",
+    "step-children-unlocked",
+    "no-emptied-tags",
+    "unlocked-create",
+    "no-id-read",
+    "no-first-lock",
+    "weak-action",
+    "no-filled-date",
+    "plain-update",
+];

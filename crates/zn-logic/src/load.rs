@@ -764,7 +764,7 @@ impl Loader<'_> {
                         .await?
                 }
                 Own::Named => {
-                    let lock = Some(RowLock::KeyShare);
+                    let lock = (!crate::zz("unlocked-create")).then_some(RowLock::KeyShare);
                     self.own_rows(budget, model, level, (tree, with_id), lock)
                         .await?
                 }
@@ -1062,7 +1062,7 @@ impl Loader<'_> {
         lock: Option<RowLock>,
     ) -> Result<Option<HashMap<i64, Vec<Option<Value>>>>, LogicFault> {
         let idents: Vec<Ident> = columns.iter().map(|(_, c)| c.clone()).collect();
-        if idents.is_empty() && (lock.is_none() || unique.is_empty()) {
+        if idents.is_empty() && (crate::zz("no-id-read") || lock.is_none() || unique.is_empty()) {
             return Ok(None);
         }
         let costs = costs(model, tree, columns, with_id);

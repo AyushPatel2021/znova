@@ -1051,3 +1051,116 @@ fn a_line_created_beside_a_confirm_that_fills_its_orders_date_has_that_date() ->
         Ok(())
     })?
 }
+
+async fn zz_join_all<F: std::future::Future>(
+    futures: impl IntoIterator<Item = F>,
+) -> Vec<F::Output> {
+    let mut pending: Vec<std::pin::Pin<Box<F>>> = futures.into_iter().map(Box::pin).collect();
+    let mut done: Vec<Option<F::Output>> = pending.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut all = true;
+        for (slot, f) in done.iter_mut().zip(pending.iter_mut()) {
+            if slot.is_none() {
+                match f.as_mut().poll(cx) {
+                    std::task::Poll::Ready(v) => *slot = Some(v),
+                    std::task::Poll::Pending => all = false,
+                }
+            }
+        }
+        if all {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    done.into_iter().flatten().collect()
+}
+
+fn zz_psql(s: &Server, sql: &str) -> Result<String> {
+    let out = std::process::Command::new("psql")
+        .args([s.db.owner_url(), "-AtX", "-v", "ON_ERROR_STOP=1", "-c", sql])
+        .output()?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
+    }
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+#[test]
+fn zz_measure_creates_beside_price_changes() -> Result {
+    let number = |name: &str, or: usize| -> usize {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(or)
+    };
+    let (creates, lines) = (50, number("ZZ_LINES", 1_000));
+    let changing = number("ZZ_CHANGING", 0) == 1;
+    let shape = if number("ZZ_INVOICE", 0) == 1 {
+        Shape::Invoice
+    } else {
+        Shape::Plain
+    };
+    zn_sql::block_on(async {
+        let s = priced(shape, None).await?;
+        let a = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount, product,
+                 cost, duty, also_cost, named_cost)
+               SELECT {a}, 3, 'M', 1, 1, 1, 1, 5, 2, 0, 0 FROM generate_series(1, {lines})"
+        ))
+        .await?;
+        zz_psql(&s, "VACUUM ANALYZE")?;
+        Write::line("1").send(&s).await?;
+        let before = s.state.db().lanes().write.deadlocks;
+        let done = AtomicBool::new(false);
+        let start = std::time::Instant::now();
+        let all = async {
+            let each = (0..creates).map(|_| async {
+                let begun = std::time::Instant::now();
+                let answer = Write::line("2").send(&s).await.map(|(status, _, _)| status);
+                (begun.elapsed().as_millis(), answer.ok())
+            });
+            let mut got = zz_join_all(each).await;
+            done.store(true, Ordering::Relaxed);
+            let took = start.elapsed().as_millis();
+            got.sort_by_key(|(ms, _)| *ms);
+            (took, got)
+        };
+        let prices = async {
+            let (mut slowest, mut lost, mut n) = (0, 0, 20);
+            while changing && !done.load(Ordering::Relaxed) {
+                let begun = std::time::Instant::now();
+                n += 1;
+                let price = Write::Patch("sales:product", 1, json!({"price": n.to_string()}));
+                let ok = price
+                    .send(&s)
+                    .await
+                    .is_ok_and(|(status, _, _)| status.is_success());
+                lost += usize::from(!ok);
+                slowest = slowest.max(begun.elapsed().as_millis());
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            (slowest, lost, n - 20)
+        };
+        let ((took, got), (slowest, lost, changes)) = tokio::join!(all, prices);
+        let refused = got
+            .iter()
+            .filter(|(_, s)| *s != Some(StatusCode::CREATED))
+            .count();
+        let wrong = zz_psql(
+            &s,
+            "SELECT count(*) FROM sales_order_line l JOIN sales_product p \
+             ON p.tenant_id = l.tenant_id AND p.id = l.product WHERE l.cost IS DISTINCT FROM l.quantity * p.price",
+        )?;
+        println!(
+            "ZZ all {took} ms, p50 {} p99 {} ms, refused {refused}; {changes} price changes, slowest {slowest} ms, \
+             lost {lost}; deadlocks {}; wrong {wrong}",
+            got[creates / 2].0,
+            got[creates - 1].0,
+            s.state.db().lanes().write.deadlocks - before,
+        );
+        Ok(())
+    })?
+}

@@ -169,7 +169,11 @@ fn undated(field: &Field, date: &str, row: &NewRow) -> bool {
 /// shares come first because a change of a shared record holds it and then wants the records above the
 /// rows that name it. A reference a compute fills later is locked where it is first read.
 async fn hold_named(c: &Create<'_>, model: &Model, rows: &[NewRow]) -> Result<(), LogicFault> {
-    let alone = c.plan.taken_alone(model.handle());
+    let alone = if crate::zz("no-first-lock") {
+        &[]
+    } else {
+        c.plan.taken_alone(model.handle())
+    };
     if alone.is_empty() {
         return Ok(());
     }

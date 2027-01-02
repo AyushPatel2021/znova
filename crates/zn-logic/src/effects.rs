@@ -1492,7 +1492,9 @@ impl Effects<'_> {
         let page = self.reach_page.max(1);
         let mut read_first = judged_tags(meanings, kept)?;
         read_first.extend(owner_tags(self.registry, self.plan, &reach.edges, meanings));
-        read_first.extend(emptied_tags(self.plan, meanings)?);
+        if !crate::zz("no-emptied-tags") {
+            read_first.extend(emptied_tags(self.plan, meanings)?);
+        }
         read_first.sort_unstable();
         read_first.dedup();
         for attempt in 1..=WALK_TRIES {
@@ -2659,10 +2661,18 @@ impl Effects<'_> {
                     offset: None,
                 };
                 let locks = [(lock, RowLock::Update)];
-                self.tx.lock_then_select(&locks, &read).await
+                if crate::zz("step-over-unlocked") {
+                    self.tx.select(&read).await
+                } else {
+                    self.tx.lock_then_select(&locks, &read).await
+                }
             } else {
                 read.order.clone_from(&in_id_order);
-                self.tx.select_for_update(&read, RowLock::NoKeyUpdate).await
+                if crate::zz("step-children-unlocked") {
+                    self.tx.select(&read).await
+                } else {
+                    self.tx.select_for_update(&read, RowLock::NoKeyUpdate).await
+                }
             };
             found.extend(self.found_back(hop, rows)?);
         }

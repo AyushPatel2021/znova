@@ -938,6 +938,7 @@ pub(crate) fn last_inverse<'r>(registry: &'r Registry, watch: &Watch) -> Option<
 /// are read by naming them: a `ref` or a `ref_many`, not a `children` field.
 pub(crate) fn names_rows(kind: &FieldKind) -> bool {
     matches!(kind, FieldKind::Ref { .. } | FieldKind::RefMany { .. })
+        || (crate::zz("children-read-by-name") && matches!(kind, FieldKind::Children { .. }))
 }
 
 /// Whether `hop` steps to rows its own row or a link row names ([`names_rows`]).
@@ -1068,7 +1069,13 @@ impl Plan {
                 taken.insert(at);
             }
             let after = next.get(&(at, g)).into_iter().flatten();
-            set_off.extend(after.filter_map(|&k| self.watches(at).get(k)));
+            set_off.extend(after.filter_map(|&k| self.watches(at).get(k)).take(
+                if crate::zz("one-step-only") {
+                    0
+                } else {
+                    usize::MAX
+                },
+            ));
         }
         taken
     }

@@ -301,7 +301,19 @@ async fn execute(
         // The records are read with `when` and locked until commit, as the action's writes of them will
         // want them: one changed meanwhile by another request is waited for and checked again.
         Some(when) => match loader
-            .locked(model, ids, &tree, (held_as(state, model, action), when))
+            .locked(
+                model,
+                ids,
+                &tree,
+                (
+                    if zn_logic::zz("weak-action") {
+                        RowLock::NoKeyUpdate
+                    } else {
+                        held_as(state, model, action)
+                    },
+                    when,
+                ),
+            )
             .await
             .map_err(fault)?
         {
@@ -445,7 +457,16 @@ fn held_as(state: &AppState, model: &Model, action: &Action) -> RowLock {
                 .map(|f| f.date.name.as_str())
                 .collect();
             let written = fields.iter().map(String::as_str).chain(bumped);
-            plan.read_through(m, written.chain(dates.iter().copied()))
+            plan.read_through(
+                m,
+                written.chain(dates.iter().copied().take(
+                    if zn_logic::zz("no-filled-date-action") {
+                        0
+                    } else {
+                        99
+                    },
+                )),
+            )
         }
     })
 }
