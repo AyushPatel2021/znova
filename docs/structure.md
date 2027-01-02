@@ -2513,14 +2513,17 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   arrive there through the environment and reach cargo as arguments, never through a shell. The run is green when a
   check failed (a red run emails the owner) and red only on a real error, so `verdict.json` (sha, what was asked, each
   crate's checks) is the one answer: the tool exits 0 only when it is complete, for the pushed commit and the same
-  arguments, and every check passed; 1 when one failed; 2 when there is no usable verdict. It and the full logs are the
+  arguments, and every check passed; 1 when one failed; 2 when there is no usable verdict, which a check cut or left
+  out because the run's time was up is too, beside a failed one as well (both are printed). It and the full logs are the
   artifact `branch-check` (7 days), downloaded to `target/branch-check/<run id>/`. All checks of a run share 35
   minutes, under the step's 40 and the job's 65. `contents: read`, no secrets, caches restored and never saved.
   `tools/check_repo.py` (`check_branch_check`, self-tested) fails when its steps up to `cargo fetch`, its runner or its
   build settings differ from the `rust` job's (the `cargo fmt` step and time limits aside), when it gains another
-  trigger, a job name of `ci.yml` (a required check is matched by name alone) or a saved cache, and when the `repo` job
+  trigger, a second job, any job name but the one line `name: branch check (not a gate)` (a required check is matched by
+  name alone, and `ci.yml` may not use this one) or a saved cache, and when the `repo` job
   no longer refuses a pull request from a `try/` branch. Like the bench measurement it checks the branch itself, not
-  its merge with `main`, and the branch must hold the workflow file.
+  its merge with `main`, and the branch must hold the workflow file. The `try/` branches are left behind on purpose
+  (`--run` reads a run again) and go with the weekly housekeeping (routine RO3).
 - Tenants already up to date (CI, `cargo test -p zn-install`): every `.rs` file of `crates/zn-install/src`
   (test modules aside) is either in `zn_install::sync::SOURCES`, whose text is in the run's key so a change
   to it moves every tenant once, or in `sync/tests.rs` `OUTSIDE` with the reason it writes nothing a tenant
