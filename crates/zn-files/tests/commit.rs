@@ -6,7 +6,7 @@
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use zn_files::{Files, FilesError, Meta, Settings, Spooled, StoreKind};
 use zn_sql::admin::Admin;
@@ -54,11 +54,28 @@ fn files(name: &str) -> Result<(Temp, Files)> {
 
 async fn spool(files: &Files, tenant: TenantId, bytes: &[u8]) -> Result<Spooled> {
     let now = Instant::now();
-    let mut up = files.begin(files.admit(tenant)?, 1 << 20, now)?;
+    let mut up = files.begin(files.admit(tenant, 5)?, 1 << 20, now).await?;
     for chunk in bytes.chunks(7) {
         up.push(chunk, now).await?;
     }
     Ok(up.finish().await?)
+}
+
+/// A hang guard for [`spool_empties`], never a bound on its time.
+const HANG: Duration = Duration::from_secs(60);
+
+/// Waits until no spool file is left: an upload's goes as a blocking step of its own, a little after
+/// the upload's end.
+async fn spool_empties(files: &Files) -> Result {
+    let emptied = tokio::time::timeout(HANG, async {
+        while std::fs::read_dir(files.spool_dir())?.next().is_some() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        std::io::Result::Ok(())
+    })
+    .await;
+    emptied.map_err(|_| "a spool file outlived its upload")??;
+    Ok(())
 }
 
 const META: Meta<'static> = Meta {
@@ -185,9 +202,8 @@ fn a_new_blob_costs_two_round_trips_and_a_known_one_one() -> Result {
             0,
             "another tenant sees none of it"
         );
-        drop(again);
-        let left = std::fs::read_dir(files.spool_dir())?.count();
-        assert_eq!(left, 0, "no spool file outlives its upload");
+        again.remove().await;
+        spool_empties(&files).await?;
         files.close();
         Ok(())
     })?
