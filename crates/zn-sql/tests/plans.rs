@@ -1447,3 +1447,98 @@ async fn a_list_index_reads_a_skewed_equality_filter_without_walking_the_order()
     }
     Ok(())
 }
+
+// ── A negated `EXISTS` of a read is an anti join (docs/decisions.md section 4 "Filters", #989) ──
+
+/// 50,000 rows pointing at 20,000 targets, a tenth of the rows at none; every eleventh of both is
+/// tenant 2's, and every odd target has state 1. A row of tenant 1 pointing at a target id of tenant 2
+/// points at nothing it can see, so the tables have no foreign key.
+const NEGATED_ROWS: &str = r"
+CREATE TABLE ng_target (
+  tenant_id bigint NOT NULL,
+  id bigint NOT NULL,
+  state int4 NOT NULL,
+  PRIMARY KEY (tenant_id, id)
+);
+CREATE TABLE ng_row (
+  tenant_id bigint NOT NULL,
+  id bigint NOT NULL,
+  target bigint,
+  PRIMARY KEY (tenant_id, id)
+);
+ALTER TABLE ng_target ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ng_target FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON ng_target USING ({policy}) WITH CHECK ({policy});
+ALTER TABLE ng_row ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ng_row FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON ng_row USING ({policy}) WITH CHECK ({policy});
+INSERT INTO ng_target SELECT 1 + (g % 11 = 0)::int, g, g % 2 FROM generate_series(1, 20000) g;
+INSERT INTO ng_row
+  SELECT 1 + (g % 11 = 0)::int, g, CASE WHEN g % 10 = 0 THEN NULL ELSE 1 + g % 20000 END
+  FROM generate_series(1, 50000) g;
+ANALYZE ng_target;
+ANALYZE ng_row;
+";
+
+/// A page whose filter is `Not` around an `Exists` probes the target of each row it reads by the
+/// target's key and reads no other target. As `(EXISTS (...)) IS NOT TRUE` it was a hashed subplan over
+/// every matching target (9,091 here) before the first row. Without a limit it is an anti join too, and
+/// both answer the rows whose target is empty, unseen or in another state.
+#[tokio::test]
+async fn a_negated_exists_is_an_anti_join_that_reads_no_target_it_does_not_need() -> Result {
+    let schema = NEGATED_ROWS.replace("{policy}", zn_sql::TENANT_POLICY_EXPR);
+    let t = TestDb::new("sql", &format!("{}{schema}", setup())).await?;
+    let (c, conn) = tokio_postgres::connect(t.app_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let rows = |limit: Option<u32>| Select {
+        tenant: TenantId(1),
+        from: table("ng_row", "r"),
+        columns: vec![col("r", "id")],
+        filter: Cond::Not(Box::new(Cond::Exists(Box::new(Exists {
+            from: table("ng_target", "s"),
+            join: vec![(col("s", "id"), col("r", "target"))],
+            filter: Cond::Cmp {
+                col: col("s", "state"),
+                op: CmpOp::Eq,
+                value: Value::Int(1),
+            },
+        })))),
+        order: vec![OrderBy {
+            col: col("r", "id"),
+            dir: Dir::Asc,
+            nulls_first: false,
+        }],
+        limit,
+        offset: None,
+    };
+    let want: Vec<i64> = (1..=50_000_i64)
+        .filter(|g| g % 11 != 0)
+        .filter(|g| {
+            let target = 1 + g % 20_000;
+            g % 10 == 0 || target % 11 == 0 || target % 2 == 0
+        })
+        .collect();
+    assert_eq!(want.len(), 29_091);
+    for (limit, take) in [(Some(50), 50), (None, want.len())] {
+        let st = scoped_select(&rows(limit))?;
+        let got: Vec<i64> = query(&c, &st.sql, &texts(&st))
+            .await?
+            .iter()
+            .map(|r| r.try_get(0))
+            .collect::<std::result::Result<_, _>>()?;
+        assert_eq!(got, want[..take], "limit {limit:?}");
+        let plan = px_plan(&c, &rows(limit)).await?;
+        assert!(plan.contains("Anti Join"), "limit {limit:?}:\n{plan}");
+        assert!(!plan.contains("SubPlan"), "limit {limit:?}:\n{plan}");
+        if limit.is_some() {
+            assert!(
+                plan.contains("using ng_target_pkey on ng_target"),
+                "the page probes the key:\n{plan}"
+            );
+            assert!(!plan.contains("Seq Scan"), "{plan}");
+        }
+    }
+    Ok(())
+}
