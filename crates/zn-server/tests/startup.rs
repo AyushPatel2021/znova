@@ -490,7 +490,7 @@ fn an_older_binary_serves_beside_a_newer_releases_definer() -> Result {
         let ids = zn_server::migrate::ids(&lists);
         let control = Control::connect(&common::control_url(&s.db)?).await?;
         let known = control.schema_version(&ids).await?;
-        assert!(!known.newer, "only migrations this binary knows");
+        assert!(known.newer.is_empty(), "only migrations this binary knows");
         let refused = check(false).await;
         assert!(
             refused_for(
@@ -503,7 +503,8 @@ fn an_older_binary_serves_beside_a_newer_releases_definer() -> Result {
         // A newer release migrated: the ledger holds an id this binary does not know.
         s.owner("INSERT INTO zn_migration (id) VALUES ('sql-9999-next')")
             .await?;
-        assert!(control.schema_version(&ids).await?.newer);
+        let version = control.schema_version(&ids).await?;
+        assert_eq!(version.newer, ["sql-9999-next"]);
         assert_eq!(check(true).await, None, "tolerated beside a newer release");
         // Tolerated only as the newer release would make it: another search path is refused.
         s.owner("ALTER FUNCTION zn_t_next(int8) SET search_path = public")
