@@ -43,6 +43,10 @@ pub struct Settings {
     pub uploads: u32,
     /// `ZN_FILES_UPLOADS_PER_TENANT` (8, 1 to 4,096, at most `ZN_FILES_UPLOADS`).
     pub uploads_per_tenant: u32,
+    /// `ZN_FILES_UPLOADS_PER_USER` (half of `ZN_FILES_UPLOADS_PER_TENANT` and at least 1, so 4; 1 to
+    /// `ZN_FILES_UPLOADS_PER_TENANT`): one user's share of their tenant's, so slow uploads of one
+    /// person leave slots to their colleagues.
+    pub uploads_per_user: u32,
     /// `ZN_FILES_SPOOL_BYTES` (4 GiB, 64 MiB to 16 TiB): spool bytes reserved at once.
     pub spool_bytes: u64,
     /// `ZN_FILES_SPOOL_TENANT_BYTES` (1 GiB, 64 MiB to `ZN_FILES_SPOOL_BYTES`): a tenant's share.
@@ -66,8 +70,8 @@ pub struct Settings {
     /// to a record; collection takes a file no record references only after this and an hour more.
     pub unused_grace: Duration,
     /// `ZN_FILES_STORE_STEPS` (64, 1 to 4,096): blocking file steps at once in this process (store
-    /// calls, chunk reads, spool writes, sniffs), each holding its permit until its thread is done
-    /// (`crate::steps`); with `ZN_FILES_UPLOADS` at most half the server's `ZN_BLOCKING_THREADS`.
+    /// calls, chunk reads, a spool file made, written, sniffed or removed), each holding its permit
+    /// until its thread is done (`crate::steps`); at most half the server's `ZN_BLOCKING_THREADS`.
     pub store_steps: u32,
     /// `ZN_FILES_STORE_STEPS_PER_TENANT` (16, 1 to `ZN_FILES_STORE_STEPS`): one tenant's share.
     pub store_steps_per_tenant: u32,
@@ -83,6 +87,7 @@ impl Default for Settings {
             upload_min_rate: 64 * KIB,
             uploads: 32,
             uploads_per_tenant: 8,
+            uploads_per_user: user_share(8),
             spool_bytes: 4 * GIB,
             spool_tenant_bytes: GIB,
             tenant_uploads_per_minute: 600,
@@ -167,13 +172,7 @@ impl Settings {
         } else {
             PathBuf::new()
         };
-        let uploads = count(&get, "ZN_FILES_UPLOADS", d.uploads, 4096)?;
-        let uploads_per_tenant = count(
-            &get,
-            "ZN_FILES_UPLOADS_PER_TENANT",
-            d.uploads_per_tenant.min(uploads),
-            uploads,
-        )?;
+        let (uploads, uploads_per_tenant, uploads_per_user) = uploads(&get, &d)?;
         let (store_steps, store_steps_per_tenant) = steps(&get, &d)?;
         let spool_bytes = number(
             &get,
@@ -202,6 +201,7 @@ impl Settings {
             )?,
             uploads,
             uploads_per_tenant,
+            uploads_per_user,
             spool_bytes,
             spool_tenant_bytes: number(
                 &get,
@@ -264,10 +264,21 @@ impl Settings {
     /// The start checks between settings (docs/decisions.md 7.8 "Start checks").
     ///
     /// # Errors
-    /// `ZN-F245` when the largest file cannot arrive within the upload timeout at the minimum rate,
-    /// does not fit its tenant's spool share in whole permits, or when the tenant's bytes per minute
-    /// are below what one upload at the minimum rate brings in a minute.
+    /// `ZN-F245` when a user's upload slots are more than their tenant's, when the largest file cannot
+    /// arrive within the upload timeout at the minimum rate, does not fit its tenant's spool share in
+    /// whole permits, or when the tenant's bytes per minute are below what one upload at the minimum
+    /// rate brings in a minute.
     pub fn consistent(&self) -> Result<(), FilesError> {
+        if self.uploads_per_user > self.uploads_per_tenant {
+            return Err(setting(
+                "ZN_FILES_UPLOADS_PER_USER",
+                format!(
+                    "is above ZN_FILES_UPLOADS_PER_TENANT ({}): a user's upload slots are a share of \
+                     their tenant's",
+                    self.uploads_per_tenant
+                ),
+            ));
+        }
         // Whole seconds the largest file needs at the minimum rate, rounded up.
         let needs = self.max_bytes.div_ceil(self.upload_min_rate);
         if u128::from(needs) * 1000 > self.upload_timeout.as_millis() {
@@ -342,6 +353,33 @@ fn steps(get: &impl Fn(&str) -> Option<String>, d: &Settings) -> Result<(u32, u3
     Ok((total, per_tenant))
 }
 
+/// A user's share of `per_tenant` upload slots when none is set: half of them, at least one.
+fn user_share(per_tenant: u32) -> u32 {
+    (per_tenant / 2).max(1)
+}
+
+/// `ZN_FILES_UPLOADS`, `ZN_FILES_UPLOADS_PER_TENANT` and `ZN_FILES_UPLOADS_PER_USER`, each at most the
+/// one before it, its default lowered with it.
+fn uploads(
+    get: &impl Fn(&str) -> Option<String>,
+    d: &Settings,
+) -> Result<(u32, u32, u32), FilesError> {
+    let total = count(get, "ZN_FILES_UPLOADS", d.uploads, 4096)?;
+    let per_tenant = count(
+        get,
+        "ZN_FILES_UPLOADS_PER_TENANT",
+        d.uploads_per_tenant.min(total),
+        total,
+    )?;
+    let per_user = count(
+        get,
+        "ZN_FILES_UPLOADS_PER_USER",
+        user_share(per_tenant),
+        per_tenant,
+    )?;
+    Ok((total, per_tenant, per_user))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -377,7 +415,10 @@ mod tests {
         assert_eq!(s.max_bytes, 268_435_456);
         assert_eq!(s.upload_timeout, Duration::from_mins(90));
         assert_eq!(s.upload_min_rate, 65_536);
-        assert_eq!((s.uploads, s.uploads_per_tenant), (32, 8));
+        assert_eq!(
+            (s.uploads, s.uploads_per_tenant, s.uploads_per_user),
+            (32, 8, 4)
+        );
         assert_eq!(s.spool_bytes, 4 << 30);
         assert_eq!(s.spool_tenant_bytes, 1 << 30);
         assert_eq!(s.tenant_uploads_per_minute, 600);
@@ -425,9 +466,10 @@ mod tests {
             ("ZN_FILES_UPLOAD_MIN_RATE", "1024"),
             ("ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE", "1099511627776"),
         ];
-        let cases: [(&str, u64, u64); 16] = [
+        let cases: [(&str, u64, u64); 17] = [
             ("ZN_FILES_UPLOADS", 1, 4096),
             ("ZN_FILES_UPLOADS_PER_TENANT", 1, 32),
+            ("ZN_FILES_UPLOADS_PER_USER", 1, 8),
             ("ZN_FILES_SPOOL_BYTES", 64 << 20, 16 << 40),
             ("ZN_FILES_SPOOL_TENANT_BYTES", 64 << 20, 4 << 30),
             ("ZN_FILES_TENANT_UPLOADS_PER_MINUTE", 1, 1_000_000),
@@ -514,6 +556,43 @@ mod tests {
         ])
         .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(small.spool_tenant_bytes, 134_217_728);
+    }
+
+    #[test]
+    fn a_users_share_follows_their_tenants_and_never_passes_it() {
+        // Unset: half the tenant's slots, rounded down, and never none.
+        for (tenant, user) in [("1", 1), ("2", 1), ("3", 1), ("8", 4), ("32", 16)] {
+            let s =
+                with(&[("ZN_FILES_UPLOADS_PER_TENANT", tenant)]).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(s.uploads_per_user, user, "of {tenant}");
+        }
+        // A smaller whole lowers the tenant's default, and the user's with it.
+        let few = with(&[("ZN_FILES_UPLOADS", "4")]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((few.uploads_per_tenant, few.uploads_per_user), (4, 2));
+        // All of the tenant's is allowed, one more is not.
+        let tenant = ("ZN_FILES_UPLOADS_PER_TENANT", "2");
+        let all =
+            with(&[tenant, ("ZN_FILES_UPLOADS_PER_USER", "2")]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(all.uploads_per_user, 2);
+        assert!(
+            refused(&[tenant, ("ZN_FILES_UPLOADS_PER_USER", "3")])
+                .starts_with("ZN_FILES_UPLOADS_PER_USER: expected a whole number from 1 to 2")
+        );
+        // Settings built by hand are held to it too.
+        let above = Settings {
+            uploads_per_user: 9,
+            ..Settings::default()
+        };
+        match above.consistent() {
+            Err(FilesError::Setting { var, reason }) => {
+                assert_eq!(var, "ZN_FILES_UPLOADS_PER_USER");
+                assert!(
+                    reason.contains("ZN_FILES_UPLOADS_PER_TENANT (8)"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected ZN-F245, got {other:?}"),
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use serde_json::Value as Json;
 use zn_engine::manifest::{Constraint, FieldKind};
 use zn_engine::physical::{ObjectKind, object_name};
-use zn_engine::registry::{DateFill, Field, Model, Storage};
+use zn_engine::registry::{DateFill, Field, Model, ModelRef, Param, Registry, Storage};
 use zn_sql::query::Value;
 use zn_sql::{DbError, Ident};
 
@@ -249,7 +249,8 @@ pub fn read_at<'a>(
     Ok(out)
 }
 
-/// A failed write as an answer: constraint violations point at the values that caused them.
+/// A failed write as an answer, but for a broken unique rule, which [`broken_rule`] finds and
+/// answers first (`Writer::write_error`): a `23505` here is another index's.
 #[must_use]
 pub fn db_error(e: &DbError, model: &Model, deleting: bool) -> ApiError {
     // A money refusal names the field its index points at (docs/decisions.md 7.20 part 4).
@@ -263,19 +264,10 @@ pub fn db_error(e: &DbError, model: &Model, deleting: bool) -> ApiError {
             if !matches!(e, DbError::Query { .. }) {
                 return ApiError::db(e);
             }
-            match unique_rule(e, model) {
-                Some((fields, message)) => {
-                    let mut err = conflict(code::UNIQUE, message.to_owned());
-                    if let Some(first) = fields.first() {
-                        err = err.at(format!("/values/{}", escape(first)));
-                    }
-                    err
-                }
-                None => conflict(
-                    code::UNIQUE,
-                    "another record already has these values".into(),
-                ),
-            }
+            conflict(
+                code::UNIQUE,
+                "another record already has these values".into(),
+            )
         }
         Some("23001" | "23503") if deleting => referenced(),
         Some("23503") => ApiError::new(
@@ -447,36 +439,52 @@ fn links<'a>(
 
 /// One unique rule of the probe: its model's rows and how to name it.
 struct ProbedRule<'r> {
+    model: &'r Model,
     name: &'r str,
     fields: &'r [String],
     message: &'r str,
-    /// The probed rows: where each stands in the request and what the server filled.
+    /// The probed rows: where each stands in the request and which fields it gave.
     rows: Vec<&'r super::apply::Created>,
 }
 
 impl ProbedRule<'_> {
-    /// The pointer of row `i`'s first field in the rule that the request gave (not the inverse
-    /// the server fills), or its first field.
-    fn pointer(&self, i: usize) -> Option<String> {
+    /// The fields of the rule the request gave for row `i`, and the pointer to the first of them;
+    /// with none, the row itself where the request gave one (an action's rows are its logic's).
+    fn named(&self, i: usize, given: &Given) -> Option<(Vec<&str>, Option<String>)> {
         let row = self.rows.get(i)?;
-        let field = self
-            .fields
-            .iter()
-            .find(|f| row.filled.as_deref() != Some(f.as_str()))
-            .or_else(|| self.fields.first())?;
-        Some(format!("{}/{}", row.at, escape(field)))
+        let action = matches!(given, Given::Args(_));
+        let at = |field: &str| {
+            if action {
+                given.at(self.model, field)
+            } else {
+                let sent = row.given.iter().any(|f| f == field);
+                sent.then(|| format!("{}/{}", row.at, escape(field)))
+            }
+        };
+        let mut fields = Vec::new();
+        let mut pointer = None;
+        for field in self.fields {
+            if let Some(found) = at(field) {
+                fields.push(field.as_str());
+                pointer.get_or_insert(found);
+            }
+        }
+        let pointer = pointer.or_else(|| (!action).then(|| row.at.clone()));
+        Some((fields, pointer))
     }
 }
 
 /// `e` (a failed create's `409 ZN-H416`, already rolled back) with `conflicts`: every created row
 /// that collides on a unique rule, with an existing record or an earlier row of the same write.
-/// One statement on a point reader; never the other record's id or any value. When no row can be
-/// blamed (the colliding record went away meanwhile) the list is empty and the fix says to try
-/// again. Any other error, or no created row, is passed on unchanged.
+/// One statement on a point reader; never the other record's id or any value, and no field but
+/// those the request gave (`given`). When no row can be blamed (the colliding record went away
+/// meanwhile) the list is empty and the fix says to try again. Any other error, or no created row
+/// (a rule broken in the settle: the rows here lack the values it wrote), is passed on unchanged.
 pub async fn conflicts(
     state: &crate::state::AppState,
     tenant: zn_sql::query::TenantId,
     created: Vec<super::apply::Created>,
+    given: &Given,
     mut e: ApiError,
 ) -> ApiError {
     if e.code != code::UNIQUE || created.is_empty() {
@@ -526,6 +534,7 @@ pub async fn conflicts(
                     .collect(),
             });
             probed.push(ProbedRule {
+                model,
                 name,
                 fields,
                 message,
@@ -549,7 +558,7 @@ pub async fn conflicts(
         let Some(rule) = probed.get(c.rule) else {
             continue;
         };
-        let Some(pointer) = rule.pointer(c.row) else {
+        let Some((fields, pointer)) = rule.named(c.row, given) else {
             continue;
         };
         let with = match c.with {
@@ -561,14 +570,13 @@ pub async fn conflicts(
         };
         if list.is_empty() {
             e.message = rule.message.to_owned();
-            e.pointer = Some(pointer.clone());
+            e.pointer.clone_from(&pointer);
         }
-        list.push(serde_json::json!({
-            "pointer": pointer,
-            "rule": rule.name,
-            "fields": rule.fields,
-            "with": with,
-        }));
+        let mut row = serde_json::json!({ "rule": rule.name, "fields": fields, "with": with });
+        if let Some(pointer) = pointer {
+            row["pointer"] = Json::from(pointer);
+        }
+        list.push(row);
     }
     if list.is_empty() {
         e = e.fix("try again: the record holding these values may have changed meanwhile");
@@ -577,11 +585,23 @@ pub async fn conflicts(
     e
 }
 
-/// The unique rule of `model` whose index refused a write (`23505`): its fields and message;
-/// `None` for another error or another index (a primary key, a link table's), which the per-row
-/// conflict probe leaves alone.
+// ── Which rule a write broke, and what its answer names | #1089 ──
+
+/// A rule of a model the database refused a write for.
+#[derive(Debug)]
+pub(crate) struct BrokenRule<'m> {
+    /// The model the rule stands on: in a settle, or under a delete that empties references, often
+    /// another one than the written.
+    pub model: &'m Model,
+    pub fields: &'m [String],
+    pub message: &'m str,
+}
+
+/// The unique rule whose index refused a statement (`23505`), of any installed model; `None` for
+/// another error or another index (a primary key, a link table's). Every path of a write asks
+/// here: the op's own statement, the settle.
 #[must_use]
-pub fn unique_rule<'m>(e: &DbError, model: &'m Model) -> Option<(&'m [String], &'m str)> {
+pub(crate) fn broken_rule<'m>(e: &DbError, registry: &'m Registry) -> Option<BrokenRule<'m>> {
     let DbError::Query {
         sqlstate: Some(sqlstate),
         constraint: Some(constraint),
@@ -593,17 +613,102 @@ pub fn unique_rule<'m>(e: &DbError, model: &'m Model) -> Option<(&'m [String], &
     if sqlstate != "23505" {
         return None;
     }
-    model.constraints.iter().find_map(|c| match c {
-        Constraint::Unique {
-            name,
-            fields,
-            message,
-        } => {
-            let physical = object_name(&model.table, name, ObjectKind::Unique).ok()?;
-            (constraint == physical.as_str()).then_some((fields.as_slice(), message.as_str()))
+    let rule = |model: &'m Model| {
+        model.constraints.iter().find_map(|c| match c {
+            Constraint::Unique {
+                name,
+                fields,
+                message,
+            } => {
+                let physical = object_name(&model.table, name, ObjectKind::Unique).ok()?;
+                (constraint == physical.as_str()).then_some(BrokenRule {
+                    model,
+                    fields,
+                    message,
+                })
+            }
+            Constraint::Check { .. } | Constraint::Logic { .. } | Constraint::Caller { .. } => None,
+        })
+    };
+    registry.models().iter().find_map(rule)
+}
+
+impl BrokenRule<'_> {
+    /// `409 ZN-H416` with the rule's own message, pointing at its first field the request gave.
+    #[must_use]
+    pub(crate) fn answer(&self, given: &Given) -> ApiError {
+        let answer = ApiError::new(StatusCode::CONFLICT, code::UNIQUE, self.message);
+        match self.fields.iter().find_map(|f| given.at(self.model, f)) {
+            Some(at) => answer.at(at),
+            None => answer,
         }
-        Constraint::Check { .. } | Constraint::Logic { .. } | Constraint::Caller { .. } => None,
-    })
+    }
+}
+
+/// The answer to a settle the database refused with `e`, when a value it wrote broke a rule.
+/// `None` for another error, and for a schedule's page: its job tries the database's answer again.
+#[must_use]
+pub(crate) fn settle_refused(e: &DbError, registry: &Registry, given: &Given) -> Option<ApiError> {
+    if matches!(given, Given::Page) {
+        return None;
+    }
+    broken_rule(e, registry).map(|rule| rule.answer(given))
+}
+
+/// What the request gave, so the answer to a broken rule names only fields the request gave.
+#[derive(Debug, Default)]
+pub(crate) enum Given {
+    /// No value (a delete).
+    #[default]
+    Nothing,
+    /// No request: a schedule's page.
+    Page,
+    /// The fields of one record of `model`, at `/values`.
+    Values {
+        model: ModelRef,
+        fields: Vec<String>,
+    },
+    /// The parameters of an action it gave an argument for, at `/args`.
+    Args(Vec<Param>),
+}
+
+impl Given {
+    /// The fields `changes` write on a record of `model`.
+    pub(crate) fn values(model: &Model, changes: &Changes<'_>) -> Self {
+        Self::Values {
+            model: model.handle(),
+            fields: changes.fields.iter().map(|f| f.name.clone()).collect(),
+        }
+    }
+
+    /// The parameters among `params` that the body's `args` name.
+    pub(crate) fn args(params: &[Param], args: Option<&Json>) -> Self {
+        let sent = |p: &&Param| args.is_some_and(|a| a.get(&p.name).is_some());
+        Self::Args(params.iter().filter(sent).cloned().collect())
+    }
+
+    /// Where the request gave `field` of `model`. An action's own parameter stands for a field of
+    /// its name, kind and target: what its logic wrote is the logic's, not the request's.
+    fn at(&self, model: &Model, field: &str) -> Option<String> {
+        match self {
+            Self::Nothing | Self::Page => None,
+            Self::Values { model: m, fields } => (*m == model.handle()
+                && fields.iter().any(|f| f == field))
+            .then(|| format!("/values/{}", escape(field))),
+            Self::Args(params) => {
+                let field = model.field(field)?;
+                let kind = std::mem::discriminant(&field.kind);
+                params
+                    .iter()
+                    .any(|p| {
+                        p.name == field.name
+                            && std::mem::discriminant(&p.kind) == kind
+                            && p.target == field.target
+                    })
+                    .then(|| format!("/args/{}", escape(&field.name)))
+            }
+        }
+    }
 }
 
 /// `409 ZN-H417`: something else holds the record a delete names, a reference that restricts it or a
