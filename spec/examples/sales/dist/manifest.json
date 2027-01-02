@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "sales",
-    "version": "0.2.8",
+    "version": "0.2.9",
     "framework": "^0.1",
     "label": "Sales",
     "summary": "Quotations and sales orders",
@@ -804,7 +804,7 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "9ac8d5b15b203647f35a49ce5965534131fa98d93938e276786da72876dd0801",
+    "sha256": "a2947c2d718729f62f5633a8f25fc7a014f8e77408776d3cf5499895b717b7f2",
     "exports": [
       "expireQuotations",
       "sales$order$action$cancel",
@@ -836,19 +836,19 @@
       },
       {
         "path": "models/contacts_contact.ts",
-        "line": 2744
+        "line": 2750
       },
       {
         "path": "models/order.ts",
-        "line": 2759
+        "line": 2765
       },
       {
         "path": "models/order_line.ts",
-        "line": 2929
+        "line": 2935
       },
       {
         "path": "@znova/sdk/glue",
-        "line": 2958
+        "line": 2964
       }
     ]
   }

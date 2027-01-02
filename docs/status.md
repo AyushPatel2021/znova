@@ -57,7 +57,8 @@ leaks data. Within a milestone the order is dependencies first, then P1 by risk,
 
 The owner's standing order (2026-12-14: "whatever is best for speed and good in design"): each issue is its own
 pull request in the standard flow, with its docs in the same commit. One compiling Rust builder at a time with a
-TypeScript builder beside it (on the VM up to two Rust builders, owner 2026-12-22). Speed issues are measured
+TypeScript builder beside it (on the VM up to two Rust builders, owner 2026-12-22); a branch that waits for a place is
+compiled and tested on a hosted runner with `tools/branch_check.py` (#1090). Speed issues are measured
 before and after (statement counts, bench gate numbers, memory); a cache or a rewrite is never built on a guess.
 Migrations and module version bumps do not wait for the owner (owner, 2026-12-15; CLAUDE.md "Autopilot mode").
 
@@ -186,7 +187,11 @@ decimals its currency argument's row holds, read with every `ref` argument of th
 re-fits computed amounts after the recomputes, and the stored-values step locks only the rows it re-cuts (#937,
 #939). Next: MO2c.
 The SQL formula path (formulas in the write statement, `Recompute`, `Adjust` and their mix checks) is built but not
-wired: the bundle computes formulas and sums in the settle (#938).
+wired: the bundle computes formulas and sums in the settle (#938). A built module refuses a formula total over
+two currencies (`ZN-H871`), since base 0.6.7 and the sales example 0.2.9: the build derives the currencies each sum
+compares into `depends` and the money context (`currencyReads` in `glue.ts`, `mix_paths` in `check/money.rs`). An
+install keeps an older mixed total as stored, counted and logged, and holds the tenant only when the total is new
+(#996).
 
 Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's
@@ -259,6 +264,9 @@ row-level security a `numeric` comparison is never an index condition, so such a
 `numeric` as open. The upgrade fixture has a decimal amount in an order and a rule, and the upgrade gate compares numbers
 exactly. Next: PR 2 (the key function, its trigger and the start's check), after #986, then PR 3 (the key columns and
 their fill) and PR 4 (the reads).
+Stops (#1004; decisions 5 and 8 "Shutdown grace"): SIGTERM and Ctrl-C are listened for from the first line of a start,
+so one in any step of it ends the process with status 0, and `ZN_SHUTDOWN_GRACE_MS` bounds the requests and the
+blocking work of a stop (the job worker has its own bound), `zn serve` as well (`crates/zn-server/src/stop.rs`, `tests/stop.rs` over the binary).
 The server's outbound client (EG1, #943; decisions 7.2 "Shared bounds"): the start builds one `zn_egress::Egress`
 from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; out of range `ZN-H430` with `ZN-G819`,
 root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).
@@ -273,9 +281,9 @@ Deletes judged on settled values and one settle order (#984, #992; decisions 2.3
 its rule reads before it is judged, an unreadable record answers like a missing one there too, and every settle runs the
 compute groups by the plan's rank, so each reads final values and is written once
 (`crates/zn-server/tests/settle_order.rs`).
-Stops (#1004; decisions 5 and 8 "Shutdown grace"): SIGTERM and Ctrl-C are listened for from the first line of a start,
-so one in any step of it ends the process with status 0, and `ZN_SHUTDOWN_GRACE_MS` bounds the requests and the
-blocking work of a stop (the job worker has its own bound), `zn serve` as well (`crates/zn-server/src/stop.rs`, `tests/stop.rs` over the binary).
+What reads the date a numbering fills runs in the same write (#1010; decisions 7.17 "As built"): an update that fills it
+names it as written on those records only, and a create gives it to its own computes before the insert. Next on
+sequences: #1011.
 
 ## Tooling, private research, release checklist
 

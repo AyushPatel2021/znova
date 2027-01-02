@@ -22,7 +22,8 @@ use zn_engine::compile::ROOT_ALIAS;
 use zn_engine::manifest::{Constraint, FieldKind};
 use zn_engine::money::Write;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
-use zn_engine::registry::{Field, Model, ModelRef, Storage};
+use zn_engine::registry::{DateFill, Field, Model, ModelRef, Storage};
+use zn_logic::mixed::{Had, Kept, KeptTotals};
 use zn_logic::{Broken, Change, Create, Effects, Halving, LogicFault, NewRow, prepare, values};
 use zn_sql::query::{
     CmpOp, Col, Cond, DeleteLinks, Insert, Select, TableRef, TenantId, Update, Value,
@@ -33,7 +34,7 @@ use zn_sql::{DbError, Ident, Tx};
 use super::store::{self, New, Row};
 use super::value::{self, KeyRef, Shipped};
 use super::{File, Kind, Loaded, Record};
-use crate::error::InstallError;
+use crate::error::{InstallError, RefusedBy};
 use crate::record::now;
 use crate::retrying::retrying;
 use crate::tenant::Context;
@@ -58,6 +59,10 @@ struct Entry {
 /// record a delete job is deleting rolls the module back with [`InstallError::Frozen`], so the
 /// walk passes the tenant over (docs/decisions.md 2.2 "Deletes too big for one request").
 ///
+/// A total the tenant `had` whose rows mix currencies keeps its stored value and is returned beside
+/// the report ([`Effects::keep_mixed`]), once however many modules' data reach it; a new one is
+/// left to its recompute pass, and of a record the data itself creates it is `ZN-M160`.
+///
 /// # Errors
 /// `ZN-M089` broken logic constraints or a batch over the logic input limit, `ZN-M090` records the
 /// database refuses, `ZN-M096` ([`InstallError::Frozen`]), `ZN-M080`, `ZN-M081`.
@@ -65,22 +70,29 @@ pub(crate) async fn run(
     c: &Context<'_>,
     tenant: TenantId,
     frozen_refs: bool,
-) -> Result<Loaded, InstallError> {
+    had: &Had,
+) -> Result<(Loaded, KeptTotals), InstallError> {
     let kinds: &[Kind] = if c.demo {
         &[Kind::Data, Kind::Demo]
     } else {
         &[Kind::Data]
     };
     let mut total = Loaded::default();
+    let mut mixed = Kept::default();
     for module in c.registry.modules() {
         let files: Vec<&File> = c.files.iter().filter(|f| f.module == module.name).collect();
         let step = format!("loading the shipped data of {}", module.name);
         // One transaction per module, tried again from scratch (a new `Load`) after a lost deadlock.
-        let attempt =
-            async || load_module(c, tenant, &module.name, &files, kinds, &step, frozen_refs).await;
-        total.add(retrying(c.retry, &step, attempt).await?);
+        let attempt = async || {
+            let from = (frozen_refs, had, &mixed);
+            load_module(c, tenant, &module.name, &files, kinds, &step, from).await
+        };
+        let (loaded, kept) = retrying(c.retry, &step, attempt).await?;
+        total.add(loaded);
+        // What it was given and what it met: a later module's data may have settled an earlier one.
+        mixed = kept;
     }
-    Ok(total)
+    Ok((total, mixed.totals()))
 }
 
 /// The params logic receives for a framework write: no user, no company, UTC.
@@ -215,6 +227,9 @@ struct Load<'a> {
     /// Whether references the records' own logic sets are checked against delete jobs
     /// ([`run`]'s `frozen_refs`).
     frozen_refs: bool,
+    /// The tenant's today, once a create of the load read it for a series date
+    /// ([`zn_logic::prepare`], docs/decisions.md 7.17 part 2).
+    today: Option<Value>,
 }
 
 impl<'a> Load<'a> {
@@ -223,7 +238,7 @@ impl<'a> Load<'a> {
         tx: &'a Tx,
         module: &'a str,
         rows: Vec<Row>,
-        frozen_refs: bool,
+        (frozen_refs, had, kept): (bool, &'a Had, &Kept),
     ) -> Self {
         let params = params();
         // Settle pages as large as the install's recompute pages, halved past any limit
@@ -231,6 +246,7 @@ impl<'a> Load<'a> {
         let mut effects = Effects::new(tx, c.registry, c.plan, c.runtime, params.clone());
         effects.recompute_page(c.rows.get());
         effects.halving(Halving::Install);
+        effects.keep_mixed(had, kept.clone());
         if frozen_refs {
             effects.frozen_refs();
         }
@@ -267,6 +283,7 @@ impl<'a> Load<'a> {
             report: Loaded::default(),
             numbering: Numbering::default(),
             frozen_refs,
+            today: None,
         }
     }
 
@@ -515,7 +532,7 @@ impl<'a> Load<'a> {
         } else {
             Vec::new()
         };
-        prepare(&create, model, &mut rows)
+        prepare(&create, model, &mut rows, &mut self.today)
             .await
             .map_err(limited(self.module))?;
         if self.frozen_refs {
@@ -808,9 +825,11 @@ impl<'a> Load<'a> {
             .copied()
             .filter(|f| f.column().is_some())
             .collect();
-        // The numbers of the series this update would move, read in the same statement.
+        // The numbers of the series this update would move and what tells which series dates it
+        // fills, read in the same statement.
         let moved = series_moved(model, &columns)?;
-        let select = current_columns(&columns, &moved)?;
+        let reads = fill_reads(model, &columns);
+        let select = current_columns(&columns, &moved, &reads)?;
         let found = self
             .tx
             .select(&Select {
@@ -847,6 +866,10 @@ impl<'a> Load<'a> {
         let mut names: BTreeSet<String> = writes.iter().map(|(f, _)| f.name.clone()).collect();
         names.extend(links.iter().map(|(f, _, _)| f.name.clone()));
         names.extend(["version", "updated_at", "updated_by"].map(String::from));
+        let olds = current
+            .get(1 + columns.len() + moved.len()..)
+            .unwrap_or_default();
+        names.extend(filled(model, &writes, &reads, olds));
         let change = Change::Fields(names);
         self.effects
             .note(model.handle(), &[id], &change)
@@ -1012,8 +1035,8 @@ async fn load_module(
     files: &[&File],
     kinds: &[Kind],
     step: &str,
-    frozen_refs: bool,
-) -> Result<Loaded, InstallError> {
+    from: (bool, &Had, &Kept),
+) -> Result<(Loaded, Kept), InstallError> {
     let tx = c.db.begin(tenant).await.map_err(InstallError::db(step))?;
     let rows = store::read(&tx).await?;
     let live = rows
@@ -1021,20 +1044,21 @@ async fn load_module(
         .any(|r| r.module == module && !r.retired && kinds.contains(&r.kind));
     if files.is_empty() && !live {
         tx.rollback().await.map_err(InstallError::db(step))?;
-        return Ok(Loaded::default());
+        return Ok((Loaded::default(), from.2.clone()));
     }
-    let mut load = Load::new(c, &tx, module, rows, frozen_refs);
+    let mut load = Load::new(c, &tx, module, rows, from);
     for &file in files {
         load.file(file).await?;
     }
     load.retire(kinds).await?;
-    let broken = load.effects.settle().await.map_err(|fault| match fault {
+    let done = load.effects.settle().await;
+    let broken = done.map_err(|fault| match fault {
         LogicFault::Budget { .. }
         | LogicFault::Db {
             error: DbError::AnswerMemory { .. },
             ..
         } => limited(module)(fault),
-        other => settled(other),
+        other => settled(other, load.effects.stopped_at()),
     })?;
     if !broken.is_empty() {
         let lines = load.describe(&broken);
@@ -1047,6 +1071,7 @@ async fn load_module(
     }
     let mut report = load.report;
     report.halvings = load.effects.halvings();
+    let mixed = load.effects.kept_totals();
     let numbering = std::mem::take(&mut load.numbering);
     drop(load);
     // The draw goes last, after every lock the load took, and commits with it.
@@ -1056,7 +1081,7 @@ async fn load_module(
             .map_err(InstallError::db(step))?;
     }
     tx.commit().await.map_err(InstallError::db(step))?;
-    Ok(report)
+    Ok((report, mixed))
 }
 
 /// The error of a logic fault while loading `module`'s records: a batch over the logic input limit
@@ -1084,16 +1109,33 @@ fn limited(module: &str) -> impl FnOnce(LogicFault) -> InstallError + '_ {
 
 /// A failure of the data step's compute cascade: an integrity error (class `23`) writing the
 /// computed values of a model (the cascade's step is `writing <model>`) is `ZN-M160`, which holds
-/// the tenant; anything else as before.
-fn settled(fault: LogicFault) -> InstallError {
+/// the tenant, and so is a total whose rows mix currencies (`ZN-H871`) of a record the data
+/// creates, the one `mixed` names; anything else as before.
+fn settled(fault: LogicFault, mixed: Option<(&str, i64)>) -> InstallError {
     match fault {
         LogicFault::Db { step, error } if error.sqlstate().is_some_and(|s| s.starts_with("23")) => {
             InstallError::ComputeRefused(Box::new(crate::error::Refused {
                 model: step.strip_prefix("writing ").unwrap_or(&step).to_owned(),
                 rows: None,
-                error,
+                error: RefusedBy::Db(error),
             }))
         }
+        LogicFault::Logic {
+            module,
+            function,
+            error,
+        } => match mixed {
+            Some((model, id)) => InstallError::ComputeRefused(Box::new(crate::error::Refused {
+                model: model.to_owned(),
+                rows: Some((id, id)),
+                error: RefusedBy::Mixed(error),
+            })),
+            None => InstallError::Logic {
+                module,
+                function,
+                error,
+            },
+        },
         other => other.into(),
     }
 }
@@ -1212,12 +1254,18 @@ fn keep_series(
     dropped
 }
 
-/// What a shipped update reads of its record: `version`, the `columns` it may write, then the
-/// numbers of the `moved` series.
-fn current_columns(columns: &[&Field], moved: &[Numbered]) -> Result<Vec<Col>, InstallError> {
+/// What a shipped update reads of its record: `version`, the `columns` it may write, the numbers
+/// of the `moved` series, then the fields `reads` ([`fill_reads`]).
+fn current_columns(
+    columns: &[&Field],
+    moved: &[Numbered],
+    reads: &[&Field],
+) -> Result<Vec<Col>, InstallError> {
     let mut select = vec![col("version")?];
     let written = columns.iter().filter_map(|f| f.column());
-    for column in written.chain(moved.iter().map(|n| &n.column)) {
+    let numbers = moved.iter().map(|n| &n.column);
+    let reads = reads.iter().filter_map(|f| f.column());
+    for column in written.chain(numbers).chain(reads) {
         select.push(Col {
             alias: ident("r")?,
             column: column.clone(),
@@ -1372,4 +1420,38 @@ fn written_row(
         None,
     ]);
     Ok((cols, vals))
+}
+
+// ── the series dates a shipped update fills | docs/decisions.md 7.17 part 2, #1010 ──
+
+/// The fields an update that may write `columns` reads to tell which series dates it fills
+/// ([`DateFill::reads`]).
+fn fill_reads<'m>(model: &'m Model, columns: &[&Field]) -> Vec<&'m Field> {
+    let writes = |name: &str| columns.iter().any(|f| f.name == name);
+    let fills: Vec<DateFill<'_>> = model.date_fills_of(writes).collect();
+    DateFill::reads(&fills)
+}
+
+/// The names of the series dates an update writing `writes` fills with the tenant's today: those its
+/// values make due ([`Model::date_fills`]) on a record [`DateFill::fills`] takes, `olds` holding the
+/// record's value of each of `reads`, in order.
+fn filled(
+    model: &Model,
+    writes: &[(&Field, Option<Value>)],
+    reads: &[&Field],
+    olds: &[Option<Value>],
+) -> Vec<String> {
+    let key = |name: &str| match writes.iter().find(|(f, _)| f.name == name) {
+        Some((_, Some(Value::Text(key)))) => Some(key.as_str()),
+        _ => None,
+    };
+    let unset = |field: &Field| {
+        let mut read = reads.iter().zip(olds);
+        read.any(|(f, old)| f.name == field.name && old.is_none())
+    };
+    model
+        .date_fills(key)
+        .filter(|fill| fill.fills(unset))
+        .map(|fill| fill.date.name.clone())
+        .collect()
 }
