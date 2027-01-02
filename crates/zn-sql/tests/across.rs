@@ -104,6 +104,11 @@ async fn migrated() -> Result<(TestDb, Admin)> {
         ops: zn_sql::queue::parked_kind_index()?,
     })
     .await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0015-drop-parked-ix",
+        ops: zn_sql::queue::parked_index_drop()?,
+    })
+    .await?;
     for entry in across::parked_migrations(&app, &across)? {
         m.apply(&entry).await?;
     }
@@ -1885,7 +1890,8 @@ async fn parked_definer_one_descent_per_tenant_and_a_page_of_10000() -> Result {
         "{plan:?}"
     );
     assert!(
-        plan.iter().any(|line| line.contains("zn_job__parked__ix")),
+        plan.iter()
+            .any(|line| line.contains("zn_job__parked_kind__ix")),
         "{plan:?}"
     );
     // The first tenant's 100,000 jobs cost one descent: the whole walk stays in the low tens of

@@ -2183,6 +2183,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   case; a manifest's semver, a package name with its version, a count or factor (a number followed by `x`,
   `times`, `%` or `percent`), a date and a path pass; one `git grep`
   over the index, and a grep that cannot run fails the gate).
+- How `tools/check_repo.py` stays fast (#1100; every commit and push waits for it): `run` reads the index in one batch and
+  every check shares those texts, so blanking a file (`blank_rust`, `rust_literals`), its test modules
+  (`test_mod_ranges`, `test_mod_files`) and its aliases are worked out once. A pattern listed in `NEEDED_WORDS` is
+  searched through `finds` or `may_hold`, which skip a text without any of its words; the self-test proves from the
+  pattern itself that every match holds one, so a new alternative without its word fails. Line rules read only the
+  lines `lines_with` picks, and no check walks a text character by character. Nothing is kept between runs.
 - RO6 gates in `check_repo.py`, three lessons that became checks, all reading the index and failing closed
   (a manifest that does not parse, or a missing `Cargo.toml`, `Cargo.lock` or `docs/error-codes.md`, is a named
   error): test-util (`check_test_util`: no member's `Cargo.toml` and no `[workspace.dependencies]` entry turns on
