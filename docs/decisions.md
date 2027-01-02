@@ -992,9 +992,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
       the caller can read. The second read follows from the rule alone, never from what the first one met, so a
       record outside the caller's scope and one that never existed send the same statements (rule 19; pinned by
       `a_record_moved_out_of_scope_while_deleted_reads_missing`). It costs one statement and one round trip, and
-      only a delete that is refused or raced pays it. The other way round, a rule that asks for no related row can
-      pass for a moved record: the `DELETE` judges it again, as a later statement on a row now held, and deletes
-      nothing.
+      only a delete that is refused or raced pays it. A record that another request moves again while the second
+      read waits can miss twice and answer "not found"; a third read would only move that limit, and the caller's
+      next try finds it. The other way round, a rule that asks for no related row can pass for a moved record: the
+      `DELETE` judges it again, as a later statement on a row now held, and deletes nothing.
     - *Rows below the record.* The walk's lock also takes the rows of each tag whose rows name an owner in a
       reference other than the one edge that leads to the tag (`owner_tags` in `zn_logic::effects`): a shelf's
       delete reaches order lines by their shelf, and another request can move such a line to another order
@@ -1004,10 +1005,16 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
       reaches"), apart from the walk's own, so a large set of them never takes the lock off the rows something
       hangs from. They ride in the lock statement: no statement more.
     - *Past the lock cap* each page of the walk locks its own such rows before it judges and notes them
-      (`Effects::hold_page`), `FOR UPDATE` in id order, one statement and one round trip per model of the page
-      that has any. A page is at most `ZN_CASCADE_INLINE` rows, so the locking takes far longer than the round
-      trip. Not sent together with the page's notes: they must read what the lock left. A row that left the delete
-      meanwhile is locked too and noted where it is, which makes its owner due once more and changes nothing.
+      (`Effects::hold_page`), `FOR UPDATE`, one statement and one round trip per model of the page that has any.
+      Not sent together with the page's notes: they must read what the lock left. The id order holds inside a
+      page only: the pages come in the walk's order, so such a delete can deadlock with another large delete or
+      with a run of updates over the same rows, and then answers `409 ZN-H454` with nothing written. The
+      `DELETE`'s own cascade takes its rows in no order we set, so that risk was there before.
+    - *A row that left the delete meanwhile*, past the cap, is locked too and noted where it is, which makes its
+      owner due once more and changes nothing. It is also judged: when the request that took it out locked it as
+      well ("Locked records"), the delete answers `409 ZN-H417` for a row it no longer reaches, and the same
+      delete sent again passes. Accepted: nothing is written or lost, and telling such a row apart means
+      following its references up to the record the delete names, on rows other pages hold, which is another walk.
     - *Deadlocks.* A delete now takes its record before the rows below it, and a move takes its row before the key
       share on its new owner. Two requests that each hold what the other needs end as a deadlock Postgres breaks:
       the delete answers `409 ZN-H454` with `Retry-After` and nothing is written, as for any lost deadlock
@@ -1024,12 +1031,12 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
     row leaves one. Which groups can move a row is read from the plan (`Plan::reparents`, filled with the index
     of watchers, empty for a model whose owner references are written by people), so every other recompute pays one
     map look-up.
-  - *Toolkit* of the two above (rule 21, section 12). Applies: concurrency (a lock before the note, in id order,
-    inside `ZN_LOCK_CAP` or page by page past it; deadlocks answered, not hidden); round trips (the delete's own
-    read locks, the walk's lock carries the rest, the second read only after a miss); limits and paging (past the
-    cap a page at a time, the data never capped); timeouts (every wait under the writers' `lock_timeout`, answered
-    `ZN-H454`); security (equal statements for unreadable and missing); monitoring (the lock waits and deadlocks
-    of the writer lane, as before). Does not apply: caching, queues, replication, sharding, rate limits beyond the
+  - *Toolkit* of the two above (rule 21, section 12). Applies: concurrency (a lock before the note, in id order
+    inside `ZN_LOCK_CAP`, past it in id order within each page only; deadlocks answered, not hidden); round trips
+    (the delete's own read locks, the walk's lock carries the rest, the second read only after a miss); limits and
+    paging (past the cap a page at a time, the data never capped); timeouts (every wait under the writers'
+    `lock_timeout`, answered `ZN-H454`); security (equal statements for unreadable and missing); monitoring (the
+    lock waits and deadlocks of the writer lane, as before). Does not apply: caching, queues, replication, sharding, rate limits beyond the
     write allowance a delete already pays.
   - *Toolkit* of the delete walk (rule 21, section 12). Applies: round trips (one evaluation
     whatever the depth, declared with its first page in one round trip, a finished walk closed in
