@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use axum::http::HeaderValue;
 
+use zn_files::error::Slots;
+
 use super::*;
 
 fn parsed(q: &str) -> Result<Query, (StatusCode, &'static str, Option<String>)> {
@@ -104,7 +106,7 @@ fn caller_refusals() -> Vec<Refusal> {
             None,
         ),
         (
-            FilesError::Busy { tenant: true },
+            FilesError::Busy(Slots::User),
             StatusCode::SERVICE_UNAVAILABLE,
             "ZN-F236",
             Some(1),
