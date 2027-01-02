@@ -1193,30 +1193,30 @@ fn a_reference_an_earlier_delete_empties_is_judged_as_it_is_left() -> Result {
 }
 
 /// Another request locks an order a delete reaches while the delete waits for its row: the order is
-/// judged as that request left it, whether the delete would take it or only empty its reference.
+/// judged as that request left it, whether the delete would take it or only empty its reference. The
+/// walk's lock takes the order within the lock cap, the page that read it past the cap.
 #[test]
 fn a_posting_that_commits_while_the_delete_waits_holds_it() -> Result {
     zn_sql::block_on(async {
-        for (model, field) in [(BUNDLE, "bundle"), (CAMPAIGN, "campaign")] {
-            let s = shop_of(LOCK_CAP, &|sales| {
-                grouped_locking(sales, ORDER, &is_final())
-            })
-            .await?;
-            belong(&s, field, &[(3, 1), (5, 1)]).await?;
-            let tx = hold(&s, 3, "terms", "Final").await?;
-            let (answer, committed) =
-                tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                    tokio::join!(s.delete(ACME, MIA, model, 1), commit_when_awaited(&s, tx))
-                })
-                .await?;
-            committed?;
-            held(answer?, field);
-            for id in [3, 5] {
-                assert_ne!(
-                    read(&s, ORDER, id).await?[field],
-                    Json::Null,
-                    "{field} {id}"
-                );
+        for cap in [LOCK_CAP, 1] {
+            for (model, field) in [(BUNDLE, "bundle"), (CAMPAIGN, "campaign")] {
+                let s = shop_of(cap, &|sales| grouped_locking(sales, ORDER, &is_final())).await?;
+                belong(&s, field, &[(3, 1), (5, 1)]).await?;
+                let tx = hold(&s, 3, "terms", "Final").await?;
+                let (answer, committed) =
+                    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                        tokio::join!(s.delete(ACME, MIA, model, 1), commit_when_awaited(&s, tx))
+                    })
+                    .await?;
+                committed?;
+                held(answer?, &format!("{field}, cap {cap}"));
+                for id in [3, 5] {
+                    assert_ne!(
+                        read(&s, ORDER, id).await?[field],
+                        Json::Null,
+                        "{field} {id}, cap {cap}"
+                    );
+                }
             }
         }
         Ok(())

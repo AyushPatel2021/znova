@@ -2416,10 +2416,11 @@ fn owner_column<'r>(registry: &'r Registry, watch: &Watch) -> Option<&'r Ident> 
 
 impl Effects<'_> {
     /// Locks the rows of one page of a delete's walk under `tags` that the walk's own lock did not take
-    /// (past the lock cap), `FOR UPDATE` in id order: one statement per model of the page with such rows,
-    /// none when the lock took them all. The statements after it then read each row as it stays until the
-    /// delete. Its round trip is its own: past the cap a page holds thousands of rows, and locking them
-    /// takes far longer.
+    /// (past the lock cap), `FOR UPDATE` in id order within the page: one statement per model of the page
+    /// with such rows, none when the lock took them all. The pages come in the walk's order, so two
+    /// writes that share rows of several pages can deadlock (`409 ZN-H454`, nothing written). Its round
+    /// trip is its own: the statements after it must read what the lock left, each row as it then stays
+    /// until the delete.
     async fn hold_page(
         &self,
         cursor: &ReachCursor,

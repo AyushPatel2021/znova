@@ -550,7 +550,8 @@ fn chain_registry() -> Registry {
     )
 }
 
-/// The module `chain` of `models`, whose logic is `exports`, sorted.
+/// The module `chain` of `models`, whose logic is `exports`: the caller names them in sorted order, as a
+/// manifest lists them.
 fn chain_module(models: &[serde_json::Value], exports: &[&str]) -> Registry {
     let manifest = serde_json::json!({
         "format": 1,
