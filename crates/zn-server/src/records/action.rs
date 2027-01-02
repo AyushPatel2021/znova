@@ -436,10 +436,16 @@ fn held_as(state: &AppState, model: &Model, action: &Action) -> RowLock {
     let m = model.handle();
     zn_logic::written_lock(match action.writes.as_deref() {
         None => plan.read_by_name(m),
-        // Every update bumps these too.
+        // Every update bumps these too, and one that numbers a record may fill its series date.
         Some(fields) => {
             let bumped = ["version", "updated_at", "updated_by"];
-            plan.read_through(m, fields.iter().map(String::as_str).chain(bumped))
+            let writes = |name: &str| fields.iter().any(|f| f == name);
+            let dates: Vec<&str> = model
+                .date_fills_of(writes)
+                .map(|f| f.date.name.as_str())
+                .collect();
+            let written = fields.iter().map(String::as_str).chain(bumped);
+            plan.read_through(m, written.chain(dates.iter().copied()))
         }
     })
 }

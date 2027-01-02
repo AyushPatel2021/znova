@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
-use common::shop::shop_patched;
+use common::shop::{numbered_number, shop_patched};
 use common::{ACME, Result, Server};
 use serde_json::{Value as Json, json};
 use zn_sql::admin::Admin;
@@ -40,6 +40,8 @@ enum Shape {
     Invoice,
     /// `line.rate` from its order's terms (`lineRate`), which no create writes.
     Rate,
+    /// `line.order_day`, its order's `quoted_on`, where a confirm numbers the order and fills that date.
+    Dated,
 }
 
 fn model<'m>(sales: &'m mut Json, id: &str) -> Result<&'m mut Vec<Json>> {
@@ -118,6 +120,12 @@ fn with_values(sales: &mut Json, shape: Shape) -> Result {
                 computed(decimal("rate", 29, 2), "lineRate", &depends),
             ]);
         }
+        Shape::Dated => line.push(computed(
+            json!({"name": "order_day", "stable_id": 30, "label": "Order day",
+                   "help": "When its order was quoted", "type": {"kind": "date"}, "pii": false}),
+            "orderDay",
+            &["order.quoted_on"],
+        )),
         Shape::Plain | Shape::Credit | Shape::Invoice => {}
     }
     let order = model(sales, "sales:order")?;
@@ -173,6 +181,7 @@ fn with_values(sales: &mut Json, shape: Shape) -> Result {
                 held("held_any", None),
                 held("held_terms", Some(&["terms"])),
                 held("held_reason", Some(&["cancel_reason"])),
+                held("held_state", Some(&["state"])),
             ]);
         }
     }
@@ -244,6 +253,7 @@ fn with_values(sales: &mut Json, shape: Shape) -> Result {
             "namedCost",
             "namedProduct",
             "openOf",
+            "orderDay",
             "owedBy",
             "spentOn",
             "volumeOf",
@@ -251,6 +261,9 @@ fn with_values(sales: &mut Json, shape: Shape) -> Result {
         .map(|f| json!(f)),
     );
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    if shape == Shape::Dated {
+        numbered_number(sales)?;
+    }
     Ok(())
 }
 
@@ -287,6 +300,8 @@ async fn priced(shape: Shape, rule: Option<&Json>) -> Result<Server> {
             "INSERT INTO sales_invoice (tenant_id, name, \"order\", open) VALUES ({a}, 'I1', 1, 1);"
         ),
         Shape::Rate => "UPDATE sales_order_line SET currency = 1, rate = 1;".to_owned(),
+        // Quotations have neither a number nor a date yet.
+        Shape::Dated => "UPDATE sales_order SET number = NULL;".to_owned(),
     };
     s.owner(&format!(
         "INSERT INTO contacts_contact (tenant_id, name, owner, parent) VALUES ({a}, 'Person', 1, 1);
@@ -366,6 +381,11 @@ async fn right(s: &Server, shape: Shape, what: &str) {
             "a line's currency or rate",
             "NOT EXISTS (SELECT FROM sales_order_line l JOIN sales_order o ON o.id = l.\"order\" \
              WHERE l.currency IS DISTINCT FROM o.currency OR l.rate IS DISTINCT FROM 1)",
+        )),
+        Shape::Dated => checks.push((
+            "a line's order_day",
+            "NOT EXISTS (SELECT FROM sales_order_line l JOIN sales_order o ON o.id = l.\"order\" \
+             WHERE l.order_day IS DISTINCT FROM o.quoted_on)",
         )),
     }
     for (value, cond) in checks {
@@ -981,5 +1001,53 @@ fn a_line_created_while_the_category_of_its_product_is_deleted_is_right() -> Res
         let gates = (AT_THE_CUSTOMER, AT_LINE_1);
         let gone = json!([{"op": "delete", "model": "sales:category", "id": "1"}]);
         both_orders(&Write::line("2"), &Write::set(&gone), gates, None).await
+    })?
+}
+
+// ── A series date the update fills itself ──
+
+/// A confirm writes the order's state and nothing else, and the numbering fills its empty date (decisions
+/// 7.17 part 2), which its lines read. Each way to confirm takes the order for that date too: alone, as a
+/// run, and as an action that holds it from its load on.
+#[test]
+fn a_line_created_beside_a_confirm_that_fills_its_orders_date_has_that_date() -> Result {
+    zn_sql::block_on(async {
+        let confirm = |id: i64| {
+            json!({"op": "update", "model": "sales:order", "id": id.to_string(),
+                   "values": {"state": "confirmed"}})
+        };
+        let single = Write::Patch("sales:order", 1, json!({"state": "confirmed"}));
+        let run = Write::set(&json!([confirm(1), confirm(2)]));
+        // It stops at line 3 with order 1 held and not yet written.
+        let held = Write::Act(
+            "held_state",
+            1,
+            json!([
+                {"op": "update", "model": "sales:order_line", "id": "3", "values": {"description": "C3"}},
+                confirm(1),
+            ]),
+        );
+        let at_line_3 = "SELECT id FROM sales_order_line WHERE id = 3 FOR UPDATE";
+        let line = Write::line("2");
+        for (gate, first, second) in [
+            (AT_LINE_1, &single, &line),
+            (AT_THE_CUSTOMER, &line, &single),
+            (AT_LINE_1, &run, &line),
+            (AT_THE_CUSTOMER, &line, &run),
+            (at_line_3, &held, &line),
+            (AT_THE_CUSTOMER, &line, &held),
+        ] {
+            let what = format!("{first:?}, then {second:?}");
+            let s = priced(Shape::Dated, None).await?;
+            let raced = race(&s, gate, first, second).await?;
+            assert!(raced.first.0.is_success(), "{what}: {}", raced.first.1);
+            assert!(raced.second.0.is_success(), "{what}: {}", raced.second.1);
+            assert_eq!(raced.deadlocks, 0, "{what}");
+            right(&s, Shape::Dated, &what).await;
+            let filled = "EXISTS (SELECT FROM sales_order WHERE id = 1 AND quoted_on IS NOT NULL \
+                          AND number IS NOT NULL)";
+            assert!(common::settle::holds(&s, filled).await, "{what}: no date");
+        }
+        Ok(())
     })?
 }

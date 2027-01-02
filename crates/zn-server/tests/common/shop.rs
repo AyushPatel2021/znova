@@ -79,6 +79,13 @@
 //! - the computes `sold` (a product's rounded sum of its lines' amounts, `tests/delete_walk.rs`),
 //!   `partyTotal` (a contact's sum over the lines whose computed `party` it is) and `groupTotal` (a
 //!   contact's sum over those of its people), for the tests that add those fields (`tests/cascade.rs`).
+//! - for the series date a numbering fills (`tests/sequence.rs`, #1010): the computes `dueOn` (an
+//!   order's `quoted_on` and 30 days) and `parentDay` (its `parent`'s `quoted_on`), the constraints
+//!   `quotedEarly` (an order quoted before 2020, or not yet) and `quotedLate` (one quoted from 2020
+//!   on, or not yet) and the default functions `quotedInMay` (2010-05-01) and `bornConfirmed` (the
+//!   state `confirmed`).
+//! - the compute `datedOrders`, how many of a contact's orders have a `quoted_on`, for a test that
+//!   locks orders by it (`tests/immutable.rs`, #1060).
 //!
 //! - for values read through references (`tests/value_races.rs`, #998): on a line `costOf` (quantity
 //!   times its product's price), `dutyOf` (quantity times the rate of its product's category),
@@ -87,7 +94,8 @@
 //!   order's total) and the check `lineAllowed` (at most its product's `most`); `spentOn` (an order's sum
 //!   of its lines' costs), `creditOf` (an order's copy of its customer's `balance`), `owedBy` (a contact's
 //!   sum of its orders' `spent`), `volumeOf` (a contact's sum of its orders' lines' amounts) and `openOf`
-//!   (an invoice's copy of its order's total).
+//!   (an invoice's copy of its order's total), and `orderDay` (a line's copy of its order's
+//!   `quoted_on`, which a numbering fills).
 //!
 //! - the computes `sales$order$compute$costs`, the sum of the lines' `cost` to two digits as the
 //!   build writes it for money: its last argument is the currencies the sum compares
@@ -403,6 +411,34 @@ export function openSet(batch, params) {
 export function openPage() {
   return { ops: [], open: { model: "sales:order" } };
 }
+const __dueS = __znRecords.frozenJson("{\"quoted_on\":{\"k\":\"date\"}}");
+export function dueOn(batch) {
+  return __znRecords.compute((r) => r.quoted_on === null ? null : r.quoted_on + 30, "due_on", { k: "date" }, __dueS, batch);
+}
+export function quotedEarly(batch, params) {
+  return __znRecords.check((r) => r.quoted_on === null || r.quoted_on < 18262, "Quoted since 2020", "quoted_on", __dueS, batch, params, []);
+}
+export function quotedLate(batch, params) {
+  return __znRecords.check((r) => r.quoted_on === null || r.quoted_on >= 18262, "Quoted before 2020", "quoted_on", __dueS, batch, params, []);
+}
+export function quotedInMay(batch, params) {
+  return __znRecords.defaults(() => 14730, "quoted_on", { k: "date" }, batch, params);
+}
+export function bornConfirmed(batch, params) {
+  return __znRecords.defaults(() => "confirmed", "state", { k: "enum" }, batch, params);
+}
+const __datedS = __znRecords.frozenJson("{\"orders\":{\"k\":\"children\",\"s\":{\"quoted_on\":{\"k\":\"date\"}}}}");
+export function datedOrders(batch) {
+  return __znRecords.compute((r) => {
+    let n = 0;
+    for (const o of r.orders) if (o.quoted_on !== null) n += 1;
+    return n;
+  }, "dated_orders", { k: "int" }, __datedS, batch);
+}
+const __parentDayS = __znRecords.frozenJson("{\"parent\":{\"k\":\"ref\",\"s\":{\"quoted_on\":{\"k\":\"date\"}}}}");
+export function parentDay(batch) {
+  return __znRecords.compute((r) => r.parent === null ? null : r.parent.quoted_on, "parent_day", { k: "date" }, __parentDayS, batch);
+}
 const __writeS = __znRecords.frozenJson("[{\"number\":{\"k\":\"string\"},\"customer\":{\"k\":\"ref\"},\"lines\":{\"k\":\"children\"},\"labels\":{\"k\":\"ref_many\"}},{\"number\":{\"k\":\"string\",\"w\":true},\"terms\":{\"k\":\"text\",\"w\":true},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"labels\":{\"k\":\"ref_many\",\"w\":true,\"t\":\"contacts:tag\"}},{\"unique\":[\"number\"]}]");
 export function writeOrders(batch, params) {
   return __znRecords.action((orders, ctx) => {
@@ -485,6 +521,10 @@ export function amountShare(batch) {
     const total = r.order === null ? 0 : Number(r.order.total ?? 0);
     return total === 0 ? "0" : (Number(r.amount ?? 0) / total).toFixed(4);
   }, "share", { k: "decimal" }, __amountShareS, batch);
+}
+const __orderDayS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"quoted_on\":{\"k\":\"date\"}}}}");
+export function orderDay(batch) {
+  return __znRecords.compute((r) => r.order === null ? null : r.order.quoted_on, "order_day", { k: "date" }, __orderDayS, batch);
 }
 const __allowedS = __znRecords.frozenJson("{\"quantity\":{\"k\":\"decimal\"},\"product\":{\"k\":\"ref\",\"s\":{\"most\":{\"k\":\"decimal\"}}}}");
 export function lineAllowed(batch, params) {

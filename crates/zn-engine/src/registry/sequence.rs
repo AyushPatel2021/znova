@@ -2,6 +2,8 @@
 //! declaration turned into `zn_sql::sequence::Numbered`, with the physical columns of its scope,
 //! date and `when` fields and the series key's stable model and field ids.
 
+use std::collections::BTreeMap;
+
 use zn_sql::Ident;
 use zn_sql::sequence::{Assign, Kind, Numbered, Part, Reset};
 
@@ -88,6 +90,94 @@ impl Field {
     pub fn sequence_date(&self) -> Option<&str> {
         self.sequence.as_ref()?.date.as_deref()
     }
+
+    /// Whether a create draws a number for this field on a row that gives none: always for a field
+    /// numbered on create, else when `written`, the enum key the row holds in a field, gives one of
+    /// the `when` values.
+    #[must_use]
+    pub fn sequence_draws<'v>(&self, written: impl Fn(&str) -> Option<&'v str>) -> bool {
+        match self.sequence.as_ref().map(|s| &s.assign) {
+            Some(manifest::Assign::Create) => true,
+            Some(manifest::Assign::When(when)) => reaches(when, written),
+            None => false,
+        }
+    }
+}
+
+/// A series date an update may fill with the tenant's today, and the numbered field it fills it for
+/// (docs/decisions.md 7.17 part 2).
+#[derive(Debug, Clone, Copy)]
+pub struct DateFill<'m> {
+    /// The field numbered on a `when`.
+    pub number: &'m Field,
+    /// The date of its series.
+    pub date: &'m Field,
+}
+
+impl<'m> DateFill<'m> {
+    /// Whether the update fills the date on a record, `unset` saying which of its fields were null
+    /// before: only on one with neither a date nor a number, since a record that has its number is
+    /// not numbered again. The same test as the statement's own fill (`zn_sql::sequence::FillWhen`).
+    #[must_use]
+    pub fn fills(&self, unset: impl Fn(&Field) -> bool) -> bool {
+        unset(self.date) && unset(self.number)
+    }
+
+    /// The fields a writer reads of a record to tell which of `fills` it makes
+    /// ([`DateFill::fills`]), each once.
+    #[must_use]
+    pub fn reads(fills: &[Self]) -> Vec<&'m Field> {
+        let mut reads: Vec<&Field> = Vec::with_capacity(2 * fills.len());
+        for field in fills.iter().flat_map(|f| [f.date, f.number]) {
+            if !reads.iter().any(|r| r.name == field.name) {
+                reads.push(field);
+            }
+        }
+        reads
+    }
+}
+
+impl Model {
+    /// The series dates an update may fill: that of every field numbered on a `when` whose enum the
+    /// update writes at one of its values, by `written`, the enum key it writes to a field. On which
+    /// records it does, [`DateFill::fills`] says. A date two fields share comes once for each.
+    pub fn date_fills<'v>(
+        &self,
+        written: impl Fn(&str) -> Option<&'v str>,
+    ) -> impl Iterator<Item = DateFill<'_>> {
+        self.when_dates().filter(move |fill| {
+            let assign = fill.number.sequence.as_ref().map(|s| &s.assign);
+            matches!(assign, Some(manifest::Assign::When(when)) if reaches(when, &written))
+        })
+    }
+
+    /// The series dates an update writing the fields `writes` answers for can fill at one value or
+    /// another: those of the fields numbered on a `when` it writes, in field order.
+    pub fn date_fills_of(
+        &self,
+        writes: impl Fn(&str) -> bool,
+    ) -> impl Iterator<Item = DateFill<'_>> {
+        self.when_dates()
+            .filter(move |fill| fill.number.sequence_when().is_some_and(&writes))
+    }
+
+    /// The dates of the series numbered on a `when`, each with its numbered field.
+    fn when_dates(&self) -> impl Iterator<Item = DateFill<'_>> {
+        self.fields().iter().filter_map(move |number| {
+            number.sequence_when()?;
+            let date = self.field(number.sequence_date()?)?;
+            Some(DateFill { number, date })
+        })
+    }
+}
+
+/// Whether `written` gives the enum of `when` one of its values.
+fn reaches<'v>(
+    when: &BTreeMap<String, Vec<String>>,
+    written: impl Fn(&str) -> Option<&'v str>,
+) -> bool {
+    when.iter()
+        .any(|(name, values)| written(name).is_some_and(|key| values.iter().any(|v| v == key)))
 }
 
 fn part(p: &manifest::Part) -> Part {
