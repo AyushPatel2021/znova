@@ -15,7 +15,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use axum::http::{Method, StatusCode};
-use common::shop::{ALICE, shop};
+use common::shop::{ALICE, MIA, companies_readable, shop, shop_patched};
 use common::{ACME, BETA, MANAGER, OTHER, Result, Server, USER, err};
 use serde_json::{Value as Json, json};
 use zn_testkit::{Budget, measure};
@@ -85,7 +85,7 @@ fn once(found: &[i64], want: usize) -> Result {
 #[test]
 fn an_oversized_read_is_a_page_whose_cursor_walks_every_row_once() -> Result {
     zn_sql::block_on(async {
-        let (s, _) = shop(false).await?;
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &companies_readable).await?;
         let t = s.acme.0;
         s.owner(&format!(
             "INSERT INTO base_company (tenant_id, name) SELECT {t}, 'Company ' || g
@@ -136,10 +136,9 @@ fn an_oversized_read_is_a_page_whose_cursor_walks_every_row_once() -> Result {
 #[test]
 fn a_read_of_many_leaves_ref_many_out_unless_named() -> Result {
     zn_sql::block_on(async {
-        let (s, _) = shop(false).await?;
-        let (status, found) = s
-            .post(ACME, ALICE, "base:user", "search", &json!({}))
-            .await?;
+        // A caller who reads the two lists' models: the lists are left out for being many, not unread.
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &companies_readable).await?;
+        let (status, found) = s.post(ACME, MIA, "base:user", "search", &json!({})).await?;
         assert_eq!(status, StatusCode::OK, "{found}");
         let first = &found["records"][0];
         assert!(first["name"].is_string(), "{first}");
@@ -147,20 +146,20 @@ fn a_read_of_many_leaves_ref_many_out_unless_named() -> Result {
             assert!(first.get(absent).is_none(), "{absent} in {first}");
         }
         let (_, found) = s
-            .post(ACME, ALICE, "base:user", "read", &json!({ "ids": [1] }))
+            .post(ACME, MIA, "base:user", "read", &json!({ "ids": [1] }))
             .await?;
         assert!(found["records"][0].get("companies").is_none(), "{found}");
         let (_, found) = s
             .post(
                 ACME,
-                ALICE,
+                MIA,
                 "base:user",
                 "search",
                 &json!({ "fields": ["name", "companies"] }),
             )
             .await?;
         assert!(found["records"][0]["companies"].is_array(), "{found}");
-        let (status, one) = s.get(ACME, ALICE, "base:user", 1).await?;
+        let (status, one) = s.get(ACME, MIA, "base:user", 1).await?;
         assert_eq!(status, StatusCode::OK, "{one}");
         for present in ["roles", "companies"] {
             assert!(one["record"][present].is_array(), "{present} not in {one}");
