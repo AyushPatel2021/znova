@@ -245,32 +245,9 @@ fn authoring(engine: QuickJs, limits: &Limits) -> Result<(), Box<dyn Error>> {
     })?;
 
     // A sum over the lines, cut to the order's currency: 10k orders of 5 lines.
-    let total_lines = ROWS * LINES_PER_ORDER;
-    let line_batch = Batch::new(usize::try_from(total_lines)?)
-        .with("id", ids(total_lines))?
-        .with(
-            "amount",
-            text((0..total_lines).map(|i| format!("{}.10", i % 9))),
-        )?;
-    let offsets: Vec<u32> = (0..=ROWS).map(|i| i * LINES_PER_ORDER).collect();
-    let currencies = Batch::new(n)
-        .with("id", ids(ROWS))?
-        .with("decimals", Column::new(Values::I64(vec![2; n])))?;
-    let orders = Batch::new(n)
-        .with(
-            "lines",
-            Column::new(Values::Children(Children::new(offsets, line_batch)?)),
-        )?
-        .with(
-            "currency",
-            Column::new(Values::Children(Children::new(
-                (0..=ROWS).collect(),
-                currencies,
-            )?)),
-        )?;
     let total = Call::new(
         "sales$order$compute$total",
-        orders,
+        orders_with_lines()?,
         Expect::Columns(vec![str_spec("total")]),
     );
     let sum = time(20, || {
@@ -365,4 +342,32 @@ fn expect_rows(
         }
         _ => Ok(()),
     }
+}
+
+/// 10k orders of 5 lines, each with a currency of two decimals: what the order total reads.
+fn orders_with_lines() -> Result<Batch, Box<dyn Error>> {
+    let n = usize::try_from(ROWS)?;
+    let total_lines = ROWS * LINES_PER_ORDER;
+    let lines = Batch::new(usize::try_from(total_lines)?)
+        .with("id", ids(total_lines))?
+        .with(
+            "amount",
+            text((0..total_lines).map(|i| format!("{}.10", i % 9))),
+        )?;
+    let offsets: Vec<u32> = (0..=ROWS).map(|i| i * LINES_PER_ORDER).collect();
+    let currencies = Batch::new(n)
+        .with("id", ids(ROWS))?
+        .with("decimals", Column::new(Values::I64(vec![2; n])))?;
+    Ok(Batch::new(n)
+        .with(
+            "lines",
+            Column::new(Values::Children(Children::new(offsets, lines)?)),
+        )?
+        .with(
+            "currency",
+            Column::new(Values::Children(Children::new(
+                (0..=ROWS).collect(),
+                currencies,
+            )?)),
+        )?)
 }

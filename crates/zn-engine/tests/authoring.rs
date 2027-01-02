@@ -59,7 +59,7 @@ fn subtotal(formula: &Json, depends: &[&str]) -> Vec<Json> {
 
 #[test]
 fn a_clean_formula_loads() {
-    let formula = json!({"op": "mul", "args": [q(), {"value": "2.5"}], "scale": 2});
+    let formula = json!({"op": "mul", "args": [q(), {"value": "2.5"}], "scale": 0});
     assert_eq!(findings(subtotal(&formula, &["quantity"])), vec![]);
     let reg = load(subtotal(&formula, &["quantity"]));
     let line = reg.get(handle(&reg, "sales:order_line"));
@@ -558,14 +558,23 @@ fn an_empty_writes_list_is_refused_never_read_as_undeclared() {
 fn a_mode_only_on_a_cut_and_a_scale_up_to_255() {
     let f = format!("{SUBTOTAL}/compute/formula");
     for formula in [
-        json!({"op": "mul", "args": [q(), {"value": "2.5"}], "scale": 2, "mode": "half_even"}),
-        json!({"op": "div", "args": [q(), {"value": "3"}], "scale": 2, "mode": "floor"}),
+        json!({"op": "mul", "args": [q(), {"value": "2.5"}], "scale": 0, "mode": "half_even"}),
+        json!({"op": "div", "args": [q(), {"value": "3"}], "scale": 0, "mode": "floor"}),
+    ] {
+        assert_eq!(
+            findings(subtotal(&formula, &["quantity"])),
+            vec![],
+            "{formula}"
+        );
+    }
+    // A cut to 255 digits is a scale, with a mode or without: only the money field refuses it.
+    for formula in [
         json!({"op": "round", "args": [q()], "scale": 255, "mode": "ceiling"}),
         json!({"op": "mul", "args": [q(), q()], "scale": 255}),
     ] {
         assert_eq!(
             findings(subtotal(&formula, &["quantity"])),
-            vec![],
+            vec![(code::MONEY_TARGET, "sales".to_owned(), f.clone())],
             "{formula}"
         );
     }

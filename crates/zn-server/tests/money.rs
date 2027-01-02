@@ -1355,7 +1355,11 @@ fn an_amount_a_delete_rule_reads_must_fit_its_currency_at_the_delete() -> Result
         // Both settles are counted, the one that failed on the amount too.
         let before = s.state.run_meter().snapshot().settles_named;
         assert_eq!(before, 2);
-        let set = json!([switch, price("11.5"), delete(gone), price("100")]);
+        // The line is in the yen before the set: a switch in it would make due the currency that feeds
+        // every copy, and the delete would settle them all.
+        let (status, body) = run_ops(&s, id, &json!([price("10"), switch])).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let set = json!([price("11.5"), delete(gone), price("100")]);
         let (status, body) = run_ops(&s, id, &set).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(line_record(&s, line).await?["copy"], json!("100"));
@@ -1444,7 +1448,7 @@ const COPIED: Patch<'static> = &|sales| {
 /// currency (`copy`) or miss it (`rounded`, whose decimals show what it was fitted to) (#992): a line
 /// in a currency without decimals moves to one with two and takes a price of 10.50, which fits,
 /// whether the set deletes nothing, another line, or that line itself under a rule on the amount,
-/// which settles it first. The move back is refused at the end of the set.
+/// which settles it first. The move back is refused.
 #[test]
 fn an_amount_is_fitted_to_the_currency_the_ops_before_a_delete_leave() -> Result {
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1497,7 +1501,9 @@ fn an_amount_is_fitted_to_the_currency_the_ops_before_a_delete_leave() -> Result
             let (status, body) = run_ops(&s, id, &set(CURRENCY)).await?;
             assert_eq!(status, StatusCode::OK, "{goes:?} {price_first}: {body}");
             let settled = s.state.run_meter().snapshot().settles_named - settles;
-            assert_eq!(settled, u64::from(goes == Goes::Itself), "{goes:?}");
+            // The line's currency is due and feeds the copy the rule reads, so a delete of another
+            // line settles it too.
+            assert_eq!(settled, u64::from(goes != Goes::Nothing), "{goes:?}");
             let read = s.get(ACME, ALICE, "sales:order_line", line).await?;
             if goes == Goes::Itself {
                 assert_eq!(read.0, StatusCode::NOT_FOUND, "{}", read.1);
@@ -1510,7 +1516,7 @@ fn an_amount_is_fitted_to_the_currency_the_ops_before_a_delete_leave() -> Result
                 "{goes:?}: {after}"
             );
         }
-        // Moved the other way: 10.50 fits until the currency's own write, at the end of the set.
+        // Moved the other way: 10.50 fits until the currency's own write.
         let id = one_order(&s, "C9", "10").await?;
         let line = the_line(&s, id).await?.0;
         let another = the_line(&s, one_order(&s, "K9", "1").await?).await?.0;
@@ -2659,8 +2665,7 @@ fn a_settle_group_writing_a_currency_and_an_input_cuts_the_amount_it_feeds() -> 
             [("G1", "5.5", "5.50", "11"), ("G2", "5.25", "5.25", "11")]
         {
             let id = one_order(&s, number, price).await?;
-            let order = read_order(&s, id).await?;
-            let at = order["lines"][0].as_i64().ok_or("no line")?;
+            let at = the_line(&s, id).await?.0;
             let line = line_record(&s, at).await?;
             assert_eq!(line["fee"], json!(before), "{number}: {line}");
             let ((status, body), _) =

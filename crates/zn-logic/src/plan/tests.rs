@@ -43,7 +43,7 @@ fn computes_and_defaults_are_grouped_per_declaring_module_and_function() {
             module: "sales".into(),
             function: "sales$order$compute$total".into(),
             fields: vec!["total".into()],
-            depends: vec!["lines.amount".into(), "currency.decimals".into()],
+            depends: vec!["currency.decimals".into(), "lines.amount".into()],
         }]
     );
     assert_eq!(

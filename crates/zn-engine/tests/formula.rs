@@ -11,7 +11,9 @@ use zn_engine::manifest::{Formula, Manifest};
 use zn_engine::physical::Catalog;
 use zn_engine::registry::{Model, Registry};
 use zn_sql::Ident;
-use zn_sql::query::{Col, Expr, Rounding, Rows, Scale, Stored, Sum, TableRef};
+use zn_sql::query::{
+    Col, CurrencyTable, Expr, Money, Rounding, Rows, Scale, Stored, Sum, TableRef,
+};
 
 fn spec() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec")
@@ -81,27 +83,34 @@ fn the_spec_examples_amount_and_total_compile() {
     let inverse = col(&reg, line, "f1", "order").column;
     assert_eq!(
         compile(&reg, "sales:order", "total"),
-        Expr::Round {
-            arg: Box::new(Expr::Sum(Box::new(Sum {
-                rows: Rows::Children {
-                    from: TableRef {
-                        table: model(&reg, line).table.clone(),
-                        alias: id("f1"),
+        Expr::Money(Box::new(Money {
+            currency: col(&reg, "sales:order", "t0", "currency"),
+            table: CurrencyTable {
+                table: model(&reg, "base:currency").table.clone(),
+                decimals: col(&reg, "base:currency", "x", "decimals").column,
+            },
+            value: Expr::Round {
+                arg: Box::new(Expr::Sum(Box::new(Sum {
+                    rows: Rows::Children {
+                        from: TableRef {
+                            table: model(&reg, line).table.clone(),
+                            alias: id("f1"),
+                        },
+                        inverse,
                     },
-                    inverse,
-                },
-                of: Expr::Col {
-                    col: col(&reg, line, "f1", "amount"),
-                    stored: Stored::Fixed {
-                        precision: 16,
-                        scale: 2
+                    of: Expr::Col {
+                        col: col(&reg, line, "f1", "amount"),
+                        stored: Stored::Fixed {
+                            precision: 16,
+                            scale: 2
+                        },
                     },
-                },
-                mix: None,
-            }))),
-            scale: Scale::Digits(2),
-            mode: Rounding::HalfUp,
-        }
+                    mix: None,
+                }))),
+                scale: Scale::Currency,
+                mode: Rounding::HalfUp,
+            },
+        }))
     );
 }
 

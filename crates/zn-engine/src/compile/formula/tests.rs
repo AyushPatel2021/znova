@@ -164,18 +164,22 @@ fn sums_go_over_children_and_links_and_refs_become_hops() {
     let inverse = column(&reg, "calc:line", "f1", "record").column;
     assert_eq!(
         compile(&reg, r, "total").unwrap(),
-        Expr::Round {
-            arg: Box::new(Expr::Sum(Box::new(Sum {
-                rows: Rows::Children {
-                    from: table(&reg, "calc:line", "f1"),
-                    inverse: inverse.clone(),
-                },
-                of: fixed(column(&reg, "calc:line", "f1", "amount"), 12, 2),
-                mix: None,
-            }))),
-            scale: zn_sql::query::Scale::Digits(2),
-            mode: R::HalfUp,
-        }
+        Expr::Money(Box::new(Money {
+            currency: column(&reg, r, "t0", "currency"),
+            table: currency_table(&reg),
+            value: Expr::Round {
+                arg: Box::new(Expr::Sum(Box::new(Sum {
+                    rows: Rows::Children {
+                        from: table(&reg, "calc:line", "f1"),
+                        inverse: inverse.clone(),
+                    },
+                    of: fixed(column(&reg, "calc:line", "f1", "amount"), 12, 2),
+                    mix: None,
+                }))),
+                scale: zn_sql::query::Scale::Currency,
+                mode: R::HalfUp,
+            },
+        }))
     );
     assert_eq!(
         compile(&reg, r, "costs").unwrap(),

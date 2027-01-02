@@ -1064,3 +1064,82 @@ impl Loader<'_> {
         .map(Some)
     }
 }
+
+// ── A settle page's rows, found with what their load reads of them | #1086 ──
+
+/// The rows of a page that are there ([`Loader::live`]), and what their load reads of them itself.
+#[derive(Debug, Default)]
+pub(crate) struct Live {
+    /// The ids found, in id order.
+    pub ids: Vec<i64>,
+    /// Their own columns with the load's budget, which counted them; `None` once a load took them.
+    read: Option<(HashMap<i64, Vec<Option<Value>>>, ReadBudget)>,
+}
+
+impl Live {
+    /// Rows known to be there, whose own columns their load still has to read.
+    pub(crate) fn of(ids: Vec<i64>) -> Self {
+        Self { ids, read: None }
+    }
+}
+
+impl Loader<'_> {
+    /// Which of the rows `ids` of `model` are there (only those a hiding job leaves when
+    /// [`Loader::hidden`]), in one statement with the own columns `tree` reads of them, so that
+    /// their load ([`Loader::load_live`]) reads no row of `model` a second time. With `lock` the
+    /// rows are locked `FOR NO KEY UPDATE` in id order first; a row that was waited for answers
+    /// with the values it has after the wait.
+    ///
+    /// # Errors
+    /// As [`Loader::load`]: the rows count against its budget as they arrive.
+    pub(crate) async fn live(
+        &self,
+        model: &Model,
+        ids: &[i64],
+        tree: &Tree,
+        lock: bool,
+    ) -> Result<Live, LogicFault> {
+        let mut budget = self.budget();
+        let columns = columns_of(model, tree)?;
+        let idents: Vec<Ident> = columns.iter().map(|(_, c)| c.clone()).collect();
+        let (times, costs) = (Times::of_ids(&[]), costs(model, tree, &columns, false));
+        let cost = |row: &Row| row_cost(&costs, &times, row);
+        let rows = rows_by_id(
+            self.tx,
+            model,
+            &idents,
+            &unique_ids(ids),
+            (
+                lock.then_some(&Cond::True),
+                self.hidden.then_some(self.registry),
+            ),
+            (&mut budget, &cost),
+        )
+        .await?;
+        Ok(Live {
+            ids: unique_ids(&rows.keys().copied().collect::<Vec<_>>()),
+            read: Some((rows, budget)),
+        })
+    }
+
+    /// [`Loader::load`] of the rows `live`, without their ids: their own columns as
+    /// [`Loader::live`] read them, under the budget it began. Takes them, so a second load of the
+    /// same rows reads them again.
+    ///
+    /// # Errors
+    /// As [`Loader::load`].
+    pub(crate) async fn load_live(
+        &self,
+        model: &Model,
+        live: &mut Live,
+        tree: &Tree,
+    ) -> Result<Batch, LogicFault> {
+        let Some((rows, mut budget)) = live.read.take() else {
+            return self.load(model, &live.ids, tree, false).await;
+        };
+        let batch = self
+            .level(&mut budget, model, &live.ids, tree, false, Some(rows))
+            .await;
+        self.fits(model, batch)
+    }
+}

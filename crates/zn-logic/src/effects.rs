@@ -23,7 +23,7 @@ use zn_sql::query::{
 use zn_sql::{Ident, Tx};
 
 use crate::error::LogicFault;
-use crate::load::{Loader, Locked, Tree, Trusted};
+use crate::load::{Live, Loader, Locked, Tree, Trusted};
 use crate::mixed;
 use crate::plan::{Group, Hop, Plan, Target, Watch};
 use crate::runtime::Runtime;
@@ -471,39 +471,11 @@ impl<'a> Effects<'a> {
     /// recomputed or checked: it goes with the job), locked `FOR NO KEY UPDATE` in id order before
     /// anything is loaded, so the `ZN-H446` probe of a later statement ([`Effects::current`], the
     /// constraint load's root read) sees every job value committed before this write held the row.
-    async fn existing(&self, model: &Model, ids: &[i64]) -> Result<Vec<i64>, LogicFault> {
-        let id = ident("id")?;
-        let of_ids = Cond::In {
-            col: col(&id)?,
-            values: ids.iter().map(|&i| Value::Int(i)).collect(),
-            negated: false,
-        };
-        let mut select = Select {
-            tenant: self.tx.tenant(),
-            from: TableRef {
-                table: model.table.clone(),
-                alias: ident(ROOT_ALIAS)?,
-            },
-            columns: vec![col(&id)?],
-            filter: of_ids,
-            order: vec![],
-            limit: None,
-            offset: None,
-        };
-        let rows = if self.jobs {
-            let hidden = crate::hide::hidden(self.registry, model, &ident(ROOT_ALIAS)?, None)?;
-            select.filter = Cond::And(vec![select.filter, hidden]);
-            select.order = vec![zn_sql::query::OrderBy {
-                col: col(&id)?,
-                dir: zn_sql::query::Dir::Asc,
-                nulls_first: false,
-            }];
-            self.tx.select_for_update(&select).await
-        } else {
-            self.tx.select(&select).await
-        }
-        .map_err(LogicFault::db(format!("reading {}", model.id)))?;
-        Ok(first_ids(&rows).into_iter().collect())
+    /// Each comes with the own columns `tree` reads of it, for the load that follows
+    /// ([`Loader::live`]): a page reads the rows it is about once, not once to find them and once
+    /// for their values (rule 17, #1086).
+    async fn existing(&self, model: &Model, ids: &[i64], tree: &Tree) -> Result<Live, LogicFault> {
+        self.loader().live(model, ids, tree, self.jobs).await
     }
 
     /// Runs every due recompute until nothing changes, then the money re-fits no recompute settled
@@ -566,11 +538,22 @@ impl<'a> Effects<'a> {
                 let Some(group) = self.plan.computes(m).get(g) else {
                     continue;
                 };
+                let tree = Tree::of(group.depends.iter().map(String::as_str));
                 let ids: Vec<i64> = ids.into_iter().collect();
                 let mut pages = Pager::new(&ids, self.page);
                 while let Some(page) = pages.next() {
-                    let live = self.existing(model, page).await?;
-                    match self.recompute_kept(model, g, &live, only, refitting).await {
+                    let mut live = match self.existing(model, page, &tree).await {
+                        Ok(live) => live,
+                        // Too much to read at once: nothing tells yet which of the page are there.
+                        Err(fault) => {
+                            self.halve(&mut pages, page.len(), PageFault::Unwritten(fault))?;
+                            continue;
+                        }
+                    };
+                    match self
+                        .recompute_kept(model, g, &mut live, only, refitting)
+                        .await
+                    {
                         Ok((changed, refits)) => {
                             pages.done();
                             if !changed.is_empty() {
@@ -594,9 +577,9 @@ impl<'a> Effects<'a> {
                             pages.done();
                             self.waiting.insert((m, g));
                             self.dues
-                                .add(Target::Compute(g), m, live.into_iter().collect());
+                                .add(Target::Compute(g), m, live.ids.into_iter().collect());
                         }
-                        Err(fault) => self.halve(&mut pages, live.len(), fault)?,
+                        Err(fault) => self.halve(&mut pages, live.ids.len(), fault)?,
                     }
                 }
             }
@@ -612,7 +595,8 @@ impl<'a> Effects<'a> {
             let ids: Vec<i64> = ids.into_iter().collect();
             let mut pages = Pager::new(&ids, self.page);
             while let Some(page) = pages.next() {
-                let live = self.existing(model, page).await?;
+                // Its load reads the rows after the lock, with the probe ([`Effects::unrelied`]).
+                let live = self.existing(model, page, &Tree::default()).await?.ids;
                 match self.check(model, c, &live).await {
                     Ok(found) => {
                         pages.done();
@@ -627,7 +611,7 @@ impl<'a> Effects<'a> {
         Ok(broken)
     }
 
-    /// Recomputes `group` for `ids` and writes the values that changed; returns those rows and,
+    /// Recomputes `group` for the rows `live` and writes the values that changed; returns those rows and,
     /// for a currency column the group writes, what the settle hands [`Refits`] ([`refit_rows`]).
     /// A fault names whether it came before the page's `UPDATE` or after it ([`PageFault`]). On an
     /// install `mixes` takes the records whose rows mix currencies ([`mixed::found`]).
@@ -635,12 +619,12 @@ impl<'a> Effects<'a> {
         &self,
         model: &Model,
         group: &Group,
-        ids: &[i64],
+        live: &mut Live,
         refitting: Refitting,
         mixes: &mut Vec<i64>,
     ) -> Result<(Vec<i64>, Vec<Refit>), PageFault> {
         let (columns, rows, current) = self
-            .computed(model, group, ids, mixes)
+            .computed(model, group, live, mixes)
             .await
             .map_err(PageFault::Unwritten)?;
         if rows.is_empty() {
@@ -651,21 +635,22 @@ impl<'a> Effects<'a> {
             .map_err(PageFault::Written)
     }
 
-    /// The values `group` computes for `ids` that differ from the stored ones: the group's
+    /// The values `group` computes for the rows `live` that differ from the stored ones: the group's
     /// columns, those rows with their new values, and the stored values. Writes nothing. `mixes` as
     /// in [`Effects::recompute`].
     async fn computed(
         &self,
         model: &Model,
         group: &Group,
-        ids: &[i64],
+        live: &mut Live,
         mixes: &mut Vec<i64>,
     ) -> Result<Computed, LogicFault> {
-        if ids.is_empty() {
+        if live.ids.is_empty() {
             return Ok((Vec::new(), Vec::new(), HashMap::new()));
         }
         let tree = Tree::of(group.depends.iter().map(String::as_str));
-        let batch = self.loader().load(model, ids, &tree, false).await?;
+        let batch = self.loader().load_live(model, live, &tree).await?;
+        let ids = live.ids.as_slice();
         // Read here because the call takes the batch; only an install asks, so no request pays it.
         if self.mixed.is_some() {
             *mixes = mixed::found(self.registry, model, group, ids, &batch);
@@ -2131,7 +2116,7 @@ impl<'a> Effects<'a> {
         &mut self,
         model: &Model,
         at: usize,
-        live: &[i64],
+        live: &mut Live,
         only: Only<'_>,
         refitting: Refitting,
     ) -> Result<(Vec<i64>, Vec<Refit>), PageFault> {
@@ -2145,7 +2130,7 @@ impl<'a> Effects<'a> {
         {
             Ok(done) => {
                 if let Some(install) = &mut self.mixed {
-                    install.kept.computed(model, group, live);
+                    install.kept.computed(model, group, &live.ids);
                 }
                 return Ok(done);
             }
@@ -2165,12 +2150,12 @@ impl<'a> Effects<'a> {
         if !install.keeps(model, group, &mixes) {
             return Err(fault);
         }
-        let rest = mixed::without(live, &mixes);
+        let mut rest = Live::of(mixed::without(&live.ids, &mixes));
         let done = self
-            .recompute(model, group, &rest, refitting, &mut mixes)
+            .recompute(model, group, &mut rest, refitting, &mut mixes)
             .await?;
         if let Some(install) = &mut self.mixed {
-            install.kept.computed(model, group, &rest);
+            install.kept.computed(model, group, &rest.ids);
         }
         Ok(done)
     }
