@@ -573,6 +573,53 @@ fn updates_that_change_what_their_lock_reads_go_op_by_op() -> Result {
     })?
 }
 
+/// Two lines whose own updates write the reference their lock's compute reads through: a line's currency
+/// follows its own order only, so neither changes what locks the other and they go as one run.
+#[test]
+fn updates_of_the_reference_a_locks_compute_reads_are_one_run() -> Result {
+    zn_sql::block_on(async {
+        for cap in [LOCK_CAP, 1] {
+            let s = shop_of(cap, &|sales| {
+                sales["models"]
+                    .as_array_mut()
+                    .and_then(|models| models.iter_mut().find(|m| m["id"] == LINE))
+                    .and_then(|line| line["fields"].as_array_mut())
+                    .ok_or("no fields")?
+                    .push(json!({
+                        "name": "currency", "stable_id": 90, "label": "Currency",
+                        "help": "The order's currency",
+                        "type": { "kind": "ref", "target": "base:currency" }, "readonly": true,
+                        "compute": { "function": "lineCurrency", "depends": ["order.currency"],
+                                     "store": true },
+                    }));
+                let exports = sales["logic"]["exports"]
+                    .as_array_mut()
+                    .ok_or("no exports")?;
+                exports.push(json!("lineCurrency"));
+                exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                lock(sales, LINE, &json!(["currency", "=", 2]))
+            })
+            .await?;
+            let a = s.acme.0;
+            s.owner(&format!(
+                "INSERT INTO base_currency (tenant_id, code) VALUES ({a}, 'CHF');
+                 UPDATE sales_order SET currency = 2 WHERE tenant_id = {a} AND id = 2"
+            ))
+            .await?;
+            let to = |line, order: i64| update_of(LINE, line, &json!({ "order": order }));
+            let moved = run(&s, &json!([to(4, 2), to(5, 2)])).await?;
+            passed(&moved, "both lines");
+            let runs = s.state.run_meter().snapshot().together;
+            assert_eq!(runs, u64::from(cap > 1), "runs of {cap}");
+            // Each is locked by what its own move set.
+            for line in [4, 5] {
+                refused(&run(&s, &json!([to(line, 1)])).await?, line, "moved back");
+            }
+        }
+        Ok(())
+    })?
+}
+
 /// Two undated orders of one customer whose numbering fills their date, which locks the customer's
 /// other orders: the date is written by no op, and still the second is judged after the first.
 #[test]
