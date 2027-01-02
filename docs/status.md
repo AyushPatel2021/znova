@@ -277,6 +277,9 @@ Deletes judged on settled values and one settle order (#984, #992; decisions 2.3
 its rule reads before it is judged, an unreadable record answers like a missing one there too, and every settle runs the
 compute groups by the plan's rank, so each reads final values and is written once
 (`crates/zn-server/tests/settle_order.rs`).
+What reads the date a numbering fills runs in the same write (#1010; decisions 7.17 "As built"): an update that fills it
+names it as written on those records only, and a create gives it to its own computes before the insert. Next on
+sequences: #1011.
 
 A bridge whose other module is not installed waits without holding up anyone (#1083; decisions 5 "A held bridge"):
 `zn_schema::modules` is the one answer to which modules are active, the planner compares the active ones only, and what

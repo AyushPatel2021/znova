@@ -33,6 +33,7 @@ pub use currency::Currency;
 pub use graph::{Active, Waiting, active, install_set};
 pub use principal::Language;
 pub use privacy::{Edge, Erasure, Fate};
+pub use sequence::DateFill;
 pub use views::{Offer, Offered, View, ViewPatch};
 
 use crate::check::Finding;
