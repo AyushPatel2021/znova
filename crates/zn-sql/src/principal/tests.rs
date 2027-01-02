@@ -345,3 +345,31 @@ fn debug_never_shows_the_start_filter() {
     );
     assert_eq!(by_user, "User { tenant: TenantId(2), id: 5 }");
 }
+
+/// The principal read only reads, so a negated `EXISTS` in its start filter is an anti join (#989).
+#[test]
+fn a_negated_exists_of_the_start_filter_is_not_exists() {
+    let Start::Row { mut select, user } = session() else {
+        panic!("a row start");
+    };
+    select.filter = Cond::Not(Box::new(Cond::Exists(Box::new(Exists {
+        from: TableRef {
+            table: id("zn_credential"),
+            alias: id("c"),
+        },
+        join: vec![(col("c", "user"), col("s", "user"))],
+        filter: Cond::True,
+    }))));
+    let s = shape(true);
+    let sql = render::scoped_principal(&PrincipalRead {
+        shape: &s,
+        start: Start::Row { select, user },
+    })
+    .unwrap()
+    .sql;
+    assert!(
+        sql.contains(" AND NOT EXISTS (SELECT 1 FROM \"zn_credential\""),
+        "{sql}"
+    );
+    assert!(!sql.contains("IS NOT TRUE"), "{sql}");
+}

@@ -92,6 +92,8 @@ pub enum Cond {
     Or(Vec<Cond>),
     /// Renders `(<c>) IS NOT TRUE`, never a bare `NOT`. Filters are two-valued: `Not(owner = 7)` keeps
     /// rows where `owner` is NULL, matching `Ne` (`IS DISTINCT FROM`). `Not` of a constant folds.
+    /// Directly around an `Exists`, which is never null, it renders `NOT EXISTS (...)` in a statement
+    /// that neither locks nor writes a row, for the anti join.
     Not(Box<Cond>),
     /// `EXISTS (SELECT 1 FROM <table> AS <alias> WHERE <alias>.tenant_id = $tenant AND
     /// <alias>.tenant_id = <outer>.tenant_id AND <join> AND <filter>)`, where `<outer>` is the nearest
