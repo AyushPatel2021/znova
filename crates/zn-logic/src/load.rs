@@ -1067,13 +1067,16 @@ impl Loader<'_> {
 
 // ── A settle page's rows, found with what their load reads of them | #1086 ──
 
+/// Own columns of rows, by id.
+type OwnRows = HashMap<i64, Vec<Option<Value>>>;
+
 /// The rows of a page that are there ([`Loader::live`]), and what their load reads of them itself.
 #[derive(Debug, Default)]
 pub(crate) struct Live {
     /// The ids found, in id order.
     pub ids: Vec<i64>,
     /// Their own columns with the load's budget, which counted them; `None` once a load took them.
-    read: Option<(HashMap<i64, Vec<Option<Value>>>, ReadBudget)>,
+    read: Option<(OwnRows, ReadBudget)>,
 }
 
 impl Live {

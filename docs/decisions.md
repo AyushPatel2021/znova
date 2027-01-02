@@ -1715,11 +1715,20 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
   `UPDATE`), so a write that made many owners due, a delete's cascade above all, failed on its size alone with
   `ZN-L612` (logic input) or `ZN-L601` (deadline), both `503 ZN-H423`: a data cap (CLAUDE.md rule 18).
   - *The rule.* Each due group's ids, sorted, go in pages of `ZN_RECOMPUTE_PAGE` ids (1,000 by default, 1 to
-    10,000, else `ZN-H508` at start). Per page: the read of what exists, the load, the call, the read of the
-    current values, the `UPDATE` of what changed, then the note of the page's changed rows. Every page of a
+    10,000, else `ZN-H508` at start). Per page: the read of what exists with the own columns the compute
+    needs, the rest of the load, the call, the read of the current values, the `UPDATE` of what changed, then
+    the note of the page's changed rows. Every page of a
     group finishes before the next group starts, so a round keeps its dependency order; a round still runs
     everything due now, and what a page changes is due in the next round (`MAX_ROUNDS` as before). The
     constraint pass pages the same way (the read of what exists and the check per page).
+  - *The due rows are read once* (2027-01-02, #1086; `Loader::live`, `Loader::load_live`). The read of what
+    exists named the ids only, and the load then read the same rows by the same ids for the own columns in the
+    group's `depends`. Both are one statement now, locking when the write meets delete jobs, so a recompute page
+    whose compute reads an own column of its record sends one statement and one round trip less, in every model.
+    A row another transaction held answers with the values it has after the wait (`money.rs`,
+    `a_total_that_waited_for_its_order_is_cut_to_the_currency_it_waited_for`). The rows count against the load's
+    input limit as they arrive, in the one budget the load goes on with. A constraint page keeps the two reads:
+    its root read carries the `ZN-H446` probe, which must be a statement after the lock.
   - *Halving* (as the install's recompute pages, section 5 "A page past the deadline"): a page over a limit is
     tried again at half its ids, down to one row, and the rest of the group keeps the smaller size. Which faults
     halve is the same on every lane (`zn_logic::effects::halves`):
@@ -1743,9 +1752,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
     fault in the `UPDATE` or after it (the read behind a short write that tells a frozen reference,
     `frozen_now`) answers as before (`PageFault::Written`): the page's rows may already hold their new values, so
     a smaller page would read them as unchanged and never mark what depends on them due, leaving stored computes
-    stale without a word. Nothing written is tried again, so nothing is taken back. The read of what exists,
-    before the page, is outside halving on purpose: a `ZN-S335` there answers at once, since that read is ids
-    only. A page of one row still over a limit answers as before (`ZN-H423` on the record API): one record's
+    stale without a word. Nothing written is tried again, so nothing is taken back. The first read of a
+    recompute page halves too since it carries the own columns (#1086); before a constraint page that read is
+    ids only, so it is outside halving on purpose and a `ZN-S335` there answers at once. A page of one row still over a limit answers as before (`ZN-H423` on the record API): one record's
     input or memory, not the data's size.
   - *Reported* (rule 20). The request and job halvings are `zn_settle_halvings_total{lane}` (`request`, `job`;
     no tenant label); a schedule's page puts its halvings on the job's line (`settle_halvings`, with the job id
@@ -1765,17 +1774,18 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
     values, only in pages, so `SYNC_VERSION` stays.
   - *Statements* (rule 17). At or under one page per group every count is exactly what it was, so no route
     budget moves. Each further recompute page of a group costs three statements and its load's (the read of what
-    exists, the load, which sends about a statement per level of the group's `depends` tree, the read of the
-    current values, the `UPDATE`), then the note's walk back from the rows it changed to what depends on them (a
+    exists with the own columns, the rest of the load, which sends about two statements per relation of the
+    group's `depends` tree, one for a reference, the read of the current values, the `UPDATE`), then the note's walk back from the rows it changed to what depends on them (a
     statement per hop, when something does), and one runtime call; each further constraint page one statement
     and its load's; all inside the caller's one transaction. A halving adds the halves' statements and the failed
     page's statements up to its fault, nothing else. Traced (`tests/logic.rs`, `settle_trace_product_delete`): a
-    product deleted with 60 lines over 60 orders, `total` due on each order (a load of two statements: the
-    orders, their lines) then a stored sum of the totals on 12 contacts (two: the contacts, their orders), and a
-    logic constraint on the orders (two: the orders, their contacts), at pages of 10: 67 statements after the
-    walk's, 1 (the walk) + 1 (its notes) + 1 (the delete) + 6 x 5 (`total`: what exists, two loads, the current
-    values, the write) + 6 x 1 (each `total` page's walk back to the contacts) + 2 x 5 (`balance`) + 6 x 3 (the
-    constraint: what exists, two loads), where one page per group sends 17 (3 + 5 + 1 + 5 + 3). In
+    product deleted with 60 lines over 60 orders, `total` due on each order (a load of three statements past
+    the orders' own currency: its decimals, the lines in two) then a stored sum of the totals on 12 contacts
+    (two: the contacts, their orders), and a logic constraint on the orders (two: the orders, their contacts), at
+    pages of 10: 73 statements after the walk's, 1 (the walk) + 1 (its notes) + 1 (the delete) + 6 x 6 (`total`:
+    what exists, three loads, the current values, the write) + 6 x 1 (each `total` page's walk back to the
+    contacts) + 2 x 5 (`balance`) + 6 x 3 (the constraint: what exists, two loads), where one page per group
+    sends 18 (3 + 6 + 1 + 5 + 3); 67 and 17 before the total was cut to its currency (#1086). In
     `settle_pages_keep_group_order` an `echo` page's walk back is two statements (to the order, then its lines).
     The design's first count (53) took every load as one statement and left out the walk back.
   - Not chosen: a page by bytes (the loader already stops at the input limit; halving covers it), or starting a
@@ -4202,9 +4212,9 @@ only wake a worker sooner.
       while they are due for another row (whether the caller reads the deleted one; pinned in `actions.rs`).
       A rule on a related stored value pays for each delete after an op that made it due: under a rule on the
       total of the line's order, n pairs of an update of a line's quantity and a delete of a line of another
-      order send 10n - 5 statements more than under a rule on the order's number (a group run is five: the
-      updated amount and the totals before each delete and the last total at the end, 2n + 1 runs, where the
-      other rule leaves two runs for the end). Accepted,
+      order send 10n - 4 statements more than under a rule on the order's number (a run of the amounts is four, one
+      of the totals six since #1086: the updated amount and the totals before each delete and the last total at
+      the end, 2n + 1 runs, where the other rule leaves one of each for the end). Accepted,
       not batched: which rows such a rule reads is known only by a statement, and each delete is judged on what
       the ops before it leave, so one settle for several deletes would judge an earlier delete on a later op's
       value.
@@ -24081,6 +24091,8 @@ statement meters); none raises a route's budget, but for the decimals a formula'
   These are the SQL formula path, not wired yet (2026-12-29, #938; part 5): the settle computes in the bundle.
 - A formula cut to the currency, computed in the bundle (MO2c, #1086): one statement and one round trip more per page
   that computes it, whatever its records, since the loader reads `currency.decimals` as a relation of its own.
+  It also needs the record's own `currency`, which would have been a second one in a settle; the read that finds
+  the due rows brings it (2.2 "Settle pages", "The due rows are read once").
   An order with its lines sends 23 statements in 22 round trips (21 in 20 with a fixed scale), by two reads:
   - before the insert (`zn_logic::prepare`), where the new order has no lines yet and the decimals are all it reads;
   - in the settle, beside the lines.

@@ -257,12 +257,11 @@ fn input_limit_halves_and_succeeds() -> Result {
         let (answer, halved) = set_terms(&s, 3, "new").await?;
         assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
         assert!(echoing(&s, 3, "new", 20).await);
-        // The page of 20 failed in its load and was tried again as two pages of 10: one page of 10
-        // more (5 statements) and the failed page's read of what exists and its load, refused at
-        // its first statement; no write.
+        // The page of 20 failed in its first read, which brings the descriptions the echo reads, and
+        // was tried again as two pages of 10: that read and one page of 10 more (4 statements).
         zn_testkit::Budget {
-            statements: fits.statements + 5 + 2,
-            round_trips: fits.round_trips + 5 + 2,
+            statements: fits.statements + 4 + 1,
+            round_trips: fits.round_trips + 4 + 1,
         }
         .check("a page over the input limit, halved", halved)?;
         assert_eq!(s.state.runtime().settle_stats().request, 1);
@@ -381,8 +380,8 @@ fn constraint_pass_halves_on_the_request_lane() -> Result {
         assert!(echoing(&s, 3, "new", 20).await);
         // Rule 17: the whole write with both halvings, each failed page's statements included.
         zn_testkit::Budget {
-            statements: 27,
-            round_trips: 26,
+            statements: 24,
+            round_trips: 23,
         }
         .check("a constraint page halved on the request lane", halved)?;
         let stats = s.state.runtime().settle_stats();
@@ -412,8 +411,8 @@ fn constraint_pass_halves_on_the_job_lane() -> Result {
         assert!(echoing(&s, 1, "By the job", 20).await);
         // Rule 17: the whole pass (claim, the schedule's write with both halvings, the job's end).
         zn_testkit::Budget {
-            statements: 37,
-            round_trips: 29,
+            statements: 34,
+            round_trips: 26,
         }
         .check("a constraint page halved on the job lane", halved)?;
         let stats = s.state.runtime().settle_stats();

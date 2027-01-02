@@ -93,7 +93,7 @@ fn a_delete_reaching_more_than_a_page_recomputes_every_row_it_reaches() -> Resul
         // The delete with its checks and recomputes; its walk is the lock (of the roots, the rows
         // something hangs from and the rows a link targets), the declare and the first page, sent
         // together: three statements of one round trip (two before the lock, #741).
-        assert_eq!((default.statements, default.round_trips), (13, 10));
+        assert_eq!((default.statements, default.round_trips), (12, 9));
         // A page one row larger than the walk still holds all of it.
         let roomy = delete_a_group(Some(ROWS + 1)).await?;
         assert_eq!(

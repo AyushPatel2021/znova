@@ -10,7 +10,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::shop::{ALICE, CURRENCY, MIA, Patch, RICH, order, shop_patched};
-use common::{ACME, Result, Server, USER, err};
+use common::{ACME, Result, Server, USER, err, someone_waits_for_a_row};
 use serde_json::{Value as Json, json};
 use zn_testkit::measure;
 
@@ -2568,12 +2568,7 @@ fn a_switch_cuts_the_total_its_write_set_recomputes() -> Result {
             for line_first in [true, false] {
                 let number = format!("W{n}{}", u8::from(line_first));
                 let id = one_order(&s, &number, "10.5").await?;
-                let find = json!({"filter": ["order", "=", id], "fields": ["price"]});
-                let (status, found) = s
-                    .post(ACME, ALICE, "sales:order_line", "search", &find)
-                    .await?;
-                assert_eq!(status, StatusCode::OK, "{found}");
-                let line = found["records"][0]["id"].as_i64().ok_or("no line")?;
+                let line = line_of(&s, id).await?;
                 let mut ops = [
                     update("sales:order_line", line, &json!({"price": to})),
                     update("sales:order", id, &json!({"currency": jpy})),
@@ -2665,7 +2660,7 @@ fn a_settle_group_writing_a_currency_and_an_input_cuts_the_amount_it_feeds() -> 
             [("G1", "5.5", "5.50", "11"), ("G2", "5.25", "5.25", "11")]
         {
             let id = one_order(&s, number, price).await?;
-            let at = the_line(&s, id).await?.0;
+            let at = line_of(&s, id).await?;
             let line = line_record(&s, at).await?;
             assert_eq!(line["fee"], json!(before), "{number}: {line}");
             let ((status, body), _) =
@@ -2708,4 +2703,59 @@ fn only_a_total_cut_to_the_currency_reads_its_decimals() -> Result {
         }
         Ok(())
     })?
+}
+
+/// A settle finds its due rows and reads what the compute needs of them in one locking statement
+/// (docs/decisions.md 2.2 "Settle pages"): an order another transaction is moving to the yen is
+/// waited for, and the total is cut to the currency it has after the wait.
+#[test]
+fn a_total_that_waited_for_its_order_is_cut_to_the_currency_it_waited_for() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(1_000, DEPOSIT).await?;
+        let (jpy, _) = yen_and_dinar(&s).await?;
+        let id = one_order(&s, "V1", "10.5").await?;
+        let line = line_of(&s, id).await?;
+        let version = line_record(&s, line).await?["version"].clone();
+        let other = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
+        other
+            .script(&format!(
+                "BEGIN; UPDATE sales_order SET currency = {jpy}, total = 11 WHERE id = {id}"
+            ))
+            .await?;
+        let body = json!({"version": version, "values": {"price": "12.34"}});
+        let write = s.patch(ACME, ALICE, "sales:order_line", line, &body);
+        let commit = async {
+            let mut waits = false;
+            for _ in 0..1_000 {
+                waits = someone_waits_for_a_row(&s).await;
+                if waits {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            other.script("COMMIT").await?;
+            Result::Ok(waits)
+        };
+        let (answer, waited) = tokio::join!(write, commit);
+        let (status, body) = answer?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(waited?, "the settle waited for the order");
+        let order = read_order(&s, id).await?;
+        assert_eq!(
+            (&order["currency"], &order["total"]),
+            (&json!(jpy), &json!("12")),
+            "{order}"
+        );
+        Ok(())
+    })?
+}
+
+/// The id of the one line of order `id`.
+async fn line_of(s: &Server, id: i64) -> Result<i64> {
+    let find = json!({"filter": ["order", "=", id], "fields": ["price"]});
+    let (status, found) = s
+        .post(ACME, ALICE, "sales:order_line", "search", &find)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    Ok(found["records"][0]["id"].as_i64().ok_or("no line")?)
 }

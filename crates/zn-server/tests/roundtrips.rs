@@ -1123,9 +1123,10 @@ fn keyed_cases(
         ),
         (
             create(
-                // The write up to the failing insert, its rollback, then one collision statement.
+                // The write up to the failing insert, its rollback, then one collision statement. The
+                // new order's total reads the decimals of its currency before the insert (#1086).
                 "a keyed create whose number is taken: the conflicts in one statement more",
-                budget(10, 8),
+                budget(11, 9),
                 "S1",
                 StatusCode::CONFLICT,
             ),

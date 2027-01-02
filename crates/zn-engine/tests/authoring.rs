@@ -578,18 +578,25 @@ fn a_mode_only_on_a_cut_and_a_scale_up_to_255() {
             "{formula}"
         );
     }
+    // A mode without a cut; the quantity's own decimals, uncut, are refused into money beside it.
+    let mode = (code::FORMULA_MODE, "sales".to_owned(), format!("{f}/mode"));
     for formula in [
         json!({"op": "add", "args": [q(), q()], "mode": "down"}),
         json!({"op": "sub", "args": [q(), q()], "mode": "up"}),
         json!({"op": "mul", "args": [q(), q()], "mode": "half_even"}),
-        json!({"op": "round", "args": [q()], "scale": 2, "mode": "half_up"}),
     ] {
         assert_eq!(
             findings(subtotal(&formula, &["quantity"])),
-            vec![(code::FORMULA_MODE, "sales".to_owned(), format!("{f}/mode"))],
+            vec![
+                (code::MONEY_TARGET, "sales".to_owned(), f.clone()),
+                mode.clone()
+            ],
             "{formula}"
         );
     }
+    // The default mode, written out.
+    let written = json!({"op": "round", "args": [q()], "scale": 0, "mode": "half_up"});
+    assert_eq!(findings(subtotal(&written, &["quantity"])), vec![mode]);
     // Nested: the pointer names the node.
     let nested = json!({"op": "round", "args": [{"op": "add", "args": [q(), q()], "mode": "down"}], "scale": 2});
     assert_eq!(

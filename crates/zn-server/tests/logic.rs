@@ -517,15 +517,15 @@ fn settle_at_one_page_sends_todays_count() -> Result {
         );
         // Ten owners due fit one page: what the update sent before pages.
         zn_testkit::Budget {
-            statements: 14,
-            round_trips: 13,
+            statements: 13,
+            round_trips: 12,
         }
         .check("ten owners due, one page", ten)?;
-        // One more owner is one page more: what exists, the load (the lines, then their orders:
-        // two statements), the current values, the write.
+        // One more owner is one page more: the lines that exist with their own columns, their
+        // orders, the current values, the write.
         zn_testkit::Budget {
-            statements: ten.statements + 5,
-            round_trips: ten.round_trips + 5,
+            statements: ten.statements + 4,
+            round_trips: ten.round_trips + 4,
         }
         .check("eleven owners due, two pages", eleven)?;
         assert!(echoing(&s, 2, "new", 10).await);
@@ -549,13 +549,13 @@ fn settle_pages_keep_group_order() -> Result {
         // page of `echo` and of what the echoes made due (decisions 2.3, "One settle order"). A `seen`
         // page between `echo` pages would count a page of echoes and be written again, and a second
         // round of `seen` would read every line again to write nothing: the count would show both.
-        // Two pages more than one page each: `echo` 5 statements a page (what exists, two loads,
-        // the current values, the write) and 2 to walk its changes back to the lines of the order,
-        // `seen` 7 (four loads: the lines, their orders, the orders' lines in two). Its second round
-        // cost 6 more a page before the settle order (#992).
+        // Two pages more than one page each: `echo` 4 statements a page (the lines that exist with
+        // their own columns, their orders, the current values, the write) and 2 to walk its changes
+        // back to the lines of the order, `seen` 6 (the lines, their orders, the orders' lines in two,
+        // the current values, the write). Its second round came on top before the settle order (#992).
         zn_testkit::Budget {
-            statements: one_page.statements + 2 * (5 + 2 + 7),
-            round_trips: one_page.round_trips + 2 * (5 + 2 + 7),
+            statements: one_page.statements + 2 * (4 + 2 + 6),
+            round_trips: one_page.round_trips + 2 * (4 + 2 + 6),
         }
         .check("25 lines, two groups in pages of 10", sent)?;
         // The values equal a fresh recompute: every line echoes the terms, and sees all 25.
@@ -605,8 +605,8 @@ fn settle_trace_product_delete() -> Result {
         assert_eq!(warm.0, StatusCode::NO_CONTENT, "{}", warm.1);
         // Product 8: six orders and six contacts, one page per group: what the delete sent before
         // pages, 18 statements after the walk's: the walk, its notes, the delete; `total` 6 (what
-        // exists, three loads: the orders, their currencies, for the decimals of the cut (#1086),
-        // and their lines; the current values, the write), the contacts reached 1, `balance` 5, the
+        // exists with its currency, three loads: the decimals of the currencies, for the cut (#1086),
+        // and the lines in two; the current values, the write), the contacts reached 1, `balance` 5, the
         // constraint 3 (what exists, two loads). The walk's lock rides in its declare's round trip:
         // one statement, no round trip (decisions 2.2).
         let (small, one_page) = zn_testkit::measure(s.delete(ACME, mia, "sales:product", 8)).await;
@@ -697,10 +697,10 @@ fn update_making_250_owners_due_succeeds() -> Result {
         let (_, one_page) = set_terms(&s, 2, "new").await?;
         let (answer, paged) = set_terms(&s, 3, "new").await?;
         assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
-        // 25 pages: 24 more than one, five statements each; no data cap.
+        // 25 pages: 24 more than one, four statements each; no data cap.
         zn_testkit::Budget {
-            statements: one_page.statements + 24 * 5,
-            round_trips: one_page.round_trips + 24 * 5,
+            statements: one_page.statements + 24 * 4,
+            round_trips: one_page.round_trips + 24 * 4,
         }
         .check("250 owners due in pages of 10", paged)?;
         assert!(echoing(&s, 3, "new", 250).await);
