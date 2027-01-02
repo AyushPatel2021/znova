@@ -44,6 +44,10 @@ pub const DISABLED_KEPT: &str = "ZN-M011";
 /// A module relation would start with a reserved prefix: `zn_` (the framework's tables) or `pg_`
 /// (Postgres' catalog); decisions 7.1 "Reserved module names".
 pub const RESERVED_RELATION: &str = "ZN-M161";
+/// Warning: a bridge that was active waits for a module, and what the database holds of it is kept,
+/// not loaded; or a required field of one that returned may hold no value (docs/decisions.md 5 "A
+/// held bridge").
+pub const HELD: &str = "ZN-M280";
 
 pub(crate) fn error(
     code: &'static str,

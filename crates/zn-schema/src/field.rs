@@ -132,7 +132,11 @@ impl Planner<'_> {
                 code::REQUIRED_NEEDS_DEFAULT,
                 site.module(),
                 site.pointer,
-                format!("required field {} is added to a table that may hold rows", site.subject),
+                format!(
+                    "{}required field {} is added to a table that may hold rows",
+                    self.on_return(site.module()),
+                    site.subject
+                ),
                 Some("give it a default, or add it optional and make it required after a backfill migration".into()),
             ));
             return;

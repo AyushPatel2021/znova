@@ -13,6 +13,7 @@ use zn_engine::manifest::Manifest;
 use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
 use zn_install::{Executor, Module, State};
+use zn_schema::{Declared, Recorded};
 use zn_server::admission::{Holds, tenant_admission};
 use zn_server::config::Config;
 use zn_server::local::Local;
@@ -161,14 +162,18 @@ pub async fn token(env: &Env, request: &TokenRequest) -> Result<Created, CliErro
     // No migrations and no release check: an administrator must get back in during a broken
     // upgrade. Only the users must be the installed ones.
     let open = Open::new(&config, modules).await?;
-    principal_matches(&open.state.target, &manifests)?;
+    let installed = open.state.target.modules(&Recorded::default());
+    principal_matches(installed.active(), &manifests)?;
     let host = request.host.as_str();
     let Some(tenant) = open.control.tenant_for_host(host).await? else {
         return Err(CliError::Tenant(format!(
             "no active tenant has the host {host}; create one with zn tenant create"
         )));
     };
-    let registry = Registry::load(&open.state.target, &open.state.catalog()?)
+    let registry = open
+        .state
+        .target
+        .registry(&open.state.catalog()?)
         .map_err(zn_install::InstallError::Manifests)?;
     let shape = principal(&registry, request.role.as_deref())?;
     // Reads only: the installed schema without the module logic.
@@ -322,8 +327,8 @@ fn semver(v: &str) -> Option<(u64, u64, u64)> {
 ///
 /// # Errors
 /// `ZN-C708`: nothing installed, an older release on the module path, or another one.
-pub fn release_matches(installed: &[Manifest], target: &[Manifest]) -> Result<(), CliError> {
-    if installed == target {
+pub fn release_matches(installed: &Declared, target: &[Manifest]) -> Result<(), CliError> {
+    if *installed == target {
         return Ok(());
     }
     if installed.is_empty() {
@@ -336,7 +341,7 @@ pub fn release_matches(installed: &[Manifest], target: &[Manifest]) -> Result<()
     let mut other = Vec::new();
     for t in target {
         let name = &t.module.name;
-        match installed.iter().find(|i| &i.module.name == name) {
+        match installed.module(name) {
             Some(i) => match (semver(&i.module.version), semver(&t.module.version)) {
                 (Some(a), Some(b)) if b < a => lower.push(format!(
                     "{name} {} (installed {})",
@@ -348,12 +353,9 @@ pub fn release_matches(installed: &[Manifest], target: &[Manifest]) -> Result<()
             None => other.push(format!("{name} {} (not installed)", t.module.version)),
         }
     }
-    for i in installed {
-        if !target.iter().any(|t| t.module.name == i.module.name) {
-            other.push(format!(
-                "{} (installed, not on ZN_MODULE_PATH)",
-                i.module.name
-            ));
+    for (name, _) in installed.versions() {
+        if !target.iter().any(|t| t.module.name == name) {
+            other.push(format!("{name} (installed, not on ZN_MODULE_PATH)"));
         }
     }
     if !lower.is_empty() && other.is_empty() {
@@ -720,7 +722,7 @@ mod tests {
     }
 
     fn refused(installed: &[Manifest], target: &[Manifest]) -> String {
-        match release_matches(installed, target) {
+        match release_matches(&installed.to_vec().into(), target) {
             Ok(()) => panic!("accepted"),
             Err(e) => {
                 assert_eq!(e.code(), "ZN-C708");
@@ -734,7 +736,7 @@ mod tests {
         let a1 = manifest("a", "1.0.0");
         let a2 = manifest("a", "1.1.0");
         let b1 = manifest("b", "1.0.0");
-        assert!(release_matches(std::slice::from_ref(&a1), std::slice::from_ref(&a1)).is_ok());
+        assert!(release_matches(&vec![a1.clone()].into(), std::slice::from_ref(&a1)).is_ok());
         assert!(refused(&[], std::slice::from_ref(&a1)).contains("run zn migrate first"));
         let older = refused(std::slice::from_ref(&a2), std::slice::from_ref(&a1));
         assert!(older.contains("older release"), "{older}");

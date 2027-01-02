@@ -135,6 +135,14 @@ impl<'a> Inventory<'a> {
         }
     }
 
+    /// Without the models and fields other modules than `modules` declare.
+    pub fn only(mut self, modules: &[Manifest]) -> Self {
+        let named = |name: &str| modules.iter().any(|m| m.module.name == name);
+        self.models.retain(|key, _| named(&key.module));
+        self.fields.retain(|key, _| named(&key.declared_by));
+        self
+    }
+
     pub fn model_key(&self, model_id: &str) -> Option<&ModelKey> {
         self.by_id.get(model_id)
     }

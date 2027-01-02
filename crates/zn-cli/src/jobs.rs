@@ -21,7 +21,6 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use zn_auth::{AuthConfig, BreachedFile};
 use zn_engine::manifest::Manifest;
-use zn_engine::registry::Registry;
 use zn_install::State;
 use zn_jobs::{Requeue, RequeuePage, Requeued};
 use zn_server::admission::{Holds, tenant_admission};
@@ -164,7 +163,9 @@ pub async fn requeue(env: &Env, request: &RequeueRequest, io: &mut Io<'_>) -> Re
             "no active tenant has the host {host}"
         )));
     };
-    let registry = Registry::load(&installed.target, &installed.catalog()?)
+    let registry = installed
+        .target
+        .registry(&installed.catalog()?)
         .map_err(zn_install::InstallError::Manifests)?;
     let state = AppState::new(
         db.clone(),

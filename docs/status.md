@@ -278,6 +278,12 @@ its rule reads before it is judged, an unreadable record answers like a missing 
 compute groups by the plan's rank, so each reads final values and is written once
 (`crates/zn-server/tests/settle_order.rs`).
 
+A bridge whose other module is not installed waits without holding up anyone (#1083; decisions 5 "A held bridge"):
+`zn_schema::modules` is the one answer to which modules are active, the planner compares the active ones only, and what
+a bridge holds from before stays until it returns (`zn_schema_release.held` and `loose`, `install-0016-held`). Next: the
+data half, which fills the stored computes of a bridge that becomes active (`install-0017-active`), and a required stored
+compute added to a table with records.
+
 ## Tooling, private research, release checklist
 
 Node is pinned in `.nvmrc`; CI is GitHub-hosted only; research lives in a private repository. Full text:

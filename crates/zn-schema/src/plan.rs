@@ -10,6 +10,9 @@ use zn_engine::physical::{Catalog, FieldKey, ModelKey, ObjectKind, object_name};
 use zn_sql::Ident;
 use zn_sql::ddl::{self, AppRole, DdlOp};
 
+use crate::loose::Loose;
+use crate::modules::Held;
+
 /// `lock_timeout` every plan runs with (`docs/decisions.md` section 5); the executor retries on timeout.
 pub const LOCK_TIMEOUT_MS: u32 = 3000;
 
@@ -50,6 +53,23 @@ pub struct PlanInput<'a> {
     pub numbered_held: bool,
     /// How the plan makes id columns ([`Ids`], docs/decisions.md 5 "Ids generated always").
     pub ids: Ids,
+    /// How the bridges among `target` are taken ([`Bridges`]).
+    pub bridges: Bridges<'a>,
+    /// The loose columns the newest release recorded ([`Loose`]).
+    pub loose: &'a [Loose],
+}
+
+/// How a plan takes the bridges that wait (docs/decisions.md 5 "A held bridge", #1083).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Bridges<'a> {
+    /// Judged with [`crate::modules()`], from the bridges the newest release recorded as waiting
+    /// (none for a release of a framework that did not know of them): only the active modules are
+    /// planned, and nothing of a held bridge is retired.
+    Judged(&'a [Held]),
+    /// As the planner did before it knew of them: every module of `target` is planned, a waiting
+    /// bridge like any other. Only to plan a release recorded without its steps again, by such a
+    /// framework, so it hashes to the plan it recorded.
+    AsListed,
 }
 
 /// How a plan makes the id columns of model tables (docs/decisions.md 5 "Ids generated always",
@@ -307,6 +327,9 @@ pub struct Plan {
     /// Target modules that are dev builds (files switched off in `module.ts`), sorted. Such a plan is
     /// applied only to a dev database (docs/decisions.md section 5); see [`Plan::has_disabled`].
     pub disabled: Vec<String>,
+    /// The loose columns once the plan has run, for the release to record. Not part of the script,
+    /// so not of its hash.
+    pub loose: Vec<Loose>,
 }
 
 impl Plan {
@@ -394,8 +417,8 @@ impl std::error::Error for PlanError {}
 
 impl<'a> PlanInput<'a> {
     /// The input of a plan over a database this framework wrote: `file` fields as references, the
-    /// installed numbered fields' indexes held, ids generated always, and no index for a declared
-    /// path. Every plan that is made to run sets [`PlanInput::path_indexes`]; the other fields
+    /// installed numbered fields' indexes held, ids generated always, no bridge recorded as waiting,
+    /// no loose column, and no index for a declared path. Every plan that is made to run sets [`PlanInput::path_indexes`]; the other fields
     /// differ from these only over a release of a framework from before
     /// (`PlanInput { ids, ..PlanInput::new(..) }`).
     #[must_use]
@@ -417,6 +440,8 @@ impl<'a> PlanInput<'a> {
             older_files: false,
             numbered_held: true,
             ids: Ids::Held,
+            bridges: Bridges::Judged(&[]),
+            loose: &[],
         }
     }
 }

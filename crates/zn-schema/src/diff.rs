@@ -174,13 +174,18 @@ impl Planner<'_> {
                 site.module(),
                 &format!("{}/required", site.pointer),
                 format!(
-                    "{} becomes required while rows may hold no value",
+                    "{}{} becomes required while rows may hold no value",
+                    self.on_return(site.module()),
                     site.subject
                 ),
                 Some(
                     "backfill it in a migration, then make it required in the next release".into(),
                 ),
             ));
+        } else if self.is_loose(site.key) {
+            if new.required {
+                self.still_loose(site.module(), site.pointer, &site.subject);
+            }
         } else if old.required && !new.required {
             let op = DdlOp::DropNotNull {
                 table: site.table.clone(),
@@ -277,7 +282,8 @@ impl Planner<'_> {
     /// and after). Nothing is rewritten: the handle has never held a value (every write to a file
     /// field was refused), so it has nothing to copy or archive. A required reference is added
     /// `NOT NULL` without a default: a table with a required file field holds no row, since no
-    /// write could ever set the handle. An optional field made required in the same release is
+    /// write could ever set the handle; unless its module waited meanwhile, then the reference is
+    /// added loose ([`crate::Loose`]). An optional field made required in the same release is
     /// refused with `ZN-M020`, as for any column: its rows may hold no file.
     pub(crate) fn move_file_handle(
         &mut self,
@@ -293,7 +299,8 @@ impl Planner<'_> {
                 module,
                 &format!("{pointer}/required"),
                 format!(
-                    "{} becomes required while rows may hold no file",
+                    "{}{} becomes required while rows may hold no file",
+                    self.on_return(module),
                     site.subject
                 ),
                 Some("set a file on every row in a migration, then make it required in the next release".into()),
@@ -307,7 +314,13 @@ impl Planner<'_> {
         if !self.take_column(site.table, &col, what, module, pointer) {
             return;
         }
-        if old.required {
+        // The handle of a bridge that waited is loose, and records made meanwhile hold no file.
+        let loose = self.is_loose(site.key);
+        if loose && new.required {
+            self.loosen(site.key, site.table, &col);
+            self.still_loose(module, pointer, &site.subject);
+        }
+        if old.required && !loose {
             let op = DdlOp::DropNotNull {
                 table: site.table.clone(),
                 column: handle.clone(),
@@ -318,7 +331,7 @@ impl Planner<'_> {
         let column = Column {
             name: col.clone(),
             ty: ColumnType::Bigint,
-            not_null: new.required,
+            not_null: new.required && !loose,
             default: None,
         };
         let op = DdlOp::AddColumn {

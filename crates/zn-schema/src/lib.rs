@@ -12,7 +12,10 @@ mod column;
 mod constraint;
 mod diff;
 mod field;
+mod held_keys;
 mod inventory;
+mod loose;
+pub mod modules;
 mod names;
 mod objects;
 mod path_index;
@@ -21,11 +24,14 @@ mod planner;
 mod record;
 mod retire;
 
+pub use held_keys::{HeldKey, held_keys};
+pub use loose::Loose;
+pub use modules::{Declared, Held, Kept, Modules, Recorded, dev_builds, modules};
 pub use record::{current_id, installed_after};
 
 pub use plan::{
-    CatalogChange, DESC_MARK, Ids, LOCK_TIMEOUT_MS, PathColumn, PathIndex, Phase, Plan, PlanError,
-    PlanInput, Retired, Risk, Stage, Step,
+    Bridges, CatalogChange, DESC_MARK, Ids, LOCK_TIMEOUT_MS, PathColumn, PathIndex, Phase, Plan,
+    PlanError, PlanInput, Retired, Risk, Stage, Step,
 };
 
 /// Plans the DDL that takes the database from `input.installed` to `input.target`.

@@ -16,8 +16,8 @@
 //! (`PlanInput::path_indexes`), never from the installed manifests, so a database installed before
 //! these indexes existed gets them on its next plan.
 //!
-//! An index whose model or field is retired, or whose file a dev build switched off, stays: retiring
-//! touches nothing physical, and a switched-off file plans nothing.
+//! An index whose model or field is retired, belongs to a bridge that waits, or whose file a dev
+//! build switched off, stays: retiring touches nothing physical, and the others plan nothing.
 
 use std::collections::BTreeMap;
 
@@ -62,7 +62,7 @@ impl Planner<'_> {
         let mut wanted: BTreeMap<PathIndex, Wanted> = BTreeMap::new();
         // One list with the registry's (`zn_engine::paths::planned`): orders first, so an index an
         // order and a filter share is planned for the order, then the filter paths.
-        for planned in planned(self.target) {
+        for planned in planned(self.modules.active()) {
             let columns: Option<Vec<PathColumn>> = planned
                 .terms()
                 .iter()

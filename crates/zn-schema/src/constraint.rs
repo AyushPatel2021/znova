@@ -213,10 +213,16 @@ fn resolve(
 
 // ── gapless numbering | docs/decisions.md 7.17 part 4 ──
 impl Planner<'_> {
+    /// Whether the installed numbered field `key` is known to hold its unique index. Not when its
+    /// module waited until now: the release that built the missing ones (#573) planned nothing of it.
+    pub(crate) fn numbers_held(&self, key: &FieldKey) -> bool {
+        self.numbered_held && self.modules.returning(&key.declared_by).is_none()
+    }
+
     /// The unique index of every new numbered field: `(tenant_id, scope columns..., column)
     /// NULLS NOT DISTINCT WHERE column IS NOT NULL`, built concurrently, whole through the trash. A
     /// field installed numbered keeps the index it was installed with, unless the state does not
-    /// say the installed ones hold theirs (`numbered_held`, #573): then each installed numbered
+    /// say the installed ones hold theirs ([`Planner::numbers_held`], #573): then each installed numbered
     /// field of the target gets the same step, which the executor skips where the index is built
     /// and valid. Gaining or losing a sequence on an installed field is refused (`ZN-H818`,
     /// `diff.rs`).
@@ -227,7 +233,7 @@ impl Planner<'_> {
             .iter()
             .filter(|(key, e)| {
                 e.field.sequence.is_some()
-                    && (!self.numbered_held || !self.old.fields.contains_key(*key))
+                    && (!self.numbers_held(key) || !self.old.fields.contains_key(*key))
             })
             .map(|(k, e)| (k.clone(), e.clone()))
             .collect();

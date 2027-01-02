@@ -223,8 +223,8 @@ fn write_plan(
     write_framework(out, pending)?;
     let installed: Vec<String> = state
         .target
-        .iter()
-        .map(|m| format!("{} {}", m.module.name, m.module.version))
+        .versions()
+        .map(|(name, version)| format!("{name} {version}"))
         .collect();
     writeln!(
         out,
@@ -719,6 +719,7 @@ mod tests {
             catalog: vec![],
             warnings: vec![],
             disabled: vec!["demo".to_owned()],
+            loose: vec![],
         };
         let mut out = Vec::new();
         write_plan(&mut out, &[], (&State::default(), true), None, &plan, "abc")?;
@@ -787,6 +788,7 @@ mod tests {
                 catalog: vec![],
                 warnings: vec![],
                 disabled: vec![],
+                loose: vec![],
             },
             plan_sha256: "abc".to_owned(),
             release: None,

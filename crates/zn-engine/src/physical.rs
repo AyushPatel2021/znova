@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
 use zn_sql::{Ident, IdentError};
 
 use crate::manifest::{Field, FieldKind};
@@ -134,7 +135,7 @@ fn fnv1a(text: &str) -> u32 {
 }
 
 /// A model, identified by its owning module and its stable id there.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ModelKey {
     pub module: String,
     pub stable_id: u32,
@@ -142,7 +143,7 @@ pub struct ModelKey {
 
 /// A field, identified by its model, the module that declared it (the owner or an extension) and its
 /// stable id within that pair.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FieldKey {
     pub model: ModelKey,
     pub declared_by: String,

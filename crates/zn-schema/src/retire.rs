@@ -129,6 +129,7 @@ impl Planner<'_> {
         self.changes
             .push(CatalogChange::RetireField { field: key.clone() });
         if entry.field.required
+            && !self.is_loose(key)
             && matches!(storage(entry.field), Storage::Column(_))
             && let (Some(table), Some(col)) = (
                 self.tables.get(&key.model).cloned(),
@@ -194,7 +195,8 @@ impl Planner<'_> {
     /// Whether `module`, as it is to be installed, switched off the file that defines one of `ids`
     /// (a model's installed and current id).
     fn disabled_by(&self, module: &str, ids: &[&str]) -> bool {
-        self.target
+        self.modules
+            .active()
             .iter()
             .filter(|m| m.module.name == module)
             .any(|m| ids.iter().any(|id| m.disables_model(id)))

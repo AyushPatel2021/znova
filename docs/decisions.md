@@ -6603,6 +6603,15 @@ measured unless marked as a guess.
   directly in `depends`; transitive dependencies are not enough, and a module never sees fields a
   dependent module added to its models (also inside its record rules and constraints). A bridge with a
   missing dependency is inactive (a warning), never an error.
+  - **One answer to "which modules are active"** (2027-01-01, #1083). A bridge is active when every module it
+    lists is installed and active itself; any other module always is (a missing dependency is its error). Only
+    `zn_engine::registry::active` says so, and the registry resolves with it. `zn_schema::modules` adds what the
+    database holds: a bridge that was active before and waits now is **held**, with its definitions as last active
+    and the stable key of each model of another module it names. Reason: five places each had their own reading of
+    a waiting bridge, and each was wrong in its own way. The guard is a type, not a scan: the manifests a release
+    recorded are a `zn_schema::Declared`, which can be compared with a module path but is no list of manifests, so
+    a reader that wants some has to ask `Declared::modules`. `Declared::as_listed` is the one way around it, for a
+    release recorded without its steps, which must plan as it was recorded.
 - **Names:** SQL reserved words (`order`, `user`, `group`) are valid model and field names, because
   every identifier is quoted. Refused: `__` (the separator of physical names), the system columns, the
   hidden Postgres columns (`xmin`, `xmax`, `cmin`, `cmax`, `ctid`, `tableoid`), an `_id`/`_ids` suffix,
@@ -11077,6 +11086,68 @@ election (nothing stored).
     `schema.lock.json`) and the physical catalog (table and column of every model and field by stable
     key; a renamed model keeps its table, so the registry resolves names through it). A target equal to the
     newest release's target plans and records nothing.
+  - **A held bridge** (2027-01-02, #1083). A bridge that was active and waits again, since a module it joins
+    was taken off the module path, keeps its tables, columns, values and foreign keys; nothing of it is retired,
+    planned or loaded until it returns. The planner judges that itself (`PlanInput::bridges`), so no caller can
+    leave it out, and compares the active modules only. Its three moves:
+    - *Active to held.* One kind of step: `DROP NOT NULL`, in the expand (R0), for each required column without a
+      default that it has on a model that stays, since new records hold no value in it. Such a column is **loose**:
+      its field is required and it has no `NOT NULL`. The step takes the relax wait of any field made optional
+      (section 3). Asked of every held bridge at each plan, not only at the move: one built on another bridge needs
+      it when only that one returns.
+    - *Held to held.* Nothing, whatever its manifest says by now. Only the names it takes are reserved, so another
+      module cannot take one of its columns (`ZN-M007`).
+    - *Held to active.* Compared with its definitions as last active, as any module is, with the models of other
+      modules followed through a rename by their stable ids. An extension whose model is gone is left out.
+    A loose column stays loose on the return, because records made meanwhile are empty in it: the plan says so
+    (`ZN-M280`) and the server still refuses a new record without the value. Setting `NOT NULL` again is #987, whose
+    work list `loose` is. A field that is optional on the return leaves the list; one that became required while
+    the bridge waited is refused (`ZN-M020`), as is a required plain field it brings, and the text names the module
+    that made it active, since nobody changed the bridge. Taken off the module path, a held bridge is retired like
+    any module; one that never was active leaves nothing. Its foreign keys stay while it waits, unlike a retired
+    field's: its data must be right on the return, and a key dropped once could not be validated again.
+    A release recorded without its steps, by a framework from before this, is planned again with every module as
+    listed (`Bridges::AsListed`), so it hashes to what it recorded.
+
+    *The run.* `state.installed` holds a waiting bridge's header alone, with the version on the module path now:
+    a start and a run compare its version like any other's (so a release that raises only that is a newer one),
+    and nothing else of it is compared. One that held nothing is no removal when it goes, and needs no
+    `--downgrade`. Its data files are not checked while it waits, since they name models that are not loaded; the
+    run that makes it active checks and loads them. The install's wait for delete jobs follows its `cascade`
+    references too. *Databases of before* hold a waiting bridge as if it were active, `NOT NULL` included, so a
+    record of the model it extends cannot be made: the next run toward the same target frees those columns as a
+    release of its own (only its own work, so it waits for the tenants behind a pending release as all such work
+    does), and the run after it has nothing to do. *The relaxed list* (section 3) has the loose columns for as
+    long as they are loose, since a page sorted by one would lose records without it: a contract leaves them out of
+    its delete in the same statement, and every run lists them again at its start (one statement, none without a
+    loose column), because an older `zn` empties the whole list and leaves no trace of it. *Going back* to the
+    older `zn` while a bridge with a required plain field without a default waits is refused (`ZN-M020`) and
+    changes nothing: that planner takes the bridge for a new one.
+  - **The columns of a release row** (2027-01-02, #1083). What a release says beyond the state is a column of
+    `zn_schema_release`, never a key of `state`: the release before refuses an unknown key, and selects its columns
+    by name. Each new column adds its row here. "Copied" says whether the next release starts from the value of
+    the one before it.
+
+    | Column | Written by | Null means | Copied to the next release |
+    |---|---|---|---|
+    | `phase` | the insert (`expanding`), then the finish of the expand and of the contract | never null | no |
+    | `plan_sha256` | the insert; the mark that takes out refused numbered builds | never null | no |
+    | `state` | the insert | never null | yes, changed by the plan |
+    | `created_at` | the insert | never null | no |
+    | `numbered_indexes` | the insert, true; the same mark sets it to false | never null; false: recorded before #573, or its builds were refused | no |
+    | `sync_sha256` | the insert | recorded before #849: a tenant is behind by time alone | no |
+    | `ids_always` | the insert, true | never null; false: recorded before #754, the next plan flips the ids | no |
+    | `steps` | the insert; the same mark; set to null by the contract | recorded before #985, or contracted: planned again | no |
+    | `held` | the insert | recorded before #1083: every bridge that waits now is taken as held, with its entry in `state.installed` as what it keeps | yes, judged again by each release |
+    | `loose` | the insert | recorded before #1083, or by an older `zn` between two newer ones: the list of the newest release before it that has one | yes, less the columns settled |
+
+    `held` and `loose` come with `install-0016-held` (R0: two nullable columns without default). `held` lists the
+    bridges that wait, each with what it waits for and, when it was active before, its definitions as last active
+    (section 4 "One answer to which modules are active"). `loose` lists the required fields whose column has no
+    `NOT NULL`. An empty list is an answer, null is none. A start that does not migrate reads `held` too; while
+    the migration is pending its statement fails with `42703`, which it answers as behind (`ZN-H495`), not as
+    unreadable. The columns of `loose` stay in `zn_relaxed_column` when a contract empties it: its one `DELETE`
+    takes the columns to keep (`Migrator::prune_relaxed`), so no server reads the list without them.
   - **The recorded steps (lead, 2026-12-30, #985).** A release row also holds the steps of its plan, both phases,
     in the column `steps` (jsonb, nullable, `install-0013-steps`, R0): `{"v": 1, "plan_sha256": ..., "steps":
     [{"stage", "risk", "subject", "reason", "op": {"kind", ...}}]}`. Its contract, and a run that finishes a
@@ -12457,8 +12528,9 @@ election (nothing stored).
   one. The same goes for zn-install ids (`install-00`): `install-0009-release-sync` is taken by #849 (section 5
   "A contract waits for every tenant of its release") and `install-0010-ids` by #754 PR A (section 5 "Ids generated
   always"); `install-0011` is held for #906, `install-0012` for #521, `install-0014` for the module identity and
-  `install-0015` for #982, and `install-0013-steps` is taken by #985 (section 5 "The install executor"), so the next
-  free one is `install-0016`.
+  `install-0015` for #982, `install-0013-steps` is taken by #985 (section 5 "The install executor") and
+  `install-0016-held` by #1083 (section 5 "The columns of a release row"), whose `install-0017-active` is held, so
+  the next free one is `install-0018`.
 - **The delete job's walk (`sql-0023-cascade-walk`, 2026-12-28, #833 part 3b step 5a, lead under autopilot, D3 and
   D8; `zn_sql::cascade::walk_migrations`, appended to the cascade tenant migrations so the server applies it with
   them)**, risk R0, expand only, no new table (the upgrade gate's check 6 and its seed unchanged):

@@ -12,18 +12,24 @@ use zn_sql::ddl::{AppRole, CommentOn, CreateTable, DdlOp, Generated, PrimaryKey,
 
 use crate::code;
 use crate::column::{Storage, storage, system_columns};
-use crate::inventory::{Inventory, ModelEntry};
+use crate::inventory::{FieldEntry, Inventory, ModelEntry};
+use crate::loose::Loose;
+use crate::modules::{Modules, Recorded};
 use crate::plan::{
-    CatalogChange, Ids, LOCK_TIMEOUT_MS, PathIndex, Plan, PlanError, PlanInput, Retired, Risk,
-    Stage, Step,
+    Bridges, CatalogChange, Ids, LOCK_TIMEOUT_MS, PathIndex, Plan, PlanError, PlanInput, Retired,
+    Risk, Stage, Step,
 };
 
 pub(crate) struct Planner<'a> {
     pub catalog: &'a Catalog,
     pub retired: &'a Retired,
     pub app_role: &'a AppRole,
+    /// The active modules as installed, and as they are to be.
     pub old: Inventory<'a>,
     pub new: Inventory<'a>,
+    /// What the database keeps of the bridges that wait: planned by nothing, its names taken.
+    pub held: Inventory<'a>,
+    pub modules: &'a Modules,
     pub steps: Vec<Step>,
     pub changes: Vec<CatalogChange>,
     pub findings: Vec<Finding>,
@@ -39,7 +45,7 @@ pub(crate) struct Planner<'a> {
     pub relations: HashMap<Ident, String>,
     /// Who holds each column of each table.
     pub taken_columns: HashMap<Ident, HashMap<Ident, String>>,
-    /// The manifests to install, for what each module switched off (`module.disabled`).
+    /// The manifests to install, the waiting bridges among them: for the dev builds the plan names.
     pub target: &'a [Manifest],
     /// The indexes for declared paths installed; `None` plans none (`PlanInput::path_indexes`).
     pub path_indexes: Option<&'a BTreeSet<PathIndex>>,
@@ -51,17 +57,32 @@ pub(crate) struct Planner<'a> {
     pub numbered_held: bool,
     /// How id columns are made (`PlanInput::ids`).
     pub ids: Ids,
+    /// The loose columns (`PlanInput::loose`), and the ones this plan adds.
+    pub loose: BTreeMap<FieldKey, Loose>,
 }
 
 pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
-    let (old, old_findings) = Inventory::build(input.installed);
-    let (new, new_findings) = Inventory::build(input.target);
+    let modules = match input.bridges {
+        Bridges::Judged(held) => {
+            let installed = input.installed;
+            crate::modules::modules(input.target, &Recorded { installed, held })
+        }
+        Bridges::AsListed => Modules::as_listed(input.target, input.installed),
+    };
+    let (old, old_findings) = Inventory::build(modules.before());
+    let (new, new_findings) = Inventory::build(modules.active());
+    // The held ones extend models of the installed ones, so they are read together. What is wrong
+    // with one of them is no finding of this plan: it is planned when it returns.
+    let installed = [modules.before(), modules.kept()].concat();
+    let (held, _) = Inventory::build(&installed);
     let mut planner = Planner {
         catalog: input.catalog,
         retired: input.retired,
         app_role: input.app_role,
         old,
         new,
+        held: held.only(modules.kept()),
+        modules: &modules,
         steps: Vec::new(),
         changes: Vec::new(),
         findings: Vec::new(),
@@ -77,6 +98,11 @@ pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
         older_files: input.older_files,
         numbered_held: input.numbered_held,
         ids: input.ids,
+        loose: input
+            .loose
+            .iter()
+            .map(|l| (l.field.clone(), l.clone()))
+            .collect(),
     };
     planner
         .findings
@@ -89,6 +115,7 @@ pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
     planner.reserve_path_indexes();
     planner.models();
     planner.fields();
+    planner.held_bridges();
     planner.constraints();
     planner.path_indexes();
     planner.sequences();
@@ -97,12 +124,13 @@ pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
 }
 
 impl Planner<'_> {
-    /// Records the physical names the installed state already uses.
+    /// Records the physical names the installed state already uses, the held bridges' too.
     fn reserve_installed(&mut self) {
         let models: Vec<_> = self
             .old
             .models
             .iter()
+            .chain(&self.held.models)
             .map(|(k, e)| (k.clone(), *e))
             .collect();
         for (key, entry) in models {
@@ -126,10 +154,11 @@ impl Planner<'_> {
             self.reserve_system_columns(&table);
             self.tables.insert(key, table);
         }
-        let fields: Vec<_> = self
+        let fields: Vec<(FieldKey, FieldEntry<'_>)> = self
             .old
             .fields
             .iter()
+            .chain(&self.held.fields)
             .map(|(k, e)| (k.clone(), e.clone()))
             .collect();
         for (key, entry) in fields {
@@ -152,7 +181,7 @@ impl Planner<'_> {
                     }
                     // A numbered field's unique index, when the state says it is built (#573);
                     // otherwise `sequences` claims the name as it plans the index.
-                    if self.numbered_held
+                    if self.numbers_held(&key)
                         && entry.field.sequence.is_some()
                         && let Ok(index) = object_name(&table, col.as_str(), ObjectKind::Unique)
                     {
@@ -314,19 +343,14 @@ impl Planner<'_> {
                 findings: self.findings,
             });
         }
-        let mut disabled: Vec<String> = self
-            .target
-            .iter()
-            .filter(|m| m.is_dev_build())
-            .map(|m| m.module.name.clone())
-            .collect();
-        disabled.sort();
+        let loose = self.loose_after();
         Ok(Plan {
+            loose,
             lock_timeout_ms: LOCK_TIMEOUT_MS,
             steps: self.steps,
             catalog: self.changes,
             warnings: self.findings,
-            disabled,
+            disabled: crate::dev_builds(self.target),
         })
     }
 
@@ -395,7 +419,8 @@ impl Planner<'_> {
     /// order): its table's id made generated always, bounded at 2^53-1. Metadata only, R0,
     /// idempotent. Every installed model but one an earlier release retired: also one whose file is
     /// disabled (kept as installed, so once enabled again it writes rows under a release that says
-    /// its ids are always) and one this plan retires (harmless, its table stays). A model retired
+    /// its ids are always), one of a bridge that waits (the same) and one this plan retires (harmless,
+    /// its table stays). A model retired
     /// before and link tables get none: nothing writes a row there (a link table has no id).
     fn ids_always(&mut self) {
         if self.ids != Ids::Adopt {
@@ -405,6 +430,7 @@ impl Planner<'_> {
             .old
             .models
             .iter()
+            .chain(&self.held.models)
             .filter(|(key, _)| !self.retired.models.contains(*key))
             .filter_map(|(key, entry)| {
                 let table = self.tables.get(key)?;

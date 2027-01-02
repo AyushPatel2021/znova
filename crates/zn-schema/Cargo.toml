@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+serde = { workspace = true }
 serde_json = { workspace = true }
 zn-engine = { path = "../zn-engine" }
 zn-sql = { path = "../zn-sql" }

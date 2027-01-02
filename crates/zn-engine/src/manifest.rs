@@ -613,6 +613,33 @@ impl Manifest {
         !self.module.disabled.is_empty()
     }
 
+    /// The module alone, without what it defines and as no dev build: the entry of a bridge that
+    /// waits in the record of an installation (docs/decisions.md 5 "A held bridge").
+    #[must_use]
+    pub fn header(&self) -> Self {
+        let mut module = self.module.clone();
+        module.disabled.clear();
+        Self {
+            format: self.format,
+            module,
+            models: Vec::new(),
+            extensions: Vec::new(),
+            roles: Vec::new(),
+            access: Vec::new(),
+            rules: Vec::new(),
+            principal: None,
+            schedules: Vec::new(),
+            mails: Vec::new(),
+            mailboxes: Vec::new(),
+            reports: Vec::new(),
+            partials: Vec::new(),
+            patches: Vec::new(),
+            views: Vec::new(),
+            view_patches: Vec::new(),
+            logic: None,
+        }
+    }
+
     /// Whether this module switched off the file that defines `model_id` ([`model_file`]).
     #[must_use]
     pub fn disables_model(&self, model_id: &str) -> bool {
