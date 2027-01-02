@@ -393,9 +393,9 @@ fn state_check() -> Result<NamedCheck, IdentError> {
 ///   under its brief `ACCESS EXCLUSIVE` lock;
 /// - then validated in its own step, which reads every row under `SHARE UPDATE EXCLUSIVE`, so the
 ///   queue's writers go on;
-/// - then `zn_job__parked__ix (tenant_id) WHERE state = 'parked'`, built concurrently: the walk of
-///   the tenants holding parked jobs (`zn_parked_tenants`, one descent per tenant) and each tenant's
-///   unpark page read it; the queue's other rows never touch it.
+/// - then `zn_job__parked__ix (tenant_id) WHERE state = 'parked'`, built concurrently, which the walk
+///   of the tenants holding parked jobs and each tenant's unpark page read until
+///   [`parked_index_drop`]; the queue's other rows never touch it.
 ///
 /// # Errors
 /// Never in practice: every name is a constant the tests prove valid.
@@ -435,9 +435,10 @@ pub fn parked_states() -> Result<Vec<DdlOp>, IdentError> {
 
 /// `zn_job__parked_kind__ix (tenant_id, kind) WHERE state = 'parked'` (`jobs-0014-parked-kind`), which
 /// the parked branch of the busy check ([`super::BUSY_KINDS`]) and of a tick's firings
-/// ([`super::FIRINGS`]) probe with `LIMIT 1`: `zn_job__parked__ix` holds the tenant only, so a kind
-/// with no parked job would read every parked row of the tenant. Built concurrently; parking a job
-/// writes one index entry more.
+/// ([`super::FIRINGS`]) probe with `LIMIT 1`: an index of the tenant only would read every parked row
+/// of the tenant for a kind with no parked job. It leads with the tenant, so the unpark page
+/// ([`super::UNPARK`]) and the walk of the tenants holding parked jobs (`zn_parked_tenants`, one
+/// descent per tenant) read it too (#1028). Built concurrently.
 ///
 /// # Errors
 /// Never in practice: every name is a constant the tests prove valid.
@@ -460,4 +461,22 @@ pub fn parked_kind_index() -> Result<Vec<DdlOp>, IdentError> {
             value: parked,
         },
     })])
+}
+
+// ── the older parked index leaves | #1028 ──
+
+/// The ops of `jobs-0015-drop-parked-ix` (#1028), the contract that ends `zn_job__parked__ix
+/// (tenant_id)` of `jobs-0010-parked`, dropped concurrently (`IF EXISTS`, so a second run and a
+/// fresh install, where `jobs-0010-parked` still builds it on the empty table, end alike).
+/// `zn_job__parked_kind__ix` ([`parked_kind_index`]), which the release before builds, serves every
+/// statement that reads parked jobs, and no statement names an index, so the release before runs
+/// without this one. With both there the planner may take this one for a kind's probe and read every
+/// parked row of the tenant (4,241 buffers beside 300,000 parked jobs).
+///
+/// # Errors
+/// Never in practice: every name is a constant the tests prove valid.
+pub fn parked_index_drop() -> Result<Vec<DdlOp>, IdentError> {
+    Ok(vec![DdlOp::DropIndex {
+        name: object(JOB_TABLE, "parked", "ix")?,
+    }])
 }
