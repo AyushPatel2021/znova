@@ -79,6 +79,20 @@ fn named(id: &str, stable: u32, fields: &[Json]) -> Json {
 
 /// The sales manifest with the fields of the file's comment and those of `shape`.
 fn with_values(sales: &mut Json, shape: Shape) -> Result {
+    line_values(sales, shape)?;
+    order_values(sales, shape)?;
+    checks_and_actions(sales)?;
+    named_models(sales, shape)?;
+    contact_values(sales, shape)?;
+    value_functions(sales)?;
+    if shape == Shape::Dated {
+        numbered_number(sales)?;
+    }
+    Ok(())
+}
+
+/// What a line stores from the records it names.
+fn line_values(sales: &mut Json, shape: Shape) -> Result {
     let line = model(sales, "sales:order_line")?;
     line.extend([
         reference("product", 20, "sales:product"),
@@ -128,6 +142,11 @@ fn with_values(sales: &mut Json, shape: Shape) -> Result {
         )),
         Shape::Plain | Shape::Credit | Shape::Invoice => {}
     }
+    Ok(())
+}
+
+/// What an order sums of its lines, counts of its customer's people and reads of its customer.
+fn order_values(sales: &mut Json, shape: Shape) -> Result {
     let order = model(sales, "sales:order")?;
     order.extend([
         computed(
@@ -154,6 +173,11 @@ fn with_values(sales: &mut Json, shape: Shape) -> Result {
             &["customer.balance"],
         ));
     }
+    Ok(())
+}
+
+/// The check of a line against its product, and actions that hold quotations, by what they say they write.
+fn checks_and_actions(sales: &mut Json) -> Result {
     let models = sales["models"].as_array_mut().ok_or("no models")?;
     for m in models.iter_mut() {
         if m["id"] == "sales:order_line" {
@@ -185,6 +209,12 @@ fn with_values(sales: &mut Json, shape: Shape) -> Result {
             ]);
         }
     }
+    Ok(())
+}
+
+/// The products and their categories, and the invoices of [`Shape::Invoice`], all a manager's.
+fn named_models(sales: &mut Json, shape: Shape) -> Result {
+    let models = sales["models"].as_array_mut().ok_or("no models")?;
     models.extend([
         named("sales:category", 60, &[decimal("rate", 2, 2)]),
         named(
@@ -209,6 +239,18 @@ fn with_values(sales: &mut Json, shape: Shape) -> Result {
         ));
         accessible.push("sales:invoice");
     }
+    let access = sales["access"].as_array_mut().ok_or("no access")?;
+    for m in accessible {
+        access.push(
+            json!({"role": "sales:manager", "model": m, "read": true, "create": true,
+                           "update": true, "delete": true}),
+        );
+    }
+    Ok(())
+}
+
+/// What a contact sums of its orders and their lines.
+fn contact_values(sales: &mut Json, shape: Shape) -> Result {
     let contact = sales["extensions"]
         .as_array_mut()
         .and_then(|e| e.iter_mut().find(|e| e["target"] == "contacts:contact"))
@@ -229,13 +271,11 @@ fn with_values(sales: &mut Json, shape: Shape) -> Result {
             &["orders.total", "orders.currency"],
         ));
     }
-    let access = sales["access"].as_array_mut().ok_or("no access")?;
-    for m in accessible {
-        access.push(
-            json!({"role": "sales:manager", "model": m, "read": true, "create": true,
-                           "update": true, "delete": true}),
-        );
-    }
+    Ok(())
+}
+
+/// The functions of all of them, in the sorted list of exports.
+fn value_functions(sales: &mut Json) -> Result {
     let exports = sales["logic"]["exports"]
         .as_array_mut()
         .ok_or("no exports")?;
@@ -261,9 +301,6 @@ fn with_values(sales: &mut Json, shape: Shape) -> Result {
         .map(|f| json!(f)),
     );
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-    if shape == Shape::Dated {
-        numbered_number(sales)?;
-    }
     Ok(())
 }
 
