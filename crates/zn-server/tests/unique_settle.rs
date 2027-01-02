@@ -169,7 +169,7 @@ fn an_action_that_breaks_a_rule_names_its_own_parameter() -> Result {
         let create = json!({ "op": "create", "model": ORDER, "values": {
             "number": "A1", "customer": TIGHT.to_string(), "currency": CURRENCY.to_string(),
             "salesperson": "1" } });
-        let ops = json!({ "args": { "ops": json!([create]).to_string() } });
+        let ops = json!({ "ids": [1], "args": { "ops": json!([create]).to_string() } });
         let unnamed = act("run_ops", ops, MIA).await?;
         assert_eq!(err(&unnamed), (StatusCode::CONFLICT, "ZN-H416", None));
         assert_eq!(
