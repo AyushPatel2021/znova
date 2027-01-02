@@ -1068,3 +1068,29 @@ fn each_refusal_of_the_walk_has_its_code() {
     q.records.cap = super::super::MAX_LIMIT + 1;
     assert_eq!(grouped_read(&q).err().map(|e| e.code()), Some("ZN-S301"));
 }
+
+/// Groups and records are only read, so a negated `EXISTS` of either filter is an anti join (#989).
+#[test]
+fn a_negated_exists_of_the_groups_and_of_the_records_is_not_exists() {
+    let none = |alias: &str| {
+        Cond::Not(Box::new(Cond::Exists(Box::new(crate::query::Exists {
+            from: TableRef {
+                table: id("sales_line"),
+                alias: id("x1"),
+            },
+            join: vec![(col("x1", "order"), col(alias, "id"))],
+            filter: Cond::True,
+        }))))
+    };
+    let mut q = grouped(&[("state", false)]);
+    q.groups.filter = none("t0");
+    q.records.filter = none("g1");
+    let s = sql(&q);
+    assert_eq!(
+        s.matches(r#" AND NOT EXISTS (SELECT 1 FROM "sales_line""#)
+            .count(),
+        2,
+        "{s}"
+    );
+    assert!(!s.contains("IS NOT TRUE"), "{s}");
+}
