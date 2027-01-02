@@ -10,15 +10,18 @@ const RUNS: &[(&str, &str, &str)] = &[
 ];
 
 fn binary(name: &str) -> PathBuf {
+    // `build/<package>/<hash>/out/<name>-<hash>`
     let me = std::env::current_exe().unwrap();
     let start = format!("{name}-");
-    std::fs::read_dir(me.parent().unwrap())
+    std::fs::read_dir(me.ancestors().nth(3).unwrap())
         .unwrap()
+        .filter_map(|e| std::fs::read_dir(e.unwrap().path().join("out")).ok())
+        .flatten()
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_none())
         .filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with(&start))
         .max_by_key(|p| p.metadata().unwrap().modified().unwrap())
-        .unwrap()
+        .unwrap_or_else(|| panic!("no binary {name}"))
 }
 
 #[test]
