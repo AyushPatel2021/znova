@@ -48,6 +48,7 @@ znova/
   tools/bench.py  tools/bench-baselines.json              ● instruction and allocation gates (valgrind, CI perf job and bench-measure.yml)
   tools/push_crates.py                                    ● the crates the pre-push hook lints (RO6)
   tools/test_timings.py                                   ● each TypeScript test file's time, slowest first; --counts: every declared test reported (CI)
+  tools/branch_check.py                                   ● clippy and named crates' tests for a branch on a hosted runner, no PR (branch-check.yml)
   tools/pnpm/                                             ● the pnpm CI installs (npm ci; lockfile pins every tarball)
   .githooks/  .github/workflows/                          ● hooks; ci, scan (daily advisories); ○ nightly, release
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
@@ -494,7 +495,10 @@ znova/
                                   checks (SHA-256, trial load, exports), the schema plan applied once per
                                   database (`zn_schema_release`, `zn_flag`), its steps recorded with
                                   the release and run from there (`steps.rs`, `install-0013-steps`,
-                                  `tests/steps.rs`), per tenant role records,
+                                  `tests/steps.rs`), what a target gets against the recorded releases,
+                                  for the executor and a server's start alike (`stand.rs`, `fit.rs`),
+                                  also on a database a newer `zn` migrated (`newer.rs`, `ZN-M114`,
+                                  `tests/newer.rs`), per tenant role records,
                                   shipped data (`src/shipped/`: read, check, load, store, value; the
                                   `zn_module_data` table), recomputes and `zn_module` records; each of
                                   these transactions retried after a lost deadlock (`retrying.rs`); a
@@ -1002,7 +1006,11 @@ zn test [dir] [--json]                          model, lib and logic tests in Qu
 zn plan [--json]                                schema plan of ZN_MODULE_PATH, risk levels, SHA-256,
                                                 and the contract a release still waits for
                                                 (pending_contract in --json); no plan while an
-                                                install migration is pending (unknown in --json)
+                                                install migration is pending (unknown in --json);
+                                                the framework migrations a newer zn applied
+                                                (framework_unknown), and whether zn migrate would
+                                                serve as it is or refuse (serves, refused;
+                                                downgrade_refused: --downgrade too, no plan)
 zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
            [--all-tenants] [--compute-ms N]     the production runner (a Job before the
            [--page-budget-ms N] [--lock-wait-ms N]
@@ -1010,6 +1018,12 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
            [--json]                             rollout): framework migrations, then install
                                                 or upgrade; needs ZN_ADMIN_DATABASE_URL
                                                 (ZN-C720, as plan and tenant create|release);
+                                                --contract: the release before cannot start any
+                                                more after it, said before it runs; --downgrade:
+                                                the release before only serves until then; on a
+                                                newer zn's database only what serves as it is or
+                                                a contracted downgrade, else ZN-M114 (one_behind,
+                                                framework_unknown in --json);
                                                 --page-rows: rows per recompute page, 1 to
                                                 10000 (ZN_INSTALL_PAGE_ROWS, 2000; ZN-M110);
                                                 --compute-ms: a page's compute deadline, 1 to
@@ -1042,6 +1056,12 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
                                                 over the page budget, its shipped data's
                                                 settle halvings (decisions 2.2 "Settle
                                                 pages"),
+                                                the totals kept as stored because their rows
+                                                are in two currencies, with their first records
+                                                (ZN-H871; --json: mixed_totals per tenant;
+                                                after a stopped run only the records of the
+                                                pages this run read, the rest in the log of
+                                                the run before),
                                                 each tenant held with its install error, and
                                                 how many tenants were already up to date,
                                                 and the time waited for delete jobs and the
@@ -1056,7 +1076,9 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
                                                 while one of its servers is connected
 zn tenant create <name> --host H --admin LOGIN [--admin-name N] [--company N]
          [--company-values JSON] [--role R]     tenant, host, modules, company, first administrator
-                                                and a sign-in token (installed release only)
+                                                and a sign-in token (installed release only;
+                                                applies no framework migration: ZN-C708 while
+                                                one is pending, ZN-M114 on a newer database)
 zn tenant token <host> --admin LOGIN --reset-password [--role R]
                                                 a new sign-in token; replaces the password;
                                                 both take LOGIN trimmed and lower-cased as
@@ -1226,7 +1248,8 @@ a `node:test`/`node:assert/strict` stand-in from `test-engine.ts`, each test fil
 in QuickJS under the engine's limits, a fresh runtime after a case that hit one; frames map back to the
 test, model, lib or logic file. `zn check` points a finding at its source: roles at `roles.ts`, access
 and rules at the `access` section of the model's file, a generated function name at its section entry. `zn tenant create` (decisions 7.1 "First user of a tenant") checks the principal
-declaration and that the installed release is the one on `ZN_MODULE_PATH` (`zn migrate` first),
+declaration, that every framework migration is applied and none is a newer `zn`'s, and that the installed release is
+the one on `ZN_MODULE_PATH` (`zn migrate` first),
 creates the tenant and host in one statement, syncs the modules for that tenant, and creates the
 company (`{"$key": "<module>.<key>"}` values resolved to shipped records) and the administrator
 through the record API as user 0 with the administrator role (`tenant/bootstrap.rs`); a rerun resumes
@@ -2480,6 +2503,24 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   self-tested) fails when its toolchain or valgrind step, cache paths and key, runner or build settings differ
   from the perf job's. It measures the branch itself, while the gate measures the merge with `main`: bring the
   branch up to date first.
+- Branch checks, not a gate (`.github/workflows/branch-check.yml`, `workflow_dispatch`; `tools/branch_check.py`; #1090,
+  decisions 9 "Branch checks"): clippy and the tests of named crates for a branch that has no pull request yet, on a
+  hosted runner instead of this machine's cores. `tools/branch_check.py <crate> ... [--only clippy|tests] [--test
+  <target>]` pushes HEAD to `try/<branch>` (`--name`), starts the workflow on it with a random label that its run name
+  carries (a start by hand returns no run id), waits `--wait-minutes` (60, 1 to 360) and prints the failing tests and
+  the clippy findings; `--run ID` reads a run started before. A test target is a file of the crate's `tests/` or `lib`
+  (its unit tests). Names are checked against the workspace's manifests before the start and again on the runner,
+  arrive there through the environment and reach cargo as arguments, never through a shell. The run is green when a
+  check failed (a red run emails the owner) and red only on a real error, so `verdict.json` (sha, what was asked, each
+  crate's checks) is the one answer: the tool exits 0 only when it is complete, for the pushed commit and the same
+  arguments, and every check passed; 1 when one failed; 2 when there is no usable verdict. It and the full logs are the
+  artifact `branch-check` (7 days), downloaded to `target/branch-check/<run id>/`. All checks of a run share 35
+  minutes, under the step's 40 and the job's 65. `contents: read`, no secrets, caches restored and never saved.
+  `tools/check_repo.py` (`check_branch_check`, self-tested) fails when its steps up to `cargo fetch`, its runner or its
+  build settings differ from the `rust` job's (the `cargo fmt` step and time limits aside), when it gains another
+  trigger, a job name of `ci.yml` (a required check is matched by name alone) or a saved cache, and when the `repo` job
+  no longer refuses a pull request from a `try/` branch. Like the bench measurement it checks the branch itself, not
+  its merge with `main`, and the branch must hold the workflow file.
 - Tenants already up to date (CI, `cargo test -p zn-install`): every `.rs` file of `crates/zn-install/src`
   (test modules aside) is either in `zn_install::sync::SOURCES`, whose text is in the run's key so a change
   to it moves every tenant once, or in `sync/tests.rs` `OUTSIDE` with the reason it writes nothing a tenant
@@ -2532,7 +2573,11 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   so `git push` runs bare: a push inside `flock /tmp/zn-cargo.lock` is refused at once (it would wait for its own
   lock), and any other wait stops after `ZN_PUSH_LOCK_WAIT_S` (1800 s, 1 to 86400; rule 18). Before clippy, when
   the push holds HEAD, it runs `tools/check_repo.py --base origin/main` (#564: the added-files status rule passed
-  `--staged` and turned CI red in #501); a push of another ref leaves that to CI.
+  `--staged` and turned CI red in #501); a push of another ref leaves that to CI. A push whose every ref goes to
+  `refs/heads/try/` (a deletion counts as a ref) runs those checks and skips clippy, which `tools/branch_check.py`
+  runs on a hosted runner (#1090); one ref elsewhere and the whole push is linted, and the `repo` job fails a pull
+  request from a `try/` branch, so nothing reaches `main` that way. check_repo's self-test runs the hook itself in a
+  made-up repository with stand-ins for cargo and flock.
 - TypeScript lint and format (decisions 9): `pnpm lint` (`oxlint --type-aware --deny-warnings
   --report-unused-disable-directives` over `packages`,
   `spec` and `modules`, rules in `.oxlintrc.json`) runs in the CI TypeScript job after `pnpm typecheck` (which
@@ -2553,7 +2598,7 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `.ts` or `.vue` file, `.oxlintrc.json`, the root `package.json` or `pnpm-lock.yaml` is staged (`lint_paths`; a
   package manifest or a tsconfig changes what the type-aware rules see), and the
   self-test of every repository tool that is staged (`guard.sh`, `check_repo.py`, `hooks/pre_bash.py`,
-  `push_crates.py`, `code_map.py`, `bench.py`, `test_timings.py`, `upgrade_gate.py`), as CI runs them: `--staged` never runs a self-test, and an
+  `push_crates.py`, `code_map.py`, `bench.py`, `test_timings.py`, `upgrade_gate.py`, `branch_check.py`), as CI runs them: `--staged` never runs a self-test, and an
   allowlist entry the self-test's fixtures did not use once turned CI red. The self-tests run without git's
   repository variables (`GIT_DIR`, `GIT_INDEX_FILE` and kin, check_repo's `GIT_REPO_VARS`, which its self-test
   holds equal to the hook's list): in a worktree git exports them to hooks, and a self-test's temporary

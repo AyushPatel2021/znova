@@ -27,6 +27,8 @@ pub mod values;
 // Appended: money values checked in Rust (docs/decisions.md 7.20 part 4).
 pub mod money;
 
+pub mod mixed;
+
 pub use effects::{Broken, Change, Effects, Halving};
 pub use error::LogicFault;
 pub use load::{Loader, NewRow, Tree, Trusted, Visible};
@@ -41,7 +43,7 @@ pub use runtime::InputBytes;
 mod hide;
 
 // Appended: the settle before a delete (docs/decisions.md 2.3 "Writes in runs").
-pub use effects::{Only, delete_sets_off};
+pub use effects::{Filled, Only, delete_sets_off};
 
 // Appended: the rows a delete may not reach (docs/decisions.md 2.2 "Locked records").
 pub use effects::{Kept, Reached, delete_reaches};

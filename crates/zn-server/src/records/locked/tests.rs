@@ -14,8 +14,8 @@ use zn_sql::query::{CmpOp, Col, Cond, Value};
 
 use super::{Locks, locked, sets_off};
 
-/// The demo registry with `filter` as the `immutable_when` of model `model`, and a stored compute
-/// `spread` on notes, read from every note of the note's item.
+/// The demo registry with `filter` as the `immutable_when` of model `model`, and two stored computes on
+/// notes: `size` of the note's own text, and `spread` of the sizes of every note of the note's item.
 fn locking(model: &str, filter: &Json) -> Registry {
     let text = include_str!("../../../tests/fixtures/demo.json");
     let mut manifests: Json =
@@ -30,11 +30,18 @@ fn locking(model: &str, filter: &Json) -> Registry {
         .and_then(|models| models.iter_mut().find(|m| m["id"] == "demo:note"))
         .and_then(|note| note["fields"].as_array_mut())
         .unwrap_or_else(|| panic!("the fields of demo:note"))
-        .push(json!({
-            "name": "spread", "stable_id": 90, "label": "Spread", "help": "A stored compute",
-            "type": { "kind": "int" },
-            "compute": { "function": "total", "depends": ["item.notes.text"], "store": true },
-        }));
+        .extend([
+            json!({
+                "name": "size", "stable_id": 89, "label": "Size", "help": "A stored compute",
+                "type": { "kind": "int" },
+                "compute": { "function": "score", "depends": ["text"], "store": true },
+            }),
+            json!({
+                "name": "spread", "stable_id": 90, "label": "Spread", "help": "A stored compute",
+                "type": { "kind": "int" },
+                "compute": { "function": "total", "depends": ["item.notes.size"], "store": true },
+            }),
+        ]);
     let manifests: Vec<Manifest> = serde_json::from_value(manifests)
         .unwrap_or_else(|e| panic!("the patched fixture must parse: {e}"));
     crate::load_registry(&manifests, &Catalog::default(), false)
@@ -98,20 +105,20 @@ fn a_record_the_write_wrote_is_no_longer_judged() {
     assert_eq!(locks.own.len(), 2);
 }
 
-/// An item's stored `total` is computed from its own `group` and `weight`, a note's `spread` from the
-/// texts of all notes of its item.
+/// An item's stored `total` is computed from its own `group` and `weight`, and is due too when that group
+/// is deleted: a write of either changes that item alone. A note's `spread` is computed from the sizes of
+/// all notes of its item, each from that note's own text.
 #[test]
 fn updates_change_another_records_lock_only_through_a_relation_of_its_compute() {
     let total = json!(["total", ">", 10]);
     assert!(!changes("demo:item", &total, "demo:item", &["weight"]));
+    assert!(!changes("demo:item", &total, "demo:item", &["group"]));
+    let size = json!(["size", ">", 10]);
+    assert!(!changes("demo:note", &size, "demo:note", &["text"]));
+    // Through the note's own `size`, or as a note that left one item for another.
     let spread = json!(["spread", ">", 10]);
     assert!(changes("demo:note", &spread, "demo:note", &["text"]));
-    assert!(changes(
-        "demo:note",
-        &spread,
-        "demo:note",
-        &["item", "text"]
-    ));
+    assert!(changes("demo:note", &spread, "demo:note", &["item"]));
     assert!(!changes("demo:note", &spread, "demo:item", &["title"]));
     // A plain column of the record is judged on its row, which the record's own write is past.
     let state = json!(["state", "=", "locked"]);

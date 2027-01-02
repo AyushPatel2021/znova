@@ -1023,6 +1023,7 @@ fn a_plan_made_again_changes_only_the_path_indexes_the_release_recorded() {
             older_files: false,
             numbered_held: true,
             ids: zn_schema::Ids::Held,
+            keep_path_indexes: false,
         })
         .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(paths_after(&plan, &installed), recorded);
@@ -1039,4 +1040,45 @@ fn a_plan_made_again_changes_only_the_path_indexes_the_release_recorded() {
     let gone = (Phase::Contract, "no declared path needs it".to_owned());
     assert_eq!(again(&["quoted_on", "region"], &["region"]), [gone]);
     assert_eq!(again(&["ordered_at"], &["ordered_at"]), [], "kept");
+}
+
+/// A downgrade by an older binary on a newer database (#986): an index no declared path needs is
+/// not dropped in contract and stays listed, a wanted one is still created, and one whose field
+/// lost its bound is still dropped first in expand, since a long value would make an insert fail.
+#[test]
+fn unwanted_path_indexes_are_kept_for_a_newer_binary_but_not_unbound_ones() {
+    let keeping = |target: &[Manifest], installed: &BTreeSet<PathIndex>| {
+        let (_, catalog) = plan(&full(), &full(), Some(installed));
+        zn_schema::plan(&zn_schema::PlanInput {
+            installed: &full(),
+            catalog: &catalog,
+            target,
+            retired: &Retired::default(),
+            app_role: &common::app_role(),
+            path_indexes: Some(installed),
+            path_indexes_recorded: None,
+            older_files: false,
+            numbered_held: true,
+            ids: zn_schema::Ids::Held,
+            keep_path_indexes: true,
+        })
+        .unwrap_or_else(|e| panic!("{e}"))
+    };
+    let before = held(&FULL);
+    let shrunk = keeping(&demo(&json!([]), &json!([])), &before);
+    assert!(shrunk.steps.is_empty(), "{:?}", shrunk.steps);
+    assert_eq!(paths_after(&shrunk, &before), before, "all still listed");
+
+    // One this planner wants and the database lacks is made as ever.
+    let made = keeping(&full(), &held(&["quoted_on"]));
+    assert_eq!(paths_after(&made, &held(&["quoted_on"])), before);
+
+    let widened = keeping(&region_as(&json!({"kind": "string"})), &before);
+    let dropped: Vec<(Stage, Phase)> = widened
+        .steps
+        .iter()
+        .filter(|s| matches!(s.op, DdlOp::DropIndex { .. }))
+        .map(|s| (s.stage, s.phase))
+        .collect();
+    assert_eq!(dropped, [(Stage::DropUnboundIndex, Phase::Expand)]);
 }

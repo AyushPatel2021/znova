@@ -92,6 +92,11 @@ fn unrequested((status, mut body): (StatusCode, Json)) -> (StatusCode, Json) {
     (status, body)
 }
 
+/// A day an op writes, as logic writes one: whole days since 1970-01-01. This is 2026-12-01.
+fn op_day() -> Json {
+    json!({ "quoted_on": 20_788 })
+}
+
 /// Runs the write set `ops` through the test action `run_ops` as Mia.
 async fn run(s: &Server, ops: &Json) -> Result<(StatusCode, Json)> {
     let body = json!({ "ids": [1], "args": { "ops": ops.to_string() } });
@@ -227,7 +232,7 @@ fn posting_passes_and_unposting_is_refused() -> Result {
 fn later_ops_of_the_posting_set_pass() -> Result {
     zn_sql::block_on(async {
         let s = locking(ORDER, &is_final()).await?;
-        let day = json!({ "quoted_on": "2026-12-01" });
+        let day = op_day();
         let post = json!({ "terms": "Final" });
         let set = json!([update(3, &post), update(3, &day), update(5, &post)]);
         passed(&run(&s, &set).await?, "a second write of it");
@@ -349,7 +354,7 @@ fn the_answer_names_no_condition_and_no_value() -> Result {
 #[test]
 fn a_run_with_one_locked_record_answers_the_first_failing_op() -> Result {
     zn_sql::block_on(async {
-        let day = json!({ "quoted_on": "2026-12-01" });
+        let day = op_day();
         let updates = json!([
             update(3, &day),
             update(6, &day),
@@ -516,7 +521,7 @@ fn a_condition_through_a_relation_is_judged_in_op_order() -> Result {
 fn a_condition_on_a_stored_compute_reads_the_settled_value() -> Result {
     zn_sql::block_on(async {
         let s = locking(ORDER, &json!(["total", ">", 12])).await?;
-        let day = json!({ "quoted_on": "2026-12-01" });
+        let day = op_day();
         let quantity = |line, n: &str| update_of(LINE, line, &json!({ "quantity": n }));
         // Order 4 goes from 4 to 40, order 3 from 15 to 10.
         let over = run(&s, &json!([quantity(3, "10"), update(4, &day)])).await?;
@@ -568,6 +573,58 @@ fn updates_that_change_what_their_lock_reads_go_op_by_op() -> Result {
     })?
 }
 
+/// Two undated orders of one customer whose numbering fills their date, which locks the customer's
+/// other orders: the date is written by no op, and still the second is judged after the first.
+#[test]
+fn a_date_a_numbering_fills_counts_as_written_by_its_run() -> Result {
+    zn_sql::block_on(async {
+        for cap in [LOCK_CAP, 1] {
+            let s = shop_patched(cap, &|sales| {
+                numbered_number(sales)?;
+                sales["extensions"]
+                    .as_array_mut()
+                    .and_then(|e| e.iter_mut().find(|e| e["target"] == "contacts:contact"))
+                    .and_then(|contact| contact["fields"].as_array_mut())
+                    .ok_or("no contact extension")?
+                    .push(json!({
+                        "name": "dated_orders", "stable_id": 3, "label": "Dated orders",
+                        "help": "How many orders have a date", "type": { "kind": "int" },
+                        "readonly": true,
+                        "compute": { "function": "datedOrders", "depends": ["orders.quoted_on"],
+                                     "store": true },
+                    }));
+                let exports = sales["logic"]["exports"]
+                    .as_array_mut()
+                    .ok_or("no exports")?;
+                exports.push(json!("datedOrders"));
+                exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                lock(sales, ORDER, &json!(["customer.dated_orders", ">", 0]))
+            })
+            .await?;
+            let mut undated = quote();
+            undated["quoted_on"] = Json::Null;
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                ids.push(s.create(ACME, ALICE, ORDER, &undated).await?);
+            }
+            let confirm = |id| update(id, &json!({ "state": "confirmed" }));
+            let both = json!([confirm(ids[0]), confirm(ids[1])]);
+            refused(&run(&s, &both).await?, ids[1], "the second order");
+            assert_eq!(s.state.run_meter().snapshot().together, 0);
+            for &id in &ids {
+                let order = read(&s, ORDER, id).await?;
+                assert_eq!(
+                    (&order["number"], &order["quoted_on"]),
+                    (&Json::Null, &Json::Null)
+                );
+            }
+            passed(&run(&s, &json!([confirm(ids[0])])).await?, "one alone");
+            assert!(read(&s, ORDER, ids[0]).await?["quoted_on"].is_string());
+        }
+        Ok(())
+    })?
+}
+
 /// Two lines of order 5 whose own deletes lower the total that locks them, from 10 to 5: the second is
 /// judged after the first, in a run as op by op.
 #[test]
@@ -594,7 +651,7 @@ fn deletes_that_change_what_their_lock_reads_go_op_by_op() -> Result {
 fn runs_over_records_the_set_locked_stay_runs() -> Result {
     zn_sql::block_on(async {
         let s = locking(ORDER, &is_final()).await?;
-        let day = json!({ "quoted_on": "2026-12-01" });
+        let day = op_day();
         let post = json!({ "terms": "Final" });
         let together = || s.state.run_meter().snapshot().together;
         let mixed = json!([update(2, &post), update(2, &day), update(5, &day)]);
@@ -618,6 +675,7 @@ fn runs_over_records_the_set_locked_stay_runs() -> Result {
 fn a_condition_costs_a_successful_write_nothing() -> Result {
     zn_sql::block_on(async {
         let day = json!({ "quoted_on": "2026-12-01" });
+        let op_day = op_day();
         let mut sent: Vec<Vec<(&str, u32, u32)>> = Vec::new();
         for locked in [false, true] {
             let s = shop_of(LOCK_CAP, &|sales| {
@@ -635,9 +693,9 @@ fn a_condition_costs_a_successful_write_nothing() -> Result {
             for (what, ops) in [
                 (
                     "a run of updates",
-                    json!([update(2, &day), update(3, &day), update(5, &day)]),
+                    json!([update(2, &op_day), update(3, &op_day), update(5, &op_day)]),
                 ),
-                ("one op", json!([update(2, &day)])),
+                ("one op", json!([update(2, &op_day)])),
                 ("a run of deletes", json!([delete(3), delete(5)])),
             ] {
                 let (answer, n) = measure(run(&s, &ops)).await;
@@ -696,6 +754,7 @@ async fn commit_when_awaited(s: &Server, tx: zn_sql::Tx) -> Result {
 fn a_posting_that_commits_between_the_read_and_the_write_is_refused() -> Result {
     zn_sql::block_on(async {
         let day = json!({ "quoted_on": "2026-12-01" });
+        let op_day = op_day();
         for what in [
             "a patch",
             "a delete",
@@ -711,7 +770,9 @@ fn a_posting_that_commits_between_the_read_and_the_write_is_refused() -> Result 
                         s.patch(ACME, ALICE, ORDER, 3, &body).await
                     }
                     "a delete" => s.delete(ACME, MIA, ORDER, 3).await,
-                    "a run of updates" => run(&s, &json!([update(5, &day), update(3, &day)])).await,
+                    "a run of updates" => {
+                        run(&s, &json!([update(5, &op_day), update(3, &op_day)])).await
+                    }
                     _ => run(&s, &json!([delete(5), delete(3)])).await,
                 }
             };

@@ -75,6 +75,11 @@ fn formula_field(
     }
     if let Some(compute) = &field.compute {
         let mut paths = formula.paths();
+        // A stored sum of its rows' money reads their currency and the target's, which the run-time
+        // mix check compares, so a switch of either recomputes it.
+        if compute.store {
+            super::money::mix_paths(reg, model, field, formula, &mut paths);
+        }
         // A cut to the currency reads the target currency's decimals too, last (docs/decisions.md
         // 7.20 part 5); found only for such a formula, so no other allocates more.
         if formula.has_currency_cut()

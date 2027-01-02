@@ -426,6 +426,7 @@ const __znRuntime = (() => {
 
 
 
+
 const hardener = __znHardener;
 
 
@@ -436,10 +437,11 @@ const hardener = __znHardener;
 
 
 
-const { freeze, getOwnPropertyDescriptors, getPrototypeOf, hasOwn, values } = Object;
+const { freeze, getOwnPropertyDescriptors, getPrototypeOf, hasOwn, keys } = Object;
 const isArray = Array.isArray;
 const objectPrototype = Object.prototype;
 const arrayPrototype = Array.prototype;
+const functionPrototype = Function.prototype;
 const ErrorOf = Error;
 const callOf = Function.prototype.call;
 const bindOf = Function.prototype.bind;
@@ -455,6 +457,18 @@ const mapHas = uncurry(Map.prototype.has)                                       
 
 
 const harden = hardener(true);
+
+
+
+
+
+
+
+
+
+
+
+const HOLDS_FUNCTION = freeze                                                                                                  ({ capabilities: true });
 
 const sections = new Map                 ();
 
@@ -474,13 +488,18 @@ function keep(id        , def         )       {
 
 
 
+
 function freezeSections(def         )       {
   if (typeof def !== "object" || def === null || isArray(def)) throw new ErrorOf("a definition is not an object literal");
-  for (const section of plainValues(def, "a definition")) {
+  for (const { name, value: section } of plainValues(def, "a definition")) {
     if (typeof section === "function") throw new ErrorOf("a section of a definition is a function, not plain data");
     if (typeof section !== "object" || section === null) continue;
-    for (const entry of plainValues(section, "a section of a definition")) {
-      if (typeof entry === "function") throw new ErrorOf("an entry of a section is a function, not plain data");
+    for (const { value: entry } of plainValues(section, "a section of a definition")) {
+      if (typeof entry === "function") {
+        if (!hasOwn(HOLDS_FUNCTION, name)) throw new ErrorOf("an entry of a section is a function, not plain data");
+        plainValues(entry, "a function of a section");
+        continue;
+      }
       if (typeof entry !== "object" || entry === null) continue;
       plainValues(entry, "an entry of a section");
     }
@@ -489,13 +508,23 @@ function freezeSections(def         )       {
 }
 
 
-function plainValues(value        , what        )            {
+
+
+
+function plainValues(value        , what        )                                                       {
   const prototype          = getPrototypeOf(value);
-  if (prototype !== null && prototype !== objectPrototype && !(prototype === arrayPrototype && isArray(value))) throw new ErrorOf(`${what} inherits from something other than a plain object`);
-  const out            = [];
-  for (const descriptor of values(getOwnPropertyDescriptors(value))) {
+  if (typeof value === "function") {
+    if (prototype !== functionPrototype) throw new ErrorOf(`${what} inherits from something other than a plain function`);
+  } else if (prototype !== null && prototype !== objectPrototype && !(prototype === arrayPrototype && isArray(value))) {
+    throw new ErrorOf(`${what} inherits from something other than a plain object`);
+  }
+  const out                                                       = [];
+  const descriptors                                               = getOwnPropertyDescriptors(value);
+  for (const name of keys(descriptors)) {
+    const descriptor = descriptors[name];
+    if (descriptor === undefined) continue;
     if (hasOwn(descriptor, "get") || hasOwn(descriptor, "set")) throw new ErrorOf(`${what} has a getter or a setter, not plain data`);
-    out.push(descriptor.value);
+    out.push({ name, value: descriptor.value });
   }
   return out;
 }
@@ -1981,7 +2010,7 @@ function compiled(ast             , dec         , money                         
     return () => text;
   }
   const cuts = cutsToCurrency(ast);
-  if (cuts && money === undefined) throw fail(CODE_NO_DECIMALS, "a formula cuts to the currency's decimals, but its evaluator was given none (internal)");
+  if (cuts && money === undefined) throw fail(CODE_NO_DECIMALS, NO_DECIMALS);
   const ctx                       = money === undefined ? undefined : { d: 0, money };
   const run = compileNode(ast, dec, ctx);
   if (!cuts || ctx === undefined) {
@@ -1992,7 +2021,9 @@ function compiled(ast             , dec         , money                         
   }
 
 
-  const steps = pathSteps(ctx.money.decimals);
+  const at = hasOwn(ctx.money, "decimals") ? ctx.money.decimals : undefined;
+  if (at === undefined) throw fail(CODE_NO_DECIMALS, NO_DECIMALS);
+  const steps = pathSteps(at);
   return (row) => {
     ctx.d = decimalsOf(walk(row, steps));
     const v = run(row);
@@ -2246,6 +2277,8 @@ function refuseSystem(proto        , loaded       )       {
 
 
 const CURRENCY_SCALE = "currency";
+const NO_DECIMALS = "a formula cuts to the currency's decimals, but its evaluator was given none (internal)";
+
 
 
 
@@ -2279,7 +2312,7 @@ const CURRENCY_SCALE = "currency";
 
 
 function currencyCtx(ctx                      )           {
-  if (ctx === undefined) throw fail(CODE_NO_DECIMALS, "a formula cuts to the currency's decimals, but its evaluator was given none (internal)");
+  if (ctx === undefined) throw fail(CODE_NO_DECIMALS, NO_DECIMALS);
   return ctx;
 }
 
@@ -2332,7 +2365,8 @@ function mixCheck(sum                                              , ctx        
   const terms = hasOwn(money, "terms") ? money.terms : undefined;
   const owner = hasOwn(money, "currency") ? money.currency : undefined;
   const fields = hasOwn(money, "money") ? money.money : undefined;
-  if (terms === undefined || owner === undefined || fields === undefined || !hasOwn(terms, sum.path)) return undefined;
+  const into = hasOwn(money, "into") ? money.into : "money";
+  if (terms === undefined || fields === undefined || !hasOwn(terms, sum.path)) return undefined;
   const step = terms[sum.path] ?? "";
   const moneyFields = setOf(fields);
   const read           = [];
@@ -2340,9 +2374,8 @@ function mixCheck(sum                                              , ctx        
   let reads = false;
   for (let i = 0; i < read.length; i += 1) if (setHas(moneyFields, read[i] ?? "")) reads = true;
   if (!reads) return undefined;
-  const ownerSteps = pathSteps(owner);
   const path = sum.path;
-  if ((hasOwn(money, "into") ? money.into : "money") === "decimal") {
+  if (into === "decimal") {
     return (_row, items) => {
       let first                = null;
       for (let i = 0; i < items.length; i += 1) {
@@ -2353,6 +2386,8 @@ function mixCheck(sum                                              , ctx        
       }
     };
   }
+  if (owner === undefined) return undefined;
+  const ownerSteps = pathSteps(owner);
   return (row, items) => {
     const mine = currencyKey(walk(row, ownerSteps));
     if (mine === null) return;

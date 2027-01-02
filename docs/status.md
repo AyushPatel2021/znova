@@ -57,7 +57,8 @@ leaks data. Within a milestone the order is dependencies first, then P1 by risk,
 
 The owner's standing order (2026-12-14: "whatever is best for speed and good in design"): each issue is its own
 pull request in the standard flow, with its docs in the same commit. One compiling Rust builder at a time with a
-TypeScript builder beside it (on the VM up to two Rust builders, owner 2026-12-22). Speed issues are measured
+TypeScript builder beside it (on the VM up to two Rust builders, owner 2026-12-22); a branch that waits for a place is
+compiled and tested on a hosted runner with `tools/branch_check.py` (#1090). Speed issues are measured
 before and after (statement counts, bench gate numbers, memory); a cache or a rewrite is never built on a guess.
 Migrations and module version bumps do not wait for the owner (owner, 2026-12-15; CLAUDE.md "Autopilot mode").
 
@@ -186,7 +187,11 @@ decimals its currency argument's row holds, read with every `ref` argument of th
 re-fits computed amounts after the recomputes, and the stored-values step locks only the rows it re-cuts (#937,
 #939). Next: MO2c.
 The SQL formula path (formulas in the write statement, `Recompute`, `Adjust` and their mix checks) is built but not
-wired: the bundle computes formulas and sums in the settle (#938).
+wired: the bundle computes formulas and sums in the settle (#938). A built module refuses a formula total over
+two currencies (`ZN-H871`), since base 0.6.7 and the sales example 0.2.9: the build derives the currencies each sum
+compares into `depends` and the money context (`currencyReads` in `glue.ts`, `mix_paths` in `check/money.rs`). An
+install keeps an older mixed total as stored, counted and logged, and holds the tenant only when the total is new
+(#996).
 
 Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's
@@ -250,7 +255,12 @@ sales example 0.2.8.
 A release runs the steps it recorded (#985; decisions 5 "The install executor", *The recorded steps*): `zn_schema_release.steps`
 (`install-0013-steps`, `zn_install::steps`) holds its plan's steps, so a later planner no longer strands a pending contract
 or a stopped upgrade; `zn plan` shows the pending contract, and the upgrade gate finishes a stopped run of the release
-before and runs the contract it left. #982, #987 and #906 build on it; an older `zn` planning on a newer database is #986.
+before and runs the contract it left. #982, #987 and #906 build on it.
+An older `zn` on a newer database (#986, with #265; decisions 5 "An older binary on a newer database" and "The release
+before serves until the contract"): it names the ledger ids it does not know, serves the installed modules and the
+release before them with nothing planned, and refuses the rest (`ZN-M114`; `zn_install::newer`, `stand.rs`); only the
+release directly before the installed one serves, until the contract (`ZN-M085` past it); `zn tenant create` applies no
+framework migration and waits for a release that is not finished. A framework migration id is never removed or renamed.
 The build's check (#956; decisions 4): its parser ends itself and its compiler when the build is gone, however it went
 (`shadow-request.ts`), and the startup probe gets the built-ins to find absent from `PROBE_ABSENT`, the one list.
 Decimal and money paths (#982 PR 1, the gate; decisions 5 "Indexes for declared paths", *Leakproof comparisons*): under
@@ -276,8 +286,13 @@ compute groups by the plan's rank, so each reads final values and is written onc
 Immutable rows refuse updates and deletes (#1060; decisions 2.2 "Locked records"): a record a model's `immutable_when`
 matches answers `409 ZN-H449` to a write of it, at no statement more for a write that succeeds. A module that
 declares the condition sees the answer from now on (`crates/zn-server/tests/immutable.rs`, the refused budgets in
-`roundtrips.rs`). A delete that would take such a record with it, or empty a reference of one, answers `409 ZN-H417`,
-at one statement more per page of what it reaches. Lines of a locked record follow in the next pull request.
+`roundtrips.rs`). A model that declares it builds with logic beside it, since base 0.6.9 and the sales example 0.2.10
+(the bundle runtime refused the condition; `packages/sdk/test/purity.test.ts`). A delete that would take such a record
+with it, or empty a reference of one, answers `409 ZN-H417`, at one statement more per page of what it reaches. Lines
+of a locked record follow in the next pull request.
+What reads the date a numbering fills runs in the same write (#1010; decisions 7.17 "As built"): an update that fills it
+names it as written on those records only, and a create gives it to its own computes before the insert. Next on
+sequences: #1011.
 
 ## Tooling, private research, release checklist
 

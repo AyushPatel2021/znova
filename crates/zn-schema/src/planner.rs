@@ -51,6 +51,8 @@ pub(crate) struct Planner<'a> {
     pub numbered_held: bool,
     /// How id columns are made (`PlanInput::ids`).
     pub ids: Ids,
+    /// Unwanted path indexes stay (`PlanInput::keep_path_indexes`).
+    pub keep_path_indexes: bool,
 }
 
 pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
@@ -77,6 +79,7 @@ pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
         older_files: input.older_files,
         numbered_held: input.numbered_held,
         ids: input.ids,
+        keep_path_indexes: input.keep_path_indexes,
     };
     planner
         .findings

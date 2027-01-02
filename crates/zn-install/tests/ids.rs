@@ -49,6 +49,7 @@ fn older_plan(state: &State, modules: &[Module]) -> Result<zn_schema::Plan> {
         older_files: false,
         numbered_held: true,
         ids: Ids::Older,
+        keep_path_indexes: false,
     })?)
 }
 

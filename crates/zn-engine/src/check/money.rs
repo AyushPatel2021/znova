@@ -5,8 +5,9 @@
 //! - `ZN-E472`: a formula into a `money` or `decimal` target reads money of two currencies (a `money`
 //!   target's own currency counts as one), or money through a `ref` path, at the second money input.
 //!   A child's money in a `sum` counts as the target's currency into money and as its own currency
-//!   field into a decimal (the run-time check holds the rest); money read inside a sum inside a sum
-//!   is refused there, since no check covers a grandchild's currency;
+//!   field into a decimal (the run-time check holds the rest), so into money too the rows of one
+//!   relation keep one currency field, the one that check compares; money read inside a sum inside
+//!   a sum is refused there, since no check covers a grandchild's currency;
 //! - `ZN-E473`: a `money` field's or argument's currency `ref` does not point at the currency model,
 //!   is not required, or no model declares the currency capability; or a stored money field computed
 //!   by a logic function does not depend on its currency, so a currency switch would keep its old
@@ -22,6 +23,7 @@
 
 use super::{Finding, code};
 use crate::manifest::{FieldKind, Formula, FormulaScale, Manifest};
+use crate::money::resolve;
 use crate::registry::{Field, Model, Registry, currency};
 
 pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
@@ -43,6 +45,7 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
                 field,
                 target,
                 seen: None,
+                rows: Vec::new(),
                 findings: &mut *findings,
             };
             walk.node(model, formula, None, &At::Root);
@@ -246,6 +249,8 @@ struct Walk<'r, 'f> {
     target: Target<'r>,
     /// The currency of the money read so far.
     seen: Option<Source<'r>>,
+    /// Into money, each relation whose rows' money was read, with that money's currency field.
+    rows: Vec<(String, &'r str)>,
     findings: &'f mut Vec<Finding>,
 }
 
@@ -297,6 +302,7 @@ impl<'r> Walk<'r, '_> {
             self.mixed(
                 at,
                 "reads money inside a sum inside a sum, whose currency no check covers",
+                ONE_CURRENCY,
             );
             return;
         }
@@ -304,8 +310,23 @@ impl<'r> Walk<'r, '_> {
             self.mixed(
                 at,
                 "reads money through a reference, which is in that record's currency",
+                ONE_CURRENCY,
             );
             return;
+        }
+        if let (Target::Money(_), Some(sums)) = (self.target, sums) {
+            match self.rows.iter().find(|(path, _)| path == sums.path) {
+                None => self.rows.push((sums.path.to_owned(), currency)),
+                Some((_, first)) if *first == currency => {}
+                Some(_) => {
+                    self.mixed(
+                        at,
+                        "reads one relation's money in two currency fields, and the run-time check compares one",
+                        "store each sum in its own money field, then add the two",
+                    );
+                    return;
+                }
+            }
         }
         let source = match (self.target, sums) {
             (Target::Money(_), Some(_)) => Source::Target,
@@ -320,7 +341,7 @@ impl<'r> Walk<'r, '_> {
         match &self.seen {
             None => self.seen = Some(source),
             Some(seen) if *seen == source => {}
-            Some(_) => self.mixed(at, "mixes money of two currencies"),
+            Some(_) => self.mixed(at, "mixes money of two currencies", ONE_CURRENCY),
         }
     }
 
@@ -346,7 +367,7 @@ impl<'r> Walk<'r, '_> {
         );
     }
 
-    fn mixed(&mut self, at: &At<'_>, what: &str) {
+    fn mixed(&mut self, at: &At<'_>, what: &str, fix: &str) {
         let pointer = self.pointer(at);
         self.findings.push(
             Finding::error(
@@ -355,24 +376,13 @@ impl<'r> Walk<'r, '_> {
                 pointer,
                 format!("the formula of {:?} {what}", self.field.name),
             )
-            .fix("compute amounts of one currency only: the target's own, read on the same record or summed over its children"),
+            .fix(fix),
         );
     }
 }
 
-/// The model and field a dotted path ends at, through `ref`, `ref_many` and `children` fields.
-fn resolve<'a>(reg: &'a Registry, model: &'a Model, path: &str) -> Option<&'a Field> {
-    let mut at = model;
-    let mut segments = path.split('.').peekable();
-    while let Some(name) = segments.next() {
-        let field = at.field(name)?;
-        if segments.peek().is_none() {
-            return Some(field);
-        }
-        at = field.target.and_then(|t| reg.get(t))?;
-    }
-    None
-}
+/// How to fix a formula that reads money of a second currency.
+const ONE_CURRENCY: &str = "compute amounts of one currency only: the target's own, read on the same record or summed over its children";
 
 // ── A module's source language (ZN-E479) ──
 
@@ -472,5 +482,33 @@ fn computed_money(reg: &Registry, findings: &mut Vec<Finding>) {
                 .fix(format!("add {currency:?} (or {currency}.<field>) to its depends")),
             );
         }
+    }
+}
+
+// ── What the run-time mix check reads (docs/decisions.md 7.20 part 5) | #996 ──
+
+/// Adds to `paths` what the mix check of `formula`, stored in `field`, compares
+/// ([`crate::money::compared`]): the currency of each relation's rows (`lines.currency`), in the
+/// order the sums are read, then into money the target's own. A path already listed stays where it
+/// is. The SDK's build derives the same list (`currencyReads` in glue.ts).
+pub(super) fn mix_paths(
+    reg: &Registry,
+    model: &Model,
+    field: &Field,
+    formula: &Formula,
+    paths: &mut Vec<String>,
+) {
+    let compared = crate::money::compared(reg, model, field, formula);
+    for (relation, currency) in &compared.rows {
+        let path = format!("{relation}.{currency}");
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    if let Some(own) = compared.own
+        && !compared.rows.is_empty()
+        && !paths.iter().any(|p| p == own)
+    {
+        paths.push(own.to_owned());
     }
 }
