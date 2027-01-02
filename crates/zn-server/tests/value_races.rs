@@ -42,6 +42,8 @@ enum Shape {
     Rate,
     /// `line.order_day`, its order's `quoted_on`, where a confirm numbers the order and fills that date.
     Dated,
+    /// `line.grouped`, whether its product has a `second` category: the reference itself, nothing behind it.
+    Grouped,
 }
 
 fn model<'m>(sales: &'m mut Json, id: &str) -> Result<&'m mut Vec<Json>> {
@@ -140,6 +142,12 @@ fn line_values(sales: &mut Json, shape: Shape) -> Result {
             "orderDay",
             &["order.quoted_on"],
         )),
+        Shape::Grouped => line.push(computed(
+            json!({"name": "grouped", "stable_id": 31, "label": "Grouped",
+                   "help": "1 when its product has a second category", "type": {"kind": "int"}}),
+            "groupedOf",
+            &["product.second"],
+        )),
         Shape::Plain | Shape::Credit | Shape::Invoice => {}
     }
     Ok(())
@@ -227,6 +235,11 @@ fn named_models(sales: &mut Json, shape: Shape) -> Result {
             ],
         ),
     ]);
+    if shape == Shape::Grouped {
+        let second = reference("second", 5, "sales:category");
+        model(sales, "sales:product")?.push(second);
+    }
+    let models = sales["models"].as_array_mut().ok_or("no models")?;
     let mut accessible = vec!["sales:category", "sales:product"];
     if shape == Shape::Invoice {
         models.push(named(
@@ -288,6 +301,7 @@ fn value_functions(sales: &mut Json) -> Result {
             "creditOf",
             "crewOf",
             "dutyOf",
+            "groupedOf",
             "lineAllowed",
             "lineRate",
             "namedCost",
@@ -339,6 +353,10 @@ async fn priced(shape: Shape, rule: Option<&Json>) -> Result<Server> {
         Shape::Rate => "UPDATE sales_order_line SET currency = 1, rate = 1;".to_owned(),
         // Quotations have neither a number nor a date yet.
         Shape::Dated => "UPDATE sales_order SET number = NULL;".to_owned(),
+        // Product 1 in category 1, and in category 2 as its second.
+        Shape::Grouped => "UPDATE sales_product SET second = 2 WHERE id = 1; \
+                           UPDATE sales_order_line SET grouped = (id = 1)::int;"
+            .to_owned(),
     };
     s.owner(&format!(
         "INSERT INTO contacts_contact (tenant_id, name, owner, parent) VALUES ({a}, 'Person', 1, 1);
@@ -423,6 +441,11 @@ async fn right(s: &Server, shape: Shape, what: &str) {
             "a line's order_day",
             "NOT EXISTS (SELECT FROM sales_order_line l JOIN sales_order o ON o.id = l.\"order\" \
              WHERE l.order_day IS DISTINCT FROM o.quoted_on)",
+        )),
+        Shape::Grouped => checks.push((
+            "a line's grouped",
+            "NOT EXISTS (SELECT FROM sales_order_line l JOIN sales_product p ON p.id = l.product \
+             WHERE l.grouped IS DISTINCT FROM (p.second IS NOT NULL)::int)",
         )),
     }
     for (value, cond) in checks {
@@ -593,18 +616,29 @@ async fn both_orders(
     gates: (&str, &str),
     rule: Option<&Json>,
 ) -> Result {
+    both_orders_in(Shape::Plain, write, change, gates, rule).await
+}
+
+/// [`both_orders`] in shops of `shape`.
+async fn both_orders_in(
+    shape: Shape,
+    write: &Write,
+    change: &Write,
+    gates: (&str, &str),
+    rule: Option<&Json>,
+) -> Result {
     let ok = |w: &Write| match w {
         Write::Create(..) => StatusCode::CREATED,
         _ => StatusCode::OK,
     };
     for (gate, first, second) in [(gates.0, write, change), (gates.1, change, write)] {
         let what = format!("{first:?}, then {second:?}");
-        let s = priced(Shape::Plain, rule).await?;
+        let s = priced(shape, rule).await?;
         let raced = race(&s, gate, first, second).await?;
         assert_eq!(raced.first.0, ok(first), "{what}: {}", raced.first.1);
         assert_eq!(raced.second.0, ok(second), "{what}: {}", raced.second.1);
         assert_eq!(raced.deadlocks, 0, "{what}");
-        right(&s, Shape::Plain, &what).await;
+        right(&s, shape, &what).await;
     }
     Ok(())
 }
@@ -1035,14 +1069,25 @@ fn a_line_created_beside_a_run_of_price_changes_costs_the_new_price() -> Result 
     })?
 }
 
-/// Category 1 goes and its products stay without one: a change of what lines read through them, so the
-/// delete takes those products alone before it looks for their lines.
+/// Category 1 goes and its products stay without one: the delete takes them alone as it steps back over
+/// them from the category's rate to their lines.
 #[test]
 fn a_line_created_while_the_category_of_its_product_is_deleted_is_right() -> Result {
     zn_sql::block_on(async {
         let gates = (AT_THE_CUSTOMER, AT_LINE_1);
         let gone = json!([{"op": "delete", "model": "sales:category", "id": "1"}]);
         both_orders(&Write::line("2"), &Write::set(&gone), gates, None).await
+    })?
+}
+
+/// Category 2 goes, which product 1 has as its second. Its lines read no more than that reference, so
+/// nothing steps back over the product: the delete takes it alone because it empties what they read.
+#[test]
+fn a_line_created_while_the_second_category_of_its_product_is_deleted_is_right() -> Result {
+    zn_sql::block_on(async {
+        let gates = (AT_THE_CUSTOMER, AT_LINE_1);
+        let gone = Write::set(&json!([{"op": "delete", "model": "sales:category", "id": "2"}]));
+        both_orders_in(Shape::Grouped, &Write::line("2"), &gone, gates, None).await
     })?
 }
 

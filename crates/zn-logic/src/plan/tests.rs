@@ -1286,7 +1286,7 @@ fn a_create_takes_alone_the_records_it_names_that_its_settle_will() {
     type Taken = Vec<(&'static str, Vec<&'static str>)>;
     // A new person is counted by the orders of their customer: the walk back steps over the customer.
     let crew = ("person", vec!["customer"]);
-    let shapes: [(&str, &[Valued<'_>], Taken); 5] = [
+    let shapes: [(&str, &[Valued<'_>], Taken); 6] = [
         ("plain", &[], vec![crew.clone()]),
         (
             "a line reads the total of its order",
@@ -1309,11 +1309,26 @@ fn a_create_takes_alone_the_records_it_names_that_its_settle_will() {
             vec![crew.clone(), ("line", vec!["order"])],
         ),
         (
-            // Two steps of settle away: a line's amount, its order's total, its customer's balance.
-            "a line reads what it names and what its settle writes two steps away",
+            // The line names the order only: its customer, whose balance changes too, is not locked first.
+            "a line reads what it names and what its order names",
             &[
                 ("customer", "balance", &["orders.total"]),
                 ("line", "left", &["order.total", "order.customer.balance"]),
+            ],
+            vec![
+                crew.clone(),
+                ("line", vec!["order"]),
+                ("order", vec!["customer"]),
+            ],
+        ),
+        (
+            // Three steps of settle away, and the first two write nothing a line reads: a new line changes its
+            // order's total, that its customer's balance, and that the credit of the order the line names.
+            "a line reads what its settle writes at its last step",
+            &[
+                ("customer", "balance", &["orders.total"]),
+                ("order", "credit", &["customer.balance"]),
+                ("line", "left", &["order.credit"]),
             ],
             vec![crew, ("line", vec!["order"]), ("order", vec!["customer"])],
         ),

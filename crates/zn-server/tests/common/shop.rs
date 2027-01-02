@@ -94,8 +94,9 @@
 //!   order's total) and the check `lineAllowed` (at most its product's `most`); `spentOn` (an order's sum
 //!   of its lines' costs), `creditOf` (an order's copy of its customer's `balance`), `owedBy` (a contact's
 //!   sum of its orders' `spent`), `volumeOf` (a contact's sum of its orders' lines' amounts) and `openOf`
-//!   (an invoice's copy of its order's total), and `orderDay` (a line's copy of its order's
-//!   `quoted_on`, which a numbering fills).
+//!   (an invoice's copy of its order's total), `orderDay` (a line's copy of its order's
+//!   `quoted_on`, which a numbering fills) and `groupedOf` (1 on a line whose product has a second
+//!   category).
 //!
 //! - the computes `sales$order$compute$costs`, the sum of the lines' `cost` to two digits as the
 //!   build writes it for money: its last argument is the currencies the sum compares
@@ -525,6 +526,10 @@ export function amountShare(batch) {
 const __orderDayS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"quoted_on\":{\"k\":\"date\"}}}}");
 export function orderDay(batch) {
   return __znRecords.compute((r) => r.order === null ? null : r.order.quoted_on, "order_day", { k: "date" }, __orderDayS, batch);
+}
+const __groupedS = __znRecords.frozenJson("{\"product\":{\"k\":\"ref\",\"s\":{\"second\":{\"k\":\"ref\"}}}}");
+export function groupedOf(batch) {
+  return __znRecords.compute((r) => r.product === null || r.product.second === null ? 0 : 1, "grouped", { k: "int" }, __groupedS, batch);
 }
 const __allowedS = __znRecords.frozenJson("{\"quantity\":{\"k\":\"decimal\"},\"product\":{\"k\":\"ref\",\"s\":{\"most\":{\"k\":\"decimal\"}}}}");
 export function lineAllowed(batch, params) {
