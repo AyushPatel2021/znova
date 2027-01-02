@@ -29,7 +29,8 @@ use serde_json::Value as Json;
 use zn_engine::compile::Compiler;
 use zn_engine::compile::group::{self, Ungroupable};
 use zn_engine::manifest::FieldKind;
-use zn_engine::registry::{Field, Model, Operation};
+use zn_engine::registry::{Field, Operation};
+use zn_engine::rights::{FieldRights, Right};
 use zn_sql::keyset;
 use zn_sql::query::{Agg, Aggregate, Col, Cond, Dir, OrderBy};
 
@@ -47,16 +48,23 @@ fn unusable(pointer: String, message: String) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, code::UNKNOWN_FIELD, message).at(pointer)
 }
 
-/// A readable stored column field of `model` named at `pointer`.
-fn column_field<'a>(model: &'a Model, json: &Json, pointer: &str) -> Result<&'a Field, ApiError> {
+/// A stored column field of `rights`' model the caller reads, named at `pointer`.
+fn column_field<'a>(
+    rights: &FieldRights<'a, '_>,
+    json: &Json,
+    pointer: &str,
+) -> Result<&'a Field, ApiError> {
     let Some(name) = json.as_str() else {
         return Err(ApiError::shape(pointer, "expected a field name"));
     };
-    match model.field(name) {
-        Some(f) if !f.secret && f.column().is_some() => Ok(f),
+    match rights.field(name) {
+        Some(f) if f.column().is_some() => Ok(f),
         _ => Err(unusable(
             pointer.to_owned(),
-            format!("{:?} has no readable stored field {name:?}", model.id),
+            format!(
+                "{:?} has no readable stored field {name:?}",
+                rights.model().id
+            ),
         )),
     }
 }
@@ -77,7 +85,11 @@ fn applies(agg: Agg, kind: &FieldKind) -> bool {
 /// A measure, with the field it reads when it names one.
 type Measure<'a> = (Agg, Option<Col>, Option<&'a Field>);
 
-fn measure<'a>(model: &'a Model, json: &Json, at: &str) -> Result<Measure<'a>, ApiError> {
+fn measure<'a>(
+    rights: &FieldRights<'a, '_>,
+    json: &Json,
+    at: &str,
+) -> Result<Measure<'a>, ApiError> {
     let Some(m) = json.as_object() else {
         return Err(ApiError::shape(
             at,
@@ -113,7 +125,7 @@ fn measure<'a>(model: &'a Model, json: &Json, at: &str) -> Result<Measure<'a>, A
         };
     };
     let pointer = format!("{at}/field");
-    let f = column_field(model, field, &pointer)?;
+    let f = column_field(rights, field, &pointer)?;
     sensitive(f, "measure", &pointer)?;
     if !applies(agg, &f.kind) {
         return Err(
@@ -177,10 +189,11 @@ pub async fn group(
         .fix("filter on it instead, or use another field"))
     };
     let max = state.reads().group_terms;
+    let rights = state.registry().rights(model, &caller.roles);
     let mut group_by = Vec::new();
     for (i, g) in list(b, "group_by", true, max)?.iter().enumerate() {
         let at = format!("/group_by/{i}");
-        let f = group_field(model, g, &at)?;
+        let f = group_field(&rights, g, &at)?;
         sees_all(f, &at, "group by")?;
         if let Some(c) = f.column() {
             group_by.push(col(c)?);
@@ -189,7 +202,7 @@ pub async fn group(
     let mut measures = Vec::new();
     for (i, m) in list(b, "measures", false, max)?.iter().enumerate() {
         let at = format!("/measures/{i}");
-        let (agg, column, field) = measure(model, m, &at)?;
+        let (agg, column, field) = measure(&rights, m, &at)?;
         if let Some(f) = field {
             sees_all(f, &format!("{at}/field"), "count")?;
         }
@@ -308,18 +321,25 @@ fn sensitive(f: &Field, verb: &str, pointer: &str) -> Result<(), ApiError> {
 }
 
 /// A field of `model` a grouping may use, by the rule `zn check` applies to a view's default
-/// grouping too (`zn_engine::compile::group::term`, docs/decisions.md 4.2 part 11.5): unknown, secret
-/// or without a column is `ZN-H407`, sensitive is `ZN-H687`, `json` and `file` are `ZN-H407`
+/// grouping too (`zn_engine::compile::group::term`, docs/decisions.md 4.2 part 11.5): unknown,
+/// unreadable or without a column is `ZN-H407`, sensitive is `ZN-H687`, `json` and `file` are `ZN-H407`
 /// too.
-fn group_field<'a>(model: &'a Model, json: &Json, pointer: &str) -> Result<&'a Field, ApiError> {
+fn group_field<'a>(
+    rights: &FieldRights<'a, '_>,
+    json: &Json,
+    pointer: &str,
+) -> Result<&'a Field, ApiError> {
     let Some(name) = json.as_str() else {
         return Err(ApiError::shape(pointer, "expected a field name"));
     };
-    match group::term(model, name) {
+    match group::term(rights.model(), name, |f| rights.read(f) == Right::Yes) {
         Ok(f) => Ok(f),
         Err(Ungroupable::Unreadable) => Err(unusable(
             pointer.to_owned(),
-            format!("{:?} has no readable stored field {name:?}", model.id),
+            format!(
+                "{:?} has no readable stored field {name:?}",
+                rights.model().id
+            ),
         )),
         Err(Ungroupable::Sensitive(f)) => Err(ApiError::compile(
             &[zn_engine::compile::sensitive_refused(

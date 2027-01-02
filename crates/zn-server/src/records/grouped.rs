@@ -183,7 +183,8 @@ pub async fn records(
     let reads = state.reads();
     let asked = parse(json, reads.order_terms, reads.related_max)?;
     let reg = state.registry();
-    let sel = select(reg, model, Some(&asked.fields), Defaults::Columns).map_err(under)?;
+    let rights = reg.rights(model, &caller.roles);
+    let sel = select(&rights, Some(&asked.fields), Defaults::Columns).map_err(under)?;
     no_related(&sel, &asked.fields)?;
     let mut compiler = Compiler::new(reg, &caller.ctx);
     let order = compiler

@@ -116,6 +116,15 @@ fn model(reg: &Registry, handle: ModelRef) -> Result<&Model, ApiError> {
         .ok_or_else(|| ApiError::internal("model handle from another registry"))
 }
 
+/// The column of the display field of `m`, when it has a stored one the caller reads; without one a
+/// reference shows its id alone.
+fn display_column(reg: &Registry, m: &Model, caller: &Caller) -> Option<Ident> {
+    reg.rights(m, &caller.roles)
+        .field(m.display.as_deref()?)
+        .and_then(Field::column)
+        .cloned()
+}
+
 impl<'a> Builder<'a, '_> {
     fn alias(&mut self, prefix: &str) -> Result<Ident, ApiError> {
         self.next += 1;
@@ -156,13 +165,7 @@ impl<'a> Builder<'a, '_> {
     ) -> Result<(RefJoin, Target<'a>), ApiError> {
         let m = model(self.reg, target)?;
         let alias = self.alias("r")?;
-        let display = m
-            .display
-            .as_deref()
-            .and_then(|d| m.field(d))
-            .filter(|f| !f.secret)
-            .and_then(Field::column)
-            .cloned();
+        let display = display_column(self.reg, m, self.caller);
         let t = Target { model: &m.id };
         let filter = self.rows_at(target, &alias)?;
         Ok((
@@ -907,13 +910,7 @@ pub fn key_refs<'a>(
         .map(|(column, target)| {
             let m = model(reg, *target)?;
             let alias = b.alias("k")?;
-            let display = m
-                .display
-                .as_deref()
-                .and_then(|d| m.field(d))
-                .filter(|f| !f.secret)
-                .and_then(Field::column)
-                .cloned();
+            let display = display_column(reg, m, caller);
             let filter = b.rows_at(*target, &alias)?;
             Ok((
                 RefJoin {

@@ -11,6 +11,7 @@ use crate::filter::{Condition, CtxKey, Filter, FilterValue, Op};
 use crate::manifest::FieldKind;
 use crate::physical::{LINK_SOURCE, LINK_TARGET, SYSTEM_COLUMNS};
 use crate::registry::{Field, Model, ModelRef, Operation, Registry, RoleSet, Storage};
+use crate::rights::{FieldRights, Right};
 
 /// Most relations one path may cross (`a.b.c.d.e` crosses four).
 pub const MAX_HOPS: usize = 4;
@@ -280,7 +281,11 @@ impl<'a> Compiler<'a> {
             Segment::Field(f) => f,
         };
         if let Reader::Roles(roles) = w.reader
-            && !caller_names(self.reg, field, roles, matches!(rest, [] | ["id"]))
+            && !caller_names(
+                &self.reg.rights(model, roles),
+                field,
+                matches!(rest, [] | ["id"]),
+            )
         {
             self.unknown_field(model, name, w);
             return Cond::False;
@@ -571,19 +576,12 @@ fn no_user(negated: bool) -> Cond {
 
 // ── What a caller may name (unreadable looks missing, CLAUDE.md rule 9) ──
 
-/// Whether a caller holding `roles` may name field `f` in a filter or sort, `leaf` when the path
-/// ends at it (or at its `id`). A secret field, and a relation into a model the caller cannot read
-/// (except a `ref` compared as a value, which compiles as if its target were empty), are answered
-/// exactly like a field that does not exist, so no error tells them apart.
-pub(crate) fn caller_names(reg: &Registry, f: &Field, roles: &RoleSet, leaf: bool) -> bool {
-    if f.secret {
-        return false;
-    }
-    let readable = f
-        .target
-        .and_then(|t| reg.get(t))
-        .is_none_or(|t| t.allows(roles, Operation::Read));
-    readable || (leaf && matches!(f.kind, FieldKind::Ref { .. }))
+/// Whether the caller of `rights` may name field `f` of their model in a filter or sort, `leaf` when
+/// the path ends at it (or at its `id`). A field it may not read, and a path through a `ref` into a
+/// model it cannot read (the `ref` itself compares as a value, as if its target were empty), are
+/// answered exactly like a field that does not exist, so no error tells them apart.
+pub(crate) fn caller_names(rights: &FieldRights<'_, '_>, f: &Field, leaf: bool) -> bool {
+    rights.read(f) == Right::Yes && (leaf || rights.reads_target(f))
 }
 
 /// Names a caller holding `roles` may filter on and through on `model`, for fix texts: the system
@@ -591,9 +589,11 @@ pub(crate) fn caller_names(reg: &Registry, f: &Field, roles: &RoleSet, leaf: boo
 /// looks missing never shows up here.
 pub(crate) fn caller_field_names(reg: &Registry, model: &Model, roles: &RoleSet) -> String {
     let system = SYSTEM_COLUMNS.iter().copied().filter(|c| *c != "tenant_id");
-    let usable = model.fields().iter().filter(|f| {
-        caller_names(reg, f, roles, false) && f.compute.as_ref().is_none_or(|k| k.store)
-    });
+    let rights = reg.rights(model, roles);
+    let usable = model
+        .fields()
+        .iter()
+        .filter(|f| caller_names(&rights, f, false) && f.compute.as_ref().is_none_or(|k| k.store));
     list(usable.map(|f| f.name.as_str()).chain(system))
 }
 

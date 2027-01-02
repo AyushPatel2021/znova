@@ -22,6 +22,7 @@ use serde_json::{Value as Json, json};
 use zn_engine::compile::Scope;
 use zn_engine::manifest::FieldKind;
 use zn_engine::registry::{Field, Model, Operation, Storage};
+use zn_engine::rights::FieldRights;
 use zn_sql::Tx;
 use zn_sql::request_key::Stored;
 
@@ -310,7 +311,8 @@ async fn created_again(
         .map_or_else(Vec::new, |names| {
             names.iter().filter_map(Json::as_str).collect()
         });
-    let fields = (!made.is_empty()).then(|| replay_fields(model, &made));
+    let fields = (!made.is_empty())
+        .then(|| replay_fields(&state.registry().rights(model, &caller.roles), &made));
     let (record, more, deferred) = one(state, caller, model, id, fields)
         .await?
         .unwrap_or_else(|| (json!({ "id": id }), json!({}), Json::Null));
@@ -636,16 +638,15 @@ fn deleted_again(
     key::replayed(StatusCode::NO_CONTENT.into_response())
 }
 
-/// The fields a create's replay reads: those a plain read of one record gives (stored and linked,
-/// never secret) and the `children` fields the create gave (`made`, names the model still has).
-fn replay_fields<'m>(model: &'m Model, made: &[&str]) -> Vec<&'m str> {
-    model
+/// The fields a create's replay reads: those a plain read of one record gives (stored and linked)
+/// and the `children` fields the create gave (`made`), each as far as the model still has it and the
+/// caller reads it now.
+fn replay_fields<'m>(rights: &FieldRights<'m, '_>, made: &[&str]) -> Vec<&'m str> {
+    rights
         .fields()
-        .iter()
         .filter(|f| {
-            !f.secret
-                && (matches!(f.storage, Storage::Column(_) | Storage::Link(_))
-                    || made.contains(&f.name.as_str()))
+            matches!(f.storage, Storage::Column(_) | Storage::Link(_))
+                || made.contains(&f.name.as_str())
         })
         .map(|f| f.name.as_str())
         .collect()

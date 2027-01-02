@@ -282,6 +282,10 @@ Conditions mean the same everywhere (#989, #990, #991; decisions 4 "Filters"): t
 ids and ints also take their decimal text; `spec/vectors/conditions.json` holds the meaning, run against Postgres
 (`crates/zn-server/tests/conditions.rs`). A negated `EXISTS` is an anti join in reads and stays a subplan in statements
 that lock or write, which judge a changed row again.
+One answer for a field (#1080; decisions 7 "One answer for a field"): every channel asks `Registry::rights` which fields
+a caller reads, and a `ref_many` or `children` field into a model it may not read is left out of reads and answers like an
+unknown name (`crates/zn-server/tests/field_rights.rs`). Next: the masks in zn-sql, then rights per role (the registry's
+table and the rows they hold on), then the module contract.
 
 ## Tooling, private research, release checklist
 

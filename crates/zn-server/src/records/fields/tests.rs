@@ -18,7 +18,8 @@ fn the_default_selection_is_every_readable_stored_field() {
     let Some(item) = reg.model("demo:item") else {
         panic!("no item");
     };
-    let sel = select(&reg, item, None, Defaults::WithLinks).map_err(|e| e.message);
+    let roles = reg.role_set(["demo:user"]);
+    let sel = select(&reg.rights(item, &roles), None, Defaults::WithLinks).map_err(|e| e.message);
     let (columns, related) = sel.as_ref().map_or_else(|_| Default::default(), names);
     assert_eq!(&columns[..6], SYSTEM.as_slice());
     for hidden in ["token", "score", "notes", "tags"] {
@@ -40,9 +41,9 @@ fn requested_fields_are_checked_with_pointers() {
     let Some(item) = reg.model("demo:item") else {
         panic!("no item");
     };
+    let roles = reg.role_set(["demo:user"]);
     let sel = select(
-        &reg,
-        item,
+        &reg.rights(item, &roles),
         Some(&["title", "id", "notes", "title", "tags", "notes"]),
         Defaults::Columns,
     );
@@ -56,7 +57,7 @@ fn requested_fields_are_checked_with_pointers() {
         (vec!["nope"], "/fields/0"),
         (vec!["score"], "/fields/0"),
     ] {
-        let e = select(&reg, item, Some(&fields), Defaults::Columns).err();
+        let e = select(&reg.rights(item, &roles), Some(&fields), Defaults::Columns).err();
         assert_eq!(
             e.map(|e| (e.code, e.pointer)),
             Some(("ZN-H407", Some(pointer.to_owned()))),
@@ -75,16 +76,16 @@ fn ref_columns_are_marked_with_their_targets() {
     ) else {
         panic!("fixture models");
     };
+    let roles = reg.role_set(["demo:user"]);
     let Ok(sel) = select(
-        &reg,
-        item,
+        &reg.rights(item, &roles),
         Some(&["title", "group", "tags"]),
         Defaults::Columns,
     ) else {
         panic!("selection");
     };
     assert_eq!(sel.refs, [(7, group)]);
-    let Ok(all) = select(&reg, item, None, Defaults::WithLinks) else {
+    let Ok(all) = select(&reg.rights(item, &roles), None, Defaults::WithLinks) else {
         panic!("selection");
     };
     let named: Vec<(&str, ModelRef)> = all.refs.iter().map(|&(i, t)| (all.names[i], t)).collect();
@@ -97,9 +98,9 @@ fn children_sub_fields_select_the_child_rows() {
     let Some(item) = reg.model("demo:item") else {
         panic!("no item");
     };
+    let roles = reg.role_set(["demo:user"]);
     let Ok(sel) = select(
-        &reg,
-        item,
+        &reg.rights(item, &roles),
         Some(&["title", "notes.text", "notes.item", "notes.id"]),
         Defaults::Columns,
     ) else {
@@ -115,7 +116,11 @@ fn children_sub_fields_select_the_child_rows() {
     let refs = sel.related[0].rows.as_ref().map(|r| r.refs.len());
     assert_eq!(refs, Some(1));
     // Without sub-fields the field reads as ids.
-    let Ok(ids) = select(&reg, item, Some(&["notes"]), Defaults::Columns) else {
+    let Ok(ids) = select(
+        &reg.rights(item, &roles),
+        Some(&["notes"]),
+        Defaults::Columns,
+    ) else {
         panic!("selection");
     };
     assert!(ids.related[0].rows.is_none());
@@ -125,7 +130,7 @@ fn children_sub_fields_select_the_child_rows() {
         (vec!["notes", "notes.nope"], "/fields/1"),
         (vec!["nope.text"], "/fields/0"),
     ] {
-        let e = select(&reg, item, Some(&fields), Defaults::Columns).err();
+        let e = select(&reg.rights(item, &roles), Some(&fields), Defaults::Columns).err();
         assert_eq!(
             e.map(|e| (e.code, e.pointer)),
             Some(("ZN-H407", Some(pointer.to_owned()))),
@@ -142,9 +147,10 @@ fn a_read_of_many_leaves_ref_many_out_of_its_default() {
     let Some(item) = reg.model("demo:item") else {
         panic!("no item");
     };
+    let roles = reg.role_set(["demo:user"]);
     let (Ok(many), Ok(one)) = (
-        select(&reg, item, None, Defaults::Columns),
-        select(&reg, item, None, Defaults::WithLinks),
+        select(&reg.rights(item, &roles), None, Defaults::Columns),
+        select(&reg.rights(item, &roles), None, Defaults::WithLinks),
     ) else {
         panic!("selection");
     };
@@ -154,7 +160,11 @@ fn a_read_of_many_leaves_ref_many_out_of_its_default() {
     // The stored columns are the same either way; only the links differ.
     assert_eq!(many_columns, one_columns);
     // Asked for by name, a read of many returns it.
-    let Ok(named) = select(&reg, item, Some(&["tags"]), Defaults::Columns) else {
+    let Ok(named) = select(
+        &reg.rights(item, &roles),
+        Some(&["tags"]),
+        Defaults::Columns,
+    ) else {
         panic!("selection");
     };
     assert_eq!(names(&named).1, ["tags"]);
@@ -168,8 +178,9 @@ fn every_order_of_one_set_of_fields_is_one_selection() {
     let Some(item) = reg.model("demo:item") else {
         panic!("no item");
     };
+    let roles = reg.role_set(["demo:user"]);
     let pick = |fields: &[&str]| {
-        select(&reg, item, Some(fields), Defaults::Columns)
+        select(&reg.rights(item, &roles), Some(fields), Defaults::Columns)
             .map(|s| (names(&s), s.columns.clone()))
             .map_err(|e| e.message)
     };
@@ -186,4 +197,52 @@ fn every_order_of_one_set_of_fields_is_one_selection() {
         .collect();
     let columns = a.map_or_default(|((c, _), _)| c[6..].to_vec());
     assert_eq!(columns, order);
+}
+
+/// A `ref_many` or `children` field into a model the caller may not read is left out of the default
+/// and, named, answers byte for byte like a name that does not exist, with a sub-field too.
+#[test]
+fn a_list_into_an_unreadable_model_is_like_an_unknown_field() {
+    let reg = demo();
+    let Some(item) = reg.model("demo:item") else {
+        panic!("no item");
+    };
+    // No role: every model of the fixture is unreadable, the item's own fields are not.
+    let nobody = zn_engine::registry::RoleSet::default();
+    let rights = reg.rights(item, &nobody);
+    let Ok(all) = select(&rights, None, Defaults::WithLinks) else {
+        panic!("selection");
+    };
+    let (columns, related) = names(&all);
+    assert!(related.is_empty(), "{related:?}");
+    // The id of a `ref` is the item's own value.
+    assert!(columns.iter().any(|c| c == "group"), "{columns:?}");
+    let refusal = |name: &str| {
+        let e = select(&rights, Some(&["title", name]), Defaults::Columns).err();
+        e.map(|e| {
+            (
+                e.status,
+                e.code,
+                e.pointer,
+                e.message.replace(name, "<name>"),
+                e.fix,
+            )
+        })
+    };
+    let missing = refusal("nope");
+    assert!(missing.is_some());
+    for name in ["tags", "notes", "token"] {
+        assert_eq!(refusal(name), missing, "{name}");
+    }
+    // A sub-field is named by its head, as under a name that does not exist.
+    let under = |head: &str| {
+        let asked = format!("{head}.text");
+        let e = select(&rights, Some(&[asked.as_str()]), Defaults::Columns).err();
+        e.map(|e| (e.code, e.pointer, e.message.replace(head, "<name>"), e.fix))
+    };
+    let missing = under("nope");
+    assert!(missing.is_some());
+    for name in ["tags", "notes", "token"] {
+        assert_eq!(under(name), missing, "{name}");
+    }
 }

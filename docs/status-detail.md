@@ -189,8 +189,8 @@ a finished item moves to `docs/status-history.md`.
 ## Next 15: D4: the OpenAPI document
 
 15. **D4: the OpenAPI document** (decided; decisions 7.1 "The OpenAPI document"; codes `ZN-H474`-`H479`). Build
-    order: (1) the prerequisites: one `Compiler::readable_fields(model, roles)` used by every channel, and read
-    and search leaving out a `ref_many` or `children` field into an unreadable model; (2) the generator (the
+    order: (1) the prerequisites, built with #1080 (decisions 7 "One answer for a field"): `Registry::rights`, and
+    read and search leaving out a `ref_many` or `children` field into an unreadable model; (2) the generator (the
     `surface` module in zn-engine, the rendering in zn-server), `GET /api/v1/openapi.json` with `?module=`
     slices, its cache, single flight and build slots, the `ZN_OPENAPI_*` settings, `zn openapi` in the CLI, the
     golden documents under `spec/openapi/`, the round-trip budget and the bench.

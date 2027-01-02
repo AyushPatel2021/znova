@@ -15,7 +15,7 @@ use zn_engine::manifest::{
     ALL, MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_PAGE, MAX_VIEWS, OptionScalar, OptionValue,
 };
 use zn_engine::physical::Catalog;
-use zn_engine::registry::{Offer, Registry};
+use zn_engine::registry::{Field, Offer, Registry};
 use zn_engine::view_options::{OptionType, view_options};
 use zn_engine::view_types::{KindState, ViewKey, ViewKind, ViewTypes};
 
@@ -783,17 +783,25 @@ fn the_shared_predicate_answers_the_route_and_the_check_alike() {
     let contact = reg
         .model("contacts:contact")
         .unwrap_or_else(|| panic!("contact"));
-    assert!(term(contact, "kind").is_ok());
+    let open = |f: &Field| !f.secret;
+    assert!(term(contact, "kind", open).is_ok());
     for name in ["stage", "employees", "tags", "score", "api_token"] {
         assert!(
-            matches!(term(contact, name), Err(Ungroupable::Unreadable)),
+            matches!(term(contact, name, open), Err(Ungroupable::Unreadable)),
             "{name}"
         );
     }
     assert!(
-        matches!(term(contact, "birthday"), Err(Ungroupable::Sensitive(f)) if f.name == "birthday")
+        matches!(term(contact, "birthday", open), Err(Ungroupable::Sensitive(f)) if f.name == "birthday")
     );
-    assert!(matches!(term(contact, "data"), Err(Ungroupable::Kind(f)) if f.name == "data"));
+    assert!(matches!(term(contact, "data", open), Err(Ungroupable::Kind(f)) if f.name == "data"));
+    // What the caller may not read comes first, whatever its kind.
+    for name in ["kind", "birthday", "data"] {
+        assert!(
+            matches!(term(contact, name, |_| false), Err(Ungroupable::Unreadable)),
+            "{name}"
+        );
+    }
 }
 
 #[test]

@@ -2,8 +2,8 @@
 //! (docs/decisions.md 7.8 "The upload path"; the work is `zn_files`'). In order:
 //!
 //! 1. Files configured (`503 ZN-F230`), then the caller's right to write that field, from the caches
-//!    with no statement: read and create or update on the model, the field a stored, writable,
-//!    non-secret `file` field. Anything else, an unknown model or field included, is one `404
+//!    with no statement: read and create or update on the model, the field a stored, writable
+//!    `file` field the caller reads. Anything else, an unknown model or field included, is one `404
 //!    ZN-F246` naming nothing (rule 9), before the body is read.
 //! 2. An upload slot (`503 ZN-F236`, never queued), no `Content-Encoding` (`415 ZN-F239`), the name
 //!    (`400 ZN-F233`), a declared `Content-Length` within the limit (`413 ZN-F231`), the tenant's
@@ -202,11 +202,11 @@ fn target<'a>(
     field: &str,
 ) -> Result<(&'a Model, &'a Field), ApiError> {
     let model = state.registry().model(model).ok_or_else(no_target)?;
-    let field = model
+    let rights = state.registry().rights(model, &caller.roles);
+    let field = rights
         .field(field)
         .filter(|f| {
             matches!(f.kind, FieldKind::File { .. })
-                && !f.secret
                 && !f.readonly
                 && f.compute.is_none()
                 && matches!(f.storage, Storage::Column(_))

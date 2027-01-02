@@ -278,7 +278,11 @@ znova/
                                   `view-options.json`; its rules in `view_options/tests.rs`),
                                   `manifest/view/option.rs` (`OptionValue`: a view's `options` as
                                   written), `check/view_options.rs` (`ZN-E571`-`E574`, called by
-                                  `check/views.rs`), `ViewKind::options` in `view_types.rs`
+                                  `check/views.rs`), `ViewKind::options` in `view_types.rs`;
+                                  `rights.rs`: which fields a caller reads (`Registry::rights`,
+                                  decisions 7 "One answer for a field"), asked by every channel
+                                  (`rights/tests.rs`; its routes in zn-server
+                                  `tests/field_rights.rs`)
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -2334,6 +2338,11 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
     statement links the rows), and `OVERRIDING USER VALUE` (which drops the id given silently) and a `COPY ... FROM`
     STDIN, PROGRAM or a file (which writes past the identity) nowhere; read after comments are blanked, a `\`
     continuation read as a space, any case; an entry whose file no longer gives ids is stale.
+  - One answer for a field (`check_field_rights`; #1080, decisions 7 "One answer for a field"): in non-test Rust
+    code of zn-engine's `compile.rs` and `compile/`, zn-server's `src/` and zn-logic's `src/`, a read of a field's
+    `secret` flag (`.secret`, not a call or a path) fails outside `FIELD_RIGHTS_ALLOWED`, each file with its reason
+    (`records/ops.rs`: what an action may set is the same for every caller); comments and strings are blanked
+    first; an entry whose file reads no flag is stale.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the seven required checks always report. The required checks of

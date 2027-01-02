@@ -22,3 +22,5 @@ pub mod money;
 pub mod targets;
 // Appended: the options of each view kind (docs/decisions.md 4.2 part 12).
 pub mod view_options;
+// Appended: which fields a caller may read, the one answer every channel asks (docs/decisions.md section 7).
+pub mod rights;

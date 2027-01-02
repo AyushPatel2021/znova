@@ -12603,9 +12603,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   field that does not exist (code, pointer, message, fix), and every `ZN-F201` fix lists only what
   that caller may filter on and through (no secret, no compute on read, no relation into an
   unreadable model), so no error names a secret field or an unreadable model
-  (`crates/zn-engine/tests/access.rs`). Declared filters (module authors) keep the full list. This
-  covers errors only: read and search still return such a `ref_many` or `children` field as `[]`
-  (a follow-up in `docs/status.md` makes reads consistent). Sorting on a `ref` needs every target
+  (`crates/zn-engine/tests/access.rs`). Declared filters (module authors) keep the full list. Reads
+  agree since #1080 ("One answer for a field" below). Sorting on a `ref` needs every target
   readable (`ZN-F209` otherwise), since the order of hidden ids would show, so a default order may
   not name a `ref` (`ZN-E175`); a channel grouping on a `ref` asks `Compiler::sees_every_target_of`
   first. Today a group key or counted field that is a `ref` with hidden targets is refused
@@ -12613,6 +12612,29 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   will fall into one null group instead. Reason: no channel may disclose an id the caller cannot
   read, by value, by comparison or by position. Declared filters (rules, constraints) are trusted and
   skip these read checks.
+- **One answer for a field** (#1080, 2027-01-02). `Registry::rights(model, roles)` (`zn_engine::rights`) says
+  which fields of a model a caller reads, and every channel takes its fields from it: read, search, one
+  record, child rows, "show more", the answer of a write, the replay of a request key, the display value of a
+  reference, filters, sorts and their fix lists, groups, measures and uploads. The answer is `Right::No` or
+  `Right::Yes`; a channel serves a field on `Yes` only, so an answer added later is refused until the channel
+  knows how to serve it. `No` is a `secret` field, and a `ref_many` or `children` field into a model the caller
+  may not read: the list tells of that model's records. A `ref` into one stays `Yes`, since its id is a value of
+  the record; its label and every path past it need the target.
+  - *What `No` looks like.* Named in a request, the field answers byte for byte like a name that does not exist
+    (code, text, pointer, fix), before any statement. Not named, it is left out. So a record of a model with a
+    list into an unreadable one has no key for it, where it had `[]`: an empty list said that the field, and so
+    the other model, exists, and that it held nothing, which was not known.
+  - *Replay.* A create repeated with its key reads with the rights of that moment: a `children` field the create
+    gave and the caller no longer reads is left out.
+  - *Writing* a `secret` field stays possible for whoever may write the record: it is how a person sets one
+    (7.19). Module code never sets one, whoever runs it.
+  - *Cost.* No statement: the answer comes from the registry and the caller's role set, and the SQL text of a
+    read is unchanged for every field that is read.
+  - *Gate.* `tools/check_repo.py` refuses a read of a field's `secret` flag in the compiler, the server and the
+    logic loader outside `FIELD_RIGHTS_ALLOWED` (structure section 8), so a new channel cannot ask only half the
+    question. `zn check` keeps reading the flag: it judges declarations and knows no caller.
+  - Rejected: a check in each channel, as before. About a dozen places tested the flag and two also tested the
+    target model, which is how reads and filters came to disagree.
 - Tenant isolation proven five ways: composite FKs, FORCE RLS, a compiler tenant check on every
   statement, a runtime per-row check, and a two-tenant canary suite.
 - Third-party modules run in sandboxed runner processes, never in the core process.
@@ -13663,12 +13685,11 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     an unreadable model is left out. Actions: only those whose roles the caller holds, on a model it may
     read, each with its `params` schema. The password route only on the principal model with the update
     right, mirroring the handler. Field-level read, when it lands, feeds the same function.
-  - *Two prerequisites, first.* (1) One engine function for the fields a role set may read,
-    `Compiler::readable_fields(model, roles)`, used by the read route, group, the read graph, the filter
-    compiler's fix lists and the document, replacing the separate `!secret` checks, so the channels
-    cannot drift. (2) Read and search leave out a `ref_many` or `children` field into a model the caller
-    cannot read (today they answer `[]` while a filter calls it unknown, section 7 "Unreadable looks
-    missing"), so the document and the answers agree; this lands before or with the generator.
+  - *Two prerequisites, built first* (#1080; section 7 "One answer for a field"). (1) One engine function for
+    the fields a role set may read, `Registry::rights(model, roles)`, used by every channel and by the
+    document, so they cannot drift (planned here as `Compiler::readable_fields`; it needs no compiler). (2)
+    Read and search leave out a `ref_many` or `children` field into a model the caller cannot read, so the
+    document and the answers agree.
   - *The cache key holds every input* (rev14). The document is a function of the merged registry, the
     expanded role set and the slice, so the key is (registry identity, role set, slice). The registry
     identity is a SHA-256 over the merged registry's content (the installed manifests' hashes in module

@@ -287,7 +287,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_note_dates(files, cwd, staged, base) + check_schema_copies(files, cwd)
                 + check_status_review(files, cwd, staged, base) + check_dist_versions(files, cwd, staged, base)
                 + check_migration_ids(files, cwd) + check_test_output(files, cwd)
-                + check_overriding(files, cwd))
+                + check_overriding(files, cwd) + check_field_rights(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -615,6 +615,7 @@ def self_test() -> None:
     migration_ids_self_test()
     test_output_self_test()
     overriding_self_test()
+    field_rights_self_test()
     print("check_repo self-test passed")
 
 
@@ -6561,6 +6562,93 @@ def overriding_self_test() -> None:
         # The default list names this repository's files: another tree (these fixtures) has none of them stale.
         INDEX_TEXT.pop(root, None)
         got = check_overriding(git("ls-files", cwd=root).splitlines(), root)
+        assert got == [], got
+
+
+# Rule 9, one answer for a field (#1080, docs/decisions.md section 7 "One answer for a field"): which fields a caller reads
+# is `zn_engine::rights`' answer alone. In non-test Rust code of the channels (the compiler, the server, the logic
+# loader) nothing else reads a field's `secret` flag, but the files of FIELD_RIGHTS_ALLOWED, each with its reason:
+# a channel that tests the flag misses every other reason a field is unreadable. An entry whose file is gone or
+# reads no flag is stale.
+FIELD_RIGHTS_DIRS = ("crates/zn-engine/src/compile/", "crates/zn-server/src/", "crates/zn-logic/src/")
+FIELD_RIGHTS_FILES = ("crates/zn-engine/src/compile.rs",)
+FIELD_SECRET = re.compile(r"\.\s*secret\b(?!\s*(?:\(|::))")
+FIELD_RIGHTS_ALLOWED = {
+    "crates/zn-server/src/records/ops.rs": "what an action's write set may set is the same for every caller: module "
+                                           "code never writes a secret field",
+}
+
+
+def check_field_rights(files: list[str], cwd: Path, allowed: dict[str, str] | None = None) -> list[str]:
+    if allowed is None:
+        allowed, listed = FIELD_RIGHTS_ALLOWED, "tools/check_repo.py" in files
+    else:
+        listed = True
+    errors, used = [], set()
+    channels = [f for f in files if f in FIELD_RIGHTS_FILES or f.startswith(FIELD_RIGHTS_DIRS) or f.endswith("Cargo.toml")]
+    for f, (text, test_lines) in sorted(rust_non_test(channels, cwd, "src").items()):
+        code = blank_rust(text)
+        for m in FIELD_SECRET.finditer(code):
+            line = code.count("\n", 0, m.start()) + 1
+            if line in test_lines:
+                continue
+            used.add(f)
+            if f not in allowed:
+                errors.append(f"{f}:{line}: reads a field's `secret` flag: ask zn_engine::rights (Registry::rights) "
+                              "which fields the caller reads, or add the file to tools/check_repo.py "
+                              "FIELD_RIGHTS_ALLOWED with its reason")
+    for f in sorted(allowed):
+        if not allowed[f].strip():
+            errors.append(f"FIELD_RIGHTS_ALLOWED: {f} has no reason")
+        elif listed and f not in used:
+            errors.append(f"FIELD_RIGHTS_ALLOWED: {f} is stale (gone, or reads no `secret` flag outside tests); "
+                          "drop the entry")
+    return errors
+
+
+def field_rights_self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        tree = {
+            "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n',
+            **{f"crates/{c}/Cargo.toml": f'[package]\nname = "{c}"\n' for c in ("zn-engine", "zn-server", "zn-logic")},
+            "crates/zn-engine/src/rights.rs": "fn read(f: &Field) -> bool { !f.secret }\n",
+            "crates/zn-engine/src/check/fields.rs": "fn x(f: &Field) -> bool { f.secret }\n",
+            # A comment, a string, a call, a path, another name and test code are no read of the flag.
+            "crates/zn-server/src/a.rs": '// f.secret\nconst S: &str = "f.secret";\nfn x() { a.secret(); b.secrets; '
+                                         'zn_sql::secret::set(); }\n#[cfg(test)]\nmod t;\n#[cfg(test)]\nmod tests {\n'
+                                         '    fn y(f: &Field) -> bool { f.secret }\n}\n',
+            "crates/zn-server/src/a/t.rs": "fn y(f: &Field) -> bool { f.secret }\n",
+            "crates/zn-server/src/ops.rs": "fn x(f: &Field) -> bool { f.secret }\n",
+            "crates/zn-server/tests/b.rs": "fn x(f: &Field) -> bool { f.secret }\n",
+        }
+        allowed = {"crates/zn-server/src/ops.rs": "the same for every caller"}
+
+        def found(changes: dict[str, str], allow: dict[str, str] | None = None) -> list[str]:
+            for path, text in {**tree, **changes}.items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(text)
+            git("add", "-A", cwd=root)
+            INDEX_TEXT.pop(root, None)
+            return check_field_rights(git("ls-files", cwd=root).splitlines(), root, allowed if allow is None else allow)
+
+        assert found({}) == [], found({})
+        for path in ("crates/zn-engine/src/compile.rs", "crates/zn-engine/src/compile/filter.rs",
+                     "crates/zn-server/src/records/fields.rs", "crates/zn-logic/src/load.rs"):
+            for text in ("fn x(f: &Field) -> bool {\n    !f.secret\n}\n", "fn x(f: &Field) -> bool {\n    f\n.secret }\n"):
+                got = found({path: text})
+                assert len(got) == 1 and got[0].startswith(f"{path}:") and "zn_engine::rights" in got[0], (path, got)
+            (root / path).unlink()
+        # An entry needs its reason, and is stale once its file reads the flag no more (or is gone).
+        assert found({}, {"crates/zn-server/src/ops.rs": " "}) == [
+            "FIELD_RIGHTS_ALLOWED: crates/zn-server/src/ops.rs has no reason"]
+        got = found({"crates/zn-server/src/ops.rs": "fn x() {}\n"}, {**allowed, "crates/zn-server/src/gone.rs": "r"})
+        assert got == [f"FIELD_RIGHTS_ALLOWED: crates/zn-server/src/{f}.rs is stale (gone, or reads no `secret` flag "
+                       "outside tests); drop the entry" for f in ("gone", "ops")], got
+        # The default list names this repository's files: another tree (these fixtures) has none of them stale.
+        INDEX_TEXT.pop(root, None)
+        got = check_field_rights(git("ls-files", cwd=root).splitlines(), root)
         assert got == [], got
 
 

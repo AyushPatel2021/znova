@@ -80,8 +80,9 @@ fn a_related_list_is_refused_at_its_field() {
     let Some(item) = reg.model("demo:item") else {
         panic!("no item");
     };
+    let roles = reg.role_set(["demo:user"]);
     let fields = ["title", "tags"];
-    let Ok(sel) = select(&reg, item, Some(&fields), Defaults::Columns) else {
+    let Ok(sel) = select(&reg.rights(item, &roles), Some(&fields), Defaults::Columns) else {
         panic!("selection");
     };
     let e = no_related(&sel, &fields).err();
@@ -93,7 +94,11 @@ fn a_related_list_is_refused_at_its_field() {
             Some("/records/fields/1".to_owned())
         ))
     );
-    let Ok(plain) = select(&reg, item, Some(&fields[..1]), Defaults::Columns) else {
+    let Ok(plain) = select(
+        &reg.rights(item, &roles),
+        Some(&fields[..1]),
+        Defaults::Columns,
+    ) else {
         panic!("selection");
     };
     assert!(no_related(&plain, &fields[..1]).is_ok());

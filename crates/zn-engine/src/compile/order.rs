@@ -166,10 +166,10 @@ impl Compiler<'_> {
             }
             Segment::Field(f) => f,
         };
-        // A secret field, or a ref_many/children field into a model the caller cannot read, looks
-        // missing, exactly as in a filter (a reference into an unreadable model is refused below).
+        // A field the caller may not read (`crate::rights`) looks missing, exactly as in a filter (a
+        // reference into an unreadable model is refused below).
         if let Reader::Roles(roles) = reader
-            && !caller_names(self.reg, f, roles, true)
+            && !caller_names(&self.reg.rights(m, roles), f, true)
         {
             self.unknown_sort_field(m, name, at, reader);
             return None;

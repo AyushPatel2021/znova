@@ -116,7 +116,8 @@ pub async fn fetch<'a>(
     db_error: fn(&DbError) -> ApiError,
 ) -> Result<Fetched<'a>, ApiError> {
     let reg = state.registry();
-    let sel = select(reg, model, q.fields.as_deref(), q.defaults)?;
+    let rights = reg.rights(model, &caller.roles);
+    let sel = select(&rights, q.fields.as_deref(), q.defaults)?;
     let mut compiler = Compiler::new(reg, &caller.ctx);
     let order = compiler
         .order(scope, &q.order)

@@ -323,7 +323,7 @@ impl<'a> Check<'a, '_> {
     /// Why `name` cannot be grouped by this view, or `None` when it can.
     fn ungroupable(&self, name: &str) -> Option<String> {
         let model = self.model;
-        match term(model, name) {
+        match term(model, name, |f| !f.secret) {
             Ok(f) if self.sees(f) => None,
             Ok(f) => Some(format!(
                 "{name:?} is a field of {:?}, which this module does not see",

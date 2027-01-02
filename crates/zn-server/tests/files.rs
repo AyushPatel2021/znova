@@ -574,7 +574,7 @@ fn a_field_nobody_may_write_answers_like_a_missing_one() -> Result {
         for (user, query) in [
             (USER, "model=demo:item&field=nothing&name=a.png"),
             // Not a file field, a secret one (readonly ones:
-            // `readonly_file_fields_answer_like_a_missing_one`).
+            // `readonly_and_secret_file_fields_answer_like_a_missing_one`).
             (USER, "model=demo:item&field=name&name=a.png"),
             (USER, "model=demo:item&field=token&name=a.png"),
             // A model the demo user cannot read.
@@ -925,9 +925,9 @@ fn two_uploads_of_one_new_body_at_once_make_one_blob_and_two_files() -> Result {
 }
 
 #[test]
-fn readonly_file_fields_answer_like_a_missing_one() -> Result {
+fn readonly_and_secret_file_fields_answer_like_a_missing_one() -> Result {
     zn_sql::block_on(async {
-        // Two file fields on orders, which sales users create: a writable one and a readonly one.
+        // File fields on orders, which sales users create: a writable, a readonly and a secret one.
         // A computed file field cannot be declared (`ZN-E178`: logic cannot return a file), so the
         // route's computed check is a second line nothing reaches.
         let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
@@ -941,10 +941,13 @@ fn readonly_file_fields_answer_like_a_missing_one() -> Result {
             };
             let mut readonly = file("scan", 91);
             readonly["readonly"] = json!(true);
-            order["fields"]
-                .as_array_mut()
-                .ok_or("no fields")?
-                .extend([file("document", 90), readonly]);
+            let mut secret = file("sealed", 92);
+            secret["secret"] = json!(true);
+            order["fields"].as_array_mut().ok_or("no fields")?.extend([
+                file("document", 90),
+                readonly,
+                secret,
+            ]);
             Ok(())
         })
         .await?;
@@ -964,6 +967,7 @@ fn readonly_file_fields_answer_like_a_missing_one() -> Result {
         let missing = send("nothing").await?;
         assert_eq!(code(&missing), (StatusCode::NOT_FOUND, "ZN-F246"));
         assert_eq!(send("scan").await?, missing, "readonly");
+        assert_eq!(send("sealed").await?, missing, "secret");
         expect(&s, "SELECT count(*) FROM zn_file", 1).await?;
         Ok(())
     })?

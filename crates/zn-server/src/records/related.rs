@@ -7,9 +7,9 @@
 //!
 //! One statement (CLAUDE.md rule 17): the record by id under the caller's read scope with the one
 //! list nested, the keyset condition inside the list's filter and the page as its cap. A record the
-//! caller cannot read answers `404` like a missing one; a list into a model the caller cannot read is
-//! empty, as in the record itself. The page is cut to the answer budget like every read
-//! (`page::fit`), keeping at least one row, and to the byte budget while it arrives
+//! caller cannot read answers `404` like a missing one; a list into a model the caller cannot read
+//! answers like a field that does not exist, as in the record itself. The page is cut to the answer
+//! budget like every read (`page::fit`), keeping at least one row, and to the byte budget while it arrives
 //! (`zn_sql::Db::read_list`): a page whose rows pass `ZN_ANSWER_BYTES` ends early with `next`, and a
 //! first row over it alone is kept with its largest values left out (`null`, listed in the
 //! `deferred` side table), so the next page always moves past it.
@@ -59,12 +59,13 @@ pub async fn page(
     let id = path_id(&id)?;
     let json = json_body(&headers, bytes)?;
     let b = body::object(&json, &["fields", "limit", "after"])?;
-    let listed = model.field(&field).filter(|f| {
-        !f.secret
-            && matches!(
-                f.kind,
-                FieldKind::RefMany { .. } | FieldKind::Children { .. }
-            )
+    let reg = state.registry();
+    let rights = reg.rights(model, &caller.roles);
+    let listed = rights.field(&field).filter(|f| {
+        matches!(
+            f.kind,
+            FieldKind::RefMany { .. } | FieldKind::Children { .. }
+        )
     });
     if listed.is_none() {
         return Err(not_a_list(&model.id, &field));
@@ -79,8 +80,7 @@ pub async fn page(
         .unwrap_or(DEFAULT_LIMIT)
         .min(state.reads().page_max);
     let after = opt_after(b)?;
-    let reg = state.registry();
-    let sel = select(reg, model, Some(&names), Defaults::Columns)?;
+    let sel = select(&rights, Some(&names), Defaults::Columns)?;
     let mut compiler = Compiler::new(reg, &caller.ctx);
     let parent = Select {
         tenant: caller.tenant(),

@@ -4,9 +4,11 @@
 //! `updated_by`). Without a `fields` list a read returns every readable stored column field; a read
 //! of one record ([`Defaults::WithLinks`]) also its `ref_many` ids, a read of many
 //! ([`Defaults::Columns`]) only when asked for (the answer budget, `docs/decisions.md` section 3);
-//! `children` only when asked for. Secret fields are never returned, and asking for one is
-//! the same error as asking for an unknown field. `children.field` (`lines.quantity`) asks for the
-//! child rows themselves, with their system fields and the stored fields named, instead of their ids.
+//! `children` only when asked for. A field the caller may not read (`zn_engine::rights`: a secret
+//! one, a `ref_many` or `children` field into a model it cannot read) is never returned, and asking
+//! for it is the same error as asking for an unknown field. `children.field` (`lines.quantity`) asks
+//! for the child rows themselves, with their system fields and the stored fields named, instead of
+//! their ids.
 //!
 //! The selection follows the model's field order, whatever order `fields` names them in, so every
 //! order of one set renders one SQL text (one prepared statement, audit2 B1); the answer's keys are
@@ -16,7 +18,8 @@ use std::collections::{HashMap, HashSet};
 
 use axum::http::StatusCode;
 use zn_engine::manifest::FieldKind;
-use zn_engine::registry::{Field, Model, ModelRef, Registry, Storage};
+use zn_engine::registry::{Field, Model, ModelRef, Storage};
+use zn_engine::rights::FieldRights;
 use zn_sql::Row;
 use zn_sql::query::Col;
 
@@ -92,17 +95,18 @@ fn unknown(pointer: String, model: &Model, name: &str) -> ApiError {
     .at(pointer)
 }
 
-/// The selection for `requested` (pointers `/fields/<i>`), or the default `defaults` names.
+/// The selection of `rights`' model for `requested` (pointers `/fields/<i>`), or the default
+/// `defaults` names.
 ///
 /// # Errors
-/// `400 ZN-H407` for an unknown, secret or computed-on-read field, and for a sub-field that is not a
-/// stored field of a `children` field's model.
+/// `400 ZN-H407` for an unknown, unreadable or computed-on-read field, and for a sub-field that is
+/// not a stored field of a `children` field's model.
 pub fn select<'a>(
-    reg: &'a Registry,
-    model: &'a Model,
+    rights: &FieldRights<'a, '_>,
     requested: Option<&[&'a str]>,
     defaults: Defaults,
 ) -> Result<Selection<'a>, ApiError> {
+    let model = rights.model();
     let mut out = Selection {
         names: Vec::new(),
         columns: Vec::new(),
@@ -115,9 +119,8 @@ pub fn select<'a>(
         out.columns.push(sys(name)?);
     }
     let Some(requested) = requested else {
-        for f in model.fields() {
+        for f in rights.fields() {
             match &f.storage {
-                _ if f.secret => {}
                 Storage::Column(c) => out.push(f, c)?,
                 Storage::Link(_) if defaults == Defaults::WithLinks => out.related.push(Related {
                     field: f,
@@ -143,7 +146,7 @@ pub fn select<'a>(
             Some((head, tail)) => (head, Some(tail)),
             None => (name, None),
         };
-        let Some(f) = model.field(name).filter(|f| !f.secret) else {
+        let Some(f) = rights.field(name) else {
             return Err(unknown(at, model, name));
         };
         if let Some(tail) = sub {
@@ -176,7 +179,7 @@ pub fn select<'a>(
     }
     for r in &mut out.related {
         if let Some(asked) = subs.remove(r.field.name.as_str()) {
-            r.rows = Some(child_rows(reg, r.field, &asked)?);
+            r.rows = Some(child_rows(rights, r.field, &asked)?);
         }
     }
     Ok(out)
@@ -194,25 +197,23 @@ pub fn row_id(row: &Row) -> Option<i64> {
 /// The selection of a `children` field's rows: its system fields and the `asked` stored fields of
 /// the child model (pointers as given).
 fn child_rows<'a>(
-    reg: &'a Registry,
+    rights: &FieldRights<'a, '_>,
     field: &Field,
     asked: &[(String, &'a str)],
 ) -> Result<Selection<'a>, ApiError> {
-    let Some(child) = field.target.and_then(|t| reg.get(t)) else {
+    let Some(rights) = rights.through(field) else {
         return Err(ApiError::internal(&format!("{} has no target", field.name)));
     };
     for (at, name) in asked {
-        let stored = child
-            .field(name)
-            .is_some_and(|f| !f.secret && f.column().is_some());
+        let stored = rights.field(name).is_some_and(|f| f.column().is_some());
         if !stored && !SYSTEM.contains(name) {
-            return Err(unknown(at.clone(), child, name).fix(
+            return Err(unknown(at.clone(), rights.model(), name).fix(
                 "a child row returns its stored fields; read related fields of it by its id",
             ));
         }
     }
     let names: Vec<&'a str> = asked.iter().map(|(_, n)| *n).collect();
-    select(reg, child, Some(&names), Defaults::Columns)
+    select(&rights, Some(&names), Defaults::Columns)
 }
 
 #[cfg(test)]

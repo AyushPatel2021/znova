@@ -7,7 +7,7 @@
 //! - Callers have exactly one entry: [`Compiler::scope`] (or [`Compiler::scope_json`]) compiles the
 //!   access rules and the caller's own filter together, and [`Compiler::order`] takes the [`Scope`] it
 //!   returns. A caller may filter or sort only on fields it can read: every model along a path must be
-//!   readable and no field may be secret; related rows are also cut to those its record rules let it
+//!   readable and every field one [`crate::rights`] lets it read; related rows are also cut to those its record rules let it
 //!   read, and a `ref` value naming a target it cannot read compares as empty. Sorting on a `ref`
 //!   needs every target readable, and a channel grouping on a `ref` must ask
 //!   [`Compiler::sees_every_target_of`] first. Caller filters are capped in size by the caller's
