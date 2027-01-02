@@ -198,11 +198,12 @@ impl ViewKind {
             .or_else(|| general(&option.default))
     }
 
-    /// The option that declares the size `key`, when the kind has it.
+    /// The option that declares the size `key`, when the kind has it. No option takes the name of a key
+    /// that is no size (the file's reader refuses it), so those have none.
     fn size_option(&self, key: ViewKey) -> Option<&ViewOption> {
         self.options
             .get(key.name())
-            .filter(|option| key.is_size() && option.value == OptionType::Size {})
+            .filter(|option| option.value == OptionType::Size {})
     }
 }
 
