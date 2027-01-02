@@ -2,8 +2,10 @@
 # (docs/decisions.md section 9 "Branch checks"). Started, awaited and read by tools/branch_check.py:
 #   python3 tools/branch_check.py <crate> ... [--only clippy|tests] [--test <target>]
 # Not a gate. The run is green when a check failed (a red run emails the owner) and red only on a real error:
-# the answer is verdict.json in the artifact, which the tool reads. No job here may carry the name of a job of
-# ci.yml, since a required check of main is matched by its name alone.
+# the answer is verdict.json in the artifact, which the tool reads. It holds this one job under this one exact name, and
+# ci.yml none of that name, since a required check of main is matched by its name alone.
+# The push hook takes its clippy verdict for the exact commit it pushes, and only while this file and the tool are the
+# same as on main (docs/decisions.md section 9 "A hosted clippy verdict").
 # The steps up to `cargo fetch` and the build settings are the rust job's in ci.yml, explained there, and
 # tools/check_repo.py fails when they drift apart. Caches are restored and never saved.
 name: branch check

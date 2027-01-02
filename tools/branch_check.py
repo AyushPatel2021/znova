@@ -10,6 +10,10 @@ such a ref and leaves clippy to the runner), starts `.github/workflows/branch-ch
 `--wait-minutes` (60), downloads the verdict and the logs to `target/branch-check/<run id>/` and prints them.
 `--run ID` reads a run started before for this same HEAD and these same arguments, without a new one.
 
+`--hosted-clippy SHA CRATE ...` is the push hook's question: did clippy pass on a runner for every one of these crates
+at exactly this commit, the clean checkout's HEAD? Exit 0 and a line naming the runs, or 2 and the reason, and then
+the hook runs clippy itself (`hosted_clippy` has the conditions; it starts nothing).
+
 It is not a gate: CI on the pull request still runs everything. The run itself is green when a check failed (a
 red run emails the owner), so the verdict file is the only answer. Exit status: 0 every check asked for passed,
 1 one failed, 2 no usable verdict (the run broke, was cancelled or took too long, a check was cut or not run because
@@ -39,6 +43,7 @@ import tempfile
 import time
 import tomllib
 from pathlib import Path
+from urllib.parse import urlsplit
 
 REPO = Path(__file__).resolve().parent.parent
 WORKFLOW = "branch-check.yml"
@@ -187,10 +192,11 @@ def run_check(crate: str, check: str, tests: list[str], root: Path, out: Path, l
             entry["details"].append(f"cargo ended well, but only {entry['binaries']} test binaries reported a result")
     if entry["status"] != "passed":
         entry["details"] = findings(log) + entry["details"]
+        # The end of a cut log names what was still running: a test that always hangs would read as no verdict only.
+        if code is None or (not entry["details"] and not entry.get("failing")):
+            entry["details"].append("the last lines of the log:\n" + "\n".join(log.splitlines()[-30:]))
         if code is None:
             entry["details"].append("cut: the checks of this run have a fixed time in all, and it was up")
-        if not entry["details"] and not entry.get("failing"):
-            entry["details"] = ["the last lines of the log:\n" + "\n".join(log.splitlines()[-30:])]
     return entry
 
 
@@ -396,6 +402,102 @@ def refuse_try(head_ref: str) -> int:
     return 0
 
 
+# ── for the push hook | #1107 ──
+
+# The same bytes at the pushed commit as on origin/main, or its verdict counts for nothing: the workflow, and this
+# tool, which runs the checks there and writes the verdict.
+TRUSTED = (WORKFLOW_PATH, "tools/branch_check.py")
+# What all calls to GitHub for one push share; then the hook's own clippy starts. And the most runs one commit may have.
+HOSTED_BUDGET_S = 60.0
+HOSTED_RUNS = 20
+
+
+def repository(root: Path) -> str:
+    """`owner/name` of origin on GitHub."""
+    url = sh(["git", "remote", "get-url", "origin"], root).strip()
+    short = re.fullmatch(r"git@github\.com:(.+)", url)
+    parts = urlsplit(url)
+    path = short[1] if short else parts.path if parts.scheme in ("https", "ssh") and parts.hostname == "github.com" else ""
+    found = re.fullmatch(r"/?([\w.-]+/[\w.-]+?)(?:\.git)?/?", path)
+    if not found:
+        raise Problem("origin is no GitHub repository")
+    return found[1]
+
+
+def hosted_clippy(root: Path, sha: str, crates: list[str]) -> dict[str, str]:
+    """Each of `crates` with the run that says its clippy passed at `sha`; a [`Problem`] when one has none, or when
+    anything about a run of this commit is missing, unreadable or unsure.
+
+    `sha` is the clean checkout's HEAD, since the hook reads the crates from the checkout. Several runs of the one commit
+    may cover the crates between them (zn-server has a run of its own), and a failed clippy in any of them refuses."""
+    ends = time.monotonic() + HOSTED_BUDGET_S
+
+    def ask(args: list[str]) -> str:
+        left = ends - time.monotonic()
+        if left <= 0:
+            raise Problem(f"GitHub did not answer within {HOSTED_BUDGET_S:.0f} s")
+        return sh(args, root, left)
+
+    known = members(root)
+    strange = [c for c in crates if c not in known]
+    if strange or not crates:
+        raise Problem(f"{', '.join(strange) or 'nothing'} is no list of the workspace's crates")
+    if not re.fullmatch(r"[0-9a-f]{40}", sha) or sh(["git", "rev-parse", "HEAD"], root).strip() != sha:
+        raise Problem("the pushed commit is not the checkout's HEAD")
+    if sh(["git", "status", "--porcelain", "--untracked-files=no"], root).strip():
+        raise Problem("the checkout has uncommitted changes")
+    for path in TRUSTED:
+        ours, theirs = (sh(["git", "rev-parse", f"{rev}:{path}"], root) for rev in (sha, "origin/main"))
+        if ours != theirs:
+            raise Problem(f"{path} is not the one of origin/main")
+    here = repository(root)
+    passed: dict[str, str] = {}
+    try:
+        listed = json.loads(ask(["gh", "api", "-X", "GET", f"repos/{here}/actions/workflows/{WORKFLOW}/runs",
+                                 "-f", f"head_sha={sha}", "-f", "status=completed", "-F", f"per_page={HOSTED_RUNS}"]))
+        if listed["total_count"] != len(listed["workflow_runs"]):
+            raise Problem("it has more runs than are read")
+        for run in listed["workflow_runs"]:
+            if run["conclusion"] != "success":
+                continue  # a run that broke left no verdict
+            if (run["head_sha"], run["path"], run["event"], run["status"], run["run_attempt"]) \
+                    != (sha, WORKFLOW_PATH, "workflow_dispatch", "completed", 1) \
+                    or {run["repository"]["full_name"], run["head_repository"]["full_name"]} != {here}:
+                raise Problem(f"{run['html_url']} is no first run by hand of {WORKFLOW_PATH} in {here} at this commit")
+            with tempfile.TemporaryDirectory() as tmp:
+                ask(["gh", "run", "download", str(int(run["id"])), "-R", here, "-n", ARTIFACT, "-D", tmp])
+                verdict = json.loads((Path(tmp) / "verdict.json").read_text())
+            if verdict["sha"] != sha or verdict["complete"] is not True:
+                raise Problem(f"the verdict of {run['html_url']} is unfinished or of another commit")
+            if "clippy" not in verdict["asked"]["checks"]:
+                continue
+            for crate in verdict["asked"]["tests"]:
+                said = verdict["results"][crate]["clippy"]["status"]
+                if said == "failed" and crate in crates:
+                    raise Problem(f"clippy of {crate} failed in {run['html_url']}")
+                if said == "passed":
+                    passed[crate] = run["html_url"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise Problem(f"what GitHub has for it is not readable ({type(e).__name__}: {e})") from None
+    missing = [c for c in crates if c not in passed]
+    if missing:
+        raise Problem(f"no finished run says that clippy passed for {', '.join(missing)}")
+    return {c: passed[c] for c in crates}
+
+
+def answer_hook(root: Path, sha: str, crates: list[str]) -> int:
+    """The hook takes only the whole first line with its own sha for a yes, so a tool that ends well without having
+    looked never skips clippy."""
+    try:
+        runs = hosted_clippy(root, sha, crates)
+    except Problem as e:
+        print(f"no hosted verdict stands in for it: {e}")
+        return 2
+    print(f"hosted clippy passed for {sha}: {' '.join(runs)}")
+    print("\n".join(dict.fromkeys(runs.values())))
+    return 0
+
+
 def main(argv: list[str]) -> int:
     def wait_minutes(text: str) -> int:
         if not re.fullmatch(r"[0-9]{1,3}", text) or not 1 <= int(text) <= 360:
@@ -412,6 +514,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--wait-minutes", type=wait_minutes, default=60, help="give up after this long (60, 1 to 360)")
     parser.add_argument("--run", type=int, metavar="ID", help="read this run of the same HEAD instead of starting one")
     parser.add_argument("--runner", type=Path, metavar="DIR", help="on the runner: run the checks, write DIR/verdict.json")
+    parser.add_argument("--hosted-clippy", metavar="SHA", help="for the push hook: whether finished runs say that "
+                        "clippy passed for these crates at this commit")
     parser.add_argument("--pull-request", action="store_true", help="in CI: refuse a pull request from try/")
     parser.add_argument("--self-test", action="store_true", help="check this tool")
     args = parser.parse_args(argv)
@@ -423,6 +527,8 @@ def main(argv: list[str]) -> int:
             return refuse_try(os.environ.get("HEAD_REF", ""))
         if args.runner:
             return runner(args.runner, REPO)
+        if args.hosted_clippy is not None:
+            return answer_hook(REPO, args.hosted_clippy, args.crates)
         return check_branch(args, REPO)
     except Problem as e:
         print(f"branch check: NO VERDICT: {e}", file=sys.stderr)
@@ -640,11 +746,12 @@ def self_test_runner(root: Path, fakes: Path) -> None:
     # A hung check is cut when the run's time is up and the one after it is not run; the verdict is still whole.
     RUN_BUDGET_S = 1
     try:
-        hung = run(("", 0, 600), (GOOD_LOG, 0, 0))
+        hung = run(("test slow has been running for over 60 seconds", 0, 600), (GOOD_LOG, 0, 0))
     finally:
         RUN_BUDGET_S = budget
     said = {c: e["details"][-1] for c, e in hung["results"]["zn-b"].items()}
     assert status(hung) == 2 and "cut" in said["clippy"] and "not run" in said["tests"], hung
+    assert "test slow has been running" in hung["results"]["zn-b"]["clippy"]["details"][-2], "a cut check shows its end"
     assert "Not a gate: no usable verdict" in (fakes / "summary").read_text()
     # An input that names nothing of the workspace is an error of the run, before anything runs.
     os.environ["CRATES"] = "zn-b $(id)"
@@ -713,6 +820,140 @@ def self_test_branch(root: Path, fakes: Path) -> None:
     assert isinstance(got, str) and "merge origin/main first" in got, got
 
 
+# Stands in for gh as the push hook's question uses it: lists the runs of hosted.json and downloads their verdicts.
+FAKE_HOSTED_GH = """\
+#!/usr/bin/env python3
+import json, os, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+plan, a = json.load(open(here + "/hosted.json")), sys.argv[1:]
+time.sleep(plan.get("wait", 0))
+if plan.get("down"):
+    sys.exit("error connecting to api.github.com")
+if a[:4] == ["api", "-X", "GET", "repos/o/r/actions/workflows/branch-check.yml/runs"] and "head_sha=" + plan["sha"] in a:
+    print(plan.get("listing") or json.dumps({"total_count": plan.get("total", len(plan["runs"])),
+                                             "workflow_runs": [r["run"] for r in plan["runs"]]}))
+elif a[:2] == ["run", "download"] and a[3:7] == ["-R", "o/r", "-n", "branch-check"]:
+    verdict = next(r["verdict"] for r in plan["runs"] if str(r["run"]["id"]) == a[2])
+    if verdict is None:
+        sys.exit("no artifact matches any of the names")
+    open(a[a.index("-D") + 1] + "/verdict.json", "w").write(verdict)
+else:
+    sys.exit(f"unexpected gh call {a}")
+"""
+
+
+def self_test_hosted(root: Path, fakes: Path) -> None:
+    """The hook's question: each condition alone turns a yes into a no, and a no always says why."""
+    global HOSTED_BUDGET_S
+    import contextlib
+    import io
+
+    (root / "tools").mkdir()
+    (root / TRUSTED[1]).write_text("# the tool\n")
+    (root / WORKFLOW_PATH).parent.mkdir(parents=True, exist_ok=True)
+    (root / WORKFLOW_PATH).write_text("on:\n  workflow_dispatch:\n")
+
+    def commit() -> str:
+        sh(["git", "add", "."], root)
+        sh(["git", "commit", "-q", "--allow-empty", "--no-verify", "-m", "c"], root)
+        return sh(["git", "rev-parse", "HEAD"], root).strip()
+
+    sh(["git", "update-ref", "refs/remotes/origin/main", commit()], root)
+    sh(["git", "remote", "set-url", "origin", "https://github.com/o/r.git"], root)
+    (root / "crates/a/src/lib.rs").write_text("// work\n")
+    sha = commit()
+
+    def made(crates: str, number: int = 1, checks: str = "both", said: str = "passed", run: dict | None = None,
+             **changes: object) -> dict:
+        """One run and its verdict over `crates`, their tests failed, which is not the hook's business."""
+        ask = {"checks": CHECKS[checks], "tests": {c: [] for c in crates.split()}}
+        results = {c: {k: {"status": said if k == "clippy" else "failed"} for k in ask["checks"]} for c in ask["tests"]}
+        return {"run": {"id": number, "head_sha": sha, "path": WORKFLOW_PATH, "event": "workflow_dispatch",
+                        "run_attempt": 1, "status": "completed", "conclusion": "success",
+                        "html_url": f"https://example.test/{number}",
+                        "repository": {"full_name": "o/r"}, "head_repository": {"full_name": "o/r"}, **(run or {})},
+                "verdict": json.dumps({"sha": sha, "asked": ask, "complete": True, "results": results, **changes})}
+
+    def answer(*runs: dict, crates: str = "zn-a zn-b", at: str = "", **plan: object) -> str:
+        """What the tool prints; its exit status must agree."""
+        at = at or sha
+        (fakes / "hosted.json").write_text(json.dumps({"sha": sha, "runs": runs, **plan}))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = answer_hook(root, at, crates.split())
+        yes = out.getvalue().startswith(f"hosted clippy passed for {at}: {crates}\n")
+        assert code == (0 if yes else 2) and (yes or out.getvalue().startswith("no hosted verdict")), out.getvalue()
+        return "yes" if yes else out.getvalue()
+
+    both = made("zn-a zn-b")
+    for runs in ([both], [made("zn-a zn-b", checks="clippy")], [made("zn-a"), made("zn-b", 2)],
+                 [made("zn-a zn-b", 2, checks="tests"), both], [made("zn-a", 2, run={"conclusion": "failure"}), both]):
+        assert answer(*runs) == "yes", runs
+    assert answer(both, crates="zn-a") == "yes"
+    assert answer(made("zn-a"), made("zn-b", 2, said="failed"), crates="zn-a") == "yes", "a crate the push does not need"
+    other = "0" * 40
+    for runs, said in (
+            ([], "no finished run"), ([made("zn-a")], "passed for zn-b"),
+            ([made("zn-a zn-b", checks="tests")], "passed for zn-a, zn-b"),
+            ([made("zn-a zn-b", said="failed")], "zn-a failed"),
+            ([made("zn-a zn-b", said="cut")], "passed for zn-a, zn-b"),
+            ([both, made("zn-b", 2, said="failed")], "zn-b failed"),
+            ([made("zn-b", 2, said="failed"), both], "zn-b failed"),
+            ([made("zn-a zn-b", sha=other)], "another commit"),
+            ([made("zn-a zn-b", complete=False)], "unfinished"),
+            ([made("zn-a zn-b", results={})], "not readable"), ([made("zn-a zn-b", asked=None)], "not readable"),
+            ([made("zn-a zn-b", results={"zn-a": {"clippy": {"status": "passed"}}, "zn-b": {}})], "not readable"),
+            ([{**both, "verdict": None}], "no artifact"), ([{**both, "verdict": "{"}], "not readable"),
+            ([{**both, "verdict": "[]"}], "not readable"),
+            *(([made("zn-a zn-b", run=run)], "no first run by hand") for run in (
+                {"head_sha": other}, {"path": ".github/workflows/ci.yml"}, {"event": "pull_request"},
+                {"run_attempt": 2}, {"status": "in_progress"}, {"head_repository": {"full_name": "x/r"}},
+                {"repository": {"full_name": "x/r"}})),
+            ([made("zn-a zn-b", run={"head_repository": None})], "not readable"),
+            ([made("zn-a zn-b", run={"conclusion": "cancelled"})], "no finished run")):
+        got = answer(*runs)
+        assert said in got, (runs, got)
+    for plan, said in (({"down": True}, "error connecting"), ({"total": 2}, "more runs"),
+                       ({"listing": "<html>"}, "not readable"), ({"listing": "{}"}, "not readable"),
+                       ({"at": other}, "not the checkout's HEAD"),
+                       ({"at": sha[:12]}, "not the checkout's HEAD"), ({"crates": "--workspace"}, "no list"),
+                       ({"crates": "zn-a zn-none"}, "zn-none is no list"), ({"crates": ""}, "no list")):
+        got = answer(both, **plan)
+        assert said in got, (plan, got)
+    budget, HOSTED_BUDGET_S = HOSTED_BUDGET_S, 0.3
+    try:
+        assert "did not end within" in answer(both, wait=5)
+        HOSTED_BUDGET_S = 0.0
+        assert "did not answer within" in answer(both)
+    finally:
+        HOSTED_BUDGET_S = budget
+    # The checkout is not what was pushed.
+    (root / "crates/a/src/lib.rs").write_text("// more\n")
+    assert "uncommitted changes" in answer(both)
+    sh(["git", "checkout", "-q", "--", "."], root)
+    assert answer(both) == "yes"
+    # A commit whose workflow or tool is not main's wrote its verdict by rules of its own.
+    for path in TRUSTED:
+        kept = (root / path).read_text()
+        for change in ((root / path).unlink, lambda path=path: (root / path).write_text("# changed\n")):
+            change()
+            sha = commit()
+            got = answer(made("zn-a zn-b"))
+            assert got != "yes" and path in got, got
+        (root / path).write_text(kept)
+        sha = commit()
+        assert answer(made("zn-a zn-b")) == "yes", "the same bytes again"
+    sh(["git", "update-ref", "-d", "refs/remotes/origin/main"], root)
+    assert answer(made("zn-a zn-b")) != "yes", "nothing to compare with"
+    for url, name in (("git@github.com:o/r.git", "o/r"), ("ssh://git@github.com/o/r", "o/r"),
+                      ("https://t@github.com/o/r/", "o/r"), ("https://github.com.example.test/o/r", None),
+                      ("https://example.test/github.com/o/r", None), ("/tmp/o/r", None)):
+        sh(["git", "remote", "set-url", "origin", url], root)
+        try:
+            assert repository(root) == name, url
+        except Problem:
+            assert name is None, url
+
+
 def self_test() -> None:
     global POLL_S
     import contextlib
@@ -750,6 +991,8 @@ def self_test() -> None:
             self_test_asked(root)
             self_test_runner(root, fakes)
             self_test_branch(root, fakes)
+            (fakes / "gh").write_text(FAKE_HOSTED_GH)
+            self_test_hosted(root, fakes)
     finally:
         POLL_S = poll
         os.environ.clear()

@@ -2537,8 +2537,10 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   trigger, a second job, any job name but the one line `name: branch check (not a gate)` (a required check is matched by
   name alone, and `ci.yml` may not use this one) or a saved cache, and when the `repo` job
   no longer refuses a pull request from a `try/` branch. Like the bench measurement it checks the branch itself, not
-  its merge with `main`, and the branch must hold the workflow file. The `try/` branches are left behind on purpose
-  (`--run` reads a run again) and go with the weekly housekeeping (routine RO3).
+  its merge with `main`, and the branch must hold the workflow file. A cut check prints the last 30 lines of its log
+  too, which name a test that hangs. The `try/` branches are left behind on purpose (`--run` reads a run again). The
+  weekly housekeeping (routine RO3) lists those whose runs have all ended and leaves out one with a run still going;
+  the owner deletes them, since the agents' hook refuses every push that deletes.
 - Tenants already up to date (CI, `cargo test -p zn-install`): every `.rs` file of `crates/zn-install/src`
   (test modules aside) is either in `zn_install::sync::SOURCES`, whose text is in the run's key so a change
   to it moves every tenant once, or in `sync/tests.rs` `OUTSIDE` with the reason it writes nothing a tenant
@@ -2594,8 +2596,16 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `--staged` and turned CI red in #501); a push of another ref leaves that to CI. A push whose every ref goes to
   `refs/heads/try/` (a deletion counts as a ref) runs those checks and skips clippy, which `tools/branch_check.py`
   runs on a hosted runner (#1090); one ref elsewhere and the whole push is linted, and the `repo` job fails a pull
-  request from a `try/` branch, so nothing reaches `main` that way. check_repo's self-test runs the hook itself in a
-  made-up repository with stand-ins for cargo and flock.
+  request from a `try/` branch, so nothing reaches `main` that way. Any other push asks
+  `tools/branch_check.py --hosted-clippy <sha> <crate> ...` first (#1107, decisions 9 "A hosted clippy verdict"): a yes
+  stands in for clippy here, and the hook prints which of the two it used, with the runs or the reason. A yes needs all
+  of this: one pushed commit, which is the checkout's HEAD without uncommitted changes; named crates, never
+  `--workspace`; `.github/workflows/branch-check.yml` and `tools/branch_check.py` the same bytes at that commit as on
+  `origin/main`; and completed first-attempt runs of that workflow, started by hand in this repository at that full
+  sha, whose finished verdicts say that clippy passed for every named crate, in one run or several, with none of them
+  saying it failed. All calls to GitHub share 60 s (`HOSTED_BUDGET_S`). Anything missing, unreadable or unsure runs
+  clippy here. check_repo's self-test runs the hook itself in a made-up repository with stand-ins for cargo, flock and
+  the tool; the tool's own self-test holds every refusal.
 - TypeScript lint and format (decisions 9): `pnpm lint` (`oxlint --type-aware --deny-warnings
   --report-unused-disable-directives` over `packages`,
   `spec` and `modules`, rules in `.oxlintrc.json`) runs in the CI TypeScript job after `pnpm typecheck` (which

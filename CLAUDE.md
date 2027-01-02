@@ -118,7 +118,7 @@ the hour.
   "Routines": dependency and advisory scan daily (CI schedule) and an action and crate update pass weekly inside
   the 7-day cooldown; the upgrade test (previous release to current, with data, a second run changes nothing) on
   every PR that touches manifests, migrations or install; a security review by the strongest model monthly and
-  before the first real customer; VM housekeeping weekly (disk, scratch databases, worktrees, stale branches, every `try/` branch);
+  before the first real customer; VM housekeeping weekly (disk, scratch databases, worktrees, stale branches, the list of finished `try/` branches: docs/structure.md section 8 "Branch checks");
   the autopilot usage report weekly (it also flags a last scheduled scan older than 36 h); a repeated mistake becomes a gate (`tools/guard.sh`,
   `tools/check_repo.py` or the pre_bash hook) only when it did real damage (a broken or red main, a leaked secret,
   lost data or lost work, a wrong merge), otherwise the lesson goes in the notes and memory, and the pre_bash hook's
@@ -302,7 +302,9 @@ detail" (read the matching bullet before changing a gate or when one fails).
   never inside `flock /tmp/zn-cargo.lock` (refused at once); any other wait stops after `ZN_PUSH_LOCK_WAIT_S`.
   When the push holds HEAD it first runs `tools/check_repo.py --base origin/main` (#564). Only a push whose every ref
   goes to `refs/heads/try/` skips clippy (`tools/branch_check.py` runs it on a hosted runner, #1090), and the `repo` job
-  fails a pull request from a `try/` branch.
+  fails a pull request from a `try/` branch. Any other push skips it only when finished branch checks of exactly the
+  pushed commit, by the workflow and tool of `origin/main`, say that clippy passed for every crate the hook names (never
+  for the whole workspace); anything else runs it here, and the hook prints which it was (#1107).
 - `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, the
   self-test of every staged repository tool (`--staged` never runs a self-test), CI's `pnpm typecheck` on the
   `.nvmrc` Node (another Node is refused) when a `.ts`, `.vue` or `tsconfig*.json` under `packages/`, `modules/` or
@@ -369,7 +371,8 @@ tools/branch_check.py <crate> ... [--only clippy|tests] [--test TARGET]
                                                  runner, without a pull request and without the build lock:
                                                  pushes try/<branch>, waits, prints the failures (exit 0
                                                  passed, 1 failed, 2 no verdict). Not a gate: CI on the pull
-                                                 request still decides (docs/structure.md section 8)
+                                                 request still decides (docs/structure.md section 8).
+                                                 The push hook takes its clippy answer for the same commit
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
                                                  tenant create|token|release, secret
                                                  keygen|set|list|delete, serve, maintain

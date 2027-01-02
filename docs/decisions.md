@@ -29611,7 +29611,7 @@ measurement asks for one).
   - *Not a gate, and it cannot pass for one.* It starts by `workflow_dispatch` alone and has one job under one fixed
     name that no job of `ci.yml` has, because a required check is matched by name and a run by hand reports on the same commit as the pull
     request. CI on pull requests and on `main` is unchanged, and nothing reads a branch check's verdict but the person
-    or agent who asked.
+    or agent who asked and the push hook, for clippy of the same commit ("A hosted clippy verdict" below).
   - *Green run, verdict in a file.* A failed test there is an answer, not an accident, and every red run emails the
     owner. So the run is green, its name says "not a gate", and only the complete verdict of the pushed commit counts:
     a missing or unfinished one, or one of another commit or of other arguments, is no verdict (exit 2), never a pass.
@@ -29626,6 +29626,29 @@ measurement asks for one).
     the repository's cache limit.
   - Rejected: a draft pull request per branch (the whole suite, and red emails), a second machine (money and care), and
     dropping the hook's clippy for every branch (it stopped red runs that happened twice).
+  - *`try/` branches stay until the owner deletes them.* The agents' hook refuses every push that deletes, and that rule
+    is worth more than a short branch list. The weekly housekeeping lists those whose runs have all ended.
+- **A hosted clippy verdict stands in for the push hook's own run** (#1107, lead, 2027-01-02). A branch checked on a
+  runner was linted a second time by the hook when it was pushed under its own name, under the one build lock, so the
+  wait the branch check had saved came back at the push. The hook now takes the runner's answer, and only for the same
+  question: the same commit, the same crates, the same command (the conditions: `docs/structure.md` section 8). The
+  choices:
+  - *Unsure means run it here.* The hook reads a yes from a whole line that names the commit and the crates, never from
+    an exit status alone, so a tool that breaks or is missing costs time and lets nothing through. The repository checks
+    run in every case, and CI on the pull request lints the whole workspace as before.
+  - *The workflow and the tool must be `main`'s.* The workflow says what is run, and the tool runs clippy there and
+    writes the verdict, so a commit that changes either is linted here. A branch therefore merges `main` first when one
+    of them has changed since it left.
+  - *Several runs of the one commit count together.* A large crate gets a run of its own, so one run seldom covers all
+    the crates a push names. Each run is held to every condition alone, and one failed clippy of a named crate refuses.
+  - *HEAD, and a clean checkout.* The crates are computed from the checked out manifests, so for another commit or with
+    uncommitted changes the list would be of something that is not pushed.
+  - *Crate by crate is the same lint.* The runner lints one crate per command and the hook all of them in one, which can
+    differ only through features that one crate turns on for another. Today each feature that the code asks about is
+    turned on by its crate's own dev-dependencies, so both lint the same code; a later difference shows in CI, which
+    lints the workspace in one command.
+  - Rejected: a local cache of verdicts (one more thing to trust and to clear), and waiting in the hook for a run that
+    is still going (a push that hangs on GitHub).
 - **Scheduled whole-system reviews, read-only and measured in turns** (owner, 2026-12-14). Agents building
   one feature at a time each see only their part, so problems between parts and slow drift from these rules
   go unseen. Reviews run on a clock (owner, 2026-12-29): a read-only code review every 3 to 4 days and a measured
