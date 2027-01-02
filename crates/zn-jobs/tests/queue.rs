@@ -1086,3 +1086,79 @@ async fn the_state_index_drop_upgrades_a_queue_of_the_previous_release() -> comm
     assert_eq!(runs(t.db(), T1).await?.len(), 1);
     Ok(())
 }
+
+// ── the older parked index leaves over the previous release | #1028 ──
+
+/// `jobs-0015-drop-parked-ix` over the release before it with data: it is the first step pending, it
+/// drops `zn_job__parked__ix` and keeps the index by kind and every job, a page then makes the parked
+/// jobs ready without it, and a second run finds nothing to apply.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_parked_index_drop_upgrades_a_queue_of_the_previous_release() -> common::Result {
+    let t = zn_testkit::TestDb::new("jobs", common::SETUP).await?;
+    let role = zn_sql::ddl::AppRole::new(zn_sql::Ident::new("zn_app")?)?;
+    let list = zn_jobs::framework_migrations(&role)?;
+    let at = list
+        .iter()
+        .position(|x| x.id == "jobs-0015-drop-parked-ix")
+        .ok_or("no jobs-0015-drop-parked-ix")?;
+    let (previous, newer) = list.split_at(at);
+    let m = zn_sql::control::Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    for migration in previous {
+        m.apply(migration).await?;
+    }
+    for migration in zn_sql::wave::framework_migrations(&role)? {
+        m.apply(&migration).await?;
+    }
+    let owner = Admin::connect(t.owner_url()).await?;
+    // The parked indexes of the catalog, by name.
+    let indexes = async |wanted: &str| {
+        owner
+            .script(&format!(
+                "DO $$ DECLARE found text; BEGIN \
+                 SELECT string_agg(indexname, ' ' ORDER BY indexname) INTO found FROM pg_indexes \
+                 WHERE indexname LIKE 'zn\\_job\\_\\_parked%'; \
+                 IF found IS DISTINCT FROM '{wanted}' THEN \
+                 RAISE EXCEPTION 'parked indexes: %', found; END IF; END $$"
+            ))
+            .await
+    };
+    indexes("zn_job__parked__ix zn_job__parked_kind__ix").await?;
+    owner
+        .script(
+            "INSERT INTO zn_job (tenant_id, kind, payload, run_as_role, max_attempts, state) \
+             SELECT 1, 'work', '{}', 'test:worker', 3, 'parked' FROM generate_series(1, 5)",
+        )
+        .await?;
+
+    let pending = |applied: Vec<String>| {
+        list.iter()
+            .filter(|x| !applied.iter().any(|a| a == x.id))
+            .collect::<Vec<_>>()
+    };
+    let now = pending(m.applied().await?);
+    assert_eq!(
+        now.iter().map(|x| x.id).collect::<Vec<_>>(),
+        newer.iter().map(|x| x.id).collect::<Vec<_>>(),
+        "the drop is pending, and the steps after it"
+    );
+    for migration in now {
+        m.apply(migration).await?;
+    }
+    assert!(
+        pending(m.applied().await?).is_empty(),
+        "a second run finds nothing to apply"
+    );
+    m.unlock().await?;
+    indexes("zn_job__parked_kind__ix").await?;
+
+    let worker = Worker::new(
+        t.db().clone(),
+        Handlers::new().with("work", Recorder::new(Act::Succeed)),
+        vec![],
+        quick(),
+    )?;
+    assert_eq!(worker.unpark_page(T1).await?, 5);
+    Ok(())
+}
