@@ -92,6 +92,11 @@ fn unrequested((status, mut body): (StatusCode, Json)) -> (StatusCode, Json) {
     (status, body)
 }
 
+/// A day an op writes, as logic writes one: whole days since 1970-01-01. This is 2026-12-01.
+fn op_day() -> Json {
+    json!({ "quoted_on": 20_788 })
+}
+
 /// Runs the write set `ops` through the test action `run_ops` as Mia.
 async fn run(s: &Server, ops: &Json) -> Result<(StatusCode, Json)> {
     let body = json!({ "ids": [1], "args": { "ops": ops.to_string() } });
@@ -227,7 +232,7 @@ fn posting_passes_and_unposting_is_refused() -> Result {
 fn later_ops_of_the_posting_set_pass() -> Result {
     zn_sql::block_on(async {
         let s = locking(ORDER, &is_final()).await?;
-        let day = json!({ "quoted_on": "2026-12-01" });
+        let day = op_day();
         let post = json!({ "terms": "Final" });
         let set = json!([update(3, &post), update(3, &day), update(5, &post)]);
         passed(&run(&s, &set).await?, "a second write of it");
@@ -349,7 +354,7 @@ fn the_answer_names_no_condition_and_no_value() -> Result {
 #[test]
 fn a_run_with_one_locked_record_answers_the_first_failing_op() -> Result {
     zn_sql::block_on(async {
-        let day = json!({ "quoted_on": "2026-12-01" });
+        let day = op_day();
         let updates = json!([
             update(3, &day),
             update(6, &day),
@@ -516,7 +521,7 @@ fn a_condition_through_a_relation_is_judged_in_op_order() -> Result {
 fn a_condition_on_a_stored_compute_reads_the_settled_value() -> Result {
     zn_sql::block_on(async {
         let s = locking(ORDER, &json!(["total", ">", 12])).await?;
-        let day = json!({ "quoted_on": "2026-12-01" });
+        let day = op_day();
         let quantity = |line, n: &str| update_of(LINE, line, &json!({ "quantity": n }));
         // Order 4 goes from 4 to 40, order 3 from 15 to 10.
         let over = run(&s, &json!([quantity(3, "10"), update(4, &day)])).await?;
@@ -646,7 +651,7 @@ fn deletes_that_change_what_their_lock_reads_go_op_by_op() -> Result {
 fn runs_over_records_the_set_locked_stay_runs() -> Result {
     zn_sql::block_on(async {
         let s = locking(ORDER, &is_final()).await?;
-        let day = json!({ "quoted_on": "2026-12-01" });
+        let day = op_day();
         let post = json!({ "terms": "Final" });
         let together = || s.state.run_meter().snapshot().together;
         let mixed = json!([update(2, &post), update(2, &day), update(5, &day)]);
@@ -670,6 +675,7 @@ fn runs_over_records_the_set_locked_stay_runs() -> Result {
 fn a_condition_costs_a_successful_write_nothing() -> Result {
     zn_sql::block_on(async {
         let day = json!({ "quoted_on": "2026-12-01" });
+        let op_day = op_day();
         let mut sent: Vec<Vec<(&str, u32, u32)>> = Vec::new();
         for locked in [false, true] {
             let s = shop_of(LOCK_CAP, &|sales| {
@@ -687,9 +693,9 @@ fn a_condition_costs_a_successful_write_nothing() -> Result {
             for (what, ops) in [
                 (
                     "a run of updates",
-                    json!([update(2, &day), update(3, &day), update(5, &day)]),
+                    json!([update(2, &op_day), update(3, &op_day), update(5, &op_day)]),
                 ),
-                ("one op", json!([update(2, &day)])),
+                ("one op", json!([update(2, &op_day)])),
                 ("a run of deletes", json!([delete(3), delete(5)])),
             ] {
                 let (answer, n) = measure(run(&s, &ops)).await;
@@ -748,6 +754,7 @@ async fn commit_when_awaited(s: &Server, tx: zn_sql::Tx) -> Result {
 fn a_posting_that_commits_between_the_read_and_the_write_is_refused() -> Result {
     zn_sql::block_on(async {
         let day = json!({ "quoted_on": "2026-12-01" });
+        let op_day = op_day();
         for what in [
             "a patch",
             "a delete",
@@ -763,7 +770,9 @@ fn a_posting_that_commits_between_the_read_and_the_write_is_refused() -> Result 
                         s.patch(ACME, ALICE, ORDER, 3, &body).await
                     }
                     "a delete" => s.delete(ACME, MIA, ORDER, 3).await,
-                    "a run of updates" => run(&s, &json!([update(5, &day), update(3, &day)])).await,
+                    "a run of updates" => {
+                        run(&s, &json!([update(5, &op_day), update(3, &op_day)])).await
+                    }
                     _ => run(&s, &json!([delete(5), delete(3)])).await,
                 }
             };
@@ -1333,9 +1342,9 @@ async fn walk_waits_for(watcher: &Admin, name: &str) -> Result {
     Err(format!("the walk never waited for {name}").into())
 }
 
-/// A walk that met a change is made again, and what it then reaches is judged again: here an open order
-/// joins the bundle while the first walk waits for the bundle, and a locked line joins that order while
-/// the second walk waits for the order. Only the second walk can have read the line.
+/// A walk that met a change is made again, and what it then reaches is judged again: an open line joins an
+/// order of the bundle while the first walk waits for the order, and becomes a locked one while the second
+/// walk waits for the line. Only the second walk can have read it locked.
 #[test]
 fn a_walk_made_again_judges_what_it_reaches_again() -> Result {
     zn_sql::block_on(async {
@@ -1345,42 +1354,55 @@ fn a_walk_made_again_judges_what_it_reaches_again() -> Result {
         .await?;
         belong(&s, "bundle", &[(3, 1)]).await?;
         let a = s.acme.0;
-        let joins = [
-            "UPDATE sales_order SET bundle = 1 WHERE id = 5".to_owned(),
-            format!(
-                "INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, \
-                 amount) VALUES ({a}, 5, 'Kept', 1, 1, 1)"
-            ),
-        ];
-        let mut sessions = Vec::new();
-        for (name, join) in ["zn_order", "zn_line"].iter().zip(joins) {
+        let session = async |name: &str| -> Result<Admin> {
             let session = Admin::connect(s.db.owner_url()).await?;
             session
                 .script(&format!("SET application_name = '{name}'"))
                 .await?;
-            session.script(&format!("BEGIN; {join}")).await?;
-            sessions.push((*name, session));
-        }
+            Ok(session)
+        };
+        let (joins, holds, locks) = (
+            session("zn_joins").await?,
+            session("zn_holds").await?,
+            session("zn_locks").await?,
+        );
+        joins
+            .script(&format!(
+                "BEGIN; INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, \
+                 price, amount) VALUES ({a}, 3, 'Joined', 1, 1, 1)"
+            ))
+            .await?;
         let watcher = Admin::connect(s.db.owner_url()).await?;
-        let (answer, joined) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let (answer, raced) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             tokio::join!(s.delete(ACME, MIA, BUNDLE, 1), async {
-                for (name, session) in &sessions {
-                    walk_waits_for(&watcher, name).await?;
-                    session.script("COMMIT").await?;
-                }
+                walk_waits_for(&watcher, "zn_joins").await?;
+                // Keeps the first walk at the order while the line, committed now, is taken: it reads the
+                // line as it joined, and the second walk waits for it.
+                holds
+                    .script("BEGIN; SELECT id FROM sales_order WHERE id = 3 FOR KEY SHARE")
+                    .await?;
+                joins.script("COMMIT").await?;
+                walk_waits_for(&watcher, "zn_holds").await?;
+                locks
+                    .script(
+                        "BEGIN; UPDATE sales_order_line SET description = 'Kept' \
+                         WHERE description = 'Joined'",
+                    )
+                    .await?;
+                holds.script("COMMIT").await?;
+                walk_waits_for(&watcher, "zn_locks").await?;
+                locks.script("COMMIT").await?;
                 Ok::<(), Box<dyn std::error::Error>>(())
             })
         })
         .await?;
-        joined?;
+        raced?;
         held(answer?, "the line that joined meanwhile");
-        for id in [3, 5] {
-            assert_ne!(
-                read(&s, ORDER, id).await?["bundle"],
-                Json::Null,
-                "order {id}"
-            );
-        }
+        assert_ne!(
+            read(&s, ORDER, 3).await?["bundle"],
+            Json::Null,
+            "the order stays in its bundle"
+        );
         Ok(())
     })?
 }

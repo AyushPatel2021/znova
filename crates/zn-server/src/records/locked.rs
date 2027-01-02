@@ -21,7 +21,7 @@ use std::sync::{Mutex, PoisonError};
 use axum::http::StatusCode;
 use zn_engine::compile::Compiler;
 use zn_engine::registry::{Model, ModelRef, Operation};
-use zn_logic::plan::Plan;
+use zn_logic::plan::{Plan, Target, Watch};
 use zn_logic::{Kept, delete_reaches};
 use zn_sql::Ident;
 use zn_sql::query::{Cond, Select, Value};
@@ -280,7 +280,7 @@ impl Writer<'_> {
 
 /// Whether a write of the fields `names` of one record of `model` (its handle and table) can make due a
 /// stored compute that `rule` reads for another record, or a compute feeding one. A compute of the
-/// judged row that no relation feeds changes with that row alone, which its own write is past.
+/// judged row that only its own row feeds changes with that row alone, which its own write is past.
 fn sets_off(
     plan: &Plan,
     rule: &Cond,
@@ -289,16 +289,54 @@ fn sets_off(
 ) -> bool {
     let mut read = Reads::default();
     read.add(rule, table, &[], plan.stored_columns());
-    let own = read.own.keys().map(|&group| (group, true));
-    let related = read.related.iter().map(|&group| (group, false));
     read.unknown
-        || own.chain(related).any(|((m, group), own)| {
-            let watches = plan.upstream(m, group).watches;
-            (!own || watches.iter().any(|(_, watch)| !watch.hops.is_empty()))
-                && watches
-                    .iter()
-                    .any(|(at, watch)| *at == model && !watch.triggers.is_disjoint(names))
+        || read.related.iter().any(|&(m, group)| {
+            watches_of(plan, (m, group), model)
+                .iter()
+                .any(|watch| !watch.triggers.is_disjoint(names))
         })
+        || read
+            .own
+            .keys()
+            .any(|&(m, group)| leaves_the_row(plan, &watches_of(plan, (m, group), model), names))
+}
+
+/// The watches on rows of `model` that can make compute group `group` of `m` due, through any chain.
+fn watches_of(plan: &Plan, (m, group): (ModelRef, usize), model: ModelRef) -> Vec<&Watch> {
+    plan.upstream(m, group)
+        .watches
+        .into_iter()
+        .filter_map(|(at, watch)| (at == model).then_some(watch))
+        .collect()
+}
+
+/// Whether a write of `names` of one row sets off one of `watches`, all on the rows of its model, that
+/// makes another row due: one over a relation, set off by the write itself or by the computes of the
+/// same row that follow it. Each of those computes is followed once.
+fn leaves_the_row(plan: &Plan, watches: &[&Watch], names: &BTreeSet<String>) -> bool {
+    let mut written = names.clone();
+    let mut followed = HashSet::new();
+    loop {
+        let before = followed.len();
+        for watch in watches {
+            if watch.triggers.is_disjoint(&written) {
+                continue;
+            }
+            // Without a relation the row due is the written one, so its model is the watched one.
+            if !watch.hops.is_empty() {
+                return true;
+            }
+            if let Target::Compute(group) = watch.target
+                && followed.insert(group)
+                && let Some(computed) = plan.computes(watch.owner).get(group)
+            {
+                written.extend(computed.fields.iter().cloned());
+            }
+        }
+        if followed.len() == before {
+            return false;
+        }
+    }
 }
 
 /// `409 ZN-H449`: record `id` is locked. Never names the condition, a field or a value: the
