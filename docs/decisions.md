@@ -1011,7 +1011,11 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
       Not sent together with the page's notes: they must read what the lock left. The id order holds inside a
       page only: the pages come in the walk's order, so such a delete can deadlock with another large delete or
       with a run of updates over the same rows, and then answers `409 ZN-H454` with nothing written. The
-      `DELETE`'s own cascade takes its rows in no order we set, so that risk was there before.
+      `DELETE`'s own cascade takes its rows in no order we set, so that risk was there before. Measured
+      (2027-01-02, Postgres 18 to itself on a hosted runner, debug build, three rounds): a shelf with 100,000
+      order lines of 1,000 orders in 100 lots, past the cap in 11 pages, takes 0.91 to 0.95 s against 0.71 s
+      without the page locks, 23.1 MB of WAL against 17.5 MB and 11 statements and round trips more (68 and 65);
+      within a raised cap the walk's own lock takes the same rows in 0.98 s and no statement more.
     - *A row that left the delete meanwhile*, past the cap, is locked too and noted where it is, which makes its
       owner due once more and changes nothing. It is also judged: when the request that took it out locked it as
       well ("Locked records"), the delete answers `409 ZN-H417` for a row it no longer reaches, and the same
