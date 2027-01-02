@@ -27,8 +27,8 @@ mod sync;
 
 pub use release::{
     DEV, FLAG_TABLE, IDS_COLUMN, NUMBERED_COLUMN, RELEASE_SYNC_COLUMN, RELEASE_TABLE, Release,
-    ReleasePhase, STEPS_COLUMN, release_ids_column, release_numbered_column, release_steps_column,
-    release_sync_column, release_tables,
+    ReleasePhase, STEPS_COLUMN, release_held_columns, release_ids_column, release_numbered_column,
+    release_steps_column, release_sync_column, release_tables,
 };
 pub use sync::{HELD_NUMBERS_KEY, SYNC_PAGE, SYNC_TABLE, sync_table};
 
@@ -592,8 +592,8 @@ pub use partitions::{Due, Report, Work};
 // section 3 "A field made optional during a rolling deploy").
 mod relaxed;
 pub use relaxed::{
-    GUARD_ARGS, GUARD_FUNCTION, GUARD_STATE, MAX_RELAXED_LIMIT, Mark, RELAXED_MARK_TABLE,
-    RELAXED_TABLE, RelaxedColumn, RelaxedPage, relaxed_guard, relaxed_tables,
+    GUARD_ARGS, GUARD_FUNCTION, GUARD_STATE, MAX_RELAXED_LIMIT, Mark, NewRelease,
+    RELAXED_MARK_TABLE, RELAXED_TABLE, RelaxedColumn, RelaxedPage, relaxed_guard, relaxed_tables,
 };
 
 // Appended: the audit log's heads and anchors on the owner connection (docs/decisions.md 7.7 slice 2).

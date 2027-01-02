@@ -73,8 +73,11 @@ const RECORD: &str = r#"INSERT INTO "zn_relaxed_column" ("table_name", "column_n
  ON CONFLICT ("table_name", "column_name")
  DO UPDATE SET "release_id" = EXCLUDED."release_id", "recorded_at" = now()"#;
 /// Forgets the columns of releases up to `$1`, whose contract ran: no server of the release before
-/// them serves any more.
-const PRUNE: &str = r#"DELETE FROM "zn_relaxed_column" WHERE "release_id" <= $1::int8"#;
+/// them serves any more. The ones of `$2` (a JSON array as [`RECORD`] reads) stay, whatever release
+/// recorded them: in the same statement, so a server's read never finds them gone.
+const PRUNE: &str = r#"DELETE FROM "zn_relaxed_column" AS "x" WHERE "x"."release_id" <= $1::int8
+ AND NOT EXISTS (SELECT 1 FROM jsonb_to_recordset($2::jsonb) AS "k" ("t" text, "c" text)
+  WHERE "k"."t" = "x"."table_name" AND "k"."c" = "x"."column_name")"#;
 /// The database's clock now, read after a commit was acknowledged.
 const CLOCK: &str = "SELECT clock_timestamp()";
 /// How many ms the database's clock still needs to pass `$1 + $2 ms`; 0 once it did. The first
@@ -84,11 +87,10 @@ const REMAINING: &str = "SELECT GREATEST(0, ceil(EXTRACT(epoch FROM ($1::timesta
 /// The newest `$1` releases, newest first, beside the mark (one row with nulls when there is no
 /// release): its release, its G and the floor a run's wait keeps ([`floor`]).
 const LATEST_MARKED_HEAD: &str = r#"SELECT "r"."id", "r"."phase", "r"."plan_sha256", "r"."state",
- "r"."numbered_indexes", "r"."ids_always", "r"."steps", "m"."release_id", "m"."wait_ms", "#;
-const LATEST_MARKED_TAIL: &str = r#"
- FROM (SELECT 1) AS "one"
- LEFT JOIN LATERAL (SELECT "id", "phase", "plan_sha256", "state", "numbered_indexes", "ids_always", "steps"
-  FROM "zn_schema_release" ORDER BY "id" DESC LIMIT $1::int8) AS "r" ON true
+ "r"."numbered_indexes", "r"."ids_always", "r"."steps", "r"."held", "r"."loose",
+ "m"."release_id", "m"."wait_ms", "#;
+/// After the releases of [`super::release::LATEST`].
+const LATEST_MARKED_TAIL: &str = r#") AS "r" ON true
  LEFT JOIN "zn_relaxed_mark" AS "m" ON "m"."name" = 'framework'
  ORDER BY "r"."id" DESC"#;
 /// One keyset page of the relaxed columns after `($1, $2)`, in key order, at most `$3`, beside the
@@ -153,7 +155,8 @@ fn insert_marked() -> String {
     format!(
         "WITH \"r\" AS (INSERT INTO \"zn_schema_release\" \
          (\"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\", \"ids_always\", \"sync_sha256\", \
-         \"steps\") VALUES ($1::text, $2::text, $3::jsonb, true, true, $5::text, $6::jsonb) RETURNING \"id\"), \
+         \"steps\", \"held\", \"loose\") VALUES ($1::text, $2::text, $3::jsonb, true, true, $5::text, \
+         $6::jsonb, $7::jsonb, $8::jsonb) RETURNING \"id\"), \
          \"m\" AS (INSERT INTO \"zn_relaxed_mark\" (\"name\", \"release_id\", \"wait_ms\") \
          SELECT 'framework', \"id\", $4::int8 FROM \"r\"{}) SELECT \"id\" FROM \"r\"",
         mark_upsert()
@@ -332,6 +335,16 @@ fn mark_of(cells: &[Option<Value>]) -> Result<Option<Mark>, DbError> {
     }
 }
 
+/// The documents a new release records, each the install executor's and opaque here
+/// ([`Release`] says what each holds).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewRelease {
+    pub state: serde_json::Value,
+    pub steps: serde_json::Value,
+    pub held: serde_json::Value,
+    pub loose: serde_json::Value,
+}
+
 impl Migrator {
     /// Records `columns` as made nullable by release `release`: one statement, none for no column.
     /// The record is committed when this returns (the owner connection runs it alone).
@@ -350,14 +363,15 @@ impl Migrator {
         execute(&self.client, &stmt(RECORD, params)).await.map(drop)
     }
 
-    /// Forgets the columns recorded by releases up to `release`, once its contract ran.
+    /// Forgets the columns recorded by releases up to `release`, once its contract ran, but for the
+    /// ones of `keep`: columns that may still hold empty values although their field is required.
+    /// One statement, so there is no moment without them.
     ///
     /// # Errors
     /// `ZN-S321`.
-    pub async fn prune_relaxed(&self, release: i64) -> Result<(), DbError> {
-        execute(&self.client, &stmt(PRUNE, vec![Value::Int(release)]))
-            .await
-            .map(drop)
+    pub async fn prune_relaxed(&self, release: i64, keep: &[RelaxedColumn]) -> Result<(), DbError> {
+        let params = vec![Value::Int(release), records(keep)];
+        execute(&self.client, &stmt(PRUNE, params)).await.map(drop)
     }
 
     /// Marks `release` (0 before any) with G `wait_ms` as the newest release when this framework
@@ -374,24 +388,26 @@ impl Migrator {
 
     /// [`Migrator::insert_release`] and [`Migrator::set_relaxed_mark`] of the new id with G
     /// `wait_ms`, in one statement, the release recording `sync_sha256`, the key of the target its
-    /// run moves tenants to (`RELEASE_SYNC_COLUMN`, #849), and `steps`, its plan's
-    /// ([`Release::steps`], #985); returns the id.
+    /// run moves tenants to (`RELEASE_SYNC_COLUMN`, #849), and the documents of `new`; returns the
+    /// id.
     ///
     /// # Errors
     /// `ZN-S321`; `ZN-S322` when no id comes back.
     pub async fn insert_release_marked(
         &self,
         (phase, plan_sha256, sync_sha256): (ReleasePhase, &str, &str),
-        (state, steps): (serde_json::Value, serde_json::Value),
+        new: NewRelease,
         wait_ms: i64,
     ) -> Result<i64, DbError> {
         let params = vec![
             Value::Text(phase.as_str().to_owned()),
             Value::Text(plan_sha256.to_owned()),
-            Value::Json(state),
+            Value::Json(new.state),
             Value::Int(wait_ms),
             Value::Text(sync_sha256.to_owned()),
-            Value::Json(steps),
+            Value::Json(new.steps),
+            Value::Json(new.held),
+            Value::Json(new.loose),
         ];
         let rows = run(&self.client, &stmt(&insert_marked(), params)).await?;
         match rows.first().and_then(|r| r.first()) {
@@ -434,7 +450,12 @@ impl Migrator {
         &self,
         n: i64,
     ) -> Result<(Vec<Release>, Option<Mark>), DbError> {
-        let sql = format!("{LATEST_MARKED_HEAD}{}{LATEST_MARKED_TAIL}", floor("m"));
+        let sql = format!(
+            "{LATEST_MARKED_HEAD}{} FROM (SELECT 1) AS \"one\" \
+             LEFT JOIN LATERAL ({}{LATEST_MARKED_TAIL}",
+            floor("m"),
+            super::release::LATEST
+        );
         let rows = run(&self.client, &stmt(&sql, vec![Value::Int(n)])).await?;
         let mut mark = None;
         let mut releases = Vec::with_capacity(rows.len());

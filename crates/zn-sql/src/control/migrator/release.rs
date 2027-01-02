@@ -30,9 +30,14 @@ pub const FLAG_TABLE: &str = "zn_flag";
 /// The flag of a dev database.
 pub const DEV: &str = "dev";
 
-const LATEST: &str = "SELECT \"id\", \"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\", \
-     \"ids_always\", \"steps\" \
-     FROM \"zn_schema_release\" ORDER BY \"id\" DESC LIMIT $1::int8";
+/// The newest `$1` releases, newest first. Each row's `loose` is its own, or, for a row an older
+/// framework wrote without one, that of the newest release before it that has one
+/// ([`Release::loose`]): every other row is found at the first step of the primary key.
+pub(super) const LATEST: &str = "SELECT \"n\".\"id\", \"n\".\"phase\", \"n\".\"plan_sha256\", \
+     \"n\".\"state\", \"n\".\"numbered_indexes\", \"n\".\"ids_always\", \"n\".\"steps\", \"n\".\"held\", \
+     (SELECT \"o\".\"loose\" FROM \"zn_schema_release\" AS \"o\" WHERE \"o\".\"id\" <= \"n\".\"id\" \
+     AND \"o\".\"loose\" IS NOT NULL ORDER BY \"o\".\"id\" DESC LIMIT 1) AS \"loose\" \
+     FROM \"zn_schema_release\" AS \"n\" ORDER BY \"n\".\"id\" DESC LIMIT $1::int8";
 const INSERT: &str = "INSERT INTO \"zn_schema_release\" \
      (\"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\", \"ids_always\") \
      VALUES ($1::text, $2::text, $3::jsonb, true, true) RETURNING \"id\"";
@@ -101,6 +106,16 @@ pub struct Release {
     /// recorded and for a contracted one. A column, not a key of `state`, so the release before
     /// still reads the state (`install-0013-steps`).
     pub steps: Option<serde_json::Value>,
+    /// The bridges that waited when the release was recorded, with what the database keeps of them,
+    /// as the install executor stored them, opaque here (docs/decisions.md 5 "The columns of a
+    /// release row", #1083). `None` for a release an older framework recorded. A column, not a key
+    /// of `state`, so the release before still reads the state (`install-0016-held`).
+    pub held: Option<serde_json::Value>,
+    /// The required fields whose column holds no `NOT NULL`, as the install executor stored them,
+    /// opaque here. For a release an older framework recorded: the list of the newest release
+    /// before it that has one, since that framework neither reads nor settles it. `None` when no
+    /// release has one (`install-0016-held`).
+    pub loose: Option<serde_json::Value>,
 }
 
 /// The ops creating `zn_schema_release` and `zn_flag`, owner only. The install executor's framework
@@ -265,10 +280,10 @@ impl Migrator {
 }
 
 /// The columns of a release row, as [`release_of`] reads them.
-pub(super) const RELEASE_COLUMNS: usize = 7;
+pub(super) const RELEASE_COLUMNS: usize = 9;
 
-/// A release of its row's `id`, `phase`, `plan_sha256`, `state`, `numbered_indexes`, `ids_always`
-/// and `steps` (also read beside the relaxed mark, `relaxed.rs`).
+/// A release of its row's `id`, `phase`, `plan_sha256`, `state`, `numbered_indexes`, `ids_always`,
+/// `steps`, `held` and `loose`, the columns of [`LATEST`] (also read beside the relaxed mark, `relaxed.rs`).
 pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
     match row {
         [
@@ -279,6 +294,8 @@ pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
             Some(Value::Bool(numbered)),
             Some(Value::Bool(ids)),
             steps @ (None | Some(Value::Json(_))),
+            held @ (None | Some(Value::Json(_))),
+            loose @ (None | Some(Value::Json(_))),
         ] => Ok(Release {
             id: *id,
             phase: ReleasePhase::parse(phase)
@@ -287,14 +304,21 @@ pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
             state: state.clone(),
             numbered_indexes: *numbered,
             ids_always: *ids,
-            steps: match steps {
-                Some(Value::Json(steps)) => Some(steps.clone()),
-                _ => None,
-            },
+            steps: json_of(steps),
+            held: json_of(held),
+            loose: json_of(loose),
         }),
         _ => Err(DbError::Decode(
             "a release row has another shape".to_owned(),
         )),
+    }
+}
+
+/// The document of a nullable `jsonb` cell.
+fn json_of(cell: &Option<Value>) -> Option<serde_json::Value> {
+    match cell {
+        Some(Value::Json(document)) => Some(document.clone()),
+        _ => None,
     }
 }
 
@@ -314,7 +338,8 @@ impl Migrator {
     ) -> Result<(Vec<Release>, bool, bool), DbError> {
         let sql = format!(
             "SELECT \"r\".\"id\", \"r\".\"phase\", \"r\".\"plan_sha256\", \"r\".\"state\", \
-             \"r\".\"numbered_indexes\", \"r\".\"ids_always\", \"r\".\"steps\", {}, {} \
+             \"r\".\"numbered_indexes\", \"r\".\"ids_always\", \"r\".\"steps\", \"r\".\"held\", \
+             \"r\".\"loose\", {}, {} \
              FROM (SELECT 1) AS \"one\" LEFT JOIN LATERAL ({LATEST}) AS \"r\" ON true \
              ORDER BY \"r\".\"id\" DESC",
             super::instances::holds_lock(2),
@@ -496,6 +521,37 @@ pub fn release_steps_column() -> Result<Vec<DdlOp>, IdentError> {
             default: None,
         },
     }])
+}
+
+// ── the bridges a release holds and its loose columns | docs/decisions.md 5, #1083 ──
+
+/// The column [`Release::held`] reads.
+pub const HELD_COLUMN: &str = "held";
+/// The column [`Release::loose`] reads.
+pub const LOOSE_COLUMN: &str = "loose";
+
+/// The ops adding [`HELD_COLUMN`] and [`LOOSE_COLUMN`] to `zn_schema_release`: nullable `jsonb` with
+/// no default, so each add is metadata only (no rewrite, no backfill) and every release recorded
+/// before them reads as one that did not know of held bridges. The install executor's framework
+/// migration list holds them (`install-0016-held`).
+///
+/// # Errors
+/// Never in practice: the names are fixed and valid.
+pub fn release_held_columns() -> Result<Vec<DdlOp>, IdentError> {
+    [HELD_COLUMN, LOOSE_COLUMN]
+        .into_iter()
+        .map(|name| {
+            Ok(DdlOp::AddColumn {
+                table: Ident::new(RELEASE_TABLE)?,
+                column: ddl::Column {
+                    name: Ident::new(name)?,
+                    ty: ColumnType::Jsonb,
+                    not_null: false,
+                    default: None,
+                },
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

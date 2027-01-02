@@ -368,6 +368,7 @@ async fn schema_releases_and_flags_are_owner_only_records() -> Result {
             control::migrator::release_numbered_column()?,
             control::migrator::release_ids_column()?,
             control::migrator::release_steps_column()?,
+            control::migrator::release_held_columns()?,
         ]
         .concat(),
     })
@@ -524,6 +525,7 @@ async fn every_relation_of_the_isolation_list_is_found_out() -> Result {
     ops.extend(control::migrator::release_numbered_column()?);
     ops.extend(control::migrator::release_ids_column()?);
     ops.extend(control::migrator::release_steps_column()?);
+    ops.extend(control::migrator::release_held_columns()?);
     ops.push(control::sync_table()?);
     ops.extend(control::changes::tenant_changes(&owner_role)?);
     ops.extend(zn_sql::secret::tables(&app_role, &owner_role)?);
@@ -1341,6 +1343,7 @@ async fn a_release_marked_without_its_numbered_indexes_is_marked_once_and_again_
             control::migrator::release_numbered_column()?,
             control::migrator::release_ids_column()?,
             control::migrator::release_steps_column()?,
+            control::migrator::release_held_columns()?,
         ]
         .concat(),
     })

@@ -27,6 +27,16 @@ fn col(table: &str, column: &str) -> RelaxedColumn {
     }
 }
 
+/// The documents of a new release.
+fn documents() -> control::migrator::NewRelease {
+    control::migrator::NewRelease {
+        state: serde_json::json!({}),
+        steps: serde_json::json!({"v": 1}),
+        held: serde_json::json!([]),
+        loose: serde_json::json!([]),
+    }
+}
+
 /// A clone with the release tables and the relaxed tables, and its owner migrator (unlocked).
 async fn migrated() -> Result<(TestDb, Migrator)> {
     let t = TestDb::new("sql", "SELECT 1").await?;
@@ -49,6 +59,7 @@ async fn migrated() -> Result<(TestDb, Migrator)> {
             control::migrator::release_sync_column()?,
             control::migrator::release_ids_column()?,
             control::migrator::release_steps_column()?,
+            control::migrator::release_held_columns()?,
         ]
         .concat(),
     })
@@ -106,9 +117,14 @@ async fn relaxed_columns_are_recorded_paged_forgotten_and_marked() -> Result {
     }
     // Recorded again by a later release, a column outlives the earlier release's contract.
     m.record_relaxed(7, &[col("a", "y")]).await?;
-    m.prune_relaxed(5).await?;
+    m.prune_relaxed(5, &[]).await?;
     assert_eq!(columns(None, 10).await?, [col("a", "y")]);
-    m.prune_relaxed(7).await?;
+    // What is kept stays in the same statement, whatever its release.
+    m.record_relaxed(6, &[col("b", "x")]).await?;
+    m.prune_relaxed(7, &[col("b", "x"), col("b", "x"), col("c", "z")])
+        .await?;
+    assert_eq!(columns(None, 10).await?, [col("b", "x")]);
+    m.prune_relaxed(7, &[]).await?;
     assert_eq!(columns(None, 10).await?, Vec::new());
     // The application role reads neither table.
     let app = Control::connect(t.app_url()).await?;
@@ -185,11 +201,7 @@ async fn the_mark_caps_the_trust_and_a_lowered_wait_keeps_the_one_before_as_the_
     );
 
     let id = m
-        .insert_release_marked(
-            (ReleasePhase::Expanding, "sha", "key"),
-            (serde_json::json!({}), serde_json::json!({"v": 1})),
-            30_000,
-        )
+        .insert_release_marked((ReleasePhase::Expanding, "sha", "key"), documents(), 30_000)
         .await?;
     let (latest, marked) = m.latest_releases_marked(3).await?;
     assert_eq!(marked.map(|k| (k.release, k.wait_ms)), Some((id, 30_000)));
@@ -471,13 +483,8 @@ async fn seen_on_the_run_session(t: &TestDb, m: &Migrator, from: &str) -> Result
 async fn a_releases_steps_come_back_until_it_is_contracted() -> Result {
     let (_t, m) = migrated().await?;
     let steps = || async { Ok::<_, zn_sql::DbError>(m.latest_releases(1).await?[0].steps.clone()) };
-    let record = || {
-        m.insert_release_marked(
-            (ReleasePhase::Expanding, "sha", "key"),
-            (serde_json::json!({}), serde_json::json!({"v": 1})),
-            30_000,
-        )
-    };
+    let record =
+        || m.insert_release_marked((ReleasePhase::Expanding, "sha", "key"), documents(), 30_000);
     let kept = Some(serde_json::json!({"v": 1}));
     let id = record().await?;
     m.set_release_phase_marked(id, ReleasePhase::Expanded, id, 30_000)
@@ -495,5 +502,55 @@ async fn a_releases_steps_come_back_until_it_is_contracted() -> Result {
     m.set_release_phase(second, ReleasePhase::Contracted)
         .await?;
     assert_eq!(steps().await?, None);
+    Ok(())
+}
+
+/// A release's held bridges and loose columns come back on every read. One an older framework
+/// recorded has no held ones, and takes the loose columns of the newest release that has some
+/// (docs/decisions.md 5 "The columns of a release row", #1083).
+#[tokio::test]
+async fn an_older_frameworks_release_keeps_the_loose_columns_before_it() -> Result {
+    use serde_json::json;
+    let (t, m) = migrated().await?;
+    let older = |sha: &'static str| m.insert_release(ReleasePhase::Expanded, sha, json!({}));
+    let record = |held, loose| {
+        let new = control::migrator::NewRelease {
+            held,
+            loose,
+            ..documents()
+        };
+        m.insert_release_marked((ReleasePhase::Expanded, "new", "key"), new, 30_000)
+    };
+    older("first").await?;
+    assert_eq!(m.latest_releases(1).await?[0].loose, None, "none has any");
+    record(json!(["one"]), json!(["a"])).await?;
+    record(json!([]), json!(["b"])).await?;
+    for sha in ["x", "y", "z"] {
+        older(sha).await?;
+    }
+    let (b, a) = (Some(json!(["b"])), Some(json!(["a"])));
+    let latest = m.latest_releases(6).await?;
+    let read: Vec<_> = latest
+        .iter()
+        .map(|r| (r.held.clone(), r.loose.clone()))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (None, b.clone()),
+            (None, b.clone()),
+            (None, b.clone()),
+            (Some(json!([])), b),
+            (Some(json!(["one"])), a),
+            (None, None),
+        ]
+    );
+    assert_eq!(m.latest_releases_marked(6).await?.0, latest);
+    assert_eq!(m.latest_releases_held(6).await?.0, latest);
+    // A release that says "none" ends it: an empty list is an answer, null is not.
+    record(json!([]), json!([])).await?;
+    older("after").await?;
+    assert_eq!(m.latest_releases(1).await?[0].loose, Some(json!([])));
+    drop(t);
     Ok(())
 }

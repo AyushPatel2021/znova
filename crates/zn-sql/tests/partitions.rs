@@ -965,6 +965,7 @@ async fn the_probe_of_an_install_runs_first_statement_says_when_the_step_has_wor
             zn_sql::control::migrator::release_numbered_column()?,
             zn_sql::control::migrator::release_ids_column()?,
             zn_sql::control::migrator::release_steps_column()?,
+            zn_sql::control::migrator::release_held_columns()?,
         ]
         .concat(),
     })

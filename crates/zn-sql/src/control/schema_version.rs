@@ -26,7 +26,7 @@ pub const UNSYNCED_CAP: i64 = 10_000;
 /// be held), counted up to `$6` rows, whether the ledger holds an id `$1` does not (a newer release migrated), and the newest `$3`
 /// schema releases, newest first; at least one row (the release columns null when none is recorded).
 const SCHEMA_VERSION: &str = "SELECT m.missing, f.dev, k.running, u.unsynced, w.newer, \
-     r.\"id\", r.\"phase\", r.\"plan_sha256\", r.\"state\" \
+     r.\"id\", r.\"phase\", r.\"plan_sha256\", r.\"state\", r.\"held\" \
      FROM (SELECT coalesce(jsonb_agg(x.id ORDER BY x.n), '[]'::jsonb) AS missing \
      FROM jsonb_array_elements_text($1::jsonb) WITH ORDINALITY AS x(id, n) \
      WHERE NOT EXISTS (SELECT 1 FROM \"zn_migration\" AS l WHERE l.\"id\" = x.id)) AS m \
@@ -40,7 +40,7 @@ const SCHEMA_VERSION: &str = "SELECT m.missing, f.dev, k.running, u.unsynced, w.
      (SELECT 1 FROM \"zn_tenant_sync\" AS s WHERE s.\"tenant_id\" = t.\"id\") LIMIT $6::int8) AS c) AS u \
      CROSS JOIN (SELECT EXISTS (SELECT 1 FROM \"zn_migration\" AS l WHERE NOT EXISTS \
      (SELECT 1 FROM jsonb_array_elements_text($1::jsonb) AS y(id) WHERE y.id = l.\"id\")) AS newer) AS w \
-     LEFT JOIN LATERAL (SELECT \"id\", \"phase\", \"plan_sha256\", \"state\" \
+     LEFT JOIN LATERAL (SELECT \"id\", \"phase\", \"plan_sha256\", \"state\", \"held\" \
      FROM \"zn_schema_release\" ORDER BY \"id\" DESC LIMIT $3::int8) AS r ON true \
      ORDER BY r.\"id\" DESC";
 
@@ -73,8 +73,9 @@ impl Control {
     /// `server-0002-control-reads` grants the control role.
     ///
     /// # Errors
-    /// `ZN-S320`, `ZN-S321` (`42P01` on a database never migrated, `42501` before the grant);
-    /// `ZN-S322` for a row of another shape.
+    /// `ZN-S320`, `ZN-S321` (`42P01` on a database never migrated, `42703` while the migration
+    /// that adds a column it reads is pending, `42501` before the grant); `ZN-S322` for a row of
+    /// another shape.
     pub async fn schema_version(&self, ids: &[&str]) -> Result<SchemaVersion, DbError> {
         let asked: Vec<serde_json::Value> = ids.iter().map(|&id| id.into()).collect();
         let rows = self
@@ -117,22 +118,23 @@ fn decode(rows: Vec<Vec<Option<Value>>>) -> Result<SchemaVersion, DbError> {
         phase,
         sha,
         state,
-    ] = nine(rows.next().ok_or_else(shape)?)?;
+        held,
+    ] = ten(rows.next().ok_or_else(shape)?)?;
     let mut version = head(missing, dev, running, unsynced)?;
     version.newer = match newer {
         Some(Value::Bool(b)) => b,
         _ => return Err(shape()),
     };
-    push(&mut version, [id, phase, sha, state])?;
+    push(&mut version, [id, phase, sha, state, held])?;
     for row in rows {
-        let [_, _, _, _, _, id, phase, sha, state] = nine(row)?;
-        push(&mut version, [id, phase, sha, state])?;
+        let [_, _, _, _, _, id, phase, sha, state, held] = ten(row)?;
+        push(&mut version, [id, phase, sha, state, held])?;
     }
     Ok(version)
 }
 
-fn nine(row: Vec<Option<Value>>) -> Result<[Option<Value>; 9], DbError> {
-    <[Option<Value>; 9]>::try_from(row).map_err(|_| shape())
+fn ten(row: Vec<Option<Value>>) -> Result<[Option<Value>; 10], DbError> {
+    <[Option<Value>; 10]>::try_from(row).map_err(|_| shape())
 }
 
 /// The ledger, flag, lock and tenant columns.
@@ -173,14 +175,15 @@ fn head(
 }
 
 /// One release's columns (all null on the one row of a database with none).
-fn push(version: &mut SchemaVersion, release: [Option<Value>; 4]) -> Result<(), DbError> {
+fn push(version: &mut SchemaVersion, release: [Option<Value>; 5]) -> Result<(), DbError> {
     match release {
-        [None, None, None, None] => Ok(()),
+        [None, None, None, None, None] => Ok(()),
         [
             Some(Value::Int(id)),
             Some(Value::Text(phase)),
             Some(Value::Text(plan_sha256)),
             Some(Value::Json(state)),
+            held @ (None | Some(Value::Json(_))),
         ] => {
             version.releases.push(Release {
                 id,
@@ -195,6 +198,12 @@ fn push(version: &mut SchemaVersion, release: [Option<Value>; 4]) -> Result<(), 
                 ids_always: false,
                 // The same: `install-0013-steps` may be pending, and a start runs no step.
                 steps: None,
+                held: match held {
+                    Some(Value::Json(held)) => Some(held),
+                    _ => None,
+                },
+                // Not read: what a start needs of it is in the relaxed columns.
+                loose: None,
             });
             Ok(())
         }
@@ -306,7 +315,11 @@ mod tests {
 
     #[test]
     fn rows_decode_into_the_version() {
-        let none = [head(&["a"], true).to_vec(), vec![None, None, None, None]].concat();
+        let none = [
+            head(&["a"], true).to_vec(),
+            vec![None, None, None, None, None],
+        ]
+        .concat();
         assert_eq!(
             decode(vec![none]),
             Ok(SchemaVersion {
@@ -352,6 +365,7 @@ mod tests {
                 Some(Value::Text(phase.to_owned())),
                 Some(Value::Text("s".to_owned())),
                 Some(Value::Json(serde_json::json!({}))),
+                None,
             ],
         ]
         .concat()
