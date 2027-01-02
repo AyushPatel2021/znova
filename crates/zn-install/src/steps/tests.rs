@@ -584,28 +584,38 @@ fn a_bad_name_is_refused() {
 
 #[test]
 fn an_op_the_planner_never_emits_has_no_stored_form() {
-    let plan = plan_of(vec![step(
-        Stage::Index,
-        DdlOp::CreatePartialIndex(PartialIndex {
-            index: Index {
-                name: ident("i"),
-                table: ident("t"),
-                columns: vec![ident("c")],
-                unique: false,
-                desc_nulls_last: vec![],
-            },
-            filter: IndexFilter::OneOf {
-                column: ident("c"),
-                values: vec![],
-            },
-        }),
-    )]);
-    let refused = to_json(&plan, "x").err().map(|e| (e.code(), e.to_string()));
-    let Some((code, text)) = refused else {
-        panic!("stored");
+    let index = DdlOp::CreatePartialIndex(PartialIndex {
+        index: Index {
+            name: ident("i"),
+            table: ident("t"),
+            columns: vec![ident("c")],
+            unique: false,
+            desc_nulls_last: vec![],
+        },
+        filter: IndexFilter::OneOf {
+            column: ident("c"),
+            values: vec![],
+        },
+    });
+    // No stage takes a number's key yet: the planner makes none (#982).
+    let key = zn_sql::ddl::NumberKey::new(
+        ident("t__price__nk"),
+        ident("t"),
+        ident("price"),
+        ident("price__nk"),
+    );
+    let Ok(key) = key else {
+        panic!("a number's key");
     };
-    assert_eq!(code, "ZN-M079");
-    assert!(text.contains("has no stored form"), "{text}");
+    for op in [index, DdlOp::NumberKey(key)] {
+        let plan = plan_of(vec![step(Stage::Index, op)]);
+        let refused = to_json(&plan, "x").err().map(|e| (e.code(), e.to_string()));
+        let Some((code, text)) = refused else {
+            panic!("stored");
+        };
+        assert_eq!(code, "ZN-M079");
+        assert!(text.contains("has no stored form"), "{text}");
+    }
 }
 
 #[test]

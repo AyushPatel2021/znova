@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 
+use zn_sql::num_key::KEY_SUFFIX;
 use zn_sql::{Ident, IdentError};
 
 use crate::manifest::{Field, FieldKind};
@@ -83,6 +84,10 @@ pub enum ObjectKind {
     /// with its compile in PR 1): subject the timeline's grouping column when it has one, then the
     /// start and the end, joined by `__` (`<table>__[<group>__]<start>__<end>__wx`).
     WindowIndex,
+    /// The trigger function and the trigger that keep a number's key column ([`num_key_column`]): subject the
+    /// number's column (`<table>__<column>__nk`). The two share the name; neither shares a namespace with
+    /// tables and indexes.
+    NumberKey,
 }
 
 impl ObjectKind {
@@ -96,11 +101,12 @@ impl ObjectKind {
             ObjectKind::Sequence => "seq",
             ObjectKind::PathIndex => "px",
             ObjectKind::WindowIndex => "wx",
+            ObjectKind::NumberKey => "nk",
         }
     }
 }
 
-/// Name of an index or constraint: `<table>__<subject>__<ix|fk|ck|uq|px|wx>`, where the subject is a column
+/// Name of an index or constraint: `<table>__<subject>__<ix|fk|ck|uq|px|wx|nk>`, where the subject is a column
 /// name or a declared constraint name. Names over 63 bytes keep a readable prefix and end in an 8-digit
 /// hash of the full name, so they stay unique and stable.
 ///
@@ -244,20 +250,7 @@ pub const FILE_SUFFIX: &str = "__file";
 /// # Errors
 /// The field name contains characters that are not valid in an identifier.
 pub fn file_column(field: &str) -> Result<Ident, IdentError> {
-    let full = format!("{field}{FILE_SUFFIX}");
-    if full.len() <= MAX_NAME {
-        return Ident::new(&full);
-    }
-    // Reject bad characters before slicing: an all-ASCII name makes the byte slice a char boundary.
-    if let Some(c) = field
-        .chars()
-        .find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_'))
-    {
-        return Err(IdentError::InvalidChar(c));
-    }
-    let hash = format!("{:08x}", fnv1a(&full));
-    let keep = MAX_NAME - FILE_SUFFIX.len() - hash.len() - 1;
-    Ident::new(&format!("{}_{hash}{FILE_SUFFIX}", &field[..keep]))
+    suffixed(field, FILE_SUFFIX)
 }
 
 /// Whether an installed `file` field's column is a reference ([`file_column`]). A column without
@@ -281,6 +274,37 @@ impl Catalog {
             (_, None) => Ident::new(&field.name),
         }
     }
+}
+
+/// `<name><suffix>`, where a name over 63 bytes keeps a prefix and the hash of the full name before the suffix.
+fn suffixed(name: &str, suffix: &str) -> Result<Ident, IdentError> {
+    let full = format!("{name}{suffix}");
+    if full.len() <= MAX_NAME {
+        return Ident::new(&full);
+    }
+    // Reject bad characters before slicing: an all-ASCII name makes the byte slice a char boundary.
+    if let Some(c) = name
+        .chars()
+        .find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_'))
+    {
+        return Err(IdentError::InvalidChar(c));
+    }
+    let hash = format!("{:08x}", fnv1a(&full));
+    let keep = MAX_NAME - suffix.len() - hash.len() - 1;
+    Ident::new(&format!("{}_{hash}{suffix}", &name[..keep]))
+}
+
+// ── Number keys (docs/decisions.md 5 "Indexes for declared paths", *Number keys*) ──
+
+/// The column that holds the sort key of the number in `column`: `<column>__nk` (`zn_sql::num_key`). Named from
+/// the physical column, which a rename of the field keeps. A name over 63 bytes keeps a prefix and the hash of
+/// the full name before the suffix, so every key column ends in `zn_sql::num_key::KEY_SUFFIX`, which the
+/// server's start reads it by.
+///
+/// # Errors
+/// Never for a valid identifier.
+pub fn num_key_column(column: &Ident) -> Result<Ident, IdentError> {
+    suffixed(column.as_str(), KEY_SUFFIX)
 }
 
 #[cfg(test)]
@@ -544,5 +568,29 @@ mod tests {
             object_name(&t, "owner__starts_on__ends_on", ObjectKind::WindowIndex),
             Ok(ident("plan_task__owner__starts_on__ends_on__wx"))
         );
+    }
+
+    #[test]
+    fn a_number_key_column_ends_in_its_suffix_at_any_length() {
+        assert_eq!(num_key_column(&ident("price")), Ok(ident("price__nk")));
+        let at = "a".repeat(MAX_NAME - KEY_SUFFIX.len());
+        assert_eq!(num_key_column(&ident(&at)), Ok(ident(&format!("{at}__nk"))));
+        let long = "b".repeat(MAX_NAME);
+        let one = num_key_column(&ident(&long)).expect("hashed");
+        let other = ident(&format!("{}c", &long[..MAX_NAME - 1]));
+        let two = num_key_column(&other).expect("hashed");
+        assert_eq!(one.as_str().len(), MAX_NAME);
+        assert!(one.as_str().ends_with(KEY_SUFFIX), "{one}");
+        assert_ne!(one, two, "different names stay apart after shortening");
+        assert_eq!(
+            num_key_column(&ident(&long)),
+            Ok(one.clone()),
+            "the same name every time"
+        );
+        // The op of zn-sql takes what this crate names.
+        let t = ident("sales_order_line");
+        let name = object_name(&t, "price", ObjectKind::NumberKey).expect("a name");
+        assert_eq!(name, ident("sales_order_line__price__nk"));
+        assert!(zn_sql::ddl::NumberKey::new(name, t, ident(&long), one).is_ok());
     }
 }

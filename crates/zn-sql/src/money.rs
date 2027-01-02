@@ -30,8 +30,8 @@
 //! calls are checked as the caller, so it needs `zn_raise_numeric` too).
 
 use crate::ddl::{
-    AppRole, DdlOp, FrameworkMigration, Function, FunctionError, FunctionSpec, Language, Returns,
-    Security, SqlType, Volatility,
+    AppRole, DdlOp, FrameworkMigration, Function, FunctionBody, FunctionError, FunctionSpec,
+    Language, Returns, Security, SqlType, Volatility,
 };
 use crate::error::RenderError;
 use crate::ident::Ident;
@@ -192,13 +192,14 @@ fn function(
             .map(|(name, ty)| Ok((id(name)?, *ty)))
             .collect::<Result<_, FunctionError>>()?,
         returns: Returns::Scalar(returns),
-        body,
+        body: FunctionBody::Fixed(body),
         language,
         volatility: Volatility::Immutable,
         security: Security::Invoker,
         execute: vec![app_role.clone()],
         public: false,
         parallel_safe: true,
+        strict: false,
     })
     .map(DdlOp::Function)
 }

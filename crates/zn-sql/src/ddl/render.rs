@@ -2,9 +2,9 @@
 
 use super::{
     AppRole, Check, Column, ColumnType, CommentOn, Compare, CreateControlTable, DdlOp, DefaultExpr,
-    ForeignKey, Function, Generated, ID_MAX, Identity, Index, IndexFilter, Language, Literal,
-    NamedCheck, OnDelete, PartialIndex, PrimaryKey, QUOTE_TAG, ReadGrant, Returns, SEARCH_PATH,
-    Security, SqlText, TENANT_COLUMN, TENANT_POLICY, TableColumn, Volatility,
+    ForeignKey, Function, FunctionBody, Generated, ID_MAX, Identity, Index, IndexFilter, Language,
+    Literal, NamedCheck, OnDelete, PartialIndex, PrimaryKey, QUOTE_TAG, ReadGrant, Returns,
+    SEARCH_PATH, Security, SqlText, TENANT_COLUMN, TENANT_POLICY, TableColumn, Volatility,
 };
 use crate::TENANT_POLICY_EXPR;
 use crate::ident::Ident;
@@ -79,9 +79,7 @@ pub(super) fn statements(op: &DdlOp) -> Vec<String> {
         DdlOp::Comment { on, text } => vec![comment(on, text)],
         DdlOp::Function(f) => function(f),
         DdlOp::CreatePartialIndex(p) => vec![partial_index(p)],
-        DdlOp::AppendOnly { table, app_role } => {
-            vec![format!("REVOKE UPDATE, DELETE ON {table} FROM {app_role}")]
-        }
+        DdlOp::AppendOnly { table, app_role } => vec![append_only(table, app_role)],
         DdlOp::GrantRead { table, role } => vec![format!("GRANT SELECT ON {table} TO {role}")],
         DdlOp::Trigger(t) => vec![trigger(t)],
         DdlOp::CreatePartitioned(p) => partitioned(p),
@@ -93,12 +91,8 @@ pub(super) fn statements(op: &DdlOp) -> Vec<String> {
         } => vec![format!(
             "ALTER INDEX {index} ATTACH PARTITION {partition_index}"
         )],
-        DdlOp::DetachPartition { parent, partition } => vec![format!(
-            "ALTER TABLE {parent} DETACH PARTITION {partition} CONCURRENTLY"
-        )],
-        DdlOp::FinalizeDetach { parent, partition } => vec![format!(
-            "ALTER TABLE {parent} DETACH PARTITION {partition} FINALIZE"
-        )],
+        DdlOp::DetachPartition { parent, partition } => vec![detach(parent, partition)],
+        DdlOp::FinalizeDetach { parent, partition } => vec![finalize_detach(parent, partition)],
         DdlOp::DropDetached { table } => drop_detached(table),
         DdlOp::ReadOnly { table, app_role } => vec![read_only(table, app_role)],
         DdlOp::Grant {
@@ -109,6 +103,7 @@ pub(super) fn statements(op: &DdlOp) -> Vec<String> {
         DdlOp::Data(super::DataStep::AuditStart) => vec![crate::audit::START.to_owned()],
         DdlOp::NoDelete { .. } | DdlOp::FillFactor { .. } => vec![kept_rows(op)],
         DdlOp::IdentityAlways { table, column } => vec![identity_always(table, column)],
+        DdlOp::NumberKey(key) => number_key(key),
     }
 }
 
@@ -435,25 +430,44 @@ fn create_function(f: &Function) -> String {
     } else {
         ""
     };
-    let body = spec.body.trim();
     // An inline function has no `SET` clause: it would stop the planner from inlining it
     // (`Language::SqlInline`); its standard body binds its names when it is created.
-    let (path, body) = match spec.language {
-        Language::SqlAtomic => (true, format!("BEGIN ATOMIC\n{body}\nEND")),
-        Language::Plpgsql => (true, format!("AS {QUOTE_TAG}\n{body}\n{QUOTE_TAG}")),
-        Language::SqlInline => (false, format!("RETURN {body}")),
+    let (path, body) = match (&spec.body, spec.language) {
+        // The text follows in `created_with`.
+        (FunctionBody::NumberKey { .. }, _) => (true, "AS ".to_owned()),
+        (FunctionBody::Fixed(body), Language::SqlAtomic) => {
+            (true, format!("BEGIN ATOMIC\n{}\nEND", body.trim()))
+        }
+        (FunctionBody::Fixed(body), Language::Plpgsql) => {
+            let body = body.trim();
+            (true, format!("AS {QUOTE_TAG}\n{body}\n{QUOTE_TAG}"))
+        }
+        (FunctionBody::Fixed(body), Language::SqlInline) => {
+            (false, format!("RETURN {}", body.trim()))
+        }
     };
     let path = if path {
         format!(" SET search_path = {SEARCH_PATH}")
     } else {
         String::new()
     };
-    format!(
+    let strict = if spec.strict { " STRICT" } else { "" };
+    let create = format!(
         "CREATE OR REPLACE FUNCTION {}({})\n RETURNS {returns}\n LANGUAGE {language} \
-         {volatility}{parallel} SECURITY {security}{path}\n{body}",
+         {volatility}{strict}{parallel} SECURITY {security}{path}\n{body}",
         spec.name,
         args.join(", ")
-    )
+    );
+    match &spec.body {
+        FunctionBody::Fixed(_) => create,
+        FunctionBody::NumberKey { column, key } => {
+            let name = |name: &Ident| format!("'{}'", name.as_str());
+            created_with(
+                &create,
+                &crate::num_key::trigger_body(&name(key), &name(column)),
+            )
+        }
+    }
 }
 
 /// Column `SELECT` for `owner`, exactly the listed columns (the table's `SELECT` revoked first,
@@ -735,4 +749,40 @@ fn kept_rows(op: &DdlOp) -> String {
 /// The text of [`DdlOp::IdentityAlways`] (docs/decisions.md 7.1 "Record ids are the framework's").
 fn identity_always(table: &Ident, column: &Ident) -> String {
     format!("ALTER TABLE {table} ALTER COLUMN {column} SET GENERATED ALWAYS SET MAXVALUE {ID_MAX}")
+}
+
+fn append_only(table: &Ident, app_role: &AppRole) -> String {
+    format!("REVOKE UPDATE, DELETE ON {table} FROM {app_role}")
+}
+
+fn detach(parent: &Ident, partition: &Ident) -> String {
+    format!("ALTER TABLE {parent} DETACH PARTITION {partition} CONCURRENTLY")
+}
+
+fn finalize_detach(parent: &Ident, partition: &Ident) -> String {
+    format!("ALTER TABLE {parent} DETACH PARTITION {partition} FINALIZE")
+}
+
+// ── Number keys (docs/decisions.md 5 "Indexes for declared paths", *Number keys*) ──
+
+/// `create`, a `CREATE FUNCTION` that stops after `AS `, run with the text the SQL expression `body` gives. The
+/// text goes in as a quoted literal, so whatever the schema is called can neither end it nor change it; `create`
+/// stands in a literal as it is (keywords, types and quoted [`Ident`]s, which hold only `[a-z0-9_]`).
+fn created_with(create: &str, body: &str) -> String {
+    format!(
+        "DO {QUOTE_TAG}BEGIN EXECUTE '{create}' || pg_catalog.quote_literal({body}); END{QUOTE_TAG}"
+    )
+}
+
+/// The trigger function, then its trigger of the same name: both `CREATE OR REPLACE`, so the op can run again.
+fn number_key(key: &super::NumberKey) -> Vec<String> {
+    let name = key.function().name();
+    let mut out = function(key.function());
+    out.push(format!(
+        "CREATE OR REPLACE TRIGGER {name} BEFORE INSERT OR UPDATE OF {} ON {} FOR EACH ROW \
+         EXECUTE FUNCTION {name}()",
+        key.column(),
+        key.table()
+    ));
+    out
 }

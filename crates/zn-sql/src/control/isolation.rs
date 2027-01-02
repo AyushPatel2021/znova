@@ -86,7 +86,9 @@ const SEQUENCE_RIGHTS: [&str; 3] = ["USAGE", "SELECT", "UPDATE"];
 /// for the application role every reviewed cross-tenant function ([`DEFINERS`], each granted to it
 /// alone), the wave guard ([`crate::wave::GUARD_ARGS`]) and the relaxed view's guard
 /// ([`super::GUARD_ARGS`], docs/decisions.md section 3 "A field made optional during a rolling
-/// deploy") and its writer, `zn_audit_append` ([`crate::ddl::WRITERS`], 7.7 "Writer definers");
+/// deploy"), the money functions ([`crate::money::signatures`]), the number key
+/// ([`crate::num_key::signature`]) and its writer, `zn_audit_append` ([`crate::ddl::WRITERS`], 7.7
+/// "Writer definers");
 /// none for the control role, which executes no writer (7.10 "Who writes the control tables"); for
 /// the operator role the control writers; for the owner the writers that list it (no own set check
 /// reads that one: the owner is not a checked holder). Built from those definitions, never kept by
@@ -115,6 +117,7 @@ pub fn functions(holder: Holder) -> Vec<String> {
                 )))
                 .chain(writers(Holder::App))
                 .chain(crate::money::signatures())
+                .chain(std::iter::once(crate::num_key::signature()))
                 .collect();
             out.sort_unstable();
             out
@@ -237,9 +240,10 @@ fn control_relation(rel: &str, controls: usize) -> String {
 /// hold rights on: row-level security enabled and forced, the tenant policy (its name bound at
 /// `$policy`), no other permissive policy that applies to a role in `m` or to `PUBLIC` (the
 /// definers' read policies name the cross-tenant role alone), and no rule or trigger of its own
-/// on it or on any of its partitions (the framework puts triggers on control tables only;
-/// foreign keys' internal triggers aside): a rule or a definer trigger runs with its owner's
-/// rights, a second permissive policy widens the tenant one. A plain table whose flags say it
+/// on it or on any of its partitions, foreign keys' internal triggers and the reviewed trigger of a
+/// number's key aside ([`crate::num_key::reviewed`], judged by its whole definition and its
+/// function's text, in the framework schema `fs` reads): a rule or a definer trigger runs with its
+/// owner's rights, a second permissive policy widens the tenant one. A plain table whose flags say it
 /// never had a rule (`relhasrules`) or a trigger (`relhastriggers`) skips that probe; a partitioned
 /// table's flags do not speak for its partitions.
 fn tenant_table(t: &str, policy: usize) -> String {
@@ -252,9 +256,10 @@ fn tenant_table(t: &str, policy: usize) -> String {
          AND (0::oid = ANY (q.polroles) OR q.polroles && ARRAY(SELECT oid FROM m))) \
          AND ({t}.relkind = 'r' AND NOT {t}.relhastriggers \
          OR NOT EXISTS (SELECT 1 FROM pg_trigger AS g WHERE g.tgrelid = ANY ({tree}) \
-         AND NOT g.tgisinternal)) \
+         AND NOT g.tgisinternal AND {reviewed} IS NOT TRUE)) \
          AND ({t}.relkind = 'r' AND NOT {t}.relhasrules \
          OR NOT EXISTS (SELECT 1 FROM pg_rewrite AS w WHERE w.ev_class = ANY ({tree}))))",
+        reviewed = crate::num_key::reviewed("g"),
         tree = format!(
             "CASE WHEN {t}.relkind = 'p' THEN ARRAY(SELECT relid FROM pg_partition_tree({t}.oid)) \
              ELSE ARRAY[{t}.oid] END"
@@ -541,8 +546,8 @@ mod tests {
 
     /// Every function op zn-sql builds: the cross-tenant listings, the held tenants' listing, the
     /// wave guard, the delete jobs' listing, the parked jobs' listing, the money functions, the
-    /// listing of the tenants behind a release, the host change log's trigger function and the
-    /// relaxed view's guard.
+    /// listing of the tenants behind a release, the number key, the host change log's trigger function
+    /// and the relaxed view's guard.
     fn zn_sql_function_ops() -> Result<Vec<DdlOp>> {
         let (app, across) = (role("zn_app")?, role("zn_across")?);
         let mut ops: Vec<DdlOp> = crate::across::framework_migrations(&app, &across)?
@@ -553,6 +558,7 @@ mod tests {
             .chain(crate::across::parked_migrations(&app, &across)?)
             .chain(crate::money::framework_migrations(&app)?)
             .chain(crate::across::behind_migrations(&app, &across)?)
+            .chain(crate::num_key::framework_migrations(&app)?)
             .flat_map(|m| m.ops)
             .collect();
         ops.extend(super::super::changes::tenant_changes(&role("zn_control")?)?);
@@ -592,6 +598,7 @@ mod tests {
                 "zn_money_d(int8)",
                 "zn_money_fit(numeric, int8, int4)",
                 "zn_money_mixed(bool, int8, int4)",
+                "zn_num_key(numeric)",
                 "zn_parked_tenants(int8, int4)",
                 "zn_pow10(int4)",
                 "zn_queue_depth(int4)",
@@ -670,7 +677,15 @@ mod tests {
             tables.contains("q.polpermissive AND q.polname <> $3::text"),
             "{tables}"
         );
-        assert!(tables.contains("NOT g.tgisinternal"), "{tables}");
+        // The reviewed trigger of a number's key is left out by its whole definition; any other, and one the
+        // condition cannot judge (null), keeps the table out of the set.
+        assert!(
+            tables.contains(&format!(
+                "NOT g.tgisinternal AND {} IS NOT TRUE",
+                crate::num_key::reviewed("g")
+            )),
+            "{tables}"
+        );
         assert!(tables.contains("FROM pg_rewrite AS w"), "{tables}");
         assert!(
             tables.contains(

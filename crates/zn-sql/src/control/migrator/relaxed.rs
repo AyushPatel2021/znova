@@ -32,8 +32,8 @@ use crate::control::Control;
 use crate::db::{execute, run};
 use crate::ddl::{
     self, AppRole, Check, ColumnType, CreateControlTable, DdlOp, DefaultExpr, Function,
-    FunctionError, FunctionSpec, Language, Literal, NamedCheck, PrimaryKey, Returns, Security,
-    SqlText, SqlType, TableColumn, Volatility,
+    FunctionBody, FunctionError, FunctionSpec, Language, Literal, NamedCheck, PrimaryKey, Returns,
+    Security, SqlText, SqlType, TableColumn, Volatility,
 };
 use crate::error::DbError;
 use crate::ident::{Ident, IdentError};
@@ -289,13 +289,14 @@ pub fn relaxed_guard(app_role: &AppRole) -> Result<DdlOp, FunctionError> {
             .map(|(name, ty)| Ok((id(name)?, *ty)))
             .collect::<Result<_, FunctionError>>()?,
         returns: Returns::Scalar(SqlType::Int4),
-        body: GUARD_BODY,
+        body: FunctionBody::Fixed(GUARD_BODY),
         language: Language::Plpgsql,
         volatility: Volatility::Volatile,
         security: Security::Invoker,
         execute: vec![app_role.clone()],
         public: false,
         parallel_safe: false,
+        strict: false,
     })
     .map(DdlOp::Function)
 }

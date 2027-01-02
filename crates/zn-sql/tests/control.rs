@@ -9,7 +9,7 @@ use std::error::Error;
 use common::id;
 use zn_sql::admin::Admin;
 use zn_sql::control::{self, Control, Migrator};
-use zn_sql::ddl::{AppRole, DdlOp, FrameworkMigration, Index};
+use zn_sql::ddl::{AppRole, DdlOp, FrameworkMigration, Index, NumberKey};
 use zn_sql::query::TenantId;
 use zn_testkit::TestDb;
 
@@ -1459,5 +1459,168 @@ async fn the_first_statement_names_the_ledger_ids_a_binary_does_not_know() -> Re
         ["later-0001-a", "later-0002-b", "test-0002-release"]
     );
     m.unlock().await?;
+    Ok(())
+}
+
+// ── The one trigger a tenant table may have (docs/decisions.md 5 "Indexes for declared paths", *Number keys*) ──
+
+const KEYED: &str = "zn_t_keyed";
+const KEY_NAME: &str = "zn_t_keyed__price__nk";
+
+/// The key of `price` of `table`.
+fn price_key(name: &str, table: &str) -> Result<DdlOp> {
+    Ok(DdlOp::NumberKey(NumberKey::new(
+        id(name),
+        id(table),
+        id("price"),
+        id("price__nk"),
+    )?))
+}
+
+/// `login` with rights on a plain and a partitioned tenant table that hold a number and its key, the plain one
+/// with columns a wrong trigger could write instead.
+fn keyed_fixture(login: &str) -> String {
+    let (policy, expr) = (zn_sql::ddl::TENANT_POLICY, zn_sql::TENANT_POLICY_EXPR);
+    let guard = |t: &str| {
+        format!(
+            "ALTER TABLE {t} ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY; \
+             CREATE POLICY \"{policy}\" ON {t} USING ({expr}) WITH CHECK ({expr}); \
+             GRANT SELECT, INSERT, UPDATE ON {t} TO \"{login}\";"
+        )
+    };
+    format!(
+        "CREATE ROLE \"{login}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; CREATE SCHEMA zn_t_else; \
+         CREATE TABLE {KEYED} (tenant_id bigint NOT NULL, price numeric, cost numeric, \
+         price__nk bytea, price_key bytea, text__nk text); {} \
+         CREATE TABLE zn_t_split (tenant_id bigint NOT NULL, price numeric, price__nk bytea) \
+         PARTITION BY LIST (tenant_id); \
+         CREATE TABLE zn_t_split_1 PARTITION OF zn_t_split FOR VALUES IN (1); {}",
+        guard(KEYED),
+        guard("zn_t_split")
+    )
+}
+
+/// Every way a trigger on [`KEYED`] can differ from the reviewed one, each as the change that makes it: its
+/// function's text, rights and settings, then the trigger's own shape, then one beside the right one.
+fn other_triggers() -> Vec<String> {
+    let text = "BEGIN NEW.\"price__nk\" := \"public\".zn_num_key(NEW.\"price\"); RETURN NEW; END";
+    let function = |name: &str, text: &str| {
+        format!(
+            "CREATE OR REPLACE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql \
+             SET search_path = pg_catalog, pg_temp AS '{text}'"
+        )
+    };
+    let trigger = |when: &str, rest: &str| {
+        format!("CREATE OR REPLACE TRIGGER {KEY_NAME} {when} ON {KEYED} {rest}")
+    };
+    let runs = format!("FOR EACH ROW EXECUTE FUNCTION {KEY_NAME}()");
+    let reviewed = "BEFORE INSERT OR UPDATE OF price";
+    let mut out: Vec<String> = [
+        "BEGIN RETURN NEW; END".to_owned(),
+        format!(" {text}"),
+        format!("{text};"),
+        text.replace("NEW.\"price\")", "NEW.\"cost\")"),
+        text.replace("price__nk", "price_key"),
+        text.replace("price__nk", "text__nk"),
+        text.replace("price__nk", "gone__nk"),
+        text.replace("public", "zn_t_else"),
+    ]
+    .iter()
+    .map(|t| function(KEY_NAME, t))
+    .collect();
+    out.extend(
+        [
+            "SECURITY DEFINER",
+            "SET search_path = public",
+            "RESET search_path",
+            "SET work_mem = '1MB'",
+        ]
+        .map(|change| format!("ALTER FUNCTION {KEY_NAME}() {change}")),
+    );
+    out.extend(
+        ["DISABLE", "ENABLE ALWAYS", "ENABLE REPLICA"]
+            .map(|change| format!("ALTER TABLE {KEYED} {change} TRIGGER {KEY_NAME}")),
+    );
+    out.extend(
+        [
+            "BEFORE INSERT OR UPDATE OF price, cost",
+            "BEFORE INSERT OR UPDATE",
+            "BEFORE INSERT",
+            "BEFORE UPDATE OF price",
+            "BEFORE INSERT OR DELETE OR UPDATE OF price",
+            "AFTER INSERT OR UPDATE OF price",
+        ]
+        .map(|when| trigger(when, &runs)),
+    );
+    out.extend([
+        trigger(reviewed, &runs.replace("ROW", "STATEMENT")),
+        trigger(reviewed, &runs.replace("ROW", "ROW WHEN (NEW.price > 0)")),
+        trigger(reviewed, &runs.replace("()", "('a')")),
+        format!(
+            "{}; {}",
+            function("zn_t_else.same", text),
+            trigger(reviewed, "FOR EACH ROW EXECUTE FUNCTION zn_t_else.same()")
+        ),
+        format!("CREATE TRIGGER zn_t_second BEFORE INSERT ON {KEYED} {runs}"),
+    ]);
+    out
+}
+
+/// The application role's own set keeps a tenant table, plain or partitioned, under the trigger that
+/// [`DdlOp::NumberKey`] makes, and loses it under any other: also one that differs in a single part, and one
+/// beside the right one. Writing the right one again brings the table back.
+#[tokio::test]
+async fn the_reviewed_trigger_passes_the_start_and_any_other_is_refused() -> Result {
+    let (t, m) = migrated().await?;
+    let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
+    for entry in zn_sql::num_key::framework_migrations(&AppRole::new(id(&app))?)? {
+        m.apply(&entry).await?;
+    }
+    let c = Control::connect(t.owner_url()).await?;
+    let admin = Admin::connect(t.owner_url()).await?;
+    // A role is cluster-wide: named after this test's database, dropped at the end.
+    let login = format!("{}_nk", t.name());
+    admin.script(&keyed_fixture(&login)).await?;
+    let who = id(&login);
+    let (key, split) = (
+        price_key(KEY_NAME, KEYED)?,
+        price_key("zn_t_split__price__nk", "zn_t_split")?,
+    );
+    let checks = async {
+        let mut wrong = Vec::new();
+        let mut expect = |seen: Option<String>, want: Option<&str>, what: &str| {
+            if seen.as_deref() != want {
+                wrong.push(format!("{what}: {seen:?}, not {want:?}"));
+            }
+        };
+        let reach = || c.role_outside_app_set(&who, false);
+        expect(reach().await?, None, "no trigger");
+        m.apply_op(&key).await?;
+        m.apply_op(&split).await?;
+        expect(reach().await?, None, "the reviewed triggers");
+        let back = format!(
+            "DROP TRIGGER IF EXISTS zn_t_second ON {KEYED}; {}",
+            key.statements().join("; ")
+        );
+        for change in other_triggers() {
+            admin.script(&change).await?;
+            expect(reach().await?, Some("table zn_t_keyed"), &change);
+            admin.script(&back).await?;
+            expect(reach().await?, None, &format!("back after {change}"));
+        }
+        // A partition has the trigger too, and can lose it alone.
+        admin
+            .script("ALTER TABLE zn_t_split_1 DISABLE TRIGGER zn_t_split__price__nk")
+            .await?;
+        expect(reach().await?, Some("table zn_t_split"), "on a partition");
+        Ok::<_, Box<dyn Error>>(wrong)
+    }
+    .await;
+    m.unlock().await?;
+    admin
+        .script(&format!("DROP OWNED BY \"{login}\"; DROP ROLE \"{login}\""))
+        .await?;
+    let wrong = checks?;
+    assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }

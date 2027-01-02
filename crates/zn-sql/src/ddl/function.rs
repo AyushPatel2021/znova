@@ -1,6 +1,7 @@
 //! A framework function ([`super::DdlOp::Function`]): its signature, body and security, checked when it
-//! is built. Only zn-sql builds one (the constructor is crate-private and the body a `&'static str`
-//! constant), so no other crate can put function text into the database (rule 7).
+//! is built. Only zn-sql builds one (the constructor is crate-private and the body a [`FunctionBody`]: a
+//! constant, or a fixed template filled with checked names), so no other crate can put function text into
+//! the database (rule 7).
 //!
 //! A `SECURITY DEFINER` function is the one way to see across tenants (docs/decisions.md 7.1
 //! "Cross-tenant functions"): it must be one of [`DEFINERS`] and return exactly the columns listed
@@ -218,14 +219,24 @@ pub enum Security {
     Writer { owner: AppRole },
 }
 
+/// What a function runs. No variant carries text from a caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FunctionBody {
+    /// A constant of zn-sql.
+    Fixed(&'static str),
+    /// The trigger function that keeps `key` in step with the number in `column`
+    /// ([`crate::num_key::trigger_body`]). Its text names the framework schema, which only the server
+    /// knows, so it is put together where the function is created.
+    NumberKey { column: Ident, key: Ident },
+}
+
 /// The parts of a function, checked by [`Function::new`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FunctionSpec {
     pub(crate) name: Ident,
     pub(crate) args: Vec<(Ident, SqlType)>,
     pub(crate) returns: Returns,
-    /// A constant of zn-sql: never text from a caller.
-    pub(crate) body: &'static str,
+    pub(crate) body: FunctionBody,
     pub(crate) language: Language,
     pub(crate) volatility: Volatility,
     pub(crate) security: Security,
@@ -242,6 +253,9 @@ pub(crate) struct FunctionSpec {
     /// 5: a read inlining a non-stored money formula would otherwise never get a parallel plan).
     /// Off for the others, so their catalog entries stay as they were created.
     pub(crate) parallel_safe: bool,
+    /// `STRICT`: null for a null argument, without running the body. Off for the others, so their
+    /// catalog entries stay as they were created.
+    pub(crate) strict: bool,
 }
 
 /// A checked function, rendered by [`super::DdlOp::Function`] as `CREATE OR REPLACE FUNCTION` with the
@@ -331,25 +345,14 @@ impl Function {
             function: function.clone(),
             why: why.to_owned(),
         };
-        let body = spec.body.trim();
-        if body.is_empty() {
-            return Err(unrenderable("the body is empty"));
-        }
-        if body.contains('\0') {
-            return Err(unrenderable("the body holds NUL"));
-        }
-        match spec.language {
-            Language::Plpgsql if body.contains(QUOTE_TAG) => {
-                return Err(unrenderable("the body holds the quote tag $zn$"));
+        let body = match &spec.body {
+            FunctionBody::Fixed(body) => check_body(&spec, body.trim()),
+            FunctionBody::NumberKey { .. } if spec.returns != Returns::Trigger => {
+                Err("a number key's body is a trigger function's")
             }
-            Language::SqlAtomic if !body.ends_with(';') => {
-                return Err(unrenderable(
-                    "a standard body must end its last statement with ;",
-                ));
-            }
-            Language::SqlInline => check_inline(&spec, body).map_err(&unrenderable)?,
-            Language::Plpgsql | Language::SqlAtomic => {}
-        }
+            FunctionBody::NumberKey { .. } => Ok(()),
+        };
+        body.map_err(&unrenderable)?;
         if spec.parallel_safe && spec.volatility == Volatility::Volatile {
             return Err(unrenderable("a VOLATILE function is never PARALLEL SAFE"));
         }
@@ -416,6 +419,24 @@ impl Function {
             Security::Definer { reads, .. } => reads,
             Security::Invoker | Security::Writer { .. } => &[],
         }
+    }
+}
+
+/// What a fixed body must be, trimmed: why it cannot be rendered, when it is not.
+fn check_body(spec: &FunctionSpec, body: &str) -> Result<(), &'static str> {
+    if body.is_empty() {
+        return Err("the body is empty");
+    }
+    if body.contains('\0') {
+        return Err("the body holds NUL");
+    }
+    match spec.language {
+        Language::Plpgsql if body.contains(QUOTE_TAG) => Err("the body holds the quote tag $zn$"),
+        Language::SqlAtomic if !body.ends_with(';') => {
+            Err("a standard body must end its last statement with ;")
+        }
+        Language::SqlInline => check_inline(spec, body),
+        Language::Plpgsql | Language::SqlAtomic => Ok(()),
     }
 }
 
@@ -513,6 +534,11 @@ fn check_inline(spec: &FunctionSpec, body: &str) -> Result<(), &'static str> {
     }
     if spec.public {
         return Err("PUBLIC may not execute an inline function");
+    }
+    if spec.strict {
+        return Err(
+            "an inline function is not STRICT, which can stop the planner from inlining it",
+        );
     }
     Ok(())
 }
@@ -736,7 +762,10 @@ fn check_writer(spec: &FunctionSpec, owner: &AppRole) -> Result<(), FunctionErro
                 .to_owned(),
         ));
     }
-    let body = spec.body.trim().to_ascii_uppercase();
+    let body = match spec.body {
+        FunctionBody::Fixed(body) => body.trim().to_ascii_uppercase(),
+        FunctionBody::NumberKey { .. } => String::new(),
+    };
     let tail = body.trim_end_matches(';').trim_end();
     let block = (body.starts_with("BEGIN") || body.starts_with("DECLARE"))
         && tail

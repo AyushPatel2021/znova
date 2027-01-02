@@ -255,7 +255,7 @@ impl Migrator {
 
     /// Whether `op` is already in place, from the catalog. Ops that are idempotent as rendered
     /// (defaults, `DROP NOT NULL`, validation, comments, `DROP INDEX ... IF EXISTS`, functions, an
-    /// id flip) always
+    /// id flip, a number's key) always
     /// run, and so does a constraint added with `replace`. A partial index is checked like an index.
     async fn step(&self, op: &DdlOp) -> Result<Step, DbError> {
         let text = |i: &Ident| Value::Text(i.as_str().to_owned());

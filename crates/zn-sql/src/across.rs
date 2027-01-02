@@ -43,9 +43,9 @@
 
 use crate::db::{Counted, Db, Row};
 use crate::ddl::{
-    AppRole, DEFINERS, DdlOp, Definer, FrameworkMigration, Function, FunctionError, FunctionSpec,
-    Index, IndexFilter, Language, Literal, PartialIndex, ReadGrant, Returns, SEARCH_PATH, Security,
-    SqlText, SqlType, TENANT_COLUMN, Volatility,
+    AppRole, DEFINERS, DdlOp, Definer, FrameworkMigration, Function, FunctionBody, FunctionError,
+    FunctionSpec, Index, IndexFilter, Language, Literal, PartialIndex, ReadGrant, Returns,
+    SEARCH_PATH, Security, SqlText, SqlType, TENANT_COLUMN, Volatility,
 };
 use crate::error::DbError;
 use crate::ident::Ident;
@@ -715,7 +715,7 @@ fn definer(
         name: id(name, name)?,
         args,
         returns: table(name, returns)?,
-        body,
+        body: FunctionBody::Fixed(body),
         language: Language::SqlAtomic,
         volatility: Volatility::Stable,
         security: Security::Definer {
@@ -725,6 +725,7 @@ fn definer(
         execute: vec![app_role.clone()],
         public: false,
         parallel_safe: false,
+        strict: false,
     })
     .map(DdlOp::Function)
 }

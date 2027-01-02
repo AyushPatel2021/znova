@@ -10753,8 +10753,8 @@ election (nothing stored).
     none. One numeric column in a row comparison keeps the whole row out of the condition. The mark cannot be added:
     it takes a superuser, which a managed Postgres does not give, and leaving out the forced row-level security is not
     an option (7.1). The fix for numeric is a stored key column that sorts as the number does and whose comparisons are
-    leakproof (`bytea`); it comes in the next changes of #982, and until then a decimal or money path keeps its numeric
-    index, which `zn check` counts as covered.
+    leakproof (`bytea`), *Number keys* below; until the reads use it (the later changes of #982) a decimal or money path
+    keeps its numeric index, which `zn check` counts as covered.
     *The gate*: `crates/zn-sql/tests/index_paths.rs` gives every `ColumnType` a table with the path's index and
     explains, as the application role, in the custom plan and in the generic one (`GENERIC_PLAN`), every condition of
     the query model on the column, rendered by zn-sql. The column must be in `Index Cond`, unless its type is in `OPEN`
@@ -10765,6 +10765,30 @@ election (nothing stored).
     which row-level security does not filter, must reach the index for every type, so a miss is the comparison's and
     never the statement's; and the catalog's marks (`pg_proc.proleakproof`) are checked for each operator and compare
     function, so a Postgres upgrade that changes one names it.
+  - *Number keys* (2026-12-31, #982; `zn_sql::num_key`). A decimal or money column gets a key column beside it,
+    `<column>__nk bytea` (`zn_engine::physical::num_key_column`, a long name hashed like a file column's), whose bytes
+    sort as the numbers do. Built so far: the function, the op that keeps a key and the start's check; no planner
+    makes a key yet.
+    - *The function* `zn_num_key(numeric) RETURNS bytea` (`sql-0031-num-key`; immutable, strict, parallel safe,
+      `EXECUTE` for the application role, since the trigger runs as the writer). Null for null, one key for equal
+      numbers (`1.5` and `1.500`), and no number is refused, so a stored one can never stop an upgrade. The first byte is
+      the kind in `numeric`'s own order: `00` -Infinity, `7f` below zero, `80` zero, `81` above zero, `fe` Infinity,
+      `ff` NaN. After `81` come the weight of the first base 10,000 digit and the digits as `numeric_send` writes them;
+      a negative number writes its weight turned round and the digits of a power of ten plus the number, which grow as
+      it does. Stored keys are compared with new ones, so the bytes never change: another form is another function.
+    - *The trigger* (`DdlOp::NumberKey`): one `BEFORE INSERT OR UPDATE OF <column>` row trigger per key column, its
+      function of the same name, both `CREATE OR REPLACE` in one transaction. It sees the value the row ends up with
+      and covers every writer, the release before included, which knows no key. Rejected: a generated column (adding one
+      rewrites the table under an exclusive lock), the key computed in each write statement (the release before would
+      leave it stale), one trigger for all keys of a table (a second path would replace a function in use).
+    - *The start accepts that trigger and no other* (7.1 "Own sets, not lists of what is refused"). The text of its
+      function holds the key column, the framework schema and the number's column, each always quoted by our own
+      expression: `quote_ident` follows the server's keywords and `quote_all_identifiers`, which a major version or a
+      role's setting changes. One Rust function (`num_key::trigger_body`) gives the text to both the op and the check.
+    - *The text is a contract between releases:* a server of the release before compares the trigger with the text it
+      renders itself, so an unknown one stops its restart in a rollout (`ZN-H434`). A new text, or another trigger on a
+      tenant table, is accepted one release before one is made with it. So the accepting change and the one that makes
+      the first key are two releases, and a test pins the text.
   - *What the database holds* is recorded in the install state (`zn_install::State::path_indexes`,
     `CatalogChange::AddPathIndex`/`DropPathIndex`), never derived from the installed manifests, so a
     database installed before these indexes existed gets them on its next run, even with an unchanged
@@ -12515,8 +12539,9 @@ election (nothing stored).
   always; they replace the held names `sql-0021-id-range` and `sql-0022-id-range-validate`).
   `sql-0023-cascade-walk` is taken by #833 step 5a, `sql-0024` is held for SQ3's period index (#454),
   `sql-0025-usage` for the usage tables (UM0, #510) and `sql-0014` and `sql-0015` stay held for #749,
-  `sql-0026-words` is held for SE1b (#906) and `sql-0027-ai-provider` for AI1b (#437), so the next free one is
-  `sql-0028`. A pull request
+  `sql-0026-words` is held for SE1b (#906), `sql-0027-ai-provider` for AI1b (#437), `sql-0028` for #439 and
+  `sql-0029` and `sql-0030` for #323, and `sql-0031-num-key` is taken by #982 (section 5 "Indexes for declared
+  paths", *Number keys*), so the next free one is `sql-0032`. A pull request
   that needs a zn-sql id before those land takes the next free one after the highest reserved here, and a
   reservation is removed in the change that builds it. Grep `sql-00` in `crates/` and this file before choosing
   one. The same goes for zn-install ids (`install-00`): `install-0009-release-sync` is taken by #849 (section 5
@@ -14239,12 +14264,14 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     owns (bullet "Own sets read from the catalog" below), and no function but a marked one. The application
     role: every table or partitioned table with row-level security enabled and forced that carries the
     tenant policy, no other permissive policy that applies to it or to `PUBLIC`, and no rule or trigger on it
-    or its partitions (foreign keys' internal triggers aside), every sequence such a table owns
+    or its partitions (foreign keys' internal triggers and the reviewed trigger of a number's key aside), every sequence such a table owns
     (`pg_depend`, identity or `OWNED BY`), never a control relation even under the policy, and the functions
     `zn_sql::control::functions(Holder::App)` or any carrying the framework mark. A second permissive policy
     `USING (true)` widened the tenant one, and a rule (`ON INSERT DO INSTEAD SELECT` from the hosts) or a
     definer `BEFORE` trigger ran as the owner, each measured in the review of #138; the framework puts
-    triggers on control tables only (`DdlOp::Trigger` appears in `control/changes.rs` alone) and no rule
+    `DdlOp::Trigger`'s triggers on control tables only (it appears in `control/changes.rs` alone), one reviewed
+    trigger on tenant tables, which runs as the writer (`DdlOp::NumberKey`, section 5 *Number keys*, #982: accepted
+    only when its whole definition and its function's text are the ones zn-sql renders), and no rule
     anywhere, and the definers' read policies name the cross-tenant role alone. The tables and sequences are
     found in the catalog by the policy, as `ZN-H522` finds tenant tables, so the module tables the install
     creates count without a list;

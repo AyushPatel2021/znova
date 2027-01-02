@@ -300,10 +300,10 @@ pub fn control_reads(control_role: &AppRole) -> Result<Vec<FrameworkMigration>, 
 /// `zn_job` and walks its parked index), then the money functions (decisions 7.20, `sql-0018-money`), then
 /// the listing of the tenants behind a release (it binds the control list's `zn_tenant` and zn-install's
 /// release and finished target tables), then the framework ids generated always (`sql-0021-ids-always`
-/// and `sql-0022-ids-always-jobs`, last: they flip tables of every list before them, decisions 7.1
-/// "Record ids are the framework's"). The
-/// one place they are built: the server's start, its schema check and the `zn` database commands all use
-/// it.
+/// and `sql-0022-ids-always-jobs`, after every list whose tables they flip, decisions 7.1 "Record ids
+/// are the framework's"), then the number key's function (`sql-0031-num-key`, decisions 5 "Indexes for
+/// declared paths"). The one place they are built: the server's start, its schema check and the `zn`
+/// database commands all use it.
 ///
 /// # Errors
 /// [`MigrateError::Build`] when a list cannot be built (a framework bug).
@@ -340,6 +340,7 @@ pub fn lists(config: &Config) -> Result<Vec<Vec<FrameworkMigration>>, MigrateErr
         zn_sql::across::behind_migrations(&config.app_role, &config.across_role)
             .map_err(|e| build(&e))?,
         zn_sql::ids::framework_migrations()?,
+        zn_sql::num_key::framework_migrations(&config.app_role).map_err(|e| build(&e))?,
     ])
 }
 
@@ -1073,6 +1074,7 @@ mod tests {
         "sql-0021-ids-always",
         "sql-0022-ids-always-jobs",
         "sql-0023-cascade-walk",
+        "sql-0031-num-key",
     ];
 
     /// A ledger keeps every id it ever recorded, so one that left the lists, or changed its name, would

@@ -84,3 +84,5 @@ pub mod money;
 pub mod bulk;
 // Appended: framework ids generated always (docs/decisions.md 7.1 "Record ids are the framework's").
 pub mod ids;
+// Appended: the keys that sort numbers, so an index serves them under row-level security (docs/decisions.md 5).
+pub mod num_key;

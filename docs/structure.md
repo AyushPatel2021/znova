@@ -479,7 +479,10 @@ znova/
                                   `sql-0021-ids-always`, then `sql-0022-ids-always-jobs` for the
                                   jobs' two tables, every framework identity `GENERATED ALWAYS`
                                   bounded by `ddl::ID_MAX`, 2^53 - 1; `DdlOp::IdentityAlways`), live
-                                  in `tests/ids.rs`
+                                  in `tests/ids.rs`, the key that sorts a number (`num_key.rs`:
+                                  `zn_num_key`, the text of a key's trigger function and the start's
+                                  condition on it; `ddl.rs` `NumberKey`; decisions 5 *Number keys*),
+                                  live in `tests/num_key.rs` and `tests/control.rs`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;
                                   `path_index.rs`: the `(tenant_id, column, id)` index of every declared
                                   filter nothing else covers, `(tenant_id, column, <default order>, id)` for

@@ -615,7 +615,8 @@ impl StoredOp {
             | DdlOp::Grant { .. }
             | DdlOp::Data(_)
             | DdlOp::NoDelete { .. }
-            | DdlOp::FillFactor { .. } => return None,
+            | DdlOp::FillFactor { .. }
+            | DdlOp::NumberKey(_) => return None,
         })
     }
 }

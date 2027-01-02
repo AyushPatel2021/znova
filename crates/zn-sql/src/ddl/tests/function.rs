@@ -17,13 +17,14 @@ fn guard_spec() -> FunctionSpec {
             (id("op"), SqlType::Int4),
         ],
         returns: Returns::Scalar(SqlType::Int4),
-        body: "BEGIN\n  RETURN 0;\nEND",
+        body: FunctionBody::Fixed("BEGIN\n  RETURN 0;\nEND"),
         language: Language::Plpgsql,
         volatility: Volatility::Volatile,
         security: Security::Invoker,
         execute: vec![role("zn_app")],
         public: false,
         parallel_safe: false,
+        strict: false,
     }
 }
 
@@ -37,7 +38,7 @@ fn depth_spec() -> FunctionSpec {
             (id("running"), SqlType::Int8),
             (id("tenants"), SqlType::Int8),
         ]),
-        body: "SELECT 1::int8, 2::int8, 3::int8;",
+        body: FunctionBody::Fixed("SELECT 1::int8, 2::int8, 3::int8;"),
         language: Language::SqlAtomic,
         volatility: Volatility::Stable,
         security: Security::Definer {
@@ -51,6 +52,7 @@ fn depth_spec() -> FunctionSpec {
         execute: vec![role("zn_app")],
         public: false,
         parallel_safe: false,
+        strict: false,
     }
 }
 
@@ -231,7 +233,7 @@ fn a_definer_outside_the_list_or_its_columns_is_refused() {
 fn a_definer_must_be_standard_sql_read_columns_and_not_run_as_its_caller() {
     let mut spec = depth_spec();
     spec.language = Language::Plpgsql;
-    spec.body = "BEGIN RETURN; END";
+    spec.body = FunctionBody::Fixed("BEGIN RETURN; END");
     let e = refused(spec);
     assert!(
         e.starts_with("ZN-S389") && e.contains("BEGIN ATOMIC"),
@@ -265,16 +267,22 @@ fn a_definer_must_be_standard_sql_read_columns_and_not_run_as_its_caller() {
 fn a_function_that_cannot_be_rendered_is_refused() {
     type Change = fn(&mut FunctionSpec);
     let cases: [(Change, &str); 8] = [
-        (|s| s.body = "  \n ", "the body is empty"),
-        (|s| s.body = "BEGIN RETURN 0;\0 END", "the body holds NUL"),
         (
-            |s| s.body = "BEGIN RETURN $zn$ x $zn$; END",
+            |s| s.body = FunctionBody::Fixed("  \n "),
+            "the body is empty",
+        ),
+        (
+            |s| s.body = FunctionBody::Fixed("BEGIN RETURN 0;\0 END"),
+            "the body holds NUL",
+        ),
+        (
+            |s| s.body = FunctionBody::Fixed("BEGIN RETURN $zn$ x $zn$; END"),
             "the body holds the quote tag $zn$",
         ),
         (
             |s| {
                 s.language = Language::SqlAtomic;
-                s.body = "SELECT 0";
+                s.body = FunctionBody::Fixed("SELECT 0");
             },
             "must end its last statement with ;",
         ),
@@ -354,13 +362,14 @@ fn trigger_spec() -> FunctionSpec {
         name: id("zn_probe_changed"),
         args: vec![],
         returns: Returns::Trigger,
-        body: "BEGIN\n  RETURN NULL;\nEND",
+        body: FunctionBody::Fixed("BEGIN\n  RETURN NULL;\nEND"),
         language: Language::Plpgsql,
         volatility: Volatility::Volatile,
         security: Security::Invoker,
         execute: vec![],
         public: false,
         parallel_safe: false,
+        strict: false,
     }
 }
 
@@ -393,7 +402,7 @@ fn a_trigger_function_of_another_shape_is_refused() {
         (
             |s| {
                 s.language = Language::SqlAtomic;
-                s.body = "SELECT 1;";
+                s.body = FunctionBody::Fixed("SELECT 1;");
             },
             "a trigger function is plpgsql",
         ),
@@ -498,7 +507,7 @@ fn append_spec() -> FunctionSpec {
         name: id("zn_audit_append"),
         args: vec![(id("body"), SqlType::Bytea)],
         returns: Returns::Scalar(SqlType::Int8),
-        body: "BEGIN\n  RETURN 1;\nEND",
+        body: FunctionBody::Fixed("BEGIN\n  RETURN 1;\nEND"),
         language: Language::Plpgsql,
         volatility: Volatility::Volatile,
         security: Security::Writer {
@@ -507,6 +516,7 @@ fn append_spec() -> FunctionSpec {
         execute: vec![role("zn_app")],
         public: false,
         parallel_safe: false,
+        strict: false,
     }
 }
 
@@ -579,7 +589,7 @@ fn a_table_writer_and_a_declare_body_are_its_entry_too() {
             (id("bodies"), SqlType::ByteaArray),
         ],
         returns: Returns::Table(vec![(id("tenant_id"), SqlType::Int8)]),
-        body: "DECLARE n int8;\nBEGIN\n  RETURN;\nEND;",
+        body: FunctionBody::Fixed("DECLARE n int8;\nBEGIN\n  RETURN;\nEND;"),
         language: Language::Plpgsql,
         volatility: Volatility::Volatile,
         security: Security::Writer {
@@ -588,6 +598,7 @@ fn a_table_writer_and_a_declare_body_are_its_entry_too() {
         execute: vec![role("zn_operator")],
         public: false,
         parallel_safe: false,
+        strict: false,
     };
     let f = Function::writer(spec).expect("the entry's shape");
     assert_eq!(
@@ -612,11 +623,11 @@ fn a_writer_unlike_its_entry_is_refused_with_s389() {
     assert!(writer_refused(table).contains("it must return bigint"));
     let mut sql = append_spec();
     sql.language = Language::SqlAtomic;
-    sql.body = "SELECT 1;";
+    sql.body = FunctionBody::Fixed("SELECT 1;");
     assert!(writer_refused(sql).contains("LANGUAGE plpgsql"));
     for body in ["RETURN 1;", "BEGIN RETURN 1; APPEND", "SELECT 1; END"] {
         let mut spec = append_spec();
-        spec.body = body;
+        spec.body = FunctionBody::Fixed(body);
         assert!(writer_refused(spec).contains("one plpgsql block"), "{body}");
     }
     let mut stable = append_spec();
@@ -631,7 +642,7 @@ fn a_writer_unlike_its_entry_is_refused_with_s389() {
     let e = Function::writer(append_spec().clone()).map(|_| ());
     assert!(e.is_ok());
     let mut empty = append_spec();
-    empty.body = "  ";
+    empty.body = FunctionBody::Fixed("  ");
     let e = Function::writer(empty).expect_err("refused");
     assert_eq!(e.code(), "ZN-S391", "{e}");
     let mut named = append_spec();
@@ -717,13 +728,14 @@ fn public_spec() -> FunctionSpec {
         name: id("zn_probe_hash"),
         args: vec![(id("p_at"), SqlType::Timestamptz)],
         returns: Returns::Scalar(SqlType::Bytea),
-        body: "SELECT pg_catalog.int8send(1);",
+        body: FunctionBody::Fixed("SELECT pg_catalog.int8send(1);"),
         language: Language::SqlAtomic,
         volatility: Volatility::Immutable,
         security: Security::Invoker,
         execute: vec![],
         public: true,
         parallel_safe: false,
+        strict: false,
     }
 }
 
@@ -760,7 +772,7 @@ fn a_public_function_is_an_immutable_standard_sql_invoker() {
         },
         FunctionSpec {
             language: Language::Plpgsql,
-            body: "BEGIN\n  RETURN NULL;\nEND",
+            body: FunctionBody::Fixed("BEGIN\n  RETURN NULL;\nEND"),
             ..public_spec()
         },
         FunctionSpec {
@@ -860,13 +872,14 @@ fn inline_spec() -> FunctionSpec {
         name: id("zn_probe_twice"),
         args: vec![(id("d"), SqlType::Int4)],
         returns: Returns::Scalar(SqlType::Numeric),
-        body: "d * 2",
+        body: FunctionBody::Fixed("d * 2"),
         language: Language::SqlInline,
         volatility: Volatility::Immutable,
         security: Security::Invoker,
         execute: vec![role("zn_app")],
         public: false,
         parallel_safe: true,
+        strict: false,
     }
 }
 
@@ -899,7 +912,7 @@ fn an_inline_function_of_another_shape_is_refused() {
     type Change = fn(&mut FunctionSpec);
     let cases: [(Change, &str); 6] = [
         (
-            |s| s.body = "d * 2;",
+            |s| s.body = FunctionBody::Fixed("d * 2;"),
             "an inline body is one expression, without ;",
         ),
         (
@@ -926,7 +939,7 @@ fn an_inline_function_of_another_shape_is_refused() {
         (
             |s| {
                 s.language = Language::Plpgsql;
-                s.body = "BEGIN\n  RETURN 0;\nEND";
+                s.body = FunctionBody::Fixed("BEGIN\n  RETURN 0;\nEND");
                 s.volatility = Volatility::Volatile;
             },
             "a VOLATILE function is never PARALLEL SAFE",
@@ -938,4 +951,32 @@ fn an_inline_function_of_another_shape_is_refused() {
         let e = refused(spec);
         assert!(e.starts_with("ZN-S391") && e.contains(why), "{why}: {e}");
     }
+}
+
+#[test]
+fn a_number_keys_body_is_a_trigger_functions_and_an_inline_function_is_not_strict() {
+    let body = || FunctionBody::NumberKey {
+        column: id("price"),
+        key: id("price__nk"),
+    };
+    let text = refused(FunctionSpec {
+        body: body(),
+        ..guard_spec()
+    });
+    assert!(
+        text.contains("a number key's body is a trigger function's"),
+        "{text}"
+    );
+    assert!(
+        Function::new(FunctionSpec {
+            body: body(),
+            ..trigger_spec()
+        })
+        .is_ok()
+    );
+    let text = refused(FunctionSpec {
+        strict: true,
+        ..inline_spec()
+    });
+    assert!(text.contains("an inline function is not STRICT"), "{text}");
 }

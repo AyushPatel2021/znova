@@ -25,12 +25,12 @@ pub use literal::{
 };
 pub use role::{AppRole, AppRoleError};
 
-pub(crate) use function::FunctionSpec;
 pub use function::{
     AUDIT_LOG_MIGRATION, CONTROL_AUDIT_MIGRATION, DEFINERS, Definer, Function, FunctionError,
     Language, OPERATOR_WRITES_MIGRATION, QUOTE_TAG, ReadGrant, Returns, SEARCH_PATH, Security,
     SqlType, TENANT_LIFECYCLE_MIGRATION, Volatility, WRITERS, Writer, WriterReturns,
 };
+pub(crate) use function::{FunctionBody, FunctionSpec};
 
 use crate::ident::Ident;
 
@@ -304,7 +304,8 @@ pub enum DdlOp {
     },
     /// `CREATE OR REPLACE TRIGGER ... AFTER ... FOR EACH ROW`: a row trigger of a framework control
     /// table running a trigger function ([`Trigger`]), such as the one that records which hosts
-    /// changed (`crate::control::changes`). Idempotent.
+    /// changed (`crate::control::changes`). Idempotent. On a tenant table it would stop the start
+    /// (`ZN-H434`): the one trigger allowed there is [`DdlOp::NumberKey`]'s.
     Trigger(Trigger),
     /// A parent table `PARTITION BY RANGE (key)` with row-level security and grants like
     /// [`CreateTable`] ([`crate::partition::Partitioned`], docs/decisions.md 7.7).
@@ -382,6 +383,9 @@ pub enum DdlOp {
         table: Ident,
         column: Ident,
     },
+    /// The function and the trigger that keep a number's key column in step with it ([`NumberKey`]), on a
+    /// tenant table. Writers wait while the trigger is created; readers go on. One transaction, idempotent.
+    NumberKey(NumberKey),
 }
 
 /// A right [`DdlOp::Grant`] gives on a table.
@@ -484,7 +488,9 @@ impl DdlOp {
             Self::AddForeignKey(fk) if !fk.replace => Lock::ShareRowExclusive,
             // Writers wait while the trigger is created; readers go on. An index built ON ONLY a
             // partitioned parent holds SHARE on it briefly (no rows to read).
-            Self::Trigger(_) | Self::IndexOnParent(_) => Lock::ShareRowExclusive,
+            Self::Trigger(_) | Self::IndexOnParent(_) | Self::NumberKey(_) => {
+                Lock::ShareRowExclusive
+            }
             // DropDetached: only the detached table, which no query reaches through the parent.
             Self::DropDetached { .. }
             | Self::IdentityAlways { .. }
@@ -695,4 +701,87 @@ pub enum Compare {
     Less,
     /// `left >= right`.
     AtLeast,
+}
+
+/// The trigger function and the `BEFORE INSERT OR UPDATE OF column` row trigger that write `zn_num_key(column)`
+/// into `key` ([`crate::num_key`], docs/decisions.md 5 "Indexes for declared paths", *Number keys*), built only
+/// with [`NumberKey::new`]. The only trigger the start accepts on a tenant table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumberKey {
+    table: Ident,
+    column: Ident,
+    key: Ident,
+    function: Function,
+}
+
+impl NumberKey {
+    /// The function and the trigger, both called `name`, that keep the `bytea` column `key` of `table` the key
+    /// of its `numeric` column `column`.
+    ///
+    /// # Errors
+    /// `ZN-S391` when `key` does not end in [`crate::num_key::KEY_SUFFIX`], which the start reads a key column
+    /// by, or is `column` itself.
+    pub fn new(
+        name: Ident,
+        table: Ident,
+        column: Ident,
+        key: Ident,
+    ) -> Result<Self, FunctionError> {
+        let refuse = |why: &str| FunctionError::Unrenderable {
+            function: name.as_str().to_owned(),
+            why: why.to_owned(),
+        };
+        if !key.as_str().ends_with(crate::num_key::KEY_SUFFIX) {
+            return Err(refuse(
+                "a number's key column is named with __nk at its end",
+            ));
+        }
+        if key == column {
+            return Err(refuse("a number's key is another column than the number"));
+        }
+        let function = Function::new(FunctionSpec {
+            name,
+            args: vec![],
+            returns: Returns::Trigger,
+            body: FunctionBody::NumberKey {
+                column: column.clone(),
+                key: key.clone(),
+            },
+            language: Language::Plpgsql,
+            volatility: Volatility::Volatile,
+            security: Security::Invoker,
+            execute: vec![],
+            public: false,
+            parallel_safe: false,
+            strict: false,
+        })?;
+        Ok(Self {
+            table,
+            column,
+            key,
+            function,
+        })
+    }
+
+    #[must_use]
+    pub fn table(&self) -> &Ident {
+        &self.table
+    }
+
+    /// The number the key is made from.
+    #[must_use]
+    pub fn column(&self) -> &Ident {
+        &self.column
+    }
+
+    #[must_use]
+    pub fn key(&self) -> &Ident {
+        &self.key
+    }
+
+    /// The trigger function; the trigger has its name.
+    #[must_use]
+    pub fn function(&self) -> &Function {
+        &self.function
+    }
 }

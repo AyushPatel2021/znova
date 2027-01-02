@@ -51,8 +51,8 @@ pub(crate) use verify::{lower_hex, unhex32};
 
 use crate::ddl::{
     AppRole, Check, Column, ColumnType, CreateTable, DataStep, DdlOp, DefaultExpr,
-    FrameworkMigration, Function, FunctionSpec, Language, NamedCheck, PrimaryKey, Returns,
-    Security, SqlType, TableColumn, TableRight, Volatility,
+    FrameworkMigration, Function, FunctionBody, FunctionSpec, Language, NamedCheck, PrimaryKey,
+    Returns, Security, SqlType, TableColumn, TableRight, Volatility,
 };
 use crate::error::DbError;
 use crate::ident::Ident;
@@ -534,13 +534,14 @@ fn hash_function() -> Result<Function, AuditError> {
             arg("p_prev", SqlType::Bytea)?,
         ],
         returns: Returns::Scalar(SqlType::Bytea),
-        body: HASH_BODY,
+        body: FunctionBody::Fixed(HASH_BODY),
         language: Language::SqlAtomic,
         volatility: Volatility::Immutable,
         security: Security::Invoker,
         execute: vec![],
         public: true,
         parallel_safe: false,
+        strict: false,
     })?)
 }
 
@@ -555,7 +556,7 @@ fn append_function(
         name: ident(APPEND_FUNCTION)?,
         args: vec![(ident("body")?, SqlType::Bytea)],
         returns: Returns::Scalar(SqlType::Int8),
-        body,
+        body: FunctionBody::Fixed(body),
         language: Language::Plpgsql,
         volatility: Volatility::Volatile,
         security: Security::Writer {
@@ -564,6 +565,7 @@ fn append_function(
         execute: vec![app_role.clone()],
         public: false,
         parallel_safe: false,
+        strict: false,
     })?)
 }
 

@@ -10,8 +10,8 @@
 //! `PUBLIC` and granted to the application role only.
 
 use crate::ddl::{
-    AppRole, DdlOp, FrameworkMigration, Function, FunctionError, FunctionSpec, Language, Returns,
-    Security, SqlType, Volatility,
+    AppRole, DdlOp, FrameworkMigration, Function, FunctionBody, FunctionError, FunctionSpec,
+    Language, Returns, Security, SqlType, Volatility,
 };
 use crate::ident::Ident;
 
@@ -58,13 +58,14 @@ pub fn function(app_role: &AppRole) -> Result<DdlOp, FunctionError> {
             .map(|(name, ty)| Ok((id(name)?, *ty)))
             .collect::<Result<_, FunctionError>>()?,
         returns: Returns::Scalar(SqlType::Int4),
-        body: GUARD_BODY,
+        body: FunctionBody::Fixed(GUARD_BODY),
         language: Language::Plpgsql,
         volatility: Volatility::Volatile,
         security: Security::Invoker,
         execute: vec![app_role.clone()],
         public: false,
         parallel_safe: false,
+        strict: false,
     })
     .map(DdlOp::Function)
 }

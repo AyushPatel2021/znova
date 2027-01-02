@@ -20,9 +20,9 @@
 
 use super::{Control, HOST_TABLE, TENANT_TABLE};
 use crate::ddl::{
-    self, AppRole, ColumnType, CreateControlTable, DdlOp, DefaultExpr, Function, FunctionError,
-    FunctionSpec, Index, Language, PrimaryKey, Returns, Security, TableColumn, Trigger,
-    TriggerEvent, Volatility,
+    self, AppRole, ColumnType, CreateControlTable, DdlOp, DefaultExpr, Function, FunctionBody,
+    FunctionError, FunctionSpec, Index, Language, PrimaryKey, Returns, Security, TableColumn,
+    Trigger, TriggerEvent, Volatility,
 };
 use crate::error::DbError;
 use crate::ident::Ident;
@@ -220,13 +220,14 @@ pub fn changed_function() -> Result<Function, FunctionError> {
         name: id(CHANGED_FUNCTION)?,
         args: vec![],
         returns: Returns::Trigger,
-        body: CHANGED_BODY,
+        body: FunctionBody::Fixed(CHANGED_BODY),
         language: Language::Plpgsql,
         volatility: Volatility::Volatile,
         security: Security::Invoker,
         execute: vec![],
         public: false,
         parallel_safe: false,
+        strict: false,
     })
 }
 
