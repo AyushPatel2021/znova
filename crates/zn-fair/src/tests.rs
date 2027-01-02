@@ -337,3 +337,9 @@ fn stats_count_waiters_and_keys_and_debug_hides_keys() {
     let s = f.stats();
     assert_eq!((s.in_use, s.keys), (1, 1));
 }
+
+/// A trial of tools/branch_check.py (#1090), never merged: this test must be reported.
+#[test]
+fn a_trial_that_fails() {
+    assert_eq!(1 + 1, 3, "a trial of the branch check");
+}
