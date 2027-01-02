@@ -9040,8 +9040,8 @@ by part 10. Nothing here is built.
   `zn check` and the registry load refuse every one in a module on the module path (`ZN-E625`,
   `check/unbuilt.rs`), so no module is served with a rule of its own left out. A server beside a newer release is
   not stopped by that: it builds its registry from its own modules and only reads the recorded ones. A command that
-  builds a registry from the recorded modules must be the newer release's `zn` once a module uses such a key: `zn
-  tenant token`, and `zn migrate --downgrade` when its plan adds a foreign key into an installed table or changes
+  builds a registry from the recorded modules must be the newer release's `zn` once a module uses such a key:
+  `zn tenant token`, and `zn migrate --downgrade` when its plan adds a foreign key into an installed table or changes
   one's delete rule (`edge_steps` of `zn-install`'s `cascade.rs`). Before the reader they could not read them at all.
   The schemas list the keys as "not built yet", with any value, and `contract.rs` holds the schema's keys equal to the
   Rust types'; the SDK has no type for them and writes none. The pull request that builds a key gives it its type,
