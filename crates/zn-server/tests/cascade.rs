@@ -2103,7 +2103,7 @@ async fn party_sums() -> Result<Server> {
 fn a_computed_reference_that_moves_leaves_the_old_parent_right() -> Result {
     zn_sql::block_on(async {
         let s = party_sums().await?;
-        let moved =
+        let recomputed =
             async |terms: &str, parties: &str, groups: &str| -> Result<zn_testkit::Counts> {
                 let set = json!([op_update(1, &json!({ "terms": terms }))]);
                 let (answer, sent) = measure(run(&s, &set)).await;
@@ -2119,10 +2119,10 @@ fn a_computed_reference_that_moves_leaves_the_old_parent_right() -> Result {
                 Ok(sent)
             };
         // No party: the runtime and the caches warm.
-        moved("none", "{0,0,0,0}", "{0,0,0,0}").await?;
-        let named = moved("1", "{15,0,0,0}", "{0,0,15,0}").await?;
-        let left = moved("2", "{0,15,0,0}", "{0,0,0,15}").await?;
-        moved("none", "{0,0,0,0}", "{0,0,0,0}").await?;
+        recomputed("none", "{0,0,0,0}", "{0,0,0,0}").await?;
+        let named = recomputed("1", "{15,0,0,0}", "{0,0,15,0}").await?;
+        let left = recomputed("2", "{0,15,0,0}", "{0,0,0,15}").await?;
+        recomputed("none", "{0,0,0,0}", "{0,0,0,0}").await?;
         // Rule 17: the recompute just read which contact the lines leave, so `party_total` costs no
         // statement more and `group_total` one, the step from that contact to the one it is a person
         // of. The contacts left run in the pages of the contacts reached.

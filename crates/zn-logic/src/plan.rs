@@ -957,11 +957,10 @@ impl Plan {
     pub fn read_through<'f>(
         &self,
         model: ModelRef,
-        fields: impl Iterator<Item = &'f str> + Clone,
+        mut fields: impl Iterator<Item = &'f str>,
     ) -> bool {
-        self.watches(model)
-            .iter()
-            .any(|w| w.named && fields.clone().any(|f| w.triggers.contains(f)))
+        let named: Vec<&Watch> = self.watches(model).iter().filter(|w| w.named).collect();
+        fields.any(|f| named.iter().any(|w| w.triggers.contains(f)))
     }
 
     /// Whether any field of `model` is read through a reference ([`Plan::read_through`]): what a write
