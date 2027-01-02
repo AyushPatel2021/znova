@@ -123,7 +123,11 @@ pub(crate) fn trigger_body(key: &str, column: &str) -> String {
 pub(crate) fn reviewed(g: &str) -> String {
     let body = trigger_body("nk.attname::text", "nv.attname::text");
     let suffix = KEY_SUFFIX.len();
-    format!(
+    let mutant = std::env::var("MUTANT").unwrap_or_default();
+    if mutant == "oldcheck" {
+        return "FALSE".to_owned();
+    }
+    let out = format!(
         "({g}.tgtype = 23 AND {g}.tgenabled = 'O' AND {g}.tgnargs = 0 AND {g}.tgqual IS NULL \
          AND array_length({g}.tgattr, 1) = 1 \
          AND EXISTS (SELECT 1 FROM pg_proc AS nf JOIN pg_language AS nl ON nl.oid = nf.prolang \
@@ -133,7 +137,12 @@ pub(crate) fn reviewed(g: &str) -> String {
          WHERE nf.oid = {g}.tgfoid AND nf.pronamespace IN (SELECT oid FROM fs) \
          AND NOT nf.prosecdef AND nl.lanname = 'plpgsql' \
          AND nf.proconfig = ARRAY['search_path={SEARCH_PATH}'] AND nf.prosrc = {body}))"
-    )
+    );
+    if mutant == "language" {
+        assert!(out.contains("AND nl.lanname = 'plpgsql' "));
+        return out.replace("AND nl.lanname = 'plpgsql' ", "");
+    }
+    out
 }
 
 #[cfg(test)]
