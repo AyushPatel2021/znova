@@ -12,7 +12,11 @@
 //! - `deferred` (only when there is one): `{"<field>": {"<record id>": <bytes>}}`, the values left
 //!   out of the records listed for their size (`docs/decisions.md` section 3 "Bytes and memory in
 //!   flight"); such a value reads `null` in its record, so it is never mistaken for the value, and a
-//!   client that writes the record back leaves it out.
+//!   client that writes the record back leaves it out;
+//! - `masked` (only when there is one): `{"<field>": [<record id>, ...]}`, the records listed whose
+//!   field the caller may not read (`docs/decisions.md` section 7 "Masked columns"), a child row's
+//!   field as `<list>.<field>`; such a value reads `null`, and the list never says whether the record
+//!   has one.
 //!
 //! The answer is written straight into the response bytes in one pass over the rows
 //! (`records/json.rs`), with the keys of each object in byte order as before. A page the answer
@@ -25,16 +29,18 @@
 //! `n1`, ...), names the compiler never gives an `Exists` table, so a scope rebased onto one cannot
 //! capture another table's columns.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use zn_engine::compile::{Access, Compiler, ROOT_ALIAS, Scope};
 use zn_engine::manifest::FieldKind;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
-use zn_sql::db::{Deferred, FileMeta, GroupedRows, Joined, NestedRows, ReadRows};
+use zn_sql::db::{
+    Deferred, FileMeta, GroupedRows, Joined, NestedRow, NestedRows, ReadRow, ReadRows,
+};
 use zn_sql::query::{
-    Col, Cond, Dir, FileJoin, GroupRecords, KeyPath, Names, Nested, NestedNames, OrderBy, Read,
-    RefJoin, Select, TableRef, Value,
+    Col, Cond, Dir, FileJoin, GroupRecords, KeyPath, Mask, Names, Nested, NestedNames, OrderBy,
+    Read, RefJoin, Select, TableRef, Value,
 };
 use zn_sql::{Ident, keyset};
 
@@ -73,6 +79,10 @@ pub struct Plan<'a> {
     layout: Layout<'a>,
     /// Per related field, the keys of its child rows when they are read as rows.
     children: Vec<Option<Layout<'a>>>,
+    /// The field each root column is read for; the sort keys after them have none.
+    fields: Vec<&'a str>,
+    /// The same per related field, for its child rows.
+    child_fields: Vec<Vec<&'a str>>,
 }
 
 /// Builds the joins and nested reads, with one compiler and unique aliases.
@@ -222,6 +232,7 @@ impl<'a> Builder<'a, '_> {
                         nulls_first: false,
                     }],
                     cap: self.cap,
+                    masks: Vec::new(),
                 },
                 Shape::Links(t),
                 keys,
@@ -284,6 +295,7 @@ impl<'a> Builder<'a, '_> {
                 files,
                 order,
                 cap: self.cap,
+                masks: Vec::new(),
             },
             shape,
             keys,
@@ -356,9 +368,16 @@ pub fn plan<'a>(
         .iter()
         .map(|r| r.rows.as_ref().map(layout))
         .collect();
+    let child_fields = sel
+        .related
+        .iter()
+        .map(|r| r.rows.as_ref().map_or_else(Vec::new, |s| s.names.clone()))
+        .collect();
     Ok(Plan {
         layout: layout(sel),
         children,
+        fields: sel.names.clone(),
+        child_fields,
         read: Read {
             root,
             refs: joins,
@@ -368,6 +387,7 @@ pub fn plan<'a>(
             names: names(sel),
             keyset: None,
             arms: Vec::new(),
+            masks: Vec::new(),
         },
         refs,
         nested: shapes,
@@ -547,7 +567,7 @@ impl<'a> Plan<'a> {
     }
 
     /// The answer of a search or read as JSON bytes, in one pass over the rows:
-    /// `{"capped"?, "count"?, "deferred"?, "more", "next"?, <key>, "refs"}`, `<key>` being
+    /// `{"capped"?, "count"?, "deferred"?, "masked"?, "more", "next"?, <key>, "refs"}`, `<key>` being
     /// `records` (a list, with `next`) when `many`, else `record` (the first record or `null`).
     /// `page`: the rows the page may hold when a next page may follow (a search, a read cut below
     /// its ids); a page that comes back full, or that the answer budget ended early, then carries
@@ -597,6 +617,7 @@ impl<'a> Plan<'a> {
             out.int(c.n);
         }
         write_deferred(&mut out, &mut first, &deferred);
+        write_masked(&mut out, &mut first, &self.masked_rows(rows));
         out.key(&mut first, "more");
         out.raw("{");
         let mut fields = First::new();
@@ -708,7 +729,7 @@ impl<'a> Plan<'a> {
     }
 
     /// A page of the first related list of the first record as JSON bytes:
-    /// `{"deferred"?, "next", "records", "refs"}`, the list as the record would hold it, and the
+    /// `{"deferred"?, "masked"?, "next", "records", "refs"}`, the list as the record would hold it, and the
     /// cursor of the next page when the list goes on. `None` when the record is not there
     /// (missing or unreadable, which look the same).
     ///
@@ -738,6 +759,9 @@ impl<'a> Plan<'a> {
         let mut refs = Refs::new();
         out.raw("{");
         write_deferred(&mut out, &mut first, &deferred);
+        let mut masked = Masked::new();
+        self.masked_children(&mut masked, 0, "", &n.rows);
+        write_masked(&mut out, &mut first, &masked);
         out.key(&mut first, "next");
         match &next {
             Some(cursor) => out.string(cursor),
@@ -935,7 +959,8 @@ impl<'a> Plan<'a> {
     /// root alias to `alias`: `keys` the group terms' columns at the root alias with whether each
     /// may hold nulls, `filter` the rows the groups count (the caller's scope and filter, without
     /// the group page's keyset) at the root alias, `cap` records a group, read along `path` (one
-    /// index range per group, or one partitioned scan when no index leads with the keys).
+    /// index range per group, or one partitioned scan when no index leads with the keys). The plan's
+    /// masks move along, in their order.
     ///
     /// # Errors
     /// Internal, for a plan with related lists (a grouped read refuses them first).
@@ -988,6 +1013,15 @@ impl<'a> Plan<'a> {
             cap,
             names: self.read.names.root.clone(),
             path,
+            masks: self
+                .read
+                .masks
+                .iter()
+                .map(|m| Mask {
+                    columns: m.columns.clone(),
+                    shown: m.shown.rebase(&root, alias),
+                })
+                .collect(),
         })
     }
 
@@ -1020,7 +1054,10 @@ impl<'a> Plan<'a> {
         };
         let mut out = Out::for_size(found.bytes);
         let mut refs = Refs::new();
-        out.raw("{\"groups\":[");
+        let mut first = First::new();
+        out.raw("{");
+        out.key(&mut first, "groups");
+        out.raw("[");
         let mut groups = First::new();
         for g in &found.groups {
             out.next(&mut groups);
@@ -1066,15 +1103,131 @@ impl<'a> Plan<'a> {
                 }
             }
         }
-        out.raw("],\"next\":");
+        out.raw("]");
+        let mut masked = Masked::new();
+        let fields = self.masked_fields();
+        for row in found.groups.iter().flat_map(|g| &g.records.rows) {
+            note_masked(&mut masked, "", &fields, &row.columns, &row.hidden);
+        }
+        write_masked(&mut out, &mut first, &masked);
+        out.key(&mut first, "next");
         match &next {
             Some(cursor) => out.string(cursor),
             None => out.raw("null"),
         }
-        out.raw(",\"refs\":");
+        out.key(&mut first, "refs");
         Self::refs(&mut out, &refs);
         out.raw("}");
         drop(refs);
         Ok(out.body(found.bytes, found.memory))
     }
 }
+
+// ── Masked columns (docs/decisions.md section 7 "Masked columns", #1080) ──
+
+/// The `masked` side table: per field, the records whose value the caller may not read.
+type Masked = BTreeMap<String, BTreeSet<i64>>;
+
+impl<'a> Plan<'a> {
+    /// Per mask of the root, the fields it stands for.
+    fn masked_fields(&self) -> Vec<Vec<&'a str>> {
+        let root = &self.read.root;
+        fields_of(
+            &self.read.masks,
+            &root.from.alias,
+            &root.columns,
+            &self.fields,
+        )
+    }
+
+    /// The values the page `rows` leaves out, the child rows' under their list.
+    fn masked_rows(&self, rows: &[ReadRow]) -> Masked {
+        let mut table = Masked::new();
+        let fields = self.masked_fields();
+        for row in rows {
+            note_masked(&mut table, "", &fields, &row.columns, &row.hidden);
+        }
+        for (k, (field, _, _)) in self.nested.iter().enumerate() {
+            let under = format!("{}.", field.name);
+            let lists = rows.iter().filter_map(|r| r.nested.get(k));
+            for list in lists {
+                self.masked_children(&mut table, k, &under, &list.rows);
+            }
+        }
+        table
+    }
+
+    /// The values the rows of related list `k` leave out, each field's name after `under`.
+    fn masked_children(&self, table: &mut Masked, k: usize, under: &str, rows: &[NestedRow]) {
+        let (Some(n), Some(names)) = (self.read.nested.get(k), self.child_fields.get(k)) else {
+            return;
+        };
+        let fields = fields_of(&n.masks, &n.from.alias, &n.columns, names);
+        for row in rows {
+            note_masked(table, under, &fields, &row.columns, &row.hidden);
+        }
+    }
+}
+
+/// Per mask, the `fields` (one per column of `columns`, which may hold more) it stands for.
+fn fields_of<'a>(
+    masks: &[Mask],
+    alias: &Ident,
+    columns: &[Col],
+    fields: &[&'a str],
+) -> Vec<Vec<&'a str>> {
+    masks
+        .iter()
+        .map(|m| {
+            columns
+                .iter()
+                .zip(fields)
+                .filter(|(c, _)| m.names(alias, c))
+                .map(|(_, name)| *name)
+                .collect()
+        })
+        .collect()
+}
+
+/// Notes the record of `columns` (its id first) under every field the masks `hidden` stand for.
+fn note_masked(
+    table: &mut Masked,
+    under: &str,
+    fields: &[Vec<&str>],
+    columns: &[Option<Value>],
+    hidden: &[usize],
+) {
+    let Some(Some(Value::Int(id))) = columns.first() else {
+        return;
+    };
+    for name in hidden.iter().filter_map(|i| fields.get(*i)).flatten() {
+        table
+            .entry(format!("{under}{name}"))
+            .or_default()
+            .insert(*id);
+    }
+}
+
+/// Writes `"masked": {...}` when a value was left out.
+fn write_masked(out: &mut Out, first: &mut First, table: &Masked) {
+    if table.is_empty() {
+        return;
+    }
+    out.key(first, "masked");
+    out.raw("{");
+    let mut fields = First::new();
+    for (field, ids) in table {
+        out.key(&mut fields, field);
+        out.raw("[");
+        let mut each = First::new();
+        for id in ids {
+            out.next(&mut each);
+            out.int(*id);
+        }
+        out.raw("]");
+    }
+    out.raw("}");
+}
+
+#[cfg(test)]
+mod tests;

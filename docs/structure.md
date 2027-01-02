@@ -292,6 +292,10 @@ znova/
                                   the answer typed in `db/read.rs`; each group with its first
                                   records, `query::GroupedRead` rendered in `render/grouped.rs` and
                                   decoded in `db/read/grouped.rs` (`Db::grouped`, `tests/grouped.rs`);
+                                  columns shown on some rows only, `query::Mask` rendered in
+                                  `render/masks.rs` (unit tests in `render/tests/masked.rs`, live
+                                  in `tests/masks.rs`), named in the answers by zn-server's
+                                  `records/graph.rs` (`records/graph/tests.rs`);
                                   of each table's listed ids those its filter passes,
                                   `query::Listed` rendered in `render/listed.rs` and sent by
                                   `Db::listed` (unit tests in `render/tests/listed.rs`, live

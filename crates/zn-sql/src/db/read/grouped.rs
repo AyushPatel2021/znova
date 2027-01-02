@@ -14,8 +14,8 @@ use tokio_postgres::Row as PgRow;
 
 use super::size::GroupWidths;
 use super::{
-    Joined, Kept, Memory, NestedRow, NestedRows, Take, bad, bytes, cell, filed, join_width, joined,
-    joins_width, raw, shape, size, uniform,
+    Joined, Kept, Memory, NestedRow, NestedRows, Take, bad, bytes, cell, filed, hidden, join_width,
+    joined, joins_width, raw, shape, size, uniform,
 };
 use crate::db::Row;
 use crate::decode::{self, Records};
@@ -279,7 +279,7 @@ impl Take for Grouped<'_> {
 
 /// One record of a group from its decoded values.
 fn record(r: &GroupRecords, values: Vec<Option<Value>>) -> Result<NestedRow, DbError> {
-    if values.len() != r.columns.len() + joins_width(&r.refs, &r.files) {
+    if values.len() != r.columns.len() + joins_width(&r.refs, &r.files) + r.masks.len() {
         return Err(shape("a group's record has another width"));
     }
     let mut values = values.into_iter();
@@ -291,6 +291,7 @@ fn record(r: &GroupRecords, values: Vec<Option<Value>>) -> Result<NestedRow, DbE
         refs,
         files,
         deferred: Vec::new(),
+        hidden: hidden(values),
     })
 }
 

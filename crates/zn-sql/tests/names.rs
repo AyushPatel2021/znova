@@ -122,6 +122,7 @@ async fn reserved_words_are_valid_column_names() -> Result {
             measures: vec![(Agg::Max, Some(order()))],
             filter: Cond::True,
             limit: None,
+            masks: Vec::new(),
         })
         .await?;
     assert_eq!(

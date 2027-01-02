@@ -76,6 +76,9 @@ pub struct ReadRow {
     pub nested: Vec<NestedRows>,
     /// Columns left out because they alone were over the answer budget, in column order.
     pub deferred: Vec<Deferred>,
+    /// The masks that hide their columns on this row, by index into [`Read::masks`]: those values
+    /// are `None` here, and nothing tells whether the record has one.
+    pub hidden: Vec<usize>,
 }
 
 /// A value left out of an answer for its size: its column (index into the columns it would be in)
@@ -128,6 +131,9 @@ pub struct NestedRow {
     pub files: Vec<Option<FileMeta>>,
     /// Columns left out for their size (only in a page of one list, [`Fit::List`]).
     pub deferred: Vec<Deferred>,
+    /// The masks that hide their columns on this row ([`ReadRow::hidden`]), by index into
+    /// `Nested::masks` (or `GroupRecords::masks`).
+    pub hidden: Vec<usize>,
 }
 
 /// The answer memory an answer holds, shared by its clones; equal to any other, since it is not part
@@ -241,7 +247,7 @@ fn nested_row(
     values: Vec<Option<Value>>,
     deferred: Vec<Deferred>,
 ) -> Result<NestedRow, DbError> {
-    if values.len() != n.columns.len() + joins_width(&n.refs, &n.files) {
+    if values.len() != n.columns.len() + joins_width(&n.refs, &n.files) + n.masks.len() {
         return Err(shape("a nested row has another width"));
     }
     let mut values = values.into_iter();
@@ -253,6 +259,7 @@ fn nested_row(
         refs,
         files,
         deferred,
+        hidden: hidden(values),
     })
 }
 
@@ -626,7 +633,11 @@ impl<'q> Decoder<'q> {
         Self {
             q,
             lead,
-            width: lead + q.root.columns.len() + joins_width(&q.refs, &q.files) + q.nested.len(),
+            width: lead
+                + q.root.columns.len()
+                + joins_width(&q.refs, &q.files)
+                + q.nested.len()
+                + q.masks.len(),
             budget,
             fit,
             keys,
@@ -687,6 +698,7 @@ impl<'q> Decoder<'q> {
             files,
             nested,
             deferred: Vec::new(),
+            hidden: self.hidden(r)?,
         })
     }
 
@@ -780,6 +792,7 @@ impl<'q> Decoder<'q> {
                 files,
                 nested,
                 deferred,
+                hidden: self.hidden(r)?,
             },
             total,
             next,
@@ -843,7 +856,9 @@ impl<'q> Decoder<'q> {
         for i in lead + roots..lead + roots + joins {
             joined.push((r.columns()[i].type_().clone(), raw(r, i)?.0));
         }
-        fixed = fixed.saturating_add(Widths::joins_raw(&q.refs, &q.files, &joined));
+        fixed = fixed
+            .saturating_add(Widths::joins_raw(&q.refs, &q.files, &joined))
+            .saturating_add(self.widths.hidden(&self.hidden(r)?));
         let mut lists = Vec::with_capacity(q.nested.len());
         for (k, n) in q.nested.iter().enumerate() {
             fixed = fixed.saturating_add(self.widths.list_key(k));
@@ -959,7 +974,7 @@ impl Take for Decoder<'_> {
         if r.len() != self.width {
             return Err(shape(&format!("{} columns for {}", r.len(), self.width)));
         }
-        let lists = self.width - self.q.nested.len();
+        let lists = self.width - self.q.masks.len() - self.q.nested.len();
         let mut n = 0u64;
         for (i, column) in r.columns().iter().enumerate().take(lists) {
             n = n.saturating_add(size::spread(column.type_(), raw(r, i)?.0));
@@ -1044,6 +1059,14 @@ impl Take for Decoder<'_> {
 }
 
 impl Decoder<'_> {
+    /// The masks that hide their columns on the row `r`, read from its last values.
+    fn hidden(&self, r: &PgRow) -> Result<Vec<usize>, DbError> {
+        let flags = (self.width - self.q.masks.len()..self.width)
+            .map(|i| cell(r, i))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(hidden(flags.into_iter()))
+    }
+
     /// What the page holds against the budget: its JSON or its wire bytes, whichever is larger.
     fn spent(&self) -> u64 {
         self.out.bytes.max(self.wire)
@@ -1132,6 +1155,17 @@ fn filed(
         });
     }
     Ok(out)
+}
+
+// ── Masked columns (docs/decisions.md section 7 "Masked columns") ──
+
+/// The masks that hide a row, from one value per mask: anything but `true` hides it.
+fn hidden(flags: impl Iterator<Item = Option<Value>>) -> Vec<usize> {
+    flags
+        .enumerate()
+        .filter(|(_, shown)| *shown != Some(Value::Bool(true)))
+        .map(|(i, _)| i)
+        .collect()
 }
 
 // ── Flat rows of a framework listing (the audit log's pages, docs/decisions.md 7.7 "Reading") ──
@@ -1356,6 +1390,7 @@ mod tests {
             }],
             files: Vec::new(),
             deferred: Vec::new(),
+            hidden: Vec::new(),
         };
         let row = ReadRow {
             columns: vec![Some(Value::Int(1)), ctl()],
@@ -1375,6 +1410,7 @@ mod tests {
                 more: false,
             }],
             deferred: Vec::new(),
+            hidden: Vec::new(),
         };
         // Each related row: two columns and one ref (its id and display).
         assert_eq!(nested_cells(&row), 2 * (2 + 2));
@@ -1470,6 +1506,7 @@ mod tests {
             files: vec![photo()],
             order: Vec::new(),
             cap: 10,
+            masks: Vec::new(),
         };
         let mut values = vec![Some(Value::Int(1)), Some(Value::Int(4))];
         values.extend(meta());
@@ -1494,6 +1531,7 @@ mod tests {
                 more: false,
             }],
             deferred: Vec::new(),
+            hidden: Vec::new(),
         };
         // One column, one ref (two values) and one file (five).
         assert_eq!(nested_cells(&page), 1 + 2 + 5);

@@ -62,7 +62,10 @@
 //! ALL` into its semi join) and the scan answers it. Each group's read is bounded by its count, the
 //! whole page's by the filter (`records_walk`).
 
+use std::borrow::Cow;
+
 use super::cond::and_filter;
+use super::masks::Masked;
 use super::read::{direction, file_columns, file_join, out, ref_columns, ref_join};
 use super::writer::{TENANT, Writer};
 use super::{TENANT_SETTING, agg_name, check_limit, order};
@@ -157,7 +160,7 @@ fn grouped_in(
         refs.push(key_join(&mut w, q, r, scoped)?);
     }
     let joins = w.sql.split_off(mark);
-    let (walks, records) = group_records(&mut w, q, scoped, seek, mark)?;
+    let (walks, records) = group_records(&mut w, q, &nullable(&q.records), scoped, seek, mark)?;
     if scan {
         for i in 0..g.group_by.len() + g.measures.len() {
             w.push(if i == 0 { "SELECT " } else { ", " });
@@ -259,13 +262,14 @@ fn group_page(
 ) -> Result<(), RenderError> {
     let page = &q.groups;
     w.enter(&page.from.alias)?;
+    let shown = Masked::new(w, &page.masks, &page.from.alias)?;
     w.push(if wrap { "(SELECT " } else { "SELECT " });
     let mut at = 0;
     for column in &page.group_by {
         if at > 0 {
             w.push(", ");
         }
-        w.col(column)?;
+        shown.col(w, column)?;
         out(w, &mut at);
     }
     for (agg, column) in &page.measures {
@@ -274,7 +278,7 @@ fn group_page(
         }
         w.push(agg_name(*agg));
         match (agg, column) {
-            (_, Some(c)) => w.col(c)?,
+            (_, Some(c)) => shown.col(w, c)?,
             (Agg::Count, None) => w.push("*"),
             (other, None) => return Err(RenderError::MeasureWithoutColumn(*other)),
         }
@@ -291,15 +295,16 @@ fn group_page(
         })?;
         w.push(") AS \"s\"");
     }
-    super::from_where(w, &page.from.table, &page.from.alias, scoped);
+    let (table, alias) = (&page.from.table, &page.from.alias);
+    super::from_beside(w, table, alias, shown.lateral(), scoped);
     and_filter(w, &page.filter)?;
     for (n, column) in page.group_by.iter().enumerate() {
         w.push(if n == 0 { " GROUP BY " } else { ", " });
-        w.col(column)?;
+        shown.col(w, column)?;
     }
     for (n, column) in page.group_by.iter().enumerate() {
         w.push(if n == 0 { " ORDER BY " } else { ", " });
-        w.col(column)?;
+        shown.col(w, column)?;
         w.push(" ASC NULLS LAST");
     }
     if let Some(limit) = page.limit {
@@ -503,20 +508,28 @@ struct BranchText {
     /// Its first part, the tenant (and the gate when scoped); the rest of `filter` is ` AND <scope
     /// and filter>`, or nothing.
     head: usize,
-    /// Each key column, as `"<alias>"."<column>"`.
+    /// Each key as the row shows it: `"<alias>"."<column>"`, inside its masks' `CASE`.
     inner: Vec<String>,
+    /// Each key's own column, and ` AND <shown>` per mask that names it: the key equals a value
+    /// exactly when the column does and the row shows it, which an index on the column serves.
+    set: Vec<(String, String)>,
     /// ` ORDER BY <keys>, <order>`.
     ordered: String,
     /// The bound `cap + 1`.
     limit: String,
-    /// The `ref` and file joins.
+    /// What stands beside the table where the keys are matched: the masks' lateral (empty when none
+    /// reads other rows) when one hides a key, else nothing.
+    beside: String,
+    /// The masks' lateral, then the `ref` and file joins.
     joins: String,
     /// The select list: columns, joins' columns, then the records' order keys as `"o<k>"`.
     select: String,
 }
 
 /// The order every branch reads its rows in: the key columns first, then the records' order (see
-/// the module notes); the keys descending nulls first when the records' order is a twin.
+/// the module notes); the keys descending nulls first when the records' order is a twin. A masked key
+/// is left out: in the null group its order would be that of the hidden values, and choose which
+/// records the cut keeps.
 fn key_order(r: &GroupRecords) -> Vec<OrderBy> {
     let (dir, nulls_first) = if twin(&r.order) {
         (Dir::Desc, true)
@@ -526,6 +539,7 @@ fn key_order(r: &GroupRecords) -> Vec<OrderBy> {
     let mut by: Vec<OrderBy> = r
         .keys
         .iter()
+        .filter(|(c, _)| !r.masks.iter().any(|m| m.names(&r.from.alias, c)))
         .map(|(c, _)| OrderBy {
             col: c.clone(),
             dir,
@@ -552,20 +566,31 @@ fn branch_text(
     let head = w.sql.len() - mark;
     and_filter(w, &r.filter)?;
     let filter = w.sql.split_off(mark);
+    let shown = Masked::new(w, &r.masks, &r.from.alias)?;
     let mut inner = Vec::with_capacity(r.keys.len());
+    let mut set = Vec::with_capacity(r.keys.len());
     for (c, _) in &r.keys {
-        w.col(c)?;
+        shown.col(w, c)?;
         inner.push(w.sql.split_off(mark));
+        w.col(c)?;
+        let shows = shown.shows(c).map(|flag| format!(" AND {flag}")).collect();
+        set.push((w.sql.split_off(mark), shows));
     }
+    let beside = if set.iter().any(|(_, shows)| !shows.is_empty()) {
+        shown.lateral().to_owned()
+    } else {
+        String::new()
+    };
     order(w, by)?;
     let ordered = w.sql.split_off(mark);
     w.value(&Value::Int(i64::from(r.cap) + 1));
     let limit = w.sql.split_off(mark);
+    w.push(shown.lateral());
     for j in &r.refs {
-        ref_join(w, j)?;
+        ref_join(w, j, &shown)?;
     }
     for f in &r.files {
-        file_join(w, f)?;
+        file_join(w, f, &shown)?;
     }
     let joins = w.sql.split_off(mark);
     let mut k = 0;
@@ -573,11 +598,12 @@ fn branch_text(
         if j > 0 {
             w.push(", ");
         }
-        w.col(c)?;
+        shown.col(w, c)?;
         out(w, &mut k);
     }
     ref_columns(w, &r.refs, &mut k);
     file_columns(w, &r.files, &mut k);
+    shown.flags(w, &mut k);
     for (j, o) in r.order.iter().enumerate() {
         w.push(", ");
         w.col(&o.col)?;
@@ -590,8 +616,10 @@ fn branch_text(
         filter,
         head,
         inner,
+        set,
         ordered,
         limit,
+        beside,
         joins,
         select,
     })
@@ -615,13 +643,15 @@ fn branch(
     w.ident(&r.from.table);
     w.push(" AS ");
     w.ident(&r.from.alias);
+    w.push(&text.beside);
     w.push(" WHERE ");
     w.push(&text.filter);
     if let Some(gate) = gate {
         w.push(" AND ");
         w.push(gate);
     }
-    for ((m, column), key) in matches.iter().zip(&text.inner).zip(outer) {
+    let keys = text.inner.iter().zip(&text.set);
+    for ((m, (column, (own, shows))), key) in matches.iter().zip(keys).zip(outer) {
         w.push(" AND ");
         match m {
             Match::Equal => {
@@ -632,9 +662,10 @@ fn branch(
             Match::Set => {
                 w.push(key);
                 w.push(" IS NOT NULL AND ");
-                w.push(column);
+                w.push(own);
                 w.push(" = ");
                 w.push(key);
+                w.push(shows);
             }
             Match::Unset => {
                 w.push(key);
@@ -660,14 +691,15 @@ fn branch(
 
 /// `array_agg(ROW("zn$x"."c0", ...) ORDER BY "zn$x"."o0" ...) AS "a"`: the records of a group, one
 /// element each (its columns, two values per `ref` with a display, one without, [`FILE_WIDTH`] per
-/// file), in the records' order.
+/// file, one flag per mask), in the records' order.
 fn array_agg(w: &mut Writer, r: &GroupRecords) {
     let width = r.columns.len()
         + r.refs
             .iter()
             .map(|j| 1 + usize::from(j.display.is_some()))
             .sum::<usize>()
-        + FILE_WIDTH * r.files.len();
+        + FILE_WIDTH * r.files.len()
+        + r.masks.len();
     w.push("array_agg(ROW(");
     for k in 0..width {
         w.push(if k == 0 {
@@ -833,6 +865,7 @@ fn records_scan(
     w.ident(&r.from.table);
     w.push(" AS ");
     w.ident(&r.from.alias);
+    w.push(&text.beside);
     w.push(" WHERE ");
     w.push(&text.filter);
     let mut on = Vec::with_capacity(r.keys.len());
@@ -896,32 +929,34 @@ fn records_scan(
 
 /// The records of each group, written from `mark` on and split off: with an index on the keys a
 /// lateral each; without one the small groups by one partitioned scan and the large ones by their
-/// laterals (#841) or their walks (#881), inside the page's subquery. Answers the walks' `"zn$l"`
+/// laterals (#841) or their walks (#881), inside the page's subquery. `r` is the read's records, their
+/// masked keys nullable ([`nullable`]). Answers the walks' `"zn$l"`
 /// step, when there is one, and the records' text.
 fn group_records(
     w: &mut Writer,
     q: &GroupedRead,
+    r: &GroupRecords,
     scoped: bool,
     seek: Option<(&str, &OrderBy)>,
     mark: usize,
 ) -> Result<(Option<String>, String), RenderError> {
-    let walks = match q.records.path {
+    let walks = match r.path {
         KeyPath::Index => {
             let outer: Vec<String> = (0..q.groups.group_by.len()).map(group_col).collect();
-            records_lateral(w, &q.records, &outer, "zn$r", scoped)?;
+            records_lateral(w, r, &outer, "zn$r", scoped)?;
             None
         }
         KeyPath::Scan {
             rows,
             walk: Walk::Laterals,
         } => {
-            records_split(w, &q.records, scoped, rows)?;
+            records_split(w, r, scoped, rows)?;
             None
         }
         KeyPath::Scan {
             rows,
             walk: Walk::Order { .. },
-        } => Some(records_walk(w, &q.records, scoped, rows, seek)?),
+        } => Some(records_walk(w, r, scoped, rows, seek)?),
     };
     Ok((walks, w.sql.split_off(mark)))
 }
@@ -1042,6 +1077,7 @@ fn records_walk(
     w.push(&count);
     w.push(") AS ");
     w.ident(&r.from.alias);
+    w.push(&text.beside);
     if !matched.is_empty() {
         w.push(" WHERE ");
         w.push(&matched.join(" AND "));
@@ -1104,6 +1140,20 @@ fn walk_matches(r: &GroupRecords, text: &BranchText) -> (Vec<String>, Vec<String
         }
     }
     (matched, on)
+}
+
+/// `r` with every key a mask hides nullable: on a row that hides it the key is null, whatever its
+/// column declares.
+fn nullable(r: &GroupRecords) -> Cow<'_, GroupRecords> {
+    let hidden = |c: &Col| r.masks.iter().any(|m| m.names(&r.from.alias, c));
+    if !r.keys.iter().any(|(c, null)| !null && hidden(c)) {
+        return Cow::Borrowed(r);
+    }
+    let mut opened = r.clone();
+    for (c, null) in &mut opened.keys {
+        *null |= hidden(c);
+    }
+    Cow::Owned(opened)
 }
 
 #[cfg(test)]

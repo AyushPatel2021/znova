@@ -195,6 +195,9 @@ pub struct Aggregate {
     pub measures: Vec<(Agg, Option<Col>)>,
     pub filter: Cond,
     pub limit: Option<u32>,
+    /// Columns of `from` shown on some rows only: as a group key a hidden value is null, and a
+    /// measure leaves it out.
+    pub masks: Vec<Mask>,
 }
 
 /// Multi-row insert. `tenant_id` is written by the renderer, never supplied as a column.
@@ -321,6 +324,8 @@ pub struct Read {
     /// branch never reads a row the filter would not. Empty (or one) reads the filter whole, as does
     /// the count.
     pub arms: Vec<Cond>,
+    /// Columns of `root.from` shown on some rows only, whichever part of the read names them.
+    pub masks: Vec<Mask>,
 }
 
 /// `LEFT JOIN <from> ON <from>.tenant_id = $1 AND <from>.tenant_id = <parent>.tenant_id AND
@@ -364,6 +369,8 @@ pub struct Nested {
     pub order: Vec<OrderBy>,
     /// At most [`crate::render::MAX_LIMIT`].
     pub cap: u32,
+    /// Columns of `from` shown on some rows only, whichever part of the list names them.
+    pub masks: Vec<Mask>,
 }
 
 /// The byte lengths of the names a [`Read`]'s answer is written under, when the caller writes it
@@ -604,7 +611,7 @@ impl Read {
     /// (`render/read.rs`, `db/read.rs`). Per root row: its columns, two per ref (id and display, an
     /// upper bound: a ref without a display sends one), one for each nested field's array, and per
     /// nested field `cap + 1` related rows (one more than the cap is read to learn whether the list
-    /// was cut) of their columns and two per ref; with a count, two more per row (the count and the
+    /// was cut) of their columns and two per ref; one per mask of each; with a count, two more per row (the count and the
     /// page marker). Times the page: the smaller of `root.limit` and the number of ids a point read
     /// lists at the top of its filter (`<root>.id = v` is one, `<root>.id IN (...)` the list's
     /// length); with a count an empty page still sends one row, so the page is at least one. A range
@@ -616,13 +623,14 @@ impl Read {
             let rows = u64::from(n.cap).saturating_add(1);
             sum.saturating_add(1)
                 .saturating_add(rows.saturating_mul(width(
-                    n.columns.len(),
+                    n.columns.len() + n.masks.len(),
                     n.refs.len(),
                     n.files.len(),
                 )))
         });
         let lead = if self.count.is_some() { 2 } else { 0 };
-        let row = width(self.root.columns.len(), self.refs.len(), self.files.len())
+        let own = self.root.columns.len() + self.masks.len();
+        let row = width(own, self.refs.len(), self.files.len())
             .saturating_add(nested)
             .saturating_add(lead);
         let page = match (self.root.limit, picked_ids(&self.root)) {
@@ -1075,6 +1083,9 @@ pub struct GroupRecords {
     /// the whole page when no index leads with the keys (docs/decisions.md section 5, *A view's
     /// grouping*, #841).
     pub path: KeyPath,
+    /// Columns of `from` shown on some rows only: the same ones as the groups' ([`Aggregate::masks`])
+    /// for a group key, or a record would be listed under another group than it is counted in.
+    pub masks: Vec<Mask>,
 }
 
 /// A page of groups, each with its count, its measures and its first records, in one statement
@@ -1095,7 +1106,7 @@ impl GroupedRead {
     /// Most values the answer can hold, as the statement sends them and the decoder reads them
     /// (`render/grouped.rs`, `db/read/grouped.rs`): per group its keys, two per `ref` key (id and
     /// display), its measures (the count among them), its records' array, and `cap + 1` records of
-    /// their columns, two per ref and [`FILE_WIDTH`] per file. Times the page, `groups.limit`
+    /// their columns, two per ref, [`FILE_WIDTH`] per file and one per mask. Times the page, `groups.limit`
     /// (one group without a grouping; a page without a limit has no bound and counts as
     /// `u64::MAX`). Saturates, so it only ever errs on the large side.
     #[must_use]
@@ -1103,7 +1114,7 @@ impl GroupedRead {
         let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         let r = &self.records;
         let records = u64::from(r.cap).saturating_add(1).saturating_mul(width(
-            r.columns.len(),
+            r.columns.len() + r.masks.len(),
             r.refs.len(),
             r.files.len(),
         ));
@@ -1495,4 +1506,28 @@ pub struct ListedRow {
     pub id: i64,
     /// The table's [`ListedTable::number`] of the row; `None` without one, or when it is null.
     pub number: Option<i64>,
+}
+
+// ── Masked columns (docs/decisions.md section 7 "Masked columns", #1080) ──
+
+/// Columns of one table that a read shows on some of its rows only: on a row where `shown` does not
+/// hold, every place the statement would give one of them away reads null (a column, a group key, a
+/// measure, the record or file a reference names), and the answer says which rows those are
+/// ([`crate::db::ReadRow::hidden`]). One mask per condition, with every column it stands for.
+///
+/// A mask says nothing about conditions and orders, which read the column itself: whoever builds the
+/// statement keeps a hidden value out of them (`shown` beside the comparison).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mask {
+    pub columns: Vec<Ident>,
+    /// On the table's alias.
+    pub shown: Cond,
+}
+
+impl Mask {
+    /// Whether `c` is one of its columns, the table being `alias`.
+    #[must_use]
+    pub fn names(&self, alias: &Ident, c: &Col) -> bool {
+        c.alias == *alias && self.columns.contains(&c.column)
+    }
 }

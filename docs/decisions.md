@@ -12635,6 +12635,30 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     question. `zn check` keeps reading the flag: it judges declarations and knows no caller.
   - Rejected: a check in each channel, as before. About a dozen places tested the flag and two also tested the
     target model, which is how reads and filters came to disagree.
+- **Masked columns** (#1080, 2027-01-02). A read can show some of a table's columns on some of its rows only:
+  `query::Mask { columns, shown }` on `Read`, `Nested`, `Aggregate` and `GroupRecords`. On a row where `shown` does
+  not hold (null counts as not), every place that would give the value away reads null: the column, the record or
+  file a reference names with its label, a group key, a measure. No caller sets a mask yet: the rights per role
+  will, for a field the caller reads on some records.
+  - *The value never leaves the database*: the statement reads `CASE WHEN <shown> THEN <column> END`, and the
+    masks' answers are the last values of a row. Cutting the value after the read was rejected: it would pass
+    through decoding, sizes and logs first.
+  - *The answer says what it left out*: a side table `"masked": {"<field>": [<record id>, ...]}`, like `deferred`
+    (a child row's field as `<list>.<field>`), in every answer with records, a write's too, and only when there is
+    something to say. It means "you may not see it" and never whether the record has a value. A client that writes
+    the record back leaves the field out.
+  - *Where the condition stands.* One on the row's own columns is written in place. One that reads other rows (a
+    rule through a reference) is worked out once per row in a lateral behind `OFFSET 0`, which Postgres also
+    remembers per reference. Measured over 200,000 rows with a sum by group, plain 62 to 86 ms: in place 67 ms, the
+    same condition in the lateral 141 ms; through a reference 175 ms, and 799 ms without the fence. A page of 80
+    records: 0.56 ms against 0.48 ms.
+  - *Groups.* A hidden key puts the row in the null group, in the group page and in the groups' records alike, so
+    a count and its list agree. The records of a group are matched by `<column> = <key> AND <shown>`, so an index
+    on the key still serves them. The null group is read without the key in its order: that order would be the
+    hidden values'.
+  - *Conditions and orders read the column itself.* Whoever builds the statement keeps a hidden value out of
+    them, a group page's keyset on a masked key included.
+  - *Cost without masks:* none. The statements are the same text, held by the tests that pin them.
 - Tenant isolation proven five ways: composite FKs, FORCE RLS, a compiler tenant check on every
   statement, a runtime per-row check, and a two-tenant canary suite.
 - Third-party modules run in sandboxed runner processes, never in the core process.

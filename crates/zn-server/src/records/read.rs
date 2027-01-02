@@ -219,9 +219,33 @@ pub async fn fetch<'a>(
     Ok(Fetched { plan, rows, paged })
 }
 
-/// One record by id under the caller's read scope with the `more` of its related lists and the
-/// `deferred` of its values left out for their size (`null` when none was), `None` when it cannot
-/// be read.
+/// One record as a write answers it, with its side tables (`null` for one the answer does not have).
+#[derive(Debug)]
+pub struct One {
+    pub record: Json,
+    /// Of its related lists.
+    pub more: Json,
+    /// Of its values left out for their size.
+    pub deferred: Json,
+    /// Of its values the caller may not read.
+    pub masked: Json,
+}
+
+impl One {
+    /// A record the caller may write but not read: its id alone.
+    #[must_use]
+    pub fn unread(id: i64) -> Self {
+        Self {
+            record: json!({ "id": id }),
+            more: json!({}),
+            deferred: Json::Null,
+            masked: Json::Null,
+        }
+    }
+}
+
+/// One record by id under the caller's read scope with its side tables, `None` when it cannot be
+/// read.
 ///
 /// # Errors
 /// As [`fetch`].
@@ -231,7 +255,7 @@ pub async fn one(
     model: &Model,
     id: i64,
     fields: Option<Vec<&str>>,
-) -> Result<Option<(Json, Json, Json)>, ApiError> {
+) -> Result<Option<One>, ApiError> {
     let scope = scope(state, caller, model, Operation::Read, None)?;
     let q = Query {
         fields,
@@ -254,11 +278,12 @@ pub async fn one(
     let body = found.body(false)?;
     let mut answer: Json = serde_json::from_slice(&body.bytes)
         .map_err(|e| ApiError::internal(&format!("a written answer does not parse: {e}")))?;
-    Ok(Some((
-        answer["record"].take(),
-        answer["more"].take(),
-        answer["deferred"].take(),
-    )))
+    Ok(Some(One {
+        record: answer["record"].take(),
+        more: answer["more"].take(),
+        deferred: answer["deferred"].take(),
+        masked: answer["masked"].take(),
+    }))
 }
 
 /// An optional cursor string at `/after`.
@@ -424,6 +449,7 @@ pub async fn count(
                 measures: vec![(Agg::Count, None)],
                 filter: scope.rows,
                 limit: None,
+                masks: Vec::new(),
             })
             .await
             .map_err(|e| ApiError::read(&e))?;
@@ -453,6 +479,7 @@ pub async fn count(
                 names: zn_sql::query::Names::default(),
                 keyset: None,
                 arms: Vec::new(),
+                masks: Vec::new(),
             })
             .await
             .map_err(|e| ApiError::read(&e))?;

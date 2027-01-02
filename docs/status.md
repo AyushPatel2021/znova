@@ -284,8 +284,10 @@ ids and ints also take their decimal text; `spec/vectors/conditions.json` holds 
 that lock or write, which judge a changed row again.
 One answer for a field (#1080; decisions 7 "One answer for a field"): every channel asks `Registry::rights` which fields
 a caller reads, and a `ref_many` or `children` field into a model it may not read is left out of reads and answers like an
-unknown name (`crates/zn-server/tests/field_rights.rs`). Next: the masks in zn-sql, then rights per role (the registry's
-table and the rows they hold on), then the module contract.
+unknown name (`crates/zn-server/tests/field_rights.rs`). Masked columns (decisions 7 "Masked columns"): zn-sql reads a
+column as null on the rows a condition does not show it on, and the answers name them in `masked`
+(`crates/zn-sql/tests/masks.rs`); nothing sets a mask yet. Next: rights per role (the registry's table, the rows they
+hold on, and writes), then the module contract.
 
 ## Tooling, private research, release checklist
 

@@ -371,6 +371,7 @@ fn agg() -> Aggregate {
         measures: vec![(Agg::Count, None), (Agg::Sum, Some(col("o", "total")))],
         filter: Cond::True,
         limit: Some(10),
+        masks: Vec::new(),
     }
 }
 
@@ -786,3 +787,6 @@ mod listed;
 
 // Appended: a negated `EXISTS` in reads and in writes (#989).
 mod negated;
+
+// Appended: columns shown on some rows only (#1080).
+mod masked;

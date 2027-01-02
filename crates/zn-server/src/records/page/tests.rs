@@ -44,6 +44,7 @@ fn read(columns: usize, limit: u32) -> Read {
         names: zn_sql::query::Names::default(),
         keyset: None,
         arms: Vec::new(),
+        masks: Vec::new(),
     }
 }
 
@@ -65,6 +66,7 @@ fn links(alias: &str, cap: u32) -> Nested {
         files: Vec::new(),
         order: vec![],
         cap,
+        masks: Vec::new(),
     }
 }
 
@@ -197,6 +199,7 @@ fn grouped_read(groups: u32, cap: u32, columns: usize) -> GroupedRead {
             measures: vec![(Agg::Count, None)],
             filter: Cond::True,
             limit: Some(groups),
+            masks: Vec::new(),
         },
         key_refs: vec![],
         records: GroupRecords {
@@ -210,6 +213,7 @@ fn grouped_read(groups: u32, cap: u32, columns: usize) -> GroupedRead {
             cap,
             names: vec![],
             path: zn_sql::query::KeyPath::Index,
+            masks: Vec::new(),
         },
     }
 }

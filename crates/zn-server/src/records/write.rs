@@ -32,7 +32,7 @@ use super::body::escape;
 use super::callers::{self, Spot, Written};
 use super::changes::{self, Changes, Place};
 use super::key::{self, Keyed, Opened, Route};
-use super::read::one;
+use super::read::{One, one};
 use super::{body, links, model, path_id, scope};
 use crate::caller::Caller;
 use crate::error::{ApiError, json as respond};
@@ -55,10 +55,10 @@ async fn answer(
     id: i64,
     status: StatusCode,
 ) -> Result<Response, ApiError> {
-    let (record, more, deferred) = one(state, caller, model, id, None)
+    let found = one(state, caller, model, id, None)
         .await?
-        .unwrap_or_else(|| (json!({ "id": id }), json!({}), Json::Null));
-    Ok(respond(status, &answered(record, more, deferred)))
+        .unwrap_or_else(|| One::unread(id));
+    Ok(respond(status, &answered(found)))
 }
 
 /// Rolls back and returns `e`.
@@ -281,16 +281,13 @@ async fn created_answer(
     id: i64,
     made: &serde_json::Map<String, Json>,
 ) -> Result<Response, ApiError> {
-    let (mut record, more, deferred) = one(state, caller, model, id, None)
+    let mut found = one(state, caller, model, id, None)
         .await?
-        .unwrap_or_else(|| (json!({ "id": id }), json!({}), Json::Null));
+        .unwrap_or_else(|| One::unread(id));
     for (field, ids) in made {
-        record[field] = ids.clone();
+        found.record[field] = ids.clone();
     }
-    Ok(respond(
-        StatusCode::CREATED,
-        &answered(record, more, deferred),
-    ))
+    Ok(respond(StatusCode::CREATED, &answered(found)))
 }
 
 /// A create repeated with its key: the record as the caller reads it now, with the `children`
@@ -313,12 +310,12 @@ async fn created_again(
         });
     let fields = (!made.is_empty())
         .then(|| replay_fields(&state.registry().rights(model, &caller.roles), &made));
-    let (record, more, deferred) = one(state, caller, model, id, fields)
+    let found = one(state, caller, model, id, fields)
         .await?
-        .unwrap_or_else(|| (json!({ "id": id }), json!({}), Json::Null));
+        .unwrap_or_else(|| One::unread(id));
     Ok(key::replayed(respond(
         StatusCode::CREATED,
-        &answered(record, more, deferred),
+        &answered(found),
     )))
 }
 
@@ -653,14 +650,16 @@ fn replay_fields<'m>(rights: &FieldRights<'m, '_>, made: &[&str]) -> Vec<&'m str
 }
 
 /// A write's answer: `{"record", "more"}`, and `deferred` when a value of the record was left out
-/// for its size (it reads `null` in the record; `docs/decisions.md` section 3 "Bytes and memory in
-/// flight").
-fn answered(record: Json, more: Json, deferred: Json) -> Json {
+/// for its size (`docs/decisions.md` section 3 "Bytes and memory in flight") and `masked` when the
+/// caller may not read one (section 7 "Masked columns"): both read `null` in the record.
+fn answered(found: One) -> Json {
     let mut answer = serde_json::Map::new();
-    answer.insert("record".to_owned(), record);
-    answer.insert("more".to_owned(), more);
-    if !deferred.is_null() {
-        answer.insert("deferred".to_owned(), deferred);
+    answer.insert("record".to_owned(), found.record);
+    answer.insert("more".to_owned(), found.more);
+    for (key, table) in [("deferred", found.deferred), ("masked", found.masked)] {
+        if !table.is_null() {
+            answer.insert(key.to_owned(), table);
+        }
     }
     Json::Object(answer)
 }

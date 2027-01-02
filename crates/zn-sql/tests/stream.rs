@@ -121,6 +121,7 @@ fn notes(tenant: i64, from: &str, ids: Option<&[i64]>, limit: u32) -> Read {
         names: zn_sql::query::Names::default(),
         keyset: None,
         arms: Vec::new(),
+        masks: Vec::new(),
     }
 }
 
@@ -136,6 +137,7 @@ fn with_lines(note: i64, cap: u32) -> Read {
         files: Vec::new(),
         order: vec![asc("n1", "id")],
         cap,
+        masks: Vec::new(),
     });
     q
 }
@@ -203,6 +205,7 @@ async fn a_page_ends_before_the_row_that_would_pass_the_byte_budget() -> Result 
         measures: vec![(zn_sql::query::Agg::Count, None)],
         filter: Cond::True,
         limit: Some(100),
+        masks: Vec::new(),
     };
     let groups = under.groups(&q).await?;
     // Three bodies: "short", forty thousand x, two hundred thousand y. The page after the x
@@ -460,6 +463,7 @@ async fn values_count_as_the_json_they_become() -> Result {
         measures: vec![(zn_sql::query::Agg::Count, None)],
         filter: Cond::True,
         limit: Some(100),
+        masks: Vec::new(),
     };
     let groups = db.groups(&q).await?;
     assert_eq!((groups.rows.len(), groups.cut), (1, true));

@@ -48,6 +48,7 @@ fn count(tenant: i64, view: &str) -> Aggregate {
         measures: vec![(Agg::Count, None)],
         filter: Cond::True,
         limit: None,
+        masks: Vec::new(),
     }
 }
 
@@ -65,6 +66,7 @@ fn page(tenant: i64) -> Read {
         names: Names::default(),
         keyset: None,
         arms: vec![],
+        masks: Vec::new(),
     }
 }
 

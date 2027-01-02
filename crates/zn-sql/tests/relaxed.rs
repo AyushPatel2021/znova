@@ -246,6 +246,7 @@ fn named(filter: Cond) -> Read {
         names: Names::default(),
         keyset: None,
         arms: Vec::new(),
+        masks: Vec::new(),
     }
 }
 

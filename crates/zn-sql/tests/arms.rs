@@ -114,6 +114,7 @@ fn page(arms: &[Cond], keyset: Option<Keyset>, limit: u32, count: Option<u32>) -
         names: Names::default(),
         keyset: keyset.map(Box::new),
         arms: arms.to_vec(),
+        masks: Vec::new(),
     }
 }
 

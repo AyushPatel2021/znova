@@ -104,6 +104,7 @@ fn page(order: &[OrderBy], keyset: Option<zn_sql::query::Keyset>, limit: u32) ->
         names: Names::default(),
         keyset: keyset.map(Box::new),
         arms: Vec::new(),
+        masks: Vec::new(),
     }
 }
 

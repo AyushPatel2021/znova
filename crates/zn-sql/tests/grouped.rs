@@ -100,6 +100,7 @@ fn cards(keys: &[(&str, bool)], limit: u32, cap: u32) -> GroupedRead {
             measures: vec![(Agg::Count, None), (Agg::Sum, Some(col("t0", "amount")))],
             filter: Cond::True,
             limit: Some(limit),
+            masks: Vec::new(),
         },
         key_refs: vec![],
         records: GroupRecords {
@@ -113,6 +114,7 @@ fn cards(keys: &[(&str, bool)], limit: u32, cap: u32) -> GroupedRead {
             cap,
             names: vec![],
             path: KeyPath::Index,
+            masks: Vec::new(),
         },
     }
 }

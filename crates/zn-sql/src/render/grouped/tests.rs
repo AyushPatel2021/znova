@@ -42,6 +42,7 @@ fn grouped(keys: &[(&str, bool)]) -> GroupedRead {
             measures: vec![(Agg::Count, None)],
             filter: Cond::True,
             limit: Some(20),
+            masks: Vec::new(),
         },
         key_refs: vec![],
         records: GroupRecords {
@@ -58,6 +59,7 @@ fn grouped(keys: &[(&str, bool)]) -> GroupedRead {
             cap: 5,
             names: vec![],
             path: KeyPath::Index,
+            masks: Vec::new(),
         },
     }
 }

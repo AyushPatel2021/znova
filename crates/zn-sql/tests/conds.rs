@@ -178,6 +178,7 @@ async fn aggregates_group_in_order() -> Result {
         ],
         filter: Cond::True,
         limit: None,
+        masks: Vec::new(),
     };
     let rows = t.db().aggregate(&q).await?;
     let int = |i| Some(Value::Int(i));

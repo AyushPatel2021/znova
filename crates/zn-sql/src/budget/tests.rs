@@ -58,6 +58,7 @@ fn read(columns: usize, refs: usize, limit: Option<u32>) -> Read {
         names: crate::query::Names::default(),
         keyset: None,
         arms: Vec::new(),
+        masks: Vec::new(),
     }
 }
 
@@ -74,6 +75,7 @@ fn nested(alias: &str, columns: usize, refs: usize, cap: u32) -> Nested {
         files: Vec::new(),
         order: vec![],
         cap,
+        masks: Vec::new(),
     }
 }
 
@@ -260,6 +262,7 @@ fn grouped(
             measures: vec![(crate::query::Agg::Count, None); measures],
             filter: Cond::True,
             limit: groups,
+            masks: Vec::new(),
         },
         key_refs: (0..ref_keys)
             .map(|i| join("t0", &format!("k{i}")))
@@ -275,6 +278,7 @@ fn grouped(
             cap,
             names: vec![],
             path: crate::query::KeyPath::Index,
+            masks: Vec::new(),
         },
     }
 }

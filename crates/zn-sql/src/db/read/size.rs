@@ -9,8 +9,9 @@
 //! since its column was created keeps its column), and every record its braces. Around the
 //! values, what the answer adds is counted from bounds: a related list's key, a `more` or `next`
 //! cursor (its names at their longest, its keys counted from the row), a `refs` entry per
-//! reference, a `deferred` entry per value left out, and the envelope with one `refs` key per
-//! join. So the count is never below the body written; the server checks that on every answer.
+//! reference, a `deferred` entry per value left out, a `masked` entry per value a mask hides, and the
+//! envelope with one `refs` key per join and one `masked` key per masked column. So the count is never
+//! below the body written; the server checks that on every answer.
 //!
 //! A value not yet decoded is counted from its wire form: a decimal from its header (its text can
 //! be far longer than its wire bytes, [`spread`], which is also charged before a row is decoded),
@@ -20,9 +21,11 @@ use std::fmt;
 
 use tokio_postgres::types::Type;
 
-use super::{FileMeta, Joined, NestedRow, NestedRows, ReadRow};
+use super::{FileMeta, Joined, NestedRow, NestedRows, ReadRow, join_width};
 use crate::decode::{self, Field};
-use crate::query::{Col, FILE_WIDTH, FileJoin, Nested, OrderBy, Read, RefJoin, Value};
+use crate::query::{
+    Col, FILE_WIDTH, FileJoin, Mask, Nested, OrderBy, Read, RefJoin, TableRef, Value,
+};
 
 /// The longest identifier: a field, column or model part (Postgres's 63 bytes).
 const NAME: u64 = 63;
@@ -41,6 +44,10 @@ const DEFERRED: u64 = 2 + ID + 20;
 /// The answer around its records: `{"capped":false,"count":<n>,"deferred":{},"more":{},
 /// "next":null,"records":[],"refs":{}}` at its longest.
 const ENVELOPE: u64 = 112;
+/// The `masked` side table around its keys: `"masked":{},`.
+const MASKED: u64 = 12;
+/// An id in a `masked` list at its longest, and a comma.
+const HIDDEN: u64 = 21;
 /// A group page around its groups: `{"groups":[],"next":null}` (a cursor in place of `null` is
 /// counted with the last group).
 const GROUPS: u64 = 25;
@@ -228,6 +235,8 @@ struct List {
     columns: Vec<u64>,
     /// Its sort keys' places among its columns (its `more` cursor).
     order: Vec<usize>,
+    /// What a row adds to `masked` per mask that hides it.
+    masks: Vec<u64>,
 }
 
 /// What one read's answer adds around its values, worked out once per read.
@@ -238,42 +247,58 @@ pub(super) struct Widths {
     /// The page's sort keys' places among the root columns (its `next` cursor).
     order: Vec<usize>,
     lists: Vec<List>,
-    /// The envelope, with a `refs` key per join.
+    /// What a record adds to `masked` per mask that hides it.
+    masks: Vec<u64>,
+    /// The envelope, with a `refs` key per join and a `masked` key per masked column.
     envelope: u64,
 }
 
 impl Widths {
     pub(super) fn new(q: &Read) -> Self {
         let joins = q.refs.len() + q.nested.iter().map(|n| n.refs.len()).sum::<usize>();
+        let mut tables = 0u64;
         let list = |(k, n): (usize, &Nested)| {
             let given = q.names.nested.get(k);
             let list_bytes = given.map_or(0, |g| u64::from(g.list));
-            List {
-                key: if list_bytes == 0 {
-                    LIST
-                } else {
-                    list_bytes + 6
-                },
-                columns: n
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .map(|(c, col)| key(col, given.and_then(|g| g.columns.get(c))))
-                    .collect(),
-                order: places(&n.columns, &n.order),
-            }
-        };
-        Self {
-            root: q
-                .root
+            let columns: Vec<u64> = n
                 .columns
                 .iter()
                 .enumerate()
-                .map(|(c, col)| key(col, q.names.root.get(c)))
-                .collect(),
+                .map(|(c, col)| key(col, given.and_then(|g| g.columns.get(c))))
+                .collect();
+            let key = if list_bytes == 0 {
+                LIST
+            } else {
+                list_bytes + 6
+            };
+            // A child's column is named under its list: `"<list>.<column>":[],`.
+            let (masks, table) = masked(&n.masks, &n.from, &n.columns, &columns, key - 5);
+            tables = tables.saturating_add(table);
+            List {
+                key,
+                columns,
+                order: places(&n.columns, &n.order),
+                masks,
+            }
+        };
+        let lists = q.nested.iter().enumerate().map(list).collect();
+        let root: Vec<u64> = q
+            .root
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(c, col)| key(col, q.names.root.get(c)))
+            .collect();
+        let (masks, table) = masked(&q.masks, &q.root.from, &q.root.columns, &root, 0);
+        tables = tables.saturating_add(table);
+        Self {
+            root,
             order: places(&q.root.columns, &q.root.order),
-            lists: q.nested.iter().enumerate().map(list).collect(),
-            envelope: ENVELOPE.saturating_add(super::bytes(joins).saturating_mul(MODEL + 6)),
+            lists,
+            masks,
+            envelope: ENVELOPE
+                .saturating_add(super::bytes(joins).saturating_mul(MODEL + 6))
+                .saturating_add(if tables > 0 { MASKED + tables } else { 0 }),
         }
     }
 
@@ -308,7 +333,8 @@ impl Widths {
         let mut n = RECORD
             .saturating_add(values(&row.columns, &row.deferred, |c| self.root(c)))
             .saturating_add(refs(&row.refs))
-            .saturating_add(files(&row.files));
+            .saturating_add(files(&row.files))
+            .saturating_add(self.hidden(&row.hidden));
         for (k, list) in row.nested.iter().enumerate() {
             n = n.saturating_add(self.list(k, list));
         }
@@ -339,6 +365,16 @@ impl Widths {
             .saturating_add(values(&row.columns, &row.deferred, |c| self.nested(k, c)))
             .saturating_add(refs(&row.refs))
             .saturating_add(files(&row.files))
+            .saturating_add(hidden_of(self.list_masks(k), row.hidden.iter().copied()))
+    }
+
+    /// What a record hidden by the masks `hidden` adds to the `masked` side table.
+    pub(super) fn hidden(&self, hidden: &[usize]) -> u64 {
+        hidden_of(&self.masks, hidden.iter().copied())
+    }
+
+    fn list_masks(&self, k: usize) -> &[u64] {
+        self.lists.get(k).map_or(&[], |l| &l.masks[..])
     }
 
     /// The `more` entry of related list `k` cut after `last`: the field's key, the record's id and
@@ -387,7 +423,7 @@ impl Widths {
     }
 
     /// One related row of list `k` as a record, from its values in wire form (`fields`: its
-    /// columns, then its references' and files', [`Widths::joins_raw`]).
+    /// columns, then its references' and files', [`Widths::joins_raw`], then one flag per mask).
     pub(super) fn element_raw(&self, k: usize, n: &Nested, fields: &[Field<'_>]) -> u64 {
         let width = self.lists.get(k).map_or(0, |l| l.columns.len());
         let values = fields
@@ -400,6 +436,7 @@ impl Widths {
         RECORD
             .saturating_add(values)
             .saturating_add(Self::joins_raw(&n.refs, &n.files, joins))
+            .saturating_add(hidden_raw(self.list_masks(k), &n.refs, &n.files, joins))
     }
 
     /// The `refs` entries of `refs` from their values in wire form: each one's id, then its
@@ -644,11 +681,13 @@ mod tests {
                     nulls_first: false,
                 }],
                 cap: 2,
+                masks: Vec::new(),
             }],
             count: None,
             names: crate::query::Names::default(),
             keyset: None,
             arms: Vec::new(),
+            masks: Vec::new(),
         }
     }
 
@@ -664,6 +703,7 @@ mod tests {
             refs: vec![],
             files: Vec::new(),
             deferred: vec![],
+            hidden: vec![],
         };
         let row = ReadRow {
             columns: vec![
@@ -681,6 +721,7 @@ mod tests {
                 more: true,
             }],
             deferred: vec![],
+            hidden: vec![],
         };
         // `{"id":1,"owner":42,"title":"ab"},` and `"42":"x",` in refs.
         let record = RECORD + (6 + 1) + (9 + 2) + (9 + 4);
@@ -837,6 +878,68 @@ mod tests {
         assert_eq!(w.more(0, None), 11 + ID + cursor(1, 0));
     }
 
+    // ── Masked columns ──
+
+    fn mask(alias: &str, columns: &[&str]) -> Mask {
+        Mask {
+            columns: columns.iter().map(|c| id(c)).collect(),
+            shown: Cond::IsNull {
+                col: col(alias, "id"),
+                negated: true,
+            },
+        }
+    }
+
+    #[test]
+    fn a_hidden_value_counts_its_place_in_the_side_table() {
+        let plain = Widths::new(&read());
+        let mut q = read();
+        q.names.nested = vec![crate::query::NestedNames {
+            list: 5,
+            columns: vec![],
+        }];
+        q.masks = vec![mask("t0", &["owner", "title"]), mask("t0", &["absent"])];
+        q.nested[0].masks = vec![mask("n1", &["qty"])];
+        let w = Widths::new(&q);
+        // `"owner":[],"title":[],"lines.qty":[],` and the table around them.
+        let keys = (9 + 2) + (9 + 2) + (7 + 2 + 6);
+        assert_eq!(w.envelope(), plain.envelope() + MASKED + keys);
+        assert_eq!(w.hidden(&[0]), 2 * HIDDEN, "its id under both fields");
+        assert_eq!(w.hidden(&[1]), 0, "a mask on nothing the read returns");
+        assert_eq!(w.hidden(&[]), 0);
+        assert_eq!(w.hidden(&[9]), 0, "past the masks");
+        let line = |hidden: Vec<usize>| NestedRow {
+            columns: vec![Some(Value::Int(i64::MIN)), None],
+            refs: vec![],
+            files: vec![],
+            deferred: vec![],
+            hidden,
+        };
+        let shown = w.element(0, &line(vec![]));
+        assert_eq!(w.element(0, &line(vec![0])), shown + HIDDEN);
+        // The same from the wire: a flag that is not `true` hides, a null one too.
+        let at = i64::MIN.to_be_bytes();
+        let wire = |flag: Option<&'static [u8]>| -> Vec<Field<'_>> {
+            vec![
+                (Type::INT8, Some(&at[..])),
+                (Type::INT8, None),
+                (Type::BOOL, flag),
+            ]
+        };
+        let n = &q.nested[0];
+        assert_eq!(w.element_raw(0, n, &wire(Some(&[1]))), shown);
+        assert_eq!(w.element_raw(0, n, &wire(Some(&[0]))), shown + HIDDEN);
+        assert_eq!(w.element_raw(0, n, &wire(None)), shown + HIDDEN);
+        // Never below what is written, the longest ids included.
+        let written = format!(
+            r#""masked":{{"lines.qty":[{0}],"owner":[{0}],"title":[{0}]}},"#,
+            i64::MIN
+        );
+        let counted = MASKED + keys + 3 * HIDDEN;
+        let written = super::super::bytes(written.len());
+        assert!(counted >= written, "{counted} < {written}");
+    }
+
     // ── File fields ──
 
     #[test]
@@ -893,7 +996,9 @@ pub(super) struct GroupWidths {
     columns: Vec<u64>,
     /// The records' sort keys' places among their columns (a group's `next` cursor).
     order: Vec<usize>,
-    /// The page around its groups, with a `refs` key per join.
+    /// What a record adds to `masked` per mask that hides it.
+    masks: Vec<u64>,
+    /// The page around its groups, with a `refs` key per join and a `masked` key per masked column.
     envelope: u64,
 }
 
@@ -901,15 +1006,20 @@ impl GroupWidths {
     pub(super) fn new(q: &crate::query::GroupedRead) -> Self {
         let r = &q.records;
         let joins = q.key_refs.len() + r.refs.len();
+        let columns: Vec<u64> = r
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(c, col)| key(col, r.names.get(c)))
+            .collect();
+        let (masks, table) = masked(&r.masks, &r.from, &r.columns, &columns, 0);
         Self {
-            columns: r
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(c, col)| key(col, r.names.get(c)))
-                .collect(),
+            columns,
             order: places(&r.columns, &r.order),
-            envelope: GROUPED.saturating_add(super::bytes(joins).saturating_mul(MODEL + 6)),
+            masks,
+            envelope: GROUPED
+                .saturating_add(super::bytes(joins).saturating_mul(MODEL + 6))
+                .saturating_add(if table > 0 { MASKED + table } else { 0 }),
         }
     }
 
@@ -946,10 +1056,11 @@ impl GroupWidths {
             .saturating_add(values(&row.columns, &row.deferred, |c| self.column(c)))
             .saturating_add(refs(&row.refs))
             .saturating_add(files(&row.files))
+            .saturating_add(hidden_of(&self.masks, row.hidden.iter().copied()))
     }
 
     /// One record of a group from its values in wire form (`fields`: its columns, then its
-    /// references' and files').
+    /// references' and files', then one flag per mask).
     pub(super) fn element_raw(&self, r: &crate::query::GroupRecords, fields: &[Field<'_>]) -> u64 {
         let width = self.columns.len();
         let values = fields
@@ -962,6 +1073,7 @@ impl GroupWidths {
         RECORD
             .saturating_add(values)
             .saturating_add(Widths::joins_raw(&r.refs, &r.files, joins))
+            .saturating_add(hidden_raw(&self.masks, &r.refs, &r.files, joins))
     }
 
     /// A group's `next`: `null` when its records were not cut, else the cursor after `last` (from
@@ -997,4 +1109,56 @@ impl GroupWidths {
             .fold(0, u64::saturating_add);
         cursor(keys.len(), sizes).saturating_add(2)
     }
+}
+
+// ── Masked columns (docs/decisions.md section 7 "Masked columns") ──
+
+/// What the columns `masks` name on `from` among `columns` (their keys' `widths`) add to the `masked`
+/// side table: per mask, what each row it hides adds (its id once per column), and the table's keys
+/// (`"<name>":[],` each, `under` bytes more for the list a child's stands under).
+fn masked(
+    masks: &[Mask],
+    from: &TableRef,
+    columns: &[Col],
+    widths: &[u64],
+    under: u64,
+) -> (Vec<u64>, u64) {
+    let mut table = 0u64;
+    let rows = masks
+        .iter()
+        .map(|m| {
+            columns
+                .iter()
+                .zip(widths)
+                .filter(|(c, _)| m.names(&from.alias, c))
+                .map(|(_, w)| {
+                    table = table.saturating_add(w.saturating_add(2 + under));
+                    HIDDEN
+                })
+                .fold(0, u64::saturating_add)
+        })
+        .collect();
+    (rows, table)
+}
+
+/// What a row hidden by the masks `hidden` adds to the side table, `masks` giving it per mask.
+fn hidden_of(masks: &[u64], hidden: impl Iterator<Item = usize>) -> u64 {
+    hidden
+        .filter_map(|i| masks.get(i).copied())
+        .fold(0, u64::saturating_add)
+}
+
+/// [`hidden_of`] of a row in wire form: `joins` are its values after its columns, its references' and
+/// files' first, then one flag per mask (a `bool`, one byte; anything but `true` hides).
+fn hidden_raw(masks: &[u64], refs: &[RefJoin], files: &[FileJoin], joins: &[Field<'_>]) -> u64 {
+    let flags = joins
+        .iter()
+        .skip(join_width(refs) + FILE_WIDTH * files.len());
+    hidden_of(
+        masks,
+        flags
+            .enumerate()
+            .filter(|(_, (_, b))| *b != Some(&[1][..]))
+            .map(|(i, _)| i),
+    )
 }

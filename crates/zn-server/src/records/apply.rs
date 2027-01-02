@@ -1101,6 +1101,7 @@ impl Writer<'_> {
                     measures: vec![(Agg::Count, None)],
                     filter,
                     limit: None,
+                    masks: Vec::new(),
                 })
                 .await?;
             let inside = int(rows.first().and_then(|r| r.first()));

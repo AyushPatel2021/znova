@@ -154,10 +154,16 @@ fn out_alias(w: &mut Writer, scoped: bool, i: usize) {
 
 /// `FROM "t" AS "a" WHERE [lateral guard AND] "a"."tenant_id" = $1 [AND filter]`.
 fn from_where(w: &mut Writer, table: &Ident, alias: &Ident, scoped: bool) {
+    from_beside(w, table, alias, "", scoped);
+}
+
+/// [`from_where`] with `beside` right after the table: the lateral of its masks ([`masks`]).
+fn from_beside(w: &mut Writer, table: &Ident, alias: &Ident, beside: &str, scoped: bool) {
     w.push(" FROM ");
     w.ident(table);
     w.push(" AS ");
     w.ident(alias);
+    w.push(beside);
     w.push(" WHERE ");
     if scoped {
         w.push("\"zn$t\".\"t\" IS NOT NULL AND ");
@@ -266,6 +272,7 @@ fn aggregate_in(q: &Aggregate, scoped: bool) -> Result<Statement, RenderError> {
     }
     let mut w = Writer::for_read(q.tenant.0);
     w.enter(&q.from.alias)?;
+    let shown = Masked::new(&mut w, &q.masks, &q.from.alias)?;
     if scoped {
         open_scope(&mut w);
     }
@@ -275,7 +282,7 @@ fn aggregate_in(q: &Aggregate, scoped: bool) -> Result<Statement, RenderError> {
         if i > 0 {
             w.push(", ");
         }
-        w.col(g)?;
+        shown.col(&mut w, g)?;
         out_alias(&mut w, scoped, i);
         i += 1;
     }
@@ -285,7 +292,7 @@ fn aggregate_in(q: &Aggregate, scoped: bool) -> Result<Statement, RenderError> {
         }
         w.push(agg_name(*agg));
         match (agg, col) {
-            (_, Some(c)) => w.col(c)?,
+            (_, Some(c)) => shown.col(&mut w, c)?,
             (Agg::Count, None) => w.push("*"),
             (a, None) => return Err(RenderError::MeasureWithoutColumn(*a)),
         }
@@ -293,15 +300,16 @@ fn aggregate_in(q: &Aggregate, scoped: bool) -> Result<Statement, RenderError> {
         out_alias(&mut w, scoped, i);
         i += 1;
     }
-    from_where(&mut w, &q.from.table, &q.from.alias, scoped);
+    let (table, alias) = (&q.from.table, &q.from.alias);
+    from_beside(&mut w, table, alias, shown.lateral(), scoped);
     and_filter(&mut w, &q.filter)?;
     for (n, g) in q.group_by.iter().enumerate() {
         w.push(if n == 0 { " GROUP BY " } else { ", " });
-        w.col(g)?;
+        shown.col(&mut w, g)?;
     }
     for (n, g) in q.group_by.iter().enumerate() {
         w.push(if n == 0 { " ORDER BY " } else { ", " });
-        w.col(g)?;
+        shown.col(&mut w, g)?;
         w.push(" ASC NULLS LAST");
     }
     limit_offset(&mut w, q.limit, None, scoped);
@@ -1204,3 +1212,7 @@ pub use bulk::bulk_insert;
 mod listed;
 pub use listed::listed;
 pub(crate) use listed::listed_rows;
+
+// Appended: columns shown on some rows only (#1080).
+mod masks;
+use masks::Masked;

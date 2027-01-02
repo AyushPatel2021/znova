@@ -61,6 +61,7 @@ fn items_with_groups(tenant: i64, scope: &Cond) -> Read {
         names: zn_sql::query::Names::default(),
         keyset: None,
         arms: Vec::new(),
+        masks: Vec::new(),
     }
 }
 
@@ -94,11 +95,13 @@ fn groups_with_items(tenant: i64, cap: u32) -> Read {
             files: Vec::new(),
             order: vec![asc("n1", "id")],
             cap,
+            masks: Vec::new(),
         }],
         count: Some(10),
         names: zn_sql::query::Names::default(),
         keyset: None,
         arms: Vec::new(),
+        masks: Vec::new(),
     }
 }
 
@@ -443,11 +446,13 @@ fn items_by_amount(offset: Option<u32>) -> Read {
             files: Vec::new(),
             order: vec![asc("n1", "id")],
             cap: 10,
+            masks: Vec::new(),
         }],
         count: None,
         names: zn_sql::query::Names::default(),
         keyset: None,
         arms: Vec::new(),
+        masks: Vec::new(),
     }
 }
 

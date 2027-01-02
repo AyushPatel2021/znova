@@ -223,6 +223,8 @@ pub async fn records(
             measures,
             filter: rows.clone(),
             limit: Some(asked_groups),
+            // The groups and their records hide the same values: both take the plan's masks.
+            masks: plan.read.masks.clone(),
         },
         key_refs: key_joins,
         records: plan.group_records(&ident(RECORDS_ALIAS)?, &keys, &rows, asked.cap, path)?,

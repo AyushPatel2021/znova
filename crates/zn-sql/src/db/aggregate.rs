@@ -345,6 +345,7 @@ mod tests {
             measures: vec![(Agg::Count, None)],
             filter: Cond::True,
             limit,
+            masks: Vec::new(),
         };
         // A group (every page of it) and an exact count read every row the filter matches.
         assert!(aggregate(vec![col("t0", "state")], Some(50)).whole());
@@ -366,6 +367,7 @@ mod tests {
             names: Names::default(),
             keyset: None,
             arms: vec![],
+            masks: Vec::new(),
         };
         assert!(!page.whole(), "a page");
         // A capped count, a nested list (an aggregate inside a lateral, over a limited page) and a
@@ -385,6 +387,7 @@ mod tests {
                 files: vec![],
                 order: vec![],
                 cap: 20,
+                masks: Vec::new(),
             }],
             refs: vec![RefJoin {
                 column: col("t0", "customer"),

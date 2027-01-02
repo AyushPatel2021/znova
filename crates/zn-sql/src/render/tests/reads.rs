@@ -50,6 +50,7 @@ fn lines() -> Nested {
             nulls_first: true,
         }],
         cap: 100,
+        masks: Vec::new(),
     }
 }
 
@@ -63,6 +64,7 @@ fn read_of(refs: Vec<RefJoin>, nested: Vec<Nested>, count: Option<u32>) -> Read 
         names: crate::query::Names::default(),
         keyset: None,
         arms: Vec::new(),
+        masks: Vec::new(),
     }
 }
 

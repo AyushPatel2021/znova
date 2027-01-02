@@ -65,6 +65,7 @@ fn board() -> Result<GroupedRead, Box<dyn std::error::Error>> {
             measures: vec![(Agg::Count, None), (Agg::Sum, Some(col("t0", "amount")?))],
             filter: visible.clone(),
             limit: Some(20),
+            masks: Vec::new(),
         },
         key_refs: vec![],
         records: GroupRecords {
@@ -98,6 +99,7 @@ fn board() -> Result<GroupedRead, Box<dyn std::error::Error>> {
             cap: 20,
             names: vec![],
             path: zn_sql::query::KeyPath::Index,
+            masks: Vec::new(),
         },
     })
 }

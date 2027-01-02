@@ -589,11 +589,13 @@ fn items_by_amount(tenant: i64, limit: u32) -> zn_sql::query::Read {
                 nulls_first: false,
             }],
             cap: 1,
+            masks: Vec::new(),
         }],
         count: None,
         names: Names::default(),
         keyset: None,
         arms: Vec::new(),
+        masks: Vec::new(),
     }
 }
 
@@ -917,6 +919,7 @@ fn px_split_read(
         names: zn_sql::query::Names::default(),
         keyset: keyset.map(Box::new),
         arms: Vec::new(),
+        masks: Vec::new(),
     }
 }
 

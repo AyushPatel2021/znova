@@ -239,6 +239,7 @@ pub async fn group(
             measures,
             filter,
             limit: Some(limit),
+            masks: Vec::new(),
         })
         .await
         .map_err(|e| ApiError::read(&e))?;

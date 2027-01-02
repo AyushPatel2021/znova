@@ -31,6 +31,7 @@
 //! text assembled afterwards (placeholders carry their numbers, so the order of text does not matter).
 
 use super::cond::and_filter;
+use super::masks::Masked;
 use super::writer::{TENANT, Writer};
 use super::{TENANT_SETTING, check_limit, from_where, limit_offset, order};
 use crate::error::RenderError;
@@ -182,11 +183,13 @@ fn page(w: &mut Writer, q: &Read, scoped: bool, chain: Option<&[Cond]>) -> Resul
         }
     }
     let parts = shared(w, mark, chain.unwrap_or_default(), and_filter)?;
+    let shown = Masked::new(w, &q.masks, &root.from.alias)?;
+    w.push(shown.lateral());
     for r in &q.refs {
-        ref_join(w, r)?;
+        ref_join(w, r, &shown)?;
     }
     for f in &q.files {
-        file_join(w, f)?;
+        file_join(w, f, &shown)?;
     }
     for (i, n) in q.nested.iter().enumerate() {
         nested(w, n, i)?;
@@ -201,7 +204,7 @@ fn page(w: &mut Writer, q: &Read, scoped: bool, chain: Option<&[Cond]>) -> Resul
         if i > 0 {
             w.push(", ");
         }
-        w.col(c)?;
+        shown.col(w, c)?;
         out(w, &mut n);
     }
     ref_columns(w, &q.refs, &mut n);
@@ -212,6 +215,7 @@ fn page(w: &mut Writer, q: &Read, scoped: bool, chain: Option<&[Cond]>) -> Resul
         w.push("\".\"a\"");
         out(w, &mut n);
     }
+    shown.flags(w, &mut n);
     w.push(" FROM ");
     if cuts_first(q) {
         // The page of root rows first, under the root's own alias, so the joins, the nested arrays
@@ -263,8 +267,13 @@ fn page(w: &mut Writer, q: &Read, scoped: bool, chain: Option<&[Cond]>) -> Resul
 }
 
 /// `[LEFT] JOIN <table> AS <alias> ON <tenant> AND <alias>.id = <column> AND <alias>.tenant_id =
-/// <parent>.tenant_id AND <filter>`. The alias stays in scope for the select list.
-pub(super) fn ref_join(w: &mut Writer, r: &RefJoin) -> Result<(), RenderError> {
+/// <parent>.tenant_id AND <filter>`, `<column>` as the parent's masks show it. The alias stays in scope
+/// for the select list.
+pub(super) fn ref_join(
+    w: &mut Writer,
+    r: &RefJoin,
+    parent: &Masked<'_>,
+) -> Result<(), RenderError> {
     w.enter(&r.from.alias)?;
     w.push(if r.inner { " JOIN " } else { " LEFT JOIN " });
     w.ident(&r.from.table);
@@ -275,7 +284,7 @@ pub(super) fn ref_join(w: &mut Writer, r: &RefJoin) -> Result<(), RenderError> {
     w.push(" AND ");
     w.ident(&r.from.alias);
     w.push(".\"id\" = ");
-    w.col(&r.column)?;
+    parent.col(w, &r.column)?;
     w.push(" AND ");
     w.ident(&r.from.alias);
     w.push(".\"tenant_id\" = ");
@@ -308,7 +317,8 @@ fn nested(w: &mut Writer, n: &Nested, i: usize) -> Result<(), RenderError> {
             .iter()
             .map(|r| 1 + usize::from(r.display.is_some()))
             .sum::<usize>()
-        + FILE_WIDTH * n.files.len();
+        + FILE_WIDTH * n.files.len()
+        + n.masks.len();
     w.push(" LEFT JOIN LATERAL (SELECT array_agg(ROW(");
     for k in 0..width {
         w.push(if k == 0 {
@@ -342,11 +352,13 @@ fn nested(w: &mut Writer, n: &Nested, i: usize) -> Result<(), RenderError> {
     w.push(".\"tenant_id\"");
     and_filter(w, &n.filter)?;
     let filter = w.sql.split_off(mark);
+    let shown = Masked::new(w, &n.masks, &n.from.alias)?;
+    w.push(shown.lateral());
     for r in &n.refs {
-        ref_join(w, r)?;
+        ref_join(w, r, &shown)?;
     }
     for f in &n.files {
-        file_join(w, f)?;
+        file_join(w, f, &shown)?;
     }
     let joins = w.sql.split_off(mark);
     w.push("SELECT ");
@@ -355,11 +367,12 @@ fn nested(w: &mut Writer, n: &Nested, i: usize) -> Result<(), RenderError> {
         if j > 0 {
             w.push(", ");
         }
-        w.col(c)?;
+        shown.col(w, c)?;
         out(w, &mut k);
     }
     ref_columns(w, &n.refs, &mut k);
     file_columns(w, &n.files, &mut k);
+    shown.flags(w, &mut k);
     for (j, o) in n.order.iter().enumerate() {
         w.push(", ");
         w.col(&o.col)?;
@@ -559,8 +572,8 @@ fn remaining(w: &mut Writer, i: usize, limit: &str, tag: &str) {
 /// alias the statement names outside the page, in name order: the select list (sort keys read for
 /// a cursor included), the order applied again over the page, each join's column and scope, each
 /// file join's column, each nested read's join, scope, columns, order and joins (a nested read's
-/// file joins name only its own alias). `tenant_id` is named by every join's tenant
-/// match. A column missed here would fail the statement (no such column), never change its rows.
+/// file joins name only its own alias), and the condition of every mask. `tenant_id` is named by every
+/// join's tenant match. A column missed here would fail the statement (no such column), never change its rows.
 pub(super) fn read_columns(q: &Read) -> Vec<Ident> {
     let alias = &q.root.from.alias;
     let mut named: BTreeSet<&Ident> = BTreeSet::new();
@@ -589,6 +602,12 @@ pub(super) fn read_columns(q: &Read) -> Vec<Ident> {
         for r in &n.refs {
             ref_names(r, alias, &mut named);
         }
+        for m in &n.masks {
+            cond_names(&m.shown, alias, &mut named);
+        }
+    }
+    for m in &q.masks {
+        cond_names(&m.shown, alias, &mut named);
     }
     let mut out: Vec<Ident> = [TENANT_COLUMN, "id"]
         .iter()
@@ -670,8 +689,13 @@ pub fn guarded_read(q: &Read, until: &str) -> Result<Statement, RenderError> {
 
 /// `LEFT JOIN "zn_file" AS <file> ON <tenant> AND <file>.id = <column> AND <file>.tenant_id =
 /// <parent>.tenant_id LEFT JOIN "zn_blob" AS <blob> ON <tenant> AND <blob>.id = <file>.blob_id AND
-/// <blob>.tenant_id = <file>.tenant_id`. Both aliases stay in scope for the select list.
-pub(super) fn file_join(w: &mut Writer, f: &FileJoin) -> Result<(), RenderError> {
+/// <blob>.tenant_id = <file>.tenant_id`, `<column>` as the parent's masks show it. Both aliases stay in
+/// scope for the select list.
+pub(super) fn file_join(
+    w: &mut Writer,
+    f: &FileJoin,
+    parent: &Masked<'_>,
+) -> Result<(), RenderError> {
     w.enter(&f.file)?;
     w.push(" LEFT JOIN \"");
     w.push(crate::files::FILE_TABLE);
@@ -682,7 +706,7 @@ pub(super) fn file_join(w: &mut Writer, f: &FileJoin) -> Result<(), RenderError>
     w.push(" AND ");
     w.ident(&f.file);
     w.push(".\"id\" = ");
-    w.col(&f.column)?;
+    parent.col(w, &f.column)?;
     w.push(" AND ");
     w.ident(&f.file);
     w.push(".\"tenant_id\" = ");

@@ -29,6 +29,7 @@ fn every_statement_that_only_reads_writes_not_exists() {
         measures: vec![(Agg::Count, None)],
         filter: no_group("l"),
         limit: None,
+        masks: Vec::new(),
     };
     let page = Read {
         root: plain(),
@@ -39,6 +40,7 @@ fn every_statement_that_only_reads_writes_not_exists() {
         names: crate::query::Names::default(),
         keyset: None,
         arms: vec![],
+        masks: Vec::new(),
     };
     let cases = [
         ("select", select(&plain())),
