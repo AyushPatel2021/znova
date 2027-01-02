@@ -190,8 +190,60 @@ fn a_failed_draw_answers_by_its_cause() {
         "{:?}",
         missed.fix
     );
+    // The two-digit year and a given number's own date (#1011): a text and a fix each.
+    for (rule, message, fix) in [
+        (
+            zn_sql::sequence::YEAR_OUTSIDE,
+            "more than 50 years back or 49 ahead",
+            "check the year",
+        ),
+        (
+            zn_sql::sequence::KEPT_PARTS,
+            "shows no real date",
+            "correct the number",
+        ),
+    ] {
+        let answer = draw_error(&DbError::Series {
+            rule,
+            ids: vec![15],
+        });
+        assert_eq!(
+            (answer.status, answer.code),
+            (StatusCode::CONFLICT, code::SEQUENCE_SERIES)
+        );
+        assert_eq!(
+            answer.extra.as_deref(),
+            Some(&("id", serde_json::json!(15)))
+        );
+        assert!(answer.message.contains(message), "{}", answer.message);
+        assert!(
+            answer.fix.as_deref().is_some_and(|f| f.contains(fix)),
+            "{:?}",
+            answer.fix
+        );
+    }
     let max = draw_error(&DbError::CounterMax);
     assert_eq!((max.status, max.code), (StatusCode::CONFLICT, "ZN-S351"));
+    // A drawn number another record holds: the unique rule's code, whatever the index is called.
+    let failed = |state: &str| DbError::Query {
+        sqlstate: Some(state.to_owned()),
+        constraint: Some("sales_order__number__uq".to_owned()),
+        message: "refused".to_owned(),
+    };
+    let taken = draw_error(&failed("23505"));
+    assert_eq!(
+        (taken.status, taken.code),
+        (StatusCode::CONFLICT, code::UNIQUE)
+    );
+    assert!(
+        taken
+            .fix
+            .as_deref()
+            .is_some_and(|f| f.contains("next free number")),
+        "{:?}",
+        taken.fix
+    );
+    assert_ne!(draw_error(&failed("23514")).code, code::UNIQUE);
     let other = draw_error(&DbError::Connect("down".into()));
     assert_eq!(other.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
@@ -224,7 +276,7 @@ fn the_meter_counts_draws_per_kind_and_refusals_by_their_code_only() {
     meter.refused(&answer(code::SEQUENCE_SERIES));
     meter.refused(&draw_error(&DbError::CounterMax));
     // Other answers, near ones included, count nothing.
-    for c in ["ZN-H416", "ZN-H818", "ZN-H819", "ZN-S353", "ZN-S350"] {
+    for c in ["ZN-H417", "ZN-H818", "ZN-H819", "ZN-S353", "ZN-S350"] {
         meter.refused(&answer(c));
     }
     assert_eq!(
@@ -237,6 +289,7 @@ fn the_meter_counts_draws_per_kind_and_refusals_by_their_code_only() {
             series: 2,
             held: 1,
             exhausted: 2,
+            taken: 1,
         }
     );
 }

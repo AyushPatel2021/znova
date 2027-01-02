@@ -21377,7 +21377,9 @@ time zone.
 - **The reset period** names the series' period key: `""` (never), `YYYY`, `YYYY-MM` or `YYYY-MM-DD` of the date.
   A format must show its period: `year` needs `{year}` or `{yy}`, `month` a year part and `{month}`, `day` a year
   part, `{month}` and `{day}` (`ZN-E432`), or two periods would issue the same text. A date part without a reset is
-  allowed (decoration; the counter continues).
+  allowed (decoration; the counter continues). `{yy}` tells years apart only within 100 years, so where a resetting
+  format shows `{yy}` without `{year}` the draw numbers only dates from 50 calendar years before the tenant's this
+  year to 49 after it, and refuses any other (`409 ZN-H812`; "As built", "Two digits of the year", #1011).
 - **The scope** lists fields whose values pick the series: `ref` (a company), `enum`, `string` or `int`, stored, of
   the model, visible to the declaring module. Every company-owned model that numbers per company
   names its company field here; nothing about companies is special in the framework (rule 5). A null scope value is
@@ -21632,9 +21634,11 @@ time zone.
   is added to an existing model). It is **whole with respect to the trash**: unlike the indexes of 7.13 part 2, it
   carries no `deleted_at IS NULL`, so a trashed record keeps its number and no other record can take it, as an
   import key stays bound (7.13 is amended in this pull request). Built concurrently on an existing table (section 5;
-  the column is new and null, so the build cannot fail on duplicates). The counter makes a duplicate impossible on
-  the normal path; the index is the proof, and it catches an explicit value that collides (`409 ZN-H416` with its
-  `conflicts`, section 3 "Unique conflicts per row").
+  the column is new and null, so the build cannot fail on duplicates). The counter gives each number of a series
+  once, and the format keeps the texts of two series of one scope apart, within the 100 years two digits of a year
+  tell apart (part 2). What is left for the index: an explicit value that collides (`409 ZN-H416` with its
+  `conflicts`, section 3 "Unique conflicts per row"), and a drawn number whose text another record holds already
+  (`409 ZN-H416`, its own message and fix; "As built", "Two digits of the year").
 - **A set number never changes**, for anyone (`409 ZN-H811`): not by an update, an action, a revert to an earlier
   version (7.13: the revert leaves it as it is) or an import's update mode. **Nor does its series**: an update that
   changes a scope field of a numbered record, or moves its date into another period (setting it to null included), is
@@ -21660,7 +21664,8 @@ time zone.
   (`ORD-2612-0040` is December 2026's), never one guessed from the row's date; when the row's date falls in another
   period (or the format shows no full period and the row's date disagrees with the parts it does show), the row is
   refused with `ZN-H812`, a row error the dry run lists, since a kept number in a period other than its record's would
-  break the series rule above. A value that does not match the format is kept and moves no counter. In the page's draw
+  break the series rule above. A field without a declared date has nothing to compare: its number's own parts are
+  the period, whatever today is (#1011). A value that does not match the format is kept and moves no counter. In the page's draw
   (riding or its own statement, as part 3 says), each series' counter moves past both what the page keeps and what it
   draws: `next = GREATEST(next, max_kept + 1) + drawn`, the drawn numbers taking `GREATEST(next, max_kept + 1)`
   onward, so in one page that keeps `ORD-2612-0040` and draws two in that series, the two get 41 and 42 and the
@@ -21751,8 +21756,8 @@ time zone.
 - **Metrics** (rule 20; never a tenant, model or series label): `zn_sequence_draws_total{kind}` (numbers drawn),
   `zn_sequence_refills_total`, `zn_sequence_dropped_total` (fast numbers given up by eviction) and
   `zn_sequence_retries_total` (fast writes retried after a block number hit a kept value),
-  `zn_sequence_refused_total{reason}` (`explicit`, `immutable`, `series`, `held`, `exhausted`). Counter waits show
-  in the lock waits already recorded per endpoint. The draw's statement render and the format renderer are
+  `zn_sequence_refused_total{reason}` (`explicit`, `immutable`, `series`, `held`, `exhausted`, `taken`). Counter
+  waits show in the lock waits already recorded per endpoint. The draw's statement render and the format renderer are
   `[[bench]]`s in the bench gate, with baselines from a machine with valgrind, never a null one.
 - **Concurrency tests** (zn-server and zn-sql, against Postgres; counts and contents, never a wall-clock bound): N
   parallel creates of one gapless series over several connections commit exactly `start` to `start + N - 1`, no gap,
@@ -21886,7 +21891,7 @@ counts, the measured contention, the names of the functions and settings it adde
   migration): rule 0 a record to number without its date, rule 1 a kept number of another period, rule 2 a
   dated record whose series key the counter map misses (#657: it was skipped while its counter moved; unreachable
   while a scope holds only `int8` and `text` values, now refused so the statement rolls back, still one statement at
-  the same budgets), all `ZN-S353` and answered `409 ZN-H812`. (4) A kept number is parsed in Rust (`zn_sql::sequence::kept`: the literal
+  the same budgets), rules 3 and 4 a year outside the window and a kept number of no real date (#1011), all `ZN-S353` and answered `409 ZN-H812`. (4) A kept number is parsed in Rust (`zn_sql::sequence::kept`: the literal
   parts exactly, the fixed-width date parts from both ends, the counter in the middle canonical, no sign, no leading
   zero past its width); its agreement with its record's date is checked in SQL with the draw; no `LIKE` is used
   and every literal of a format is a bound parameter, never pasted (the SQ0 review). A value that does not match
@@ -22017,6 +22022,34 @@ counts, the measured contention, the names of the functions and settings it adde
   - Shipped data records only what the module ships, so a filled date stays the tenant's own. Values left stale
     before this change are not repaired: they heal when an input changes. No `SYNC_VERSION` raise by hand:
     `load.rs` is one of the sources its key hashes.
+- Two digits of the year (#1011; lead, 2026-12-30). An order dated in year 26 by mistake took `ORD-2612-0001` from
+  the series `0026-12`; the first real order of December 2026 drew the same text from its own series, the unique
+  index refused it, its counter rolled back with it, and so did every later one: a whole month without numbers.
+  - *The window* (`Numbered::windowed`, `YEAR_OUTSIDE`, rule 3 of `ZNV07`): a field that declares a date, resets, and
+    shows `{yy}` without `{year}` numbers only the years from 50 before to 49 after the year of `today()`, read in the
+    draw's own statement: exactly 100, so each `{yy}` names one. It is judged when a number is drawn or given,
+    never on another save: a quotation with the wrong year can be written and edited, and the confirm names the
+    record and says to check its year. A numbered record with such a year still saves and stays in its period. With
+    `reset: never` one counter serves every year, so no text repeats and the year stays free. The window moves with
+    today: 1976 numbered in 2026 and 2076 numbered in 2027 share a text, and the index refuses the second. Refused:
+    the century in the counter's key (the texts would still collide), and a window on the date field itself (a date
+    may be right and never numbered).
+  - *A given number of a field without a date* names its own period: its `{year}`, else the one year of the window
+    its `{yy}` names, with its month and day. Before, it was compared with today, so a number of last year was refused
+    with "give the record a date", which such a model has not. Refused now (`KEPT_PARTS`, rule 4): parts that form no
+    real date (31 February), and a `{year}` and `{yy}` that disagree. With a declared date nothing changed.
+  - *The order of the answers*: the null date, the year outside, the other period, the unreal date, the missed
+    series (rules 0, 3, 1, 4, 2), then the counter (`ZN-H454`, `ZN-S351`) and the index (`ZN-H416`). A wrong year
+    often causes the period mismatch, so it answers first. Only the last rule reads what the counter upsert
+    returned, so a refusal by another waits for no counter. Postgres adds the verdicts from left to right in
+    practice and does not promise it: a test pins the order. A rule no field of the draw can break is not sent.
+  - *A drawn number another record holds* answers `409 ZN-H416` with its own text, not `500`, and counts as `taken`
+    in `zn_sequence_refused_total`. Trying again gives the same answer until an administrator creates a record with
+    the next free number, which moves the series past it; the answer says so. That is also how a series blocked
+    before this change goes on. The draw writes only numbers and counters, and upserts the counters, so a unique
+    index it breaks is always a number's.
+  - Still one statement and the same round trips. No counter key changes, and what was accepted before and still is
+    gets the same number, so no `SYNC_VERSION` raise.
 - Repeated numbers name their tenants, and hold them (2026-12-25, lead under autopilot; hardening). (1) Built:
   the run logs each tenant whose rows repeat numbers with its count (a warning with the tenant id, the field and
   the count, never a value), from the same per-tenant read (`Migrator::numbered_duplicates` returns the tenants
@@ -22148,9 +22181,9 @@ counts, the measured contention, the names of the functions and settings it adde
   answer into `Drawn`; `Tx::draw` still answers the records numbered. zn-server's `SequenceMeter` (in
   `records/sequence.rs`, read by the metrics source `Sequences`) counts `zn_sequence_draws_total{kind}` (`gapless`,
   `fast`) and `zn_sequence_refused_total{reason}`: `explicit` (`ZN-H810`), `immutable` (`ZN-H811`), `series`
-  (`ZN-H812`, the draw's three series rules included), `held` (`ZN-H816`, always 0: there is no hold after a restore,
-  7.17 part 6) and `exhausted`
-  (`ZN-S351`), every label value always present, no tenant, model, field or series label. When: on the request
+  (`ZN-H812`, the draw's series rules included), `held` (`ZN-H816`, always 0: there is no hold after a restore,
+  7.17 part 6), `exhausted`
+  (`ZN-S351`) and, since #1011, `taken` (the draw's `ZN-H416`), every label value always present, no tenant, model, field or series label. When: on the request
   routes `key::commit` keeps the draw's answer from its wave (`committed`, through `keep_at`) and counts it only once
   the wave carrying `COMMIT` returned, so a rolled-back or unknown commit counts nothing; an answer that does not
   decode as `Drawn` is logged and counts nothing, an under-count only a bug can cause. It returns `Option<Drawn>`

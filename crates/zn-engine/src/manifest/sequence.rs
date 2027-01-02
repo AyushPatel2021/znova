@@ -272,7 +272,9 @@ impl Format {
             .sum()
     }
 
-    /// Whether the format shows the period `reset` names (`ZN-E432`): two periods never issue the same text.
+    /// Whether the format shows the period `reset` names (`ZN-E432`), so two periods never issue the
+    /// same text. With `{yy}` alone that holds within 100 years, and the draw numbers no others
+    /// (decisions 7.17 part 2).
     #[must_use]
     pub fn shows(&self, reset: Reset) -> bool {
         let has = |wanted: &[Part]| self.parts.iter().any(|p| wanted.contains(p));

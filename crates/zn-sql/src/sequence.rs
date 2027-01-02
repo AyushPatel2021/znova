@@ -17,7 +17,8 @@
 //! of one statement part with another: the planner estimates each part at one row and loops, which
 //! grew with ids times series (#615: 1,000 records over 1,000 series took over a second, the map
 //! 50 ms). A record whose declared
-//! date is null raises `ZNV07` (`ZN-S353`), and so does a kept value whose date parts disagree with
+//! date is null raises `ZNV07` (`ZN-S353`), and so do a date whose year two digits cannot tell apart
+//! ([`Numbered::windowed`]) and a kept value whose date parts disagree with
 //! its record's date, and a record whose series the counter map misses (never skipped while its
 //! counter moves, #657). Nothing else is written: `version`, `updated_at` and `updated_by` stay as the
 //! transaction's first write set them.
@@ -51,7 +52,9 @@ pub const WIDTH_MAX: u8 = 18;
 /// The counter table's fill factor: a hot row's updates stay HOT (no indexed column changes).
 pub const FILL_FACTOR: u8 = 70;
 /// The SQLSTATE the draw raises through `zn_guard` for a record it cannot number in its series
-/// (`ZN-S353`): rule [`DATE_NULL`], [`KEPT_PERIOD`] or [`SERIES_MISSED`].
+/// (`ZN-S353`): rule [`DATE_NULL`], [`KEPT_PERIOD`], [`SERIES_MISSED`], [`YEAR_OUTSIDE`] or
+/// [`KEPT_PARTS`]. The draw judges them in the order 0, 3, 1, 4, 2: a wrong year often causes the
+/// period mismatch, and rule 2 alone reads what the counter upsert returns.
 pub const SERIES_STATE: &str = "ZNV07";
 /// `ZNV07` rule 0: a record to number whose declared series date is null at the draw.
 pub const DATE_NULL: u32 = 0;
@@ -61,6 +64,16 @@ pub const KEPT_PERIOD: u32 = 1;
 /// stay unnumbered while its counter moved (#657). Unreachable while a scope holds only `int8` and
 /// `text` values ([`ScopeKind`]): equal keys print the same text.
 pub const SERIES_MISSED: u32 = 2;
+/// `ZNV07` rule 3: a record to number, or keeping a number, whose date is outside the 100 years a
+/// two-digit year tells apart ([`Numbered::windowed`]).
+pub const YEAR_OUTSIDE: u32 = 3;
+/// `ZNV07` rule 4: a kept number of a field without a date whose parts form no real date, or whose
+/// `{year}` and `{yy}` disagree.
+pub const KEPT_PARTS: u32 = 4;
+/// The calendar years before the tenant's this year that a `{yy}` format numbers.
+pub const YEARS_BACK: u8 = 50;
+/// The calendar years after it: with [`YEARS_BACK`] and this year, exactly 100.
+pub const YEARS_AHEAD: u8 = 49;
 /// The name of the counter's range check, whose violation is `ZN-S351`.
 pub const NEXT_CHECK: &str = "zn_sequence_counter__next__ck";
 
@@ -129,7 +142,7 @@ pub struct Numbered {
     pub reset: Reset,
     /// The scope columns, in declaration order (0 to 4).
     pub scope: Vec<Ident>,
-    /// The series date column; `None`: the tenant's today.
+    /// The series date column; `None`: the tenant's today, and a kept number's own date parts.
     pub date: Option<Ident>,
     pub assign: Assign,
     /// The first number of a new series (1 to [`COUNTER_MAX`]).
@@ -596,19 +609,13 @@ pub fn draw(d: &Draw<'_>) -> Result<Statement, RenderError> {
         );
         w.bound(Value::Text(column(|k| k.day.map(i64::from))), "int4", "[]");
         w.push(") AS \"v\" (\"id\", \"n\", \"year\", \"yy\", \"month\", \"day\"))");
-        let kdate = date_of(f, "t");
         sep(&mut w);
         let _ = write!(
             w.sql,
-            "\"q{i}\" AS (SELECT \"t\".\"id\", {} AS \"scope\", COALESCE({}, '') AS \"period\", \
-             \"v\".\"n\", ((\"v\".\"year\" IS NULL OR \"v\".\"year\" = extract(year FROM {kdate})) \
-             AND (\"v\".\"yy\" IS NULL OR \"v\".\"yy\" = extract(year FROM {kdate})::int4 % 100) \
-             AND (\"v\".\"month\" IS NULL OR \"v\".\"month\" = extract(month FROM {kdate})) \
-             AND (\"v\".\"day\" IS NULL OR \"v\".\"day\" = extract(day FROM {kdate}))) IS TRUE AS \
-             \"ok\" FROM \"v{i}\" AS \"v\" JOIN ",
-            scope_of(f, "t"),
-            period_key(f.reset, &kdate),
+            "\"q{i}\" AS (SELECT \"t\".\"id\", {} AS \"scope\", ",
+            scope_of(f, "t")
         );
+        kept_series(&mut w, f, *i);
         w.ident(table);
         w.push(" AS \"t\" ON \"t\".\"tenant_id\" = ");
         w.push(TENANT);
@@ -748,27 +755,9 @@ pub fn draw(d: &Draw<'_>) -> Result<Statement, RenderError> {
         updates.push(u);
     }
     // The verdicts and the count of numbered records.
-    let union = |prefix: &str, cond: &str| {
-        let mut s = String::new();
-        for (n, (i, _, _)) in all.iter().enumerate() {
-            if n > 0 {
-                s.push_str(" UNION ALL ");
-            }
-            let _ = write!(s, "SELECT \"id\" FROM \"{prefix}{i}\" WHERE {cond}");
-        }
-        s
-    };
-    let _ = write!(
-        w.sql,
-        " SELECT zn_guard(ARRAY(SELECT \"z\".\"id\" FROM ({}) AS \"z\" ORDER BY \"z\".\"id\" LIMIT \
-         10), '{SERIES_STATE}', 0, {DATE_NULL}) + zn_guard(ARRAY(SELECT \"z\".\"id\" FROM ({}) AS \
-         \"z\" ORDER BY \"z\".\"id\" LIMIT 10), '{SERIES_STATE}', 0, {KEPT_PERIOD}) + \
-         zn_guard(ARRAY(SELECT \"z\".\"id\" FROM ({}) AS \"z\" ORDER BY \"z\".\"id\" LIMIT 10), \
-         '{SERIES_STATE}', 0, {SERIES_MISSED}) AS \"refused\", (0",
-        union("k", "\"d\" IS NULL"),
-        union("q", "NOT \"ok\""),
-        union("r", "\"num\" IS NULL AND \"d\" IS NOT NULL"),
-    );
+    w.push(" SELECT ");
+    verdicts(&mut w, &all);
+    w.push(" AS \"refused\", (0");
     for u in updates {
         let _ = write!(w.sql, " + (SELECT count(*) FROM \"u{u}\")");
     }
@@ -1494,5 +1483,123 @@ impl crate::Tx {
                 "the tenant's today answered another shape".to_owned(),
             )),
         }
+    }
+}
+
+// ── The two-digit year and a kept number's own date | #1011 ──
+
+impl Numbered {
+    /// Whether the number shows only two digits of its period's year, taken from a declared date:
+    /// two centuries then print one text while their counters run apart, so the draw takes only
+    /// the years [`YEARS_BACK`] before to [`YEARS_AHEAD`] after the tenant's this year, and every
+    /// `{yy}` names one of them. Without a reset one counter serves every year and no text repeats;
+    /// without a date the year is today's.
+    #[must_use]
+    pub fn windowed(&self) -> bool {
+        self.date.is_some()
+            && self.reset != Reset::Never
+            && self.parts.contains(&Part::Yy)
+            && !self.parts.contains(&Part::Year)
+    }
+}
+
+/// The rest of `q{i}` up to its join: the period, counter and agreement (`ok`) of each kept number
+/// of `v{i}`, its record on `t`. With a declared date the period is the date's and every part the
+/// number shows must match it. Without one the number names its own: today says nothing about a
+/// number given later, and the record has no date to correct.
+fn kept_series(w: &mut Writer, f: &Numbered, i: usize) {
+    if f.date.is_some() {
+        let date = date_of(f, "t");
+        let _ = write!(
+            w.sql,
+            "COALESCE({}, '') AS \"period\", \"v\".\"n\", ((\"v\".\"year\" IS NULL OR \
+             \"v\".\"year\" = extract(year FROM {date})) AND (\"v\".\"yy\" IS NULL OR \"v\".\"yy\" = \
+             extract(year FROM {date})::int4 % 100) AND (\"v\".\"month\" IS NULL OR \"v\".\"month\" = \
+             extract(month FROM {date})) AND (\"v\".\"day\" IS NULL OR \"v\".\"day\" = extract(day \
+             FROM {date}))) IS TRUE AS \"ok\"",
+            period_key(f.reset, &date),
+        );
+        if f.windowed() {
+            let _ = write!(w.sql, ", {date} AS \"d\"");
+        }
+        let _ = write!(w.sql, " FROM \"v{i}\" AS \"v\" JOIN ");
+        return;
+    }
+    let first = format!("(extract(year FROM {})::int4 - {YEARS_BACK})", today());
+    // The day is compared with its month's last one, never built into a date: 31 February would
+    // raise `22008`. A number that shows no year may name 29 February.
+    let _ = write!(
+        w.sql,
+        "{} AS \"period\", \"v\".\"n\", ((\"v\".\"year\" IS NULL OR \"v\".\"yy\" IS NULL OR \
+         \"v\".\"year\" % 100 = \"v\".\"yy\") AND (\"v\".\"month\" IS NULL OR \"v\".\"day\" IS NULL \
+         OR \"v\".\"day\" <= extract(day FROM make_date(COALESCE(\"v\".\"y\", 2000), \"v\".\"month\", \
+         1) + interval '1 month -1 day'))) IS TRUE AS \"ok\" FROM (SELECT \"v\".*, \
+         COALESCE(\"v\".\"year\", {first} + (\"v\".\"yy\" - {first} % 100 + 100) % 100) AS \"y\" FROM \
+         \"v{i}\" AS \"v\") AS \"v\" JOIN ",
+        parts_key(f.reset),
+    );
+}
+
+/// [`period_key`] of the date parts a number shows (its resolved year `y`, `month` and `day` on
+/// `v`), the same text for the same period. Its parts are there: a format shows its period
+/// (`ZN-E432`).
+fn parts_key(reset: Reset) -> String {
+    let part = |name: &str, width: u8| format!("lpad(\"v\".\"{name}\"::text, {width}, '0')");
+    let (year, month, day) = (part("y", 4), part("month", 2), part("day", 2));
+    match reset {
+        Reset::Never => "''::text".to_owned(),
+        Reset::Year => year,
+        Reset::Month => format!("{year} || '-' || {month}"),
+        Reset::Day => format!("{year} || '-' || {month} || '-' || {day}"),
+    }
+}
+
+/// The verdicts of the draw over `all` targets (`(i, table, target)`), added in the order they are
+/// judged: one rule answers, and each but the last is judged before the counter upsert runs, so a
+/// refusal by it waits for no counter. A rule no target can break is left out.
+fn verdicts(w: &mut Writer, all: &[(usize, &Ident, &Target<'_>)]) {
+    let today = today();
+    let outside = format!(
+        "extract(year FROM \"d\") NOT BETWEEN extract(year FROM {today}) - {YEARS_BACK} AND \
+         extract(year FROM {today}) + {YEARS_AHEAD}"
+    );
+    let windowed = |t: &Target<'_>| t.field.windowed();
+    let dated = |t: &Target<'_>| t.field.date.is_some();
+    let rows = |prefix: &str, cond: &str, of: &dyn Fn(&Target<'_>) -> bool| -> Vec<String> {
+        all.iter()
+            .filter(|(_, _, t)| of(t))
+            .map(|(i, _, _)| format!("SELECT \"id\" FROM \"{prefix}{i}\" WHERE {cond}"))
+            .collect()
+    };
+    let mut years = rows("k", &outside, &windowed);
+    years.extend(rows("q", &outside, &|t| windowed(t) && !t.kept.is_empty()));
+    let judged = [
+        (DATE_NULL, rows("k", "\"d\" IS NULL", &|_| true)),
+        (YEAR_OUTSIDE, years),
+        (KEPT_PERIOD, rows("q", "NOT \"ok\"", &dated)),
+        (
+            KEPT_PARTS,
+            rows("q", "NOT \"ok\"", &|t| !dated(t) && !t.kept.is_empty()),
+        ),
+        (
+            SERIES_MISSED,
+            rows("r", "\"num\" IS NULL AND \"d\" IS NOT NULL", &|_| true),
+        ),
+    ];
+    let mut first = true;
+    for (rule, ids) in judged {
+        if ids.is_empty() {
+            continue;
+        }
+        if !first {
+            w.push(" + ");
+        }
+        first = false;
+        let _ = write!(
+            w.sql,
+            "zn_guard(ARRAY(SELECT \"z\".\"id\" FROM ({}) AS \"z\" ORDER BY \"z\".\"id\" LIMIT 10), \
+             '{SERIES_STATE}', 0, {rule})",
+            ids.join(" UNION ALL "),
+        );
     }
 }

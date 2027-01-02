@@ -166,32 +166,16 @@ pub(crate) fn series_moved(id: i64) -> ApiError {
     .fix("keep the scope fields, and the date inside the period its number shows")
 }
 
-/// The answer to a failed draw: `409 ZN-H812` for a record without a date, keeping a number of
-/// another period or whose series the counter map missed (`ZN-S353`, each rule its own message and
-/// fix), `409 ZN-S351` for a counter at its maximum, else the database's.
+/// The answer to a failed draw: `409 ZN-H812` for a record without a date, dated in a year its
+/// number's two digits cannot tell apart, keeping a number of another period or of no real date,
+/// or whose series the counter map missed (`ZN-S353`, each rule its own message and fix), `409
+/// ZN-S351` for a counter at its maximum, `409 ZN-H416` for a drawn number another record holds
+/// already (the draw writes only numbers and its counter, which it upserts, so a unique index it
+/// breaks is a number's), else the database's.
 pub(crate) fn draw_error(e: &DbError) -> ApiError {
     match e {
         DbError::Series { rule, ids } => {
-            let (message, fix) = if *rule == zn_sql::sequence::SERIES_MISSED {
-                (
-                    format!(
-                        "{} record(s) to number match no counter of their series; nothing was \
-                         written",
-                        ids.len()
-                    ),
-                    "a fault of the server, not of the record: try again, and report it if it \
-                     repeats",
-                )
-            } else {
-                (
-                    format!(
-                        "{} record(s) to number have no series date, or keep a number of another \
-                         period than their date",
-                        ids.len()
-                    ),
-                    "give the record a date, inside the period its kept number shows",
-                )
-            };
+            let (message, fix) = series_refused(*rule, ids.len());
             let mut answer =
                 ApiError::new(StatusCode::CONFLICT, code::SEQUENCE_SERIES, message).fix(fix);
             if let Some(id) = ids.first() {
@@ -203,6 +187,15 @@ pub(crate) fn draw_error(e: &DbError) -> ApiError {
             StatusCode::CONFLICT,
             e.code(),
             "the series' counter is at its maximum; it is never wrapped",
+        ),
+        _ if e.sqlstate() == Some("23505") => ApiError::new(
+            StatusCode::CONFLICT,
+            code::UNIQUE,
+            "the next number of the series is already taken",
+        )
+        .fix(
+            "an administrator creates a record with the next free number, which moves the series \
+             past it",
         ),
         _ => ApiError::db(e),
     }
@@ -240,12 +233,15 @@ pub(crate) fn update(
 /// The reasons a numbered write is refused, as the metrics label them, each with the answer code
 /// that counts it (`zn_sequence_refused_total{reason}`, decisions 7.17 part 7). `ZN-H816` is the
 /// answer of a field held after a point-in-time restore (`SQ4a`), counted as soon as it exists.
-pub const REFUSALS: [(&str, &str); 5] = [
+/// `ZN-H416` is counted for the draw's own clash only: a unique rule a write breaks itself never
+/// passes the meter.
+pub const REFUSALS: [(&str, &str); 6] = [
     ("explicit", code::SEQUENCE_EXPLICIT),
     ("immutable", code::SEQUENCE_IMMUTABLE),
     ("series", code::SEQUENCE_SERIES),
     ("held", "ZN-H816"),
     ("exhausted", "ZN-S351"),
+    ("taken", code::UNIQUE),
 ];
 
 /// What the draws of this process gave and refused since start: the numbers the draw statement gave
@@ -255,7 +251,7 @@ pub const REFUSALS: [(&str, &str); 5] = [
 pub struct SequenceMeter {
     gapless: AtomicU64,
     fast: AtomicU64,
-    refused: [AtomicU64; 5],
+    refused: [AtomicU64; 6],
 }
 
 /// A snapshot of [`SequenceMeter`].
@@ -276,6 +272,8 @@ pub struct SequenceStat {
     pub held: u64,
     /// `409 ZN-S351`: a counter at its maximum.
     pub exhausted: u64,
+    /// `409 ZN-H416`: a drawn number another record holds already, so its series is blocked.
+    pub taken: u64,
 }
 
 impl SequenceMeter {
@@ -310,7 +308,39 @@ impl SequenceMeter {
             series: refused(2),
             held: refused(3),
             exhausted: refused(4),
+            taken: refused(5),
         }
+    }
+}
+
+/// The message and the fix of `n` records the draw refused by `rule` of [`DbError::Series`].
+fn series_refused(rule: u32, n: usize) -> (String, &'static str) {
+    use zn_sql::sequence::{KEPT_PARTS, SERIES_MISSED, YEAR_OUTSIDE, YEARS_AHEAD, YEARS_BACK};
+    match rule {
+        SERIES_MISSED => (
+            format!(
+                "{n} record(s) to number match no counter of their series; nothing was written"
+            ),
+            "a fault of the server, not of the record: try again, and report it if it repeats",
+        ),
+        YEAR_OUTSIDE => (
+            format!(
+                "{n} record(s) to number are dated more than {YEARS_BACK} years back or \
+                 {YEARS_AHEAD} ahead, and the number shows only two digits of the year"
+            ),
+            "check the year of the record's date",
+        ),
+        KEPT_PARTS => (
+            "the given number shows no real date".to_owned(),
+            "correct the number",
+        ),
+        _ => (
+            format!(
+                "{n} record(s) to number have no series date, or keep a number of another period \
+                 than their date"
+            ),
+            "give the record a date, inside the period its kept number shows",
+        ),
     }
 }
 

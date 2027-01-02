@@ -389,7 +389,8 @@ pub(crate) async fn replay<F: Future>(tx: Tx, read: F) -> F::Output {
 ///
 /// # Errors
 /// `422 ZN-H473` an action's answer is larger than a key keeps (rolled back, nothing written; the
-/// other routes store a pointer of fixed size); the draw's refusals (`409 ZN-H812`, `409 ZN-S351`);
+/// other routes store a pointer of fixed size); the draw's refusals (`409 ZN-H812`, `409 ZN-S351`,
+/// `409 ZN-H416`);
 /// a refused audit record (`500`, its `ZN-A56x` in the log; nothing written); the commit errors of
 /// [`ApiError::db`] (`503 ZN-H455` when the outcome is unknown).
 ///

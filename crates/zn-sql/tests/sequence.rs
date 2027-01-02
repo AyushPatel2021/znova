@@ -8,7 +8,8 @@
 //! in one series or over 1,000 series, joins nothing that grows with their product; a kept number
 //! raises a counter that exists, a write that only keeps leaves its `drawn_at` and a drawing one
 //! moves it, under a scope text that needs escaping; a record whose series the counter map misses
-//! is refused, never left unnumbered while its counter moves.
+//! is refused, never left unnumbered while its counter moves; a two-digit year numbers only the 100
+//! years around today; a given number of a field without a date names its own period.
 mod common;
 
 use std::error::Error;
@@ -1409,5 +1410,427 @@ async fn the_day_read_ahead_is_the_one_the_fill_writes() -> Result {
     tx.commit().await?;
     let rows = docs(test.db(), 1).await?;
     assert_eq!(rows[0].3.clone().map(Value::Date), Some(day));
+    Ok(())
+}
+
+// ── The two-digit year and a kept number's own date | #1011 ──
+
+/// The calendar year of the day the transaction's draw takes as today.
+async fn this_year(tx: &Tx) -> Result<i32> {
+    match tx.today().await? {
+        Value::Date(day) => Ok(day.get(..4).unwrap_or_default().parse()?),
+        other => Err(format!("{other:?}").into()),
+    }
+}
+
+/// Draws for one document of company 1 dated 3 December of `year`, its number drawn or, with
+/// `given`, kept; its text, or the draw's refusal. Rolled back after.
+async fn dated_draw(
+    db: &Db,
+    f: &Numbered,
+    year: impl Fn(i32) -> i32,
+    given: bool,
+) -> Result<std::result::Result<String, DbError>> {
+    let tx = db.begin(TenantId(1)).await?;
+    let year = year(this_year(&tx).await?);
+    let day = format!("{year:04}-12-03");
+    let text = format!("D-{:02}12-007", year % 100);
+    let number = given.then_some(text.as_str());
+    let ids = insert_docs(&tx, &[(1, Some(&day), number)], false).await?;
+    let kept: Vec<Kept> = number
+        .and_then(|n| sequence::kept(ids[0], &f.parts, n))
+        .into_iter()
+        .collect();
+    assert_eq!(kept.len(), usize::from(given), "{text}");
+    let drawing = if given { vec![] } else { ids.clone() };
+    let drawn = tx.draw(&one("seq_doc", f, drawing, kept)).await;
+    Ok(match drawn {
+        Ok(_) => {
+            let rows = tx
+                .select(&Select {
+                    tenant: TenantId(1),
+                    from: TableRef {
+                        table: id("seq_doc"),
+                        alias: id("d"),
+                    },
+                    columns: vec![common::col("d", "number")],
+                    filter: Cond::True,
+                    order: vec![],
+                    limit: None,
+                    offset: None,
+                })
+                .await?;
+            tx.rollback().await?;
+            Ok(cell_text(rows.first().and_then(|r| r.first())))
+        }
+        Err(e) => {
+            if let DbError::Series { ids: named, .. } = &e {
+                assert_eq!(*named, ids, "the refusal names the record");
+            }
+            Err(e)
+        }
+    })
+}
+
+/// A format with `{yy}` and no `{year}` numbers exactly the 100 years from 50 back to 49 ahead,
+/// drawn and given; 51 back and 50 ahead share their text with a year inside and are refused.
+#[tokio::test]
+async fn a_two_digit_year_numbers_only_the_hundred_years_around_today() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let f = doc(Assign::Create);
+    for given in [false, true] {
+        for off in [-50, 0, 49] {
+            let got = dated_draw(db, &f, |y| y + off, given).await?;
+            assert!(got.is_ok(), "{off}, given {given}: {got:?}");
+        }
+        for off in [-51, 50, -2000] {
+            let got = dated_draw(db, &f, |y| (y + off).max(1), given).await?;
+            assert!(
+                matches!(
+                    got,
+                    Err(DbError::Series {
+                        rule: sequence::YEAR_OUTSIDE,
+                        ..
+                    })
+                ),
+                "{off}, given {given}: {got:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Year 26 stays free where no two centuries share a text: the format shows the whole year, or one
+/// counter serves every year.
+#[tokio::test]
+async fn any_year_is_numbered_where_no_two_centuries_share_a_text() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    for (format, reset, want) in [
+        ("D-{year}-{n:3}", Reset::Year, "D-0026-001"),
+        ("D-{year}{yy}-{n:3}", Reset::Year, "D-002626-001"),
+        ("D-{yy}-{n:3}", Reset::Never, "D-26-001"),
+    ] {
+        let mut f = doc(Assign::Create);
+        f.parts = parse_format(format);
+        f.reset = reset;
+        let got = dated_draw(db, &f, |_| 26, false).await?;
+        assert_eq!(got, Ok(want.to_owned()), "{format}");
+    }
+    Ok(())
+}
+
+/// A number of `format` without a date field, on `seq_doc.code`.
+fn undated(format: &str, reset: Reset) -> Numbered {
+    Numbered {
+        parts: parse_format(format),
+        reset,
+        scope: vec![],
+        ..tagged()
+    }
+}
+
+/// Keeps `text` as a new document's number of `f`, committed; the draw's refusal otherwise.
+async fn keep(
+    db: &Db,
+    owner: &tokio_postgres::Client,
+    f: &Numbered,
+    text: &str,
+) -> Result<std::result::Result<(), DbError>> {
+    let doc = insert_raw(owner, "kept", Some(text)).await?;
+    let kept: Vec<Kept> = sequence::kept(doc, &f.parts, text).into_iter().collect();
+    assert_eq!(kept.len(), 1, "{text} matches the format");
+    let tx = db.begin(TenantId(1)).await?;
+    if let Err(e) = tx.draw(&one("seq_doc", f, vec![], kept)).await {
+        return Ok(Err(e));
+    }
+    tx.commit().await?;
+    Ok(Ok(()))
+}
+
+/// `(period, next)` of every counter of tenant 1, by period.
+async fn counters(owner: &tokio_postgres::Client) -> Result<Vec<(String, i64)>> {
+    Ok(owner
+        .query(
+            "SELECT period, next FROM zn_sequence_counter WHERE tenant_id = 1 ORDER BY period",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect())
+}
+
+/// Without a date field a given number names its own period: last year's raises last year's
+/// counter and leaves today's series alone, for each reset, and a `{yy}` resolves to the year of
+/// its text inside the 100 years.
+#[tokio::test]
+async fn a_given_number_without_a_date_field_names_its_own_period() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let owner = raw(t.owner_url()).await?;
+    let y = this_year(&db.begin(TenantId(1)).await?).await?;
+    for (format, reset, text, period) in [
+        (
+            "Y{year}-{n:3}",
+            Reset::Year,
+            format!("Y{}-040", y - 1),
+            format!("{}", y - 1),
+        ),
+        (
+            "M{year}{month}-{n:3}",
+            Reset::Month,
+            format!("M{}07-040", y - 1),
+            format!("{}-07", y - 1),
+        ),
+        (
+            "D{yy}{month}{day}-{n:3}",
+            Reset::Day,
+            format!("D{:02}0731-040", (y - 1) % 100),
+            format!("{}-07-31", y - 1),
+        ),
+        (
+            "B{yy}-{n:3}",
+            Reset::Year,
+            format!("B{:02}-040", (y - 50) % 100),
+            format!("{}", y - 50),
+        ),
+        (
+            "A{yy}-{n:3}",
+            Reset::Year,
+            format!("A{:02}-040", (y + 49) % 100),
+            format!("{}", y + 49),
+        ),
+        (
+            "Z{year}-{n:3}",
+            Reset::Year,
+            "Z0026-040".to_owned(),
+            "0026".to_owned(),
+        ),
+        (
+            "N{year}-{n:3}",
+            Reset::Never,
+            format!("N{}-040", y - 1),
+            String::new(),
+        ),
+    ] {
+        owner
+            .batch_execute("DELETE FROM zn_sequence_counter")
+            .await?;
+        let f = undated(format, reset);
+        assert_eq!(keep(db, &owner, &f, &text).await?, Ok(()), "{text}");
+        assert_eq!(counters(&owner).await?, [(period, 41)], "{text}");
+    }
+    // The period of a given number is the draw's own key: a number given for this month is
+    // followed by the next one drawn in it.
+    owner
+        .batch_execute("DELETE FROM zn_sequence_counter")
+        .await?;
+    let f = undated("M{yy}{month}-{n:3}", Reset::Month);
+    let tx = db.begin(TenantId(1)).await?;
+    let Value::Date(day) = tx.today().await? else {
+        return Err("no day".into());
+    };
+    let text = format!("M{}{}-040", &day[2..4], &day[5..7]);
+    let given = insert_raw(&owner, "kept", Some(&text)).await?;
+    let next = insert_raw(&owner, "open", None).await?;
+    let kept: Vec<Kept> = sequence::kept(given, &f.parts, &text).into_iter().collect();
+    tx.draw(&one("seq_doc", &f, vec![next], kept)).await?;
+    tx.commit().await?;
+    assert_eq!(
+        counters(&owner).await?,
+        [(day.get(..7).unwrap_or_default().to_owned(), 42)]
+    );
+    Ok(())
+}
+
+/// Without a date field a given number is refused only when it shows no real date: a day past its
+/// month's end, or a `{year}` and a `{yy}` that disagree. Nothing of it is kept.
+#[tokio::test]
+async fn a_given_number_that_shows_no_real_date_is_refused() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let owner = raw(t.owner_url()).await?;
+    let day = || undated("D{year}{month}{day}-{n:3}", Reset::Day);
+    let both = || undated("B{year}/{yy}-{n:3}", Reset::Year);
+    let yearless = || undated("M{month}{day}-{n:3}", Reset::Never);
+    for (f, text) in [
+        (day(), "D20260231-001"),
+        (day(), "D20250229-001"),
+        (day(), "D19000229-001"),
+        (day(), "D20260431-001"),
+        (both(), "B2026/25-001"),
+        (yearless(), "M0230-001"),
+    ] {
+        let got = keep(db, &owner, &f, text).await?;
+        assert!(
+            matches!(
+                got,
+                Err(DbError::Series {
+                    rule: sequence::KEPT_PARTS,
+                    ..
+                })
+            ),
+            "{text}: {got:?}"
+        );
+    }
+    assert!(counters(&owner).await?.is_empty(), "nothing was kept");
+    for (f, text) in [
+        (day(), "D20240229-001"),
+        (day(), "D20000229-001"),
+        (day(), "D99991231-001"),
+        (both(), "B2026/26-001"),
+        (yearless(), "M0229-001"),
+    ] {
+        assert_eq!(keep(db, &owner, &f, text).await?, Ok(()), "{text}");
+    }
+    Ok(())
+}
+
+/// One draw that breaks every rule answers them one at a time, in this order as each is mended:
+/// the null date, the year outside, the other period, the unreal date, the missed series.
+#[tokio::test]
+async fn a_draw_that_breaks_several_rules_answers_them_in_order() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let owner = raw(t.owner_url()).await?;
+    // A scope no manifest declares, so the counter map misses its series (#657).
+    let mut missed = tagged();
+    missed.scope = vec![id("amount")];
+    owner
+        .batch_execute(&format!(
+            "INSERT INTO {} (tenant_id, model, field, scope, period, next) VALUES \
+             (1, 'demo:7', 'demo:8', '[1.00]', '', 7)",
+            sequence::TABLE
+        ))
+        .await?;
+    let amount: i64 = owner
+        .query_one(
+            "INSERT INTO seq_doc (tenant_id, amount) VALUES (1, 1.0) RETURNING id",
+            &[],
+        )
+        .await?
+        .get(0);
+    let unreal = insert_raw(&owner, "kept", Some("D20260231-001")).await?;
+    let (f, mut days) = (
+        doc(Assign::Create),
+        undated("D{year}{month}{day}-{n:3}", Reset::Day),
+    );
+    days.field = "demo:9".into();
+    let order = [
+        sequence::DATE_NULL,
+        sequence::YEAR_OUTSIDE,
+        sequence::KEPT_PERIOD,
+        sequence::KEPT_PARTS,
+        sequence::SERIES_MISSED,
+    ];
+    for (mended, rule) in order.into_iter().enumerate() {
+        let tx = db.begin(TenantId(1)).await?;
+        let y = this_year(&tx).await?;
+        let (day, other) = (format!("{y}-12-03"), format!("D-{:02}11-004", y % 100));
+        let ids = insert_docs(
+            &tx,
+            &[
+                (1, (mended > 0).then_some(day.as_str()), None),
+                (1, Some(if mended > 1 { &day } else { "0026-12-03" }), None),
+                (1, Some(&day), Some(&other)),
+            ],
+            false,
+        )
+        .await?;
+        let of = |n: &Numbered, doc: i64, text: &str| sequence::kept(doc, &n.parts, text);
+        let kept = if mended > 2 {
+            None
+        } else {
+            of(&f, ids[2], &other)
+        };
+        let shown = if mended > 3 {
+            None
+        } else {
+            of(&days, unreal, "D20260231-001")
+        };
+        let broken = [ids[0], ids[1], ids[2], unreal, amount][mended];
+        let e = tx
+            .draw(&Draw {
+                tenant: TenantId(1),
+                tables: vec![(
+                    id("seq_doc"),
+                    vec![
+                        Target {
+                            field: &missed,
+                            ids: vec![amount],
+                            kept: vec![],
+                        },
+                        Target {
+                            field: &days,
+                            ids: vec![],
+                            kept: shown.into_iter().collect(),
+                        },
+                        Target {
+                            field: &f,
+                            ids: ids[..2].to_vec(),
+                            kept: kept.into_iter().collect(),
+                        },
+                    ],
+                )],
+            })
+            .await
+            .err();
+        assert_eq!(
+            e,
+            Some(DbError::Series {
+                rule,
+                ids: vec![broken]
+            }),
+            "{mended} mended"
+        );
+    }
+    Ok(())
+}
+
+/// A year outside is refused before the counters move: with the series' counter held by another
+/// transaction, the answer is the rule's, never the lock wait's.
+#[tokio::test]
+async fn a_year_outside_is_refused_without_waiting_for_a_counter() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let f = doc(Assign::Create);
+    let tx = db.begin(TenantId(1)).await?;
+    let day = format!("{}-12-03", this_year(&tx).await?);
+    let ids = insert_docs(&tx, &[(1, Some(&day), None)], false).await?;
+    tx.draw(&one("seq_doc", &f, ids, vec![])).await?;
+    tx.commit().await?;
+    let owner = raw(t.owner_url()).await?;
+    owner
+        .batch_execute("BEGIN; SELECT 1 FROM zn_sequence_counter FOR UPDATE")
+        .await?;
+    let mut answers = Vec::new();
+    for second in ["0026-12-03", &day] {
+        let tx = db.begin(TenantId(1)).await?;
+        let ids = insert_docs(
+            &tx,
+            &[(1, Some(&day), None), (1, Some(second), None)],
+            false,
+        )
+        .await?;
+        answers.push((
+            tx.draw(&one("seq_doc", &f, ids.clone(), vec![]))
+                .await
+                .err(),
+            ids[1],
+        ));
+    }
+    owner.batch_execute("ROLLBACK").await?;
+    let (held, outside) = (answers.pop(), answers.pop());
+    assert!(
+        matches!(&outside, Some((Some(DbError::Series { rule: sequence::YEAR_OUTSIDE, ids }), doc))
+            if ids == &[*doc]),
+        "{outside:?}"
+    );
+    assert!(
+        matches!(&held, Some((Some(e), _)) if e.sqlstate() == Some("55P03")),
+        "the counter was held: {held:?}"
+    );
     Ok(())
 }

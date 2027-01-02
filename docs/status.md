@@ -278,8 +278,9 @@ its rule reads before it is judged, an unreadable record answers like a missing 
 compute groups by the plan's rank, so each reads final values and is written once
 (`crates/zn-server/tests/settle_order.rs`).
 What reads the date a numbering fills runs in the same write (#1010; decisions 7.17 "As built"): an update that fills it
-names it as written on those records only, and a create gives it to its own computes before the insert. Next on
-sequences: #1011.
+names it as written on those records only, and a create gives it to its own computes before the insert. Where a
+number shows only two digits of its year, the draw numbers the 100 years around today and refuses a mistyped one, a
+number already taken answers `409 ZN-H416`, and a given number without a date field names its own period (#1011).
 
 ## Tooling, private research, release checklist
 

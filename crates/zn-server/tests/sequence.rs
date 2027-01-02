@@ -4,6 +4,8 @@
 //! given only on a create and only by an account-wide administrator (`403 ZN-H810`), kept, and raises
 //! its series past it; it never changes (`409 ZN-H811`); a numbered order keeps its series
 //! (`409 ZN-H812`) while an unnumbered one moves freely; logic never sets one (`logic.contract`).
+//! A year a two-digit format cannot tell apart is refused when the order is numbered, and a taken
+//! number answers `409 ZN-H416`.
 mod common;
 
 use common::shop::{ALICE, CURRENCY, MIA, RICH, numbered_number, shop_patched};
@@ -563,6 +565,7 @@ fn draws_are_counted_per_kind_and_refusals_per_reason() -> Result {
                 series: 1,
                 held: 0,
                 exhausted: 1,
+                taken: 0,
             }
         );
         Ok(())
@@ -1240,6 +1243,108 @@ fn a_date_read_through_the_model_itself_confirms_record_by_record() -> Result {
         assert_eq!(down["parent_day"], up["quoted_on"], "{down}");
         let runs = s.state.run_meter().snapshot();
         assert_eq!((runs.together, runs.static_ops), (0, 2), "{runs:?}");
+        Ok(())
+    })?
+}
+
+// ── The two-digit year | #1011 ──
+
+/// An order dated 3 December of year 26 by mistake is saved and edited, and refused only when it
+/// would be numbered, whichever write confirms it. With its date corrected it gets December's
+/// first number: the refusal left no counter behind.
+#[test]
+fn a_mistyped_year_is_refused_at_the_number_and_blocks_no_series() -> Result {
+    zn_sql::block_on(async {
+        let s = shop().await?;
+        let conflict = axum::http::StatusCode::CONFLICT;
+        let id = s
+            .create(ACME, ALICE, ORDER, &quote("0026-12-03", &json!({})))
+            .await?;
+        let edited = patch(&s, id, json!({ "terms": "Pay in May" })).await?;
+        assert!(edited.0.is_success(), "a quotation saves: {edited:?}");
+        let by_action = confirm(&s, &[id]).await?;
+        let by_update = patch(&s, id, json!({ "state": "confirmed" })).await?;
+        for refused in [by_action, by_update] {
+            assert_eq!((refused.0, err(&refused).1), (conflict, "ZN-H812"));
+            assert_eq!(refused.1["id"], json!(id), "{refused:?}");
+            let message = refused.1["message"].as_str().unwrap_or_default();
+            assert!(message.contains("two digits of the year"), "{refused:?}");
+        }
+        let read = record(&s, id).await?;
+        assert_eq!(
+            (&read["state"], &read["number"]),
+            (&json!("draft"), &Json::Null)
+        );
+        assert_eq!(s.state.sequence_meter().snapshot().series, 2);
+        // Date and state in one write are judged on the date it leaves.
+        let mended = patch(
+            &s,
+            id,
+            json!({ "state": "confirmed", "quoted_on": "2026-12-03" }),
+        )
+        .await?;
+        assert!(mended.0.is_success(), "{mended:?}");
+        assert_eq!(record(&s, id).await?["number"], "ORD-2612-0001");
+        Ok(())
+    })?
+}
+
+/// A series a stray number blocks (an order of year 26 numbered before the draw judged years):
+/// the next draw answers the clash, `409 ZN-H416`, counted as `taken`, until an administrator
+/// gives the next free number, which moves the series on. The stray order still saves, and its
+/// date stays in its own period.
+#[test]
+fn a_taken_number_answers_a_conflict_until_the_series_is_moved_past_it() -> Result {
+    zn_sql::block_on(async {
+        let s = shop().await?;
+        let conflict = axum::http::StatusCode::CONFLICT;
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            ids.push(
+                s.create(ACME, ALICE, ORDER, &quote("2026-12-03", &json!({})))
+                    .await?,
+            );
+        }
+        let (stray, next) = (ids[0], ids[1]);
+        s.owner(&format!(
+            "UPDATE sales_order SET number = 'ORD-2612-0001', state = 'confirmed', quoted_on = \
+             '0026-12-03' WHERE tenant_id = {} AND id = {stray}",
+            s.acme.0
+        ))
+        .await?;
+        let taken = confirm(&s, &[next]).await?;
+        assert_eq!((taken.0, err(&taken).1), (conflict, "ZN-H416"), "{taken:?}");
+        let fix = taken.1["fix"].as_str().unwrap_or_default();
+        assert!(fix.contains("next free number"), "{taken:?}");
+        assert_eq!(s.state.sequence_meter().snapshot().taken, 1);
+        assert_eq!(record(&s, next).await?["number"], Json::Null);
+        for (values, fine) in [
+            (json!({ "terms": "Pay in May" }), true),
+            (json!({ "quoted_on": "0026-12-20" }), true),
+            (json!({ "quoted_on": "2026-12-03" }), false),
+        ] {
+            let answer = patch(&s, stray, values.clone()).await?;
+            if fine {
+                assert!(answer.0.is_success(), "{values}: {answer:?}");
+            } else {
+                assert_eq!(
+                    (answer.0, err(&answer).1),
+                    (conflict, "ZN-H812"),
+                    "{values}"
+                );
+            }
+        }
+        let given = quote("2026-12-04", &json!({ "number": "ORD-2612-0002" }));
+        s.create(ACME, MIA, ORDER, &given).await?;
+        // A given number another record holds is the write's own clash, not the draw's.
+        let twice = s
+            .post(ACME, MIA, ORDER, "records", &json!({ "values": given }))
+            .await?;
+        assert_eq!((twice.0, err(&twice).1), (conflict, "ZN-H416"), "{twice:?}");
+        assert_eq!(s.state.sequence_meter().snapshot().taken, 1);
+        let (status, body) = confirm(&s, &[next]).await?;
+        assert!(status.is_success(), "{status} {body}");
+        assert_eq!(record(&s, next).await?["number"], "ORD-2612-0003");
         Ok(())
     })?
 }

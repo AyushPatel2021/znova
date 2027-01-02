@@ -717,3 +717,58 @@ fn the_draw_answers_its_numbers_per_kind() {
         "{sql}"
     );
 }
+
+// ── The two-digit year and a kept number's own date | #1011 ──
+
+#[test]
+fn only_a_resetting_two_digit_year_of_a_declared_date_is_windowed() {
+    let field = numbered(Assign::Create);
+    assert!(field.windowed());
+    let with = |change: fn(&mut Numbered)| {
+        let mut f = numbered(Assign::Create);
+        change(&mut f);
+        f.windowed()
+    };
+    assert!(!with(|f| f.reset = Reset::Never), "one counter, no repeat");
+    assert!(!with(|f| f.date = None), "today's year");
+    assert!(!with(|f| f.parts.push(Part::Year)), "the whole year shows");
+    assert!(!with(|f| f.parts.retain(|p| *p != Part::Yy)), "no year");
+}
+
+/// The rules in the order the draw judges them; a rule no target can break is not sent.
+#[test]
+fn a_draw_sends_only_the_rules_its_fields_can_break_in_order() {
+    let rules = |change: fn(&mut Numbered), given: bool| -> Vec<String> {
+        let mut f = numbered(Assign::Create);
+        change(&mut f);
+        let d = Draw {
+            tenant: TenantId(1),
+            tables: vec![(
+                ident("sales_order"),
+                vec![Target {
+                    field: &f,
+                    ids: vec![1],
+                    kept: if given {
+                        vec![kept(2, &f.parts, "ORD-2612-0040").unwrap()]
+                    } else {
+                        vec![]
+                    },
+                }],
+            )],
+        };
+        let sql = draw(&d).unwrap().sql;
+        sql.split("'ZNV07', 0, ")
+            .skip(1)
+            .map(|rest| rest.chars().take(1).collect())
+            .collect()
+    };
+    assert_eq!(rules(|_| (), true), ["0", "3", "1", "2"]);
+    assert_eq!(rules(|_| (), false), ["0", "3", "1", "2"]);
+    assert_eq!(
+        rules(|f| f.reset = Reset::Never, true),
+        ["0", "1", "2"],
+        "no window"
+    );
+    assert_eq!(rules(|f| f.date = None, true), ["0", "4", "2"]);
+    assert_eq!(rules(|f| f.date = None, false), ["0", "2"]);
+}

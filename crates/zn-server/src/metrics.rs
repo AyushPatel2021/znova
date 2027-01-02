@@ -1750,7 +1750,8 @@ const SEQUENCE_DRAWS: Family = Family {
 const SEQUENCE_REFUSED: Family = Family {
     name: "zn_sequence_refused_total",
     help: "Numbered writes refused, per reason: explicit (ZN-H810), immutable (ZN-H811), series \
-           (ZN-H812), held (ZN-H816), exhausted (ZN-S351).",
+           (ZN-H812), held (ZN-H816), exhausted (ZN-S351), taken (ZN-H416: the next number of a \
+           series is another record's, so the series is blocked).",
 };
 
 /// The sequence draws ([`crate::records::SequenceMeter`]): every label value always present.
@@ -1770,6 +1771,7 @@ impl Source for Sequences {
             ("series", s.series),
             ("held", s.held),
             ("exhausted", s.exhausted),
+            ("taken", s.taken),
         ] {
             out.counter(SEQUENCE_REFUSED, &[("reason", reason)], n as f64);
         }

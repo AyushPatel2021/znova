@@ -1355,6 +1355,7 @@ fn sequences_scraped(text: &str) {
         "zn_sequence_refused_total{reason=\"series\"}",
         "zn_sequence_refused_total{reason=\"held\"}",
         "zn_sequence_refused_total{reason=\"exhausted\"}",
+        "zn_sequence_refused_total{reason=\"taken\"}",
     ];
     for series in want {
         assert!(text.contains(&format!("\n{series} ")), "{series}: {text}");
