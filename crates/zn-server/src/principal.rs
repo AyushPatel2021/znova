@@ -203,8 +203,9 @@ impl Principals {
 impl Principals {
     /// The login of `user` as its record stores it, whether the user is active or not; `None`
     /// without such a record. What a password write compares (docs/decisions.md 7.1 "Sign-in and the
-    /// credential link"), for a command that found the user through the credential, which holds only
-    /// the normalised form. A trusted read like the principal's own, never for a request path.
+    /// credential link"), for a command that created the user or found them through the credential,
+    /// which holds only the normalised form. A trusted read like the principal's own, never for a
+    /// request path.
     ///
     /// # Errors
     /// As [`Db::select`], and a declaration that does not resolve.
