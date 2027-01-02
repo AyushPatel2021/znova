@@ -1562,6 +1562,11 @@ fn other_triggers() -> Vec<String> {
             trigger(reviewed, "FOR EACH ROW EXECUTE FUNCTION zn_t_else.same()")
         ),
         format!("CREATE TRIGGER zn_t_second BEFORE INSERT ON {KEYED} {runs}"),
+        // The right text in another language: only without the check of bodies can one be made.
+        format!(
+            "SET check_function_bodies = off; {}; RESET check_function_bodies",
+            function(KEY_NAME, text).replace("plpgsql", "internal")
+        ),
     ]);
     out
 }
