@@ -316,3 +316,9 @@ impl<K: Eq + Hash + Clone> Drop for Pending<'_, K> {
 
 #[cfg(test)]
 mod tests;
+
+/// A trial of tools/branch_check.py (#1090), never merged: clippy must report this line.
+#[must_use]
+pub fn trial(n: &Option<u32>) -> u32 {
+    return n.unwrap_or(0);
+}
