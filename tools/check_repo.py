@@ -12,6 +12,7 @@ Standard library only. Reads file contents from the git index, so it checks what
 import ast
 import datetime
 import functools
+import itertools
 import json
 import math
 import os
@@ -2218,7 +2219,7 @@ def debug_secret_fields(code: str) -> list[tuple[int, str, str]]:
     names `Debug`, in `code` already blanked of comments and literals. A tuple struct has no field names, so its
     own name speaks for its field: `struct MasterKey([u8; 32])` is reported as field `0`."""
     found = []
-    for derive in DERIVE_DEBUG.finditer(code):
+    for derive in finds(DERIVE_DEBUG, code):
         if not re.search(r"(?:^|[,:\s])Debug\s*(?:,|$)", derive.group(1)):
             continue
         head = ITEM_HEAD.match(code, derive.end())
@@ -6763,6 +6764,18 @@ NEEDED_WORDS: dict[re.Pattern[str], tuple[str, ...]] = {
 }
 
 ANY_CASE = {pattern for pattern in NEEDED_WORDS if pattern.flags & re.IGNORECASE or "(?i:" in pattern.pattern}
+# A pattern searched in place of longer ones, with each of those and the words that its own matches hold, so that a new
+# alternative in one of them cannot be skipped by a stand-in that does not know it (`needed_words_self_test`).
+STAND_INS: dict[re.Pattern[str], dict[re.Pattern[str], tuple[str, ...]]] = {
+    VERSION_START: {VERSION_LABEL: ("zno" + "va",)},
+    TS_FORMAT_BLANK: {pattern: ("\t", " ") for pattern, _ in TS_FORMAT_FAULTS},
+    PASSWORD_WORD: {PASSWORD_LITERAL: ("password", "passwd"), UNQUOTED_PASSWORD: ("password", "passwd"),
+                    ACCOUNT_FILE: ("passwd", "/etc/" + "shadow")},
+    # The other forms of TEST_STDOUT count only together with one of these.
+    TEST_STDOUT_WORD: {pattern: ("write", "stdout", "stderr") for pattern in (
+        TEST_STDOUT_ASSIGN, TEST_STDOUT_MEMBER, TEST_STDOUT_QUOTED, TEST_STDOUT_NAMED, TEST_STDOUT_ENTRY,
+        TEST_STDOUT_HAND)},
+}
 # The letters outside ASCII that a pattern reading any case takes for an ASCII one (a long s for an s, the Kelvin sign
 # for a k): a text with one is always searched.
 ODD_CASES = "\u017f\u0131\u0130\u212a"
@@ -6947,26 +6960,37 @@ def statements(tree: ast.Module) -> Iterable[ast.AST]:
                 waiting += held
 
 
-def always_holds(part: Iterable[tuple[object, Any]], words: tuple[str, ...], any_case: bool) -> bool:
-    """Whether every match of a parsed pattern (or part of one) holds one of `words` in full: in a run of plain
-    characters, in a group or a repeat that is always there, or in each of its alternatives. Says no when in doubt."""
-    run_ = ""
-    for op, value in [*part, (None, None)]:
+def wordless(part: Iterable[tuple[object, Any]], words: tuple[str, ...], any_case: bool,
+             ends: frozenset[str] = frozenset({""})) -> frozenset[str]:
+    """The ways through a parsed pattern (or part of one) that hold none of `words` yet, each as the plain characters
+    it ends in, after the ways `ends` led here. What is not read here ends in "", which claims nothing."""
+    keep = max(map(len, words)) - 1
+    for op, value in part:
         name = str(op)
-        if name == "LITERAL":
-            run_ += chr(value).lower() if any_case else chr(value)
+        if name in ("AT", "ASSERT", "ASSERT_NOT"):  # these take no character
             continue
-        if any(word in run_ for word in words):
-            return True
-        run_ = run_ if name in ("AT", "ASSERT", "ASSERT_NOT") else ""  # these take no character
-        if name == "BRANCH" and all(always_holds(one, words, any_case) for one in value[1]):
-            return True
-        if name == "SUBPATTERN" and always_holds(value[3], words, any_case):
-            return True
-        if name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT") and value[0] \
-                and always_holds(value[2], words, any_case):
-            return True
-    return False
+        if name == "LITERAL" or (name == "IN" and all(str(kind) == "LITERAL" for kind, _ in value)):
+            taken = [chr(code).lower() if any_case else chr(code)
+                     for code in ([value] if name == "LITERAL" else [code for _, code in value])]
+            ends = frozenset((end + c)[-keep:] if keep else "" for end in ends for c in taken
+                             if not any((end + c).endswith(word) for word in words))
+        elif name == "BRANCH":
+            ends = frozenset().union(*(wordless(one, words, any_case, ends) for one in value[1]))
+        elif name == "SUBPATTERN" and (any_case or not value[1]):  # a group's own flags may read any case
+            ends = wordless(value[3], words, any_case, ends)
+        elif name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT") and value[0] \
+                and not wordless(value[2], words, any_case, ends):
+            return frozenset()
+        else:
+            ends = frozenset({""})
+        if not ends:
+            return ends
+    return ends
+
+
+def always_holds(part: Iterable[tuple[object, Any]], words: tuple[str, ...], any_case: bool) -> bool:
+    """Whether every match of a parsed pattern holds one of `words` in full. Says no when in doubt."""
+    return not wordless(part, words, any_case)
 
 
 def needed_words_self_test() -> None:
@@ -6981,8 +7005,31 @@ def needed_words_self_test() -> None:
             (r"\bab\s+c", ("ab",), True), (r"a(?:b|c)", ("ab",), False), (r"(?:ab|cab)x", ("ab",), True),
             (r"(?:ab)?x", ("ab",), False), (r"(?:ab)+x", ("ab",), True), (r"(ab|cd)", ("ab",), False),
             (r"(ab|cd)", ("ab", "cd"), True), (r"[a]b", ("ab",), True), (r"(?!ab)x", ("ab",), False),
-            (r"a\bb", ("ab",), True), (r"a.b", ("ab",), False), (r"AB", ("ab",), False)):
+            (r"a\bb", ("ab",), True), (r"a.b", ("ab",), False), (r"AB", ("ab",), False),
+            # A word that runs into a group, out of one, through a small class, or only in some ways.
+            (r"a(?:bc|bd)", ("abc", "abd"), True), (r"a(?:bc|bd)", ("abc",), False), (r"(a|xa)(b)", ("ab",), True),
+            (r"(a|x)b", ("ab",), False), (r"a[bc]", ("ab", "ac"), True), (r"a[bc]", ("ab",), False),
+            (r"a[b-c]", ("ab", "ac"), False), (r"a[^b]", ("ab",), False), (r"[ab]", ("a", "b"), True),
+            (r"a(?:b)+", ("ab",), True), (r"(?:a)+b", ("ab",), False), (r"(?:ab){0,2}", ("ab",), False),
+            (r"a(?:x|)b", ("ab",), False), (r"(a)?b", ("ab",), False),
+            # A group that reads any case, alone or among other flags, when the words are read as written.
+            (r"(?i:ab)", ("ab",), False), (r"(?si:ab)", ("ab",), False), (r"(?si:x)ab", ("ab",), True)):
         assert always_holds(_parser.parse(source), words, False) is holds, (source, words)
+    for stand_in, behind in STAND_INS.items():
+        for pattern, words in behind.items():
+            assert always_holds(_parser.parse(pattern.pattern, pattern.flags), words, bool(pattern.flags & re.I)), \
+                f"self-test: a match of {pattern.pattern!r} may hold none of {words}, so {stand_in.pattern!r}, which is " \
+                "searched in its place, may miss it: add the new alternative to both"
+            if stand_in in (PASSWORD_WORD, TEST_STDOUT_WORD):  # the words are all it looks for
+                for word in words:
+                    cases = (word, word.upper(), word.replace("s", "\u017f")) if pattern.flags & re.I else (word,)
+                    assert all(stand_in.search(w) for w in cases), (stand_in.pattern, word)
+    # The other two also look at where a word stands, so they are tried on every short text of the characters that matter.
+    for stand_in, lead, chars, most in ((TS_FORMAT_BLANK, "", " \t\ra", 6), (VERSION_START, "zno" + "va", " \t-v1.x", 5)):
+        for size in range(most + 1):
+            for tail in itertools.product(chars, repeat=size):
+                text = lead + "".join(tail)
+                assert stand_in.search(text) or not any(p.search(text) for p in STAND_INS[stand_in]), (stand_in, text)
     # Read in any case, a few letters outside ASCII match an ASCII one: ODD_CASES is all of them.
     every = "".join(map(chr, range(128, 0xD800))) + "".join(map(chr, range(0xE000, 0x110000)))
     assert set(re.findall(r"(?i)[a-z]", every)) == set(ODD_CASES), "self-test: ODD_CASES is not every such letter"
