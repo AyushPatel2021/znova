@@ -94,8 +94,8 @@ export function plainCopy(value: unknown, what: string, shape: Shape, rules: Cop
     if (value === undefined) requireShaped(shape, value, what);
     return copy(value, what, shape, rules, new WeakSet(), 0, { what, values: 0 });
   } catch (error) {
-    // The stack from the caller on: V8 keeps ten frames and the copy takes one per level, so a fault four
-    // levels down would otherwise push the module's own frame out, which names the file (`load.ts`).
+    // The stack from the caller on: V8 keeps ten frames and the copy takes one per level, so a
+    // fault deep enough would push the module's own frame out, which names the file (`load.ts`).
     if (error instanceof DefinitionError) P.captureStackTrace(error, plainCopy);
     throw error;
   }

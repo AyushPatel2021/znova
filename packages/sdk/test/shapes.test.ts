@@ -10,6 +10,7 @@ import * as sdk from "../src/index.ts";
 import { always, DefinitionError, f } from "../src/index.ts";
 import { type Keys, nearest, type Shape } from "../src/shape.ts";
 import { CHAIN_OPTIONS, DEFINITIONS, RECIPE_OPTIONS } from "../src/shapes.ts";
+import { plainCopy } from "../src/snapshot.ts";
 import { build, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
 type Make = (input: unknown) => unknown;
@@ -346,6 +347,19 @@ const defined = (name: string, ...args: readonly unknown[]): string => `import {
 const TAKING = (file: string): string => `import { model } from "@znova/sdk";\nimport { NAME } from "${file}";\nexport const Lead = model("crm:lead", { label: "Lead", help: "A possible sale", fields: { name: NAME } });\n`;
 const NAME = `import { f } from "@znova/sdk";\n\nexport const NAME = f.string("Name").help("Who it is")`;
 
+test("the_caller_stays_in_the_stack however deep the fault is: V8 keeps ten frames and the copy takes one per level", () => {
+  let shape: Shape = { keys: { a: "any" } };
+  let value: unknown = { b: 1 };
+  for (let level = 0; level < 20; level += 1) {
+    shape = { keys: { a: shape } };
+    value = { a: value };
+  }
+  assert.throws(
+    () => plainCopy(value, "x", shape),
+    (error: unknown) => unknownOption(/ x(\.a){20} has an unknown option "b"/)(error) && /\/shapes\.test\.ts:\d/.test(String((error as Error).stack)),
+  );
+});
+
 test("the_file_is_named, once, with its line: the file of the fault, not the one imported", async () => {
   const cases: readonly (readonly [string, Readonly<Record<string, string>>, string])[] = [
     ["model", { "models/lead.ts": LEAD("\n  capabilities: { histroy: true } as never,") }, 'models/lead.ts:2: model crm:lead.capabilities has an unknown option "histroy"\n  fix: did you mean history? use history, timeline, '],
@@ -358,7 +372,7 @@ test("the_file_is_named, once, with its line: the file of the fault, not the one
     ["module", { "module.ts": MODULE_TS("crm").replace('{"name"', '{"dependss":[],"name"') }, 'module.ts:2: the module definition has an unknown option "dependss"'],
     // The import runs the file in lib/ first: the topmost frame is its own, whatever file the loader imported.
     ["an imported file", { "lib/parts.ts": `${NAME}.pii({ sensitiv: true } as never);\n`, "models/lead.ts": TAKING("../lib/parts.ts") }, 'lib/parts.ts:3: .pii() has an unknown option "sensitiv"'],
-    // Four levels down: the copy's own frames and the define call's would fill the ten V8 keeps.
+    // The deepest place of today's contract that holds options.
     ["four levels deep", { "models/lead.ts": LEAD('\n  access: { rules: { own: { roles: ["user"], wher: 1 } } } as never,') }, 'models/lead.ts:2: model crm:lead.access.rules.own has an unknown option "wher"'],
     ["a file name with a space", { "lib/a part.ts": `${NAME}.pii(false).computed({ stored: false } as never);\n`, "models/lead.ts": TAKING("../lib/a part.ts") }, 'lib/a part.ts:3: .computed() has an unknown option "stored"\n  fix: did you mean store? use store'],
   ];
