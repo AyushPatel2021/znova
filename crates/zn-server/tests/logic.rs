@@ -551,10 +551,11 @@ fn settle_pages_keep_group_order() -> Result {
         // round of `seen` would read every line again to write nothing: the count would show both.
         // Two pages more than one page each: `echo` 5 statements a page (what exists, two loads,
         // the current values, the write) and 2 to walk its changes back to the lines of the order,
-        // `seen` 7 (four loads: the lines, their orders, the orders' lines in two). Its second round
-        // cost 6 more a page before the settle order (#992).
+        // with the lock of the order it steps over in the second's round trip (#998), `seen` 7 (four
+        // loads: the lines, their orders, the orders' lines in two). Its second round cost 6 more a
+        // page before the settle order (#992).
         zn_testkit::Budget {
-            statements: one_page.statements + 2 * (5 + 2 + 7),
+            statements: one_page.statements + 2 * (5 + 3 + 7),
             round_trips: one_page.round_trips + 2 * (5 + 2 + 7),
         }
         .check("25 lines, two groups in pages of 10", sent)?;
