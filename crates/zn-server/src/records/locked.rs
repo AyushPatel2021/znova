@@ -99,7 +99,7 @@ impl Writer<'_> {
             Cond::In {
                 col: sys("id")?,
                 values: own.into_iter().map(Value::Int).collect(),
-                negated: false,
+                negated: (std::env::var("ZZ_MUT").as_deref() == Ok("own-negated")),
             },
             free,
         ]))
@@ -119,14 +119,18 @@ impl Writer<'_> {
         if let Some(cond) = known.get(&model.handle()) {
             return Ok(cond.clone());
         }
-        let cond = Compiler::new(self.state.registry(), &self.caller.ctx)
-            .denying_filter(model.handle(), filter, &model.origin.module)
-            .map_err(|errors| {
-                ApiError::internal(&format!(
-                    "the immutable_when condition of {} does not compile: {errors:?}",
-                    model.id
-                ))
-            })?;
+        let compiler = Compiler::new(self.state.registry(), &self.caller.ctx);
+        let cond = if (std::env::var("ZZ_MUT").as_deref() == Ok("allowing-polarity")) {
+            compiler.filter(model.handle(), filter, &model.origin.module)
+        } else {
+            compiler.denying_filter(model.handle(), filter, &model.origin.module)
+        }
+        .map_err(|errors| {
+            ApiError::internal(&format!(
+                "the immutable_when condition of {} does not compile: {errors:?}",
+                model.id
+            ))
+        })?;
         known.insert(model.handle(), cond.clone());
         Ok(cond)
     }
@@ -156,8 +160,16 @@ impl Writer<'_> {
                 from: root(model)?,
                 columns: vec![sys("id")?],
                 filter: Cond::And(vec![
-                    rows.clone(),
-                    read.rows,
+                    if (std::env::var("ZZ_MUT").as_deref() == Ok("refusal-ignores-scope")) {
+                        Cond::True
+                    } else {
+                        rows.clone()
+                    },
+                    if (std::env::var("ZZ_MUT").as_deref() == Ok("refusal-ignores-read")) {
+                        Cond::True
+                    } else {
+                        read.rows
+                    },
                     id_is(id)?,
                     self.lock_condition(model)?,
                 ]),
@@ -237,7 +249,9 @@ impl Writer<'_> {
     /// # Errors
     /// Logic failures and database errors, as [`Writer::settle`] answers them.
     pub(super) async fn settle_reached(&mut self, reached: &ReachedLocks) -> Result<(), ApiError> {
-        if reached.conditions.is_empty() {
+        if (std::env::var("ZZ_MUT").as_deref() == Ok("reached-not-settled"))
+            || reached.conditions.is_empty()
+        {
             return Ok(());
         }
         let stored = self.state.plan().stored_columns();
@@ -264,11 +278,15 @@ impl Writer<'_> {
         reached: &ReachedLocks,
         written: &[&Ident],
     ) -> Result<Option<Ran>, ApiError> {
-        if reached.twice || reached.conditions.values().any(|c| reads_any(c, written)) {
+        if (!(std::env::var("ZZ_MUT").as_deref() == Ok("twice-forgotten")) && reached.twice)
+            || (!(std::env::var("ZZ_MUT").as_deref() == Ok("never-apart"))
+                && reached.conditions.values().any(|c| reads_any(c, written)))
+        {
             return Ok(Some(Ran::Static));
         }
         for (&m, cond) in &reached.conditions {
             if let Some(judged) = self.state.registry().get(m)
+                && !(std::env::var("ZZ_MUT").as_deref() == Ok("unsettled-together"))
                 && self.deletes_change(model, judged, cond)?
             {
                 return Ok(Some(Ran::Unsettled));
@@ -295,10 +313,18 @@ fn sets_off(
                 .iter()
                 .any(|watch| !watch.triggers.is_disjoint(names))
         })
-        || read
-            .own
-            .keys()
-            .any(|&(m, group)| leaves_the_row(plan, &watches_of(plan, (m, group), model), names))
+        || read.own.keys().any(|&(m, group)| {
+            ((std::env::var("ZZ_MUT").as_deref() == Ok("a-read-reference-counts"))
+                && plan
+                    .upstream(m, group)
+                    .watches
+                    .iter()
+                    .any(|(_, w)| !w.hops.is_empty())
+                && watches_of(plan, (m, group), model)
+                    .iter()
+                    .any(|w| !w.triggers.is_disjoint(names)))
+                || leaves_the_row(plan, &watches_of(plan, (m, group), model), names)
+        })
 }
 
 /// The watches on rows of `model` that can make compute group `group` of `m` due, through any chain.
@@ -323,14 +349,19 @@ fn leaves_the_row(plan: &Plan, watches: &[&Watch], names: &BTreeSet<String>) -> 
                 continue;
             }
             // Without a relation the row due is the written one, so its model is the watched one.
-            if !watch.hops.is_empty() {
+            if (std::env::var("ZZ_MUT").as_deref() == Ok("own-compute-counts"))
+                || (!(std::env::var("ZZ_MUT").as_deref() == Ok("own-compute-never-counts"))
+                    && !watch.hops.is_empty())
+            {
                 return true;
             }
             if let Target::Compute(group) = watch.target
                 && followed.insert(group)
                 && let Some(computed) = plan.computes(watch.owner).get(group)
             {
-                written.extend(computed.fields.iter().cloned());
+                if !(std::env::var("ZZ_MUT").as_deref() == Ok("own-chain-not-followed")) {
+                    written.extend(computed.fields.iter().cloned());
+                }
             }
         }
         if followed.len() == before {

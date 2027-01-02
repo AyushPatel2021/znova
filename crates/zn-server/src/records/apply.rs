@@ -395,7 +395,9 @@ impl<'a> Writer<'a> {
         if ids.len() != drafts.len() {
             return Err(ApiError::internal("insert returned another number of ids"));
         }
-        self.locks.wrote(model, &ids);
+        if !(std::env::var("ZZ_MUT").as_deref() == Ok("create-not-own")) {
+            self.locks.wrote(model, &ids);
+        }
         self.note_created(model, numbered, &due, &rows, &ids);
         self.note_users_created(model, &drafts, &rows, &ids);
         self.create_links(model, &drafts, &ids).await?;
@@ -424,7 +426,9 @@ impl<'a> Writer<'a> {
         changes: Changes<'_>,
     ) -> Result<Vec<&'m str>, ApiError> {
         self.entering(model, Some(&changes))?;
-        self.settle_lock(model, &[id]).await?;
+        if !(std::env::var("ZZ_MUT").as_deref() == Ok("update-not-settled")) {
+            self.settle_lock(model, &[id]).await?;
+        }
         let active = self.active_written(model, &changes);
         let login = self.login_change(model, &changes);
         let login_column = login.as_ref().and_then(|(c, _)| c.as_ref());
@@ -967,14 +971,18 @@ impl Writer<'_> {
         {
             rows.push(g.rows.clone());
         }
-        rows.push(self.unlocked(model, &[id])?);
+        if !(std::env::var("ZZ_MUT").as_deref() == Ok("single-op-not-judged")) {
+            rows.push(self.unlocked(model, &[id])?);
+        }
         Ok(Cond::And(rows))
     }
 
     /// Record `id` of `model` was written: its row is held until commit, the guard is done with it,
     /// and its lock no longer judges this write.
     fn unguard(&mut self, model: &Model, id: i64) {
-        self.locks.wrote(model, &[id]);
+        if !(std::env::var("ZZ_MUT").as_deref() == Ok("write-not-own")) {
+            self.locks.wrote(model, &[id]);
+        }
         if let Some(g) = &mut self.guard
             && g.model == model.handle()
         {
@@ -1380,7 +1388,18 @@ impl Writer<'_> {
             return Ok(None);
         }
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
-        if self.updates_change_lock(model, &ids, &names)? {
+        let bare = run_names(first, std::iter::empty());
+        if !(std::env::var("ZZ_MUT").as_deref() == Ok("updates-always-together"))
+            && self.updates_change_lock(
+                model,
+                &ids,
+                if (std::env::var("ZZ_MUT").as_deref() == Ok("filled-dates-forgotten")) {
+                    &bare
+                } else {
+                    &names
+                },
+            )?
+        {
             return Ok(None);
         }
         let filter = self.run_rows(model, scope, &ids)?;
@@ -1481,7 +1500,9 @@ impl Writer<'_> {
         };
         self.touched.insert(model.id.clone());
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
-        self.settle_lock(model, &ids).await?;
+        if !(std::env::var("ZZ_MUT").as_deref() == Ok("run-not-settled")) {
+            self.settle_lock(model, &ids).await?;
+        }
         let olds = Olds::of(model, rows);
         let versions = match self.lock_run(model, &filter, &ids, Some(&olds)).await? {
             Ok(versions) => versions,
@@ -1563,7 +1584,9 @@ impl Writer<'_> {
         if reads_any(&filter, &written) {
             return Ok(Ran::Static);
         }
-        if self.deletes_change(model, model, &filter)? {
+        if !(std::env::var("ZZ_MUT").as_deref() == Ok("deletes-always-together"))
+            && self.deletes_change(model, model, &filter)?
+        {
             return Ok(Ran::Unsettled);
         }
         let reached = self.reached_locks(model)?;
@@ -1629,7 +1652,9 @@ impl Writer<'_> {
                 ]));
             }
         }
-        parts.push(self.unlocked(model, ids)?);
+        if !(std::env::var("ZZ_MUT").as_deref() == Ok("run-not-judged")) {
+            parts.push(self.unlocked(model, ids)?);
+        }
         Ok(Cond::And(parts))
     }
 

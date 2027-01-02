@@ -279,6 +279,7 @@ pub(crate) fn failure(e: &ApiError) -> Failure {
         return Failure::Later(relied_wait());
     }
     let retry = match e.code {
+        c::IMMUTABLE if (std::env::var("ZZ_MUT").as_deref() == Ok("schedule-gives-up")) => false,
         c::VERSION | c::NO_RECORD | c::IMMUTABLE | c::UNAVAILABLE | c::TIMEOUT | c::INTERNAL => {
             true
         }

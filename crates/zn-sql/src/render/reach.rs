@@ -374,7 +374,9 @@ impl Tx {
         let (reached, fit) = reached(&locked, cap)?;
         let mut counted = locked_tags(q);
         if fit {
-            counted.extend(judged_tags(q, judged));
+            if !(std::env::var("ZZ_MUT").as_deref() == Ok("counted-without-judged")) {
+                counted.extend(judged_tags(q, judged));
+            }
         }
         Ok((
             ReachCursor {
@@ -587,6 +589,11 @@ fn lock(
     }
     // The rows judged only, locked when they fit beside the walk's own.
     let fits = format!("(SELECT \"n\" FROM \"zn$n\") + (SELECT \"n\" FROM \"zn$m\") <= {cap}");
+    let fits = if (std::env::var("ZZ_MUT").as_deref() == Ok("gate-of-the-walk")) {
+        gate.clone()
+    } else {
+        fits
+    };
     for e in q.edges.iter().filter(|e| beside.contains(&e.tag)) {
         if seen.insert((e.tag, &e.table, &e.pick)) {
             w.push(" UNION ALL ");
@@ -780,7 +787,9 @@ fn judged_tags(q: &Reach, judged: &[i64]) -> BTreeSet<i64> {
     judged
         .iter()
         .copied()
-        .filter(|t| !taken.contains(t))
+        .filter(|t| {
+            !(std::env::var("ZZ_MUT").as_deref() == Ok("no-judged-tags")) && !taken.contains(t)
+        })
         .collect()
 }
 

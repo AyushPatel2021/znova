@@ -1485,7 +1485,11 @@ impl Effects<'_> {
         walked: &mut Walked,
     ) -> Result<(), LogicFault> {
         let page = self.reach_page.max(1);
-        let judged = judged_tags(meanings, kept)?;
+        let judged = if (std::env::var("ZZ_MUT").as_deref() == Ok("judged-not-locked")) {
+            Vec::new()
+        } else {
+            judged_tags(meanings, kept)?
+        };
         for attempt in 1..=WALK_TRIES {
             walked.retry();
             let (cursor, mut rows) = self
@@ -1497,7 +1501,14 @@ impl Effects<'_> {
             loop {
                 walked.page(rows.len());
                 read += cursor.counted(&rows);
-                self.judge(reach, meanings, kept, &rows).await?;
+                if !((std::env::var("ZZ_MUT").as_deref() == Ok("not-judged"))
+                    || ((std::env::var("ZZ_MUT").as_deref() == Ok("first-walk-only"))
+                        && attempt > 1)
+                    || ((std::env::var("ZZ_MUT").as_deref() == Ok("first-page-only"))
+                        && walked.pages > 1))
+                {
+                    self.judge(reach, meanings, kept, &rows).await?;
+                }
                 self.noted(model, meanings, &rows).await?;
                 if rows.len() < page as usize {
                     break;
@@ -2207,8 +2218,10 @@ fn judged(
             continue;
         };
         if kept.conditions.contains_key(&model)
-            && !(root == Some(model) && roots.contains(&id))
-            && !kept.own.contains(&(model, id))
+            && ((std::env::var("ZZ_MUT").as_deref() == Ok("roots-judged"))
+                || !(root == Some(model) && roots.contains(&id)))
+            && ((std::env::var("ZZ_MUT").as_deref() == Ok("own-judged"))
+                || !kept.own.contains(&(model, id)))
         {
             out.entry(model).or_default().insert(id);
         }
