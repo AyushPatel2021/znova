@@ -7,16 +7,18 @@ use std::fmt;
 use zn_engine::manifest::Manifest;
 use zn_sql::control::Release;
 
-use crate::apply::{from_rows, versions};
+use crate::apply::from_rows;
 use crate::error::InstallError;
+use crate::newer::{Newer, NewerCause};
 use crate::release::State;
+use crate::stand::{Stand, stand};
 
 /// How the installed schema fits a release's modules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fit {
     /// The settled release is this target.
     Same,
-    /// The settled release is a newer one of the same modules (the target only lowers versions): an
+    /// The target is the release directly before the settled one, whose contract has not run: an
     /// older release serving during a rolling deploy, against a schema that still holds what it needs.
     Older,
     /// Not servable until `zn migrate` runs.
@@ -32,8 +34,7 @@ pub enum Behind {
     Nothing,
     /// The release toward this target is still expanding: a run is in progress or stopped part way.
     Expanding { release: i64 },
-    /// A run toward another target stopped part way, and the settled release is neither this target
-    /// nor a newer one.
+    /// A run toward another target stopped part way, and the settled release is not this target.
     Unfinished { release: i64 },
     /// The target drops installed modules.
     Removed(Vec<String>),
@@ -45,6 +46,28 @@ pub enum Behind {
     /// (recompute, shipped data) may not have reached every tenant yet. Never returned by [`fit`]:
     /// the caller adds it when the lock is held and the fit is [`Fit::Same`].
     Running,
+    /// The target lowers these modules' versions and is not the release directly before the settled
+    /// one, or that one ran its contract or a later release expands: the schema may no longer hold
+    /// what it needs (docs/decisions.md 5 "The release before serves until the contract").
+    TooOld(Vec<String>),
+    /// A newer zn migrated the database and these modules are neither the installed ones nor the
+    /// release before (`ZN-M114`): this binary's own `zn migrate` would refuse too.
+    Newer(Newer),
+}
+
+impl Behind {
+    /// What the log tells the operator to do, after the reason: nothing for a newer database, whose
+    /// reason says it.
+    #[must_use]
+    pub fn advice(&self) -> &'static str {
+        match self {
+            Self::Newer(_) => "",
+            Self::TooOld(_) => {
+                "; deploy the installed release, or go back on purpose with zn migrate --downgrade"
+            }
+            _ => "; run zn migrate",
+        }
+    }
 }
 
 impl fmt::Display for Behind {
@@ -80,45 +103,64 @@ impl fmt::Display for Behind {
                 "a migration run holds the migration lock; its data steps may not have reached \
                  every tenant yet",
             ),
+            Self::TooOld(modules) => write!(
+                f,
+                "this release lowers the version of {}, and it is not the release before the \
+                 installed one, or that one has run its contract",
+                modules.join(", ")
+            ),
+            Self::Newer(newer) => write!(f, "ZN-M114: {newer}"),
         }
     }
 }
 
 /// How the installed schema, the newest releases `latest` (newest first, at most three, as
 /// `zn_sql::control::Control::schema_version` reads them), fits `target`, the modules on the module
-/// path; with the state served against (the settled release's; empty when none). The same rules as
-/// the executor's start without a downgrade: a release in progress toward another target still
-/// serves the settled target or an older one.
+/// path; with the state served against (the settled release's; empty when none). `newer`: the
+/// ledger's framework migrations this binary does not know. The same rules as the executor's start
+/// without a downgrade ([`crate::stand`]): the settled target serves, beside a release in progress
+/// too, and so does the release directly before it until its contract runs.
 ///
 /// # Errors
-/// `ZN-M080` for a release state this code cannot read.
-pub fn fit(latest: Vec<Release>, target: &[Manifest]) -> Result<(Fit, State), InstallError> {
+/// `ZN-M079` for a release state this code cannot read.
+pub fn fit(
+    latest: Vec<Release>,
+    target: &[Manifest],
+    newer: &[String],
+) -> Result<(Fit, State), InstallError> {
     let r = from_rows(latest)?;
-    let compared = versions(&r.state.installed, target);
-    let only_lower =
-        compared.removed.is_empty() && compared.higher.is_empty() && !compared.lower.is_empty();
-    let fit = if let Some(newer) = &r.expanding {
-        if newer.state.target == target {
-            Fit::Behind(Behind::Expanding { release: newer.id })
-        } else if r.settled.is_some() && r.state.target == target {
-            Fit::Same
-        } else if r.settled.is_some() && only_lower {
-            Fit::Older
-        } else {
-            Fit::Behind(Behind::Unfinished { release: newer.id })
+    let refused = |cause| {
+        Fit::Behind(Behind::Newer(Newer {
+            ids: newer.to_vec(),
+            cause,
+        }))
+    };
+    let on_newer = !newer.is_empty();
+    let fit = match stand(&r, target, on_newer) {
+        Stand::Installed | Stand::Beside => Fit::Same,
+        Stand::OneBehind => Fit::Older,
+        Stand::Resume(release)
+        | Stand::Other {
+            expanding: Some(release),
+            ..
+        } if on_newer => refused(NewerCause::Unfinished { release }),
+        Stand::Nothing | Stand::Other { .. } if on_newer => refused(NewerCause::Target),
+        Stand::Resume(release) => Fit::Behind(Behind::Expanding { release }),
+        Stand::Nothing => Fit::Behind(Behind::Nothing),
+        Stand::Other { versions, .. } if versions.only_lower() => {
+            Fit::Behind(Behind::TooOld(versions.lower))
         }
-    } else if r.settled.is_none() {
-        Fit::Behind(Behind::Nothing)
-    } else if r.state.target == target {
-        Fit::Same
-    } else if !compared.removed.is_empty() {
-        Fit::Behind(Behind::Removed(compared.removed))
-    } else if only_lower {
-        Fit::Older
-    } else if !compared.lower.is_empty() {
-        Fit::Behind(Behind::Lowered(compared.lower))
-    } else {
-        Fit::Behind(Behind::Target)
+        Stand::Other {
+            expanding: Some(release),
+            ..
+        } => Fit::Behind(Behind::Unfinished { release }),
+        Stand::Other { versions, .. } if !versions.removed.is_empty() => {
+            Fit::Behind(Behind::Removed(versions.removed))
+        }
+        Stand::Other { versions, .. } if !versions.lower.is_empty() => {
+            Fit::Behind(Behind::Lowered(versions.lower))
+        }
+        Stand::Other { .. } => Fit::Behind(Behind::Target),
     };
     Ok((fit, r.state))
 }
@@ -157,7 +199,13 @@ mod tests {
     }
 
     fn of(latest: Vec<Release>, target: &[Manifest]) -> Fit {
-        fit(latest, target).map_or_else(|e| panic!("{e}"), |(f, _)| f)
+        fit(latest, target, &[]).map_or_else(|e| panic!("{e}"), |(f, _)| f)
+    }
+
+    /// [`of`] on a database a newer zn migrated.
+    fn of_newer(latest: Vec<Release>, target: &[Manifest]) -> Fit {
+        let newer = ["later-0001-x".to_owned()];
+        fit(latest, target, &newer).map_or_else(|e| panic!("{e}"), |(f, _)| f)
     }
 
     #[test]
@@ -170,7 +218,27 @@ mod tests {
             of(vec![release(1, ReleasePhase::Contracted, &v1)], &v1),
             Fit::Same
         );
-        assert_eq!(of(settled(&v2), &v1), Fit::Older, "a rolling deploy");
+        let upgraded = |phase| {
+            vec![
+                release(2, phase, &v2),
+                release(1, ReleasePhase::Contracted, &v1),
+            ]
+        };
+        assert_eq!(
+            of(upgraded(ReleasePhase::Expanded), &v1),
+            Fit::Older,
+            "a rolling deploy"
+        );
+        assert_eq!(
+            of(upgraded(ReleasePhase::Contracted), &v1),
+            Fit::Behind(Behind::TooOld(vec!["shop".to_owned()])),
+            "the contract ran"
+        );
+        assert_eq!(
+            of(settled(&v2), &v1),
+            Fit::Behind(Behind::TooOld(vec!["shop".to_owned()])),
+            "never installed here"
+        );
         assert_eq!(of(settled(&v1), &v2), Fit::Behind(Behind::Target));
         assert_eq!(of(vec![], &v1), Fit::Behind(Behind::Nothing));
         assert_eq!(of(vec![], &[]), Fit::Behind(Behind::Nothing));
@@ -183,7 +251,8 @@ mod tests {
             of(settled(&v1), &mixed),
             Fit::Behind(Behind::Lowered(vec!["shop".to_owned()]))
         );
-        let (_, state) = fit(settled(&v2), &v1).unwrap_or_else(|e| panic!("{e}"));
+        let (_, state) =
+            fit(upgraded(ReleasePhase::Expanded), &v1, &[]).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(state.target, v2, "served against the installed state");
     }
 
@@ -195,7 +264,7 @@ mod tests {
         let going = |t: &[Manifest]| {
             vec![
                 release(2, ReleasePhase::Expanding, t),
-                release(1, ReleasePhase::Expanded, &v2),
+                release(1, ReleasePhase::Contracted, &v2),
             ]
         };
         assert_eq!(
@@ -203,7 +272,11 @@ mod tests {
             Fit::Behind(Behind::Expanding { release: 2 })
         );
         assert_eq!(of(going(&v3), &v2), Fit::Same, "the settled target");
-        assert_eq!(of(going(&v3), &v1), Fit::Older);
+        assert_eq!(
+            of(going(&v3), &v1),
+            Fit::Behind(Behind::TooOld(vec!["shop".to_owned()])),
+            "the contract of the settled one ran before the expand"
+        );
         assert_eq!(
             of(going(&v1), &v3),
             Fit::Behind(Behind::Unfinished { release: 2 })
@@ -238,10 +311,25 @@ mod tests {
             ),
             (Behind::Target, "not installed yet"),
             (Behind::Running, "holds the migration lock"),
+            (
+                Behind::TooOld(vec!["m".to_owned()]),
+                "lowers the version of m, and it is not the release before",
+            ),
         ];
         for (b, text) in all {
             assert!(b.to_string().contains(text), "{b}");
+            assert!(b.advice().contains("zn migrate"), "{b}");
         }
+        let newer = Behind::Newer(Newer {
+            ids: vec!["later-0001-x".to_owned()],
+            cause: NewerCause::Target,
+        });
+        let text = newer.to_string();
+        assert!(
+            text.starts_with("ZN-M114: ") && text.contains("later-0001-x"),
+            "{text}"
+        );
+        assert_eq!(newer.advice(), "", "this binary's zn migrate refuses too");
         let bad = Release {
             id: 1,
             phase: ReleasePhase::Expanded,
@@ -251,7 +339,60 @@ mod tests {
             ids_always: true,
             steps: None,
         };
-        assert!(fit(vec![bad], &[]).is_err());
+        assert!(fit(vec![bad], &[], &[]).is_err());
+    }
+
+    // ── an older binary on a newer database | #986 ──
+
+    #[test]
+    fn on_a_newer_database_the_settled_release_and_the_one_before_serve_and_nothing_else() {
+        let v1 = [manifest("shop", "1.0.0")];
+        let v2 = [manifest("shop", "1.1.0")];
+        let v3 = [manifest("shop", "1.2.0")];
+        let behind = |cause| {
+            Fit::Behind(Behind::Newer(Newer {
+                ids: vec!["later-0001-x".to_owned()],
+                cause,
+            }))
+        };
+        let both = |phase| {
+            vec![
+                release(2, phase, &v2),
+                release(1, ReleasePhase::Contracted, &v1),
+            ]
+        };
+        assert_eq!(of_newer(both(ReleasePhase::Expanded), &v2), Fit::Same);
+        assert_eq!(of_newer(both(ReleasePhase::Expanded), &v1), Fit::Older);
+        assert_eq!(
+            of_newer(both(ReleasePhase::Contracted), &v1),
+            behind(NewerCause::Target)
+        );
+        assert_eq!(
+            of_newer(both(ReleasePhase::Expanded), &v3),
+            behind(NewerCause::Target)
+        );
+        assert_eq!(of_newer(vec![], &v1), behind(NewerCause::Target));
+        // Stopped part way on the same modules: they serve; on others: the newer zn finishes it.
+        let again = vec![
+            release(3, ReleasePhase::Expanding, &v2),
+            release(2, ReleasePhase::Contracted, &v2),
+        ];
+        assert_eq!(of_newer(again.clone(), &v2), Fit::Same);
+        assert_eq!(
+            of(again, &v2),
+            Fit::Behind(Behind::Expanding { release: 3 }),
+            "this zn's own, on a database it knows"
+        );
+        for target in [&v3, &v1] {
+            let going = vec![
+                release(3, ReleasePhase::Expanding, &v3),
+                release(2, ReleasePhase::Contracted, &v2),
+            ];
+            assert_eq!(
+                of_newer(going, target),
+                behind(NewerCause::Unfinished { release: 3 })
+            );
+        }
     }
 
     /// A newer release's state holds keys this release does not build (docs/decisions.md 4.2 part 11.3): it is

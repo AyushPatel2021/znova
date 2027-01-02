@@ -3,13 +3,13 @@
 //! months of each partitioned framework table (docs/decisions.md 7.7 slice 1), against Postgres 18:
 //! a fresh run makes them, a second run changes nothing, a run with more months ahead adds only the
 //! missing ones, a failed step that leaves the current and next months in place is reported in the
-//! outcome without failing the run, and a table whose migration has not run (no partition for the
+//! outcome without failing the run, a run of an older binary on a newer database makes them too, and a table whose migration has not run (no partition for the
 //! current month can be made) refuses the run with `ZN-M153`. The table is
 //! a test-only one (`zn_t_log`); the partition work itself is proved in zn-sql's `tests/partitions.rs`.
 mod common;
 
 use common::{Result, Shop, T1, T2, app_role, database};
-use zn_install::Options;
+use zn_install::{Executor, Options};
 use zn_sql::Ident;
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{Column, ColumnType, FrameworkMigration, TableColumn};
@@ -87,18 +87,29 @@ async fn every_install_run_makes_the_partitions_ahead_and_a_second_run_changes_n
     let third = executor.run(&v1, &[T1, T2], &more).await?;
     assert_eq!(third.partitions.made, names(4, 5));
     assert!(executor.run(&v1, &[T1], &more).await?.partitions.is_empty());
+    // An older binary on a newer database plans nothing, and still makes the coming months (#986).
+    let older = Executor::new(t.owner_url(), app_role()?, t.db().clone())
+        .with_partitioned(&TABLES)
+        .with_framework(&["test-0001-log"]);
+    let further = Options {
+        partitions_ahead: Ahead::new(6)?,
+        ..Options::default()
+    };
+    let served = older.run(&v1, &[T1], &further).await?;
+    assert!(served.older && !served.newer.is_empty());
+    assert_eq!(served.partitions.made, names(6, 6));
     // A stray table holding a later month's name: that step fails, the run does not.
     let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
-    let stray = LOG.partition_name(now.plus(6));
+    let stray = LOG.partition_name(now.plus(7));
     owner
         .script(&format!("CREATE TABLE {stray} (x int)"))
         .await?;
     let further = Options {
-        partitions_ahead: Ahead::new(7)?,
+        partitions_ahead: Ahead::new(8)?,
         ..Options::default()
     };
     let hiccup = executor.run(&v1, &[T1], &further).await?;
-    assert_eq!(hiccup.partitions.made, names(7, 7));
+    assert_eq!(hiccup.partitions.made, names(8, 8));
     assert_eq!(hiccup.partitions.failed.len(), 1, "{:?}", hiccup.partitions);
     assert_eq!(hiccup.partitions.failed[0].code(), "ZN-M153");
     assert!(

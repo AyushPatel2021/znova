@@ -6586,9 +6586,11 @@ def workflow_steps(job: str) -> list[list[str]]:
 # tools/branch_check.py's workflow answers for the rust job only when it builds as that job does, and it must never
 # pass for it: a required check of main is matched by its job's name alone, and a run started by hand on a pull
 # request's commit reports there too. So: the same steps up to the fetch (`cargo fmt` aside, which pre-commit runs),
-# the same build settings, no trigger but `workflow_dispatch`, no job name ci.yml has, nothing saved to a cache. And
+# the same build settings, no trigger but `workflow_dispatch`, one job, `check`, under its one exact name, which ci.yml
+# never uses, nothing saved to a cache. And
 # ci.yml's `repo` job refuses a pull request from a `try/` branch, which the push hook let through without clippy.
 BRANCH_FETCH = ["      - run: cargo fetch --locked"]
+BRANCH_JOB = "branch check (not a gate)"
 BRANCH_REFUSAL = ["      - if: github.event_name == 'pull_request'", "        env:", "          HEAD_REF: ${{ github.head_ref }}",
                   "        run: python3 tools/branch_check.py --pull-request"]
 
@@ -6627,10 +6629,13 @@ def check_branch_check(files: list[str], cwd: Path) -> list[str]:
             found[key] = named[1].strip("\"'") if named else key
         return set(found.values())
 
-    both = names(ours) & names(ci)
-    if both or not names(ours):
-        errors.append(f"{path}: the job name {', '.join(sorted(both)) or '(none)'} is one of {ci_path}'s: a run by hand "
-                      "would count as that check on a pull request of the same commit")
+    # Read as lines, so a second job or a name written any other way (quoted, an expression) is refused, never missed.
+    section = re.split(r"^jobs:[^\n]*\n", ours, maxsplit=1, flags=re.M)[-1]
+    keys = [line for line in section.splitlines() if re.match(r" {0,3}[^\s#]", line)]
+    named = [line for line in job.splitlines() if re.match(r"    [\"']?name\b", line)]
+    if keys != ["  check:"] or named != [f"    name: {BRANCH_JOB}"] or BRANCH_JOB in names(ci):
+        errors.append(f"{path}: holds one job, `check`, with the line `name: {BRANCH_JOB}`, and {ci_path} none of that "
+                      "name: a run by hand would count as any other check it names on a pull request of the same commit")
     for step in workflow_steps("    steps:\n" + "\n".join(line for line in ours.splitlines() if line.startswith("      "))):
         if any(re.search(r"uses:\s*actions/cache(?:/save)?@", line) for line in step):
             errors.append(f"{path}: a branch check saves no cache; use actions/cache/restore")
@@ -6667,7 +6672,7 @@ def branch_check_self_test() -> None:
 
         assert found(good) == [], found(good)
         drift, settings, trigger = "the steps up to", "the build settings differ", "`workflow_dispatch` alone"
-        name, cache, refusal = "the job name", "saves no cache", "does not refuse"
+        name, cache, refusal = "holds one job", "saves no cache", "does not refuse"
         for old, new, said in (
                 ("PG_IMAGE: p", "PG_IMAGE: q", drift), ("          wait\n", "", drift), ("key: k", "key: j", drift),
                 ("      - uses: actions/checkout@x\n", "      - uses: actions/checkout@y\n", drift),
@@ -6680,11 +6685,20 @@ def branch_check_self_test() -> None:
                 ("  workflow_dispatch:\n", "  push:\n", trigger),
                 ("branch check (not a gate)", "fmt, clippy, test", name), ("branch check (not a gate)", "\"guard\"", name),
                 ("    name: branch check (not a gate)\n", "    name: deny\n", name),
+                ("    name: branch check (not a gate)\n", "", name),
+                ("    name: branch check (not a gate)\n", "    name: branch check\n", name),
+                ("    name: branch check (not a gate)\n", "    name: ${{ inputs.crates }}\n", name),
+                ("    name: branch check (not a gate)\n", "    \"name\": branch check (not a gate)\n", name),
+                ("        run: x\n", "        run: x\n  second:\n    name: another\n    runs-on: ubuntu-24.04\n", name),
+                ("        run: x\n", "        run: x\n  \"rust\":\n    runs-on: ubuntu-24.04\n", name),
                 ("        run: x\n", "        run: x\n      - uses: actions/cache/save@x\n", cache),
                 ("        run: x\n", "        run: x\n      - uses: actions/cache@x\n", cache)):
             assert good.count(old) == 1, old
             errors = found(good.replace(old, new))
             assert any(said in e for e in errors) and (said == drift or len(errors) == 1), (old, new, errors)
+        # ci.yml taking the branch check's own name.
+        errors = found(good, ci.replace("name: guard", f"name: {BRANCH_JOB}"))
+        assert len(errors) == 1 and name in errors[0], errors
         # The rust job moving on its own, and the refusal gone, weakened or behind another condition.
         assert len(found(good, ci.replace("          start", "          start it"))) == 1
         for old, new in ((BRANCH_REFUSAL[-1], "        run: true"), (BRANCH_REFUSAL[0], "      - if: false"),
