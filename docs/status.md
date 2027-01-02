@@ -272,6 +272,9 @@ their fill) and PR 4 (the reads).
 Stops (#1004; decisions 5 and 8 "Shutdown grace"): SIGTERM and Ctrl-C are listened for from the first line of a start,
 so one in any step of it ends the process with status 0, and `ZN_SHUTDOWN_GRACE_MS` bounds the requests and the
 blocking work of a stop (the job worker has its own bound), `zn serve` as well (`crates/zn-server/src/stop.rs`, `tests/stop.rs` over the binary).
+Uploads (#1007, #1008; decisions 7.8 "Limits" and *File steps hold a permit to the end*): the spool file is made and
+removed on the blocking pool under a file step's permit, so a stalled disk stops no other request, and one user holds at
+most `ZN_FILES_UPLOADS_PER_USER` of their tenant's upload slots (half of them unless set).
 The server's outbound client (EG1, #943; decisions 7.2 "Shared bounds"): the start builds one `zn_egress::Egress`
 from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; out of range `ZN-H430` with `ZN-G819`,
 root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).

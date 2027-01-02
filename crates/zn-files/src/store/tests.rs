@@ -85,10 +85,12 @@ fn a_stored_object_is_the_spool_file_linked_under_its_key() {
     assert_eq!((key.tenant(), key.blob()), (T1, BlobId(7)));
     rt().block_on(async {
         let sha = [0; 32];
+        let turns = Turns::default();
         let source = Source {
             path: &spool,
             len: bytes.len() as u64,
             sha256: &sha,
+            turns: &turns,
         };
         store
             .put(key, source, WAIT)
@@ -167,6 +169,7 @@ fn a_key_held_with_another_length_is_refused() {
     let key = Key::new(T1, BlobId(1));
     rt().block_on(async {
         let sha = [0; 32];
+        let turns = Turns::default();
         let a = dirs.spooled("a", b"first");
         let b = dirs.spooled("b", b"second!");
         store
@@ -176,6 +179,7 @@ fn a_key_held_with_another_length_is_refused() {
                     path: &a,
                     len: 5,
                     sha256: &sha,
+                    turns: &turns,
                 },
                 WAIT,
             )
@@ -188,6 +192,7 @@ fn a_key_held_with_another_length_is_refused() {
                     path: &b,
                     len: 7,
                     sha256: &sha,
+                    turns: &turns,
                 },
                 WAIT,
             )
@@ -204,6 +209,7 @@ fn a_key_held_with_another_length_is_refused() {
                     path: &missing,
                     len: 0,
                     sha256: &sha,
+                    turns: &turns,
                 },
                 WAIT,
             )
@@ -218,6 +224,7 @@ fn delete_and_list_page_by_blob_id() {
     let store = dirs.store();
     rt().block_on(async {
         let sha = [0; 32];
+        let turns = Turns::default();
         let src = dirs.spooled("x", b"x");
         for id in [3, 1, 10, 2, 7] {
             store
@@ -227,6 +234,7 @@ fn delete_and_list_page_by_blob_id() {
                         path: &src,
                         len: 1,
                         sha256: &sha,
+                        turns: &turns,
                     },
                     WAIT,
                 )
@@ -401,10 +409,12 @@ fn a_store_call_without_a_free_step_is_refused_and_touches_nothing() {
     let store = dirs.store_under(Steps::new(fair.clone(), Duration::ZERO));
     let src = dirs.spooled("a", b"bytes");
     let sha = [0; 32];
+    let turns = Turns::default();
     let source = || Source {
         path: &src,
         len: 5,
         sha256: &sha,
+        turns: &turns,
     };
     rt().block_on(async {
         // T1 holds its one step (a stalled call): its next call is refused, T2's still runs.
@@ -457,12 +467,14 @@ fn a_delete_naming_two_tenants_is_refused_and_deletes_nothing() {
     let store = dirs.store();
     rt().block_on(async {
         let sha = [0; 32];
+        let turns = Turns::default();
         let src = dirs.spooled("x", b"x");
         for key in [Key::new(T1, BlobId(1)), Key::new(T2, BlobId(1))] {
             let source = Source {
                 path: &src,
                 len: 1,
                 sha256: &sha,
+                turns: &turns,
             };
             store
                 .put(key, source, WAIT)
@@ -489,5 +501,58 @@ fn a_delete_naming_two_tenants_is_refused_and_deletes_nothing() {
             store.head(Key::new(T2, BlobId(1)), WAIT).await.ok(),
             Some(None)
         );
+    });
+}
+
+// ── a spool file is never removed under a write of it | #1007 ──
+
+#[test]
+fn a_put_that_outlives_its_caller_keeps_its_turn_at_the_spool_file() {
+    let dirs = Dirs::new("turn");
+    let fair = zn_fair::Fair::new(2, 2).unwrap_or_else(|e| panic!("{e}"));
+    let store = dirs.store_under(Steps::new(fair.clone(), WAIT));
+    // A spool file whose open blocks, as on a stalled disk, until somebody opens it for writing.
+    let fifo = dirs.root.join("spool/fifo");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.is_ok_and(|s| s.success()), "mkfifo failed");
+    let sha = [0; 32];
+    let turns = Turns::default();
+    let source = Source {
+        path: &fifo,
+        len: 5,
+        sha256: &sha,
+        turns: &turns,
+    };
+    let hang = Duration::from_secs(60);
+    rt().block_on(async {
+        let started = async {
+            while fair.stats().in_use == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        // The caller lets go while the thread is at the file.
+        tokio::select! {
+            biased;
+            early = store.put(Key::new(T1, BlobId(1)), source, hang) => {
+                panic!("it stored a file nobody can open: {early:?}")
+            }
+            () = started => {}
+        }
+        let free = tokio::select! {
+            biased;
+            _ = turns.take() => true,
+            () = tokio::task::yield_now() => false,
+        };
+        // The disk answers; only then is the verdict read, so a failure leaves no thread behind.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            !free,
+            "the turn came back with the thread still at the file"
+        );
+        let after = tokio::time::timeout(hang, turns.take()).await;
+        assert!(after.is_ok(), "the turn never came back");
     });
 }

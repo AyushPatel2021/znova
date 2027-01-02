@@ -648,14 +648,16 @@ znova/
                                   the cross checks), `store` (the `Driver` interface, `Local` on disk
                                   under `t/<tenant>/<blob>` by hard link from the spool, `Store` with
                                   `ZN_FILES_STORE_TIMEOUT_MS`), `spool` (a private directory per
-                                  instance, files removed on drop), `upload` (`Slot`, `Upload` hashed
+                                  instance; `Held`: a file with its slot and bytes, all given back
+                                  by one removal step on the blocking pool), `upload` (`Slot`, `Upload` hashed
                                   as it is written, `Spooled`), `pace` (the minimum rate and total
                                   time), `rates` (uploads and bytes per tenant per minute), `sniff`
                                   (the type from the bytes, capped), `types` (the extension table,
                                   the field's `mime`, image sides), `name` (NFC and the name rules),
                                   `commit` (one round trip for known bytes, two for new ones; SQL in
                                   `zn_sql::files::blobs`), `steps` (`Steps`: every blocking file step
-                                  under a permit held until its thread is done); upload slots, spool
+                                  under a permit held until its thread is done; `Turns`: one step at a
+                                  time on a spool file, the removal last); upload slots, spool
                                   bytes and file steps on `zn-fair`;
                                   `tests/commit.rs` against Postgres; the route is zn-server's
                                   `files.rs`
@@ -1453,6 +1455,8 @@ ZN_FILES_UPLOAD_TIMEOUT_MS 5400000
 arrive in the timeout at it),
 ZN_FILES_UPLOADS 32 (1..4096),
 ZN_FILES_UPLOADS_PER_TENANT 8 (1..uploads),
+ZN_FILES_UPLOADS_PER_USER (1..per tenant; unset:
+half of it, at least 1, so 4),
 ZN_FILES_SPOOL_BYTES 4294967296 (67108864..
 17592186044416), ZN_FILES_SPOOL_TENANT_BYTES
 1073741824 (67108864..spool bytes, at least
