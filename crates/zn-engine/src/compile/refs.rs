@@ -5,20 +5,11 @@ use zn_sql::Ident;
 use zn_sql::query::{Col, Cond};
 
 use super::filter::{Walk, col, exists};
+use super::flip::keeps_empty;
 use super::{Compiler, Reader, Scope, and, or};
-use crate::filter::{Condition, FilterValue, Op};
+use crate::filter::FilterValue;
 use crate::manifest::FieldKind;
 use crate::registry::{Field, Model, Operation, RoleSet};
-
-/// Whether a row whose value is empty matches the condition: `= null`, and the two-valued `!=` and
-/// `not_in`, which keep empty values.
-fn null_matches(c: &Condition) -> bool {
-    match (c.op, &c.value) {
-        (Op::Eq, FilterValue::Null) | (Op::NotIn, _) => true,
-        (Op::Ne, v) => *v != FilterValue::Null,
-        _ => false,
-    }
-}
 
 impl<'a> Compiler<'a> {
     /// Whether `roles` may read every record the `ref` field `f` can point at: its target is
@@ -94,14 +85,15 @@ impl<'a> Compiler<'a> {
         let (Reader::Roles(roles), Some(target)) = (w.reader, target) else {
             return leaf;
         };
+        let c = w.compiled();
+        let null_matches = keeps_empty(c.op, c.value == FilterValue::Null);
         // Constant leaves (`in []`, `not_in []`) need no guard either way.
-        if (leaf == Cond::False && !null_matches(w.c)) || (leaf == Cond::True && null_matches(w.c))
-        {
+        if (leaf == Cond::False && !null_matches) || (leaf == Cond::True && null_matches) {
             return leaf;
         }
         match self.visible_target(target, column, roles) {
             Cond::True => leaf,
-            visible if null_matches(w.c) => {
+            visible if null_matches => {
                 let hidden = if visible == Cond::False {
                     Cond::True
                 } else {

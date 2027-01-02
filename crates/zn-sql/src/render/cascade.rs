@@ -368,7 +368,7 @@ pub fn overlay_select(q: &OverlaySelect) -> Result<Statement, RenderError> {
         return Err(RenderError::Empty("select columns"));
     }
     shape(q)?;
-    let mut w = Writer::new(s.tenant.0);
+    let mut w = Writer::for_read(s.tenant.0);
     w.enter(&s.from.alias)?;
     w.push("SELECT ");
     for (i, c) in s.columns.iter().enumerate() {
@@ -462,7 +462,7 @@ pub fn reliance(q: &Reliance) -> Result<Statement, RenderError> {
         alias: alias.clone(),
         column: Ident::id(),
     };
-    let mut w = Writer::new(q.tenant.0);
+    let mut w = Writer::for_read(q.tenant.0);
     w.enter(alias)?;
     w.push("SELECT ");
     w.col(&id)?;

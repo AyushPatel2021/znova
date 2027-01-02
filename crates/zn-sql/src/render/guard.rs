@@ -33,7 +33,7 @@ pub fn guard(q: &Guard) -> Result<Statement, RenderError> {
     if q.checks.is_empty() {
         return Err(RenderError::Guard("a guard holds no check"));
     }
-    let mut w = Writer::new(q.tenant.0);
+    let mut w = Writer::for_read(q.tenant.0);
     w.push("SELECT ");
     for (i, c) in q.checks.iter().enumerate() {
         if i > 0 {

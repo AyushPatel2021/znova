@@ -84,6 +84,9 @@ pub(crate) struct Walk<'c> {
     /// when the path ends at such a column: `$ctx companies` of a run as a role needs no probe for a
     /// column that holds company ids (its foreign key keeps them existing).
     pub ids_of: Option<ModelRef>,
+    /// Below a reference hop that answers `NOT EXISTS`: the rest of the path compiles with the
+    /// opposite operator ([`Walk::compiled`]).
+    pub flipped: bool,
 }
 
 impl Walk<'_> {
@@ -91,7 +94,7 @@ impl Walk<'_> {
         format!("{}/0", self.at)
     }
 
-    fn viewer(&self) -> Option<&str> {
+    pub(crate) fn viewer(&self) -> Option<&str> {
         match self.reader {
             Reader::Declared(m) => Some(m),
             Reader::Roles(_) => None,
@@ -193,8 +196,8 @@ impl<'a> Compiler<'a> {
                     _ => Cond::Or(parts),
                 }
             }
-            // Two-valued: the renderer emits `(inner) IS NOT TRUE`, so rows where `inner` is unknown
-            // (a null compared) match the negation.
+            // Two-valued: the renderer emits `(inner) IS NOT TRUE` (or `NOT EXISTS`, never unknown), so
+            // rows where `inner` is unknown (a null compared) match the negation.
             Filter::Not(inner) => {
                 let at = format!("{at}/not");
                 match self.node(model, alias, inner, &at, reader, !negated) {
@@ -210,6 +213,7 @@ impl<'a> Compiler<'a> {
                     at,
                     reader,
                     ids_of: None,
+                    flipped: false,
                 };
                 if segments.len() > MAX_HOPS + 1 {
                     let message = format!("{:?} crosses more than {MAX_HOPS} relations", c.path);
@@ -328,14 +332,27 @@ impl<'a> Compiler<'a> {
                 let Some((a, id)) = self.next_alias().zip(self.ident("id")) else {
                     return Cond::False;
                 };
-                let inner = self.path(target, &a, rest, w);
+                // An empty reference matches `!=`, `not_in` and `= null`, as `not` of the positive
+                // twin does. A target the caller cannot read answers like an empty one: its read
+                // rules stand inside the `EXISTS`.
+                let flips = self.flips_here(target, rest, w);
+                let below = Walk {
+                    flipped: w.flipped || flips,
+                    ..w
+                };
+                let inner = self.path(target, &a, rest, below);
                 let filter = self.guard(target, &a, inner, w);
-                exists(
+                let found = exists(
                     &target.table,
                     &a,
                     vec![(col(&a, id), col(alias, c.clone()))],
                     filter,
-                )
+                );
+                if flips {
+                    Cond::Not(Box::new(found))
+                } else {
+                    found
+                }
             }
             (kind, [], _, Storage::Column(c)) => {
                 self.leaf(Class::of(kind), col(alias, c.clone()), w)
@@ -386,7 +403,11 @@ impl<'a> Compiler<'a> {
                 ids_of: Some(hop.target.handle()),
                 ..w
             };
-            self.many(&l, link, join, target_col.clone(), ids)
+            if rest.is_empty() {
+                self.many(&l, link, join, target_col.clone(), ids)
+            } else {
+                self.some_id(&l, link, join, target_col.clone(), ids)
+            }
         } else {
             Cond::Exists(Box::new(Exists {
                 from: TableRef {
@@ -436,7 +457,12 @@ impl<'a> Compiler<'a> {
                 ids_of: Some(hop.target.handle()),
                 ..w
             };
-            let cond = self.many(&a, &hop.target.table, join, col(&a, id), ids);
+            let (table, id) = (&hop.target.table, col(&a, id));
+            let cond = if rest.is_empty() {
+                self.many(&a, table, join, id, ids)
+            } else {
+                self.some_id(&a, table, join, id, ids)
+            };
             return and_into_exists(cond, guarded);
         }
         let inner = self.path(hop.target, &a, rest, w);
@@ -454,7 +480,7 @@ impl<'a> Compiler<'a> {
         col: Col,
         w: Walk<'_>,
     ) -> Cond {
-        let c = w.c;
+        let c = w.compiled();
         let (negated, op) = match (c.op, &c.value) {
             (Op::Eq, FilterValue::Null) => (true, Op::Ne),
             (Op::Ne, FilterValue::Null) => (false, Op::Ne),
@@ -462,11 +488,19 @@ impl<'a> Compiler<'a> {
             (Op::NotIn, _) => (true, Op::In),
             (op, _) => (false, op),
         };
-        let probe = Condition { op, ..c.clone() };
+        let probe = Condition {
+            op,
+            ..c.into_owned()
+        };
         let filter = if probe.value == FilterValue::Null {
             Cond::True
         } else {
-            self.leaf(Class::Id, col, Walk { c: &probe, ..w })
+            let w = Walk {
+                c: &probe,
+                flipped: false,
+                ..w
+            };
+            self.leaf(Class::Id, col, w)
         };
         let found = exists(table, a, join, filter);
         if negated {
@@ -530,7 +564,7 @@ fn names_user(v: &FilterValue) -> bool {
 
 /// A condition on `$ctx user` when there is no user (a run as a role): it never lets a row in, so
 /// `False`, or `True` where an odd number of `not`s enclose it and turn it into `False`. Bound as a
-/// value instead, `!=`, `not_in` and `not` would match rows (`not` renders `IS NOT TRUE`).
+/// value instead, `!=`, `not_in` and `not` would match rows (`not` is two-valued).
 fn no_user(negated: bool) -> Cond {
     if negated { Cond::True } else { Cond::False }
 }
@@ -709,5 +743,30 @@ impl Compiler<'_> {
             return Err(too_big);
         }
         self.filter(model, &parsed, declared_by)
+    }
+}
+
+// ── the id of a related record | docs/decisions.md section 4 "Filters", #989 ──
+
+impl Compiler<'_> {
+    /// The `id` of some related record (`tags.id`, `lines.id`), compared as written inside the
+    /// `EXISTS`, as any other field of a related record is: `!= 5` asks for one that is not 5, where
+    /// the bare relation ([`Compiler::many`]) asks for none that is. An id is never null, so `= null`
+    /// holds on no related record and `!= null` on any.
+    fn some_id(
+        &mut self,
+        a: &Ident,
+        table: &Ident,
+        join: Vec<(Col, Col)>,
+        col: Col,
+        w: Walk<'_>,
+    ) -> Cond {
+        let c = w.compiled();
+        let filter = match (c.op, &c.value) {
+            (Op::Eq, FilterValue::Null) => return Cond::False,
+            (Op::Ne, FilterValue::Null) => Cond::True,
+            _ => self.leaf(Class::Id, col, w),
+        };
+        exists(table, a, join, filter)
     }
 }
