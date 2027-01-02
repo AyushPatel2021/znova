@@ -161,16 +161,14 @@ fn database_errors_map_to_the_values_that_caused_them() {
             (a.status, a.code, a.pointer, a.message)
         };
         assert_eq!(
-            pair(&query("23505", Some("demo_item__email__uq")), false),
+            pair(&query("23505", Some("elsewhere")), false),
             (
                 StatusCode::CONFLICT,
                 code::UNIQUE,
-                Some("/values/email".to_owned()),
-                "Email already used".to_owned()
+                None,
+                "another record already has these values".to_owned()
             )
         );
-        let other = pair(&query("23505", Some("elsewhere")), false);
-        assert_eq!((other.1, other.2), (code::UNIQUE, None));
         assert_eq!(pair(&query("23503", None), true).1, code::REFERENCED);
         assert_eq!(pair(&query("23001", None), true).1, code::REFERENCED);
         assert_eq!(pair(&query("23503", None), false).1, code::NO_REFERENCE);
@@ -289,22 +287,132 @@ fn a_malformed_link_change_is_refused_where_it_is_wrong() {
 
 #[test]
 fn only_a_unique_rules_own_index_is_a_rule_conflict() {
-    with_item(|m| {
-        let hit = unique_rule(&query("23505", Some("demo_item__email__uq")), m);
-        assert_eq!(
-            hit.map(|(fields, message)| (fields.to_vec(), message)),
-            Some((vec!["email".to_owned()], "Email already used"))
-        );
-        for e in [
-            // Another index (a primary key, a link table), no constraint name, another error.
-            query("23505", Some("demo_item__pk")),
-            query("23505", None),
-            query("23514", Some("demo_item__email__uq")),
-            DbError::Connect("x".into()),
-        ] {
-            assert_eq!(unique_rule(&e, m), None, "{e:?}");
+    let reg = demo();
+    // The model is the index's, whatever the write was on.
+    for (index, model, fields, message) in [
+        (
+            "demo_item__email__uq",
+            "demo:item",
+            vec!["email"],
+            "Email already used",
+        ),
+        (
+            "demo_note__text__uq",
+            "demo:note",
+            vec!["item", "text"],
+            "This note is already on the item",
+        ),
+    ] {
+        let e = query("23505", Some(index));
+        let hit = broken_rule(&e, &reg).map(|r| (r.model.id.as_str(), r.fields, r.message));
+        let fields: Vec<String> = fields.into_iter().map(str::to_owned).collect();
+        assert_eq!(hit, Some((model, fields.as_slice(), message)));
+    }
+    for e in [
+        // Another index (a primary key, a link table), no constraint name, another error.
+        query("23505", Some("demo_item__pk")),
+        query("23505", None),
+        query("23514", Some("demo_item__email__uq")),
+        DbError::Connect("x".into()),
+    ] {
+        assert!(broken_rule(&e, &reg).is_none(), "{e:?}");
+    }
+}
+
+/// A broken rule's answer points at its first field the request gave: a value of the record of the
+/// rule's model, or an action's parameter of the field's name and type; nothing else is named.
+#[test]
+fn a_broken_rule_names_only_what_the_request_gave() {
+    let reg = demo();
+    let model = |id: &str| {
+        reg.model(id)
+            .unwrap_or_else(|| panic!("no model {id} in the fixture"))
+    };
+    let (item, note) = (model("demo:item"), model("demo:note"));
+    let values = |model: &Model, fields: &[&str]| Given::Values {
+        model: model.handle(),
+        fields: fields.iter().map(|f| (*f).to_owned()).collect(),
+    };
+    // A parameter as `name`, of the type and target of `field` on a note.
+    let param = |name: &str, field: &str| {
+        let Some(f) = note.field(field) else {
+            panic!("no field {field}");
+        };
+        Param {
+            name: name.to_owned(),
+            label: String::new(),
+            help: String::new(),
+            kind: f.kind.clone(),
+            required: false,
+            pii: false,
+            default: None,
+            target: f.target,
         }
-    });
+    };
+    let broken = query("23505", Some("demo_note__text__uq"));
+    for (given, at) in [
+        (values(note, &["text", "item"]), Some("/values/item")),
+        (values(note, &["text"]), Some("/values/text")),
+        (values(note, &[]), None),
+        (values(item, &["text", "item"]), None),
+        (Given::Nothing, None),
+        (Given::Args(vec![param("text", "text")]), Some("/args/text")),
+        (
+            Given::Args(vec![param("text", "text"), param("item", "item")]),
+            Some("/args/item"),
+        ),
+        // Another name, or the name with another type.
+        (Given::Args(vec![param("body", "text")]), None),
+        (Given::Args(vec![param("text", "item")]), None),
+    ] {
+        let Some(answer) = settle_refused(&broken, &reg, &given) else {
+            panic!("no answer for {given:?}");
+        };
+        assert_eq!(
+            (answer.status, answer.code, answer.message.as_str()),
+            (
+                StatusCode::CONFLICT,
+                code::UNIQUE,
+                "This note is already on the item"
+            )
+        );
+        assert_eq!(answer.pointer.as_deref(), at, "{given:?}");
+        assert!(answer.extra.is_none(), "no conflicts without the probe");
+    }
+    // A schedule's page keeps the database's answer, and so does another error.
+    assert!(settle_refused(&broken, &reg, &Given::Page).is_none());
+    assert!(settle_refused(&query("23505", None), &reg, &Given::Nothing).is_none());
+}
+
+#[test]
+fn an_action_gives_only_the_arguments_its_body_names() {
+    let reg = demo();
+    let Some(field) = reg.model("demo:item").and_then(|m| m.field("title")) else {
+        panic!("no title");
+    };
+    let param = |name: &str| Param {
+        name: name.to_owned(),
+        label: String::new(),
+        help: String::new(),
+        kind: field.kind.clone(),
+        required: false,
+        pii: false,
+        default: Some(json!("x")),
+        target: None,
+    };
+    let params = [param("title"), param("email")];
+    for (args, want) in [
+        (Some(json!({ "title": "A" })), vec!["title"]),
+        (Some(json!({})), vec![]),
+        (Some(Json::Null), vec![]),
+        (None, vec![]),
+    ] {
+        let Given::Args(sent) = Given::args(&params, args.as_ref()) else {
+            panic!("an action's arguments");
+        };
+        let names: Vec<&str> = sent.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, want, "{args:?}");
+    }
 }
 
 // ── File ids go to the attach guard | filestore step 3b ──
