@@ -7,6 +7,8 @@
 # toolchain lints the whole workspace. Pushes that change nothing a crate compiles skip it, and so does a push whose
 # every ref goes to refs/heads/try/: those branches are for tools/branch_check.py, which lints them on a hosted runner,
 # and CI refuses a pull request from one. The repository checks run for them too.
+# A hosted clippy verdict stands in for the run here only when it is of exactly the pushed commit and covers every crate
+# named here (#1107; the conditions are in tools/branch_check.py `hosted_clippy`). Anything unsure runs clippy here.
 set -euo pipefail
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
@@ -14,10 +16,12 @@ zero=0000000000000000000000000000000000000000
 changed=""
 pushes_head=""
 only_try=1
+pushed=""
 while read -r _local_ref local_sha remote_ref _remote_sha; do
   # Every ref counts, a deleted one too: one ref outside try/ and the push is linted like any other.
   case "$remote_ref" in refs/heads/try/?*) ;; *) only_try="" ;; esac
   [ "$local_sha" = "$zero" ] && continue
+  case " $pushed " in *" $local_sha "*) ;; *) pushed="${pushed:+$pushed }$local_sha" ;; esac
   [ "$local_sha" = "$(git rev-parse HEAD)" ] && pushes_head=1
   base="$(git merge-base origin/main "$local_sha" 2>/dev/null || true)"
   if [ -z "$base" ]; then
@@ -42,6 +46,22 @@ fi
 
 crates="$(printf '%s' "$changed" | python3 "$root/tools/push_crates.py")"
 [ -n "$crates" ] || exit 0
+
+# One commit, the one checked out, since the crates above are read from the checkout. The tool's first line says yes and
+# names this commit; an exit status alone never does.
+if [ "$crates" = "--workspace" ]; then
+  why="the whole workspace, which no hosted verdict covers"
+elif [ "$pushed" != "$(git rev-parse HEAD)" ]; then
+  why="the push is not of the checked out commit alone"
+else
+  # shellcheck disable=SC2086  # the crates are words
+  why="$(python3 "$root/tools/branch_check.py" --hosted-clippy "$pushed" $crates)" && hosted=0 || hosted=$?
+  if [ "$hosted" -eq 0 ] && [ "${why%%$'\n'*}" = "hosted clippy passed for $pushed: $crates" ]; then
+    echo "pre-push: clippy is not run here: $why" >&2
+    exit 0
+  fi
+fi
+echo "pre-push: clippy runs here: ${why:-the hosted verdicts could not be read}" >&2
 
 args=()
 if [ "$crates" = "--workspace" ]; then

@@ -6664,7 +6664,8 @@ def branch_check_self_test() -> None:
 
 def push_hook_self_test() -> None:
     """`.githooks/pre-push` as it is, in a made-up repository with stand-ins for cargo, flock and the two tools: clippy
-    is skipped only when every pushed ref goes to refs/heads/try/, and the repository checks run each time."""
+    is skipped only when every pushed ref goes to refs/heads/try/ or the tool says yes for the one pushed commit and
+    these crates, and the repository checks run each time."""
     hook = Path(__file__).resolve().parent.parent / ".githooks/pre-push"
     clean = {k: v for k, v in os.environ.items() if k not in GIT_REPO_VARS}
     with tempfile.TemporaryDirectory() as tmp:
@@ -6706,6 +6707,36 @@ def push_hook_self_test() -> None:
                      ("refs/heads/try/x", "refs/heads/fix/x"), ("refs/heads/fix/x", "refs/heads/try/x"),
                      ("refs/heads/try/x", ":refs/heads/fix/x"), (":refs/heads/fix/x", "refs/heads/try/x")):
             assert push(*refs) == "checks clippy ", refs
+        # A hosted verdict: the stand-in writes down what it was asked, then says and returns what it is told to.
+        tool = root / "tools/branch_check.py"
+
+        def hosted(says: str, code: int, *refs: str, sha: str = head) -> str:
+            tool.write_text(f"import sys\nopen({str(said)!r}, 'a').write(' '.join(['asked', *sys.argv[1:], '']))\n"
+                            f"print({says!r})\nsys.exit({code})\n")
+            return push(*(refs or ("refs/heads/fix/x",)), sha=sha)
+
+        asked = f"checks asked --hosted-clippy {head} zn-a "
+        yes = f"hosted clippy passed for {head}: zn-a\nhttps://example.test"
+        assert hosted(yes, 0) == asked, "a yes for this commit and these crates is clippy's run"
+        assert hosted(yes, 0, "refs/heads/fix/x", "refs/heads/fix/y", ":refs/heads/z") == asked, "one commit, two names"
+        for says, code in ((yes, 1), (yes, 2), ("no hosted verdict stands in for it: x", 2), ("", 0), ("passed", 0),
+                           (yes.replace(head, zero), 0), (yes.replace("zn-a", "zn-b"), 0), (f"x\n{yes}", 0)):
+            assert hosted(says, code) == asked + "clippy ", (says, code)
+        # Not asked at all: a try/ push, another commit than HEAD, two commits, and the whole workspace.
+        assert hosted(yes, 0, "refs/heads/try/x") == "checks "
+        first = sh("rev-list", "--max-parents=0", "HEAD")
+        sh("update-ref", "refs/remotes/origin/main", sh("commit-tree", "-m", "m", "HEAD~1^{tree}"))
+        sh("checkout", "-q", "--detach", first)
+        assert hosted(yes, 0) == "clippy ", "the crates are read from another checkout than what is pushed"
+        sh("checkout", "-q", "--detach", head)
+        said.unlink(missing_ok=True)
+        refs = f"refs/heads/x {head} refs/heads/a {zero}\nrefs/heads/x {first} refs/heads/b {zero}\n"
+        two = subprocess.run(["bash", str(hook), "origin", "url"], cwd=root, capture_output=True, text=True, check=False,
+                             input=refs,
+                             env={**clean, "PATH": f"{fakes}:{clean['PATH']}"})
+        assert two.returncode == 0 and said.read_text() == "checks clippy ", two
+        (root / "tools/push_crates.py").write_text("print('--workspace')\n")
+        assert hosted(yes.replace("zn-a", "--workspace"), 0) == "checks clippy ", "the whole workspace is never covered"
         # The checks failing stop a try/ push too.
         (root / "tools/check_repo.py").write_text("raise SystemExit(1)\n")
         stopped = subprocess.run(["bash", str(hook), "origin", "url"], cwd=root, capture_output=True, text=True,
