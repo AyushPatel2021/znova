@@ -2105,8 +2105,8 @@ fn a_computed_reference_that_moves_leaves_the_old_parent_right() -> Result {
         let s = party_sums().await?;
         let recomputed =
             async |terms: &str, parties: &str, groups: &str| -> Result<zn_testkit::Counts> {
-                let set = json!([op_update(1, &json!({ "terms": terms }))]);
-                let (answer, sent) = measure(run(&s, &set)).await;
+                let ops = json!([op_update(1, &json!({ "terms": terms }))]);
+                let (answer, sent) = measure(run(&s, &ops)).await;
                 let (status, body) = answer?;
                 assert_eq!(status, StatusCode::OK, "terms {terms}: {body}");
                 for (field, sums) in [("party_total", parties), ("group_total", groups)] {
