@@ -52,13 +52,13 @@ test("extendGenerator refines fields and children of a model another module owns
   const g = extendGenerator("contacts:contact", { fields: { loyalty: recipe.int(0, 5, { dist: "zipf" }) } });
   assert.equal(g.kind, "extend_generator");
   assert.deepEqual(g.json, { model: "contacts:contact", fields: { loyalty: { kind: "int", min: "0", max: "5", dist: "zipf" } } });
-  refused(() => extendGenerator("contacts:contact", { fields: { loyalty: recipe.int(0, 5) }, trashed: 0.1 } as never), /unknown option "trashed"/);
+  refused(() => extendGenerator("contacts:contact", { fields: { loyalty: recipe.int(0, 5) }, trashed: 0.1 } as never), /ZN-M295: .*unknown option "trashed"/);
 });
 
 test("malformed definitions are refused with the place and a fix", () => {
   refused(() => generator("Sales:Order", { fields: { a: recipe.int(1, 2) } }), /not a model id/);
-  refused(() => generator("sales:order", { fields: { a: recipe.int(1, 2) }, rows: 5 } as never), /unknown option "rows"/);
-  refused(() => generator("sales:order", { fields: [] as never }), /fields must be an object/);
+  refused(() => generator("sales:order", { fields: { a: recipe.int(1, 2) }, rows: 5 } as never), /ZN-M295: .*unknown option "rows"/);
+  refused(() => generator("sales:order", { fields: [] as never }), /ZN-M295: generator sales:order\.fields is a list, not an object with one entry per name/);
   refused(() => generator("sales:order", { fields: {} }), /gives no recipe/);
   refused(() => generator("sales:order", { fields: { Bad: recipe.int(1, 2) } as never }), /not snake_case/);
   refused(() => generator("sales:order", { fields: { a__b: recipe.int(1, 2) } as never }), /contains "__"/);
@@ -66,8 +66,8 @@ test("malformed definitions are refused with the place and a fix", () => {
   refused(() => generator("sales:order", { fields: {}, children: { lines: { min: 2, max: 1 } } }), /max 1/);
   refused(() => generator("sales:order", { fields: {}, children: { lines: { min: -1, max: 1 } } }), /min -1/);
   refused(() => generator("sales:order", { fields: {}, children: { lines: { min: 0, max: 1, dist: "flat" } } } as never), /distribution/);
-  refused(() => generator("sales:order", { fields: {}, children: { lines: { min: 0, max: 1, each: 2 } } } as never), /unknown option "each"/);
-  refused(() => generator("sales:order", { fields: {}, children: { lines: 3 } } as never), /min, max, dist/);
+  refused(() => generator("sales:order", { fields: {}, children: { lines: { min: 0, max: 1, each: 2 } } } as never), /ZN-M295: generator sales:order\.children\.lines has an unknown option "each"/);
+  refused(() => generator("sales:order", { fields: {}, children: { lines: 3 } } as never), /ZN-M295: generator sales:order\.children\.lines is 3, not an object of options/);
   refused(() => generator("sales:order", { fields: { a: recipe.int(1, 2) }, trashed: 0.00001 }), /trashed: share/);
   assert.equal(generator("sales:order", { fields: {}, children: { lines: { min: 0, max: Number.MAX_SAFE_INTEGER } } }).json.children?.["lines"]?.max, Number.MAX_SAFE_INTEGER);
 });

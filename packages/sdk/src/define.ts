@@ -28,6 +28,7 @@ import { action, logic, type PrincipalOptions } from "./logic.ts";
 import type { ActionJson, AiMode, Json, ModelAccessJson, RecordRuleJson, RecordsMode, RuleOpsJson } from "./manifest.ts";
 import { check, type Constraint, defineModel, type Extension, extendModel, type Fields, type Model, type ModelOptions, unique } from "./model.ts";
 import { recordPaths } from "./paths.ts";
+import { DEFINITIONS } from "./shapes.ts";
 import { type CopyRules, isSealed, plainCopy, sealed } from "./snapshot.ts";
 import type { Created, Draft, FieldsOf, FieldValue, InputOf, Paths, PathRef, Row, SpecOf, Values } from "./rows.ts";
 import { DEFAULT_TARGET, isTarget, type Target, TARGET_NAMES } from "./targets.ts";
@@ -389,8 +390,6 @@ export interface AuthoredExtension<F extends ChainFields = ChainFields, T extend
 // ── model() and extend() ──
 
 const fail = (reason: string, fix?: string): DefinitionError => new DefinitionError(reason, fix, CODES.authoring);
-const MODEL_KEYS = ["label", "help", "display", "order", "fields", "capabilities", "principal", "computes", "defaults", "checks", "suggest", "actions", "access", "person", "retention"];
-const EXTEND_KEYS = ["fields", "computes", "defaults", "checks", "access", "actions"];
 /** What the sections of `model()` and `extend()` may hold besides plain data. */
 const SECTIONS: CopyRules = { functions: "keep", keep: (value) => isChain(value) || isCondition(value) || isSealed(value) };
 
@@ -399,8 +398,7 @@ export function model<const F extends ChainFields>(id: string, input: ModelSecti
   requireModelId("model id", id);
   // Checked and recorded from one plain copy (`snapshot.ts`): lambdas, field chains, conditions and
   // other definitions are kept as they are, anything else must be plain data.
-  const def = plainCopy(input, `model ${id}`, SECTIONS) as ModelSections<F>;
-  sectionsOnly(id, def as object, MODEL_KEYS);
+  const def = plainCopy(input, `model ${id}`, DEFINITIONS.model, SECTIONS) as ModelSections<F>;
   requireText(`label of ${id}`, def.label);
   requireText(`help of ${id}`, def.help);
   const names = Object.keys(def.fields);
@@ -423,7 +421,7 @@ export function model<const F extends ChainFields>(id: string, input: ModelSecti
   // The old entry point holds every check of a model on its own (display, order, principal, ...).
   const built = defineModel(id, { label: def.label, help: def.help, fields }, options);
   const module = id.slice(0, id.indexOf(":"));
-  const access = accessOf(module, id, names, def.access as LooseAccess | undefined, true);
+  const access = accessOf(module, id, names, def.access as LooseAccess | undefined);
   const follow = def.access?.follow;
   if (follow !== undefined && fields[follow]?.type.kind !== "ref") {
     throw fail(`access.follow of ${id} is ${JSON.stringify(follow)}, which is not a ref field of ${id}`, "name the ref field that points at the parent, e.g. follow: \"order\"");
@@ -437,8 +435,7 @@ export function model<const F extends ChainFields>(id: string, input: ModelSecti
 /** Fields, computes, defaults, check switch-offs, access and actions added to another module's model. */
 export function extend<const T extends string, const F extends ChainFields = {}>(target: T, input: ExtendSections<F, T>): AuthoredExtension<F, T> {
   requireModelId("extension target", target);
-  const def = plainCopy(input, `the extension of ${target}`, SECTIONS) as ExtendSections<F, T>;
-  sectionsOnly(`the extension of ${target}`, def as object, EXTEND_KEYS);
+  const def = plainCopy(input, `the extension of ${target}`, DEFINITIONS.extend, SECTIONS) as ExtendSections<F, T>;
   const entries: EntryJson[] = [];
   const own = def.fields ?? ({} as F);
   const fields = fieldDefs(target, own, def.computes, def.defaults, entries, false);
@@ -449,7 +446,7 @@ export function extend<const T extends string, const F extends ChainFields = {}>
     }
     return name;
   });
-  const access = accessOf("", target, undefined, def.access as LooseAccess | undefined, false);
+  const access = accessOf("", target, undefined, def.access as LooseAccess | undefined);
   // The target's fields are in its owner's manifest only: paths and writes are judged by zn check.
   const actions = actionsOf(target, undefined, def.actions ?? {}, entries, "").map((a) => a.json);
   const hasFields = Object.keys(fields).length > 0;
@@ -460,12 +457,6 @@ export function extend<const T extends string, const F extends ChainFields = {}>
   }
   const result = { ...built, authored: { entries, access: access.access, rules: access.rules }, disable, actions, def };
   return sealed(result, `the extension of ${target}`, { ...result, def: undefined });
-}
-
-function sectionsOnly(what: string, def: object, keys: readonly string[]): void {
-  for (const key of Object.keys(def)) {
-    if (!keys.includes(key)) throw fail(`${what} has an unknown section ${JSON.stringify(key)}`, `use ${keys.join(", ")}`);
-  }
 }
 
 // ── fields, computes, defaults ──
@@ -506,6 +497,7 @@ function fieldDefs(
       // Each option read once: what is checked is what is recorded.
       const { formula: lambda, uses: usesLambda, get } = (typeof entry === "object" && entry !== null ? entry : {}) as { readonly formula?: unknown; readonly uses?: unknown; readonly get?: unknown };
       if (lambda !== undefined) {
+        if (get !== undefined) throw fail(`computes.${name} of ${owner} has get and formula`, "give exactly one: { uses, get(record) { ... } } or { formula: (o) => ... }");
         const formula = recordFormula(`computes.${name} of ${owner}`, lambda, names);
         entries.push({ kind: "formula", model: owner, name, formula });
         compute = { function: fn, depends: formulaPaths(formula), ...(computed.store ? { store: true } : {}), formula };
@@ -714,9 +706,8 @@ function opsJson(what: string, ops: OpList | undefined): RuleOpsJson {
  * The model access entries and record rules of an `access` section. `module` is the declaring module;
  * an extension does not know its own, so its roles are full ids (`sales:user`).
  */
-function accessOf(module: string, id: string, names: readonly string[] | undefined, access: LooseAccess | undefined, owned: boolean): { access: ModelAccessJson[]; rules: RecordRuleJson[] } {
+function accessOf(module: string, id: string, names: readonly string[] | undefined, access: LooseAccess | undefined): { access: ModelAccessJson[]; rules: RecordRuleJson[] } {
   if (access === undefined) return { access: [], rules: [] };
-  sectionsOnly(`access of ${id}`, access, owned ? ["can", "rules", "follow", "fields"] : ["can", "rules", "fields"]);
   if (access.fields !== undefined) {
     throw new DefinitionError(`access.fields of ${id}: field-level access is not in the manifest yet`, "remove access.fields; keep personal or restricted values in a model of their own with its own rules", CODES.notYet);
   }
@@ -763,14 +754,11 @@ function writesOf(what: string, writes: unknown, names: readonly string[] | unde
 /** `capabilities.timeline` with its role names made role ids of the model's module. */
 function timelineOption(id: string, timeline: unknown): boolean | { readonly post?: string; readonly internal?: string } {
   if (typeof timeline === "boolean") return timeline;
-  const fix = 'write timeline: true, or { post: "<role>", internal: "<role>" }';
-  if (typeof timeline !== "object" || timeline === null || Array.isArray(timeline)) throw fail(`timeline of ${id} is ${JSON.stringify(timeline)}`, fix);
   const module = id.slice(0, id.indexOf(":"));
   const out: { post?: string; internal?: string } = {};
-  for (const [key, role] of Object.entries(timeline)) {
-    if (key !== "post" && key !== "internal") throw fail(`timeline of ${id} has the option ${JSON.stringify(key)}`, fix);
-    if (typeof role !== "string") throw fail(`timeline.${key} of ${id} is not a role`, fix);
-    out[key] = roleId(module, role);
+  for (const [key, role] of Object.entries(timeline as { readonly post?: unknown; readonly internal?: unknown })) {
+    if (typeof role !== "string") throw fail(`timeline.${key} of ${id} is not a role`, 'write timeline: true, or { post: "<role>", internal: "<role>" }');
+    out[key as "post" | "internal"] = roleId(module, role);
   }
   return out;
 }
@@ -800,12 +788,8 @@ function sendsOf(what: string, module: string, sends: unknown, ai: unknown): str
 
 // ── brand (decisions 7.24 part 8) ──
 
-/** `capabilities.brand`: three field names of the model, `logo`, `color` and `accent`, nothing else. */
+/** `capabilities.brand`: three field names of the model, `logo`, `color` and `accent`. */
 function brandOption(id: string, names: readonly string[], brand: unknown): { logo: string; color: string; accent: string } {
-  const fix = 'write brand: { logo: "<file field>", color: "<string field>", accent: "<string field>" }';
-  if (typeof brand !== "object" || brand === null || Array.isArray(brand)) throw fail(`brand of ${id} is ${JSON.stringify(brand)}`, fix);
-  const keys = Object.keys(brand).sort();
-  if (JSON.stringify(keys) !== JSON.stringify(["accent", "color", "logo"])) throw fail(`brand of ${id} has the options ${keys.join(", ") || "(none)"}`, fix);
   const field = (key: "logo" | "color" | "accent"): string => {
     const name: unknown = (brand as Record<string, unknown>)[key];
     if (typeof name !== "string" || !names.includes(name)) throw fail(`brand.${key} of ${id} is ${JSON.stringify(name)}, no field of the model`, `name one of ${names.join(", ")}`);
@@ -819,17 +803,12 @@ function brandOption(id: string, names: readonly string[], brand: unknown): { lo
 
 /** `capabilities.currency`: field names of the model, `code` and `decimals`, and `symbol` when given. */
 function currencyOption(id: string, names: readonly string[], currency: unknown): { code: string; decimals: string; symbol?: string } {
-  const fix = 'write currency: { code: "<string field>", decimals: "<int field>", symbol: "<string field>" }, symbol optional';
-  if (typeof currency !== "object" || currency === null || Array.isArray(currency)) throw fail(`currency of ${id} is ${JSON.stringify(currency)}`, fix);
-  const keys = Object.keys(currency).sort();
-  const known = JSON.stringify(keys) === JSON.stringify(["code", "decimals"]) || JSON.stringify(keys) === JSON.stringify(["code", "decimals", "symbol"]);
-  if (!known) throw fail(`currency of ${id} has the options ${keys.join(", ") || "(none)"}`, fix);
   const field = (key: "code" | "decimals" | "symbol"): string => {
     const name: unknown = (currency as Record<string, unknown>)[key];
     if (typeof name !== "string" || !names.includes(name)) throw fail(`currency.${key} of ${id} is ${JSON.stringify(name)}, no field of the model`, `name one of ${names.join(", ")}`);
     return name;
   };
-  const symbol = keys.includes("symbol") ? field("symbol") : undefined;
+  const symbol = (currency as Record<string, unknown>)["symbol"] === undefined ? undefined : field("symbol");
   return { code: field("code"), decimals: field("decimals"), ...(symbol === undefined ? {} : { symbol }) };
 }
 

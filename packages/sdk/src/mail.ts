@@ -21,6 +21,7 @@
 
 import { BLANK, CODES, DefinitionError, FUNCTION_NAME, MODEL_ID, SNAKE } from "./errors.ts";
 import type { AiMode, MailFromJson, MailJson, MailStream } from "./manifest.ts";
+import { DEFINITIONS } from "./shapes.ts";
 import { plainCopy, sealed } from "./snapshot.ts";
 import { MAX_SUBJECT_CHARS } from "./template-limits.ts";
 
@@ -80,7 +81,6 @@ export interface Mail {
   readonly json: MailDefJson;
 }
 
-const KEYS = new Set(["label", "help", "model", "records", "stream", "to", "language", "company", "from", "replies", "roles", "extra", "subject", "reads", "data", "list", "expires", "timeline", "ai", "customize"]);
 const PATH = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?:\.[a-z][a-z0-9]*(?:_[a-z0-9]+)*)*$/;
 const DURATION = /^([1-9][0-9]{0,5})([mhd])$/;
 const UNIT: Readonly<Record<string, number>> = { m: 60, h: 3600, d: 86400 };
@@ -143,11 +143,10 @@ export function durationSeconds(text: string): number | undefined {
 
 /** A mail the module sends. The file `mail/<name>/<name>.ts` exports exactly one. */
 export function mail(id: string, input: MailDef): Mail {
-  const def = plainCopy(input, `mail ${String(id)}`) as MailDef;
+  const def = plainCopy(input, `mail ${String(id)}`, DEFINITIONS.mail) as MailDef;
   requireMailId("mail", id, CODES.mail);
   const what = `mail ${id}`;
   const module = id.slice(0, id.indexOf(":"));
-  for (const key of Object.keys(def)) if (!KEYS.has(key)) bad(what, `unknown option ${JSON.stringify(key)}`, `use only ${[...KEYS].join(", ")}`);
   for (const key of ["label", "help", "subject"] as const) {
     if (typeof def[key] !== "string" || BLANK.test(def[key])) bad(what, `${key} must be a non-empty string`, key === "help" ? "say what the mail is for" : undefined);
   }
@@ -168,7 +167,7 @@ export function mail(id: string, input: MailDef): Mail {
   let from: MailFromJson | undefined;
   if (def.from === undefined || def.from === "company") from = undefined;
   else if (def.from === "user") from = "user";
-  else if (typeof def.from === "object" && def.from !== null && Object.keys(def.from).length === 1) from = { path: requirePath(`${what}: from.path`, def.from.path) };
+  else if (typeof def.from === "object") from = { path: requirePath(`${what}: from.path`, def.from.path) };
   else bad(what, `from ${JSON.stringify(def.from)}`, 'use "company", "user" or { path: "<email field path>" }');
   let replies: "anyone" | "recipients" | undefined;
   if (def.replies === undefined || def.replies === false) replies = undefined;

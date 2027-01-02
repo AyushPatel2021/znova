@@ -24,6 +24,8 @@ import { CODES, DefinitionError, requireModelId, requireSnake } from "./errors.t
 import { BASIS, type Dist, DISTS } from "./generate-counter.ts";
 import { basisPoints, checkRecipe, type RecipeFor, type RecipeJson } from "./generate-recipe.ts";
 import type { FieldsOf, LooseModel, SpecOf } from "./rows.ts";
+import type { Shape } from "./shape.ts";
+import { DEFINITIONS } from "./shapes.ts";
 import { plainCopy, sealed } from "./snapshot.ts";
 
 /** Most children one parent may be given: a count, never a cap on data (a parent's children span pages). */
@@ -88,7 +90,6 @@ function checkChildren(what: string, value: unknown): GeneratorJson["children"] 
     const at = `${what}: children ${name}`;
     tagged(() => requireSnake(`${what}: children field`, name));
     if (!isRecord(spec)) bad(at, "must be { min, max, dist? }");
-    for (const key of Object.keys(spec)) if (key !== "min" && key !== "max" && key !== "dist") bad(at, `unknown option ${JSON.stringify(key)}`, "use min, max and dist");
     const { min, max } = spec;
     const dist = spec["dist"] ?? "uniform";
     if (typeof min !== "number" || !Number.isSafeInteger(min) || min < 0) bad(at, `min ${String(min)} is not a whole number from 0`);
@@ -99,25 +100,23 @@ function checkChildren(what: string, value: unknown): GeneratorJson["children"] 
   return Object.keys(out).length === 0 ? undefined : out;
 }
 
-function build(kind: Generator["kind"], id: string, input: unknown, keys: ReadonlySet<string>): Generator {
+function build(kind: Generator["kind"], id: string, input: unknown, shape: Shape): Generator {
   const call = kind === "generator" ? "generator" : "extendGenerator";
-  const def = tagged(() => plainCopy(input, `${call} ${String(id)}`));
+  const def = plainCopy(input, `${call} ${String(id)}`, shape) as Readonly<Record<string, unknown>>;
   tagged(() => requireModelId(`${call} model`, id));
   const what = `${call} ${id}`;
-  if (!isRecord(def)) bad(what, "the definition must be an object");
-  for (const key of Object.keys(def)) if (!keys.has(key)) bad(what, `unknown option ${JSON.stringify(key)}`, `use only ${[...keys].join(", ")}`);
   const trashed = def["trashed"] === undefined ? undefined : tagged(() => basisPoints(`${what}: trashed`, def["trashed"]), true);
   return sealed({ kind, json: generatorJson(what, id, def["fields"], def["children"], trashed) }, what);
 }
 
 /** The volume recipes of one of the module's own models. The file `generators/<entity>.ts` exports exactly one. */
 export function generator<const T extends string>(id: T, def: GeneratorDef<T>): Generator {
-  return build("generator", id, def, new Set(["fields", "children", "trashed"]));
+  return build("generator", id, def, DEFINITIONS.generator);
 }
 
 /** Recipes another module adds to, or refines on, a model it extends: in `generators/<module>_<entity>.ts`. */
 export function extendGenerator<const T extends string>(id: T, def: ExtendGeneratorDef<T>): Generator {
-  return build("extend_generator", id, def, new Set(["fields", "children"]));
+  return build("extend_generator", id, def, DEFINITIONS.extendGenerator);
 }
 
 // ── The checks build() and readGenerators share, and reading back what the sandbox reported (DD4) ──

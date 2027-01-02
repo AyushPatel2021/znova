@@ -68,8 +68,7 @@ test("report() writes the manifest entry, role names as ids and defaults left ou
 });
 
 test("report() refuses what zn check refuses, with ZN-E499", () => {
-  const cases: readonly [string, Partial<Record<keyof ReportDef | "paper", unknown>>, RegExp][] = [
-    ["unknown option", { paper: "a4" }, /unknown option "paper"/],
+  const cases: readonly [string, Partial<Record<keyof ReportDef, unknown>>, RegExp][] = [
     ["blank label", { label: " " }, /label must be a non-empty string/],
     ["blank help", { help: "" }, /help must be a non-empty string/],
     ["White_Space label", { label: "\u2028" }, /label must be a non-empty string/],
@@ -318,7 +317,7 @@ test("a build refuses a report that does not fit, naming the file", async () => 
       ["data not exported", { "reports/sheet/sheet.ts": SHEET_TS('\n  data: "pageData",') }, /ZN-M039: the logic of crm does not export pageData \(data of report crm:sheet\)/],
       ["foreign role", { "reports/sheet/sheet.ts": SHEET_TS().replace('roles: ["user"]', 'roles: ["sales:user"]') }, /role of crm:sheet sales:user belongs to module sales, which crm does not depend on/],
       ["foreign customize role", { "reports/sheet/sheet.ts": SHEET_TS('\n  customize: ["sales:manager"],') }, /role of crm:sheet sales:manager belongs to module sales/],
-      ["brand option", { "models/company.ts": COMPANY.replace('accent: "accent" }', 'accent: "accent", font: "name" }') }, /ZN-M047: brand of crm:company has the options accent, color, font, logo/],
+      ["brand option", { "models/company.ts": COMPANY.replace('accent: "accent" }', 'accent: "accent", font: "name" }') }, /ZN-M295: .*\.capabilities\.brand has an unknown option "font"/],
       ["brand field", { "models/company.ts": COMPANY.replace('logo: "logo"', 'logo: "picture"') }, /ZN-M047: brand\.logo of crm:company is "picture", no field of the model/],
     ];
     for (const [name, change, message] of cases) {

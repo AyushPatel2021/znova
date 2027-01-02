@@ -132,7 +132,7 @@ test("the SDK's refusals carry ZN-E505 for a recipe and ZN-E509 for a definition
   assert.throws(() => recipe.int(2, 1), coded("ZN-E505", /min 2 is above max 1/));
   assert.throws(() => recipe.bool(1.5), coded("ZN-E505", /share 1.5/));
   assert.throws(() => generator("sales:order", { fields: { a: { kind: "nope" } as never } }), coded("ZN-E505", /recipe kind "nope"/));
-  assert.throws(() => generator("sales:order", { fields: {}, colour: 1 } as never), coded("ZN-E509", /unknown option "colour"/));
+  assert.throws(() => generator("sales:order", { fields: {}, colour: 1 } as never), coded("ZN-M295", /unknown option "colour"/));
   assert.throws(() => generator("sales:order", { fields: {} }), coded("ZN-E509", /gives no recipe/));
   assert.throws(() => generator("not a model", { fields: { a: recipe.bool(0.5) } } as never), coded("ZN-E509", /is not a model id/));
   assert.throws(() => generator("sales:order", { fields: { Bad: recipe.bool(0.5) } } as never), coded("ZN-E509", /field "Bad"/));
@@ -140,7 +140,7 @@ test("the SDK's refusals carry ZN-E505 for a recipe and ZN-E509 for a definition
   assert.throws(() => generator("sales:order", { fields: { a: recipe.bool(0.5) }, trashed: 1.5 } as never), coded("ZN-E509", /trashed: share 1.5/));
   assert.throws(() => generator("sales:order", { fields: {}, children: { lines: { min: 2, max: 1 } } } as never), coded("ZN-E509", /max 1 is not a whole number from min/));
   // An extension takes no trashed share.
-  assert.throws(() => extendGenerator("sales:order", { fields: { a: recipe.bool(0.5) }, trashed: 0.1 } as never), coded("ZN-E509", /unknown option "trashed"/));
+  assert.throws(() => extendGenerator("sales:order", { fields: { a: recipe.bool(0.5) }, trashed: 0.1 } as never), coded("ZN-M295", /unknown option "trashed"/));
 });
 
 test("readGenerators takes back only what generator(...) writes, for the module's own and extended models", () => {

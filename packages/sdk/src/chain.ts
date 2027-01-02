@@ -15,6 +15,8 @@ import type { ComputeOptions, FieldDef, TextKind, Traits } from "./fields.ts";
 import { makeField, TEXT_KINDS, UNTRUSTED_KIND_FIX } from "./fields.ts";
 import type { CtxList, CtxValue, DateValue, EqOp, ListOp, Op, OrderOp } from "./filter.ts";
 import type { FieldKindName, FieldTypeJson, Json, OnDelete, SequenceJson, SubjectJson } from "./manifest.ts";
+import { CHAIN_OPTIONS } from "./shapes.ts";
+import { plainCopy } from "./snapshot.ts";
 import { parseFormat, SCOPE_MAX, showsPeriod, WHEN_MAX, widestOf } from "./testing.ts";
 
 /** What the types know about one field. Compile-time only. */
@@ -144,7 +146,8 @@ export class FieldChain<S extends Spec = Spec> {
    * `.pii({ sensitive: true, lookup: true })` stores it sealed with an equality hash, `.pii({ ai: true })`
    * lets AI paths see it, `.pii({ erase: "unknown" })` is what an anonymisation writes.
    */
-  pii(holds: boolean | PiiOptions<S> = true): FieldChain<S> {
+  pii(given: boolean | PiiOptions<S> = true): FieldChain<S> {
+    const holds = plainCopy(given, ".pii()", CHAIN_OPTIONS.pii) as boolean | PiiOptions<S>;
     const { sensitive: _s, lookup: _l, erase: _e, ai: _a, ...rest } = state(this);
     if (typeof holds === "boolean") return new FieldChain<S>({ ...rest, pii: holds });
     return new FieldChain<S>({
@@ -171,8 +174,9 @@ export class FieldChain<S extends Spec = Spec> {
    * The value comes from the model's `computes` section, by the field's name. Stored by default (it
    * can be filtered and sorted on); computed fields are read-only.
    */
-  computed(options: { readonly store?: boolean } = {}): FieldChain<With<With<S, "computed", true>, "readonly", true>> {
-    return next(this, { computed: { store: options.store ?? true }, readonly: true });
+  computed(options: ComputedOptions = {}): FieldChain<With<With<S, "computed", true>, "readonly", true>> {
+    const { store } = plainCopy(options, ".computed()", CHAIN_OPTIONS.computed) as ComputedOptions;
+    return next(this, { computed: { store: store ?? true }, readonly: true });
   }
 
   /** `string` only: the most characters the value may have. */
@@ -259,7 +263,7 @@ export class FieldChain<S extends Spec = Spec> {
   sequence(this: FieldChain<S & { readonly kind: "string" }>, options: SequenceOptions): FieldChain<S> {
     const type = typeOf(this);
     if (type.kind !== "string") throw misuse("sequence", type.kind, "string");
-    return next(this, { sequence: sequenceJson(options) });
+    return next(this, { sequence: sequenceJson(plainCopy(options, ".sequence()", CHAIN_OPTIONS.sequence) as SequenceOptions) });
   }
 
   /**
@@ -443,6 +447,12 @@ interface SealedPii<S extends Spec> {
 /** The options of `.pii({...})`, typed by the field's kind (decisions 7.11 part 1). */
 export type PiiOptions<S extends Spec> = PlainPii<S> | (S["kind"] extends SensitiveKind ? SealedPii<S> : never);
 
+/** The options of `.computed({...})`. */
+export interface ComputedOptions {
+  /** Kept in a column (the default), so it can be filtered and sorted on. */
+  readonly store?: boolean;
+}
+
 // ── Sequences: `.sequence({...})` (decisions 7.17 part 2) ──
 
 /** The options of `.sequence({...})`; `format` is the only one needed. */
@@ -470,7 +480,6 @@ export interface SequenceOptions {
   readonly start?: number;
 }
 
-const SEQUENCE_KEYS: ReadonlySet<string> = new Set(["kind", "format", "reset", "scope", "date", "assign", "start"]);
 const RESETS: ReadonlySet<string> = new Set(["never", "year", "month", "day"]);
 
 function refuseSequence(code: string, reason: string, fix: string): never {
@@ -479,12 +488,6 @@ function refuseSequence(code: string, reason: string, fix: string): never {
 
 /** The manifest `sequence` of `.sequence(options)`, every key filled; what one declaration shows on its own is checked here. */
 function sequenceJson(options: SequenceOptions): SequenceJson {
-  if (typeof options !== "object" || options === null || Array.isArray(options)) {
-    refuseSequence("ZN-E430", ".sequence() takes an object", 'pass the options, e.g. .sequence({ format: "INV-{n:5}" })');
-  }
-  for (const key of Object.keys(options)) {
-    if (!SEQUENCE_KEYS.has(key)) refuseSequence("ZN-E430", `.sequence() has no option ${JSON.stringify(key)}`, `use: ${[...SEQUENCE_KEYS].join(", ")}`);
-  }
   const kind = options.kind ?? "gapless";
   if (kind !== "gapless" && kind !== "fast") refuseSequence("ZN-E430", `${JSON.stringify(kind)} is not a sequence kind`, 'use "gapless" or "fast"');
   const start = options.start ?? 1;
@@ -541,7 +544,7 @@ function sequenceJson(options: SequenceOptions): SequenceJson {
 function assignJson(assign: unknown, kind: "gapless" | "fast"): SequenceJson["assign"] {
   if (assign === "create") return "create";
   const fix = `use assign: "create", or { when: { <enum field>: [1 to ${WHEN_MAX} of its values] } }`;
-  const when = typeof assign === "object" && assign !== null && Object.keys(assign).length === 1 ? (assign as { readonly when?: unknown }).when : undefined;
+  const when = typeof assign === "object" && assign !== null ? (assign as { readonly when?: unknown }).when : undefined;
   if (typeof when !== "object" || when === null || Array.isArray(when)) refuseSequence("ZN-E435", `assign ${JSON.stringify(assign)} is neither "create" nor { when: {...} }`, fix);
   const entries = Object.entries(when);
   const [entry] = entries;

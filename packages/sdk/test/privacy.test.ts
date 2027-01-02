@@ -79,7 +79,7 @@ test("person and retention refuse what zn check would", () => {
     [() => retention({ field: "closed", after: 1_000_000, action: "delete", min: 1_000_001 }), /retention min of t:contact must be a whole number of days from 1 to 1000000/],
     [() => retention({ field: "closed", after: 30, action: "delete", min: 31 }), /retention min of t:contact \(31 days\) is longer than after \(30 days\)/],
     [() => retention({ field: "closed", after: 30, action: "keep" }), /retention action of t:contact is "keep"/],
-    [() => retention({ field: "closed", after: 30, action: "delete", days: 1 }), /retention of t:contact has unknown key "days"/],
+    [() => retention({ field: "closed", after: 30, action: "delete", days: 1 }), /ZN-M295: model t:contact\.retention has an unknown option "days"/],
     [() => model("t:contact", { ...HEAD, fields, person: "yes" as never }), /person of t:contact must be true or false/],
   ];
   for (const [define, message] of refused) assert.throws(define, message);

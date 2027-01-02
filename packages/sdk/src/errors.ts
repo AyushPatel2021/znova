@@ -144,6 +144,8 @@ export const CODES = {
   viewOption: "ZN-M226",
   /** A view sets a retired option: a warning that names its replacement (mirror of `ZN-E574`). */
   viewOptionRetired: "ZN-M227",
+  /** A definition, or an object of options in one, holds an option its contract does not have, or no object where options belong (`shape.ts`). */
+  unknownOption: "ZN-M295",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];

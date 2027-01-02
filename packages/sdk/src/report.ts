@@ -15,6 +15,7 @@
 import { BLANK, CODES, DefinitionError, FUNCTION_NAME, MODEL_ID } from "./errors.ts";
 import { requireMailId, requirePath, roleId, subjectSlots } from "./mail.ts";
 import type { ReportJson } from "./manifest.ts";
+import { DEFINITIONS } from "./shapes.ts";
 import { plainCopy, sealed } from "./snapshot.ts";
 import { MAX_FILENAME_BYTES } from "./template-limits.ts";
 
@@ -53,8 +54,6 @@ export interface Report {
   readonly json: ReportDefJson;
 }
 
-const KEYS = new Set(["label", "help", "model", "roles", "records", "language", "filename", "data", "reads", "customize", "ai"]);
-
 function bad(what: string, why: string, fix?: string): never {
   throw new DefinitionError(`${what}: ${why}`, fix, CODES.report);
 }
@@ -67,11 +66,10 @@ function listOf(what: string, key: string, value: unknown): readonly unknown[] {
 
 /** A report the module prints. The file `reports/<name>/<name>.ts` exports exactly one. */
 export function report(id: string, input: ReportDef): Report {
-  const def = plainCopy(input, `report ${String(id)}`) as ReportDef;
+  const def = plainCopy(input, `report ${String(id)}`, DEFINITIONS.report) as ReportDef;
   requireMailId("report", id, CODES.report);
   const what = `report ${id}`;
   const module = id.slice(0, id.indexOf(":"));
-  for (const key of Object.keys(def)) if (!KEYS.has(key)) bad(what, `unknown option ${JSON.stringify(key)}`, `use only ${[...KEYS].join(", ")}`);
   for (const key of ["label", "help"] as const) {
     if (typeof def[key] !== "string" || BLANK.test(def[key])) bad(what, `${key} must be a non-empty string`, key === "help" ? "say what the report is for" : undefined);
   }

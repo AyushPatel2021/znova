@@ -11,6 +11,8 @@
 // checked by `zn check`.
 
 import { CODES, DefinitionError } from "./errors.ts";
+import { DEFINITIONS } from "./shapes.ts";
+import { plainCopy } from "./snapshot.ts";
 import type { AnyFields, SystemColumnName, SystemColumns, Traits, TraitsOf } from "./fields.ts";
 
 export type EqOp = "=" | "!=";
@@ -229,7 +231,7 @@ const FIELD = /^[a-z][a-z0-9_]*$/;
  * `window`, so an import of it never shadows the browser's global in client code; the node stays `window`.
  */
 export function within<F extends AnyFields>(def: NoInfer<WindowDef<F>>): Filter<F> {
-  const parts = def as WindowDef<LooseFields>;
+  const parts = plainCopy(def, "within()", DEFINITIONS.within) as WindowDef<LooseFields>;
   for (const [key, name] of [["start", parts.start], ["end", parts.end]] as const) {
     if (name !== undefined && (typeof name !== "string" || !FIELD.test(name))) {
       throw new DefinitionError(`the window's ${key} ${JSON.stringify(name)} is not a field of the model itself`, "name a date or datetime field of the model, never a path through a reference", CODES.window);

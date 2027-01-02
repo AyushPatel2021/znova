@@ -10,6 +10,7 @@
 // module by key and other modules' roles by id.
 
 import { BLANK, CODES, DefinitionError, requireModelId, requireSnake, requireText } from "./errors.ts";
+import { DEFINITIONS } from "./shapes.ts";
 import { plainCopy, sealed } from "./snapshot.ts";
 import type { Role } from "./security.ts";
 
@@ -26,7 +27,7 @@ export interface Roles {
 }
 
 export function defineRoles(input: { readonly [name: string]: RoleDef }): Roles {
-  const defs = plainCopy(input, "the roles") as { readonly [name: string]: RoleDef };
+  const defs = plainCopy(input, "the roles", DEFINITIONS.defineRoles) as { readonly [name: string]: RoleDef };
   for (const [name, def] of Object.entries(defs)) {
     requireSnake("role name", name);
     requireText(`label of role ${name}`, def.label);

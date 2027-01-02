@@ -14,6 +14,7 @@
 
 import { DefinitionError, requireFunction, requireModelId, requireSnake, requireText } from "./errors.ts";
 import { isCondition } from "./condition.ts";
+import { DEFINITIONS } from "./shapes.ts";
 import { isSealed, plainCopy, sealed } from "./snapshot.ts";
 import type { AnyFields } from "./fields.ts";
 import { declaredAst, type Filter, type Path } from "./filter.ts";
@@ -92,7 +93,7 @@ export function requireCron(what: string, cron: string): void {
 /** Logic the framework runs on a timetable, as a background job under `runAs`. */
 export function defineSchedule<F extends AnyFields>(input: ScheduleDef<F>): Schedule {
   // One plain copy (`snapshot.ts`); the model and a recorded condition are the SDK's own, kept as they are.
-  const def = plainCopy(input, "a schedule definition", { functions: "drop", keep: (v) => isSealed(v) || isCondition(v) }) as ScheduleDef<F>;
+  const def = plainCopy(input, "a schedule definition", DEFINITIONS.defineSchedule, { functions: "drop", keep: (v) => isSealed(v) || isCondition(v) }) as ScheduleDef<F>;
   requireSnake("schedule name", def.name);
   if (def.name.length > MAX_SCHEDULE_NAME) {
     throw new DefinitionError(`schedule name ${JSON.stringify(def.name)} is ${def.name.length} characters long, more than ${MAX_SCHEDULE_NAME}`, "choose a schedule name of a few words");

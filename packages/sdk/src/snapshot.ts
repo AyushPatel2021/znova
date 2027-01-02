@@ -18,9 +18,12 @@
 // sparse array, a cycle, a bigint or a number that is not finite. It is bounded (CLAUDE.md rule 18):
 // at most `depth` nested objects and arrays and at most `nodes` values per copy, a shared subtree
 // counted each time it is reached (`DEFINITION_LIMITS`, settable for a build, `setDefinitionLimits`).
+// It also takes the shape of what it copies (`shape.ts`) and refuses an option the shape does not hold
+// (ZN-M295), before a function is left out, so a misspelt option stops the build whatever it holds.
 
 import { CODES, DefinitionError } from "./errors.ts";
 import { P } from "./primordials.ts";
+import { keysOf, requireShaped, type Shape } from "./shape.ts";
 
 // Captured when the SDK loads, before any module code runs.
 const { stringify, parse } = JSON;
@@ -82,10 +85,20 @@ export function definitionLimits(): DefinitionLimits {
 /**
  * A copy of `value` made of plain objects, arrays, strings, finite numbers, booleans and null, read
  * without running any code of the value's own; functions and the objects `rules.keep` accepts as
- * `rules` says. Anything else is refused (ZN-M036) naming where it sits, `what` being the root.
+ * `rules` says. Anything else is refused (ZN-M036) naming where it sits, `what` being the root. An
+ * option `shape` does not hold, or a value that is no object where options belong, is ZN-M295.
  */
-export function plainCopy(value: unknown, what: string, rules: CopyRules = DATA): unknown {
-  return copy(value, what, rules, new WeakSet(), 0, { what, values: 0 });
+export function plainCopy(value: unknown, what: string, shape: Shape, rules: CopyRules = DATA): unknown {
+  try {
+    // An absent option is left out, an absent definition is none.
+    if (value === undefined) requireShaped(shape, value, what);
+    return copy(value, what, shape, rules, new WeakSet(), 0, { what, values: 0 });
+  } catch (error) {
+    // The stack from the caller on: V8 keeps ten frames and the copy takes one per level, so a fault four
+    // levels down would otherwise push the module's own frame out, which names the file (`load.ts`).
+    if (error instanceof DefinitionError) P.captureStackTrace(error, plainCopy);
+    throw error;
+  }
 }
 
 function refuse(at: string, why: string): DefinitionError {
@@ -96,11 +109,12 @@ function refuse(at: string, why: string): DefinitionError {
   );
 }
 
-function copy(value: unknown, at: string, rules: CopyRules, open: WeakSet<object>, depth: number, count: { readonly what: string; values: number }): unknown {
+function copy(value: unknown, at: string, shape: Shape, rules: CopyRules, open: WeakSet<object>, depth: number, count: { readonly what: string; values: number }): unknown {
   count.values += 1;
   if (count.values > limits.nodes) throw tooMany(count, at);
   // Before anything else: a Proxy (also one around a function) is refused without running a trap.
   if (((typeof value === "object" && value !== null) || typeof value === "function") && P.isProxy(value)) throw refuse(at, "is a Proxy");
+  if (value !== undefined) requireShaped(shape, value, at);
   switch (typeof value) {
     case "string":
     case "boolean":
@@ -119,7 +133,8 @@ function copy(value: unknown, at: string, rules: CopyRules, open: WeakSet<object
   }
   if (value === null) return null;
   const object = value as object;
-  if (rules.keep?.(object) === true) return object;
+  // Where options belong, an object the SDK made is none.
+  if (shape === "any" && rules.keep?.(object) === true) return object;
   if (depth + 1 > limits.depth) {
     throw new DefinitionError(`${at} is nested more than ${String(limits.depth)} levels deep`, "flatten the definition, or raise ZN_BUILD_DEFINITION_DEPTH", CODES.evaluation);
   }
@@ -147,16 +162,18 @@ function copy(value: unknown, at: string, rules: CopyRules, open: WeakSet<object
     const list: unknown[] = [];
     for (let i = 0; i < length; i += 1) {
       if (typeof keys[i] !== "string" || keys[i] !== String(i)) throw refuse(at, "is a sparse array or an array with keys of its own");
-      const item = copy(read(String(i)), `${at}[${String(i)}]`, rules, open, depth + 1, count);
+      const item = copy(read(String(i)), `${at}[${String(i)}]`, "any", rules, open, depth + 1, count);
       list.push(item === undefined ? null : item);
     }
     out = list;
   } else {
     const record: Record<string, unknown> = {};
+    const shapeOf = keysOf(shape, at, (key) => (P.getOwnPropertyDescriptor(object, key) === undefined ? undefined : read(key)));
     for (const key of keys) {
       if (typeof key === "symbol") throw refuse(at, "has a symbol key");
       if (key === "toJSON" || key === "__proto__") throw refuse(`${at}.${key}`, "is not allowed in a definition");
-      const item = copy(read(key), `${at}.${key}`, rules, open, depth + 1, count);
+      const inner = shapeOf(key);
+      const item = copy(read(key), `${at}.${key}`, inner, rules, open, depth + 1, count);
       if (item !== undefined) record[key] = item;
     }
     out = record;
@@ -173,13 +190,14 @@ export function isSealed(value: object): boolean {
 /**
  * Keep the JSON text of a `plainCopy` of `view` (by default the definition itself; functions are left
  * out) as what the build reads of `definition`, then freeze `definition`'s plain objects and arrays all
- * the way down. A definition is sealed once. `what` names it in a refusal.
+ * the way down. A definition is sealed once. `what` names it in a refusal. Its shape is `"any"`: the SDK
+ * built it from options it judged when the author gave them.
  */
 export function sealed<T extends object>(definition: T, what: string, view: object = definition): T {
   if (taken.has(definition)) {
     throw new DefinitionError("a definition was sealed twice", "each define call returns a new definition", CODES.evaluation);
   }
-  taken.set(definition, stringify(plainCopy(view, what)));
+  taken.set(definition, stringify(plainCopy(view, what, "any")));
   deepFreeze(definition, new WeakSet(), 0);
   return definition;
 }

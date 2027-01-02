@@ -154,10 +154,7 @@ test("the principal names where a user's language is read", () => {
     assert.equal((user({ ...language, path }).options.principal as { language?: { path: string } }).language?.path, path);
   }
   const cases: readonly [unknown, RegExp][] = [
-    ["base:preference", /principal language of base:user is "base:preference"/],
-    [null, /principal language of base:user is null/],
-    [{ model: "base:preference", user: "user" }, /principal language of base:user has the options model, user/],
-    [{ ...language, extra: 1 }, /has the options extra, model, path, user/],
+    [{ model: "base:preference", user: "user" }, /principal language path of base:user is undefined/],
     [{ ...language, model: "preference" }, /is not a model id/],
     [{ ...language, user: "User" }, /is not snake_case/],
     [{ ...language, path: "language.parent.root.code" }, /principal language path of base:user is "language\.parent\.root\.code"/],
@@ -192,9 +189,9 @@ test("one model of a module holds the currencies, naming its own fields", async 
     assert.deepEqual(capabilities(signed.manifest)?.currency, { code: "code", decimals: "decimals", symbol: "sign" });
     const cases: readonly [string, Record<string, string>, RegExp][] = [
       ["two holders", { "models/coin.ts": CURRENCY("crm:coin") }, /capabilities\.currency is declared on crm:co.* and crm:cu.*: currencies live in one model/],
-      ["unknown option", { "models/currency.ts": CURRENCY("crm:currency", '{ code: "code", decimals: "decimals", rate: "sign" }') }, /ZN-M047: currency of crm:currency has the options code, decimals, rate/],
-      ["no decimals", { "models/currency.ts": CURRENCY("crm:currency", '{ code: "code" }') }, /ZN-M047: currency of crm:currency has the options code/],
-      ["not an object", { "models/currency.ts": CURRENCY("crm:currency", '"code"') }, /ZN-M047: currency of crm:currency is "code"/],
+      ["unknown option", { "models/currency.ts": CURRENCY("crm:currency", '{ code: "code", decimals: "decimals", rate: "sign" }') }, /ZN-M295: models\/currency\.ts:2: model crm:currency\.capabilities\.currency has an unknown option "rate"/],
+      ["no decimals", { "models/currency.ts": CURRENCY("crm:currency", '{ code: "code" }') }, /ZN-M047: currency\.decimals of crm:currency is undefined, no field of the model/],
+      ["not an object", { "models/currency.ts": CURRENCY("crm:currency", '"code"') }, /ZN-M295: .*\.capabilities\.currency is "code", not an object of options/],
       ["unknown field", { "models/currency.ts": CURRENCY("crm:currency", '{ code: "iso", decimals: "decimals" }') }, /ZN-M047: currency\.code of crm:currency is "iso", no field of the model/],
     ];
     for (const [name, change, message] of cases) {

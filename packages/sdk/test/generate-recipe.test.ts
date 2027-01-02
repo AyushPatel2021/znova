@@ -118,7 +118,8 @@ test("checkRecipe refuses what is not a recipe: kinds, unknown options, non-obje
   refused(() => checkRecipe("r", [1]), /must be an object/);
   refused(() => checkRecipe("r", { kind: "uuid" }), /recipe kind/);
   refused(() => checkRecipe("r", { kind: "toString" }), /recipe kind/);
-  refused(() => checkRecipe("r", { kind: "text", min: 1, max: 2, words: 3 }), /unknown option "words"/);
-  refused(() => recipe.int(1, 2, { spread: 1 } as never), /unknown option "spread"/);
-  refused(() => recipe.text(1, 2, [] as never), /options must be an object/);
+  refused(() => checkRecipe("r", { kind: "text", min: 1, max: 2, words: 3 }), /ZN-M295: r has an unknown option "words" of kind text/);
+  refused(() => recipe.int(1, 2, { spread: 1 } as never), /ZN-M295: recipe\.int has an unknown option "spread"/);
+  refused(() => recipe.text(1, 2, { dist: "zipf" } as never), /ZN-M295: recipe\.text has an unknown option "dist"\n {2}fix: use null$/);
+  refused(() => recipe.text(1, 2, [] as never), /ZN-M295: recipe\.text is a list, not an object of options/);
 });

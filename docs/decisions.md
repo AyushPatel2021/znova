@@ -7658,9 +7658,9 @@ measured unless marked as a guess.
       stack, 2026-12-06; the same on 26.15.1), and 1,000 leaves room for the module code's own frames; nodes to at most
       2^31 - 1; a Proxy, also one around a function, is refused before
       any trap runs, and `deepFreeze` stops at the same depth and never freezes a Proxy.
-      `defineModule` records its known keys only and refuses any other (ZN-M047), so a typo such as
-      `dependss` is not lost; its copy keeps functions (never called), so a typo holding one is refused
-      too and a known key holding one fails its type check. So what is checked is exactly what is recorded. The loader hands the build only a view parsed from that text (`viewOf`), never the
+      The copy also refuses an option the contract does not have (ZN-M295, "A misspelt option stops the build"
+      below), before it drops a function, so a typo such as `dependss` is not lost whatever it holds.
+      `defineModule` keeps functions (never called), so a known key holding one fails its type check. So what is checked is exactly what is recorded. The loader hands the build only a view parsed from that text (`viewOf`), never the
       object module code holds, and refuses an exported object the SDK did not make (ZN-M036); that is
       the guarantee. The returned object's plain objects and arrays are also frozen all the way down
       (functions shallowly, nothing else is walked, no getter is called), so a later change usually
@@ -8124,6 +8124,39 @@ measured unless marked as a guess.
        file is the warning `ZN-E546` and places fall back; the reader's byte bound is `ZN_MODULE_FILE_BYTES_MAX`,
        D7), PR 3 the server after DV0 and DV2 (a `source` key in API bodies on a dev database only, in log lines
        on every database, D8). View lines stay inline in the manifest for now (D9).
+  - **A misspelt option stops the build** (2027-01-02, #1095). `capabilities: { histroy: true }` built and gave no
+    history: each definition read the options it knew and dropped the rest, `tsc` alone saw it, and `zn build` runs no
+    type check. Now one mechanism judges every object of options. `plainCopy` (`snapshot.ts`), which every definition
+    passes already, takes the shape of what it copies as a required argument (`shape.ts`) and refuses any other key
+    with `ZN-M295`, before a function is dropped and whatever the key holds: `models/order.ts:12: model
+    sales:order.capabilities has an unknown option "histroy"`, fix `did you mean history? use history, timeline, ...`.
+    The options of `.pii`, `.computed`, `.sequence`, `within` and the recipe builders pass it too, so a getter in them
+    no longer runs. The lists each definition kept by hand are gone.
+    - *What is judged.* A closed object takes exactly the options of its TypeScript interface. A value that is no
+      object where options belong (`capabilities: true`) is refused the same way. Where the contract takes another
+      value too (`timeline: true`, `assign: "create"`, `.pii(true)`), the shape says so. A check, a compute, an action
+      and a recipe have forms: the one form present says which options fit, so `field` beside `unique` is refused.
+      A compute with both `get` and `formula` is `ZN-M047`, as a check with two forms was; before, `get` was dropped.
+      `undefined` is absent for a known option. Names the author gives (fields, checks, roles) are never judged.
+    - *An object of options holds options only.* A shared object that carries a note of its own beside the options
+      (`capabilities: CAPS`) passes the type check and is refused here: that is the rule, and it holds for modules
+      outside this repository too.
+    - *The table cannot fall behind.* `shapes.ts` holds every shape, typed from the interfaces: an option added only to
+      the interface, or only to the table, does not compile, at any level and in any member of a union, and neither
+      does a nested object of options left unjudged (`test/shapes.check.ts`). A test fails when a function of the
+      public entry, a method of a field chain or a recipe builder is added without a shape or a reason to have none.
+    - *The file named is the one of the fault*, not the one the loader imported: a model file may take a value from
+      `lib/`. It is the topmost frame of the error's stack inside the module folder. The stack is taken again from
+      the caller of `plainCopy`, since V8 keeps ten frames and the copy takes one per level. It is text only, so
+      nothing rests on it; without such a frame the imported file is named.
+    - *Kept as they were.* Two lists judge calls while an action runs (`ctx.after.mail`, `ctx.open`, in `records.ts`,
+      which every bundle holds), and one reads back what the sandbox reports (`readGenerators`). Views and data files
+      have readers of their own that refuse an unknown key already. A built module needs nothing here: the manifest's
+      schema and the engine's types refuse an unknown key (`ZN-M076`), but for a field kind without options, which
+      follows in a pull request of its own, as does a misspelt key in a row a `batch` check returns.
+    - *Left out.* A warning instead of an error: nobody reads it, and the module still does something else than it
+      says. Judging in `zn check`: the key is gone from the manifest by then. Running `tsc` in the build: it is slow,
+      needs the types of every dependency, and a cast silences it.
 
 - **Vocabulary for core business entities is our own.** People and organisations are `contacts:contact`
   (never the reference platform's word for them); sales vocabulary uses generic terms (lead, stage, quote, order, invoice) without

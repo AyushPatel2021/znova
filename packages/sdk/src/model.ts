@@ -122,9 +122,10 @@ export interface Extension<F extends Fields = Fields> {
 export function defineModel<F extends Fields>(id: string, input: ModelDef<F>, optionsInput: NoInfer<ModelOptions<F>> = {}): Model<F> {
   requireModelId("model id", id);
   // Checked and recorded from one plain copy, read without running module code (`snapshot.ts`); a
-  // condition the SDK recorded is kept as it is.
-  const def = plainCopy(input, `the definition of ${id}`, { functions: "drop", keep: isCondition }) as ModelDef<F>;
-  const options = plainCopy(optionsInput, `the options of ${id}`, { functions: "drop", keep: isCondition }) as ModelOptions<F>;
+  // condition the SDK recorded is kept as it is. `"any"`: this is the form `model()` built, and the options its
+  // author wrote were judged there.
+  const def = plainCopy(input, `the definition of ${id}`, "any", { functions: "drop", keep: isCondition }) as ModelDef<F>;
+  const options = plainCopy(optionsInput, `the options of ${id}`, "any", { functions: "drop", keep: isCondition }) as ModelOptions<F>;
   requireText(`label of ${id}`, def.label);
   requireText(`help of ${id}`, def.help);
   checkFields(id, def.fields, true);
@@ -187,7 +188,8 @@ export function defineModel<F extends Fields>(id: string, input: ModelDef<F>, op
  */
 export function extendModel<F extends Fields>(target: string, input: { readonly fields: F }): Extension<F> {
   requireModelId("extension target", target);
-  const def = plainCopy(input, `the extension of ${target}`) as { readonly fields: F };
+  // `"any"`: field definitions `extend()` built from its author's chains.
+  const def = plainCopy(input, `the extension of ${target}`, "any") as { readonly fields: F };
   checkFields(target, def.fields, false);
   return sealed({ kind: "extension", target, fields: def.fields }, `the extension of ${target}`);
 }
@@ -280,8 +282,6 @@ export function requireColumnName(what: string, label: string, name: string, typ
 
 // ── Person models and retention (decisions 7.11) ──
 
-const RETENTION_KEYS: readonly string[] = ["field", "after", "action", "min"];
-
 /** The longest retention period and minimum, in days. Mirrors `zn_engine::manifest::MAX_RETENTION_DAYS`. */
 export const MAX_RETENTION_DAYS = 1_000_000;
 
@@ -292,9 +292,6 @@ function checkPrivacy<F extends Fields>(id: string, fields: F, options: ModelOpt
   }
   const r = options.retention;
   if (r === undefined) return;
-  for (const key of Object.keys(r)) {
-    if (!RETENTION_KEYS.includes(key)) throw new DefinitionError(`retention of ${id} has unknown key ${JSON.stringify(key)}`, `use ${RETENTION_KEYS.join(", ")}`);
-  }
   const kind = fields[r.field]?.type.kind;
   if (kind !== "date" && kind !== "datetime") {
     throw new DefinitionError(`retention of ${id} counts from ${JSON.stringify(r.field)}, which is not a date or datetime field (zn check ZN-E267)`, "name the date the record ends, such as closed_on");

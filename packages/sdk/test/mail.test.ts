@@ -111,8 +111,7 @@ test("mail() writes the manifest entry, role names as ids and defaults left out"
 });
 
 test("mail() refuses what zn check refuses, with ZN-M105", () => {
-  const cases: readonly [string, Partial<Record<keyof MailDef | "tracking", unknown>>, RegExp, string?][] = [
-    ["unknown option", { tracking: true }, /unknown option "tracking"/],
+  const cases: readonly [string, Partial<Record<keyof MailDef, unknown>>, RegExp, string?][] = [
     ["blank help", { help: " " }, /help must be a non-empty string/],
     ["White_Space help", { help: "\u0085" }, /help must be a non-empty string/],
     ["blank subject", { subject: "" }, /subject must be a non-empty string/],
@@ -129,7 +128,7 @@ test("mail() refuses what zn check refuses, with ZN-M105", () => {
     ["to not a list", { to: 3 }, /to must be a path or a list of paths/],
     ["language", { language: "customer..language" }, /language "customer\.\.language" is not a field path/],
     ["from", { from: "admin" }, /from "admin"/],
-    ["from with two keys", { from: { path: "a.email", name: "x" } }, /from \{"path":"a\.email","name":"x"\}/],
+    ["from without a path", { from: {} }, /from\.path undefined is not a field path/],
     ["replies", { replies: "all" }, /replies "all"/],
     ["no roles", { roles: [] }, /roles must list the roles that may send it/],
     ["bad role", { roles: ["Sales User"] }, /role 0 "Sales User" is not a role/],
@@ -211,8 +210,7 @@ test("mailbox() writes the manifest entry, writes sorted once and defaults left 
 });
 
 test("mailbox() refuses malformed definitions, with ZN-M107", () => {
-  const cases: readonly [Partial<Record<keyof MailboxDef | "send", unknown>>, RegExp][] = [
-    [{ send: "x" }, /unknown option "send"/],
+  const cases: readonly [Partial<Record<keyof MailboxDef, unknown>>, RegExp][] = [
     [{ label: "" }, /label must be a non-empty string/],
     [{ model: "order" }, /model "order" is not a model id/],
     [{ role: "Intake Team" }, /role "Intake Team" is not a role/],

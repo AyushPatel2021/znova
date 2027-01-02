@@ -68,7 +68,7 @@ test("chain constructors refuse what the engine would", () => {
 // ── model() and extend() sections ──
 
 test("model() refuses unknown sections and malformed entries", () => {
-  assert.throws(() => model("t:order", { ...HEAD, fields: { number: NUMBER }, extra: 1 } as never), /ZN-M047: t:order has an unknown section "extra"/);
+  assert.throws(() => model("t:order", { ...HEAD, fields: { number: NUMBER }, extra: 1 } as never), /ZN-M295: model t:order has an unknown option "extra"/);
   assert.throws(() => model("t:order", { ...HEAD, fields: { number: NUMBER, lines: f.children("t:line", "Lines").help("Lines") } }), /ZN-M047/);
   const action = { label: "Go", help: "Goes", ai: "never" } as const;
   assert.throws(() => model("t:order", { ...HEAD, fields: { number: NUMBER }, actions: { go: action } as never }), /ZN-M047: action go of t:order needs exactly one of run and batch/);

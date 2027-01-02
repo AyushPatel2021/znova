@@ -18,6 +18,8 @@
 import type { Spec } from "./chain.ts";
 import { CODES, DefinitionError, FUNCTION_NAME } from "./errors.ts";
 import { type FakeKind, FAKE_KINDS } from "./generate-catalogue.ts";
+import { RECIPE, RECIPE_OPTIONS } from "./shapes.ts";
+import { plainCopy } from "./snapshot.ts";
 import { BASIS, type Dist, DISTS, MAX_SPAN } from "./generate-counter.ts";
 
 /** Most words one `text` value holds. */
@@ -226,34 +228,17 @@ function requirePattern(what: string, pattern: unknown): string {
   return pattern;
 }
 
-const KEYS: { readonly [K in RecipeKind]: readonly string[] } = {
-  int: ["min", "max", "dist"],
-  decimal: ["min", "max", "dist"],
-  money: ["min", "max", "dist"],
-  date: ["from", "to"],
-  instant: ["from", "to"],
-  enum: ["weights"],
-  bool: ["share_bp"],
-  text: ["min", "max"],
-  pick: ["dist"],
-  pattern: ["pattern"],
-  fake: ["fake"],
-  fn: ["function"],
-};
-
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Check one recipe (a plain copy) and return it in its canonical form, keys in their order. */
-export function checkRecipe(what: string, value: unknown): RecipeJson {
-  if (!isRecord(value)) bad(what, "a recipe must be an object", "write it with recipe.int(...), recipe.fake(...), ...");
+/** Check one recipe and return it in its canonical form, keys in their order; an option its kind does not take is ZN-M295. */
+export function checkRecipe(what: string, given: unknown): RecipeJson {
+  if (!isRecord(given)) bad(what, "a recipe must be an object", "write it with recipe.int(...), recipe.fake(...), ...");
+  const value = plainCopy(given, what, RECIPE) as Readonly<Record<string, unknown>>;
   const kind = value["kind"];
-  if (typeof kind !== "string" || !Object.hasOwn(KEYS, kind)) bad(what, `recipe kind ${JSON.stringify(kind)}`, `use one of ${Object.keys(KEYS).join(", ")}`);
+  if (typeof kind !== "string" || !Object.hasOwn(RECIPE.of, kind)) bad(what, `recipe kind ${JSON.stringify(kind)}`, `use one of ${Object.keys(RECIPE.of).join(", ")}`);
   const k = kind as RecipeKind;
-  for (const key of Object.keys(value)) {
-    if (key !== "kind" && key !== "null_bp" && !KEYS[k].includes(key)) bad(what, `unknown option ${JSON.stringify(key)} of a ${k} recipe`, `use only ${[...KEYS[k], "null_bp"].join(", ")}`);
-  }
   const nullable = value["null_bp"] === undefined ? {} : { null_bp: requireBasis(`${what}: null_bp`, value["null_bp"]) };
   switch (k) {
     case "int": {
@@ -337,10 +322,13 @@ type None = Record<never, never>;
 
 type NullOnly = Omit<RecipeOptions, "dist">;
 
-function finish<R extends RecipeJson>(what: string, json: R, options: RecipeOptions | undefined): R {
-  if (options !== undefined && (typeof options !== "object" || options === null || Array.isArray(options))) bad(what, "options must be an object");
-  for (const key of Object.keys(options ?? {})) if (key !== "dist" && key !== "null") bad(what, `unknown option ${JSON.stringify(key)}`, "use dist and null");
-  const withNull = options?.null === undefined ? json : { ...json, null_bp: basisPoints(`${what}: null`, options.null) };
+/** The options of a builder, copied and judged: with a distribution where one applies (`drawn`), else the null share alone. */
+function optionsOf(what: string, options: RecipeOptions | undefined, kind: keyof typeof RECIPE_OPTIONS = "plain"): RecipeOptions {
+  return options === undefined ? {} : (plainCopy(options, what, RECIPE_OPTIONS[kind]) as RecipeOptions);
+}
+
+function finish<R extends RecipeJson>(what: string, json: R, options: RecipeOptions): R {
+  const withNull = options.null === undefined ? json : { ...json, null_bp: basisPoints(`${what}: null`, options.null) };
   return Object.freeze(checkRecipe(what, withNull)) as R;
 }
 
@@ -351,22 +339,25 @@ function wholeText(what: string, n: unknown): string {
 }
 
 function dateRecipe<K extends "date" | "instant", const O extends NullOnly = None>(kind: K, from: number, to: number, options?: O): WithNull<DateRecipe<K>, O> {
-  return finish(`recipe.${kind}`, { kind, from, to } as DateRecipe<K>, options) as WithNull<DateRecipe<K>, O>;
+  return finish(`recipe.${kind}`, { kind, from, to } as DateRecipe<K>, optionsOf(`recipe.${kind}`, options)) as WithNull<DateRecipe<K>, O>;
 }
 
 /** The recipe builders: each writes one recipe's JSON and checks it. */
 export const recipe = Object.freeze({
   /** A whole number in [min, max]. */
   int<const O extends RecipeOptions = None>(min: number | bigint, max: number | bigint, options?: O): WithNull<IntRecipe, O> {
-    return finish("recipe.int", { kind: "int", min: wholeText("recipe.int: min", min), max: wholeText("recipe.int: max", max), dist: options?.dist ?? "uniform" }, options) as WithNull<IntRecipe, O>;
+    const o = optionsOf("recipe.int", options, "drawn");
+    return finish("recipe.int", { kind: "int", min: wholeText("recipe.int: min", min), max: wholeText("recipe.int: max", max), dist: o.dist ?? "uniform" }, o) as WithNull<IntRecipe, O>;
   },
   /** A decimal in [min, max] at the field's scale; bounds as text ("0.50"). */
   decimal<const O extends RecipeOptions = None>(min: string, max: string, options?: O): WithNull<DecimalRecipe<"decimal">, O> {
-    return finish("recipe.decimal", { kind: "decimal", min, max, dist: options?.dist ?? "uniform" } as DecimalRecipe<"decimal">, options) as WithNull<DecimalRecipe<"decimal">, O>;
+    const o = optionsOf("recipe.decimal", options, "drawn");
+    return finish("recipe.decimal", { kind: "decimal", min, max, dist: o.dist ?? "uniform" } as DecimalRecipe<"decimal">, o) as WithNull<DecimalRecipe<"decimal">, O>;
   },
   /** An amount in [min, max] at the currency's scale; bounds as text ("19.90"). */
   money<const O extends RecipeOptions = None>(min: string, max: string, options?: O): WithNull<DecimalRecipe<"money">, O> {
-    return finish("recipe.money", { kind: "money", min, max, dist: options?.dist ?? "uniform" } as DecimalRecipe<"money">, options) as WithNull<DecimalRecipe<"money">, O>;
+    const o = optionsOf("recipe.money", options, "drawn");
+    return finish("recipe.money", { kind: "money", min, max, dist: o.dist ?? "uniform" } as DecimalRecipe<"money">, o) as WithNull<DecimalRecipe<"money">, O>;
   },
   /** A date from `from` to `to` days after the run's start (negative: before). */
   date<const O extends NullOnly = None>(from: number, to: number, options?: O): WithNull<DateRecipe<"date">, O> {
@@ -383,30 +374,31 @@ export const recipe = Object.freeze({
   enum<const V extends string, const O extends NullOnly = None>(weights: { readonly [K in V]: number }, options?: O): WithNull<EnumRecipe<V>, O> {
     if (!isRecord(weights)) bad("recipe.enum", "weights must be an object of values and weights");
     const json: EnumRecipe<V> = { kind: "enum", weights: Object.entries(weights) as [V, number][] };
-    return finish("recipe.enum", json as EnumRecipe, options) as WithNull<EnumRecipe<V>, O>;
+    return finish("recipe.enum", json as EnumRecipe, optionsOf("recipe.enum", options)) as WithNull<EnumRecipe<V>, O>;
   },
   /** `true` with the share given (0 to 1). */
   bool<const O extends NullOnly = None>(share: number, options?: O): WithNull<BoolRecipe, O> {
-    return finish("recipe.bool", { kind: "bool", share_bp: basisPoints("recipe.bool", share) }, options) as WithNull<BoolRecipe, O>;
+    return finish("recipe.bool", { kind: "bool", share_bp: basisPoints("recipe.bool", share) }, optionsOf("recipe.bool", options)) as WithNull<BoolRecipe, O>;
   },
   /** Words from the built-in list, between `min` and `max` of them. */
   text<const O extends NullOnly = None>(min: number, max: number, options?: O): WithNull<TextRecipe, O> {
-    return finish("recipe.text", { kind: "text", min, max }, options) as WithNull<TextRecipe, O>;
+    return finish("recipe.text", { kind: "text", min, max }, optionsOf("recipe.text", options)) as WithNull<TextRecipe, O>;
   },
   /** A record of the reference's target model, drawn by the distribution. */
   pick<const O extends RecipeOptions = None>(options?: O): WithNull<PickRecipe, O> {
-    return finish("recipe.pick", { kind: "pick", dist: options?.dist ?? "uniform" }, options) as WithNull<PickRecipe, O>;
+    const o = optionsOf("recipe.pick", options, "drawn");
+    return finish("recipe.pick", { kind: "pick", dist: o.dist ?? "uniform" }, o) as WithNull<PickRecipe, O>;
   },
   /** Literal text with the item index: "SO-{n:6}". */
   pattern<const O extends NullOnly = None>(pattern: string, options?: O): WithNull<PatternRecipe, O> {
-    return finish("recipe.pattern", { kind: "pattern", pattern }, options) as WithNull<PatternRecipe, O>;
+    return finish("recipe.pattern", { kind: "pattern", pattern }, optionsOf("recipe.pattern", options)) as WithNull<PatternRecipe, O>;
   },
   /** A plainly invented value from the fake catalogue: the only built-in kind a personal field takes. */
   fake<const F extends FakeKind, const O extends NullOnly = None>(what: F, options?: O): WithNull<FakeRecipe<F>, O> {
-    return finish("recipe.fake", { kind: "fake", fake: what }, options) as WithNull<FakeRecipe<F>, O>;
+    return finish("recipe.fake", { kind: "fake", fake: what }, optionsOf("recipe.fake", options)) as WithNull<FakeRecipe<F>, O>;
   },
   /** An exported function of the module's `generators/` file, called by batch with the rows' seeds. */
   fn<const O extends NullOnly = None>(name: string, options?: O): WithNull<FnRecipe, O> {
-    return finish("recipe.fn", { kind: "fn", function: name }, options) as WithNull<FnRecipe, O>;
+    return finish("recipe.fn", { kind: "fn", function: name }, optionsOf("recipe.fn", options)) as WithNull<FnRecipe, O>;
   },
 });

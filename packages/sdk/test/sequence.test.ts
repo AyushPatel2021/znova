@@ -60,8 +60,8 @@ test("a sequence is recorded with every key filled", () => {
 test("a sequence refuses what zn check would", () => {
   const bad = (options: unknown): (() => unknown) => () => invoice(NUMBER.sequence(options as never));
   const refused: [() => unknown, RegExp][] = [
-    [bad(null), /ZN-M047: \.sequence\(\) takes an object \(zn check ZN-E430\)/],
-    [bad({ format: "{n}", copy: true }), /\.sequence\(\) has no option "copy" \(zn check ZN-E430\)/],
+    [bad(null), /ZN-M295: \.sequence\(\) is null, not an object of options/],
+    [bad({ format: "{n}", copy: true }), /ZN-M295: \.sequence\(\) has an unknown option "copy"/],
     [bad({ format: "{n}", kind: "dense" }), /"dense" is not a sequence kind \(zn check ZN-E430\)/],
     [bad({ format: "{n}", start: 0 }), /start 0 is not a whole number from 1 \(zn check ZN-E430\)/],
     [bad({ format: "{n}", start: 1.5 }), /start 1\.5 is not a whole number from 1/],
@@ -83,7 +83,7 @@ test("a sequence refuses what zn check would", () => {
     [bad({ format: "{n}", assign: { when: { state: [] } } }), /it lists 1 to 8 distinct values[^]*ZN-E435/],
     [bad({ format: "{n}", assign: { when: { state: ["posted", "posted"] } } }), /1 to 8 distinct values/],
     [bad({ format: "{n}", assign: { when: { state: ["a", "b", "c", "d", "e", "f", "g", "h", "i"] } } }), /1 to 8 distinct values/],
-    [bad({ format: "{n}", assign: { when: { state: ["posted"] }, also: 1 } }), /is neither "create" nor/],
+    [bad({ format: "{n}", assign: { when: { state: ["posted"] }, also: 1 } }), /ZN-M295: \.sequence\(\)\.assign has an unknown option "also"/],
     [bad({ format: "{n}", kind: "fast", assign: { when: { state: ["posted"] } } }), /a fast sequence draws while the write is rendered[^]*ZN-E435/],
     [() => invoice(f.string("Number").help("A number").pii(false).max(10).sequence({ format: "INV-{n}" })), /holds at most 10 characters and its widest number has 22 \(zn check ZN-E436\)/],
     [() => invoice(f.string("Number").help("A number").pii(false).sequence({ format: "INV-{n}" }).max(21)), /holds at most 21 characters[^]*ZN-E436/],

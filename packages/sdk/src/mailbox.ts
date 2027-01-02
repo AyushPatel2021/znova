@@ -17,6 +17,7 @@
 import { BLANK, CODES, DefinitionError, FUNCTION_NAME, MODEL_ID, SNAKE } from "./errors.ts";
 import { requireMailId, roleId } from "./mail.ts";
 import type { MailAccept, MailboxJson } from "./manifest.ts";
+import { DEFINITIONS } from "./shapes.ts";
 import { plainCopy, sealed } from "./snapshot.ts";
 
 export interface MailboxDef {
@@ -79,7 +80,6 @@ export interface MailboxCtx {
   update(values: Readonly<Record<string, unknown>>): void;
 }
 
-const KEYS = new Set(["label", "help", "model", "role", "accept", "create", "reply", "acknowledge", "writes"]);
 const ACCEPT: readonly MailAccept[] = ["anyone", "known", "aligned"];
 
 function bad(what: string, why: string, fix?: string): never {
@@ -88,11 +88,10 @@ function bad(what: string, why: string, fix?: string): never {
 
 /** An inbound handler of the module; `mailboxes.ts` exports each one. */
 export function mailbox(id: string, input: MailboxDef): Mailbox {
-  const def = plainCopy(input, `mailbox ${String(id)}`) as MailboxDef;
+  const def = plainCopy(input, `mailbox ${String(id)}`, DEFINITIONS.mailbox) as MailboxDef;
   requireMailId("mailbox", id, CODES.mailbox);
   const what = `mailbox ${id}`;
   const module = id.slice(0, id.indexOf(":"));
-  for (const key of Object.keys(def)) if (!KEYS.has(key)) bad(what, `unknown option ${JSON.stringify(key)}`, `use only ${[...KEYS].join(", ")}`);
   for (const key of ["label", "help"] as const) {
     if (typeof def[key] !== "string" || BLANK.test(def[key])) bad(what, `${key} must be a non-empty string`);
   }

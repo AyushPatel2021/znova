@@ -2,6 +2,7 @@
 
 import { requireDisabled } from "./disabled.ts";
 import { CODES, DefinitionError, requireSnake, requireText } from "./errors.ts";
+import { DEFINITIONS } from "./shapes.ts";
 import { plainCopy, sealed } from "./snapshot.ts";
 
 const SEMVER = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
@@ -40,20 +41,10 @@ export interface Module extends ModuleDef {
   readonly disabled: readonly string[];
 }
 
-/** The keys a module definition may have. */
-const MODULE_KEYS: readonly string[] = ["name", "version", "framework", "label", "summary", "depends", "bridge", "disabled", "language"];
-
 export function defineModule(input: ModuleDef): Module {
   // Checked and recorded from one plain copy, read without running module code (`snapshot.ts`). Functions
-  // are kept in the copy (never called), so a misspelt key holding one (`dependss: () => 1`) is refused
-  // below too, and a known key holding one fails its type check.
-  const def = plainCopy(input, "the module definition", { functions: "keep" }) as ModuleDef;
-  // A misspelt key (`dependss`) would otherwise be dropped without a word.
-  for (const key of Object.keys(def)) {
-    if (!MODULE_KEYS.includes(key)) {
-      throw new DefinitionError(`the module definition has an unknown key ${JSON.stringify(key)}`, `use ${MODULE_KEYS.join(", ")}`, CODES.authoring);
-    }
-  }
+  // are kept in the copy (never called), so a known key holding one fails its type check.
+  const def = plainCopy(input, "the module definition", DEFINITIONS.defineModule, { functions: "keep" }) as ModuleDef;
   requireSnake("module name", def.name);
   // The prefixes `zn` and `pg` belong to the framework and Postgres (`zn check` refuses them too).
   if (def.name === "zn" || def.name.startsWith("zn_") || def.name === "pg" || def.name.startsWith("pg_")) {

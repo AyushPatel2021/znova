@@ -682,7 +682,8 @@ znova/
   packages/                     TypeScript
     sdk/                        ● @znova/sdk: defineModule, model()/extend() sections (define.ts), caller
                                   checks (caller.ts, decisions 2.2), field
-                                  chains (chain.ts), conditions, formulas, roles, the filter AST, logic
+                                  chains (chain.ts), the options each definition takes (shape.ts,
+                                  shapes.ts), conditions, formulas, roles, the filter AST, logic
                                   bundle and generated glue (`zn-build`, bundle.ts, glue.ts; its outputs
                                   written whole into real folders only, outputs.ts; the licence notice of
                                   the SDK code in a bundle, notice.ts), the records
@@ -1314,7 +1315,7 @@ and `zn-build` prints them as the warning ZN-M111 on stderr, `zn build` passing 
 neither the manifest nor the exit status, as the warning ZN-M227 of a view that sets a retired option), the Node pin is enforced (version at least `.nvmrc`'s, and a startup probe,
 `probe.ts`, under the sandbox's flags must see every route to the result channel refused), and the sandbox's result is
 authenticated with an HMAC, every definition is fixed when it is made (`snapshot.ts`: the build reads a JSON
-snapshot taken then), and inside it the loader's hooks
+snapshot taken then) and holds no option its contract lacks (`shape.ts`, the table `shapes.ts`, ZN-M295), and inside it the loader's hooks
 (`hooks.ts`) refuse every import but the module's own `.ts` files, the SDK and `typescript`; an extension reads
 its owner's `schema.lock.json` from the module's parent folder, `--module-path` (relative to the module
 folder) or `ZN_MODULE_PATH`, and every copy found must agree. Inside the same sandbox, before any

@@ -8,6 +8,10 @@ interface ImportMeta {
   resolve(specifier: string): string;
 }
 
+interface ErrorConstructor {
+  captureStackTrace(target: object, from?: (...args: never[]) => unknown): void;
+}
+
 declare function setTimeout(callback: () => void, ms: number): unknown;
 declare function clearTimeout(timer: unknown): void;
 

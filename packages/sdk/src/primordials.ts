@@ -16,6 +16,7 @@ const { isProxy } = types;
 const { toPrimitive } = Symbol;
 const functionToString = Function.prototype.toString;
 const { apply } = Reflect;
+const { captureStackTrace } = Error;
 const UrlClass = URL;
 const urlHref = getOwnPropertyDescriptor(URL.prototype, "href")?.get;
 const probe = createHash("sha256");
@@ -44,4 +45,4 @@ function sha256(source: string | ArrayBuffer | Uint8Array): string {
 }
 
 /** The captured built-ins, frozen. */
-export const P = freeze({ hasOwn, freeze, isFrozen, keys, getOwnPropertyDescriptor, isArray, isSafeInteger, isProxy, toPrimitive, apply, sourceOf, resolveUrl, sha256 });
+export const P = freeze({ hasOwn, freeze, isFrozen, keys, getOwnPropertyDescriptor, isArray, isSafeInteger, isProxy, toPrimitive, apply, sourceOf, resolveUrl, sha256, captureStackTrace });

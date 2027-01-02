@@ -130,10 +130,10 @@ test("a getter, a toJSON, a symbol key or an object that is not plain data is re
   for (const [name, make, refusal] of cases) assert.throws(make, refusal, name);
   assert.deepEqual(ran, [], "no getter, toJSON or trap ran");
   // An unknown key is refused, never dropped: a typo would otherwise vanish.
-  assert.throws(() => defineModule({ ...valid, dependss: ["contacts"] } as never), /ZN-M047: the module definition has an unknown key "dependss"/);
+  assert.throws(() => defineModule({ ...valid, dependss: ["contacts"] } as never), /ZN-M295: the module definition has an unknown option "dependss"\n {2}fix: did you mean depends\? use name, version/);
   // Also when it holds a function, which a plain copy would otherwise leave out (rev40k); never called.
   const called: string[] = [];
-  assert.throws(() => defineModule({ ...valid, dependss: () => (called.push("dependss"), 1) } as never), /ZN-M047: the module definition has an unknown key "dependss"/);
+  assert.throws(() => defineModule({ ...valid, dependss: () => (called.push("dependss"), 1) } as never), /ZN-M295: the module definition has an unknown option "dependss"\n {2}fix: did you mean depends\? use name, version/);
   // A known key holding a function fails its type check, never vanishes.
   assert.throws(() => defineModule({ ...valid, bridge: () => (called.push("bridge"), true) } as never), /bridge of crm must be true or false/);
   assert.throws(() => defineModule({ ...valid, depends: () => (called.push("depends"), []) } as never), /depends of crm must be a list of module names/);
@@ -160,19 +160,19 @@ function nested(levels: number): object {
 
 test("a definition nests at most DEFINITION_LIMITS.depth objects and arrays deep (ZN-M036, never a stack overflow)", () => {
   assert.equal(DEFINITION_LIMITS.depth, 64);
-  plainCopy(nested(64), "the definition");
-  assert.throws(() => plainCopy(nested(65), "the definition"), /ZN-M036: the definition(\.a){64} is nested more than 64 levels deep/);
-  assert.throws(() => plainCopy(nested(100_000), "the definition"), /ZN-M036: the definition(\.a){64} is nested more than 64 levels deep/);
+  plainCopy(nested(64), "the definition", "any");
+  assert.throws(() => plainCopy(nested(65), "the definition", "any"), /ZN-M036: the definition(\.a){64} is nested more than 64 levels deep/);
+  assert.throws(() => plainCopy(nested(100_000), "the definition", "any"), /ZN-M036: the definition(\.a){64} is nested more than 64 levels deep/);
 });
 
 test("a definition holds at most DEFINITION_LIMITS.nodes values, a shared object counted each time it is used (ZN-M036)", () => {
   assert.equal(DEFINITION_LIMITS.nodes, 100_000);
   // The list itself and its items.
-  plainCopy(Array.from({ length: 99_999 }, () => 1), "the definition");
+  plainCopy(Array.from({ length: 99_999 }, () => 1), "the definition", "any");
   // An array is counted by its length before its items are read.
-  assert.throws(() => plainCopy(Array.from({ length: 100_000 }, () => 1), "the definition"), /ZN-M036: the definition holds more than 100000 values \(reached at the definition;/);
-  assert.throws(() => plainCopy({ list: [1, Array.from({ length: 99_997 }, () => 1)] }, "the definition"), /ZN-M036: the definition holds more than 100000 values \(reached at the definition\.list\[1\];/);
-  plainCopy({ list: [1, Array.from({ length: 99_996 }, () => 1)] }, "the definition");
+  assert.throws(() => plainCopy(Array.from({ length: 100_000 }, () => 1), "the definition", "any"), /ZN-M036: the definition holds more than 100000 values \(reached at the definition;/);
+  assert.throws(() => plainCopy({ list: [1, Array.from({ length: 99_997 }, () => 1)] }, "the definition", "any"), /ZN-M036: the definition holds more than 100000 values \(reached at the definition\.list\[1\];/);
+  plainCopy({ list: [1, Array.from({ length: 99_996 }, () => 1)] }, "the definition", "any");
   // rev40j: 40 levels of { a: x, b: x } is 2^40 paths through 41 objects.
   let shared: object = {};
   for (let i = 0; i < 40; i += 1) shared = { a: shared, b: shared };
@@ -185,7 +185,7 @@ test("a definition holds at most DEFINITION_LIMITS.nodes values, a shared object
       return false;
     },
   } as const;
-  assert.throws(() => plainCopy(shared, "the definition", counting), /ZN-M036: the definition holds more than 100000 values/);
+  assert.throws(() => plainCopy(shared, "the definition", "any", counting), /ZN-M036: the definition holds more than 100000 values/);
   assert.equal(visits, DEFINITION_LIMITS.nodes);
 });
 

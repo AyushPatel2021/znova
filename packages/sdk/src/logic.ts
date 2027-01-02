@@ -215,14 +215,6 @@ const LANGUAGE_PATH = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?:\.[a-z][a-z0-9]*(?:_[a-z
 
 /** `principal.language`, its form checked here; the model, the reference and the path are `zn check`'s. */
 function principalLanguage(model: string, language: unknown): PrincipalLanguageJson {
-  const fix = 'write language: { model: "<module>:<model>", user: "<ref field to the user>", path: "language.code" }';
-  if (typeof language !== "object" || language === null || Array.isArray(language)) {
-    throw new DefinitionError(`principal language of ${model} is ${JSON.stringify(language)}`, fix);
-  }
-  const keys = Object.keys(language).sort();
-  if (JSON.stringify(keys) !== JSON.stringify(["model", "path", "user"])) {
-    throw new DefinitionError(`principal language of ${model} has the options ${keys.join(", ") || "(none)"}`, fix);
-  }
   const { model: of, user, path } = language as Record<string, unknown>;
   requireModelId(`principal language model of ${model}`, of as string);
   requireSnake(`principal language user of ${model}`, user as string);

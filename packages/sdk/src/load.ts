@@ -43,6 +43,8 @@ const SECURITY_FIX = "declare the roles in roles.ts with defineRoles({ ... }) an
  * an import made by module.ts itself is not refused (module.ts only declares the module).
  */
 let refusedImports: ReadonlySet<string> = new Set();
+/** The URL of the module folder being evaluated, ending in `/`. */
+let folderUrl = "";
 
 /**
  * Evaluate `module.ts`, every `models/*.ts` it does not list in `disabled`, `roles.ts`,
@@ -57,6 +59,7 @@ export async function loadModule(dir: string, checked: CheckedFiles, afterModule
   }
   loading = true;
   const root = resolve(dir);
+  folderUrl = pathToFileURL(root).href + "/";
   // Every file loadModule imports, as URL strings, before any module code runs: later code only looks
   // them up, so a patched `URL` cannot point an import elsewhere.
   const modelFiles = modelFolder(root);
@@ -128,7 +131,25 @@ export async function loadModule(dir: string, checked: CheckedFiles, afterModule
 
 /** Import the module file at `url`, a string `loadModule` computed before any module code ran. */
 async function importModule(url: string): Promise<Record<string, unknown>> {
-  return (await import(url)) as Record<string, unknown>;
+  try {
+    return (await import(url)) as Record<string, unknown>;
+  } catch (error) {
+    throw error instanceof DefinitionError && error.code === CODES.unknownOption ? new DefinitionError(`${placeOf(error, url)}: ${error.reason}`, error.fix, error.code) : error;
+  }
+}
+
+/**
+ * The file and line of the call that made `error`: the topmost frame of its stack inside the module folder,
+ * which may be another file than the one imported (`url`). Without such a frame, the file imported. It is
+ * text for the author and nothing else: module code may change a stack.
+ */
+function placeOf(error: DefinitionError, url: string): string {
+  for (const line of String(error.stack).split("\n")) {
+    const from = /^ +at /.test(line) ? line.indexOf(folderUrl) : -1;
+    const frame = from < 0 ? null : /^([^?#:]+)(?:[?#][^:]*)?:(\d+):\d+\)?$/.exec(line.slice(from + folderUrl.length));
+    if (frame?.[1] !== undefined && frame[2] !== undefined) return `${decodeURIComponent(frame[1])}:${frame[2]}`;
+  }
+  return decodeURIComponent(url.slice(folderUrl.length));
 }
 
 async function importDefault(url: string): Promise<unknown> {

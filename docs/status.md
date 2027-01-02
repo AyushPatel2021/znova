@@ -294,6 +294,10 @@ declares the condition sees the answer from now on (`crates/zn-server/tests/immu
 `roundtrips.rs`). A model that declares it builds with logic beside it, since base 0.6.9 and the sales example 0.2.10
 (the bundle runtime refused the condition; `packages/sdk/test/purity.test.ts`). Records that a delete of another
 record reaches, and lines of a locked record, follow in the next pull requests.
+A misspelt option stops the build (#1095; decisions 4 "A misspelt option stops the build"): every definition and every
+object of options of a field, a window or a recipe refuses a key its contract lacks with `ZN-M295`, naming the file, the
+line and the nearest option (`packages/sdk/src/shapes.ts`, typed from the interfaces; `packages/sdk/test/shapes.test.ts`).
+No dist moved. Next: a misspelt key in a row a `batch` check returns, then a field kind without options in the engine.
 What reads the date a numbering fills runs in the same write (#1010; decisions 7.17 "As built"): an update that fills it
 names it as written on those records only, and a create gives it to its own computes before the insert. Next on
 sequences: #1011.
