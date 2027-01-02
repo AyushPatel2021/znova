@@ -573,7 +573,11 @@ fn branch_text(
         shown.col(w, c)?;
         inner.push(w.sql.split_off(mark));
         w.col(c)?;
-        let only: String = shown.shows(c).map(|flag| format!(" AND {flag}")).collect();
+        let mut only = String::new();
+        for flag in shown.shows(c) {
+            only.push_str(" AND ");
+            only.push_str(flag);
+        }
         set.push((w.sql.split_off(mark), only));
     }
     let beside = if set.iter().any(|(_, only)| !only.is_empty()) {
