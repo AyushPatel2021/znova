@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use serde_json::Value as Json;
 use zn_engine::manifest::{Constraint, FieldKind};
 use zn_engine::physical::{ObjectKind, object_name};
-use zn_engine::registry::{Field, Model, Storage};
+use zn_engine::registry::{DateFill, Field, Model, Storage};
 use zn_sql::query::Value;
 use zn_sql::{DbError, Ident};
 
@@ -47,6 +47,21 @@ impl Changes<'_> {
             .chain(self.children.iter().map(|(f, _)| f))
             .map(|f| f.name.clone())
             .collect()
+    }
+
+    /// The series dates of `model` this update may fill ([`Model::date_fills`]), without those it
+    /// writes itself.
+    pub fn may_fill<'m>(&self, model: &'m Model) -> impl Iterator<Item = DateFill<'m>> {
+        let written = move |name: &str| {
+            let at = self.fields.iter().position(|f| f.name == name)?;
+            match self.values.get(at) {
+                Some(Some(Value::Text(key))) => Some(key.as_str()),
+                _ => None,
+            }
+        };
+        model
+            .date_fills(written)
+            .filter(move |fill| !self.fields.iter().any(|f| f.name == fill.date.name))
     }
 }
 
