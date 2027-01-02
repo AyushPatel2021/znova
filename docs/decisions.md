@@ -9179,20 +9179,21 @@ by part 10. Nothing here is built.
   key). An entry holds `name` (`board`; a module's kind `<module>:<name>`), `version` (from 1), `place` (`records`:
   the kinds a screen shows its records in and the kind switcher offers; `record`: the form; `search`; `part`: 4.1's
   parts), `state` (`built`, or `reserved` with the step that builds it), `takes` (the kind keys it accepts),
-  `needs` (the keys it requires), `axis` (whether a group term
-  may carry an axis), `shown` (how many group terms the kind shows: none, all, the first two, the first one, or
-  the first one as colours; part 2) and `options` (the options the kind declares, from the file both sides read:
-  part 12; its sizes and their defaults are options, so `takes` lists the other keys alone). Names and entries are owned values, not a closed Rust enum, so a module's kind is an entry like the
-  framework's and no path that accepts a view matches over a fixed list of kinds. A module declares only kinds
+  `needs` (the keys it requires), `axis` (whether a group term may carry an axis), `shown` (how many group terms the
+  kind shows: none, all, the first two, the first one, or the first one as colours; part 2) and `options` (the options
+  the kind declares, from the file both sides read: part 12; its sizes and their defaults are options, so `takes` lists
+  the other keys alone). Names and entries are owned values, not a closed Rust enum, so a module's kind is an entry
+  like the framework's and no path that accepts a view matches over a fixed list of kinds. A module declares only kinds
   named after itself (`ZN-E517` otherwise), so none takes a framework name or another module's.
   So 4.1 part 1's discussion kinds are `mail:timeline` and `mail:activities` (roots `<mail-timeline-view>` and
   `<mail-activities-view>`), and the mail timeline part never clashes with part 1's `timeline` kind of main view.
 - `version` is the kind's contract version, raised when its keys or their meaning change. The client's component
   for a kind will state the version it implements, and the compiled client refuses a mismatch when it is built (the
   views pipeline). At VK1 a golden test in `crates/zn-engine/tests/views.rs` holds each framework kind's name,
-  version, place, keys and options with their defaults, so a kind cannot change without that test and its version moving in the same
-  diff, where the reviewer sees it.
-- The framework's kinds (the sizes and their defaults from part 12's file), in this order, which is also the kind switcher's order for `records` (4.3 part 4):
+  version, place, keys and options with their defaults, so a kind cannot change without that test and its version
+  moving in the same diff, where the reviewer sees it.
+- The framework's kinds (the sizes and their defaults from part 12's file), in this order, which is also the kind
+  switcher's order for `records` (4.3 part 4):
 
   | Kind | Place | State | Takes (needs) | Defaults | Terms shown |
   |---|---|---|---|---|---|
@@ -9405,8 +9406,8 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
   snake case, a name every root or a kind key has already (`model`, `name`, `label`, `group_by`, `start`, `end`:
   on the root both would be one attribute; the sizes are options, so theirs are free), `min` above `max` or below 0 (the
   root writes no sign), an option named like a size (`page`, `columns`, `lanes`, `lane_page`, `rows`) of another type
-  than `size`, an enum that is empty, repeats a value or has one outside `[a-z][a-z0-9_]*` (so a value never holds the `,`, `:` or space
-  that separates values per device class on the root), a type that takes a text of more than `MAX_VIEW_OPTION_TEXT`
+  than `size`, an enum that is empty, repeats a value or has one outside `[a-z][a-z0-9_]*` (so a value never holds the
+  `,`, `:` or space that separates values per device class on the root), a type that takes a text of more than `MAX_VIEW_OPTION_TEXT`
   (64) characters, a default outside its type, a retired option whose replacement is not an option in use of the
   kind.
 - **Device classes are data**, ordered from the narrowest: `{name, max_width?}` in CSS pixels, at most 8
@@ -9452,8 +9453,7 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
 - **The registry.** `ViewKind.options` holds a kind's options, borrowed from the table, so a registry load copies none
   and a view without options costs nothing. The kinds that gained options (`list`, `board`, `calendar`, `timeline`,
   `chart`) are at version 2 (11.4: the version rises when a kind's keys change), the `list` at 3 since it takes `page`
-  (PR 3). A module's kind declares no options
-  until 4.1 build step 3.
+  (PR 3). A module's kind declares no options until 4.1 build step 3.
 - **`zn check`** (`check/view_options.rs`), in the registry load too, for a view of a built kind; a view of an unknown
   or reserved kind keeps its one `ZN-E517`. The pointer is `/views/<i>/options/<name>`, with `/<class>` for one class's
   value, and `zn check` prints the line of the option's attribute.
@@ -9468,6 +9468,8 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
   (`ViewKind::takes`), so the registry repeats no size and no default, and a list takes `page` at its top level too.
   `ViewKind::size` is the top-level size, else the general value of the view's option, else the general default of the
   kind's; a view that gives values for some device classes alone has no general value, so the kind's default answers.
+  Release N-1 refuses a list's top-level `page`, so a module on the module path writes one only from a later release
+  (11.3).
 - **The file only grows.** Release N-1 refuses at its start what its own file does not hold (11.3), so a new option,
   value or device class or a wider range lands alone and modules use it from a later release. An option is retired,
   never removed, and a value, a class or a range never shrinks without a contract step (section 5), since installed
