@@ -472,8 +472,9 @@ pub struct Capabilities {
     /// Projected to the analytics store when one is configured.
     #[serde(default, skip_serializing_if = "is_false")]
     pub analytics: bool,
-    /// Rows cannot change once `immutable_when` holds (e.g. posted entries). Its match refuses, so it
-    /// compiles through `Compiler::denying_filter`.
+    /// Rows cannot change once `immutable_when` holds (e.g. posted entries): an update or a delete of one
+    /// is refused (`ZN-H449`, docs/decisions.md 2.2 "Locked records"), judged on the row as it stood before
+    /// the write. Its match refuses, so it compiles through `Compiler::denying_filter`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub immutable_when: Option<Filter>,
     /// The company model's logo and colours for templates (docs/decisions.md 7.24 part 8).
