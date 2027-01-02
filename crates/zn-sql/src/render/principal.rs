@@ -110,7 +110,7 @@ fn user_columns(w: &mut Writer, s: &UserShape, first: usize) {
 /// filter or order fails with (`ZN-S306`, `ZN-S308`).
 pub fn scoped_principal(q: &PrincipalRead<'_>) -> Result<Statement, RenderError> {
     let s = q.shape;
-    let mut w = Writer::new(q.start.tenant().0);
+    let mut w = Writer::for_read(q.start.tenant().0);
     match &q.start {
         Start::User { id: user, .. } => {
             open_scope(&mut w);

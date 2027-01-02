@@ -291,6 +291,11 @@ settle breaks"; `crates/zn-server/tests/unique_settle.rs`).
 What reads the date a numbering fills runs in the same write (#1010; decisions 7.17 "As built"): an update that fills it
 names it as written on those records only, and a create gives it to its own computes before the insert. Next on
 sequences: #1011.
+Conditions mean the same everywhere (#989, #990, #991; decisions 4 "Filters"): through references `!=`, `not_in` and
+`= null` answer as `not` of their opposite, so an empty reference matches; a related record's `id` is compared as written;
+ids and ints also take their decimal text; `spec/vectors/conditions.json` holds the meaning, run against Postgres
+(`crates/zn-server/tests/conditions.rs`). A negated `EXISTS` is an anti join in reads and stays a subplan in statements
+that lock or write, which judge a changed row again.
 Logic lookups, logic across modules, large runs, time zones, files in logic, data steps, action forms, field rights,
 what a reference may choose and defaults that read (#1059, #1063, #326, #1062, #1073, #1076, #1061, #1080, #1074,
 #1075), the reader: the manifest keys they add are read by name with any value, kept and written back, so a server of
