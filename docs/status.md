@@ -57,7 +57,8 @@ leaks data. Within a milestone the order is dependencies first, then P1 by risk,
 
 The owner's standing order (2026-12-14: "whatever is best for speed and good in design"): each issue is its own
 pull request in the standard flow, with its docs in the same commit. One compiling Rust builder at a time with a
-TypeScript builder beside it (on the VM up to two Rust builders, owner 2026-12-22). Speed issues are measured
+TypeScript builder beside it (on the VM up to two Rust builders, owner 2026-12-22); a branch that waits for a place is
+compiled and tested on a hosted runner with `tools/branch_check.py` (#1090). Speed issues are measured
 before and after (statement counts, bench gate numbers, memory); a cache or a rewrite is never built on a guess.
 Migrations and module version bumps do not wait for the owner (owner, 2026-12-15; CLAUDE.md "Autopilot mode").
 
@@ -186,7 +187,11 @@ decimals its currency argument's row holds, read with every `ref` argument of th
 re-fits computed amounts after the recomputes, and the stored-values step locks only the rows it re-cuts (#937,
 #939). Next: MO2c.
 The SQL formula path (formulas in the write statement, `Recompute`, `Adjust` and their mix checks) is built but not
-wired: the bundle computes formulas and sums in the settle (#938).
+wired: the bundle computes formulas and sums in the settle (#938). A built module refuses a formula total over
+two currencies (`ZN-H871`), since base 0.6.7 and the sales example 0.2.9: the build derives the currencies each sum
+compares into `depends` and the money context (`currencyReads` in `glue.ts`, `mix_paths` in `check/money.rs`). An
+install keeps an older mixed total as stored, counted and logged, and holds the tenant only when the total is new
+(#996).
 
 Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's
@@ -269,15 +274,18 @@ timeline and chart at version 2) and `zn check` `ZN-E571`-`ZN-E574`. PR 2: zn-bu
 attributes (`sticky-columns="1, phone: 2"`, `ZN-M225`-`ZN-M227`) and `@znova/sdk/api` resolves an option for a device
 (`view-resolve.ts`). No view uses an option yet, so no dist moved; the top-level sizes work as before. Next: PR 3 (the
 registry reads its sizes from the file), then PR 4 drops the top-level sizes, then the layout keys with the client.
-Deletes judged on settled values and one settle order (#984, #992; decisions 2.3): a delete settles the stored values
-its rule reads before it is judged, an unreadable record answers like a missing one there too, and every settle runs the
-compute groups by the plan's rank, so each reads final values and is written once
-(`crates/zn-server/tests/settle_order.rs`).
 Password sets against a changed user (#1006; decisions 7.1 "Sign-in and the credential link"): the write holds the user's
 record and checks that it still has the login it read, so a rename is never undone and a deleted user gets no credential
 (`503 ZN-A515`, `crates/zn-server/tests/password_races.rs`). `zn tenant token` acts on the user whose record has the
 login (`crates/zn-cli/tests/tenant.rs`). Its two pieces, `store/held.rs` `hold_user` and `commit` in
 zn-auth, are for every later wave that writes a credential (invitations and resets, #1044).
+Deletes judged on settled values and one settle order (#984, #992; decisions 2.3): a delete settles the stored values
+its rule reads before it is judged, an unreadable record answers like a missing one there too, and every settle runs the
+compute groups by the plan's rank, so each reads final values and is written once
+(`crates/zn-server/tests/settle_order.rs`).
+What reads the date a numbering fills runs in the same write (#1010; decisions 7.17 "As built"): an update that fills it
+names it as written on those records only, and a create gives it to its own computes before the insert. Next on
+sequences: #1011.
 
 ## Tooling, private research, release checklist
 

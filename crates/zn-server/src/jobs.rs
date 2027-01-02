@@ -252,9 +252,11 @@ impl Handler for ModuleSchedule {
 
 /// An answer of the write path as a job failure, by its code: what another transaction or a busy
 /// server caused is worth a retry (a version conflict, a record changed or gone since the page read
-/// it, the database or the logic engine out of reach or out of time, a database fault); anything the
-/// schedule itself got wrong is not (its logic threw or broke the write-set rules, a value, a
-/// constraint or the role's scope refused it).
+/// it, the database or the logic engine out of reach or out of time, a database fault), and so is
+/// every answer that tells a client when to try again ([`ApiError::retry_after`]: a busy pool, a lock
+/// wait, a lost deadlock or serialization, a statement past its bound; #993), so a job and a client
+/// never disagree on what may pass; anything the schedule itself got wrong is not (its logic threw
+/// or broke the write-set rules, a value, a constraint or the role's scope refused it).
 pub(crate) fn failure(e: &ApiError) -> Failure {
     use crate::error::code as c;
     let message = match (e.code, e.extra.as_deref()) {
@@ -280,7 +282,7 @@ pub(crate) fn failure(e: &ApiError) -> Failure {
         c::VERSION | c::NO_RECORD | c::UNAVAILABLE | c::TIMEOUT | c::INTERNAL => true,
         // `503` is the engine out of time, memory or threads; `422` threw, `500` broke the contract.
         c::LOGIC => e.status == axum::http::StatusCode::SERVICE_UNAVAILABLE,
-        _ => false,
+        _ => e.retry_after.is_some(),
     };
     if retry {
         Failure::Retry(message)
@@ -415,8 +417,8 @@ impl Due for Admitted {
 }
 
 /// What the worker runs for `tenant`: everything, or framework work only while the admission check
-/// refuses it (a suspended tenant's other jobs parked, [`Admit::Suspended`], #753), and for every
-/// tenant while the suspended or the held view is stale (its refreshes
+/// refuses it (a suspended tenant's other jobs parked, [`Admit::Suspended`], #753; a held one
+/// [`Admit::Held`]), and for every tenant ([`Admit::Unknown`]: its firings put off, not missed) while the suspended or the held view is stale (its refreshes
 /// failed for [`crate::holds::STALE_INTERVALS`] intervals): the worker fails closed, as it did when
 /// it read the control table itself and a failed read stopped the poll, instead of running module
 /// work for a tenant suspended or held since (docs/decisions.md 7.1 "Suspended tenants listed while
@@ -428,7 +430,7 @@ fn admitted(state: &AppState, tenant: TenantId) -> Admit {
             code = crate::error::code::SUSPENDED_UNREAD,
             "framework jobs only: the suspended tenants could not be read"
         );
-        return Admit::FrameworkOnly;
+        return Admit::Unknown;
     }
     if state.hold_watch().stale() {
         tracing::debug!(
@@ -436,7 +438,7 @@ fn admitted(state: &AppState, tenant: TenantId) -> Admit {
             code = crate::error::code::HOLDS_UNREAD,
             "framework jobs only: the held tenants could not be read"
         );
-        return Admit::FrameworkOnly;
+        return Admit::Unknown;
     }
     match crate::admission::tenant_admission(state, tenant) {
         Ok(()) => Admit::All,
@@ -447,11 +449,11 @@ fn admitted(state: &AppState, tenant: TenantId) -> Admit {
                 "framework jobs only"
             );
             // Suspended on a fresh view (both checked above): its other jobs are parked (#753). A
-            // held tenant parks nothing: its release wakes it soon (decisions 2.3).
-            if matches!(refused, crate::admission::Refused::Suspended(_)) {
-                Admit::Suspended
-            } else {
-                Admit::FrameworkOnly
+            // held tenant parks nothing: its release wakes it soon (decisions 2.3), and the tick asks
+            // the database whether that release already came (#994).
+            match refused {
+                crate::admission::Refused::Suspended(_) => Admit::Suspended,
+                crate::admission::Refused::Held(_) => Admit::Held,
             }
         }
     }
@@ -605,6 +607,34 @@ mod tests {
         assert_eq!(judge(StatusCode::CONFLICT, c::RELIED), "later");
     }
 
+    /// Whatever the database answers with a time to try again, a job tries again (#993): the same
+    /// rule as a client's `Retry-After`, whatever code the answer carries.
+    #[test]
+    fn what_a_client_may_retry_a_job_retries() {
+        let query = |state: &str| zn_sql::DbError::Query {
+            sqlstate: Some(state.to_owned()),
+            constraint: None,
+            message: "x".to_owned(),
+        };
+        let judge = |e: &zn_sql::DbError| match failure(&ApiError::db(e)) {
+            Failure::Retry(_) => "retry",
+            Failure::Never(_) => "never",
+            Failure::Later(_) => "later",
+        };
+        for state in ["55P03", "40P01", "40001", "57014"] {
+            assert_eq!(judge(&query(state)), "retry", "{state}");
+        }
+        let busy = zn_sql::DbError::Busy {
+            lane: zn_sql::Lane::Write,
+            waited_ms: 1,
+        };
+        assert_eq!(judge(&busy), "retry");
+        // A delete job's reliance carries one too and still waits, no attempt spent.
+        let mut relied = ApiError::new(StatusCode::CONFLICT, crate::error::code::RELIED, "x");
+        relied.retry_after = Some(Duration::from_secs(1));
+        assert!(matches!(failure(&relied), Failure::Later(_)));
+    }
+
     #[test]
     fn without_modules_only_the_sweep_is_scheduled() {
         let all = schedules(&Registry::default()).map_err(|e| e.to_string());
@@ -732,7 +762,8 @@ impl Unparking {
 
 /// Runs `unparking` after each read of the suspended tenants that succeeded
 /// ([`AppState::suspended_read`]) until aborted; a failed round is logged and the next one tries
-/// again. Each round is bounded (`ZN_JOBS_UNPARK_PAGES` statements, each within `ZN_JOBS_VISIT_MS`).
+/// again. Each round is bounded (`ZN_JOBS_UNPARK_PAGES` pages, each three statements in one round trip
+/// within `ZN_JOBS_VISIT_MS`).
 #[must_use]
 pub fn unpark(mut unparking: Unparking, state: AppState) -> JoinHandle<()> {
     tokio::spawn(async move {

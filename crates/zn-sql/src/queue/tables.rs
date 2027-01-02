@@ -430,3 +430,34 @@ pub fn parked_states() -> Result<Vec<DdlOp>, IdentError> {
         }),
     ])
 }
+
+// ── parked jobs by kind | #994 ──
+
+/// `zn_job__parked_kind__ix (tenant_id, kind) WHERE state = 'parked'` (`jobs-0014-parked-kind`), which
+/// the parked branch of the busy check ([`super::BUSY_KINDS`]) and of a tick's firings
+/// ([`super::FIRINGS`]) probe with `LIMIT 1`: `zn_job__parked__ix` holds the tenant only, so a kind
+/// with no parked job would read every parked row of the tenant. Built concurrently; parking a job
+/// writes one index entry more.
+///
+/// # Errors
+/// Never in practice: every name is a constant the tests prove valid.
+pub fn parked_kind_index() -> Result<Vec<DdlOp>, IdentError> {
+    let t = JOB_TABLE;
+    let parked = SqlText::new(STATES[4])
+        .map(Literal::Text)
+        // Only a NUL makes a text unrenderable.
+        .ok_or(IdentError::InvalidChar('\0'))?;
+    Ok(vec![DdlOp::CreatePartialIndex(PartialIndex {
+        index: Index {
+            name: object(t, "parked_kind", "ix")?,
+            table: id(t)?,
+            columns: vec![id(TENANT_COLUMN)?, id("kind")?],
+            unique: false,
+            desc_nulls_last: Vec::new(),
+        },
+        filter: IndexFilter::Equals {
+            column: id("state")?,
+            value: parked,
+        },
+    })])
+}
