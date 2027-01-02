@@ -99,6 +99,11 @@ async fn migrated() -> Result<(TestDb, Admin)> {
         ops: zn_sql::queue::parked_states()?,
     })
     .await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0014-parked-kind",
+        ops: zn_sql::queue::parked_kind_index()?,
+    })
+    .await?;
     for entry in across::parked_migrations(&app, &across)? {
         m.apply(&entry).await?;
     }

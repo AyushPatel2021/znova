@@ -118,6 +118,31 @@ fn a_create_runs_every_check_and_an_update_those_it_reaches_in_order() {
     );
 }
 
+/// A series date the write filled adds the checks that read it to those the update runs, in
+/// constraint order and each once; a row it filled nothing on keeps them as they are.
+#[test]
+fn a_filled_date_adds_the_checks_that_read_it() {
+    let reg = registry(&[
+        ("by_owner", json!(["owner", "=", { "$ctx": "user" }]), None),
+        (
+            "by_company",
+            json!(["company", "in", { "$ctx": "companies" }]),
+            None,
+        ),
+    ]);
+    let model = item(&reg);
+    // The names alone decide, so `owner` stands for the date.
+    let runs = |update: &str, filled: &[&str]| {
+        let mut runs = on_update(model, &changes(model, &[update]));
+        on_filled(model, &mut runs, filled);
+        runs
+    };
+    assert_eq!(runs("company", &["owner"]), vec![0, 1]);
+    assert_eq!(runs("owner", &["owner"]), vec![0]);
+    assert_eq!(runs("company", &[]), vec![1]);
+    assert_eq!(runs("name", &["name"]), Vec::<usize>::new());
+}
+
 /// The vectors' user's update scope of the item, as a role run.
 fn scope(reg: &Registry) -> Scope {
     let ctx = Ctx::role_run(1, Date::new(2026, 1, 1).unwrap_or_else(|| panic!("a date")));

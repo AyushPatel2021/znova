@@ -1,10 +1,11 @@
 //! Caller checks on the write path (docs/decisions.md 2.2 "Caller checks"): which checks a write
-//! runs on each row ([`on_create`], [`on_update`]), one read of the first failing row per check
-//! inside the write's transaction ([`Failing`]), and the answer `422 ZN-H950`.
+//! runs on each row ([`on_create`], [`on_update`], [`on_filled`]), one read of the first failing
+//! row per check inside the write's transaction ([`Failing`]), and the answer `422 ZN-H950`.
 //!
 //! - *When.* Every created row runs every caller check of its model; an updated row runs those
-//!   whose filter reads a field the op names (even with the value it holds) or one the write path
-//!   sets on every update (`version`, `updated_at`, `updated_by`), through
+//!   whose filter reads a field the op names (even with the value it holds), a series date the
+//!   write filled on that row (docs/decisions.md 7.17 part 2; one it already had is not judged) or
+//!   one the write path sets on every update (`version`, `updated_at`, `updated_by`), through
 //!   [`Constraint::caller_runs`]. A model without caller checks allocates nothing.
 //! - *Meaning.* Each filter is compiled by the rules' [`Compiler::filter`] under the caller's
 //!   context (a run as a role compiles with [`zn_engine::compile::Ctx::role_run`]: no user, every
@@ -106,7 +107,8 @@ pub(crate) fn on_create(model: &Model) -> Vec<usize> {
 }
 
 /// The caller checks an update of a row of `model` setting `changes` runs: those whose filter
-/// reads a field the update names, or one the write path sets on every update.
+/// reads a field the update names, or one the write path sets on every update. Those that read a
+/// series date the write fills join once it is written ([`on_filled`]).
 pub(crate) fn on_update(model: &Model, changes: &Changes<'_>) -> Vec<usize> {
     if !has_callers(model) {
         return Vec::new();
@@ -118,6 +120,18 @@ pub(crate) fn on_update(model: &Model, changes: &Changes<'_>) -> Vec<usize> {
         .map(|f| f.name.as_str())
         .collect();
     fires(model, false, &sets)
+}
+
+/// Adds to `runs`, the caller checks an update of a row of `model` runs, those whose filter reads one
+/// of the series dates `filled` the write gave that row ([`super::apply::Writer::update`]): in
+/// constraint order, each once.
+pub(crate) fn on_filled(model: &Model, runs: &mut Vec<usize>, filled: &[&str]) {
+    if filled.is_empty() || !has_callers(model) {
+        return;
+    }
+    runs.extend(fires(model, false, filled));
+    runs.sort_unstable();
+    runs.dedup();
 }
 
 fn fires(model: &Model, create: bool, sets: &[&str]) -> Vec<usize> {

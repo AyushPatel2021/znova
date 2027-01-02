@@ -158,3 +158,73 @@ fn the_firings_check_the_busy_kinds_before_the_insert_in_one_statement() {
         assert!(FIRINGS.contains(part), "{part}");
     }
 }
+
+// ── a held tenant's states and the wake as wave items | #994 ──
+
+#[test]
+fn a_held_tenants_states_say_whether_the_hold_is_still_there() {
+    let item = schedules_held_item(TenantId(3));
+    assert!(item.rows);
+    assert_eq!(item.statement.params, vec![Some(Value::Int(3))]);
+    assert!(
+        item.statement
+            .sql
+            .contains(&format!("\"{}\"", crate::across::HOLD_TABLE)),
+        "it reads the hold table"
+    );
+    let row = |held: Option<Value>| {
+        vec![
+            Some(Value::Text("a".into())),
+            Some(Value::Text("* * * * *".into())),
+            Some(Value::Int(7)),
+            Some(Value::Bool(false)),
+            held,
+        ]
+    };
+    for held in [true, false] {
+        let answer = Answer::Rows(vec![row(Some(Value::Bool(held)))]);
+        let read = schedules_held_of(Some(&answer)).map_err(|e| e.to_string());
+        assert_eq!(read, Ok((vec![st("a", 7)], held)));
+    }
+    // No state: nothing is due, so nothing is decided on it.
+    let none = schedules_held_of(Some(&Answer::Rows(vec![]))).map_err(|e| e.to_string());
+    assert_eq!(none, Ok((vec![], true)));
+    for bad in [None, Some(Answer::Count(1))] {
+        assert!(schedules_held_of(bad.as_ref()).is_err_and(|e| e.code() == "ZN-S322"));
+    }
+    let bare = Answer::Rows(vec![row(None)]);
+    assert!(schedules_held_of(Some(&bare)).is_err_and(|e| e.code() == "ZN-S322"));
+}
+
+#[test]
+fn the_wake_item_is_the_wake_statement_answering_a_count() {
+    let wake = wake_missed_item(TenantId(3));
+    assert_eq!(wake.statement.sql, WAKE_MISSED);
+    assert_eq!(wake.statement.params, vec![Some(Value::Int(3))]);
+    assert!(!wake.rows);
+}
+
+#[test]
+fn the_wait_item_takes_the_ticks_own_lock_and_answers_a_count() {
+    let wait = tick_wait_item(TenantId(3));
+    assert_eq!(wait.statement.sql, TICK_WAIT);
+    assert_eq!(
+        wait.statement.params,
+        tick_item(TenantId(3)).statement.params,
+        "the parameters of the tick's key"
+    );
+    // Both lock the same expression of them, or the wait would not wait for the tick.
+    let key = |sql: &str| {
+        let (_, call) = sql.split_once("advisory_xact_lock(")?;
+        Some(call.split_once("))")?.0.to_owned())
+    };
+    let ticks = key(TICK);
+    assert!(
+        ticks
+            .as_deref()
+            .is_some_and(|k| k.contains("$1") && k.contains("$2")),
+        "{ticks:?}"
+    );
+    assert_eq!(key(TICK_WAIT), ticks, "the key of the tick");
+    assert!(!wait.rows);
+}

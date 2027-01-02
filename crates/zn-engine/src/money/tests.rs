@@ -195,7 +195,8 @@ fn decimals_outside_0_to_18_are_found_on_the_currency_model_only() {
 }
 
 /// The formula fixture with `total` cutting the sum of its lines' charges to the currency, its
-/// depends as the build derives them (the cut reads `currency.decimals` last); `zn check` clean.
+/// depends as the build derives them (the sum compares the lines' currency with the record's, and
+/// the cut reads `currency.decimals` last); `zn check` clean.
 fn cut_total() -> Registry {
     let mut json: serde_json::Value =
         serde_json::from_str(include_str!("../../tests/fixtures/formulas.json")).unwrap();
@@ -208,7 +209,12 @@ fn cut_total() -> Registry {
     let sum = serde_json::json!({"op": "sum", "path": "lines", "of": {"field": "charge"}});
     total["compute"]["formula"] =
         serde_json::json!({"op": "round", "args": [sum], "scale": "currency"});
-    total["compute"]["depends"] = serde_json::json!(["lines.charge", "currency.decimals"]);
+    total["compute"]["depends"] = serde_json::json!([
+        "lines.charge",
+        "lines.currency",
+        "currency",
+        "currency.decimals"
+    ]);
     let manifest: Manifest = serde_json::from_value(json).unwrap();
     let (reg, findings) = crate::check::run(&[manifest], &Catalog::default());
     let errors: Vec<_> = findings
@@ -309,4 +315,39 @@ fn a_settle_before_the_last_op_defers_plain_and_computed_refits_alike() {
 /// then the deferred ones.
 fn update_fits(reg: &Registry, model: &Model, written: &[Ident]) -> (Vec<Fit>, Vec<Fit>) {
     fits_deferring(reg, model, written, Write::Update, |_| false).unwrap()
+}
+
+#[test]
+fn a_sum_of_money_compares_its_rows_currency_with_the_target_s() {
+    let reg = cut_total();
+    let record = reg.model("calc:record").unwrap();
+    let formula = |of: &str| -> crate::manifest::Formula {
+        let sum = |path: &str, field: &str| serde_json::json!({"op": "sum", "path": path, "of": {"field": field}});
+        let both = [sum("tags", "points"), sum("lines", of), sum("lines", of)];
+        let add = |a: &serde_json::Value, b: &serde_json::Value| serde_json::json!({"op": "add", "args": [a, b]});
+        serde_json::from_value(add(&add(&both[0], &both[1]), &both[2])).unwrap()
+    };
+    let (total, taxed) = (
+        record.field("total").unwrap(),
+        record.field("taxed").unwrap(),
+    );
+    let charges = formula("charge");
+    // Each relation once, whatever sums read it; one without money is left out.
+    let rows = vec![("lines", "currency")];
+    let into_money = compared(&reg, record, total, &charges);
+    assert_eq!(
+        (into_money.own, &into_money.rows),
+        (Some("currency"), &rows)
+    );
+    let into_decimal = compared(&reg, record, taxed, &charges);
+    assert_eq!((into_decimal.own, into_decimal.rows), (None, rows));
+    let amounts = formula("amount");
+    let none: Vec<(&str, &str)> = Vec::new();
+    assert_eq!(compared(&reg, record, total, &amounts).rows, none);
+    // A field that holds neither money nor a decimal compares nothing.
+    let quantity = record.field("lines").unwrap();
+    assert_eq!(
+        compared(&reg, record, quantity, &charges),
+        Compared::default()
+    );
 }

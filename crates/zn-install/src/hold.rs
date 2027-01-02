@@ -2,7 +2,7 @@
 //! "Recompute pages"): a run records a tenant whose shipped records break a logic constraint
 //! (`ZN-M089`) or that the database refuses (`ZN-M090`), whose recompute page of one row still
 //! runs past the logic deadline or out of its memory limit (`ZN-M130`), or whose recomputed values
-//! the database refuses (`ZN-M160`), in `zn_tenant_hold` (see
+//! the database refuses or a total mixes currencies (`ZN-M160`), in `zn_tenant_hold` (see
 //! [`crate::schema`]) and carries on with the other tenants; the server refuses the held tenant's
 //! requests until a later run moves it to the target, which deletes the row.
 //!
@@ -20,7 +20,7 @@ use zn_sql::query::{
 };
 use zn_sql::{Db, End, Item, Tx, Wave};
 
-use crate::error::InstallError;
+use crate::error::{InstallError, RefusedBy};
 use crate::schema::{HoldNames, ReleaseNames};
 
 /// A held tenant: the code and text of the install error that holds it.
@@ -37,9 +37,9 @@ pub struct Hold {
 pub(crate) const NUMBERS: &str = "ZN-H819";
 
 /// Whether `e`, failing one tenant's data steps, holds only that tenant: its shipped data or its
-/// recomputed values meet the tenant's own records, or one of its rows alone takes a compute past
-/// the logic deadline (a page of more rows is halved first, never held). Every other error stops
-/// the run.
+/// recomputed values meet the tenant's own records (a new total over two currencies too), or one of
+/// its rows alone takes a compute past the logic deadline (a page of more rows is halved first,
+/// never held). Every other error stops the run.
 #[must_use]
 pub fn holds(e: &InstallError) -> bool {
     matches!(
@@ -123,7 +123,10 @@ fn unknown_row() -> InstallError {
     InstallError::Record("a zn_tenant_hold row this crate did not write".into())
 }
 
-/// Holds `tenant` for `error`, replacing an earlier hold.
+/// Holds `tenant` for `error`, replacing an earlier hold. For a total over two currencies the
+/// tenant's recompute progress goes in the same transaction: the passes that ended before it may
+/// have kept older totals over the same rows, and once those are corrected the next run must read
+/// them again ([`crate::record::clear_recomputes`]).
 ///
 /// # Errors
 /// `ZN-M080` for a database error.
@@ -176,6 +179,9 @@ pub(crate) async fn hold(
         .await
         .map_err(InstallError::db(&step))?;
     }
+    if matches!(error, InstallError::ComputeRefused(r) if matches!(r.error, RefusedBy::Mixed(_))) {
+        crate::record::clear_recomputes(&tx).await?;
+    }
     tx.commit().await.map_err(InstallError::db(&step))?;
     Ok(Hold {
         tenant,
@@ -186,7 +192,10 @@ pub(crate) async fn hold(
 
 /// Releases `tenant`'s hold, if it has one; returns whether it had. In the same transaction its job
 /// schedules that missed a firing while it was held become due now, so the worker runs each once
-/// (docs/decisions.md 2.3).
+/// (docs/decisions.md 2.3). It first waits for the tenant's running tick ([`zn_sql::queue::tick_wait`],
+/// one statement, only when there is a hold; #994): a tick that read the hold commits its marks
+/// before the wake reads them, and no tick starts until the hold is gone. One transaction, safe to
+/// repeat: the walk runs it under [`crate::retrying::retrying`], as the role records.
 ///
 /// # Errors
 /// `ZN-M080` for a database error.
@@ -198,6 +207,9 @@ pub(crate) async fn release(db: &Db, tenant: TenantId) -> Result<bool, InstallEr
         tx.rollback().await.map_err(InstallError::db(&step))?;
         return Ok(false);
     };
+    zn_sql::queue::tick_wait(&tx)
+        .await
+        .map_err(InstallError::db(&step))?;
     tx.delete(&Delete {
         tenant,
         from: from(&n),
@@ -825,7 +837,7 @@ mod tests {
         let computed = InstallError::ComputeRefused(Box::new(crate::error::Refused {
             model: "atlas:currency".into(),
             rows: None,
-            error: zn_sql::DbError::Connect("x".into()),
+            error: crate::error::RefusedBy::Db(zn_sql::DbError::Connect("x".into())),
         }));
         assert!(holds(&broken));
         assert!(holds(&refused));
