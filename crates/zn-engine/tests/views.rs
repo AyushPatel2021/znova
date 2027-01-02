@@ -147,14 +147,14 @@ fn the_framework_kinds_are_the_decided_ones() {
             "board v2 Records built takes=group_by,page,columns,lanes,lane_page needs= axis=false shown=FirstTwo",
             "calendar v2 Records built takes=group_by,start,end needs=start axis=false shown=FirstAsColours",
             "timeline v2 Records built takes=group_by,page,rows,start,end needs=start axis=false shown=First",
-            "chart v2 Records built takes=group_by needs= defaults= axis=false shown=All",
-            "pivot v1 Records built takes=group_by needs= defaults= axis=true shown=All",
-            "map v1 Records reserved: VK9 (decisions 4.2 part 7) takes= needs= defaults= axis=false shown=None",
-            "form v1 Record built takes= needs= defaults= axis=false shown=None",
-            "search v1 Search built takes= needs= defaults= axis=false shown=None",
-            "insights v1 Part reserved: 4.1 build step 2 takes= needs= defaults= axis=false shown=None",
-            "preview v1 Part reserved: 4.1 build step 3 takes= needs= defaults= axis=false shown=None",
-            "assistant v1 Part reserved: 4.1 build step 3 takes= needs= defaults= axis=false shown=None",
+            "chart v2 Records built takes=group_by needs= axis=false shown=All",
+            "pivot v1 Records built takes=group_by needs= axis=true shown=All",
+            "map v1 Records reserved: VK9 (decisions 4.2 part 7) takes= needs= axis=false shown=None",
+            "form v1 Record built takes= needs= axis=false shown=None",
+            "search v1 Search built takes= needs= axis=false shown=None",
+            "insights v1 Part reserved: 4.1 build step 2 takes= needs= axis=false shown=None",
+            "preview v1 Part reserved: 4.1 build step 3 takes= needs= axis=false shown=None",
+            "assistant v1 Part reserved: 4.1 build step 3 takes= needs= axis=false shown=None",
         ]
     );
     assert_eq!(types.rank("list"), Some(0));
