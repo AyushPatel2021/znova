@@ -4828,9 +4828,26 @@ only wake a worker sooner.
   DISTINCT`); arrays are cast to the values' type, so `1.0` = `1.00`. `409 ZN-H416` gains `conflicts`:
   `{pointer, rule, fields, with}` per row, `with` `"existing"` or the pointer of the first earlier row
   holding the values; the pointer names the row's first rule field the request gave (not a child's
-  inverse the server fills). Never the other record's id or any value (rule 9). No row to blame (it went
+  inverse the server fills; "A rule the settle breaks" below). Never the other record's id or any value (rule 9). No row to blame (it went
   away meanwhile): an empty list and the fix "try again". The happy path sends nothing more; the failure
   path one statement.
+- **A rule the settle breaks** (#1089; lead, 2027-01-02). A unique rule may hold a stored compute, and a later
+  statement of the write sets that: on an update, for the record's own compute; on any write, for one of another
+  model (an order's total over its lines). That error had no rule looked up and answered `500`.
+  - *One lookup.* `changes::broken_rule` finds the rule by its index among every installed model, for the write's own
+    statement (`Writer::write_error`) and for the settle (`Writer::settle_error`), so the answer is the same: `409
+    ZN-H416` with the rule's message. The model is the index's, which is often not the written one. The lookup runs
+    only on the failure and is linear in the unique rules.
+  - *What the answer names* (`changes::Given`). `pointer` and the `fields` of `conflicts` name only fields the request
+    gave: a create's or an update's own values, at `/values`, and for an action its own parameter, at `/args`, when
+    one has the name, the kind and the target of the rule's field. What an action's logic wrote is not the
+    request's, so a write set that no parameter matches answers without a pointer (before: a field of the record, as
+    if the request had sent it). A row of the request that gave none of the rule's fields is pointed at itself
+    (`/values/lines/1`). A delete names nothing.
+  - *No probe.* A clash of the settle does not start the conflict probe: the created rows do not hold the settled
+    values, so it would find nothing and say "try again". It answers without `conflicts`.
+  - A schedule's page keeps the database's answer for such a clash, which its job tries again, as before; an install's
+    recompute holds the tenant (`ZN-M160`), as before.
 - **The page first** (2026-12-17, P1 of the measured review of 2026-12-16). A screen's read cuts its page of
   root rows before it joins anything: `FROM (SELECT "t0".* FROM <root> AS "t0" WHERE <tenant, filter> ORDER BY
   ... LIMIT ... OFFSET ...) AS "t0"`, then the `ref` joins, the nested arrays and the select list over that
