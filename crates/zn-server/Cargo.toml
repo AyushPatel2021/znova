@@ -19,6 +19,8 @@ zn-auth = { path = "../zn-auth" }
 zn-engine = { path = "../zn-engine" }
 zn-sql = { path = "../zn-sql" }
 zn-install = { path = "../zn-install" }
+# The keys a bridge that waits keeps in the database (docs/decisions.md 5 "A held bridge").
+zn-schema = { path = "../zn-schema" }
 zn-logic = { path = "../zn-logic" }
 zn-runtime = { path = "../zn-runtime" }
 zn-jobs = { path = "../zn-jobs" }
@@ -42,7 +44,6 @@ test-clock = []
 
 [dev-dependencies]
 zn-server = { path = ".", features = ["test-clock"] }
-zn-schema = { path = "../zn-schema" }
 zn-testkit = { path = "../zn-testkit" }
 # The worker tests run one visit at a time (`Worker::pass`, test builds only).
 zn-jobs = { path = "../zn-jobs", features = ["test-pass"] }

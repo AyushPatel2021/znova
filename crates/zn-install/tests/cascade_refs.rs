@@ -451,8 +451,8 @@ async fn a_contract_asked_for_is_refused_while_a_tenant_has_a_fencing_job() -> R
     assert!(
         state
             .target
-            .iter()
-            .any(|m| m.module.name == "desk" && m.module.version == "1.0.0"),
+            .module("desk")
+            .is_some_and(|m| m.module.version == "1.0.0"),
         "{state:?}"
     );
     Ok(())

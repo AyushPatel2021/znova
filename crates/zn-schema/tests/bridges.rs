@@ -405,7 +405,7 @@ fn a_held_bridge_taken_off_the_module_path_is_retired() {
         ["ALTER TABLE \"contacts_tag\" ALTER COLUMN \"grade\" DROP NOT NULL"]
     );
     assert_eq!(db.loose(), [] as [String; 0]);
-    assert!(db.held.is_empty());
+    assert_eq!(db.held, [] as [zn_schema::Held; 0]);
     assert!(format!("{:?}", gone.catalog).contains("RetireModel"));
 }
 

@@ -353,11 +353,12 @@ async fn the_installed_target_keeps_a_path_index_this_planner_does_not_know() ->
     assert!(recorded.as_ref().is_some_and(|p| p.len() == 1));
     // The order that asks for the index goes from the recorded manifests, so only the state lists it.
     let mut state = first.state;
-    for module in state.target.iter_mut().chain(&mut state.installed) {
+    for module in &mut state.installed {
         for model in &mut module.models {
             model.order.clear();
         }
     }
+    state.target = state.installed.clone().into();
     let json = state.to_json()?.to_string().replace('\'', "''");
     owner(
         &t,

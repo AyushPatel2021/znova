@@ -419,16 +419,9 @@ pub(crate) async fn schema(
         waiting: r.waiting(target, false),
     };
     out.as_is = stand::answer(&r, target, gate.asked())?;
-    if out.as_is == Some(AsIs::OneBehind) {
-        out.waiting = r.waiting(target, true);
-    }
-    if out.as_is.is_some() {
-        if !gate.newer.is_empty() {
-            // The relaxed mark is the newer zn's too: this run writes nothing.
-            return Ok(out);
-        }
-        list_loose(m, newest, &r.kept.loose).await?;
-        return marked(m, out, newest, &view).await;
+    if let Some(as_is) = out.as_is {
+        out.waiting = r.waiting(target, as_is == AsIs::OneBehind);
+        return served(m, out, (newest, &r, &view), gate).await;
     }
     list_loose(m, newest, &r.kept.loose).await?;
     let (plan, sha, repeats) =
@@ -511,18 +504,9 @@ pub(crate) async fn schema(
         out.waiting = e.kept.modules(&e.state, target).held().to_vec();
         (e.id, e.state.clone(), e.kept.loose.as_slice())
     } else {
-        // Recorded first, so a run that stops part way can only be resumed toward this target.
-        // Marked in the same statement, so a run that stops right after resumes it as this
-        // framework's own release.
         let installed = modules.installed_after();
         let next = state.next(target, installed, retired, &plan.catalog);
-        let recorded = NewRelease {
-            state: next.to_json()?,
-            steps: steps::to_json(&plan, &sha)?,
-            held: bridges::document(modules.held())?,
-            loose: bridges::document(&plan.loose)?,
-        };
-        let id = record(m, (&sha, &gate.sync_key), recorded, view.own_ms).await?;
+        let id = record(m, (&plan, &sha), (&next, modules.held()), gate, &view).await?;
         (id, next, plan.loose.as_slice())
     };
     out.ran += expand(m, &plan, (id, &view), gate, edges, &mut out.cascade).await?;
@@ -923,6 +907,21 @@ async fn marked(
         .await
         .map_err(InstallError::db("marking the relaxed view"))?;
     Ok(out)
+}
+
+/// `out` for a target that serves as it is. On a newer `zn`'s database nothing is written: the list
+/// of loose columns and the mark are the newer one's too.
+async fn served(
+    m: &Migrator,
+    out: Schema,
+    (newest, r, view): (i64, &Releases, &View),
+    gate: &Gate,
+) -> Result<Schema, InstallError> {
+    if !gate.newer.is_empty() {
+        return Ok(out);
+    }
+    list_loose(m, newest, &r.kept.loose).await?;
+    marked(m, out, newest, view).await
 }
 
 /// The run's finish: release `id` moved to `phase`, and the newest release (`newest`) marked with
@@ -1580,19 +1579,30 @@ async fn refuse_behind(
     })
 }
 
-/// Records the release of plan `sha` as expanding, with the documents of `new` and the key of the run's target
-/// (`key`: a tenant whose finished target holds it is not behind this release) and the framework's
-/// mark of G `wait_ms`, in one statement; its id.
+/// Records the release of `plan` (its SHA-256 `sha`) as expanding, before its steps, so a run that
+/// stops part way can only be resumed toward this target: the state `next` it goes to, the bridges
+/// that wait in it (`held`), the loose columns, and the key of the run's target
+/// ([`Gate::sync_key`]: a tenant whose finished target holds it is not behind this release). Marked
+/// with this run's G in the same statement, so a run that stops right after resumes it as this
+/// framework's own release. Its id.
 ///
 /// # Errors
 /// `ZN-M080`.
 async fn record(
     m: &Migrator,
-    (sha, key): (&str, &str),
-    new: NewRelease,
-    wait_ms: i64,
+    (plan, sha): (&Plan, &str),
+    (next, held): (&State, &[Held]),
+    gate: &Gate,
+    view: &View,
 ) -> Result<i64, InstallError> {
-    m.insert_release_marked((ReleasePhase::Expanding, sha, key), new, wait_ms)
+    let new = NewRelease {
+        state: next.to_json()?,
+        steps: steps::to_json(plan, sha)?,
+        held: bridges::document(held)?,
+        loose: bridges::document(&plan.loose)?,
+    };
+    let key = (ReleasePhase::Expanding, sha, gate.sync_key.as_str());
+    m.insert_release_marked(key, new, view.own_ms)
         .await
         .map_err(InstallError::db("recording the schema release"))
 }

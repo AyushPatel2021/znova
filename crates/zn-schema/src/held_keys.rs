@@ -193,7 +193,8 @@ mod tests {
             .iter()
             .map(|k| {
                 let link = if k.link { " (link)" } else { "" };
-                let (table, column, target) = (&k.table, &k.column, &k.target);
+                let [table, column, target] =
+                    [&k.table, &k.column, &k.target].map(|name| name.as_str());
                 format!("{table}.{column} -> {target} {:?}{link}", k.on_delete)
             })
             .collect();
