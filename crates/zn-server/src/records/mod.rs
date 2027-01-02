@@ -73,6 +73,9 @@ mod grouped;
 // Appended: the screen an action's answer opens (docs/decisions.md 2.2, #919).
 mod open;
 
+// Appended: locked records refuse updates and deletes (docs/decisions.md 2.2 "Locked records").
+mod locked;
+
 use axum::Router;
 use axum::routing::{any, get, post};
 use zn_engine::compile::{Access, Compiler, ROOT_ALIAS, Scope};

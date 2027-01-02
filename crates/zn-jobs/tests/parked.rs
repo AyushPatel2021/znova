@@ -11,12 +11,13 @@
 //! 3. a visit that parked is no barren visit: the loop visits again until the tenant leaves the
 //!    listing;
 //! 4. the unparker: an edge round unparks a page per round trip with no listing and bounded per
-//!    round, a tenant leaves the pending set on the page that made nothing ready, the full pass runs
+//!    round, a tenant leaves the pending set on a page that is not full, the full pass runs
 //!    on the first round and then every pass, a new unparker (a restart) finishes through its first
 //!    pass, a tenant parked again after its unpark is caught by the next pass, the gauge counts every
 //!    listed tenant, and a round with nothing to do sends nothing; a failed pass still drains the
 //!    pending set and is tried again only after its backoff, and a failed unpark page keeps its
-//!    tenant pending for the next round.
+//!    tenant pending for the next round, each counted as a failure; a job a short page left behind is
+//!    made ready by the next full pass.
 
 mod common;
 
@@ -409,9 +410,9 @@ async fn edge_rounds_unpark_a_page_a_round_trip_bounded_per_round() -> common::R
         round_trips: 2,
     }
     .check("an edge round of two pages", sent)?;
-    // Five left: a page of five, then the page that makes nothing ready ends it.
+    // Five left: a page of five is not full, so it ends the tenant.
     let second = unparker.round(&[], none, start).await?;
-    assert_eq!((second.pages, second.jobs, second.pending), (2, 5, 0));
+    assert_eq!((second.pages, second.jobs, second.pending), (1, 5, 0));
     // Nothing pending and no pass due: nothing sent.
     let (idle, sent) = measure(unparker.round(&[], none, start)).await;
     assert_eq!(idle?, zn_jobs::Unparked::default());
@@ -534,6 +535,8 @@ async fn a_failed_pass_or_page_keeps_the_rest_pending_and_the_pass_backs_off() -
     let failed = unparker.round(&[T2], none, start).await;
     assert_eq!(failed.map_err(|e| e.code()), Err("ZN-J701"));
     assert_eq!(unparker.pending(), 0, "T2 drained despite the failed pass");
+    let failures = || sample(&worker, "zn_jobs_failures_total{failure=\"unpark\"}");
+    assert!((failures() - 1.0).abs() < 0.5, "the failed pass counted");
     holds(&owner, &format!("{} = 25", count(T2, "ready")), "T2 ready").await?;
     holds(
         &owner,
@@ -562,6 +565,7 @@ async fn a_failed_pass_or_page_keeps_the_rest_pending_and_the_pass_backs_off() -
     let failed = unparker.round(&[T1], none, later).await;
     assert_eq!(failed.map_err(|e| e.code()), Err("ZN-J701"));
     assert_eq!(unparker.pending(), 1, "T1 kept pending");
+    assert!((failures() - 2.0).abs() < 0.5, "the failed page counted");
     holds(
         &owner,
         &format!("{} = 15", count(T1, "parked")),
@@ -680,4 +684,84 @@ async fn waits_for_an_advisory_lock(owner: &Admin) -> common::Result {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     Err("nothing waited for the tick lock".into())
+}
+
+// ── 7. a short page ends the tenant, each failure is counted | #825 ──
+
+/// Writes `tenant`'s job `id` in `tx`, which holds the row until it ends.
+async fn hold_job(tx: &zn_sql::Tx, tenant: TenantId, id: i64) -> common::Result {
+    let written = tx
+        .update(&zn_sql::query::Update {
+            tenant,
+            from: zn_sql::query::TableRef {
+                table: Ident::new("zn_job")?,
+                alias: Ident::new("j")?,
+            },
+            columns: vec![Ident::new("last_error")?],
+            computed: Vec::new(),
+            rows: vec![(
+                id,
+                vec![Some(zn_sql::query::Value::Text("held".to_owned()))],
+            )],
+            filter: zn_sql::query::Cond::True,
+            old: Vec::new(),
+            money: Vec::new(),
+        })
+        .await?;
+    assert_eq!(written, 1, "job {id} is there to hold");
+    Ok(())
+}
+
+/// A page skips a job another transaction holds, so it is short while a parked job remains. The
+/// tenant leaves the pending set all the same, no later edge round looks for it, and the next full
+/// pass makes the job ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_a_short_page_left_behind_is_made_ready_by_the_next_full_pass() -> common::Result {
+    let t = database().await?;
+    listings(&t).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let worker = worker(&t, 10)?;
+    let pass = Duration::from_secs(60);
+    let mut unparker = Unparker::new(worker.clone(), config(100, pass))?;
+    let none = |_| false;
+    let start = Instant::now();
+    // The start's pass finds nothing parked.
+    assert_eq!(unparker.round(&[], none, start).await?.listed, Some(0));
+    parked(&owner, T1, 3).await?;
+    let holder = t.db().begin(T1).await?;
+    hold_job(&holder, T1, 1).await?;
+    let edge = unparker.round(&[T1], none, start).await?;
+    assert_eq!((edge.pages, edge.jobs, edge.pending), (1, 2, 0));
+    holder.rollback().await?;
+    holds(&owner, &format!("{} = 1", count(T1, "parked")), "one left").await?;
+    let early = unparker.round(&[], none, start + pass / 2).await?;
+    assert_eq!(early, zn_jobs::Unparked::default(), "no pass is due yet");
+    let next = unparker.round(&[], none, start + pass).await?;
+    assert_eq!((next.listed, next.jobs, next.pending), (Some(1), 1, 0));
+    holds(&owner, &format!("{} = 3", count(T1, "ready")), "all ready").await?;
+    Ok(())
+}
+
+/// When the pass and a page both fail in one round, the round answers the pass's error only, and
+/// both are counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_whose_pass_and_page_both_fail_counts_both() -> common::Result {
+    let t = database().await?;
+    listings(&t).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let worker = worker(&t, 10)?;
+    parked(&owner, T1, 3).await?;
+    owner
+        .script(
+            "REVOKE EXECUTE ON FUNCTION zn_parked_tenants(int8, int4) FROM zn_app; \
+             REVOKE UPDATE ON zn_job FROM zn_app",
+        )
+        .await?;
+    let mut unparker = Unparker::new(worker.clone(), config(100, Duration::from_secs(600)))?;
+    let failed = unparker.round(&[T1], |_| false, Instant::now()).await;
+    assert_eq!(failed.map_err(|e| e.code()), Err("ZN-J701"));
+    assert_eq!(unparker.pending(), 1, "T1 kept pending");
+    let failures = sample(&worker, "zn_jobs_failures_total{failure=\"unpark\"}");
+    assert!((failures - 2.0).abs() < 0.5, "{failures} failures counted");
+    Ok(())
 }

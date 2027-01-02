@@ -22,7 +22,7 @@ use zn_engine::compile::ROOT_ALIAS;
 use zn_engine::manifest::{Constraint, FieldKind};
 use zn_engine::money::Write;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
-use zn_engine::registry::{Field, Model, ModelRef, Storage};
+use zn_engine::registry::{DateFill, Field, Model, ModelRef, Storage};
 use zn_logic::mixed::{Had, Kept, KeptTotals};
 use zn_logic::{Broken, Change, Create, Effects, Halving, LogicFault, NewRow, prepare, values};
 use zn_sql::query::{
@@ -227,6 +227,9 @@ struct Load<'a> {
     /// Whether references the records' own logic sets are checked against delete jobs
     /// ([`run`]'s `frozen_refs`).
     frozen_refs: bool,
+    /// The tenant's today, once a create of the load read it for a series date
+    /// ([`zn_logic::prepare`], docs/decisions.md 7.17 part 2).
+    today: Option<Value>,
 }
 
 impl<'a> Load<'a> {
@@ -280,6 +283,7 @@ impl<'a> Load<'a> {
             report: Loaded::default(),
             numbering: Numbering::default(),
             frozen_refs,
+            today: None,
         }
     }
 
@@ -528,7 +532,7 @@ impl<'a> Load<'a> {
         } else {
             Vec::new()
         };
-        prepare(&create, model, &mut rows)
+        prepare(&create, model, &mut rows, &mut self.today)
             .await
             .map_err(limited(self.module))?;
         if self.frozen_refs {
@@ -821,9 +825,11 @@ impl<'a> Load<'a> {
             .copied()
             .filter(|f| f.column().is_some())
             .collect();
-        // The numbers of the series this update would move, read in the same statement.
+        // The numbers of the series this update would move and what tells which series dates it
+        // fills, read in the same statement.
         let moved = series_moved(model, &columns)?;
-        let select = current_columns(&columns, &moved)?;
+        let reads = fill_reads(model, &columns);
+        let select = current_columns(&columns, &moved, &reads)?;
         let found = self
             .tx
             .select(&Select {
@@ -860,6 +866,10 @@ impl<'a> Load<'a> {
         let mut names: BTreeSet<String> = writes.iter().map(|(f, _)| f.name.clone()).collect();
         names.extend(links.iter().map(|(f, _, _)| f.name.clone()));
         names.extend(["version", "updated_at", "updated_by"].map(String::from));
+        let olds = current
+            .get(1 + columns.len() + moved.len()..)
+            .unwrap_or_default();
+        names.extend(filled(model, &writes, &reads, olds));
         let change = Change::Fields(names);
         self.effects
             .note(model.handle(), &[id], &change)
@@ -1244,12 +1254,18 @@ fn keep_series(
     dropped
 }
 
-/// What a shipped update reads of its record: `version`, the `columns` it may write, then the
-/// numbers of the `moved` series.
-fn current_columns(columns: &[&Field], moved: &[Numbered]) -> Result<Vec<Col>, InstallError> {
+/// What a shipped update reads of its record: `version`, the `columns` it may write, the numbers
+/// of the `moved` series, then the fields `reads` ([`fill_reads`]).
+fn current_columns(
+    columns: &[&Field],
+    moved: &[Numbered],
+    reads: &[&Field],
+) -> Result<Vec<Col>, InstallError> {
     let mut select = vec![col("version")?];
     let written = columns.iter().filter_map(|f| f.column());
-    for column in written.chain(moved.iter().map(|n| &n.column)) {
+    let numbers = moved.iter().map(|n| &n.column);
+    let reads = reads.iter().filter_map(|f| f.column());
+    for column in written.chain(numbers).chain(reads) {
         select.push(Col {
             alias: ident("r")?,
             column: column.clone(),
@@ -1404,4 +1420,38 @@ fn written_row(
         None,
     ]);
     Ok((cols, vals))
+}
+
+// ── the series dates a shipped update fills | docs/decisions.md 7.17 part 2, #1010 ──
+
+/// The fields an update that may write `columns` reads to tell which series dates it fills
+/// ([`DateFill::reads`]).
+fn fill_reads<'m>(model: &'m Model, columns: &[&Field]) -> Vec<&'m Field> {
+    let writes = |name: &str| columns.iter().any(|f| f.name == name);
+    let fills: Vec<DateFill<'_>> = model.date_fills_of(writes).collect();
+    DateFill::reads(&fills)
+}
+
+/// The names of the series dates an update writing `writes` fills with the tenant's today: those its
+/// values make due ([`Model::date_fills`]) on a record [`DateFill::fills`] takes, `olds` holding the
+/// record's value of each of `reads`, in order.
+fn filled(
+    model: &Model,
+    writes: &[(&Field, Option<Value>)],
+    reads: &[&Field],
+    olds: &[Option<Value>],
+) -> Vec<String> {
+    let key = |name: &str| match writes.iter().find(|(f, _)| f.name == name) {
+        Some((_, Some(Value::Text(key)))) => Some(key.as_str()),
+        _ => None,
+    };
+    let unset = |field: &Field| {
+        let mut read = reads.iter().zip(olds);
+        read.any(|(f, old)| f.name == field.name && old.is_none())
+    };
+    model
+        .date_fills(key)
+        .filter(|fill| fill.fills(unset))
+        .map(|fill| fill.date.name.clone())
+        .collect()
 }

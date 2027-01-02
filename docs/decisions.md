@@ -12,7 +12,7 @@ then read only that part. The index names headings, never line numbers, which mo
 - 1. What znova is: the product in short: AI-native both ways (authorable by agents, acting for users).
 - 2. Stack: the layer choices and the logic engine.
   - 2.1 Module logic engine: QuickJS runtime, tiers, call shape, deadlines, frozen realm, runtime cache, formulas, limits.
-  - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify; deletes too big for one request (the delete jobs' tables, the checks for records being deleted), caller checks (a write-time test against the caller's context), actions an extension adds, where an action's screen opens.
+  - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify; deletes too big for one request (the delete jobs' tables, the checks for records being deleted), caller checks (a write-time test against the caller's context), actions an extension adds, where an action's screen opens, locked records (`immutable_when`).
   - 2.3 Jobs and schedules: `zn-jobs`, leases, effect jobs, fairness, external calls in a business flow, writes in runs.
 - 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys, the answer of a delete that starts a job.
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
@@ -22,7 +22,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 4.3 Client paths: `/<app>/<screen>[/<id>|/new]`, the entry page for every extensionless `GET` outside the server's roots (the same bytes for every path, no record read), path segments declared by apps and screens in `apps.ts` (grammar, defaults, unique, former segments, kept across a model rename), the kind a screen path opens (the user's last, else the screen's first), the screen a reference opens under (the current app, else the model's home), the id segment (a positive safe integer), the build plan.
   - 4.4 The views pipeline: each view's template tree in the manifest (`template`, nodes with lines), module patches (`view_patches`: add, swap, remove, set, move, wrap) merged by zn-engine in module order with stand-ins, slots and each module's perspective, conflicts refused whatever the order, ids, the element and URL policy shared by the build and `zn check`, the components registry, the bounds, `ZN-E530`-`ZN-E539`, the build plan; the client compile left to the frontend phase.
   - 4.5 Where an opened screen appears: the six targets (`current`, `new`, `main`, `pane`, `fullscreen`, `inline`) in one table shared by zn-engine and the SDK, an ordered set declared by an action (the first the default, the rest allowed and the fallback order, `current` when left out), narrowing by a view's `action-button` and by the answer's `open`, never widening, the answer's `open` checked in process (`zn check` `ZN-E564`-`ZN-E566`, the SDK's mirror `ZN-M221`-`ZN-M223`, run time `ZN-L630`-`ZN-L633`), the client's order and fallbacks, the build plan.
-- 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
+- 5. Migrations and upgrades: planner, indexes for declared paths, install executor, an older binary on a newer database, the release before, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
   - 7.1 Framework tables, tenants and the caller: control tables, roles and connections, tenant resolution, sign-in, caches, holds, principal.
@@ -1806,8 +1806,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
   - *When it runs.* On every created row. On an update or a write-set op, only for rows whose op sets a field
     the condition names: the verdict depends on who writes, and judging untouched fields again would stop a
     colleague with fewer companies from editing a note. A field is set when the op names it, even with the value
-    it already holds, so no old value is read (lead, 2026-12-26). System columns count when the write path sets
-    them: `created_by` and `created_at` on a create, `version`, `updated_at` and `updated_by` on every update, so
+    it already holds, so no old value is read (lead, 2026-12-26). A series date counts on a record whose date the
+    write fills (7.17 part 2, #1010), never one that had it: that date is an untouched field, and the read of
+    the record's version tells which it is. System columns count when the write path sets them: `created_by` and
+    `created_at` on a create, `version`, `updated_at` and `updated_by` on every update, so
     a check naming `updated_by` runs on every update. A relation delta that sets a child's inverse field sets it on the
     child. Shipped data, demo data, generators and the install's recomputes have no caller, so caller checks
     never run there. Every channel with a caller (UI, API, import, AI proposals, actions, jobs) runs them
@@ -2002,6 +2004,53 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
   bytes) for now. Reason: the client must
   never guess where a screen goes, and a declared set lets the answer choose by result without the client
   trusting it beyond what the module wrote at build time.
+- **Locked records** (lead under autopilot, 2027-01-01, #1060; `crates/zn-server/src/records/locked.rs`). The records
+  a model's `immutable_when` matches refuse updates and deletes with `409 ZN-H449`.
+  - *Where.* "Not locked" is part of the filters the write path sends anyway: the read before a write, the
+    `UPDATE` or `DELETE` itself, and the locking read and the write of a run (2.3 "Writes in runs"). So a write
+    that succeeds sends the statements it sent before, and a record another request locks while this one
+    waits for its row is judged again on the new row by Postgres. A condition through a relation is judged on the
+    statement's snapshot. The condition is compiled once per write and model as its declaring module wrote
+    it, through `denying_filter` (4 "Filters"): a run as a role is refused wherever the condition asks for a user
+    or a company, and a condition that is unknown for a row (a null compared) does not lock it.
+  - *Which row decides.* The record as it stands before the write set's first write of it. So the change that
+    locks a record passes, changing it back is refused, and the later ops of the same set on that record pass. A
+    create is not judged: a record may be created locked, and the set that made it may still write it. A
+    condition through a relation is judged in op order: a set that changes an entry's lines and locks the entry
+    writes the lines first.
+  - *Not covered yet.* Records that a delete of another record reaches, and lines of a locked record, follow in the
+    next pull requests (#1060).
+  - *Stored computes* the condition reads are settled first when one is due, before an update as before a delete
+    (2.3 "Deletes judged on settled values"); nothing is sent when none is. A run of updates that
+    can change what the condition reads of another record of the run goes op by op.
+  - *Who is judged:*
+
+    | Writer | Judged |
+    |---|---|
+    | record routes, actions, schedules, a change of links only | yes |
+    | settles: stored computes and re-fitted amounts | no: they follow their inputs, and refusing would fail a write on records its caller may not read |
+    | a number drawn at the commit (7.17) | no: it belongs to the write that locked the record |
+    | installs, shipped data and recomputes (5) | no: the framework writes, for no caller |
+    | erasure and retention (7.11), when built | no: a module cannot refuse an erasure |
+    | imports and their undo (3.1), trash (7.13), when built | yes; an undo keeps and lists a locked record like any other it may not change |
+    | the write-back of an external call (2.3), when built | the one exception, in `Writer::unlocked` |
+
+  - *Answers.* `ZN-H449` names the record's id and nothing of the condition, a field or a value. Only a record
+    the caller may read, inside the write's own scope, gets it; any other answers like a missing one after the
+    same statements. It is asked before every other reason of a missed write, so a locked record never answers
+    with an action's `when` (`ZN-H427`), a series (`ZN-H812`) or a stale version (`ZN-H415`). Whoever may read and
+    write a record therefore learns that it is locked, whatever the condition reads. In a schedule it is a
+    conflict worth a retry, like `ZN-H406`: a record locked while the page ran is left out by the next read, and a
+    schedule whose own filter keeps locked records ends after its attempts.
+  - *Cost* (rule 17): a successful write unchanged; a refused or missing one of a model that declares a
+    condition one statement more, on that path only. No setting, cap or index: every statement reads rows by id.
+  - *Not chosen:* a trigger in the database (it would judge the framework's own writes too, and compile a condition
+    that reads `$ctx` away from its caller); a read of its own before each write (a round trip for every write, and a
+    record could change between the two).
+  - *Toolkit* (section 12): transactions and row locks (the write's own), caching (the compiled condition, for one
+    write). Not used: queues, replicas, rate limits, new indexes.
+  - Tests: `crates/zn-server/tests/immutable.rs`, the refused calls in `roundtrips.rs`, unit tests of
+    `records/locked.rs`.
 
 ### 2.3 Jobs and schedules (2026-11-22)
 
@@ -2265,12 +2314,19 @@ only wake a worker sooner.
   30 s doubling up to an hour) plus up to as much jitter, at most one `ZN_JOBS_UNPARK_PASS_S`, so a failing
   listing is never sent every round. Then at most `ZN_JOBS_UNPARK_PAGES` (100 by default, 1 to 10,000,
   `ZN-J747`) unpark pages, round robin over the pending tenants, each of `ZN_JOBS_BURY_PAGE`
-  rows back to `ready` (`queue::UNPARK`, `MATERIALIZED`, `FOR UPDATE SKIP LOCKED`, guarded by the state)
+  rows back to `ready` (`queue::UNPARK`, `FOR UPDATE SKIP LOCKED`, written by place: *Pages written by place* below)
   in a transaction of its own within `ZN_JOBS_VISIT_MS`, three statements in one round trip (the wait for
   the tenant's running tick, the page, the wake of its missed schedules: #994 below); a tenant leaves the set on a page that
-  moves nothing, a pending tenant suspended again is dropped, an error keeps the rest pending for the next
-  round. Rejected: burying such jobs after a grace. Work is lost when a suspension outlasts
-  `ZN_JOBS_KEEP_DEAD_H` (a billing suspension can), the purge frees the idempotency keys so the same work
+  moves fewer jobs than it may (2027-01-01, #825; before, on a page that moved nothing, so every tenant cost a second
+  transaction), a pending tenant suspended again is dropped, an error keeps the rest pending for the next
+  round. A short page does not prove that no parked job is left. A job another transaction changed while the page
+  read counts in the page's limit but is not written, so one such job makes a page short however many follow it. The
+  tenant then leaves the set and the rest of its parked jobs wait for the next full pass, at most
+  `ZN_JOBS_UNPARK_PASS_S` later. A job another transaction holds is skipped, the next one takes its place in the page,
+  and it waits for that pass too. Accepted: pages of one tenant run one after another behind the tick lock and no other
+  statement of the queue writes a parked job, so it is rare.
+  Rejected: burying such jobs after a grace. Work is lost when a suspension outlasts `ZN_JOBS_KEEP_DEAD_H` (a billing
+  suspension can), the purge frees the idempotency keys so the same work
   can be queued twice, every reactivation needs a `zn jobs requeue`, the listing cost stays until the
   grace ends, and the burial cannot tell a suspended tenant from a stale view (every tenant framework
   only), so one long control outage would bury every tenant's module jobs. *Statements* (rule 17): the
@@ -2281,12 +2337,13 @@ only wake a worker sooner.
   round with nothing pending and no pass due sends nothing; idle with nothing parked, one empty listing
   per worker per pass. *Measured* (rule 20, Postgres 18 of `dev/compose.yaml`, `EXPLAIN (ANALYZE,
   BUFFERS)`): a page of 10,000 tenants with one parked job each beside 100,000 parked jobs of one tenant
-  is one statement of 30,027 shared buffers (3 per tenant, one descent of `zn_job__parked__ix` each,
+  is one statement of 30,027 shared buffers (3 per tenant, one descent of the parked index each,
   never the big tenant's rows) in about 72 ms, so a pass over 10,000 suspended tenants a minute costs one
   such statement per worker. Migration `jobs-0010-parked` (an expand step, section 5 "Planner risk"): the state
   check widened `NOT VALID` (R0, drop and add in one statement), then validated (R1, a scan under `SHARE
   UPDATE EXCLUSIVE`, writers go on), then `zn_job__parked__ix (tenant_id) WHERE state = 'parked'` built
-  concurrently (R1); no data change, so `SYNC_VERSION` stays; it adds `held` too
+  concurrently (R1; `jobs-0015-drop-parked-ix` drops it again, *The older parked index leaves* below); no data
+  change, so `SYNC_VERSION` stays; it adds `held` too
   (#749's state, no reader yet); `jobs-0001` keeps its four released states. No plan of the queue's
   readers moves (zn-sql `tests/queue_plans.rs`). Reported: `zn_jobs_parked_total`,
   `zn_jobs_unparked_total`, `zn_jobs_parked_tenants` (every tenant the last full pass listed, also when
@@ -2298,11 +2355,12 @@ only wake a worker sooner.
   unchanged, upkeep runs, last attempts and unknown kinds left to their burials, no other admission
   parks and the lease sends the same statements, the key and the sweep, `run_at` of a parked running
   row, the visits until the tenant leaves the listing, edge rounds bounded per round with no listing,
-  the full pass at start and every pass and a missed change, a restart, a tenant suspended again, the
-  gauge, the budgets), zn-server `tests/parked.rs` (only a fresh suspended refusal parks, a held tenant
-  is not parked, a reactivation unparks and the jobs run in `run_at` order, the spawned rounds follow each
-  fresh read), zn-sql `tests/across.rs` (the function) and `tests/queue_plans.rs` (the plans, the
-  validation beside an open writer), the settings at their limits in `park.rs` and zn-server's config.
+  the full pass at start and every pass and a missed change, a restart, a tenant suspended again, a job a
+  short page left to the next pass, each failure counted, the gauge, the budgets), zn-server
+  `tests/parked.rs` (only a fresh suspended refusal parks, a held tenant is not parked, a reactivation
+  unparks and the jobs run in `run_at` order, the spawned rounds follow each fresh read), zn-sql
+  `tests/across.rs` (the function) and `tests/queue_plans.rs` (the plans, the validation beside an open
+  writer), the settings at their limits in `park.rs` and zn-server's config.
   *Prepared lease*
   (#661, designed 2026-12-25, built in its own pull request; rule 17 and rule 20): the lease is sent
   unnamed, so Postgres parses and plans it on every lease, 2.1 to 2.3 ms of planning against 1 to 4.6 ms
@@ -2438,7 +2496,8 @@ only wake a worker sooner.
   The purge (zn-sql `queue::PURGE`, one page of `ZN_JOBS_SWEEP_PAGE` per sweep job) reads `zn_job__finished__ix (tenant_id, state,
   finished_at) WHERE state IN ('done', 'dead')` (framework migration `jobs-0003-purge`, risk R0, an index
   built concurrently, no rewrite; `ddl::IndexFilter::OneOf` renders the filter). Without it every hourly
-  sweep walked the tenant's finished jobs still inside their retention: measured 173 to 240 ms on 1.26M
+  sweep walked the tenant's finished jobs still inside their retention (the page is deleted by place, *Pages written
+  by place* below): measured 173 to 240 ms on 1.26M
   rows with nothing due (seq scan), 0.3 ms with the index, 4.6 ms a page of 1,000. One index over both
   states rather than one per state: each branch of the purge names its state as a constant, so the
   condition implies the filter and one index serves both, and ready and running rows stay out of it.
@@ -2499,8 +2558,9 @@ only wake a worker sooner.
     AND id > $3 AND finished_at >= now() - $keep ORDER BY id LIMIT $page FOR UPDATE` (by id: `id = $3`, a primary
     key probe); Rust then sorts the rows into taken and left by `Handlers::fits`; (2) `Tx::finish` with the
     update of exactly the taken ids (`zn_sql::queue::requeue_item`: `UPDATE ... WHERE tenant_id = $1 AND id =
-    ANY($2) AND state = 'dead'`, guarded through `zn_guard` like `queue::complete_held`, so a count other than the
-    ids raises and the `COMMIT` behind it answers `ROLLBACK`: no record without its action), the audit append
+    ANY($2) AND state = 'dead'`, the ids an `int8[]` parameter since #1028, guarded through `zn_guard` like
+    `queue::complete_held`, so a count other than the ids raises and the `COMMIT` behind it answers `ROLLBACK`: no
+    record without its action), the audit append
     pushed last (7.7 "Round trips and ordering"), and the `COMMIT`. A page that requeues is 6 statements in 2
     round trips whatever its size; a page with nothing to take (a short last page empty, every row left, a
     refused id, `--dry-run`) sends no update and no record: 4 in 2, ended by `COMMIT` or `ROLLBACK`. One wave is
@@ -2518,13 +2578,17 @@ only wake a worker sooner.
     the budget test counts the pages on the tenant pool. As built, the counts are proved on `zn_jobs::requeue` itself
     (`crates/zn-jobs/tests/requeue.rs`), where a page runs without the command's setup statements, and the
     command's test (`crates/zn-cli/tests/jobs.rs`) proves its output, refusals and records.
-  - *The purge rechecks its row.* `queue::PURGE` deletes by `id IN (subquery)`, and Postgres rechecks only the
-    target's own conditions on a row another transaction changed while the delete waited, so a row the requeue
-    made ready right at the keep boundary could still be deleted. The build makes the outer `DELETE` repeat the
-    state and time conditions, so a row that left `dead` is never deleted (no statement more; the plan gate keeps
-    its numbers). The requeue's pick and the purge then take disjoint sets except at that boundary. With the
-    repeated conditions a purge page can delete fewer than its `LIMIT` while due rows remain (a row its subquery
-    chose was requeued meanwhile): that sweep then stops early and the next one finishes; a row left is inert.
+  - *The purge rechecks its row.* A row the requeue makes ready right at the keep boundary must not be deleted by a
+    purge that chose it while it was dead. Since #1028 `queue::PURGE` locks its page first (`FOR UPDATE`), and
+    Postgres checks the page's state and time conditions again on a row it waited for, so a row that left `dead` drops
+    out and the next due row takes its place (before, the outer `DELETE` repeated the conditions). A row changed but
+    still due is locked and not deleted, so a page can delete fewer than its `LIMIT` while due rows remain: that sweep
+    then stops early and the next one finishes; a row left is inert. The pick waits for its rows
+    in the order of `id` and the purge in the order its scan finds them. They stay apart because the pick takes the
+    rows finished at or after
+    `now() - keep` and the purge the ones before it, both with `ZN_JOBS_KEEP_DEAD_H`. Only a row that crosses the line
+    between the two `now()`, or a command run with another keep, can be in both, and two such rows can deadlock
+    (`40P01`): one side rolls back whole. That risk is the same as before.
   - *Limits* (rule 18). `ZN_JOBS_REQUEUE_PAGE` (500 by default, 1 to 1,000) rows a page. Measured (2026-12-25,
     the 8 GB laptop, the dev Postgres 18, a debug build, two rounds each): 100,000 dead jobs of one kind beside
     100,000 of fifty other kinds, the whole kind requeued at a page of 100 took 7.0 to 7.3 s (a page's median
@@ -2707,7 +2771,9 @@ only wake a worker sooner.
   (`zn_sql::queue::wake_missed`, one statement, only on release), so the due listing finds the tenant
   and the next tick fires each of them once, however many firings were missed, and clears the mark.
   A schedule whose cron changed counts from its new times; a firing missed under the old cron is not made
-  up: the install step and the tick that find the change both clear the mark (2026-12-31, #994).
+  up: the install step and the tick that find the change both clear the mark (2026-12-31, #994). In a rolling
+  deploy an older server can write its old cron back over a changed one; the newer server's next tick puts it right,
+  at the latest with the hourly sweep.
   A suspended tenant made active again (no command does that yet; the operator edits the control
   row) is woken the same way by its first unpark page (`queue::wake_missed_item`, in the page's own
   round trip; changed 2026-12-31, #994: it used to wait for its next regular firing, a month for a monthly
@@ -3008,9 +3074,45 @@ only wake a worker sooner.
     one of the two parked indexes with both there, the parking lease its per-kind ones, and none of them the
     whole table. Until then the planner expects one parked row and the two indexes cost
     nearly the same, so it may take the older one and filter on the kind: measured 5 ms beside 30,000 parked
-    jobs of the tenant, against 0.06 ms with the new one. The cost: parking a job writes one index entry more. The new
-    index leads with the tenant too, so it could serve the unpark and the parked listing as well; the older one
-    goes in a later release, once their plans on it are measured.
+    jobs of the tenant, against 0.06 ms with the new one. The cost: parking a job writes one index entry more.
+    *The older parked index leaves* (2027-01-01, #1028; framework migration `jobs-0015-drop-parked-ix`, a contract
+    step, risk R1, `DROP INDEX CONCURRENTLY IF EXISTS`, no data change, so `SYNC_VERSION` stays; `jobs-0011` to
+    `jobs-0013` are held for other designs): `zn_job__parked__ix (tenant_id)` goes. `zn_job__parked_kind__ix` leads
+    with the tenant too and serves every statement that reads parked jobs. Measured on it alone, with 30,000 and
+    300,000 parked jobs and old, missing and fresh statistics: the busy check and a tick's firings under 45 buffers,
+    the listing of 10,000 tenants 20,040 to 30,038 buffers, as with both. The unpark page now orders by the index's
+    own columns, `(tenant_id, kind)`. Ordered by the tenant alone it read the whole table once the older index was
+    gone and the tenant held a large part of it (100,000 parked of 477,000 jobs, fresh statistics). The price: on a
+    table never analyzed it can read and sort the tenant's parked jobs once per page, 0.2 to 0.9 s at 300,000. With
+    both and old statistics a kind's probe can take the older one: 4,241 buffers and 88 ms beside 300,000 parked jobs.
+    No statement names an index, so the release before runs without it. Gate: `queue_plans.rs`, the unpark, the
+    listing, the busy check and the firings on the index by kind in both plan modes once the older one is gone;
+    `crates/zn-jobs/tests/queue.rs`, the upgrade with parked jobs.
+    *Pages written by place* (2027-01-01, #1028): a paged write finds its rows by `ctid` from the page's own lock, or
+    by an id array sent as a parameter and planned per call. It never finds them through an array built by a
+    sub-select: Postgres does not hash that list, and with statistics that do not know the tenant it is tested against
+    every row of the tenant. `queue::UNPARK` and `queue::PURGE` have the first form, `queue::REQUEUE` the second. The
+    page is a materialized CTE that locks its rows and keeps each one's `ctid` beside two constant columns; the outer
+    statement joins on the place, compares both constants and names no state. The planner guesses how many rows the
+    page holds, and the two comparisons make it guess one, so it always reads the page first and fetches each row by
+    its place (without them fresh statistics give a hash join over the whole table). Before, the outer statement
+    repeated the state, and with statistics older than the parked jobs Postgres read the page once per parked job. A
+    page of 1,000:
+
+    | Parked jobs, old statistics | Before | By place |
+    |---|---|---|
+    | 30,000 | 7.0 to 7.3 s | 24 to 79 ms |
+    | 300,000 | 70 to 71 s | 21 to 77 ms, 0.2 to 0.9 s on a table never analyzed |
+
+    So from about 42,000 parked jobs a page passed the visit bound (`ZN_JOBS_VISIT_MS`), rolled back and was sent
+    again the same way, and a reactivated tenant's jobs stayed parked. The purge took 17 to 19 s beside 30,000 due
+    jobs and takes 3 to 23 ms (4 to 85 ms at 300,000; the times by place on a loaded machine). Rejected:
+    `id = ANY (ARRAY(SELECT ...))` over the page (35.9 s for a page of 10,000 beside 300,000 parked jobs, against 0.32
+    s by place). Buffers are the same in the good and the bad plan, so the gate reads the plan: `queue_plans.rs`,
+    5,000 jobs of each state as the application role, four times newer than the statistics (never analyzed, the tenant
+    known, fifty large tenants, 20,000 small ones) and once analyzed themselves; the page is read once, its rows by
+    place, and no node returns more rows than the tenant has in that state. Statements and round trips are unchanged.
+    The lease's four outer writes still join by id: #1028's second part.
     *The state index leaves* (2026-12-26, #595; framework migration `jobs-0009-drop-state-ix`, a contract
     step, risk R1 (an index drop over existing rows, section 5 "Planner risk"): `DROP INDEX
     CONCURRENTLY IF EXISTS`, no rewrite, no data change, so `SYNC_VERSION` stays):
@@ -4001,7 +4103,7 @@ only wake a worker sooner.
     `zn_write_run_ops_alone_total` counts the ops a static reason sent op by op, and
     `zn_write_run_ops_unsettled_total` those of delete runs whose own deletes change a stored value their
     rule reads. Runs of one op are not counted. `zn_write_settles_total{of}` counts the settles before a
-    delete, also one that failed (`read`: the computes its rules read and what feeds them; `every`: all that is due, for a
+    delete, or before an update of a record a condition may lock, also one that failed (`read`: the computes its rules read and what feeds them; `every`: all that is due, for a
     column the write path cannot place).
   - **Measured** (`zn_sql::meter`, before runs, then now): a schedule page of 100 updates 216
     statements in 211 round trips, now 19 in 11 (18 in 11 for one record: the savepoint is one
@@ -4114,7 +4216,7 @@ only wake a worker sooner.
       own values of a row the caller reads is never refused by what is due of other rows only, and pays one
       statement for it (the next point). For an id it does not read, a failure on another row's due value, such as
       `ZN-H444`, does answer at the delete: the price of answering like a missing id.
-    - *An unreadable record answers like a missing one* (rule 19; `Writer::settle_delete`). Whether the deleted
+    - *An unreadable record answers like a missing one* (rule 19; `Writer::settle_judged`). Whether the deleted
       row's own value is due depends on that row, so a settle for it alone, its statements and its failures
       would tell a hidden record from a missing one. While a stored value the rule reads of the row itself, or
       one feeding it, is due for any row, one statement first asks which of the ids the caller reads. When it
@@ -4191,7 +4293,8 @@ only wake a worker sooner.
       first delete, on settled values, also when that run's deletes change what their scope reads; their
       own delete is then judged in its turn.
     - *Updates* are matched on the stored values before their write as before, and `check_scopes` judges
-      them after the settle.
+      them after the settle. Only what a model's `immutable_when` reads is settled before an update too (2.2
+      "Locked records"), by the same settle; a model without one sends and settles nothing more.
     - *Cost* (rule 17): no statement when nothing the condition reads is due, the usual case (a map
       lookup, then a walk of the condition and the plan). Otherwise the due groups' own statements run before
       the delete instead of at the end, plus those of a group a later op makes due again, plus the
@@ -4827,9 +4930,26 @@ only wake a worker sooner.
   DISTINCT`); arrays are cast to the values' type, so `1.0` = `1.00`. `409 ZN-H416` gains `conflicts`:
   `{pointer, rule, fields, with}` per row, `with` `"existing"` or the pointer of the first earlier row
   holding the values; the pointer names the row's first rule field the request gave (not a child's
-  inverse the server fills). Never the other record's id or any value (rule 9). No row to blame (it went
+  inverse the server fills; "A rule the settle breaks" below). Never the other record's id or any value (rule 9). No row to blame (it went
   away meanwhile): an empty list and the fix "try again". The happy path sends nothing more; the failure
   path one statement.
+- **A rule the settle breaks** (#1089; lead, 2027-01-02). A unique rule may hold a stored compute, and a later
+  statement of the write sets that: on an update, for the record's own compute; on any write, for one of another
+  model (an order's total over its lines). That error had no rule looked up and answered `500`.
+  - *One lookup.* `changes::broken_rule` finds the rule by its index among every installed model, for the write's own
+    statement (`Writer::write_error`) and for the settle (`Writer::settle_error`), so the answer is the same: `409
+    ZN-H416` with the rule's message. The model is the index's, which is often not the written one. The lookup runs
+    only on the failure and is linear in the unique rules.
+  - *What the answer names* (`changes::Given`). `pointer` and the `fields` of `conflicts` name only fields the request
+    gave: a create's or an update's own values, at `/values`, and for an action its own parameter, at `/args`, when
+    one has the name, the kind and the target of the rule's field. What an action's logic wrote is not the
+    request's, so a write set that no parameter matches answers without a pointer (before: a field of the record, as
+    if the request had sent it). A row of the request that gave none of the rule's fields is pointed at itself
+    (`/values/lines/1`). A delete names nothing.
+  - *No probe.* A clash of the settle does not start the conflict probe: the created rows do not hold the settled
+    values, so it would find nothing and say "try again". It answers without `conflicts`.
+  - A schedule's page keeps the database's answer for such a clash, which its job tries again, as before; an install's
+    recompute holds the tenant (`ZN-M160`), as before.
 - **The page first** (2026-12-17, P1 of the measured review of 2026-12-16). A screen's read cuts its page of
   root rows before it joins anything: `FROM (SELECT "t0".* FROM <root> AS "t0" WHERE <tenant, filter> ORDER BY
   ... LIMIT ... OFFSET ...) AS "t0"`, then the `ref` joins, the nested arrays and the select list over that
@@ -7038,7 +7158,14 @@ measured unless marked as a guess.
       that is not an object literal, a section or entry that is a function, inherits from anything but
       `Object.prototype` (`null`, or `Array.prototype` for an array) or has a getter or setter (read from
       the descriptors, so no getter runs), then harden the definition, so no file swaps a compute's `get`
-      after the check read it (the glue reads `get` when it calls) or stores on one. The realm is frozen
+      after the check read it (the glue reads `get` when it calls) or stores on one. One kind of entry may be
+      a function: a condition the build has evaluated and nothing in the bundle calls, which today only
+      `capabilities` holds (`immutableWhen`; refused until #1060, so a model with it and any logic did not
+      build). Which sections those are is read off the types of `model()` and `extend()`: the runtime's table
+      does not compile when it leaves one out or names one that holds none. The types see only an entry typed
+      as a function: one typed `unknown` or `object` stays refused in the bundle until its type says so, and a
+      table left over when no section holds a function any more would still compile. Such a function must be a plain one (it inherits from
+      `Function.prototype`, no getter or setter) and is hardened like the rest. The realm is frozen
       before the bundle loads (decisions 2.1), so module code cannot patch a built-in a compute calls. A
       function built from text (`(() => 0).constructor("...")`) throws in the runtime, whose instances have
       no parser and no `eval`, and in the build's sandbox runs in the global scope, which holds no module
@@ -10378,7 +10505,8 @@ election (nothing stored).
   When the owner replaces an extended model (same id, new stable id) the build stops (`ZN-M031`) until
   `--retire <model id>` confirms. Every copy of the owner's lockfile on the module path must agree.
 - Drops are soft: retire first, archive values for 30 days, purge only in an explicit, human-approved step.
-- Every release is expand, then backfill, then contract. Release N works against schema N-1 and N.
+- Every release is expand, then backfill, then contract. Release N works against schema N-1 and N. The bound is one
+  release, and it ends with the contract of N ("The release before serves until the contract" below).
   Start checks that refuse what they do not know honour this too: the across role check tolerates a
   reviewed-shape definer a newer release added (section 7.1 "Held tenants listed across tenants").
   `lock_timeout` 3 s with five retries and jitter (section 8 "Limits per lane"), `CONCURRENTLY` (its steps
@@ -10437,10 +10565,11 @@ election (nothing stored).
     `server-0002-control-reads`, last in the order; they hold no row data and no secret, the control
     role already lists the tenants, and the application role still reaches none of them (`ZN-H434`). A fresh database (`42P01`) or the grant not yet applied
     (`42501`) reads as "not migrated". `zn_install::fit` (pure, the executor's own rules) compares the
-    installed state with the module path: the same target, or an older release of the installed modules
-    (only lower versions: during a rolling deploy release N-1 runs against schema N, above),
-    serves; a release toward another target still `expanding` serves only when the settled
-    one is this target or newer, as the executor's start does today. Anything else is **behind**:
+    installed state with the module path: the same target, or the release directly before the installed
+    one until the contract ran ("The release before serves until the contract" below: during a rolling
+    deploy release N-1 runs against schema N),
+    serves; beside a release toward another target still `expanding` only the settled one's own target
+    serves, as in the executor (an older one is `ZN-M085`: the contract it needed kept has run). Anything else is **behind**:
     framework migrations pending, nothing installed, a target not installed yet, this target's own
     release still expanding, a module removed, or **this target while a run holds the migration lock**
     (`Behind::Running`): the executor records the release `expanded` before its data half (recompute,
@@ -10449,8 +10578,9 @@ election (nothing stored).
     to the end. A newer release (an older binary in a rolling deploy) still serves while a run holds
     the lock, so the pods of the previous release keep their capacity. Behind, the server binds its API
     listener and serves a waiting router: `/health/live` answers `200`, `/health/ready` and every other
-    path `503 ZN-H495` with a generic message ("not one this release serves; run zn migrate"): the
-    readiness route is unauthenticated, so what is behind is named only in the log. It checks again with backoff (1 s, doubling,
+    path `503 ZN-H495` with a generic message ("not one this release serves; the server's log says what to run"): the
+    readiness route is unauthenticated, so what is behind and which command helps are only in the log (on a newer
+    database this release's own `zn migrate` would refuse too, #986). It checks again with backoff (1 s, doubling,
     jittered, at most `ZN_SCHEMA_CHECK_MAX_MS`, 30 s by default, 1,000 to 600,000, `ZN-H501` inside
     `ZN-H430`); a check that fails on the database is logged (`ZN-H502`) and tried again. It never
     takes the migration lock and never waits on DDL. Once the schema fits, the start goes on as today
@@ -11196,9 +11326,10 @@ election (nothing stored).
     script, a newline and the contract script) approved by a human (`ZN-M071`). A target that no longer
     holds an installed module is refused (`ZN-M084`), and so is one that lowers a module's version while
     raising another (`ZN-M085`), unless `Options::downgrade` (an explicit `zn` decision, never startup).
-    Reason: an empty or mistyped module path would otherwise retire every model with an R0 plan. A
-    target that only lowers versions is an older release starting during a rolling deploy: it plans,
-    applies and syncs nothing and serves against the installed (newer, not yet contracted) schema. A
+    Reason: an empty or mistyped module path would otherwise retire every model with an R0 plan. The
+    release directly before the installed one, until the contract ran, is a rolling deploy's: it plans,
+    applies and syncs nothing and serves against the installed schema ("The release before serves until
+    the contract" below); any other target that only lowers versions is `ZN-M085` too. A
     module with models or extensions must ship its `schema.lock.json` (`ZN-M082`), since the retired ids
     tell a retirement from an unrecorded rename. The data connection must be a role row-level security
     filters (`ZN-M087`).
@@ -11208,12 +11339,71 @@ election (nothing stored).
     over about half a minute). The release row is written `expanding` before the first step, with the
     state it leads to, and becomes `expanded` once every step is in place. A run that stopped resumes on
     the next run, but only toward the same target and plan (`ZN-M086`): ops are skipped by name, so a
-    different target could bind to half-built objects of the first one. The settled release, or an
-    older one, still starts meanwhile and serves without planning (a half-applied expand only adds). Reason for recording first: the reviewer
+    different target could bind to half-built objects of the first one. The settled release still
+    starts meanwhile and serves without planning (a half-applied expand only adds); the release before it
+    does not, since the settled one was contracted before the new one was recorded. Reason for recording first: the reviewer
     of PR #19 found that otherwise an edited target after a failed install silently reuses them. Its contract steps run when the
     next, different target is applied (the release before it has stopped by then), or at once when
     asked (`Options::contract`: one process, or `zn migrate --contract`); then it is `contracted`. The
     server's startup applies expand only, because an older release may still be serving.
+  - **The release before serves until the contract (lead, 2026-12-31, #265).** A target serves with nothing planned,
+    applied or synced when it is the release directly before the installed one, and only while the installed one is
+    `expanded`. Until then any target that only lowered versions served, however old.
+    - *Why one release.* The contract of release N runs once N-1 stopped, and drops what only N-1 needed. A release two
+      behind reads columns the first contract already dropped, so it would start and then fail on its first request. A
+      wait not ready with the reason in the log is better than a server that answers `500`.
+    - *The proof that it is older* (`zn_install`'s `stand.rs`, one pure function for the executor and for `fit`): a
+      release was recorded before the installed one (never the empty state of a first release) and went to exactly
+      these modules; the installed one is `expanded` and nothing expands after it; no module of the target has a higher
+      version, and at least one has a lower one or is missing. A V2 that only added a module can so be rolled back
+      too. An edit undone at the same version is a new plan, since nothing shows which of the two is older.
+    - *Past it* the answer is `ZN-M085` (`ZN-M084` for a missing module), and a server that does not migrate waits
+      (`ZN-H495`). The newest three releases a run and a start read anyway decide it: no statement more.
+    - *`--downgrade` one step back answers as without it.* It serves, nothing is contracted, and the output names the
+      way to a real downgrade: `zn migrate --contract` with the installed release and its `zn`, then `zn migrate
+      --downgrade` with the older one. A rollback must never force the contract that drops what the older release
+      needs. `zn migrate --contract` says before it runs that the release before cannot start afterwards.
+  - **An older binary on a newer database (lead, 2026-12-31, #986).** A database is newer when `zn_migration` holds ids
+    the binary does not know. Its planner is then older than the one that made the schema, so what it calls unwanted
+    may be the newer one's own work: before this, an older `zn` with the same modules planned to drop the path indexes
+    a newer planner had added, and a start that migrates recorded that plan unasked. Now such a binary plans only a downgrade
+    asked for.
+
+    | Target on a newer database | `zn migrate`, a start | with `--downgrade` |
+    |---|---|---|
+    | the installed modules, also while a later release is part way | serves, nothing planned | the same |
+    | the release before, until the contract | serves, nothing planned | the same |
+    | other modules, the installed release contracted | `ZN-M114` | plans and expands |
+    | other modules, the installed release `expanded` | `ZN-M114` | `ZN-M114`: the newer `zn` contracts first |
+    | anything else while a release is part way | `ZN-M114`: the newer `zn` finishes it | the same |
+
+    - *Serving writes nothing*: no release, no relaxed-column mark, no tenant moved. A tenant the newer run had not
+      reached stays where it is. The partition step still runs, on purpose: the partitions of the coming months are
+      needed whichever `zn` runs, and making one only adds.
+    - *`--contract` is refused for every target.* A contract runs the steps of the newer `zn`'s release and closes what
+      its servers may still need. A release the newer `zn` left part way is never finished by the older one either,
+      also when its steps could be read.
+    - *A downgrade keeps the path indexes it does not know* (`PlanInput::keep_path_indexes`): they stay in the database
+      and in the recorded state, so the newer `zn` rebuilds none when it comes back. An index whose field lost its
+      bound is still dropped, since a long value would make an insert fail. That promise is for path indexes only:
+      the plain and unique indexes of fields the older modules do not have go with the downgrade's own contract, and
+      the newer release builds them again.
+    - *Diverged histories.* A binary that has framework migrations of its own to apply while the ledger holds unknown
+      ones comes from another line of development. The runner refuses before the first entry (`ZN-M114`), and a start
+      that migrates nothing waits.
+    - *How it is known.* The run's first statement and the start's one statement return the unknown ids, so nothing is
+      sent more; an idle `zn migrate` stays at 7 statements. `Executor::with_framework` gives the executor the list of
+      its binary, through `zn_server::startup::executor` everywhere outside tests.
+    - *The id is the signal.* A `zn` that is newer only in its planner adds no migration, so an older one does not see
+      it. A planner change an older planner would undo therefore ships with a framework migration of its own.
+    - *An id is never removed or renamed* once it is on `main`, also when its migration does nothing any more: the
+      ledger of every upgraded database keeps the id, so a binary without it would read each of them as newer and
+      refuse the next target. A pinned list of every id holds it (`migrate.rs`,
+      `a_framework_migration_id_is_never_removed_or_renamed`); a new id is added to it, none leaves it.
+    - *`zn plan` shows no plan that no run would apply.* It names the refusal of `zn migrate` and, when `--downgrade`
+      is refused too, that one as well with no steps; otherwise the plan is the one `--downgrade` starts from.
+    - *Rejected:* a version number in the database (the ledger already says it, and two numbers can disagree), and
+      refusing every start of an older binary, which would end the rolling deploy and the rollback.
   - **The dev flag** is a row `dev` in the control table `zn_flag (name, set_at)` (owner only, a check
     allows only known names), set by an explicit owner action (`Executor::mark_dev`, later a `zn`
     command), never from the environment or a default. The application role reaching `zn_flag` or
@@ -11624,7 +11814,9 @@ election (nothing stored).
       (a role record relabelled by hand, a schedule state deleted) is repaired at the next change of
       the key, or at once by `zn migrate --all-tenants` (`zn_install::Tenants::All`: the finished
       targets are not read and every tenant moves and is recorded again).
-    - *An older binary* (2026-12-15): a binary from before `zn_tenant_sync` (or after a change in
+    - *An older binary* (2026-12-15; since #986 one that finds framework migrations it does not know moves no
+      tenant at all, "An older binary on a newer database", so this is for the binaries before that and for two
+      binaries with the same migrations): a binary from before `zn_tenant_sync` (or after a change in
       another crate shipped without raising `SYNC_VERSION`) that runs against the database after it
       walks every tenant with its own code
       (its schedule list may delete a newer schedule, say) and leaves the rows as they were, so the
@@ -12613,9 +12805,10 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   read, by value, by comparison or by position. Declared filters (rules, constraints) are trusted and
   skip these read checks.
 - **One answer for a field** (#1080, 2027-01-02). `Registry::rights(model, roles)` (`zn_engine::rights`) says
-  which fields of a model a caller reads, and every channel takes its fields from it: read, search, one
-  record, child rows, "show more", the answer of a write, the replay of a request key, the display value of a
-  reference, filters, sorts and their fix lists, groups, measures and uploads. The answer is `Right::No` or
+  which fields of a model a caller reads, and everything that reads takes its fields from it: read, search, one
+  record, child rows, "show more", the replay of a request key, the display value of a reference, filters,
+  sorts and their fix lists, groups, measures and uploads. Writes follow with the rights per role: until then a
+  write that names a field, and the lists a create's first answer gives back, are as before. The answer is `Right::No` or
   `Right::Yes`; a channel serves a field on `Yes` only, so an answer added later is refused until the channel
   knows how to serve it. `No` is a `secret` field, and a `ref_many` or `children` field into a model the caller
   may not read: the list tells of that model's records. A `ref` into one stays `Yes`, since its id is a value of
@@ -13896,7 +14089,13 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   and the user it creates carry `created_by = 0`, which marks bootstrap records. The tenant and its
   host are created in one statement (`Control::create_tenant_with_host`), and a tenant is added only
   to the installed release (`zn migrate` first; an older module path is refused), so creating one
-  never changes the schema the other tenants run on. The user's credential gets a random
+  never changes the schema the other tenants run on. For the same reason it applies no framework migration (lead,
+  2026-12-31, #986): it reads the ledger under the migration lock before the tenant row is written and refuses while
+  one is pending (`ZN-C708`) or when a newer `zn` applied one this `zn` does not know (`ZN-M114`). A release still
+  expanding, toward these modules or others, refuses the create too, before the row (`ZN-C708`, naming the release to
+  finish first): the tenant's run would move nothing, or finish that release for every tenant. If another release came
+  in between these checks and the tenant's own run, the run moves nothing and the answer is `ZN-M114`, or `ZN-C708`
+  while that release is not finished; the same host resumes later. The user's credential gets a random
   43-character password nobody sees, and one sign-in makes a full administrator session whose token
   is printed once on stdout only (never logged, redacted from `Debug`). It lasts 60 minutes unused;
   once used it lasts like any session (8 h idle, 7 days at most), and setting the password ends it,
@@ -14479,9 +14678,10 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   RETURNS TABLE (tenant_id int8)`, in the shape of `zn_held_tenants`: owned by the across role, which reads
   the job table through the columns it is already granted (the job columns of `zn_due_tenants`) and its
   policy; `EXECUTE` to the application role only; **tenant ids only**. Its body
-  (`zn_sql::across::PARKED_TENANTS_BODY`) is a loose index scan over the partial index `zn_job__parked__ix
-  (tenant_id) WHERE state = 'parked'`: one descent per listed tenant whatever its number of parked jobs,
-  every other state outside the index, after `after` in tenant order, at most `least(greatest($2, 1),
+  (`zn_sql::across::PARKED_TENANTS_BODY`) is a loose index scan over the partial index
+  `zn_job__parked_kind__ix (tenant_id, kind) WHERE state = 'parked'` (since #1028; before, one of the tenant
+  only): one descent per listed tenant whatever its number of parked jobs, every other state outside the index, after
+  `after` in tenant order, at most `least(greatest($2, 1),
   10000)` tenants. `ddl::DEFINERS` grows to five; the start check `ZN-H497` and the catalog test cover it
   like the others. `Db::parked_tenants(after, limit)` refuses a limit outside 1 to 10,000 with `ZN-S390`
   before anything is sent; zn-jobs' pass pages it itself, each page within `ZN_JOBS_VISIT_MS` (section 2.3).
@@ -16235,8 +16435,8 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
      writable, not computed or secret), all from caches: no statement. An upload to an unknown model or field, to one the caller cannot read, or to one
      they cannot write answers one way: `404 ZN-F246` with one text naming nothing (rule 9), the same code and
      timing as an unknown one, checked before the body is read. An upload slot (`ZN_FILES_UPLOADS`, a
-     share per tenant `ZN_FILES_UPLOADS_PER_TENANT`, through `zn-fair`) or `503 ZN-F236` with `Retry-After` at
-     once, never queued. A `Content-Encoding` on the body is refused (`415 ZN-F239`): nothing decompresses a
+     share per tenant `ZN_FILES_UPLOADS_PER_TENANT` and, inside it, one per user `ZN_FILES_UPLOADS_PER_USER`,
+     through `zn-fair`) or `503 ZN-F236` with `Retry-After` at once, never queued. A `Content-Encoding` on the body is refused (`415 ZN-F239`): nothing decompresses a
      request. The name is checked (below). A declared `Content-Length` above the limit is refused before a
      byte is read (`413 ZN-F231`).
   2. The body streams into a spool file (a directory of its own per instance under `ZN_FILES_SPOOL_DIR`, named by a random instance id made at start, `0600` files with random names) through a 64 KiB buffer,
@@ -16248,7 +16448,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
      `application/octet-stream` and the check worker decides, rejecting it (`type`) when the field's `mime`
      list does not hold what it finds. Spool bytes are reserved in 1 MiB steps against `ZN_FILES_SPOOL_BYTES`
      and its tenant share (`503 ZN-F237` when full). The spool file is removed on every exit path (a drop
-     guard) and the instance's own directory emptied at start and removed at stop; the sweep never reads another instance's
+     guard; on the blocking pool, "As built, step 3" *File steps hold a permit to the end*) and the instance's own directory emptied at start and removed at stop; the sweep never reads another instance's
      directory, so a spool dir on a shared mount is safe. The instance id is random at each start, so a restart
      leaves its old directory behind: only `zn maintain` clears the directories of dead instances (untouched for
      the upload timeout plus an hour).
@@ -16325,15 +16525,22 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   is never limited, only one request's size and the resources in flight):
   - `ZN_FILES_MAX_BYTES` 268435456 (256 MiB; 1024 to 5 TiB): one file, and a field's `max_bytes` lowers it.
   - `ZN_FILES_UPLOAD_TIMEOUT_MS` 5400000 (90 minutes; 10000 to 86400000) for the whole upload request, and
-    `ZN_FILES_UPLOAD_MIN_RATE` 65536 bytes a second over each 30 s window (1024 to 1073741824): slower is
-    `408 ZN-F235`. The files route is exempt from `ZN_BODY_LIMIT_BYTES` and `ZN_REQUEST_TIMEOUT_MS` and
+    `ZN_FILES_UPLOAD_MIN_RATE` 65536 bytes a second over each 30 s window (1024 to 1073741824), counting only the
+    time the server waits for the client's bytes: slower is `408 ZN-F235`. The files route is exempt from `ZN_BODY_LIMIT_BYTES` and `ZN_REQUEST_TIMEOUT_MS` and
     bounded by these instead. Why 64 KiB/s and 90 minutes: a weak mobile or rural uplink sits near or below 2
     Mbit/s (256 KiB/s), and cutting off an honest user for a slow link is a data cap in effect (rule 18), so the
     rate stays low and the total timeout admits the largest default upload at that rate (256 MiB at 64 KiB/s is
     68 minutes, inside 90). Abuse stays bounded by the minimum rate, the tenant's upload rate and the
     concurrency limits.
-  - `ZN_FILES_UPLOADS` 32 (1 to 4096) and `ZN_FILES_UPLOADS_PER_TENANT` 8 (1 to 4096, at most
-    `ZN_FILES_UPLOADS`); `ZN_FILES_DOWNLOADS` 256 (1 to 65536) and `ZN_FILES_DOWNLOADS_PER_TENANT` 64 (1 to 65536,
+  - `ZN_FILES_UPLOADS` 32 (1 to 4096), `ZN_FILES_UPLOADS_PER_TENANT` 8 (1 to 4096, at most
+    `ZN_FILES_UPLOADS`) and `ZN_FILES_UPLOADS_PER_USER` (1 to `ZN_FILES_UPLOADS_PER_TENANT`; unset, half of the
+    tenant's share and at least one, so 4, which follows a lowered tenant share). Why a share per user
+    (2027-01-01, #1008): an upload may take 90 minutes, so eight slow ones by one person kept every colleague at
+    `503 ZN-F236` that long. Half leaves one person several files at once and always leaves slots to the others;
+    a tenant share of one cannot be split, so there the first to come holds it. The user's share is taken first,
+    so a user at it never takes a slot of the tenant, not even for a moment. The pool by user has twice
+    `ZN_FILES_UPLOADS` permits: with the same total, a full process would be refused there first and never
+    counted for `files_uploads`, where an operator looks for it. `ZN_FILES_DOWNLOADS` 256 (1 to 65536) and `ZN_FILES_DOWNLOADS_PER_TENANT` 64 (1 to 65536,
     at most `ZN_FILES_DOWNLOADS`).
   - `ZN_FILES_SPOOL_BYTES` 4 GiB (64 MiB to 16 TiB) and `ZN_FILES_SPOOL_TENANT_BYTES` 1 GiB (64 MiB to
     `ZN_FILES_SPOOL_BYTES`), a tenant's share.
@@ -16682,12 +16889,16 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     `file` field, and a model the caller cannot read and create or update are one answer, `404 ZN-F246`, before
     the body is read (rule 9).
   - *Every step under a bound.* The body's frames wait at most to the pace's deadline; each spool write,
-    the flush and the sniff run within the request's end (`ZN_FILES_UPLOAD_TIMEOUT_MS`, then `408 ZN-F235`);
+    the file's creation and the sniff run within the request's end (`ZN_FILES_UPLOAD_TIMEOUT_MS`, then `408 ZN-F235`);
+    only the time spent waiting for the client's bytes counts in a rate window (2027-01-01; `zn_files::Pace::step`),
+    since each of these steps may wait half the store timeout for its permit, as long as a window, and a client
+    that sent at once would be told it was too slow; it all counts toward the request's end, so a stalled disk
+    holds an upload no longer than that;
     each store call within `ZN_FILES_STORE_TIMEOUT_MS` (`503 ZN-F244`). A local store call runs on the
-    blocking pool, which cannot cancel it: past its timeout the upload answers and gives back its slot while
-    the thread finishes the `fsync` or link on its own.
+    blocking pool, which cannot cancel it: past its timeout the upload answers while the thread
+    finishes the `fsync` or link on its own, and its slot comes back with its spool file's removal (next point).
   - *File steps hold a permit to the end* (2026-12-25, rule 18). Every blocking file step (each local store
-    call, each chunk read, each spool write and the sniff) first takes a permit of `ZN_FILES_STORE_STEPS` 64
+    call, each chunk read, a spool file made, written, sniffed or removed) first takes a permit of `ZN_FILES_STORE_STEPS` 64
     (1 to 4096) and of its tenant's `ZN_FILES_STORE_STEPS_PER_TENANT` 16 (1 to `ZN_FILES_STORE_STEPS`)
     (`zn_files::Steps`, on `zn-fair`), waiting at most half of `ZN_FILES_STORE_TIMEOUT_MS`, else `503 ZN-F250`
     with `Retry-After` and nothing run. The permit moves into the blocking thread and comes back only when the
@@ -16696,9 +16907,27 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     `ZN_BLOCKING_THREADS` 512 (16 to 65536, the runtime's own default; both binaries read it before they build
     their runtime), and with a filestore `ZN_FILES_STORE_STEPS` must be at most half of it (`ZN-H430` at
     start): password hashing (its own `zn-fair` share), sandbox builds and name lookups keep the other half.
-    Uploads do not count apart: an upload holds a thread only inside one of these steps. Spool writes are awaited
+    Uploads do not count apart: an upload holds a thread only inside one of these steps. *Making and removing
+    the spool file are such steps too* (2027-01-01, #1007): on an async thread, a hung spool disk stopped as many
+    threads as there were uploads, and with them every other request. The open file, its path, the spool bytes
+    and the upload slot are one value that moves into both steps, so a request cut while its file is made never
+    gives the slot back while the file exists. The steps on one spool file (each write, the sniff, the store's
+    `fsync` and link, the removal) take turns (`zn_files::steps::Turns`), and the turn goes with the blocking
+    thread as the permit does, so after a cut in the middle of a write the removal first waits for that write to
+    end: the slot and the bytes never come back while a step still has the file open. The turn is taken before
+    the permit, so nobody waits for a turn holding one. A stored upload's removal is awaited before the answer, so the
+    client's next file finds its slot free, but for one second at most (`zn_files::spool::REMOVE_WAIT`, a constant
+    and no setting: it only decides when a stored file's answer stops waiting), and it never changes the answer;
+    past that, and after a refusal or a cut, the removal is a task of its own that asks for its permit until it
+    has one. Each such task holds an upload slot, so they are never more than `ZN_FILES_UPLOADS`; each try that
+    gets none (one per half store timeout) is one more refusal of the pool `files_steps`, so on a stalled disk that
+    count grows with no request refused. What a stop leaves goes with the instance's directory, which
+    `Files::close` removes on the thread that stops the server, outside the steps: serving has ended by then, so
+    it holds up no request. The cost: on a stalled disk a refused upload's slot comes back
+    when the disk does, which is the bound we want. Spool writes are awaited
     one at a time, and every spool write runs as one of these steps, so every write is inside the bound. Metrics:
-    the pool `files_steps`. Design toolkit (section 12): bulkhead (the file work's half of the pool and a share
+    the pool `files_steps`, and `files_uploads` and `files_uploads_user` for the upload slots by tenant and by user
+    (no user id is a label). Design toolkit (section 12): bulkhead (the file work's half of the pool and a share
     per tenant), timeouts (the permit wait under the store timeout), fair share; no cache, queue or retry added.
   - *Not yet.* `ZN_FILES_ORIGIN`, link keys and downloads (step 4); `ZN_FILES_STORE=s3` is refused at start until
     its driver (step 5). A breaker for the store (open after repeated `ZN-F244`, so uploads fail fast while the
@@ -21268,7 +21497,7 @@ declaration is inside the signed manifest.
   unapproved growth (`ZN-H804`, naming the command to run). Narrowing needs no new approval. Reason for a gate of its own over
   a migration risk level: risk levels grade what a plan does to data; folding trust into them would make an R0 plan
   ask for a typed confirmation, or let a new reach pass as R0.
-- **Every load checks the approval, in either direction.** Section 5 serves a target that only lowers versions
+- **Every load checks the approval, in either direction.** Section 5 serves the release before the installed one
   without a plan or an apply, and a start without `ZN_MIGRATE_ON_START` runs no install at all; a check made only
   when an install grows the needs would let an older signed release with wider needs be served. So every load (a
   start, migrating or not, and `zn migrate`, for an upgrade, a downgrade or the same version re-signed) checks that
@@ -21507,7 +21736,8 @@ time zone.
   sets `<date> = COALESCE(<date>, <today>)` on the rows it leaves at a `when` value whose number is still null (a
   `CASE` in its `SET`, so other rows keep their date), so the fill is an
   ordinary value of the caller's own statement, written before the recomputes. A stored compute that reads the date
-  (a due date 30 days on, a period label) therefore sees the filled value in the same transaction, and the change
+  (a due date 30 days on, a period label) therefore sees the filled value in the same transaction ("As built",
+  "What reads a filled date", #1010), and the change
   log, the version and realtime see the fill as one more field of that write (part 3 "What the draw writes"). Chosen
   over refusing the write: a quotation saved without a date can still be confirmed, and the record then shows the
   date its number's period came from, so an auditor never sees `ORD-2612-0001` beside an empty date or a date in
@@ -21530,7 +21760,8 @@ time zone.
   adds no column and no setting of its own, and validating a zone name is 7.20's. Until 7.20 is built, the zone is
   UTC. `<today>` is read inside the writing statement itself (the insert or update that fills a date, and the draw):
   the scalar subquery `(now() AT TIME ZONE COALESCE((SELECT tz FROM zn_tenant_locale WHERE tenant_id = $tenant),
-  'UTC'))::date` on the table's tenant-led key, `now()` being the transaction's start. So it costs 0 statements, is
+  'UTC'))::date` on the table's tenant-led key, `now()` being the transaction's start. So it costs 0 statements
+  (but one on a create whose own stored computes read the date: "As built", "What reads a filled date"), is
   the same for every writer (a person, a role run, a job, an import page, shipped data, a 7.14 or 7.18 run, with a
   principal or without one), and two instances never disagree: no cached zone, no TTL skew (review of 2026-12-23,
   replacing a zone carried by the principal, which role runs, imports and shipped data do not have). Control tables (7.10) are not used: they are
@@ -22099,6 +22330,37 @@ counts, the measured contention, the names of the functions and settings it adde
   a second run plans nothing); consistency (what the releases record is the planner's only input); limits and timeouts (each count statement bounded, pages of
   500 tenants, two round trips each); scale (O(tenants) only on this failure path, the concurrent build never
   blocks writers); cache, queue, shard, replication: none.
+- What reads a filled date (#1010; lead, 2026-12-31). A write that fills a date names it as a field it wrote, so
+  everything that reads it runs; before, a due date computed from it stayed empty for good.
+  - *An update* (the record API, an op of a write set, a run, shipped data) that sets the `when` field to one of
+    its values (`Model::date_fills`) reads the date and the number in the statement that reads the record's version
+    (a run's locking read), which the version compare or the lock keeps true until the write. Both null, the write
+    fills the date (the same test as the fill in its SQL, `DateFill::fills`), and stored computes, logic constraints
+    and the caller checks (2.2) that read it follow on that record. Otherwise the date is a field the write did not
+    touch, and nothing is recomputed or judged for it: one that was set, and an empty one beside a number outside the
+    format that an administrator gave (`LEGACY-7`), which the draw skips. Refused (lead, 2026-12-31): naming the
+    date whatever it held. A clerk confirming an order a manager had dated would then be refused for a date the
+    clerk never touched, and so would sending `confirmed` again to a numbered order. In a run each record is taken
+    alone, and a relation is still walked once for the run (`Effects::note_filling`).
+  - Two questions are asked before that read and count a date the write may fill: whether a run's records go
+    together (2.3 "Writes in runs") and whether a later op may still change an amount (7.20 part 4). Their only
+    cost is a run that goes op by op, or a re-fit that waits for the settle.
+  - *A create* gives the date before its stored computes run, inside `zn_logic::prepare`, after the function
+    defaults: a default of the date wins, and a default of the `when` field makes the row due. A row that gives no
+    number, draws at this insert and has no date gets the day `Tx::today` reads with the expression the insert fills
+    with, never a time zone rule in Rust; `now()` is fixed in a transaction, so both agree. So a required computed
+    date, or a compute that refuses an empty one, works on a create straight into the numbered state. Constraints,
+    caller checks and other models' computes run after the insert and read the stored date. The insert's own fill
+    stays: it keeps a value and fills the rest. Refused: noting the filled rows after the insert (a required value
+    would have failed already, and every relation would be walked twice).
+  - *Statements* (rule 17): none where nothing reads the date. A create whose own stored computes read it: one,
+    for the day, once per transaction whatever the number of creates. A confirm that fills a date a caller check
+    reads: that check's one; none when the order had its date. Else the recompute that was missing. A bulk confirm
+    goes op by op when a logic path from the date passes the model twice (2.3 "Writes in runs"), as for any written
+    field.
+  - Shipped data records only what the module ships, so a filled date stays the tenant's own. Values left stale
+    before this change are not repaired: they heal when an input changes. No `SYNC_VERSION` raise by hand:
+    `load.rs` is one of the sources its key hashes.
 - Repeated numbers name their tenants, and hold them (2026-12-25, lead under autopilot; hardening). (1) Built:
   the run logs each tenant whose rows repeat numbers with its count (a warning with the tenant id, the field and
   the count, never a value), from the same per-tenant read (`Migrator::numbered_duplicates` returns the tenants
@@ -29159,10 +29421,12 @@ measurement asks for one).
     `due_listing` (`ZN-J718`: failed or timed out), `tick` (a schedule tick that failed or timed out, at a
     visit or when owed), `release_at_shutdown` (`ZN-J710`: jobs cut at shutdown not given back, per tenant
     write or the whole bound), `record` (`ZN-J714`: an effect job's outcomes not recorded after its
-    tries) and `visit_failed` (a visit's lease or commit failed with a database error, logged as "job visit
-    failed"; #772), so each has something to alert on beside its log line; `zn_jobs_owed_ticks`, the tenants owed
+    tries), `visit_failed` (a visit's lease or commit failed with a database error, logged as "job visit
+    failed"; #772) and `unpark` (2027-01-01, #825: a round's full pass or one of its unpark pages failed, each counted
+    once, both when both fail in one round), so each has something to alert on beside its log line;
+    `zn_jobs_owed_ticks`, the tenants owed
     a tick, set after each round (`Worker::owed_ticks` was a gauge only tests read). With them the
-    relist's series (2.3 "Leases", *Relist*). Six fixed label values, no tenant label.
+    relist's series (2.3 "Leases", *Relist*). Seven fixed label values, no tenant label.
   The kind label is bounded at start: the kinds the worker has handlers for (the framework's `zn.*` kinds
   first, then the rest by name; `zn_jobs::labelled`), at most `ZN_JOBS_METRIC_KINDS` (32, 1 to 64, `ZN-J721`
   in zn-jobs, `ZN-H430` at the server's start) of them, then `other` for every kind past them. The worker
@@ -29385,6 +29649,29 @@ measurement asks for one).
   turned a run red. The check that each member's library builds alone is its own job, `members`, beside `rust`
   (2026-12-24, measured review: it took 56 s on the rust job's critical path). It restores the rust job's cargo
   cache and never saves it. It is a required check of `main` (owner, 2026-12-29).
+- **Branch checks: a hosted runner compiles for a branch before its pull request** (#1090, lead, 2027-01-02). The
+  builders' machine has room for two compiling Rust builders and one build lock, so finished branches waited hours for
+  a place, and a pull request opened only to compile costs a full CI run and an email to the owner when it is red. A
+  manual workflow (`branch-check.yml`) runs clippy and the tests of named crates on the branch it is started on, and
+  `tools/branch_check.py` starts it, waits and prints the answer. The choices:
+  - *Not a gate, and it cannot pass for one.* It starts by `workflow_dispatch` alone and has one job under one fixed
+    name that no job of `ci.yml` has, because a required check is matched by name and a run by hand reports on the same commit as the pull
+    request. CI on pull requests and on `main` is unchanged, and nothing reads a branch check's verdict but the person
+    or agent who asked.
+  - *Green run, verdict in a file.* A failed test there is an answer, not an accident, and every red run emails the
+    owner. So the run is green, its name says "not a gate", and only the complete verdict of the pushed commit counts:
+    a missing or unfinished one, or one of another commit or of other arguments, is no verdict (exit 2), never a pass.
+    So is a run whose time was up before every check ended: a cut check says nothing about the code, and read as a
+    failure it would send the reader looking for a bug that may not be there.
+  - *`try/` branches skip the push hook's clippy*, which would take the lock this is there to free. Only when every
+    pushed ref goes to `refs/heads/try/`; the repository checks still run, and the `repo` job fails a pull request from
+    such a branch, so the work is pushed again under its own name, with clippy, before it can merge.
+  - *The same build as CI:* its steps are the `rust` job's, held equal by `tools/check_repo.py`. Rejected: one reusable
+    workflow for both, which would rename the required check "fmt, clippy, test" (`caller / called`) and put the
+    required job's steps behind inputs. Caches are restored and never saved, so these runs cannot push `main`'s out of
+    the repository's cache limit.
+  - Rejected: a draft pull request per branch (the whole suite, and red emails), a second machine (money and care), and
+    dropping the hook's clippy for every branch (it stopped red runs that happened twice).
 - **Scheduled whole-system reviews, read-only and measured in turns** (owner, 2026-12-14). Agents building
   one feature at a time each see only their part, so problems between parts and slow drift from these rules
   go unseen. Reviews run on a clock (owner, 2026-12-29): a read-only code review every 3 to 4 days and a measured

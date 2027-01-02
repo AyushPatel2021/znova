@@ -8,11 +8,10 @@ mod common;
 use std::error::Error;
 
 use common::{col, id, setup, table, text};
-use zn_sql::TenantId;
 use zn_sql::db::{Joined, ReadRows};
 use zn_sql::query::{
     Agg, Aggregate, CmpOp, Cond, Dir, Exists, GroupRecords, GroupedRead, KeyPath, Mask, Names,
-    Nested, OrderBy, Read, RefJoin, Seek, Select, Value, Walk,
+    Nested, OrderBy, Read, RefJoin, Seek, Select, TenantId, Value, Walk,
 };
 use zn_testkit::TestDb;
 
@@ -158,7 +157,7 @@ async fn a_hidden_value_reads_null_with_its_reference_and_the_row_says_so() -> R
     for (form, found) in [
         ("a reader", t.db().read(&read).await?),
         ("a transaction", {
-            let mut tx = t.db().begin(TenantId(1)).await?;
+            let tx = t.db().begin(TenantId(1)).await?;
             let found = tx.read(&read).await?;
             tx.rollback().await?;
             found

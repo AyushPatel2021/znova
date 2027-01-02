@@ -403,7 +403,8 @@ fn a_run_writes_what_three_write_sets_of_one_op_write() -> Result {
 }
 
 /// A field of a unique rule: Postgres checks it row by row, so which op of a run collides first
-/// could depend on the order it meets the rows. The run goes op by op, and the pointer stays.
+/// could depend on the order it meets the rows. The run goes op by op. The request gave the action
+/// its ops as one text, no number, so no field is pointed at.
 #[test]
 fn a_run_setting_a_unique_field_goes_op_by_op() -> Result {
     zn_sql::block_on(async {
@@ -421,7 +422,7 @@ fn a_run_setting_a_unique_field_goes_op_by_op() -> Result {
         let (status, code, pointer) = common::err(&answer);
         assert_eq!(
             (status, code, pointer),
-            (StatusCode::CONFLICT, "ZN-H416", Some("/values/number")),
+            (StatusCode::CONFLICT, "ZN-H416", None),
             "{}",
             answer.1
         );

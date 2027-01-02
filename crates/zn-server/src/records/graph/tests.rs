@@ -4,9 +4,8 @@
 use std::time::SystemTime;
 
 use serde_json::{Value as Json, json};
-use zn_sql::TenantId;
 use zn_sql::db::{GroupRow, Memory};
-use zn_sql::query::CmpOp;
+use zn_sql::query::{CmpOp, TenantId};
 
 use super::*;
 use crate::records::fields::{Defaults, select};

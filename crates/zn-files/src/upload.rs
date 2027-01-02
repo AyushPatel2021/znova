@@ -4,27 +4,29 @@
 //! reserved in 1 MiB steps against `ZN_FILES_SPOOL_BYTES` and the tenant's share (`503 ZN-F237`).
 //! Memory is the chunk in hand and one hash state, whatever the size. Once the body is in,
 //! [`Upload::finish`] reads the type and an image's size from the spool file (at most
-//! `ZN_FILES_SNIFF_BYTES`). Each spool write and the sniff are blocking file steps of the tenant
-//! ([`crate::Steps`]), so a stalled disk ties up permits, never the whole blocking pool.
+//! `ZN_FILES_SNIFF_BYTES`). Every touch of the spool file (made, written, sniffed, removed) is a
+//! blocking file step of the tenant ([`crate::Steps`]), so a stalled disk ties up permits, never an
+//! async thread and never the whole blocking pool.
 
 use std::io::Write as _;
-use std::sync::Arc;
 use std::time::Instant;
 
 use zn_fair::Share;
 use zn_sql::query::TenantId;
 
-use crate::error::{FilesError, spool_io};
+use crate::error::FilesError;
 use crate::settings::SPOOL_STEP;
 use crate::sniff::{self, Sniffed};
-use crate::spool::Removal;
+use crate::spool::{Held, REMOVE_WAIT};
 use crate::{Counters, Files};
 
-/// An upload slot, taken before the body is read (`503 ZN-F236` when none is free).
+/// An upload slot, taken before the body is read (`503 ZN-F236` when none is free): one of the
+/// process's and its tenant's, and one of its user's.
 #[derive(Debug)]
 pub struct Slot {
     pub(crate) tenant: TenantId,
     pub(crate) _share: Share<TenantId>,
+    pub(crate) _user: Share<(TenantId, i64)>,
 }
 
 impl Slot {
@@ -37,11 +39,8 @@ impl Slot {
 /// The body arriving into its spool file.
 pub struct Upload<'a> {
     pub(crate) files: &'a Files,
-    pub(crate) slot: Slot,
+    pub(crate) held: Held,
     pub(crate) limit: u64,
-    pub(crate) spool: Share<TenantId>,
-    pub(crate) file: Arc<std::fs::File>,
-    pub(crate) removal: Removal,
     pub(crate) hasher: aws_lc_rs::digest::Context,
     pub(crate) len: u64,
 }
@@ -49,7 +48,7 @@ pub struct Upload<'a> {
 impl std::fmt::Debug for Upload<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Upload")
-            .field("tenant", &self.slot.tenant)
+            .field("tenant", &self.held.tenant())
             .field("limit", &self.limit)
             .field("len", &self.len)
             .finish_non_exhaustive()
@@ -76,22 +75,12 @@ impl Upload<'_> {
         if len > self.limit {
             return Err(FilesError::TooLarge { limit: self.limit });
         }
-        self.files.rates.bytes(self.slot.tenant, n, now)?;
-        let need = permits_for(len);
-        if need > self.spool.permits() {
-            self.spool
-                .grow(need - self.spool.permits(), std::time::Duration::ZERO)
-                .await
-                .map_err(|_| FilesError::SpoolFull)?;
-        }
-        let (file, owned) = (self.file.clone(), chunk.to_vec());
-        self.files
-            .steps
-            .run(self.slot.tenant, move || {
-                (&*file).write_all(&owned).map_err(|e| spool_io(&e))
-            })
-            .await
-            .map_err(spool_step)?;
+        self.files.rates.bytes(self.held.tenant(), n, now)?;
+        self.held.reserve(permits_for(len)).await?;
+        let owned = chunk.to_vec();
+        self.held
+            .step(move |mut file| file.write_all(&owned))
+            .await?;
         self.hasher.update(chunk);
         self.len = len;
         Counters::add(&self.files.counters.bytes, n);
@@ -115,22 +104,13 @@ impl Upload<'_> {
     /// # Errors
     /// `ZN-F250` when no file step is free, or a spool read failure.
     pub async fn finish(self) -> Result<Spooled, FilesError> {
-        let (file, cap) = (self.file.clone(), self.files.settings.sniff_bytes);
-        let sniffed = self
-            .files
-            .steps
-            .run(self.slot.tenant, move || {
-                sniff::sniff(&*file, cap).map_err(|e| spool_io(&e))
-            })
-            .await
-            .map_err(spool_step)?;
+        let cap = self.files.settings.sniff_bytes;
+        let sniffed = self.held.step(move |file| sniff::sniff(file, cap)).await?;
         let digest = self.hasher.finish();
         let mut sha256 = [0_u8; 32];
         sha256.copy_from_slice(digest.as_ref());
         Ok(Spooled {
-            slot: self.slot,
-            _spool: self.spool,
-            removal: self.removal,
+            held: self.held,
             len: self.len,
             sha256,
             sniffed,
@@ -138,12 +118,11 @@ impl Upload<'_> {
     }
 }
 
-/// A body fully in its spool file, until the upload is committed; dropping it removes the file and
-/// gives back its slot and spool bytes.
+/// A body fully in its spool file, until the upload is committed: then [`Spooled::remove`]. Dropping it
+/// instead (a refusal, a request cut) removes the file too, and gives back its slot and spool bytes, as
+/// a task of its own.
 pub struct Spooled {
-    pub(crate) slot: Slot,
-    pub(crate) _spool: Share<TenantId>,
-    pub(crate) removal: Removal,
+    pub(crate) held: Held,
     pub len: u64,
     pub sha256: [u8; 32],
     pub sniffed: Sniffed,
@@ -152,7 +131,7 @@ pub struct Spooled {
 impl std::fmt::Debug for Spooled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Spooled")
-            .field("tenant", &self.slot.tenant)
+            .field("tenant", &self.held.tenant())
             .field("len", &self.len)
             .field("sniffed", &self.sniffed)
             .finish_non_exhaustive()
@@ -162,15 +141,14 @@ impl std::fmt::Debug for Spooled {
 impl Spooled {
     #[must_use]
     pub fn tenant(&self) -> TenantId {
-        self.slot.tenant
+        self.held.tenant()
     }
-}
 
-/// A spool step that panicked is the spool failing (an internal error), not the store.
-fn spool_step(e: FilesError) -> FilesError {
-    match e {
-        FilesError::Store(_) => FilesError::Spool(std::io::ErrorKind::Other),
-        e => e,
+    /// The upload is stored: removes its spool file and gives back its slot and spool bytes, so they are
+    /// free when the client sends its next file. Waits a second for it at most and never fails: the
+    /// file is stored whatever becomes of the spool's copy, and a slow removal goes on by itself.
+    pub async fn remove(self) {
+        self.held.remove(REMOVE_WAIT).await;
     }
 }
 
@@ -185,16 +163,5 @@ mod tests {
         assert_eq!(permits_for(SPOOL_STEP), 1);
         assert_eq!(permits_for(SPOOL_STEP + 1), 2);
         assert_eq!(permits_for(u64::MAX), u32::MAX);
-    }
-
-    #[test]
-    fn a_spool_step_that_panicked_is_the_spool_failing() {
-        let panicked = spool_step(FilesError::Store("stopped".into()));
-        assert!(matches!(
-            panicked,
-            FilesError::Spool(std::io::ErrorKind::Other)
-        ));
-        let busy = spool_step(FilesError::Steps { tenant: true });
-        assert!(matches!(busy, FilesError::Steps { tenant: true }));
     }
 }

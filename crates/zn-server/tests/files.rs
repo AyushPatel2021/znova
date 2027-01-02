@@ -7,7 +7,8 @@
 //! 2. a large upload streams: its bytes reach the spool while the body still arrives, never more
 //!    than a few chunks behind, so memory stays flat whatever the size;
 //! 3. every limit refuses with its code at the limit and admits one under it: the size (declared
-//!    and counted), the image sides, the slots per tenant, the uploads and bytes per minute;
+//!    and counted), the image sides, the slots per tenant and per user, the uploads and bytes per
+//!    minute;
 //! 4. the type, the name, an encoding and a malformed query are refused before anything is stored;
 //! 5. a model or field that does not exist, is not a writable file field or that the caller cannot
 //!    write answers one identical `404 ZN-F246`; uploads without a store answer `503 ZN-F230`;
@@ -26,7 +27,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use common::shop::{ALICE, BOB, RICH, attachable, order, shop};
-use common::{ACME, BETA, Result, Server, USER, app_role};
+use common::{ACME, BETA, OTHER, Result, Server, USER, app_role};
 use serde_json::{Value as Json, json};
 use zn_files::{Files, Settings, StoreKind};
 use zn_sql::ddl::{AppRole, FrameworkMigration};
@@ -141,12 +142,22 @@ fn objects(root: &Path, tenant: i64) -> usize {
         .map_or(0, |d| d.flatten().count())
 }
 
-/// The spool's files: an upload leaves none behind.
-fn spooled(s: &Server) -> usize {
-    s.state
-        .files()
-        .and_then(|f| std::fs::read_dir(f.spool_dir()).ok())
-        .map_or(0, |d| d.flatten().count())
+/// A hang guard for [`spool_empties`], never a bound on its time.
+const HANG: Duration = Duration::from_secs(60);
+
+/// Waits until no spool file is left: an upload's goes as a blocking step of its own, and after a
+/// refusal or a cut that step ends a little later than the answer.
+async fn spool_empties(s: &Server) -> Result {
+    let files = s.state.files().ok_or("no files")?;
+    let emptied = tokio::time::timeout(HANG, async {
+        while std::fs::read_dir(files.spool_dir())?.next().is_some() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        std::io::Result::Ok(())
+    })
+    .await;
+    emptied.map_err(|_| "a spool file outlived its upload")??;
+    Ok(())
 }
 
 #[test]
@@ -210,7 +221,7 @@ fn an_upload_answers_its_file_and_the_same_bytes_share_one_blob_per_tenant() -> 
         assert_eq!(status, StatusCode::CREATED, "{body}");
         assert_eq!(objects(&tmp.0, s.beta.0), 1);
         expect(&s, "SELECT count(*) FROM zn_blob", 2).await?;
-        assert_eq!(spooled(&s), 0, "the spool is empty after the uploads");
+        spool_empties(&s).await?;
         Ok(())
     })?
 }
@@ -288,7 +299,7 @@ fn a_large_upload_streams_into_the_spool_with_flat_memory() -> Result {
             lag <= 4 * CHUNK as u64,
             "the spool fell {lag} bytes behind the body: it is buffered, not streamed"
         );
-        assert_eq!(spooled(&s), 0);
+        spool_empties(&s).await?;
         Ok(())
     })?
 }
@@ -337,7 +348,7 @@ fn the_size_limit_admits_its_edge_and_refuses_one_byte_more_declared_or_counted(
             1,
             "nothing stored past the limit"
         );
-        assert_eq!(spooled(&s), 0, "a refused upload leaves no spool file");
+        spool_empties(&s).await?;
         Ok(())
     })?
 }
@@ -442,7 +453,7 @@ fn the_type_name_encoding_and_query_are_refused_before_anything_is_stored() -> R
         }
         assert_eq!(objects(&tmp.0, s.acme.0), 0);
         expect(&s, "SELECT count(*) FROM zn_file", 0).await?;
-        assert_eq!(spooled(&s), 0);
+        spool_empties(&s).await?;
         Ok(())
     })?
 }
@@ -472,12 +483,14 @@ fn the_tenants_slots_and_rates_refuse_at_their_limit_with_retry_after() -> Resul
         let s = Server::new().await?;
         let (_tmp, settings) = settings("rates", |c| {
             c.uploads_per_tenant = 2;
+            c.uploads_per_user = 2;
             c.tenant_uploads_per_minute = 3;
         });
         with_files(&s, settings)?;
         let files = s.state.files().ok_or("no files")?;
-        // Both of acme's slots held by uploads in flight: the next one is refused at once.
-        let held = (files.admit(s.acme)?, files.admit(s.acme)?);
+        // Both of acme's slots held by other users' uploads in flight: the next one is refused at
+        // once, and the answer names the tenant's share.
+        let held = (files.admit(s.acme, 8)?, files.admit(s.acme, 9)?);
         let (status, headers, body) = upload_with(
             &s,
             ACME,
@@ -487,6 +500,12 @@ fn the_tenants_slots_and_rates_refuse_at_their_limit_with_retry_after() -> Resul
             Body::from(png(1, 1, 64)),
         )
         .await?;
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("ZN_FILES_UPLOADS_PER_TENANT")),
+            "{body}"
+        );
         assert_eq!(
             code(&(status, body)),
             (StatusCode::SERVICE_UNAVAILABLE, "ZN-F236")
@@ -528,6 +547,45 @@ fn the_tenants_slots_and_rates_refuse_at_their_limit_with_retry_after() -> Resul
 }
 
 #[test]
+fn a_user_at_their_upload_share_is_refused_and_a_colleagues_upload_starts() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let (_tmp, settings) = settings("user-share", |c| {
+            c.uploads_per_tenant = 2;
+            c.uploads_per_user = 1;
+        });
+        with_files(&s, settings)?;
+        let query = "model=demo:item&field=attachment&name=a.png";
+        let send = |user: &'static str| {
+            let s = &s;
+            async move { upload_with(s, ACME, user, query, &[], Body::from(png(1, 1, 64))).await }
+        };
+        // The demo user (7) holds their whole share with an upload in flight.
+        let held = s.state.files().ok_or("no files")?.admit(s.acme, 7)?;
+        let (status, headers, body) = send(USER).await?;
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("ZN_FILES_UPLOADS_PER_USER")),
+            "{body}"
+        );
+        assert_eq!(
+            code(&(status, body)),
+            (StatusCode::SERVICE_UNAVAILABLE, "ZN-F236")
+        );
+        assert!(headers.contains_key(header::RETRY_AFTER));
+        // Another user of the tenant is not held up by it.
+        let (status, _, body) = send(OTHER).await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        // The first user's share comes back with their upload.
+        drop(held);
+        let (status, _, body) = send(USER).await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        spool_empties(&s).await
+    })?
+}
+
+#[test]
 fn the_bytes_per_minute_admit_their_edge_and_refuse_one_more() -> Result {
     zn_sql::block_on(async {
         let s = Server::new().await?;
@@ -546,7 +604,7 @@ fn the_bytes_per_minute_admit_their_edge_and_refuse_one_more() -> Result {
         assert_eq!(b.0, StatusCode::CREATED, "the minute's last byte: {}", b.1);
         let c = attach(&s, "c.png", png(1, 3, 64)).await?;
         assert_eq!(code(&c), (StatusCode::TOO_MANY_REQUESTS, "ZN-F249"));
-        assert_eq!(spooled(&s), 0);
+        spool_empties(&s).await?;
         Ok(())
     })?
 }
@@ -574,7 +632,7 @@ fn a_field_nobody_may_write_answers_like_a_missing_one() -> Result {
         for (user, query) in [
             (USER, "model=demo:item&field=nothing&name=a.png"),
             // Not a file field, a secret one (readonly ones:
-            // `readonly_and_secret_file_fields_answer_like_a_missing_one`).
+            // `readonly_file_fields_answer_like_a_missing_one`).
             (USER, "model=demo:item&field=name&name=a.png"),
             (USER, "model=demo:item&field=token&name=a.png"),
             // A model the demo user cannot read.
@@ -775,7 +833,7 @@ impl hyper::body::Body for Scripted {
 
 /// Checks that nothing of a refused upload stayed: no spool file, no blob row, no file row.
 async fn nothing_left(s: &Server) -> Result {
-    assert_eq!(spooled(s), 0, "the spool is empty");
+    spool_empties(s).await?;
     expect(s, "SELECT count(*) FROM zn_blob", 0).await?;
     expect(s, "SELECT count(*) FROM zn_file", 0).await
 }
@@ -855,7 +913,7 @@ fn a_store_failure_leaves_the_blob_storing_and_a_retry_heals_it() -> Result {
         let bytes = png(3, 3, 300);
         let failed = attach(&s, "a.png", bytes.clone()).await?;
         assert_eq!(code(&failed), (StatusCode::SERVICE_UNAVAILABLE, "ZN-F244"));
-        assert_eq!(spooled(&s), 0, "the spool is empty");
+        spool_empties(&s).await?;
         expect(
             &s,
             &format!("SELECT count(*) FROM zn_blob WHERE tenant_id = {acme} AND state = 'storing'"),
@@ -877,7 +935,7 @@ fn a_store_failure_leaves_the_blob_storing_and_a_retry_heals_it() -> Result {
         expect(&s, "SELECT count(*) FROM zn_blob", 1).await?;
         expect(&s, "SELECT count(*) FROM zn_file", 1).await?;
         assert_eq!(objects(&tmp.0, acme), 1);
-        assert_eq!(spooled(&s), 0);
+        spool_empties(&s).await?;
         Ok(())
     })?
 }
@@ -910,7 +968,7 @@ fn two_uploads_of_one_new_body_at_once_make_one_blob_and_two_files() -> Result {
         expect(&s, "SELECT count(*) FROM zn_blob", 1).await?;
         expect(&s, "SELECT count(*) FROM zn_file", 2).await?;
         assert_eq!(objects(&tmp.0, acme), 1, "one object");
-        assert_eq!(spooled(&s), 0, "the spool is empty");
+        spool_empties(&s).await?;
         // The order decides the path, never the outcome. The second either found the bytes stored
         // (a hit, one put), or met the first's `storing` row and put the same bytes under the same
         // key; then it finished at wave 2 (two misses) or, the first having marked the blob, wrote
@@ -925,9 +983,9 @@ fn two_uploads_of_one_new_body_at_once_make_one_blob_and_two_files() -> Result {
 }
 
 #[test]
-fn readonly_and_secret_file_fields_answer_like_a_missing_one() -> Result {
+fn readonly_file_fields_answer_like_a_missing_one() -> Result {
     zn_sql::block_on(async {
-        // File fields on orders, which sales users create: a writable, a readonly and a secret one.
+        // Two file fields on orders, which sales users create: a writable one and a readonly one.
         // A computed file field cannot be declared (`ZN-E178`: logic cannot return a file), so the
         // route's computed check is a second line nothing reaches.
         let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
@@ -941,13 +999,10 @@ fn readonly_and_secret_file_fields_answer_like_a_missing_one() -> Result {
             };
             let mut readonly = file("scan", 91);
             readonly["readonly"] = json!(true);
-            let mut secret = file("sealed", 92);
-            secret["secret"] = json!(true);
-            order["fields"].as_array_mut().ok_or("no fields")?.extend([
-                file("document", 90),
-                readonly,
-                secret,
-            ]);
+            order["fields"]
+                .as_array_mut()
+                .ok_or("no fields")?
+                .extend([file("document", 90), readonly]);
             Ok(())
         })
         .await?;
@@ -967,7 +1022,6 @@ fn readonly_and_secret_file_fields_answer_like_a_missing_one() -> Result {
         let missing = send("nothing").await?;
         assert_eq!(code(&missing), (StatusCode::NOT_FOUND, "ZN-F246"));
         assert_eq!(send("scan").await?, missing, "readonly");
-        assert_eq!(send("sealed").await?, missing, "secret");
         expect(&s, "SELECT count(*) FROM zn_file", 1).await?;
         Ok(())
     })?

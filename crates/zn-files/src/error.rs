@@ -23,8 +23,8 @@ pub enum FilesError {
     /// `ZN-F235`: the body came slower than `ZN_FILES_UPLOAD_MIN_RATE` over a window, or passed
     /// `ZN_FILES_UPLOAD_TIMEOUT_MS`.
     TooSlow { setting: &'static str },
-    /// `ZN-F236`: no upload slot, for the process (`total`) or for the tenant's share.
-    Busy { tenant: bool },
+    /// `ZN-F236`: no upload slot, and which bound on them refused.
+    Busy(Slots),
     /// `ZN-F237`: the spool (or the tenant's share of it) is full, or its disk is.
     SpoolFull,
     /// `ZN-F238`: an image over `ZN_FILES_IMAGE_PIXELS` or `ZN_FILES_IMAGE_SIDE`.
@@ -61,6 +61,29 @@ pub enum FilesError {
     MixedTenants,
 }
 
+/// A bound on the uploads at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slots {
+    /// Every slot of the process is taken.
+    Process,
+    /// The tenant holds its share of them.
+    Tenant,
+    /// The user holds their share of the tenant's.
+    User,
+}
+
+impl Slots {
+    /// The setting that says how many.
+    #[must_use]
+    pub fn setting(self) -> &'static str {
+        match self {
+            Self::Process => "ZN_FILES_UPLOADS",
+            Self::Tenant => "ZN_FILES_UPLOADS_PER_TENANT",
+            Self::User => "ZN_FILES_UPLOADS_PER_USER",
+        }
+    }
+}
+
 /// The register's codes, so the server and the tests name them once.
 pub mod code {
     pub const NOT_CONFIGURED: &str = "ZN-F230";
@@ -94,7 +117,7 @@ impl FilesError {
             Self::Name(_) => code::NAME,
             Self::Extension { .. } => code::EXTENSION,
             Self::TooSlow { .. } => code::TOO_SLOW,
-            Self::Busy { .. } => code::BUSY,
+            Self::Busy(_) => code::BUSY,
             Self::SpoolFull => code::SPOOL_FULL,
             Self::Image { .. } => code::IMAGE,
             Self::Encoded => code::ENCODED,
@@ -113,7 +136,7 @@ impl FilesError {
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::Busy { .. } | Self::SpoolFull | Self::Store(_) | Self::Steps { .. } => {
+            Self::Busy(_) | Self::SpoolFull | Self::Store(_) | Self::Steps { .. } => {
                 Some(Duration::from_secs(1))
             }
             Self::Rate { retry, .. } => Some(*retry),
@@ -151,15 +174,16 @@ impl fmt::Display for FilesError {
                 "{}: the upload was too slow and was stopped ({setting})",
                 code::TOO_SLOW
             ),
-            Self::Busy { tenant } => write!(
+            Self::Busy(slots) => write!(
                 f,
-                "{}: {}; retry shortly",
+                "{}: {} ({}); retry shortly",
                 code::BUSY,
-                if *tenant {
-                    "this tenant holds its share of the upload slots"
-                } else {
-                    "every upload slot is in use"
-                }
+                match slots {
+                    Slots::Process => "every upload slot is in use",
+                    Slots::Tenant => "this tenant holds its share of the upload slots",
+                    Slots::User => "this user holds their share of the upload slots",
+                },
+                slots.setting()
             ),
             Self::SpoolFull => write!(
                 f,
@@ -233,6 +257,14 @@ pub(crate) fn spool_io(e: &std::io::Error) -> FilesError {
     }
 }
 
+/// A failed spool step: one that panicked is the spool failing (an internal error), not the store.
+pub(crate) fn spool_step(e: FilesError) -> FilesError {
+    match e {
+        FilesError::Store(_) => FilesError::Spool(std::io::ErrorKind::Other),
+        e => e,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,8 +289,9 @@ mod tests {
                 Some("ZN-F234"),
             ),
             (FilesError::TooSlow { setting: "x" }, Some("ZN-F235")),
-            (FilesError::Busy { tenant: true }, Some("ZN-F236")),
-            (FilesError::Busy { tenant: false }, Some("ZN-F236")),
+            (FilesError::Busy(Slots::Process), Some("ZN-F236")),
+            (FilesError::Busy(Slots::Tenant), Some("ZN-F236")),
+            (FilesError::Busy(Slots::User), Some("ZN-F236")),
             (FilesError::SpoolFull, Some("ZN-F237")),
             (FilesError::Image { setting: "x" }, Some("ZN-F238")),
             (FilesError::Encoded, Some("ZN-F239")),
@@ -313,9 +346,22 @@ mod tests {
     #[test]
     fn busy_and_rates_say_when_to_retry() {
         assert_eq!(
-            FilesError::Busy { tenant: false }.retry_after(),
+            FilesError::Busy(Slots::User).retry_after(),
             Some(Duration::from_secs(1))
         );
+        // Each bound names its own setting, so the operator knows which one to raise.
+        for (slots, whose, setting) in [
+            (Slots::Process, "every upload slot", "(ZN_FILES_UPLOADS)"),
+            (
+                Slots::Tenant,
+                "this tenant",
+                "(ZN_FILES_UPLOADS_PER_TENANT)",
+            ),
+            (Slots::User, "this user", "(ZN_FILES_UPLOADS_PER_USER)"),
+        ] {
+            let text = FilesError::Busy(slots).to_string();
+            assert!(text.contains(whose) && text.contains(setting), "{text}");
+        }
         assert_eq!(
             FilesError::SpoolFull.retry_after(),
             Some(Duration::from_secs(1))
@@ -342,6 +388,17 @@ mod tests {
             !mismatch.to_string().contains("t/1/2"),
             "the key stays in the log"
         );
+    }
+
+    #[test]
+    fn a_spool_step_that_panicked_is_the_spool_failing() {
+        let panicked = spool_step(FilesError::Store("stopped".into()));
+        assert!(matches!(
+            panicked,
+            FilesError::Spool(std::io::ErrorKind::Other)
+        ));
+        let busy = spool_step(FilesError::Steps { tenant: true });
+        assert!(matches!(busy, FilesError::Steps { tenant: true }));
     }
 
     #[test]

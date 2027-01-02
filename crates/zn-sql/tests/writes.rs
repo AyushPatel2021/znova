@@ -1221,13 +1221,13 @@ async fn a_write_that_waited_judges_a_negated_exists_on_the_new_version_of_the_r
                 }
             })
         };
-        let moves = async {
+        let commits = async {
             until_one_waits(&watch).await?;
             mover.commit().await?;
             Ok::<(), Box<dyn Error>>(())
         };
-        let (touched, moved) = tokio::join!(waits, moves);
-        moved?;
+        let (touched, committed) = tokio::join!(waits, commits);
+        committed?;
         assert_eq!(touched?, 0, "{what}: a row that left the rule");
         tx.rollback().await?;
     }
