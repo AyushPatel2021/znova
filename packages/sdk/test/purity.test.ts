@@ -301,6 +301,18 @@ test("the bundle's model() refuses a definition, section or entry that is not pl
   assert.throws(() => runtime.model("t:d2", { computes: getter({}, "t") }), /a section of a definition has a getter or a setter/);
   assert.throws(() => runtime.model("t:d3", { computes: { t: getter({ uses: () => [] }, "get") } }), /an entry of a section has a getter or a setter/);
   assert.equal(ran, false);
+  // `capabilities` may hold a condition, which the build has evaluated; what else a function can be is refused there too.
+  const locked = Object.assign(() => 0, { note: { at: 1 } });
+  assert.equal(runtime.model("t:l", { capabilities: { immutableWhen: locked, history: true }, computes: box }).def, runtime.definition("t:l"));
+  assert.ok(Object.isFrozen(locked) && Object.isFrozen(locked.note));
+  assert.throws(() => runtime.model("t:l2", { capabilities: { immutableWhen: getter(() => 0, "note") } }), /a function of a section has a getter or a setter/);
+  assert.throws(() => runtime.model("t:l3", { capabilities: { immutableWhen: Object.setPrototypeOf(() => 0, base) as object } }), /a function of a section inherits from something other than a plain function/);
+  assert.throws(() => runtime.model("t:l4", { capabilities: getter({}, "immutableWhen") }), /a section of a definition has a getter or a setter/);
+  assert.throws(() => runtime.model("t:l5", { capabilities: Object.assign(() => 0, { immutableWhen: () => 0 }) }), /a section of a definition is a function/);
+  assert.equal(ran, false);
+  for (const section of ["fields", "computes", "defaults", "checks", "suggest", "actions", "access", "principal"]) {
+    assert.throws(() => runtime.model(`t:l_${section}`, { [section]: { t: () => 0 } }), /an entry of a section is a function, not plain data/, section);
+  }
   // A class instance as a section.
   assert.throws(() => runtime.extend("t:e", { computes: new (class Box {})() }), /a section of a definition inherits/);
   // Plain data: literals, null prototypes, arrays, primitives and the field chains' proxies pass, and are frozen.
@@ -451,4 +463,39 @@ test("arguments in a class static block or field initializer never reaches the c
     assert.equal(item?.unreadable, true, bodies[i]);
     assert.match(item?.what ?? "", /^cannot be stripped of its types as Node loads it \('arguments' is only allowed in functions and class methods\)/, bodies[i]);
   });
+});
+
+// ── Sections that hold a function: the conditions of `capabilities` | #1060 ──
+
+/** `crm:loan` with `capabilities` as written and a default, so the module has a bundle. */
+const LOAN = (capabilities: string): string =>
+  `import { f, model } from "@znova/sdk";\nexport const Loan = model("crm:loan", {\n  label: "Loan",\n  help: "A tool lent",\n  display: "code",\n  fields: {\n    code: f.string("Code").help("Its code").pii(false).required().max(20),\n    places: f.int("Places").help("Decimal places").required(),\n    closed: f.bool("Closed").help("Given back").required(),\n    logo: f.file("Logo").help("A picture").pii(false),\n    color: f.string("Colour").help("The main colour").pii(false),\n  },\n  capabilities: ${capabilities},\n  defaults: { closed: { get: () => false } },\n  checks: { code_unique: { unique: ["code"], message: "Once" } },\n});\n`;
+
+test("a model that declares immutableWhen, alone or beside every other capability, builds with logic", async () => {
+  const every = `{ history: true, timeline: true, search: ["code"], embed: ["code"], files: true, analytics: true, immutableWhen: (l) => l.closed.is(true), brand: { logo: "logo", color: "color", accent: "color" }, currency: { code: "code", decimals: "places" } }`;
+  for (const capabilities of ["{ immutableWhen: (l) => l.closed.is(true) }", every]) {
+    await withScratch(async (dir) => {
+      const root = writeModule(join(dir, "crm"), { "module.ts": MODULE_TS("crm"), "models/loan.ts": LOAN(capabilities) });
+      const built = await build({ dir: root });
+      assert.deepEqual(built.manifest.models?.[0]?.capabilities?.immutable_when, ["closed", "=", true], capabilities);
+    });
+  }
+});
+
+test("no file of the bundle swaps or marks a model's immutableWhen after model() kept it", async () => {
+  const cases: readonly [string, RegExp][] = [
+    ["Loan.def.capabilities.immutableWhen = () => 0;", /TypeError: Cannot assign to read only property 'immutableWhen'/],
+    ["Loan.def.capabilities.immutableWhen.seen = 1;", /TypeError: Cannot add property seen, object is not extensible/],
+  ];
+  for (const [line, message] of cases) {
+    await withScratch(async (dir) => {
+      const root = writeModule(join(dir, "crm"), { "module.ts": MODULE_TS("crm"), "models/loan.ts": LOAN("{ immutableWhen: (l) => l.closed.is(true) }"), "logic/swap.ts": `${line}\nexport function noop() {}\n` });
+      await assert.rejects(() => build({ dir: root }), (error: unknown) => {
+        const text = error instanceof Error ? error.message : String(error);
+        assert.match(text, /^ZN-M040: the top-level code of the logic threw at logic\/swap\.ts:1:/);
+        assert.match(text, message);
+        return true;
+      });
+    });
+  }
 });
