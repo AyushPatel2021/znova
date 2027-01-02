@@ -12,11 +12,14 @@ fn say(line: &str) {
     out.flush().unwrap();
 }
 
-/// The newest test binary `name` beside this one.
+/// The newest test binary `name` of this package: `build/<package>/<hash>/out/<name>-<hash>`, as this one.
 fn binary(name: &str) -> PathBuf {
     let here = std::env::current_exe().unwrap();
-    let mut found: Vec<_> = std::fs::read_dir(here.parent().unwrap())
+    let mut found: Vec<_> = std::fs::read_dir(here.ancestors().nth(3).unwrap())
         .unwrap()
+        .flatten()
+        .filter_map(|e| std::fs::read_dir(e.path().join("out")).ok())
+        .flatten()
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
