@@ -247,3 +247,105 @@ fn a_request_in_flight_is_answered_before_a_serving_server_ends() -> Result {
         Ok(())
     })?
 }
+
+// Measurement only, never merged: signal to exit with a large breached list.
+
+fn read_so_far(pid: u32) -> Result<u64> {
+    let io = std::fs::read_to_string(format!("/proc/{pid}/io"))?;
+    let line = io.lines().next().ok_or("no io")?;
+    Ok(line.trim_start_matches("rchar: ").parse()?)
+}
+
+async fn measured(
+    db: &TestDb,
+    list: &str,
+    warm: &str,
+    mark: &str,
+    signal: &str,
+) -> Result<(u128, u64, String)> {
+    let (path, port) = (scratch()?, free_port()?);
+    let extra = [
+        ("ZN_BREACHED_FILE", list),
+        ("ZN_TENANT_CACHE_WARM_MS", warm),
+    ];
+    let mut server = Server::start(db, &path, port, &extra)?;
+    server.logs(mark).await?;
+    let pid = server.process.id();
+    let mut read = 0;
+    if list != "off" {
+        let base = read_so_far(pid)?;
+        for _ in 0..20_000 {
+            read = read_so_far(pid)? - base;
+            if read > 8 << 20 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    let at = std::time::Instant::now();
+    server.signal(signal)?;
+    let status = loop {
+        if let Some(status) = server.process.try_wait()? {
+            break status;
+        }
+        if at.elapsed() > Duration::from_secs(120) {
+            return Err(format!("still running: {}", server.logged()?).into());
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    };
+    let took = at.elapsed().as_millis();
+    let log = server.logged()?;
+    let said = format!(
+        "{status}, check finished {}, check told to stop {}, during the start {}",
+        log.contains("list verified"),
+        log.contains("list check stopped"),
+        log.contains("stopped during the start"),
+    );
+    Ok((took, read >> 20, said))
+}
+
+#[test]
+fn measure_the_stop_with_a_large_list() -> Result {
+    use std::io::Write as _;
+    zn_sql::block_on(async {
+        const LINES: u64 = 30_000_000;
+        let mut out = String::from("\n");
+        let db = database().await?;
+        let (path, port) = (scratch()?, free_port()?);
+        zn_migrate(&db, &config(&db, &path, port, &[])?).await?;
+        let (from, to) = (path.0.join("../measure-in"), path.0.join("../measure-list"));
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&from)?);
+        for i in 0..LINES {
+            writeln!(file, "{:016X}{:024}:3", i * (u64::MAX / LINES), 0)?;
+        }
+        file.flush()?;
+        drop(file);
+        let began = std::time::Instant::now();
+        let built =
+            zn_auth::breached::build(&from, &to, &zn_auth::breached::BuildOptions::default())?;
+        out += &format!("{built:?} in {:?}\n", began.elapsed());
+        std::fs::remove_file(&from)?;
+        let began = std::time::Instant::now();
+        zn_auth::breached::check(&to, &zn_auth::breached::Settings::default())?;
+        out += &format!("one whole check: {:?}\n", began.elapsed());
+        let list = to.display().to_string();
+        for (name, list, warm, mark) in [
+            ("start", list.as_str(), "600000", "time zone table read"),
+            ("serving", list.as_str(), "0", "body check goes on past"),
+            ("serving, no list", "off", "5000", "serving"),
+        ] {
+            for signal in ["TERM", "INT"] {
+                for _ in 0..5 {
+                    match measured(&db, list, warm, mark, signal).await {
+                        Ok((ms, read, said)) => {
+                            out += &format!("{name} {signal}: {ms} ms, {read} MiB read, {said}\n");
+                        }
+                        Err(e) => out += &format!("{name} {signal}: ERROR {e}\n"),
+                    }
+                }
+            }
+        }
+        std::fs::remove_file(&to)?;
+        Err(out.into())
+    })?
+}
