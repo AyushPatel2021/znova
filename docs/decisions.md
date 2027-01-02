@@ -22,7 +22,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 4.3 Client paths: `/<app>/<screen>[/<id>|/new]`, the entry page for every extensionless `GET` outside the server's roots (the same bytes for every path, no record read), path segments declared by apps and screens in `apps.ts` (grammar, defaults, unique, former segments, kept across a model rename), the kind a screen path opens (the user's last, else the screen's first), the screen a reference opens under (the current app, else the model's home), the id segment (a positive safe integer), the build plan.
   - 4.4 The views pipeline: each view's template tree in the manifest (`template`, nodes with lines), module patches (`view_patches`: add, swap, remove, set, move, wrap) merged by zn-engine in module order with stand-ins, slots and each module's perspective, conflicts refused whatever the order, ids, the element and URL policy shared by the build and `zn check`, the components registry, the bounds, `ZN-E530`-`ZN-E539`, the build plan; the client compile left to the frontend phase.
   - 4.5 Where an opened screen appears: the six targets (`current`, `new`, `main`, `pane`, `fullscreen`, `inline`) in one table shared by zn-engine and the SDK, an ordered set declared by an action (the first the default, the rest allowed and the fallback order, `current` when left out), narrowing by a view's `action-button` and by the answer's `open`, never widening, the answer's `open` checked in process (`zn check` `ZN-E564`-`ZN-E566`, the SDK's mirror `ZN-M221`-`ZN-M223`, run time `ZN-L630`-`ZN-L633`), the client's order and fallbacks, the build plan.
-- 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
+- 5. Migrations and upgrades: planner, indexes for declared paths, install executor, an older binary on a newer database, the release before, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
   - 7.1 Framework tables, tenants and the caller: control tables, roles and connections, tenant resolution, sign-in, caches, holds, principal.
@@ -10316,7 +10316,8 @@ election (nothing stored).
   When the owner replaces an extended model (same id, new stable id) the build stops (`ZN-M031`) until
   `--retire <model id>` confirms. Every copy of the owner's lockfile on the module path must agree.
 - Drops are soft: retire first, archive values for 30 days, purge only in an explicit, human-approved step.
-- Every release is expand, then backfill, then contract. Release N works against schema N-1 and N.
+- Every release is expand, then backfill, then contract. Release N works against schema N-1 and N. The bound is one
+  release, and it ends with the contract of N ("The release before serves until the contract" below).
   Start checks that refuse what they do not know honour this too: the across role check tolerates a
   reviewed-shape definer a newer release added (section 7.1 "Held tenants listed across tenants").
   `lock_timeout` 3 s with five retries and jitter (section 8 "Limits per lane"), `CONCURRENTLY` (its steps
@@ -10375,10 +10376,11 @@ election (nothing stored).
     `server-0002-control-reads`, last in the order; they hold no row data and no secret, the control
     role already lists the tenants, and the application role still reaches none of them (`ZN-H434`). A fresh database (`42P01`) or the grant not yet applied
     (`42501`) reads as "not migrated". `zn_install::fit` (pure, the executor's own rules) compares the
-    installed state with the module path: the same target, or an older release of the installed modules
-    (only lower versions: during a rolling deploy release N-1 runs against schema N, above),
-    serves; a release toward another target still `expanding` serves only when the settled
-    one is this target or newer, as the executor's start does today. Anything else is **behind**:
+    installed state with the module path: the same target, or the release directly before the installed
+    one until the contract ran ("The release before serves until the contract" below: during a rolling
+    deploy release N-1 runs against schema N),
+    serves; beside a release toward another target still `expanding` only the settled one's own target
+    serves, as in the executor (an older one is `ZN-M085`: the contract it needed kept has run). Anything else is **behind**:
     framework migrations pending, nothing installed, a target not installed yet, this target's own
     release still expanding, a module removed, or **this target while a run holds the migration lock**
     (`Behind::Running`): the executor records the release `expanded` before its data half (recompute,
@@ -10387,8 +10389,9 @@ election (nothing stored).
     to the end. A newer release (an older binary in a rolling deploy) still serves while a run holds
     the lock, so the pods of the previous release keep their capacity. Behind, the server binds its API
     listener and serves a waiting router: `/health/live` answers `200`, `/health/ready` and every other
-    path `503 ZN-H495` with a generic message ("not one this release serves; run zn migrate"): the
-    readiness route is unauthenticated, so what is behind is named only in the log. It checks again with backoff (1 s, doubling,
+    path `503 ZN-H495` with a generic message ("not one this release serves; the server's log says what to run"): the
+    readiness route is unauthenticated, so what is behind and which command helps are only in the log (on a newer
+    database this release's own `zn migrate` would refuse too, #986). It checks again with backoff (1 s, doubling,
     jittered, at most `ZN_SCHEMA_CHECK_MAX_MS`, 30 s by default, 1,000 to 600,000, `ZN-H501` inside
     `ZN-H430`); a check that fails on the database is logged (`ZN-H502`) and tried again. It never
     takes the migration lock and never waits on DDL. Once the schema fits, the start goes on as today
@@ -11131,9 +11134,10 @@ election (nothing stored).
     script, a newline and the contract script) approved by a human (`ZN-M071`). A target that no longer
     holds an installed module is refused (`ZN-M084`), and so is one that lowers a module's version while
     raising another (`ZN-M085`), unless `Options::downgrade` (an explicit `zn` decision, never startup).
-    Reason: an empty or mistyped module path would otherwise retire every model with an R0 plan. A
-    target that only lowers versions is an older release starting during a rolling deploy: it plans,
-    applies and syncs nothing and serves against the installed (newer, not yet contracted) schema. A
+    Reason: an empty or mistyped module path would otherwise retire every model with an R0 plan. The
+    release directly before the installed one, until the contract ran, is a rolling deploy's: it plans,
+    applies and syncs nothing and serves against the installed schema ("The release before serves until
+    the contract" below); any other target that only lowers versions is `ZN-M085` too. A
     module with models or extensions must ship its `schema.lock.json` (`ZN-M082`), since the retired ids
     tell a retirement from an unrecorded rename. The data connection must be a role row-level security
     filters (`ZN-M087`).
@@ -11143,12 +11147,71 @@ election (nothing stored).
     over about half a minute). The release row is written `expanding` before the first step, with the
     state it leads to, and becomes `expanded` once every step is in place. A run that stopped resumes on
     the next run, but only toward the same target and plan (`ZN-M086`): ops are skipped by name, so a
-    different target could bind to half-built objects of the first one. The settled release, or an
-    older one, still starts meanwhile and serves without planning (a half-applied expand only adds). Reason for recording first: the reviewer
+    different target could bind to half-built objects of the first one. The settled release still
+    starts meanwhile and serves without planning (a half-applied expand only adds); the release before it
+    does not, since the settled one was contracted before the new one was recorded. Reason for recording first: the reviewer
     of PR #19 found that otherwise an edited target after a failed install silently reuses them. Its contract steps run when the
     next, different target is applied (the release before it has stopped by then), or at once when
     asked (`Options::contract`: one process, or `zn migrate --contract`); then it is `contracted`. The
     server's startup applies expand only, because an older release may still be serving.
+  - **The release before serves until the contract (lead, 2026-12-31, #265).** A target serves with nothing planned,
+    applied or synced when it is the release directly before the installed one, and only while the installed one is
+    `expanded`. Until then any target that only lowered versions served, however old.
+    - *Why one release.* The contract of release N runs once N-1 stopped, and drops what only N-1 needed. A release two
+      behind reads columns the first contract already dropped, so it would start and then fail on its first request. A
+      wait not ready with the reason in the log is better than a server that answers `500`.
+    - *The proof that it is older* (`zn_install`'s `stand.rs`, one pure function for the executor and for `fit`): a
+      release was recorded before the installed one (never the empty state of a first release) and went to exactly
+      these modules; the installed one is `expanded` and nothing expands after it; no module of the target has a higher
+      version, and at least one has a lower one or is missing. A V2 that only added a module can so be rolled back
+      too. An edit undone at the same version is a new plan, since nothing shows which of the two is older.
+    - *Past it* the answer is `ZN-M085` (`ZN-M084` for a missing module), and a server that does not migrate waits
+      (`ZN-H495`). The newest three releases a run and a start read anyway decide it: no statement more.
+    - *`--downgrade` one step back answers as without it.* It serves, nothing is contracted, and the output names the
+      way to a real downgrade: `zn migrate --contract` with the installed release and its `zn`, then `zn migrate
+      --downgrade` with the older one. A rollback must never force the contract that drops what the older release
+      needs. `zn migrate --contract` says before it runs that the release before cannot start afterwards.
+  - **An older binary on a newer database (lead, 2026-12-31, #986).** A database is newer when `zn_migration` holds ids
+    the binary does not know. Its planner is then older than the one that made the schema, so what it calls unwanted
+    may be the newer one's own work: before this, an older `zn` with the same modules planned to drop the path indexes
+    a newer planner had added, and a start that migrates recorded that plan unasked. Now such a binary plans only a downgrade
+    asked for.
+
+    | Target on a newer database | `zn migrate`, a start | with `--downgrade` |
+    |---|---|---|
+    | the installed modules, also while a later release is part way | serves, nothing planned | the same |
+    | the release before, until the contract | serves, nothing planned | the same |
+    | other modules, the installed release contracted | `ZN-M114` | plans and expands |
+    | other modules, the installed release `expanded` | `ZN-M114` | `ZN-M114`: the newer `zn` contracts first |
+    | anything else while a release is part way | `ZN-M114`: the newer `zn` finishes it | the same |
+
+    - *Serving writes nothing*: no release, no relaxed-column mark, no tenant moved. A tenant the newer run had not
+      reached stays where it is. The partition step still runs, on purpose: the partitions of the coming months are
+      needed whichever `zn` runs, and making one only adds.
+    - *`--contract` is refused for every target.* A contract runs the steps of the newer `zn`'s release and closes what
+      its servers may still need. A release the newer `zn` left part way is never finished by the older one either,
+      also when its steps could be read.
+    - *A downgrade keeps the path indexes it does not know* (`PlanInput::keep_path_indexes`): they stay in the database
+      and in the recorded state, so the newer `zn` rebuilds none when it comes back. An index whose field lost its
+      bound is still dropped, since a long value would make an insert fail. That promise is for path indexes only:
+      the plain and unique indexes of fields the older modules do not have go with the downgrade's own contract, and
+      the newer release builds them again.
+    - *Diverged histories.* A binary that has framework migrations of its own to apply while the ledger holds unknown
+      ones comes from another line of development. The runner refuses before the first entry (`ZN-M114`), and a start
+      that migrates nothing waits.
+    - *How it is known.* The run's first statement and the start's one statement return the unknown ids, so nothing is
+      sent more; an idle `zn migrate` stays at 7 statements. `Executor::with_framework` gives the executor the list of
+      its binary, through `zn_server::startup::executor` everywhere outside tests.
+    - *The id is the signal.* A `zn` that is newer only in its planner adds no migration, so an older one does not see
+      it. A planner change an older planner would undo therefore ships with a framework migration of its own.
+    - *An id is never removed or renamed* once it is on `main`, also when its migration does nothing any more: the
+      ledger of every upgraded database keeps the id, so a binary without it would read each of them as newer and
+      refuse the next target. A pinned list of every id holds it (`migrate.rs`,
+      `a_framework_migration_id_is_never_removed_or_renamed`); a new id is added to it, none leaves it.
+    - *`zn plan` shows no plan that no run would apply.* It names the refusal of `zn migrate` and, when `--downgrade`
+      is refused too, that one as well with no steps; otherwise the plan is the one `--downgrade` starts from.
+    - *Rejected:* a version number in the database (the ledger already says it, and two numbers can disagree), and
+      refusing every start of an older binary, which would end the rolling deploy and the rollback.
   - **The dev flag** is a row `dev` in the control table `zn_flag (name, set_at)` (owner only, a check
     allows only known names), set by an explicit owner action (`Executor::mark_dev`, later a `zn`
     command), never from the environment or a default. The application role reaching `zn_flag` or
@@ -11559,7 +11622,9 @@ election (nothing stored).
       (a role record relabelled by hand, a schedule state deleted) is repaired at the next change of
       the key, or at once by `zn migrate --all-tenants` (`zn_install::Tenants::All`: the finished
       targets are not read and every tenant moves and is recorded again).
-    - *An older binary* (2026-12-15): a binary from before `zn_tenant_sync` (or after a change in
+    - *An older binary* (2026-12-15; since #986 one that finds framework migrations it does not know moves no
+      tenant at all, "An older binary on a newer database", so this is for the binaries before that and for two
+      binaries with the same migrations): a binary from before `zn_tenant_sync` (or after a change in
       another crate shipped without raising `SYNC_VERSION`) that runs against the database after it
       walks every tenant with its own code
       (its schedule list may delete a newer schedule, say) and leaves the rows as they were, so the
@@ -13806,7 +13871,13 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   and the user it creates carry `created_by = 0`, which marks bootstrap records. The tenant and its
   host are created in one statement (`Control::create_tenant_with_host`), and a tenant is added only
   to the installed release (`zn migrate` first; an older module path is refused), so creating one
-  never changes the schema the other tenants run on. The user's credential gets a random
+  never changes the schema the other tenants run on. For the same reason it applies no framework migration (lead,
+  2026-12-31, #986): it reads the ledger under the migration lock before the tenant row is written and refuses while
+  one is pending (`ZN-C708`) or when a newer `zn` applied one this `zn` does not know (`ZN-M114`). A release still
+  expanding, toward these modules or others, refuses the create too, before the row (`ZN-C708`, naming the release to
+  finish first): the tenant's run would move nothing, or finish that release for every tenant. If another release came
+  in between these checks and the tenant's own run, the run moves nothing and the answer is `ZN-M114`, or `ZN-C708`
+  while that release is not finished; the same host resumes later. The user's credential gets a random
   43-character password nobody sees, and one sign-in makes a full administrator session whose token
   is printed once on stdout only (never logged, redacted from `Debug`). It lasts 60 minutes unused;
   once used it lasts like any session (8 h idle, 7 days at most), and setting the password ends it,
@@ -16147,8 +16218,8 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
      writable, not computed or secret), all from caches: no statement. An upload to an unknown model or field, to one the caller cannot read, or to one
      they cannot write answers one way: `404 ZN-F246` with one text naming nothing (rule 9), the same code and
      timing as an unknown one, checked before the body is read. An upload slot (`ZN_FILES_UPLOADS`, a
-     share per tenant `ZN_FILES_UPLOADS_PER_TENANT`, through `zn-fair`) or `503 ZN-F236` with `Retry-After` at
-     once, never queued. A `Content-Encoding` on the body is refused (`415 ZN-F239`): nothing decompresses a
+     share per tenant `ZN_FILES_UPLOADS_PER_TENANT` and, inside it, one per user `ZN_FILES_UPLOADS_PER_USER`,
+     through `zn-fair`) or `503 ZN-F236` with `Retry-After` at once, never queued. A `Content-Encoding` on the body is refused (`415 ZN-F239`): nothing decompresses a
      request. The name is checked (below). A declared `Content-Length` above the limit is refused before a
      byte is read (`413 ZN-F231`).
   2. The body streams into a spool file (a directory of its own per instance under `ZN_FILES_SPOOL_DIR`, named by a random instance id made at start, `0600` files with random names) through a 64 KiB buffer,
@@ -16160,7 +16231,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
      `application/octet-stream` and the check worker decides, rejecting it (`type`) when the field's `mime`
      list does not hold what it finds. Spool bytes are reserved in 1 MiB steps against `ZN_FILES_SPOOL_BYTES`
      and its tenant share (`503 ZN-F237` when full). The spool file is removed on every exit path (a drop
-     guard) and the instance's own directory emptied at start and removed at stop; the sweep never reads another instance's
+     guard; on the blocking pool, "As built, step 3" *File steps hold a permit to the end*) and the instance's own directory emptied at start and removed at stop; the sweep never reads another instance's
      directory, so a spool dir on a shared mount is safe. The instance id is random at each start, so a restart
      leaves its old directory behind: only `zn maintain` clears the directories of dead instances (untouched for
      the upload timeout plus an hour).
@@ -16237,15 +16308,22 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   is never limited, only one request's size and the resources in flight):
   - `ZN_FILES_MAX_BYTES` 268435456 (256 MiB; 1024 to 5 TiB): one file, and a field's `max_bytes` lowers it.
   - `ZN_FILES_UPLOAD_TIMEOUT_MS` 5400000 (90 minutes; 10000 to 86400000) for the whole upload request, and
-    `ZN_FILES_UPLOAD_MIN_RATE` 65536 bytes a second over each 30 s window (1024 to 1073741824): slower is
-    `408 ZN-F235`. The files route is exempt from `ZN_BODY_LIMIT_BYTES` and `ZN_REQUEST_TIMEOUT_MS` and
+    `ZN_FILES_UPLOAD_MIN_RATE` 65536 bytes a second over each 30 s window (1024 to 1073741824), counting only the
+    time the server waits for the client's bytes: slower is `408 ZN-F235`. The files route is exempt from `ZN_BODY_LIMIT_BYTES` and `ZN_REQUEST_TIMEOUT_MS` and
     bounded by these instead. Why 64 KiB/s and 90 minutes: a weak mobile or rural uplink sits near or below 2
     Mbit/s (256 KiB/s), and cutting off an honest user for a slow link is a data cap in effect (rule 18), so the
     rate stays low and the total timeout admits the largest default upload at that rate (256 MiB at 64 KiB/s is
     68 minutes, inside 90). Abuse stays bounded by the minimum rate, the tenant's upload rate and the
     concurrency limits.
-  - `ZN_FILES_UPLOADS` 32 (1 to 4096) and `ZN_FILES_UPLOADS_PER_TENANT` 8 (1 to 4096, at most
-    `ZN_FILES_UPLOADS`); `ZN_FILES_DOWNLOADS` 256 (1 to 65536) and `ZN_FILES_DOWNLOADS_PER_TENANT` 64 (1 to 65536,
+  - `ZN_FILES_UPLOADS` 32 (1 to 4096), `ZN_FILES_UPLOADS_PER_TENANT` 8 (1 to 4096, at most
+    `ZN_FILES_UPLOADS`) and `ZN_FILES_UPLOADS_PER_USER` (1 to `ZN_FILES_UPLOADS_PER_TENANT`; unset, half of the
+    tenant's share and at least one, so 4, which follows a lowered tenant share). Why a share per user
+    (2027-01-01, #1008): an upload may take 90 minutes, so eight slow ones by one person kept every colleague at
+    `503 ZN-F236` that long. Half leaves one person several files at once and always leaves slots to the others;
+    a tenant share of one cannot be split, so there the first to come holds it. The user's share is taken first,
+    so a user at it never takes a slot of the tenant, not even for a moment. The pool by user has twice
+    `ZN_FILES_UPLOADS` permits: with the same total, a full process would be refused there first and never
+    counted for `files_uploads`, where an operator looks for it. `ZN_FILES_DOWNLOADS` 256 (1 to 65536) and `ZN_FILES_DOWNLOADS_PER_TENANT` 64 (1 to 65536,
     at most `ZN_FILES_DOWNLOADS`).
   - `ZN_FILES_SPOOL_BYTES` 4 GiB (64 MiB to 16 TiB) and `ZN_FILES_SPOOL_TENANT_BYTES` 1 GiB (64 MiB to
     `ZN_FILES_SPOOL_BYTES`), a tenant's share.
@@ -16594,12 +16672,16 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     `file` field, and a model the caller cannot read and create or update are one answer, `404 ZN-F246`, before
     the body is read (rule 9).
   - *Every step under a bound.* The body's frames wait at most to the pace's deadline; each spool write,
-    the flush and the sniff run within the request's end (`ZN_FILES_UPLOAD_TIMEOUT_MS`, then `408 ZN-F235`);
+    the file's creation and the sniff run within the request's end (`ZN_FILES_UPLOAD_TIMEOUT_MS`, then `408 ZN-F235`);
+    only the time spent waiting for the client's bytes counts in a rate window (2027-01-01; `zn_files::Pace::step`),
+    since each of these steps may wait half the store timeout for its permit, as long as a window, and a client
+    that sent at once would be told it was too slow; it all counts toward the request's end, so a stalled disk
+    holds an upload no longer than that;
     each store call within `ZN_FILES_STORE_TIMEOUT_MS` (`503 ZN-F244`). A local store call runs on the
-    blocking pool, which cannot cancel it: past its timeout the upload answers and gives back its slot while
-    the thread finishes the `fsync` or link on its own.
+    blocking pool, which cannot cancel it: past its timeout the upload answers while the thread
+    finishes the `fsync` or link on its own, and its slot comes back with its spool file's removal (next point).
   - *File steps hold a permit to the end* (2026-12-25, rule 18). Every blocking file step (each local store
-    call, each chunk read, each spool write and the sniff) first takes a permit of `ZN_FILES_STORE_STEPS` 64
+    call, each chunk read, a spool file made, written, sniffed or removed) first takes a permit of `ZN_FILES_STORE_STEPS` 64
     (1 to 4096) and of its tenant's `ZN_FILES_STORE_STEPS_PER_TENANT` 16 (1 to `ZN_FILES_STORE_STEPS`)
     (`zn_files::Steps`, on `zn-fair`), waiting at most half of `ZN_FILES_STORE_TIMEOUT_MS`, else `503 ZN-F250`
     with `Retry-After` and nothing run. The permit moves into the blocking thread and comes back only when the
@@ -16608,9 +16690,27 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     `ZN_BLOCKING_THREADS` 512 (16 to 65536, the runtime's own default; both binaries read it before they build
     their runtime), and with a filestore `ZN_FILES_STORE_STEPS` must be at most half of it (`ZN-H430` at
     start): password hashing (its own `zn-fair` share), sandbox builds and name lookups keep the other half.
-    Uploads do not count apart: an upload holds a thread only inside one of these steps. Spool writes are awaited
+    Uploads do not count apart: an upload holds a thread only inside one of these steps. *Making and removing
+    the spool file are such steps too* (2027-01-01, #1007): on an async thread, a hung spool disk stopped as many
+    threads as there were uploads, and with them every other request. The open file, its path, the spool bytes
+    and the upload slot are one value that moves into both steps, so a request cut while its file is made never
+    gives the slot back while the file exists. The steps on one spool file (each write, the sniff, the store's
+    `fsync` and link, the removal) take turns (`zn_files::steps::Turns`), and the turn goes with the blocking
+    thread as the permit does, so after a cut in the middle of a write the removal first waits for that write to
+    end: the slot and the bytes never come back while a step still has the file open. The turn is taken before
+    the permit, so nobody waits for a turn holding one. A stored upload's removal is awaited before the answer, so the
+    client's next file finds its slot free, but for one second at most (`zn_files::spool::REMOVE_WAIT`, a constant
+    and no setting: it only decides when a stored file's answer stops waiting), and it never changes the answer;
+    past that, and after a refusal or a cut, the removal is a task of its own that asks for its permit until it
+    has one. Each such task holds an upload slot, so they are never more than `ZN_FILES_UPLOADS`; each try that
+    gets none (one per half store timeout) is one more refusal of the pool `files_steps`, so on a stalled disk that
+    count grows with no request refused. What a stop leaves goes with the instance's directory, which
+    `Files::close` removes on the thread that stops the server, outside the steps: serving has ended by then, so
+    it holds up no request. The cost: on a stalled disk a refused upload's slot comes back
+    when the disk does, which is the bound we want. Spool writes are awaited
     one at a time, and every spool write runs as one of these steps, so every write is inside the bound. Metrics:
-    the pool `files_steps`. Design toolkit (section 12): bulkhead (the file work's half of the pool and a share
+    the pool `files_steps`, and `files_uploads` and `files_uploads_user` for the upload slots by tenant and by user
+    (no user id is a label). Design toolkit (section 12): bulkhead (the file work's half of the pool and a share
     per tenant), timeouts (the permit wait under the store timeout), fair share; no cache, queue or retry added.
   - *Not yet.* `ZN_FILES_ORIGIN`, link keys and downloads (step 4); `ZN_FILES_STORE=s3` is refused at start until
     its driver (step 5). A breaker for the store (open after repeated `ZN-F244`, so uploads fail fast while the
@@ -21182,7 +21282,7 @@ declaration is inside the signed manifest.
   unapproved growth (`ZN-H804`, naming the command to run). Narrowing needs no new approval. Reason for a gate of its own over
   a migration risk level: risk levels grade what a plan does to data; folding trust into them would make an R0 plan
   ask for a typed confirmation, or let a new reach pass as R0.
-- **Every load checks the approval, in either direction.** Section 5 serves a target that only lowers versions
+- **Every load checks the approval, in either direction.** Section 5 serves the release before the installed one
   without a plan or an apply, and a start without `ZN_MIGRATE_ON_START` runs no install at all; a check made only
   when an install grows the needs would let an older signed release with wider needs be served. So every load (a
   start, migrating or not, and `zn migrate`, for an upgrade, a downgrade or the same version re-signed) checks that
@@ -29337,13 +29437,15 @@ measurement asks for one).
   a place, and a pull request opened only to compile costs a full CI run and an email to the owner when it is red. A
   manual workflow (`branch-check.yml`) runs clippy and the tests of named crates on the branch it is started on, and
   `tools/branch_check.py` starts it, waits and prints the answer. The choices:
-  - *Not a gate, and it cannot pass for one.* It starts by `workflow_dispatch` alone and its job has a name no job of
-    `ci.yml` has, because a required check is matched by name and a run by hand reports on the same commit as the pull
+  - *Not a gate, and it cannot pass for one.* It starts by `workflow_dispatch` alone and has one job under one fixed
+    name that no job of `ci.yml` has, because a required check is matched by name and a run by hand reports on the same commit as the pull
     request. CI on pull requests and on `main` is unchanged, and nothing reads a branch check's verdict but the person
     or agent who asked.
   - *Green run, verdict in a file.* A failed test there is an answer, not an accident, and every red run emails the
     owner. So the run is green, its name says "not a gate", and only the complete verdict of the pushed commit counts:
-    missing, unfinished, of another commit or of other arguments is a failure, never a pass.
+    a missing or unfinished one, or one of another commit or of other arguments, is no verdict (exit 2), never a pass.
+    So is a run whose time was up before every check ended: a cut check says nothing about the code, and read as a
+    failure it would send the reader looking for a bug that may not be there.
   - *`try/` branches skip the push hook's clippy*, which would take the lock this is there to free. Only when every
     pushed ref goes to `refs/heads/try/`; the repository checks still run, and the `repo` job fails a pull request from
     such a branch, so the work is pushed again under its own name, with clippy, before it can merge.

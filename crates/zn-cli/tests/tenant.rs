@@ -726,6 +726,97 @@ async fn account_records(db: &zn_sql::Db, tenant: TenantId, user: i64) -> Result
     Ok(())
 }
 
+// ── a create applies no framework migration | #986 ──
+
+/// With one framework migration out of the ledger the create is refused (`ZN-C708`) and applies
+/// nothing; on a database a newer `zn` migrated it is refused too (`ZN-M114`). Neither leaves a
+/// tenant, and once the ledger is this `zn`'s again the same create passes.
+#[test]
+fn a_create_applies_no_framework_migration() -> Result {
+    const LAST: &str = "install-0013-steps";
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let env = env(&db, &modules())?;
+        let (status, out, err) = zn(&["migrate"], &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        let control = control(&env).await?;
+        let owner = zn_sql::admin::Admin::connect(db.owner_url()).await?;
+        let refused = async |code: &str, named: &str| -> Result {
+            let (status, out, err) = zn(&create(EUR), &env).await;
+            assert_eq!((status, out.as_str()), (1, ""), "{err}");
+            assert!(err.starts_with(code), "{err}");
+            assert!(err.contains(named), "{err}");
+            assert_eq!(control.tenant_ids().await?, [], "no tenant row is left");
+            Ok(())
+        };
+
+        owner
+            .script(&format!("DELETE FROM zn_migration WHERE id = '{LAST}'"))
+            .await?;
+        refused("ZN-C708: ", LAST).await?;
+        let still = format!(
+            "DO $$ BEGIN IF EXISTS (SELECT 1 FROM zn_migration WHERE id = '{LAST}') \
+             THEN RAISE EXCEPTION 'applied'; END IF; END $$"
+        );
+        owner.script(&still).await?;
+
+        owner
+            .script(&format!(
+                "INSERT INTO zn_migration (id) VALUES ('{LAST}'), ('later-0001-x')"
+            ))
+            .await?;
+        refused("ZN-M114: ", "later-0001-x").await?;
+
+        owner
+            .script("DELETE FROM zn_migration WHERE id = 'later-0001-x'")
+            .await?;
+        let (status, out, err) = zn(&create(EUR), &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        assert_eq!(control.tenant_ids().await?.len(), 1);
+        Ok(())
+    })?
+}
+
+/// While a release is expanding, toward other modules or the installed ones, a create is refused
+/// (`ZN-C708`, which names the release) before any tenant row is written; once it is gone the same
+/// create passes.
+#[test]
+fn a_create_waits_for_a_release_that_is_not_finished() -> Result {
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let env = env(&db, &modules())?;
+        let (status, out, err) = zn(&["migrate"], &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        let control = control(&env).await?;
+        let owner = zn_sql::admin::Admin::connect(db.owner_url()).await?;
+        for state in [
+            "jsonb_set(state, '{target,0,module,version}', '\"9.9.9\"')",
+            "state",
+        ] {
+            owner
+                .script(&format!(
+                    "INSERT INTO zn_schema_release \
+                     (phase, plan_sha256, state, numbered_indexes, ids_always) \
+                     SELECT 'expanding', repeat('0', 64), {state}, numbered_indexes, ids_always \
+                     FROM zn_schema_release WHERE id = 1"
+                ))
+                .await?;
+            let (status, out, err) = zn(&create(EUR), &env).await;
+            assert_eq!((status, out.as_str()), (1, ""), "{err}");
+            assert!(err.starts_with("ZN-C708: release "), "{err}");
+            assert!(err.contains("is not finished"), "{err}");
+            assert_eq!(control.tenant_ids().await?, [], "no tenant row is left");
+            owner
+                .script("DELETE FROM zn_schema_release WHERE id > 1")
+                .await?;
+        }
+        let (status, out, err) = zn(&create(EUR), &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        assert_eq!(control.tenant_ids().await?.len(), 1);
+        Ok(())
+    })?
+}
+
 // ── The record decides whom a login names | #1006 ──
 
 /// The arguments that give the administrator `login` of [`HOST`] a new token.
@@ -884,9 +975,33 @@ async fn names_the_user_whose_record_has_the_login(
     Ok(())
 }
 
+/// Waits until a statement waits for the lock on `base_user` that another session holds, at most
+/// 100,000 checks.
+async fn waits_for_users(watch: &Admin) -> Result {
+    for _ in 0..100_000 {
+        let waits = watch
+            .script(
+                "DO $zn$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted \
+                   AND relation = 'base_user'::regclass \
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())) \
+                 THEN RAISE EXCEPTION 'nothing waits'; END IF; END $zn$",
+            )
+            .await;
+        if waits.is_ok() {
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+    }
+    Err("nothing ever waited for base_user".into())
+}
+
 /// A principal module may store a login in another form than it was given; `base` refuses one, so a
 /// trigger that changes it at the commit stands in for such a module. `zn tenant create` still signs
 /// the administrator in, and `zn tenant token` finds them by the sign-in form.
+///
+/// Every command refuses a trigger on a tenant table (`ZN-H434`), so this one is there for the
+/// insert of the user alone: made in a transaction whose lock the insert waits for, committed then,
+/// and dropped before the next command.
 #[test]
 fn create_signs_in_a_login_stored_in_another_form() -> Result {
     zn_sql::block_on(async {
@@ -894,19 +1009,31 @@ fn create_signs_in_a_login_stored_in_another_form() -> Result {
         let env = env(&db, &modules())?;
         let (status, _, err) = zn(&["migrate"], &env).await;
         assert_eq!((status, err.as_str()), (0, ""));
+        let owner = Admin::connect(db.owner_url()).await?;
+        let watch = Admin::connect(db.owner_url()).await?;
         // Deferred: the record API checks the stored values before it commits.
-        Admin::connect(db.owner_url())
-            .await?
+        owner
             .script(
-                "CREATE FUNCTION t_other_form() RETURNS trigger LANGUAGE plpgsql AS $zn$ BEGIN \
+                "BEGIN; \
+                 CREATE FUNCTION t_other_form() RETURNS trigger LANGUAGE plpgsql AS $zn$ BEGIN \
                  UPDATE base_user SET login = upper(login) \
                    WHERE tenant_id = NEW.tenant_id AND id = NEW.id; RETURN NULL; END $zn$; \
                  CREATE CONSTRAINT TRIGGER t_other_form AFTER INSERT ON base_user \
                  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION t_other_form()",
             )
             .await?;
-        let (status, out, err) = zn(&create(EUR), &env).await;
+        let args = create(EUR);
+        let mut creating = Box::pin(zn(&args, &env));
+        tokio::select! {
+            ended = &mut creating => return Err(format!("ended before the insert: {ended:?}").into()),
+            waits = waits_for_users(&watch) => waits?,
+        }
+        owner.script("COMMIT").await?;
+        let (status, out, err) = creating.await;
         assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        owner
+            .script("DROP TRIGGER t_other_form ON base_user; DROP FUNCTION t_other_form()")
+            .await?;
         let (tenant, user, token) = printed(&out)?;
         let tenant = TenantId(tenant.ok_or("no tenant line")?);
         let (state, auth) = server(&env).await?;
