@@ -18,7 +18,8 @@
 //    every field read are `decimal` or `money` (an `int` is a bigint, which the helpers refuse), no field
 //    read is a formula or a compute that logic runs on read, the printed formula records through the
 //    SDK's own formula recording (`recordFormulaSource`), reads exactly those fields, and its result
-//    scale fits the field the way `zn check` requires (ZN-E270): known, and for `decimal(p,s)` at most `s`.
+//    scale fits the field the way `zn check` requires: for `decimal(p,s)` known and at most `s` (ZN-E270),
+//    for `money` the currency's decimals or none (ZN-E471).
 //
 // Bounded (rule 18): at most MAX_HINTS hints per module folder (then one note with how many more), a
 // printed formula of at most MAX_HINT_FORMULA_CHARS characters, an expression and a `uses` path at most
@@ -394,7 +395,8 @@ function confirmed(hint: ArithmeticHint, fields: ReadonlyMap<string, FieldJson>)
     const type = fields.get(path)?.type;
     return type?.kind === "decimal" ? type.scale : undefined;
   });
-  return scale !== undefined && (target.type.kind !== "decimal" || (typeof scale === "number" && scale <= target.type.scale));
+  // Into money only the currency's decimals or a whole number: a fixed number of decimals is ZN-E471.
+  return target.type.kind === "decimal" ? typeof scale === "number" && scale <= target.type.scale : scale === CURRENCY_SCALE || scale === 0;
 }
 
 /** How many literals `ast` holds. */

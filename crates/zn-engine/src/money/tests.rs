@@ -5,10 +5,19 @@ use crate::manifest::Manifest;
 use crate::physical::Catalog;
 
 /// The formula fixture: `calc:record` has `fee` (money) and the computed `total` (money), both in
-/// its `currency`; `calc:currency` holds currencies.
+/// its `currency`; `calc:currency` holds currencies. `total` is a whole number here, the one money
+/// formula whose depends miss its currency.
 fn registry(capability: bool) -> Registry {
     let mut json: serde_json::Value =
         serde_json::from_str(include_str!("../../tests/fixtures/formulas.json")).unwrap();
+    let total = json["models"][0]["fields"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|f| f["name"] == "total")
+        .unwrap();
+    total["compute"]["formula"]["scale"] = serde_json::json!(0);
+    total["compute"]["depends"] = serde_json::json!(["lines.amount"]);
     if !capability {
         for m in json["models"].as_array_mut().unwrap() {
             if let Some(caps) = m.get_mut("capabilities").and_then(|c| c.as_object_mut()) {
@@ -86,7 +95,7 @@ fn an_update_fits_what_it_writes_and_refits_what_a_currency_switch_keeps() {
         shape(record, &found)
     };
     assert_eq!(update(&["fee"]), [fee()]);
-    // `total` is `sum(lines.amount)` rounded to two digits, no cut: its depends never reach the
+    // `total` is `sum(lines.amount)` rounded to a whole number: its depends never reach the
     // currency, so no recompute follows a switch and it is re-fitted like `fee`, never kept mixed.
     assert_eq!(update(&["currency"]), [fee(), total()]);
     assert_eq!(update(&["quantity", "price"]), []);

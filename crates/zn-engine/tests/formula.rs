@@ -128,7 +128,8 @@ fn every_vector_formula_loads_and_compiles_on_its_models() {
     for (i, case) in cases.iter().enumerate() {
         let formula: Formula = serde_json::from_value(case["formula"].clone())
             .unwrap_or_else(|e| panic!("formulas[{i}]: {e}"));
-        // On the money field `total`: every vector formula has a known scale, so it is clean there.
+        // In a decimal wide enough for every vector formula's scale, and one that reads money in the
+        // money field, cut to its currency (a fixed number of decimals there is ZN-E471).
         let mut m = fixture.clone();
         let fields = m["models"][0]["fields"]
             .as_array_mut()
@@ -137,13 +138,20 @@ fn every_vector_formula_loads_and_compiles_on_its_models() {
             .iter_mut()
             .find(|f| f["name"] == "total")
             .unwrap_or_else(|| panic!("total"));
-        total["compute"]["formula"] = case["formula"].clone();
-        // As the build derives them: a sum of the lines' money compares their currency with the
-        // record's.
         let mut paths = formula.paths();
-        if paths.iter().any(|p| p == "lines.charge") {
-            paths.extend(["lines.currency".to_owned(), "currency".to_owned()]);
-        }
+        let charges = paths.iter().any(|p| p == "lines.charge");
+        total["compute"]["formula"] = if charges || paths.iter().any(|p| p == "fee") {
+            // As the build derives them: a sum of the lines' money compares their currency with the
+            // record's, and the cut reads the decimals last.
+            if charges {
+                paths.extend(["lines.currency".to_owned(), "currency".to_owned()]);
+            }
+            paths.push("currency.decimals".to_owned());
+            json!({"op": "round", "args": [case["formula"]], "scale": "currency"})
+        } else {
+            total["type"] = json!({"kind": "decimal", "precision": 30, "scale": 7});
+            case["formula"].clone()
+        };
         total["compute"]["depends"] = json!(paths);
         let reg = Registry::load(&[manifest(m)], &Catalog::default())
             .unwrap_or_else(|f| panic!("formulas[{i}] {}: {f:#?}", case["formula"]));

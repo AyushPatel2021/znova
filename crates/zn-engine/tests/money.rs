@@ -140,16 +140,21 @@ fn a_currency_cut_needs_a_money_target() {
     );
     let inner = add(cut(field("fee"), json!("currency")), json!({"value": "1"}));
     assert_eq!(
-        formula_errors(RECORD, "total", &cut(inner, json!(2))),
+        formula_errors(RECORD, "total", &cut(inner.clone(), json!("currency"))),
         vec![]
+    );
+    // Digits on top of it are digits again, and refused at the formula (ZN-E471).
+    assert_eq!(
+        formula_errors(RECORD, "total", &cut(inner, json!(2))),
+        vec![(code::MONEY_TARGET, formula_at(RECORD, "total"))]
     );
 }
 
 #[test]
-fn a_money_target_takes_its_currency_or_a_known_scale() {
+fn a_money_target_takes_its_currency_or_a_whole_number() {
     let total = formula_at(RECORD, "total");
     let charges = sum("lines", "charge");
-    // A sum of the children's money has no known scale: cut it, to the currency or to digits.
+    // A sum of the children's money has no known scale: cut it, to the currency or to a whole number.
     assert_eq!(
         formula_errors(RECORD, "total", &charges),
         vec![(code::MONEY_TARGET, total.clone())]
@@ -159,8 +164,12 @@ fn a_money_target_takes_its_currency_or_a_known_scale() {
         vec![]
     );
     assert_eq!(
-        formula_errors(RECORD, "total", &cut(charges, json!(2))),
+        formula_errors(RECORD, "total", &cut(charges.clone(), json!(0))),
         vec![]
+    );
+    assert_eq!(
+        formula_errors(RECORD, "total", &cut(charges, json!(2))),
+        vec![(code::MONEY_TARGET, total.clone())]
     );
     // The record's own money in its currency keeps the currency's scale, also added up, and times
     // a whole number.
@@ -193,7 +202,7 @@ fn a_money_target_takes_its_currency_or_a_known_scale() {
 #[test]
 fn a_formula_reads_money_of_one_currency() {
     // Into money, the children's money in a sum counts as the target's currency (D5).
-    let both = cut(add(field("fee"), sum("lines", "charge")), json!(2));
+    let both = cut(add(field("fee"), sum("lines", "charge")), json!("currency"));
     assert_eq!(formula_errors(RECORD, "total", &both), vec![]);
     // Into a decimal, it counts as its own currency field, which is not the record's.
     let taxed = formula_at(RECORD, "taxed");
@@ -213,7 +222,7 @@ fn a_formula_reads_money_of_one_currency() {
     // Money through a reference is in that record's currency.
     let charge = formula_at(LINE, "charge");
     assert_eq!(
-        formula_errors(LINE, "charge", &cut(field("record.fee"), json!(2))),
+        formula_errors(LINE, "charge", &cut(field("record.fee"), json!("currency"))),
         vec![(code::MONEY_MIX, format!("{charge}/args/0"))]
     );
     // A formula into an int is refused as such (`ZN-E230`), its money not checked again.
@@ -816,14 +825,14 @@ fn money_inside_a_sum_inside_a_sum_is_refused() {
         "of": {"op": "sum", "path": "parts", "of": field("price")}});
     // The fixture with the money on parts is clean.
     assert_eq!(errors(vec![priced_parts()]), vec![]);
-    for name in ["total", "taxed"] {
+    for (name, scale) in [("total", json!("currency")), ("taxed", json!(2))] {
         let at = formula_at(RECORD, name);
         assert_eq!(
             compute_errors(
                 priced_parts(),
                 RECORD,
                 name,
-                &cut(parts.clone(), json!(2)),
+                &cut(parts.clone(), scale),
                 None
             ),
             vec![(code::MONEY_MIX, format!("{at}/args/0/of/of"))],
@@ -894,7 +903,7 @@ fn sum_errors(name: &str, formula: &Json, depends: &[&str]) -> Vec<(&'static str
 fn a_stored_sum_of_money_depends_on_the_currencies_it_compares() {
     let into_money = formula_at(RECORD, "total").replace("/formula", "/depends");
     let into_decimal = formula_at(RECORD, "taxed").replace("/formula", "/depends");
-    let charges = cut(sum("lines", "charge"), json!(2));
+    let charges = cut(sum("lines", "charge"), json!(0));
     let derived = ["lines.charge", "lines.currency", "currency"];
     assert_eq!(sum_errors("total", &charges, &derived), vec![]);
     // A decimal target has no currency of its own.
@@ -929,7 +938,7 @@ fn a_stored_sum_of_money_depends_on_the_currencies_it_compares() {
     let rounded = cut(sum("lines", "charge"), json!("currency"));
     assert_eq!(sum_errors("total", &rounded, &cut_last), vec![]);
     // A sum of a decimal compares nothing.
-    let amounts = cut(sum("lines", "amount"), json!(2));
+    let amounts = cut(sum("lines", "amount"), json!(0));
     assert_eq!(sum_errors("total", &amounts, &["lines.amount"]), vec![]);
 }
 
@@ -949,17 +958,26 @@ fn the_rows_of_one_relation_keep_one_currency_field() {
     assert_eq!(errors(vec![m.clone()]), vec![]);
     // The bundle compares one currency field per relation, so a second one would go unchecked.
     let total = formula_at(RECORD, "total");
-    let two_sums = cut(add(sum("lines", "charge"), sum("lines", "extra")), json!(2));
+    let two_sums = cut(
+        add(sum("lines", "charge"), sum("lines", "extra")),
+        json!("currency"),
+    );
     let one_sum = cut(
         json!({"op": "sum", "path": "lines", "of": add(field("charge"), field("extra"))}),
-        json!(2),
+        json!("currency"),
     );
     for (formula, place) in [
         (&two_sums, "/args/0/args/1/of"),
         (&one_sum, "/args/0/of/args/1"),
     ] {
         // The depends the build derives, the first currency field only: no rebuild is asked for.
-        let depends = ["lines.charge", "lines.extra", "lines.currency", "currency"];
+        let depends = [
+            "lines.charge",
+            "lines.extra",
+            "lines.currency",
+            "currency",
+            "currency.decimals",
+        ];
         let depends = depends.map(str::to_owned).to_vec();
         let found = compute_errors(m.clone(), RECORD, "total", formula, Some(depends));
         assert_eq!(found, vec![(code::MONEY_MIX, format!("{total}{place}"))]);
@@ -973,20 +991,20 @@ fn the_rows_of_one_relation_keep_one_currency_field() {
             json!({"name": "charges", "stable_id": 90, "label": "Charges", "help": "The lines' charges",
                 "type": {"kind": "money", "currency": "currency"}, "readonly": true,
                 "compute": {"function": "calc$record$compute$charges", "store": true,
-                    "depends": ["lines.charge", "lines.currency", "currency"],
-                    "formula": cut(sum("lines", "charge"), json!(2))}}),
+                    "depends": ["lines.charge", "lines.currency", "currency", "currency.decimals"],
+                    "formula": cut(sum("lines", "charge"), json!("currency"))}}),
             json!({"name": "extras", "stable_id": 91, "label": "Extras", "help": "The lines' extras",
                 "type": {"kind": "money", "currency": "currency"}, "readonly": true,
                 "compute": {"function": "calc$record$compute$extras", "store": true,
-                    "depends": ["lines.extra", "lines.other", "currency"],
-                    "formula": cut(sum("lines", "extra"), json!(2))}}),
+                    "depends": ["lines.extra", "lines.other", "currency", "currency.decimals"],
+                    "formula": cut(sum("lines", "extra"), json!("currency"))}}),
         ]);
     let exports = at(&mut m, "/logic/exports")
         .as_array_mut()
         .unwrap_or_else(|| panic!("no exports"));
     exports.extend(["charges", "extras"].map(|f| json!(format!("calc$record$compute${f}"))));
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-    let both = cut(add(field("charges"), field("extras")), json!(2));
+    let both = add(field("charges"), field("extras"));
     let depends = ["charges", "extras"].map(str::to_owned).to_vec();
     let found = compute_errors(m, RECORD, "total", &both, Some(depends));
     assert_eq!(found, vec![]);

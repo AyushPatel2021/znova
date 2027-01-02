@@ -189,7 +189,8 @@
           "compute": {
             "function": "calc$record$compute$total",
             "depends": [
-              "lines.amount"
+              "lines.amount",
+              "currency.decimals"
             ],
             "formula": {
               "op": "round",
@@ -202,7 +203,7 @@
                   }
                 }
               ],
-              "scale": 2
+              "scale": "currency"
             },
             "store": true
           }

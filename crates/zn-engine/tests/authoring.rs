@@ -152,8 +152,8 @@ fn a_formula_gives_a_decimal_and_sums_over_relations() {
     );
     // The order total as a sum over its lines.
     let mut m = all_json();
-    m[SALES]["models"][ORDER]["fields"][5]["compute"] = json!({"function": "computeTotal", "depends": ["lines.subtotal", "lines.currency", "currency"], "store": true,
-        "formula": {"op": "round", "args": [{"op": "sum", "path": "lines", "of": {"field": "subtotal"}}], "scale": 2}});
+    m[SALES]["models"][ORDER]["fields"][5]["compute"] = json!({"function": "computeTotal", "depends": ["lines.subtotal", "lines.currency", "currency", "currency.decimals"], "store": true,
+        "formula": {"op": "round", "args": [{"op": "sum", "path": "lines", "of": {"field": "subtotal"}}], "scale": "currency"}});
     assert_eq!(findings(m), vec![]);
 }
 

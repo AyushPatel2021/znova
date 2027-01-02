@@ -4,7 +4,7 @@
 // by the logic bundle until it does (`records.ts`, `formulaColumn`), with no module code involved.
 //
 //   amount: { formula: (l) => l.quantity.times(l.price, 2) },
-//   total:  { formula: (o) => o.lines.sum((l) => l.amount).round(2) },
+//   total:  { formula: (o) => o.lines.sum((l) => l.amount).round("currency") },
 //
 // Decimal arithmetic only, exact like `@znova/sdk/decimal`: `plus`, `minus`, `times` (exact, or cut
 // to a scale), `div` (to a scale), `round`; `sum` over a relation skips records without a value and is

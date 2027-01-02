@@ -715,12 +715,12 @@ fn a_link_added_to_a_deleted_row_during_the_delete_is_noted() -> Result {
     zn_sql::block_on(async {
         // Rule 17: line 4 deleted with nothing attached. Nothing hangs below a line, so no walk is
         // sent; a link targets lines, so the lock alone goes first, one statement and one round
-        // trip of these: 16 statements in 15 round trips with the lock left out (decisions 2.2
+        // trip of these: 17 statements in 16 round trips with the lock left out (decisions 2.2
         // "Rows attached during a walk").
         let calm = stocked(None).await?;
         let (answer, alone) = measure(calm.delete(ACME, MIA, "sales:order_line", 4)).await;
         assert_eq!(answer?.0, StatusCode::NO_CONTENT);
-        assert_eq!((alone.statements, alone.round_trips), (17, 16), "{alone}");
+        assert_eq!((alone.statements, alone.round_trips), (18, 17), "{alone}");
         // Line 2 (amount 10) is a leaf of shelf 1's walk; a link targets lines, so the walk's lock
         // takes it and the pick waits for it, then the walk's notes find the pick. Before, the pick
         // committed while the cascade waited on it and went unnoted: order 1 kept a `picked` of 10.

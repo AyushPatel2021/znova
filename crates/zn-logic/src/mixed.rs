@@ -286,6 +286,7 @@ mod tests {
         };
         let currency = json!({"kind": "ref", "target": "till:currency"});
         let money = json!({"kind": "money", "currency": "currency"});
+        // Money is cut to its currency, whose decimals come last in the depends; the decimal to two.
         let sum = |name: &str, id: u32, kind: &Json, path: &str, own: &[&str]| {
             let depends: Vec<String> = [format!("{path}.amount"), format!("{path}.currency")]
                 .into_iter()
@@ -294,7 +295,8 @@ mod tests {
             let mut f = field(name, id, kind);
             f["readonly"] = json!(true);
             f["compute"] = json!({"function": name, "store": true, "depends": depends,
-                "formula": {"op": "round", "scale": 2, "args": [
+                "formula": {"op": "round",
+                "scale": if own.is_empty() { json!(2) } else { json!("currency") }, "args": [
                     {"op": "sum", "path": path, "of": {"field": "amount"}}]}});
             f
         };
@@ -328,9 +330,9 @@ mod tests {
                     field("charges", 2,
                           &json!({"kind": "children", "target": "till:charge", "inverse": "bill"})),
                     field("shared", 3, &json!({"kind": "ref_many", "target": "till:charge"})),
-                    sum("total", 4, &money, "charges", &["currency"]),
+                    sum("total", 4, &money, "charges", &["currency", "currency.decimals"]),
                     sum("figure", 5, &decimal, "charges", &[]),
-                    sum("shared_total", 6, &money, "shared", &["currency"]),
+                    sum("shared_total", 6, &money, "shared", &["currency", "currency.decimals"]),
                     noted]},
             ],
         }))

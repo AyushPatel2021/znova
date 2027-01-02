@@ -387,9 +387,10 @@ async fn a_shipped_currency_switch_refits_computed_money_after_the_recomputes() 
 // ── A total over two currencies met by a recompute (docs/decisions.md 7.20 part 5) | #996 ──
 
 /// A bill's total as a module's bundle computes it: the sum of its charges, refused when one is in
-/// another currency than the bill (the SDK's `mixCheck`, whose code starts the text).
+/// another currency than the bill (the SDK's `mixCheck`, whose code starts the text). Every currency
+/// here has two decimals, so that is the cut; the bill's currency comes with the decimals it reads.
 const TOTAL: &str = r#"export function totalOf(batch) {
-  const charges = batch.cols["charges"], own = batch.cols["currency"], total = [];
+  const charges = batch.cols["charges"], own = batch.cols["currency"].cols["id"], total = [];
   for (let i = 0; i < batch.length; i += 1) {
     let sum = 0;
     for (let j = charges.offsets[i]; j < charges.offsets[i + 1]; j += 1) {
@@ -440,9 +441,11 @@ fn bill_path(
             json!({"name": "total", "stable_id": 3, "label": "Total", "help": "The sum",
             "type": {"kind": "money", "currency": "currency"}, "readonly": true,
             "compute": {"function": "totalOf", "store": true,
-                "depends": ["charges.amount", "charges.currency", "currency"],
+                "depends": ["charges.amount", "charges.currency", "currency",
+                            "currency.decimals"],
                 "formula": {"op": "round", "args": [{"op": "sum", "path": "charges",
-                                                     "of": {"field": "amount"}}], "scale": 2}}}),
+                                                     "of": {"field": "amount"}}],
+                            "scale": "currency"}}}),
         );
     }
     models.push(
@@ -874,7 +877,7 @@ async fn an_extension_s_mixed_total_is_kept_when_its_model_is_renamed() -> Resul
 
 /// [`TOTAL`] over a bill's charges and its extras.
 const BOTH: &str = r#"export function totalOf(batch) {
-  const own = batch.cols["currency"], total = [];
+  const own = batch.cols["currency"].cols["id"], total = [];
   for (let i = 0; i < batch.length; i += 1) {
     let sum = 0;
     for (const name of ["charges", "extras"]) {
@@ -937,8 +940,8 @@ fn two_shipping(path: &common::ModulePath, version: &str, amount: &str) -> Resul
              "type": {"kind": "money", "currency": "currency"}, "readonly": true,
              "compute": {"function": "totalOf", "store": true,
                  "depends": ["charges.amount", "extras.amount", "charges.currency",
-                             "extras.currency", "currency"],
-                 "formula": {"op": "round", "scale": 2, "args": [
+                             "extras.currency", "currency", "currency.decimals"],
+                 "formula": {"op": "round", "scale": "currency", "args": [
                      {"op": "add", "args": [sum("charges"), sum("extras")]}]}}}]}],
         "logic": {"file": "dist/logic.js",
                   "sha256": zn_install::bundle::sha256_hex(BOTH.as_bytes()),
@@ -1047,8 +1050,8 @@ async fn a_total_the_data_step_met_is_judged_again_after_its_rows_currencies() -
     Ok(())
 }
 
-/// A page that mixes in part sends the three statements of one batch more (the bills, which charges
-/// each has, the charges), however many of its records mix.
+/// A page that mixes in part sends the four statements of one batch more (the bills, their
+/// currencies, which charges each has, the charges), however many of its records mix.
 #[tokio::test]
 async fn a_page_that_mixes_in_part_sends_one_batch_more() -> Result {
     let mut sent = Vec::new();
@@ -1071,6 +1074,6 @@ async fn a_page_that_mixes_in_part_sends_one_batch_more() -> Result {
         }
         sent.push(counts.statements);
     }
-    assert_eq!(sent[1..], [sent[0] + 3, sent[0] + 3], "{sent:?}");
+    assert_eq!(sent[1..], [sent[0] + 4, sent[0] + 4], "{sent:?}");
     Ok(())
 }

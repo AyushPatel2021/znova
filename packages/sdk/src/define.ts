@@ -3,7 +3,7 @@
 //   export const Order = model("sales:order", {
 //     label: "Sales order", help: "...", display: "number", order: "ordered_at desc, number",
 //     fields:   { number: f.string("Number").help("...").required(), lines: f.children("sales:order_line", "Lines").inverse("order"), ... },
-//     computes: { total: { formula: (o) => o.lines.sum((l) => l.amount).round(2) } },
+//     computes: { total: { formula: (o) => o.lines.sum((l) => l.amount).round("currency") } },
 //     defaults: { quoted_on: { get: (ctx) => ctx.today } },
 //     checks:   { number_unique: { unique: ["number"], message: "..." }, within_credit_limit: { uses, test(order) { ... }, message } },
 //     actions:  { confirm: { label, help, ai: "confirm", uses: (o) => [o.state], run(order, ctx) { order.state = "confirmed"; } } },

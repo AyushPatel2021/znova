@@ -20,6 +20,18 @@ fn patched() -> Source {
     )
 }
 
+/// The currency of each of `n` records, one with two decimals: what a total cut to it reads.
+fn two_decimals(n: u32) -> Column {
+    let rows = || Column::new(Values::I64(vec![2; n as usize]));
+    let currencies = Batch::new(n as usize)
+        .with("id", rows())
+        .and_then(|b| b.with("decimals", rows()))
+        .expect("batch");
+    Column::new(Values::Children(
+        Children::new((0..=n).collect(), currencies).expect("offsets"),
+    ))
+}
+
 fn text(values: &[Option<&str>]) -> Column {
     Column::str_opt(values.iter().map(|v| v.map(str::to_owned)))
 }
@@ -46,6 +58,7 @@ fn answers<I: LogicInstance>(logic: &mut I) -> Vec<Output> {
                 Children::new(vec![0, 2, 3], children).expect("offsets"),
             )),
         )
+        .and_then(|b| b.with("currency", two_decimals(2)))
         .expect("batch");
     let total = Call::new(
         "sales$order$compute$total",

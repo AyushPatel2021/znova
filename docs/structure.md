@@ -200,7 +200,7 @@ znova/
                                   `compile/formula.rs`: a formula compute to `zn_sql::query::Expr`
                                   (`Compiler::formula`, `Compiler::for_formulas`), its result scale
                                   and size checked by `zn check` in `check/formula.rs` (`ZN-E270`,
-                                  `E271`, cycles `E275`, the delta warning `E296`);
+                                  `E271`, `E471` for a money field, cycles `E275`, the delta warning `E296`);
                                   `check/accounts.rs`: the warning at a record rule writing user
                                   records (`ZN-E520`, decisions 7.9 "Account administration");
                                   `tests/fixtures/formulas.json` holds the models of the formula

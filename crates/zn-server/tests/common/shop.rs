@@ -44,20 +44,27 @@
 //! - the action function `takeDeposit`, which writes its `amount` argument to the `deposit` of each
 //!   of its orders, and the text the logic saw to their `terms`, for the money tests that add that
 //!   field and action (`tests/money.rs`).
-//! - the compute `sales$order$compute$fee`, the formula `deposit * rate` cut to two decimals, for
-//!   the money test that adds those fields (`tests/money.rs`, #912).
+//! - the compute `sales$order$compute$fee`, the formula `deposit * rate` cut to the order's
+//!   currency, and `orderFee`, the same as code that keeps two decimals in any currency, for the
+//!   money tests that add those fields (`tests/money.rs`, #912, #1086).
+//! - two other totals of an order for the money tests (`tests/money.rs`, #1086): `freeTotal`, code
+//!   that keeps two decimals in any currency, and `wholeTotal`, the formula rounded to a whole
+//!   number, whose depends miss the currency.
 //! - the compute `flatFee` (an order's `flat`: 10.5 when its terms are `cents`, else 17), and the
 //!   line computes `lineCurrency` (its order's currency), `lineFlat` (10.5 when its description is
-//!   `cents`, else 17) and `sales$order_line$compute$copy` (its price rounded to two digits), for
-//!   the money tests that add those fields (`tests/money.rs`, #937, #940).
+//!   `cents`, else 17), `lineCopy` (its price as code that keeps two decimals in any currency) and
+//!   `sales$order_line$compute$rounded` (the formula of its price rounded to a whole number, whose
+//!   depends miss the currency), for the money tests that add those fields (`tests/money.rs`, #937,
+//!   #940); `sales$order_line$compute$copy` is that formula in a `copy` (`tests/settle_order.rs`).
 //! - `lineNet` (a line's `copy` less its `discount`), which throws below zero, for the money tests
 //!   that add those fields (`tests/money.rs`).
 //! - `billedCurrency` (an order's `billed`, its currency) and `lineBilled` (a line's currency, its
 //!   order's `billed`): a currency two computes away, for the money test that adds those fields
 //!   (`tests/money.rs`).
 //! - `lineRate` (a line's currency and rate, its order's currency and 2 when its order's terms are
-//!   `double`, else 1) and `sales$order_line$compute$fee` (price times rate to two digits), for the
-//!   money test that adds those fields (`tests/money.rs`, #940).
+//!   `double`, else 1), `sales$order_line$compute$fee` (the formula price times rate cut to the
+//!   currency) and `lineFee` (the same as code that keeps two decimals in any currency), for the
+//!   money tests that add those fields (`tests/money.rs`, #940, #1086).
 //! - the compute `turns`, one more than the highest `turn` among the lines of a line's order, so it
 //!   never settles, for a test that adds that stored field (`tests/cascade.rs`), and
 //!   `jobTermsDelete`, which sets order 1's terms, deletes line 1 and then a line nobody has, for a
@@ -77,10 +84,10 @@
 //!   second order's terms say what the run reads back: the lists after the writes, and the code each read
 //!   of a value it cannot know throws (#980).
 //!
-//! - the computes `sales$order$compute$costs`, the sum of the lines' `cost` to two digits as the
-//!   build writes it for money: its last argument is the currencies the sum compares
-//!   (`packages/sdk/test/money.test.ts` pins that form); `costs_cut` cuts it to the order's
-//!   currency, `costs_figure` writes it into a decimal and `shared_costs` sums the lines of a
+//! - the computes `sales$order$compute$costs`, the sum of the lines' `cost` cut to the order's
+//!   currency as the build writes it for money: its last argument is the decimals and the currencies
+//!   the sum compares (`packages/sdk/test/money.test.ts` pins that form); `costs_whole` cuts it to a
+//!   whole number, `costs_figure` writes it into a decimal and `shared_costs` sums the lines of a
 //!   `ref_many`; for the money tests that add those fields (`tests/money.rs`, #996).
 //! - `lineCostIn` (a line's `cost_in`, its order's currency), `lineHalf` (`half`, half of its
 //!   order's `costs`), `lineLoop` (both in one function: a loop with `costs`), and `lineVia`
@@ -258,7 +265,22 @@ export function takeDeposit(batch, params) {
   return { ops: Array.from(batch.cols.id, (id) => ({ op: "update", model: "sales:order", id: String(id), values: { deposit: params.args.amount, terms: `Deposit ${params.args.amount}` } })) };
 }
 export function sales$order$compute$fee(batch) {
-  return __znRecords.formula({ op: "mul", args: [{ field: "deposit" }, { field: "rate" }], scale: 2 }, "fee", { k: "money" }, { deposit: { k: "money" }, rate: { k: "decimal" } }, batch, __znDecimal);
+  return __znRecords.formula({ op: "mul", args: [{ field: "deposit" }, { field: "rate" }], scale: "currency" }, "fee", { k: "money" }, { deposit: { k: "money" }, rate: { k: "decimal" }, currency: { k: "ref", s: { decimals: { k: "int" } } } }, batch, __znDecimal, { decimals: "currency.decimals" });
+}
+const __orderFeeS = __znRecords.frozenJson("{\"currency\":{\"k\":\"ref\"},\"deposit\":{\"k\":\"money\"},\"rate\":{\"k\":\"decimal\"}}");
+export function orderFee(batch) {
+  return __znRecords.compute((r) => r.deposit === null || r.rate === null ? null : __znDecimal.mul(r.deposit, r.rate, 2), "fee", { k: "money" }, __orderFeeS, batch);
+}
+const __freeTotalS = __znRecords.frozenJson("{\"currency\":{\"k\":\"ref\"},\"lines\":{\"k\":\"children\",\"s\":{\"amount\":{\"k\":\"decimal\"}}}}");
+export function freeTotal(batch) {
+  return __znRecords.compute((r) => {
+    let total = "0";
+    for (const l of r.lines) total = __znDecimal.add(total, l.amount ?? "0");
+    return __znDecimal.round(total, 2);
+  }, "total", { k: "money" }, __freeTotalS, batch);
+}
+export function wholeTotal(batch) {
+  return __znRecords.formula({ op: "round", args: [{ op: "sum", path: "lines", of: { field: "amount" } }], scale: 0 }, "total", { k: "money" }, { lines: { k: "children", s: { amount: { k: "decimal" } } } }, batch, __znDecimal);
 }
 const __flatS = __znRecords.frozenJson("{\"currency\":{\"k\":\"ref\"},\"terms\":{\"k\":\"text\"}}");
 export function flatFee(batch) {
@@ -295,10 +317,21 @@ export function lineRate(batch) {
   return { cols: { ...currency.cols, ...rate.cols }, valid: { ...currency.valid, ...rate.valid } };
 }
 export function sales$order_line$compute$fee(batch) {
-  return __znRecords.formula({ op: "mul", args: [{ field: "price" }, { field: "rate" }], scale: 2 }, "fee", { k: "money" }, { price: { k: "decimal" }, rate: { k: "decimal" } }, batch, __znDecimal);
+  return __znRecords.formula({ op: "mul", args: [{ field: "price" }, { field: "rate" }], scale: "currency" }, "fee", { k: "money" }, { price: { k: "decimal" }, rate: { k: "decimal" }, currency: { k: "ref", s: { decimals: { k: "int" } } } }, batch, __znDecimal, { decimals: "currency.decimals" });
+}
+const __lineFeeS = __znRecords.frozenJson("{\"currency\":{\"k\":\"ref\"},\"price\":{\"k\":\"decimal\"},\"rate\":{\"k\":\"decimal\"}}");
+export function lineFee(batch) {
+  return __znRecords.compute((r) => r.price === null || r.rate === null ? null : __znDecimal.mul(r.price, r.rate, 2), "fee", { k: "money" }, __lineFeeS, batch);
 }
 export function sales$order_line$compute$copy(batch) {
-  return __znRecords.formula({ op: "round", args: [{ field: "price" }], scale: 2 }, "copy", { k: "money" }, { price: { k: "decimal" } }, batch, __znDecimal);
+  return __znRecords.formula({ op: "round", args: [{ field: "price" }], scale: 0 }, "copy", { k: "money" }, { price: { k: "decimal" } }, batch, __znDecimal);
+}
+export function sales$order_line$compute$rounded(batch) {
+  return __znRecords.formula({ op: "round", args: [{ field: "price" }], scale: 0 }, "rounded", { k: "money" }, { price: { k: "decimal" } }, batch, __znDecimal);
+}
+const __lineCopyS = __znRecords.frozenJson("{\"currency\":{\"k\":\"ref\"},\"price\":{\"k\":\"decimal\"}}");
+export function lineCopy(batch) {
+  return __znRecords.compute((r) => r.price === null ? null : __znDecimal.round(r.price, 2), "copy", { k: "money" }, __lineCopyS, batch);
 }
 const __billS = __znRecords.frozenJson("{\"net\":{\"k\":\"decimal\"},\"currency\":{\"k\":\"ref\"}}");
 export function lineBill(batch) {
@@ -349,19 +382,19 @@ export function orderFails(batch) {
     return null;
   }, "order_fails", { k: "text" }, __orderFailsS, batch);
 }
-const __costsS = __znRecords.frozenJson("[{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"lines\",\"of\":{\"field\":\"cost\"}}],\"scale\":2},{\"k\":\"money\"},{\"lines\":{\"k\":\"children\",\"s\":{\"cost\":{\"k\":\"money\"},\"cost_in\":{\"k\":\"ref\"}}},\"currency\":{\"k\":\"ref\"}},{\"currency\":\"currency\",\"terms\":{\"lines\":\"cost_in\"},\"money\":[\"lines.cost\"],\"into\":\"money\"}]");
+const __costsS = __znRecords.frozenJson("[{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"lines\",\"of\":{\"field\":\"cost\"}}],\"scale\":\"currency\"},{\"k\":\"money\"},{\"lines\":{\"k\":\"children\",\"s\":{\"cost\":{\"k\":\"money\"},\"cost_in\":{\"k\":\"ref\"}}},\"currency\":{\"k\":\"ref\",\"s\":{\"decimals\":{\"k\":\"int\"}}}},{\"decimals\":\"currency.decimals\",\"currency\":\"currency\",\"terms\":{\"lines\":\"cost_in\"},\"money\":[\"lines.cost\"],\"into\":\"money\"}]");
 export function sales$order$compute$costs(batch) {
   return __znRecords.formula(__costsS[0], "costs", __costsS[1], __costsS[2], batch, __znDecimal, __costsS[3]);
 }
-const __costs_cutS = __znRecords.frozenJson("[{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"lines\",\"of\":{\"field\":\"cost\"}}],\"scale\":\"currency\"},{\"k\":\"money\"},{\"lines\":{\"k\":\"children\",\"s\":{\"cost\":{\"k\":\"money\"},\"cost_in\":{\"k\":\"ref\"}}},\"currency\":{\"k\":\"ref\",\"s\":{\"decimals\":{\"k\":\"int\"}}}},{\"decimals\":\"currency.decimals\",\"currency\":\"currency\",\"terms\":{\"lines\":\"cost_in\"},\"money\":[\"lines.cost\"],\"into\":\"money\"}]");
-export function sales$order$compute$costs_cut(batch) {
-  return __znRecords.formula(__costs_cutS[0], "costs_cut", __costs_cutS[1], __costs_cutS[2], batch, __znDecimal, __costs_cutS[3]);
+const __costs_wholeS = __znRecords.frozenJson("[{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"lines\",\"of\":{\"field\":\"cost\"}}],\"scale\":0},{\"k\":\"money\"},{\"lines\":{\"k\":\"children\",\"s\":{\"cost\":{\"k\":\"money\"},\"cost_in\":{\"k\":\"ref\"}}},\"currency\":{\"k\":\"ref\"}},{\"currency\":\"currency\",\"terms\":{\"lines\":\"cost_in\"},\"money\":[\"lines.cost\"],\"into\":\"money\"}]");
+export function sales$order$compute$costs_whole(batch) {
+  return __znRecords.formula(__costs_wholeS[0], "costs_whole", __costs_wholeS[1], __costs_wholeS[2], batch, __znDecimal, __costs_wholeS[3]);
 }
 const __costs_figureS = __znRecords.frozenJson("[{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"lines\",\"of\":{\"field\":\"cost\"}}],\"scale\":2},{\"k\":\"decimal\"},{\"lines\":{\"k\":\"children\",\"s\":{\"cost\":{\"k\":\"money\"},\"cost_in\":{\"k\":\"ref\"}}}},{\"terms\":{\"lines\":\"cost_in\"},\"money\":[\"lines.cost\"],\"into\":\"decimal\"}]");
 export function sales$order$compute$costs_figure(batch) {
   return __znRecords.formula(__costs_figureS[0], "costs_figure", __costs_figureS[1], __costs_figureS[2], batch, __znDecimal, __costs_figureS[3]);
 }
-const __shared_costsS = __znRecords.frozenJson("[{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"shared\",\"of\":{\"field\":\"cost\"}}],\"scale\":2},{\"k\":\"money\"},{\"shared\":{\"k\":\"ref_many\",\"s\":{\"cost\":{\"k\":\"money\"},\"cost_in\":{\"k\":\"ref\"}}},\"currency\":{\"k\":\"ref\"}},{\"currency\":\"currency\",\"terms\":{\"shared\":\"cost_in\"},\"money\":[\"shared.cost\"],\"into\":\"money\"}]");
+const __shared_costsS = __znRecords.frozenJson("[{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"shared\",\"of\":{\"field\":\"cost\"}}],\"scale\":\"currency\"},{\"k\":\"money\"},{\"shared\":{\"k\":\"ref_many\",\"s\":{\"cost\":{\"k\":\"money\"},\"cost_in\":{\"k\":\"ref\"}}},\"currency\":{\"k\":\"ref\",\"s\":{\"decimals\":{\"k\":\"int\"}}}},{\"decimals\":\"currency.decimals\",\"currency\":\"currency\",\"terms\":{\"shared\":\"cost_in\"},\"money\":[\"shared.cost\"],\"into\":\"money\"}]");
 export function sales$order$compute$shared_costs(batch) {
   return __znRecords.formula(__shared_costsS[0], "shared_costs", __shared_costsS[1], __shared_costsS[2], batch, __znDecimal, __shared_costsS[3]);
 }

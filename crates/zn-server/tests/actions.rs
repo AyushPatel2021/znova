@@ -2047,13 +2047,14 @@ fn a_delete_rule_on_a_related_stored_value_settles_it_before_each_delete() -> Re
         let stored = delete_rule("sales:order_line", &json!(["order.total", "<", "1000"])).await?;
         let plain = delete_rule("sales:order_line", &json!(["order.number", "!=", "-"])).await?;
         let (costs, plain) = (delete_costs(&stored).await?, delete_costs(&plain).await?);
-        // A group run is five statements (the rows there, the load, the stored values, the write and
-        // the walk on). The total of one order more; the run's three totals one by one, two more
-        // than together, and its ops one by one, five more. The pairs run the amount and the totals
-        // together before each delete and the last total at the end, two group runs per pair and
-        // one, where the plain rule leaves two for the end whatever the pairs.
+        // A run of the amounts is five statements (the rows there, the load, the stored values, the
+        // write and the walk on), one of the totals six: its load reads the currency's decimals too
+        // (#1086). The total of one order more; the run's three totals one by one, two more than
+        // together, and its ops one by one, five more. The pairs run the amount and the totals
+        // together before each delete and the last total at the end, a run of each per pair and one
+        // of the totals, where the plain rule leaves one of each for the end whatever the pairs.
         let more = more_than(costs, plain);
-        assert_eq!(more, [5, 15, 5, 15, 35], "{costs:?} {plain:?}");
+        assert_eq!(more, [6, 17, 6, 17, 39], "{costs:?} {plain:?}");
         let runs = stored.state.run_meter().snapshot();
         assert_eq!((runs.unsettled_ops, runs.settles_every), (3, 0));
         Ok(())

@@ -790,7 +790,7 @@ fn a_page_write_checking_references_reserves_their_binds() -> Result<(), Box<dyn
 
 #[test]
 fn a_pass_writing_a_currency_leaves_out_a_re_fit_a_later_pass_recomputes() {
-    let registry = examples();
+    let registry = whole_totals();
     let plan = Plan::new(&registry);
     let order = registry
         .model("sales:order")
@@ -811,7 +811,7 @@ fn a_pass_writing_a_currency_leaves_out_a_re_fit_a_later_pass_recomputes() {
     };
     // The line amounts are due, so the order total runs after the line pass: a pass writing the
     // order's currency before it leaves the total's re-fit out, for that later pass (#940); the
-    // total is `sum(lines.amount)` rounded, its depends miss the currency.
+    // total is a whole number here, so its depends miss the currency.
     let schedule = schedule(&registry, &plan, &due(&[("sales:order_line", "amount")]));
     assert_eq!(schedule.len(), 2, "{schedule:?}");
     assert_eq!(fitted(&schedule[1..]), Vec::<String>::new());
@@ -824,6 +824,67 @@ fn a_pass_writing_a_currency_leaves_out_a_re_fit_a_later_pass_recomputes() {
     let fits = pass_fits(&registry, &plan, order, &written, &schedule[1..])
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(fits.len(), 1, "{fits:?}");
+}
+
+/// [`examples`] with the order total cut to a whole number in place of its currency's decimals: a
+/// money formula whose depends miss its currency.
+fn whole_totals() -> Registry {
+    let read = |t: &str| -> serde_json::Value {
+        serde_json::from_str(t).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let mut sales = read(include_str!(
+        "../../../../spec/examples/sales/dist/manifest.json"
+    ));
+    let total = sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
+        .and_then(|m| m["fields"].as_array_mut())
+        .and_then(|f| f.iter_mut().find(|f| f["name"] == "total"))
+        .unwrap_or_else(|| panic!("no total"));
+    total["compute"]["formula"]["scale"] = json!(0);
+    total["compute"]["depends"] = json!(["lines.amount"]);
+    let manifests: Vec<Manifest> = [
+        read(include_str!(
+            "../../../../spec/examples/base/dist/manifest.json"
+        )),
+        read(include_str!(
+            "../../../../spec/examples/contacts/dist/manifest.json"
+        )),
+        sales,
+    ]
+    .into_iter()
+    .map(|m| serde_json::from_value(m).unwrap_or_else(|e| panic!("{e}")))
+    .collect();
+    Registry::load(&manifests, &zn_engine::physical::Catalog::default())
+        .unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+/// A total cut to its currency follows a switch of it: that recompute always comes, so a pass
+/// writing the currency never re-fits its old value, whatever runs later.
+#[test]
+fn a_pass_writing_a_currency_leaves_out_a_total_cut_to_it() {
+    let registry = examples();
+    let plan = Plan::new(&registry);
+    let order = registry
+        .model("sales:order")
+        .unwrap_or_else(|| panic!("no order"));
+    let currency = order
+        .field("currency")
+        .and_then(RegistryField::column)
+        .cloned()
+        .unwrap_or_else(|| panic!("no currency"));
+    let schedule = schedule(&registry, &plan, &due(&[("sales:order_line", "amount")]));
+    for later in [&schedule[1..], &schedule[..1], &[]] {
+        let fits = pass_fits(
+            &registry,
+            &plan,
+            order,
+            std::slice::from_ref(&currency),
+            later,
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(fits.len(), 0, "{fits:?}");
+    }
 }
 
 /// A group that names no field.

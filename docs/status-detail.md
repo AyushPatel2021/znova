@@ -36,7 +36,7 @@ a finished item moves to `docs/status-history.md`.
    SV-1 removes the per-record and per-field loops on the write path (one statement per model and field, one scope
    check per model) with 100-record and 100-child write cases in the round-trip test. **Merged** (#10,
    branch `feat/write-batch`; decisions 8 "Write budgets"): a create with 100 children sends what one with one
-   child sends (an order with 100 lines 21 statements, 120 before; a contact with 100 people, each with an owner
+   child sends (an order with 100 lines 21 statements, 120 before, 23 since #1086; a contact with 100 people, each with an owner
    and two tags, 13, 411 before); a confirm of 100 orders 206, 305 before (2 per update op stay: follow-up, batch
    consecutive update ops of one model and field set, and check an action's references once per target model).
    Open: a schedule-page case for the scope refusal (the action path is tested, `hand_over` in `tests/actions.rs`;
@@ -779,7 +779,7 @@ a finished item moves to `docs/status-history.md`.
     checked again in the code); a statement budget for a job round over N tenants; the effect key's tenant id
     hashed; a CPU deadline on `compile()`; every start reads all tenant ids (100,000: 21.8 ms, 589 KB) and a
     held tenant costs three round trips (100,000 held: about 57 s under the migration lock); a create's
-    independent link and scope checks in one wave (21 statements in 20 round trips today, rule 17); the CI test
+    independent link and scope checks in one wave (23 statements in 22 round trips today, rule 17); the CI test
     step split into build and run with its own timeout; the guard's `git grep` checks self-tested with a
     failing `git` (done, merged (#132)); `modules/data_check.ts` linear lookups and a read size limit; the escalation check counting
     owned functions, types and operators; the role checks also on the session probe; control_table() revokes

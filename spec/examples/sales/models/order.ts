@@ -32,8 +32,8 @@ export const Order = model("sales:order", {
   capabilities: { history: true, search: ["number"], analytics: true },
 
   computes: {
-    /** The sum of the line amounts. */
-    total: { formula: (o) => o.lines.sum((l) => l.amount).round(2) },
+    /** The sum of the line amounts, cut to the decimals of the order's currency. */
+    total: { formula: (o) => o.lines.sum((l) => l.amount).round("currency") },
   },
 
   defaults: {

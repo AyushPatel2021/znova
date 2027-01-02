@@ -392,8 +392,8 @@ fn an_actions_write_set_is_fitted_like_a_record_write() -> Result {
 #[test]
 fn a_computed_amount_that_does_not_fit_its_currency_is_refused() -> Result {
     zn_sql::block_on(async {
-        let s = shop_patched(1_000, DEPOSIT).await?;
-        // The order's total is the sum of its lines rounded to two decimals; with the currency at
+        let s = shop_patched(1_000, FREE_TOTAL).await?;
+        // The order's total is code that keeps two decimals in any currency; with the currency at
         // none, 7.50 does not fit it, 17.00 does.
         s.owner("UPDATE base_currency SET decimals = 0 WHERE tenant_id = 1")
             .await?;
@@ -445,14 +445,14 @@ async fn currency_id(s: &Server, code: &str) -> Result<i64> {
 }
 
 #[test]
-fn a_currency_switch_refits_a_formula_total_without_a_cut() -> Result {
+fn a_currency_switch_judges_a_total_whose_code_keeps_two_decimals() -> Result {
     zn_sql::block_on(async {
-        let s = shop_patched(1_000, DEPOSIT).await?;
+        let s = shop_patched(1_000, FREE_TOTAL).await?;
         s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'JPY', 0)")
             .await?;
         let jpy = currency_id(&s, "JPY").await?;
-        // The order's total is the sum of its lines rounded to two digits, no cut to the currency:
-        // nothing recomputes it on a switch, so the switch re-fits it as stored.
+        // The order's total is code that keeps two decimals in any currency: the switch recomputes it
+        // to the value it has, and re-fits that.
         let switch = async |number: &str, price: &str| -> Result<(StatusCode, Json, i64)> {
             let id = one_order(&s, number, price).await?;
             let (status, body) = s.get(ACME, ALICE, "sales:order", id).await?;
@@ -506,7 +506,7 @@ async fn run_ops(s: &Server, id: i64, ops: &Json) -> Result<(StatusCode, Json)> 
 #[test]
 fn a_switch_judges_the_total_its_write_set_recomputes_not_the_stale_one() -> Result {
     zn_sql::block_on(async {
-        let s = shop_patched(1_000, DEPOSIT).await?;
+        let s = shop_patched(1_000, FREE_TOTAL).await?;
         s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'JPY', 0)")
             .await?;
         let jpy = currency_id(&s, "JPY").await?;
@@ -566,11 +566,10 @@ fn a_switch_judges_the_total_its_write_set_recomputes_not_the_stale_one() -> Res
     })?
 }
 
-/// [`DEPOSIT`] with the order's `rate` (a decimal) and `fee`, money in the order's currency
-/// computed as `deposit * rate` cut to two decimals: a same-record formula without a cut to the
-/// currency (`sales$order$compute$fee` in the test logic).
-const FEE: Patch<'static> = &|sales| {
-    DEPOSIT(sales)?;
+/// [`WHOLE`] with the order's `rate` (a decimal) and `fee`, money in the order's currency stored by
+/// `compute`: `deposit * rate` of the same record.
+fn with_fee(sales: &mut Json, compute: &Json) -> Result {
+    WHOLE(sales)?;
     let order = sales["models"]
         .as_array_mut()
         .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
@@ -583,23 +582,29 @@ const FEE: Patch<'static> = &|sales| {
     fields.push(json!({
         "name": "fee", "stable_id": 92, "label": "Fee", "help": "The deposit times the rate",
         "type": { "kind": "money", "currency": "currency" }, "readonly": true,
-        "compute": {
-            "function": "sales$order$compute$fee", "depends": ["deposit", "rate"], "store": true,
-            "formula": { "op": "mul", "args": [{ "field": "deposit" }, { "field": "rate" }], "scale": 2 },
-        },
+        "compute": compute,
     }));
     let exports = sales["logic"]["exports"]
         .as_array_mut()
         .ok_or("no exports")?;
-    exports.push(json!("sales$order$compute$fee"));
+    exports.push(compute["function"].clone());
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     Ok(())
+}
+
+/// The fee as code that keeps two decimals in any currency (`orderFee`).
+const FREE_FEE: Patch<'static> = &|sales| {
+    let depends = ["currency", "deposit", "rate"];
+    with_fee(
+        sales,
+        &json!({ "function": "orderFee", "depends": depends, "store": true }),
+    )
 };
 
 #[test]
-fn a_patch_switch_judges_the_same_record_formula_it_recomputes() -> Result {
+fn a_patch_switch_judges_the_same_record_compute_it_sets_off() -> Result {
     zn_sql::block_on(async {
-        let s = shop_patched(1_000, FEE).await?;
+        let s = shop_patched(1_000, FREE_FEE).await?;
         s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'JPY', 0)")
             .await?;
         let jpy = currency_id(&s, "JPY").await?;
@@ -620,9 +625,9 @@ fn a_patch_switch_judges_the_same_record_formula_it_recomputes() -> Result {
         let (status, body) = patch(json!({"deposit": "3", "rate": "1.5"})).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["record"]["fee"], json!("4.50"), "{body}");
-        // The stale fee 4.50 never fits the yen: a switch alone is refused at the fee, in its own
-        // statement; with the rate it had, the fee recomputes to the same 4.50, refused once the
-        // recomputes are done; with a rate giving 7.50, refused by the recompute's write.
+        // The fee 4.50 never fits the yen: a switch alone and one with the rate it had recompute it
+        // to the same 4.50, refused at the fee once the recomputes are done; with a rate giving 7.50,
+        // refused by the recompute's write.
         for values in [
             json!({"currency": jpy}),
             json!({"currency": jpy, "rate": "1.5"}),
@@ -690,11 +695,11 @@ fn a_patch_switch_judges_the_same_record_formula_it_recomputes() -> Result {
 
 // ── a computed amount's re-fit waits for the recomputes (#937, #940) ──
 
-/// [`DEPOSIT`] with the order's `flat`, money in the order's currency computed by `flatFee` from its
+/// [`WHOLE`] with the order's `flat`, money in the order's currency computed by `flatFee` from its
 /// currency and terms (`"cents"`: 10.5, anything else 17): a logic compute whose depends reach its
 /// currency, so a switch always recomputes it and its re-fit waits for that recompute (#937).
 const FLAT: Patch<'static> = &|sales| {
-    DEPOSIT(sales)?;
+    WHOLE(sales)?;
     let order = sales["models"]
         .as_array_mut()
         .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
@@ -829,9 +834,10 @@ fn a_switch_refits_a_computed_amount_its_recompute_leaves_unchanged() -> Result 
 }
 
 /// [`FLAT`] with a line `currency` computed from its order's (`lineCurrency`), `line_flat`, money in
-/// it computed by `lineFlat` from it and the description (`"cents"`: 10.5, else 17), and `copy`,
-/// money in it computed as the price rounded to two digits, no cut to the currency
-/// (`sales$order_line$compute$copy`): a settle's own write of a currency (#940).
+/// it computed by `lineFlat` from it and the description (`"cents"`: 10.5, else 17), `copy`, money
+/// in it computed by `lineCopy` as the price to two decimals whatever the currency, and `rounded`,
+/// money in it by a formula, the price to a whole number, whose depends miss the currency
+/// (`sales$order_line$compute$rounded`): a settle's own write of a currency (#940).
 const LINE: Patch<'static> = &|sales| {
     FLAT(sales)?;
     let line = sales["models"]
@@ -850,11 +856,16 @@ const LINE: Patch<'static> = &|sales| {
         "compute": { "function": "lineFlat", "depends": ["currency", "description"], "store": true },
     }));
     fields.push(json!({
-        "name": "copy", "stable_id": 92, "label": "Copy", "help": "The price to two digits",
+        "name": "copy", "stable_id": 92, "label": "Copy", "help": "The price to two decimals",
+        "type": { "kind": "money", "currency": "currency" }, "readonly": true,
+        "compute": { "function": "lineCopy", "depends": ["currency", "price"], "store": true },
+    }));
+    fields.push(json!({
+        "name": "rounded", "stable_id": 97, "label": "Rounded", "help": "The price, a whole number",
         "type": { "kind": "money", "currency": "currency" }, "readonly": true,
         "compute": {
-            "function": "sales$order_line$compute$copy", "depends": ["price"], "store": true,
-            "formula": { "op": "round", "args": [{ "field": "price" }], "scale": 2 },
+            "function": "sales$order_line$compute$rounded", "depends": ["price"], "store": true,
+            "formula": { "op": "round", "args": [{ "field": "price" }], "scale": 0 },
         },
     }));
     let exports = sales["logic"]["exports"]
@@ -863,7 +874,8 @@ const LINE: Patch<'static> = &|sales| {
     exports.extend([
         json!("lineCurrency"),
         json!("lineFlat"),
-        json!("sales$order_line$compute$copy"),
+        json!("lineCopy"),
+        json!("sales$order_line$compute$rounded"),
     ]);
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     Ok(())
@@ -871,7 +883,8 @@ const LINE: Patch<'static> = &|sales| {
 
 /// The one line of order `id`: its id and record.
 async fn the_line(s: &Server, id: i64) -> Result<(i64, Json)> {
-    let find = json!({"filter": ["order", "=", id], "fields": ["currency", "line_flat", "copy"]});
+    let fields = ["currency", "line_flat", "copy", "rounded"];
+    let find = json!({"filter": ["order", "=", id], "fields": fields});
     let (status, found) = s
         .post(ACME, ALICE, "sales:order_line", "search", &find)
         .await?;
@@ -895,9 +908,9 @@ fn a_settle_writing_a_currency_refits_after_the_recomputes() -> Result {
             assert_eq!(status, StatusCode::CREATED, "{created}");
             Result::Ok(created["record"]["id"].as_i64().ok_or("no id")?)
         };
-        // The order's switch recomputes the line's currency; that write fits `copy` at once
-        // (nothing recomputes it: its value is final) and leaves `line_flat` for after its
-        // recompute, which keeps 17 and is re-fitted to the yen.
+        // The order's switch recomputes the line's currency; that write fits `rounded` at once
+        // (nothing recomputes it: its value is final) and leaves `line_flat` and `copy` for after
+        // their recomputes, which keep 17 and are re-fitted to the yen.
         let id = lined("D1", "whole", "17").await?;
         let (_, line) = the_line(&s, id).await?;
         assert_eq!(
@@ -905,6 +918,7 @@ fn a_settle_writing_a_currency_refits_after_the_recomputes() -> Result {
             (&json!(CURRENCY), &json!("17.00"), &json!("17.00")),
             "{line}"
         );
+        assert_eq!(line["rounded"], json!("17.00"), "{line}");
         let ((status, body), _) = patch_counted(&s, id, json!({"currency": jpy})).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
         let (_, line) = the_line(&s, id).await?;
@@ -913,8 +927,9 @@ fn a_settle_writing_a_currency_refits_after_the_recomputes() -> Result {
             (&json!(jpy), &json!("17"), &json!("17")),
             "{line}"
         );
-        // A line fee left at 10.50 by its recompute is refused after the recomputes; a copy of
-        // 10.50 nothing recomputes is refused by the currency's own write. Nothing changes.
+        assert_eq!(line["rounded"], json!("17"), "{line}");
+        // A line fee or a copy left at 10.50 by its recompute is refused after the recomputes.
+        // Nothing changes.
         for (number, description, price, field) in [
             ("D2", "cents", "17", "line_flat"),
             ("D3", "whole", "10.5", "copy"),
@@ -932,9 +947,9 @@ fn a_settle_writing_a_currency_refits_after_the_recomputes() -> Result {
             assert_eq!(read_order(&s, id).await?["currency"], json!(CURRENCY));
         }
         // A write set setting the line's price and the order's currency, in either order: the
-        // copy's group is due in the same settle round as the line currency's, so the currency's
-        // write leaves the copy for its recompute (#940), and the switch is judged on the
-        // recomputed 17, never the stale 10.50; a recomputed 12.50 is refused.
+        // copy's group and the rounded price's are due in the same settle round as the line
+        // currency's, so the currency's write leaves both for their recomputes (#940), and the
+        // switch is judged on the recomputed 17, never the stale 10.50; a recomputed 12.50 is refused.
         for (to, passes) in [("17", true), ("12.5", false)] {
             for line_first in [true, false] {
                 let number = format!("D{to}{}", u8::from(line_first));
@@ -954,6 +969,7 @@ fn a_settle_writing_a_currency_refits_after_the_recomputes() -> Result {
                 if passes {
                     assert_eq!(status, StatusCode::OK, "{number}: {body}");
                     assert_eq!(after["copy"], json!("17"), "{number}: {after}");
+                    assert_eq!(after["rounded"], json!("17"), "{number}: {after}");
                     assert_eq!(after["currency"], json!(jpy), "{number}: {after}");
                 } else {
                     assert_eq!(
@@ -962,6 +978,7 @@ fn a_settle_writing_a_currency_refits_after_the_recomputes() -> Result {
                         "{number}: {body}"
                     );
                     assert_eq!(after["copy"], json!("10.50"), "{number}: {after}");
+                    assert_eq!(after["rounded"], json!("11.00"), "{number}: {after}");
                     assert_eq!(after["currency"], json!(CURRENCY), "{number}: {after}");
                 }
             }
@@ -1083,11 +1100,10 @@ fn three_decimals_fit_and_a_switch_to_two_refits_them() -> Result {
 }
 
 /// [`DEPOSIT`] with a line `currency` and `rate` computed together by `lineRate` (its order's
-/// currency; 2 when its order's terms are `double`, else 1), and `fee`, money in that currency
-/// computed as price times rate rounded to two digits, no cut to the currency
-/// (`sales$order_line$compute$fee`): a settle group writing a currency and an input of an amount
-/// whose depends miss it (#940).
-const RATE: Patch<'static> = &|sales| {
+/// currency; 2 when its order's terms are `double`, else 1), and `fee`, money in that currency stored
+/// by `compute` as price times rate: a settle group writing a currency and an input of an amount in
+/// it (#940).
+fn with_rate(sales: &mut Json, compute: &Json) -> Result {
     DEPOSIT(sales)?;
     let line = sales["models"]
         .as_array_mut()
@@ -1109,23 +1125,29 @@ const RATE: Patch<'static> = &|sales| {
     fields.push(json!({
         "name": "fee", "stable_id": 92, "label": "Fee", "help": "The price times the rate",
         "type": { "kind": "money", "currency": "currency" }, "readonly": true,
-        "compute": {
-            "function": "sales$order_line$compute$fee", "depends": ["price", "rate"], "store": true,
-            "formula": { "op": "mul", "args": [{ "field": "price" }, { "field": "rate" }], "scale": 2 },
-        },
+        "compute": compute,
     }));
     let exports = sales["logic"]["exports"]
         .as_array_mut()
         .ok_or("no exports")?;
-    exports.extend([json!("lineRate"), json!("sales$order_line$compute$fee")]);
+    exports.extend([json!("lineRate"), compute["function"].clone()]);
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     Ok(())
+}
+
+/// The line fee as code that keeps two decimals in any currency (`lineFee`).
+const FREE_RATE: Patch<'static> = &|sales| {
+    let depends = ["currency", "price", "rate"];
+    with_rate(
+        sales,
+        &json!({ "function": "lineFee", "depends": depends, "store": true }),
+    )
 };
 
 #[test]
 fn a_settle_group_writing_a_currency_and_an_input_defers_the_amount_it_feeds() -> Result {
     zn_sql::block_on(async {
-        let s = shop_patched(1_000, RATE).await?;
+        let s = shop_patched(1_000, FREE_RATE).await?;
         s.owner("INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'JPY', 0)")
             .await?;
         let jpy = currency_id(&s, "JPY").await?;
@@ -1351,13 +1373,14 @@ async fn line_record(s: &Server, id: i64) -> Result<Json> {
 
 /// The same for a value two computes away: an order may be deleted only while its total is small,
 /// and an order moves to a currency without decimals while its two lines, of 10.50 each, go to
-/// whole prices one before and one after a delete of another order. The total between them is
-/// 20.50, which its currency cannot hold, so the set is refused there; with the delete last the
-/// total is 20 and all of it applies.
+/// whole prices one before and one after a delete of another order. The total between them, by code
+/// that keeps two decimals, is 20.50, which its currency cannot hold, so the set is refused there;
+/// with the delete last the total is 20 and all of it applies.
 #[test]
 fn a_total_between_two_lines_must_fit_its_currency_at_a_delete_reading_it() -> Result {
     zn_sql::block_on(async {
         let s = shop_patched(1_000, &|sales| {
+            FREE_TOTAL(sales)?;
             sales["rules"]
                 .as_array_mut()
                 .ok_or("no rules")?
@@ -1404,7 +1427,7 @@ fn a_total_between_two_lines_must_fit_its_currency_at_a_delete_reading_it() -> R
     })?
 }
 
-/// [`LINE`] with lines deletable only by their computed `copy`, whose depends miss its currency.
+/// [`LINE`] with lines deletable only by their computed `copy`.
 const COPIED: Patch<'static> = &|sales| {
     LINE(sales)?;
     sales["rules"]
@@ -1417,10 +1440,11 @@ const COPIED: Patch<'static> = &|sales| {
     Ok(())
 };
 
-/// An amount whose depends miss its computed currency is fitted to the currency the ops so far
-/// leave (#992): a line in a currency without decimals moves to one with two and takes a price of
-/// 10.50, which fits, whether the set deletes nothing, another line, or that line itself under a
-/// rule on the amount, which settles it first. The move back is refused at the end of the set.
+/// An amount is fitted to the computed currency the ops so far leave, whether its depends name that
+/// currency (`copy`) or miss it (`rounded`, whose decimals show what it was fitted to) (#992): a line
+/// in a currency without decimals moves to one with two and takes a price of 10.50, which fits,
+/// whether the set deletes nothing, another line, or that line itself under a rule on the amount,
+/// which settles it first. The move back is refused at the end of the set.
 #[test]
 fn an_amount_is_fitted_to_the_currency_the_ops_before_a_delete_leave() -> Result {
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1481,8 +1505,8 @@ fn an_amount_is_fitted_to_the_currency_the_ops_before_a_delete_leave() -> Result
             }
             let after = &read.1["record"];
             assert_eq!(
-                (&after["currency"], &after["copy"]),
-                (&json!(CURRENCY), &json!("10.50")),
+                (&after["currency"], &after["copy"], &after["rounded"]),
+                (&json!(CURRENCY), &json!("10.50"), &json!("11.00")),
                 "{goes:?}: {after}"
             );
         }
@@ -1503,7 +1527,7 @@ fn an_amount_is_fitted_to_the_currency_the_ops_before_a_delete_leave() -> Result
     })?
 }
 
-/// [`LINE`] with its `copy` declared before the line currency.
+/// [`LINE`] with its `copy` and `rounded` declared before the line currency.
 const COPY_FIRST: Patch<'static> = &|sales| {
     LINE(sales)?;
     let fields = sales["models"]
@@ -1511,12 +1535,11 @@ const COPY_FIRST: Patch<'static> = &|sales| {
         .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order_line"))
         .and_then(|m| m["fields"].as_array_mut())
         .ok_or("no fields of sales:order_line")?;
-    let copy = fields
-        .iter()
-        .position(|f| f["name"] == "copy")
-        .ok_or("no copy")?;
-    let copy = fields.remove(copy);
-    fields.insert(0, copy);
+    for name in ["copy", "rounded"] {
+        let at = fields.iter().position(|f| f["name"] == name);
+        let field = fields.remove(at.ok_or("no such field")?);
+        fields.insert(0, field);
+    }
     Ok(())
 };
 
@@ -1574,18 +1597,18 @@ fn an_amount_recomputes_after_the_currency_it_is_fitted_to() -> Result {
                      "values": {"price": price}},
                 ])
             };
-            for (currency, price, copy) in [
-                (jpy, "18", Some("18")),
-                (CURRENCY, "10.5", Some("10.50")),
+            for (currency, price, fitted) in [
+                (jpy, "18", Some(("18", "18"))),
+                (CURRENCY, "10.5", Some(("10.50", "11.00"))),
                 (jpy, "12.5", None),
             ] {
                 let (status, body) = run_ops(&s, id, &set(currency, price)).await?;
                 let (_, after) = the_line(&s, id).await?;
-                if let Some(copy) = copy {
+                if let Some((copy, rounded)) = fitted {
                     assert_eq!(status, StatusCode::OK, "{price}: {body}");
                     assert_eq!(
-                        (&after["currency"], &after["copy"]),
-                        (&json!(currency), &json!(copy)),
+                        (&after["currency"], &after["copy"], &after["rounded"]),
+                        (&json!(currency), &json!(copy), &json!(rounded)),
                         "{price}"
                     );
                 } else {
@@ -1701,7 +1724,7 @@ fn a_currency_an_amount_feeds_runs_after_it_and_the_write_ends() -> Result {
                 .and_then(|m| m["fields"].as_array_mut())
                 .and_then(|f| f.iter_mut().find(|f| f["name"] == "currency"))
                 .ok_or("no line currency")?["compute"]["depends"] =
-                json!(["copy", "order.currency"]);
+                json!(["rounded", "order.currency"]);
             Ok(())
         })
         .await?;
@@ -1710,19 +1733,19 @@ fn a_currency_an_amount_feeds_runs_after_it_and_the_write_ends() -> Result {
         let jpy = currency_id(&s, "JPY").await?;
         let id = one_order(&s, "F1", "17").await?;
         let line = the_line(&s, id).await?.0;
-        for (currency, copy) in [(jpy, "18"), (CURRENCY, "19.00")] {
+        for (currency, rounded) in [(jpy, "18"), (CURRENCY, "19.00")] {
             let set = json!([
                 {"op": "update", "model": "sales:order", "id": id.to_string(),
                  "values": {"currency": currency}},
                 {"op": "update", "model": "sales:order_line", "id": line.to_string(),
-                 "values": {"price": copy}},
+                 "values": {"price": rounded}},
             ]);
             let (status, body) = run_ops(&s, id, &set).await?;
             assert_eq!(status, StatusCode::OK, "{body}");
             let after = line_record(&s, line).await?;
             assert_eq!(
-                (&after["currency"], &after["copy"]),
-                (&json!(currency), &json!(copy)),
+                (&after["currency"], &after["rounded"]),
+                (&json!(currency), &json!(rounded)),
                 "{after}"
             );
         }
@@ -1785,11 +1808,17 @@ fn with_costs(
     Ok(())
 }
 
-/// The order's `costs`: money, to two digits.
+/// The order's `costs`: money, cut to the order's currency.
 const COSTS: Patch<'static> = &|sales| {
-    let depends = ["lines.cost", "lines.cost_in", "currency"];
+    let depends = [
+        "lines.cost",
+        "lines.cost_in",
+        "currency",
+        "currency.decimals",
+    ];
     let money = json!({"kind": "money", "currency": "currency"});
-    with_costs(sales, "costs", &money, "lines", &json!(2), &depends)
+    let scale = json!("currency");
+    with_costs(sales, "costs", &money, "lines", &scale, &depends)
 };
 
 /// The shop with `patch` and a second currency, and that currency's id.
@@ -1995,9 +2024,15 @@ fn a_line_added_to_an_order_is_checked_and_deleting_the_odd_one_lets_the_write_p
 fn a_total_over_a_ref_many_is_checked() -> Result {
     zn_sql::block_on(async {
         const SHARED: Patch<'static> = &|sales| {
-            let depends = ["shared.cost", "shared.cost_in", "currency"];
+            let depends = [
+                "shared.cost",
+                "shared.cost_in",
+                "currency",
+                "currency.decimals",
+            ];
             let money = json!({"kind": "money", "currency": "currency"});
-            with_costs(sales, "shared_costs", &money, "shared", &json!(2), &depends)?;
+            let scale = json!("currency");
+            with_costs(sales, "shared_costs", &money, "shared", &scale, &depends)?;
             add_fields(
                 sales,
                 "sales:order",
@@ -2033,24 +2068,19 @@ fn a_total_over_a_ref_many_is_checked() -> Result {
 }
 
 #[test]
-fn a_total_cut_to_the_currency_is_checked_with_the_order_s_own_currency_loaded() -> Result {
+fn a_total_cut_to_a_whole_number_is_checked_without_the_currency_s_decimals() -> Result {
     zn_sql::block_on(async {
+        // The order's own currency comes as its id alone here, and with its decimals in `COSTS`.
         const CUT: Patch<'static> = &|sales| {
-            let depends = [
-                "lines.cost",
-                "lines.cost_in",
-                "currency",
-                "currency.decimals",
-            ];
+            let depends = ["lines.cost", "lines.cost_in", "currency"];
             let money = json!({"kind": "money", "currency": "currency"});
-            let scale = json!("currency");
-            with_costs(sales, "costs_cut", &money, "lines", &scale, &depends)
+            with_costs(sales, "costs_whole", &money, "lines", &json!(0), &depends)
         };
         let (s, usd) = costs_shop(CUT).await?;
         let mixed = [(json!("100"), CURRENCY), (json!("100"), usd)];
         assert_mixed(&costed(&s, "C1", &mixed).await?, "two currencies");
         let (id, lines) = costed_order(&s, "C2", &[(json!("100"), CURRENCY)]).await?;
-        assert_eq!(read_order(&s, id).await?["costs_cut"], json!("100.00"));
+        assert_eq!(read_order(&s, id).await?["costs_whole"], json!("100.00"));
         let own = update("sales:order", id, &json!({"currency": usd}));
         assert_mixed(&run_ops(&s, id, &json!([own])).await?, "the order alone");
         let line = update("sales:order_line", lines[0], &json!({"cost_in": usd}));
@@ -2388,6 +2418,7 @@ fn two_totals_that_wait_on_each_other_are_refused_when_their_rows_still_mix() ->
             figure["type"] = json!({"kind": "decimal", "precision": 14, "scale": 2});
             figure["compute"]["function"] = json!(function);
             figure["compute"]["depends"] = json!(["lines.cost", "lines.cost_in"]);
+            figure["compute"]["formula"]["scale"] = json!(2);
             add_fields(sales, "sales:order", vec![figure])?;
             let exports = sales["logic"]["exports"]
                 .as_array_mut()
@@ -2413,6 +2444,261 @@ fn two_totals_that_wait_on_each_other_are_refused_when_their_rows_still_mix() ->
             );
             for &line in &lines {
                 assert_eq!(line_record(&s, line).await?["cost_in"], json!(usd));
+            }
+        }
+        Ok(())
+    })?
+}
+
+// ── a money formula cut to its currency | #1086 ──
+
+/// Stores the order's `total` by `compute` in place of the example's formula.
+fn total_by(sales: &mut Json, compute: Json) -> Result {
+    let exports = sales["logic"]["exports"]
+        .as_array_mut()
+        .ok_or("no exports")?;
+    exports.push(compute["function"].clone());
+    exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
+        .and_then(|m| m["fields"].as_array_mut())
+        .and_then(|f| f.iter_mut().find(|f| f["name"] == "total"))
+        .ok_or("no total")?["compute"] = compute;
+    Ok(())
+}
+
+/// [`DEPOSIT`] with the order's total by code that keeps two decimals in any currency (`freeTotal`).
+/// No check can see that, so the write refuses what its currency does not hold.
+const FREE_TOTAL: Patch<'static> = &|sales| {
+    DEPOSIT(sales)?;
+    let depends = ["currency", "lines.amount"];
+    total_by(
+        sales,
+        json!({ "function": "freeTotal", "depends": depends, "store": true }),
+    )
+};
+
+/// [`DEPOSIT`] with the order's total by a formula to a whole number (`wholeTotal`), whose depends
+/// miss the currency: a switch recomputes nothing of it, so the statements a test counts are those
+/// of the amount it is about.
+const WHOLE: Patch<'static> = &|sales| {
+    DEPOSIT(sales)?;
+    let sum = json!({ "op": "sum", "path": "lines", "of": { "field": "amount" } });
+    total_by(
+        sales,
+        json!({
+            "function": "wholeTotal", "depends": ["lines.amount"], "store": true,
+            "formula": { "op": "round", "args": [sum], "scale": 0 },
+        }),
+    )
+};
+
+/// Adds the currencies `JPY` (no decimals) and `KWD` (three) and returns their ids.
+async fn yen_and_dinar(s: &Server) -> Result<(i64, i64)> {
+    s.owner(
+        "INSERT INTO base_currency (tenant_id, code, decimals) VALUES (1, 'JPY', 0), (1, 'KWD', 3)",
+    )
+    .await?;
+    Ok((currency_id(s, "JPY").await?, currency_id(s, "KWD").await?))
+}
+
+/// The example's order works in every currency (#1086): its total is the sum of its lines cut to the
+/// decimals of its currency, so lines with cents are stored in yen, an order without lines holds a
+/// zero of that currency, and a switch of the order alone takes its total along.
+#[test]
+fn an_order_total_is_cut_to_the_currency_of_the_order() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(1_000, DEPOSIT).await?;
+        let (jpy, kwd) = yen_and_dinar(&s).await?;
+        let lines = [("Pens", "1", "12.34"), ("Ink", "1", "0.5")];
+        let held = [
+            (jpy, "13", "0"),
+            (CURRENCY, "12.84", "0.00"),
+            (kwd, "12.840", "0.000"),
+        ];
+        let mut last = 0;
+        for (n, (currency, total, nothing)) in held.into_iter().enumerate() {
+            for (number, lines, total) in [
+                (format!("T{n}"), &lines[..], total),
+                (format!("E{n}"), &lines[..0], nothing),
+            ] {
+                let mut values = order(&number, RICH, lines);
+                values["currency"] = json!(currency);
+                let id = s.create(ACME, ALICE, "sales:order", &values).await?;
+                let stored = read_order(&s, id).await?;
+                assert_eq!(stored["total"], json!(total), "{number}: {stored}");
+                if !lines.is_empty() {
+                    last = id;
+                }
+            }
+        }
+        // The order alone moves, and the total is cut from the lines again: never 13.00 in euro.
+        for (currency, total, _) in held {
+            let ((status, body), _) =
+                patch_counted(&s, last, json!({"currency": currency})).await?;
+            assert_eq!(status, StatusCode::OK, "{total}: {body}");
+            assert_eq!(
+                (&body["record"]["currency"], &body["record"]["total"]),
+                (&json!(currency), &json!(total)),
+                "{body}"
+            );
+        }
+        Ok(())
+    })?
+}
+
+/// A write set that changes a line and moves the order to a currency without decimals, in either
+/// order: the total is cut from what the set leaves, so what [`FREE_TOTAL`] is refused for passes.
+#[test]
+fn a_switch_cuts_the_total_its_write_set_recomputes() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(1_000, DEPOSIT).await?;
+        let (jpy, _) = yen_and_dinar(&s).await?;
+        for (n, (to, total)) in [("17", "17"), ("12.5", "13"), ("10.5", "11")]
+            .into_iter()
+            .enumerate()
+        {
+            for line_first in [true, false] {
+                let number = format!("W{n}{}", u8::from(line_first));
+                let id = one_order(&s, &number, "10.5").await?;
+                let find = json!({"filter": ["order", "=", id], "fields": ["price"]});
+                let (status, found) = s
+                    .post(ACME, ALICE, "sales:order_line", "search", &find)
+                    .await?;
+                assert_eq!(status, StatusCode::OK, "{found}");
+                let line = found["records"][0]["id"].as_i64().ok_or("no line")?;
+                let mut ops = [
+                    update("sales:order_line", line, &json!({"price": to})),
+                    update("sales:order", id, &json!({"currency": jpy})),
+                ];
+                if !line_first {
+                    ops.reverse();
+                }
+                let (status, body) = run_ops(&s, id, &json!(ops)).await?;
+                assert_eq!(status, StatusCode::OK, "{number}: {body}");
+                let after = read_order(&s, id).await?;
+                assert_eq!(
+                    (&after["total"], &after["currency"]),
+                    (&json!(total), &json!(jpy)),
+                    "{number}: {after}"
+                );
+            }
+        }
+        Ok(())
+    })?
+}
+
+/// The fee as a formula cut to the order's currency (`sales$order$compute$fee`).
+const FEE: Patch<'static> = &|sales| {
+    let depends = ["deposit", "rate", "currency.decimals"];
+    with_fee(
+        sales,
+        &json!({
+            "function": "sales$order$compute$fee", "depends": depends, "store": true,
+            "formula": { "op": "mul", "args": [{ "field": "deposit" }, { "field": "rate" }],
+                         "scale": "currency" },
+        }),
+    )
+};
+
+/// The switches [`FREE_FEE`] is refused for pass with the formula: the fee is cut from its inputs to
+/// the new currency, alone, with the rate it had and with another, and back.
+#[test]
+fn a_patch_switch_cuts_the_same_record_formula_to_the_new_currency() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(1_000, FEE).await?;
+        let (jpy, kwd) = yen_and_dinar(&s).await?;
+        for (n, (values, fee)) in [
+            (json!({"currency": jpy}), "5"),
+            (json!({"currency": jpy, "rate": "1.5"}), "5"),
+            (json!({"currency": jpy, "rate": "2.5"}), "8"),
+            (json!({"currency": kwd}), "4.500"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = one_order(&s, &format!("F{n}"), "17").await?;
+            let inputs = json!({"deposit": "3", "rate": "1.5"});
+            let ((status, body), _) = patch_counted(&s, id, inputs).await?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["record"]["fee"], json!("4.50"), "{body}");
+            let ((status, body), _) = patch_counted(&s, id, values.clone()).await?;
+            assert_eq!(status, StatusCode::OK, "{values}: {body}");
+            assert_eq!(body["record"]["fee"], json!(fee), "{values}: {body}");
+            let back = json!({"currency": CURRENCY, "rate": "1.5"});
+            let ((status, body), _) = patch_counted(&s, id, back).await?;
+            assert_eq!(status, StatusCode::OK, "{values}: {body}");
+            assert_eq!(body["record"]["fee"], json!("4.50"), "{values}: {body}");
+        }
+        Ok(())
+    })?
+}
+
+/// The line fee as a formula cut to the line's currency (`sales$order_line$compute$fee`).
+const RATE: Patch<'static> = &|sales| {
+    let depends = ["price", "rate", "currency.decimals"];
+    with_rate(
+        sales,
+        &json!({
+            "function": "sales$order_line$compute$fee", "depends": depends, "store": true,
+            "formula": { "op": "mul", "args": [{ "field": "price" }, { "field": "rate" }],
+                         "scale": "currency" },
+        }),
+    )
+};
+
+/// The settle that [`FREE_RATE`] is refused in passes with the formula: the group writing the line's
+/// currency and its rate runs first, and the fee is cut from the new rate to the new currency.
+#[test]
+fn a_settle_group_writing_a_currency_and_an_input_cuts_the_amount_it_feeds() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(1_000, RATE).await?;
+        let (jpy, _) = yen_and_dinar(&s).await?;
+        for (number, price, before, after) in
+            [("G1", "5.5", "5.50", "11"), ("G2", "5.25", "5.25", "11")]
+        {
+            let id = one_order(&s, number, price).await?;
+            let order = read_order(&s, id).await?;
+            let at = order["lines"][0].as_i64().ok_or("no line")?;
+            let line = line_record(&s, at).await?;
+            assert_eq!(line["fee"], json!(before), "{number}: {line}");
+            let ((status, body), _) =
+                patch_counted(&s, id, json!({"currency": jpy, "terms": "double"})).await?;
+            assert_eq!(status, StatusCode::OK, "{number}: {body}");
+            let line = line_record(&s, at).await?;
+            assert_eq!(
+                (&line["currency"], &line["fee"]),
+                (&json!(jpy), &json!(after)),
+                "{number}: {line}"
+            );
+        }
+        Ok(())
+    })?
+}
+
+/// What the cut costs (rule 17): a create reads the decimals twice, before the insert and in the
+/// settle, whatever its lines, and an order whose total has no such cut sends what it always sent
+/// (docs/decisions.md 7.20 part 11).
+#[test]
+fn only_a_total_cut_to_the_currency_reads_its_decimals() -> Result {
+    zn_sql::block_on(async {
+        for (patch, sent) in [(WHOLE, (21, 20)), (DEPOSIT, (23, 22))] {
+            let s = shop_patched(1_000, patch).await?;
+            // Alice's first request reads who she is.
+            one_order(&s, "B0", "1").await?;
+            for count in [1, 40] {
+                let lines = vec![("Pens", "1", "2"); count];
+                let body = json!({ "values": order(&format!("B{count}"), RICH, &lines) });
+                let (answer, counts) =
+                    measure(s.post(ACME, ALICE, "sales:order", "records", &body)).await;
+                let (status, body) = answer?;
+                assert_eq!(status, StatusCode::CREATED, "{body}");
+                assert_eq!(
+                    (counts.statements, counts.round_trips),
+                    sent,
+                    "{count} lines: {counts}"
+                );
             }
         }
         Ok(())

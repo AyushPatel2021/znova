@@ -482,9 +482,12 @@ fn record_cases(id: i64, first: i64, version: &Json, lines: &[(&str, &str, &str)
     let mut cases = read_cases(id);
     cases.extend([
         Case {
+            // Its total is cut to the currency, whose decimals the compute reads twice, before the
+            // insert and in the settle: two statements and round trips (21 in 20 with a fixed cut,
+            // #1086; decisions 7.20 part 11).
             what: "create an order with two lines",
             route: CREATE,
-            budget: budget(21, 20),
+            budget: budget(23, 22),
             method: Method::POST,
             path: api(&format!("{ORDERS}/records")),
             user: ALICE.to_owned(),
@@ -1079,7 +1082,7 @@ fn keyed_cases(
         (
             create(
                 "create an order with two lines, with a key",
-                budget(23, 20),
+                budget(25, 22),
                 "S3",
                 StatusCode::CREATED,
             ),
@@ -1246,7 +1249,8 @@ fn a_write_sends_the_same_for_one_child_or_a_hundred() -> Result {
         // per person (its scope check, its two link checks, its links' insert): 120 and 411 at 100.
         // The contact and its people run the caller check `own_company` (#783): one statement more,
         // in the scope check's round trip, for one person or a hundred (13 before).
-        let creates = [budget(21, 20), budget(14, 12)];
+        // The order's total reads its currency's decimals twice however many lines it has (#1086).
+        let creates = [budget(23, 22), budget(14, 12)];
         // A confirm sends 8 for one order (its version read and update) and 9 in the same 7 round
         // trips for 100: the run's savepoint sent with its locking read, and one update (decisions
         // 2.3 "Writes in runs"); 206 at 100 before, two statements per order, and 305 before the
@@ -1745,7 +1749,7 @@ fn a_numbered_order_costs_its_draw_and_record_only_in_the_commit_wave() -> Resul
             Case {
                 what: "create a numbered order with two lines",
                 route: CREATE,
-                budget: budget(21, 20),
+                budget: budget(23, 22),
                 method: Method::POST,
                 path: api(&format!("{ORDERS}/records")),
                 user: ALICE.to_owned(),
@@ -1772,7 +1776,7 @@ fn a_numbered_order_costs_its_draw_and_record_only_in_the_commit_wave() -> Resul
             Case {
                 what: "create an order giving its number",
                 route: CREATE,
-                budget: budget(23, 20),
+                budget: budget(25, 22),
                 method: Method::POST,
                 path: api(&format!("{ORDERS}/records")),
                 user: MIA.to_owned(),
@@ -1840,7 +1844,7 @@ fn a_write_that_attaches_a_file_costs_one_statement_and_no_round_trip() -> Resul
             Case {
                 what,
                 route: CREATE,
-                budget: budget(statements, 20),
+                budget: budget(statements, 22),
                 method: Method::POST,
                 path: api("/models/sales:order/records"),
                 user: ALICE.to_owned(),
@@ -1851,8 +1855,8 @@ fn a_write_that_attaches_a_file_costs_one_statement_and_no_round_trip() -> Resul
         let made = run(
             &s,
             &[
-                create("create an order", 21, "A1", false),
-                create("create an order with two files", 22, "A2", true),
+                create("create an order", 23, "A1", false),
+                create("create an order with two files", 24, "A2", true),
             ],
             false,
         )

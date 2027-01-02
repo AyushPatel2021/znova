@@ -5748,7 +5748,7 @@ measured unless marked as a guess.
     none stops the page.
   - *Record* (the page's write transaction): a savepoint; the page's rows without errors through `Writer`:
     creates of the model together (`Writer::create` over the page's drafts: one insert and the create's
-    constant statements, which do not grow with rows: an order create sends 21 statements in 20 round trips for 1
+    constant statements, which do not grow with rows: an order create sends 23 statements in 22 round trips for 1
     line or 100 today, section 8 "Write budgets"), updates as runs (one locking read and one update, the
     resolution's versions compared, the old values of the written fields returned for undo by Postgres 18's
     `RETURNING old`, measured 38 to 57 ms for 1,000 rows). What a run leaves to one op at a time stays so here
@@ -7578,10 +7578,10 @@ measured unless marked as a guess.
     after inlining and `MAX_EXPR_FENCES` 32 fenced subqueries per expression, `MAX_STATEMENT_NODES`
     2,048 nodes over all formulas of one statement, charged node by node before the operands are
     visited so a deep tree is refused without being walked (`ZN-S311`); misuse of computed columns
-    `ZN-S312`, a non-canonical literal or one over `MAX_LITERAL_DIGITS` (40 digits) `ZN-S313`. Money formulas use a fixed scale for now (owner question 1, 2026-12-02). **Required
-    follow-up, not optional** (owner, 2026-12-05: it must be dynamic at any cost): per-currency rounding,
-    with the decimal places taken from the record's currency, replaces the fixed scale once the currency
-    declaration (R3) exists. Designed in section 7.20 (2026-12-23): `scale: "currency"`, built in MO0 to MO2.
+    `ZN-S312`, a non-canonical literal or one over `MAX_LITERAL_DIGITS` (40 digits) `ZN-S313`. Money formulas round to the record's currency
+    (owner, 2026-12-05: it must be dynamic at any cost): `scale: "currency"`, designed in section 7.20
+    (2026-12-23) and built in MO0 to MO2. The fixed scale they used before (owner question 1, 2026-12-02) is
+    refused into money since MO2c (`ZN-E471`, #1086).
     In SQL (MO2a) a cut to the currency is `Scale::Currency` inside an `Expr::Money`, whose currency's decimals the
     statement reads and checks once per record in its own fence (`zn_money_d`, inlined), so the text stays one per
     formula and the record's currency gives the digits (7.20 "As built"). The formula compiler emits it (MO2b): a
@@ -7619,7 +7619,8 @@ measured unless marked as a guess.
     (`Formula::scale`, `ResultScale::Known(k) | Unknown`: a `decimal(p,s)` field gives `s`, `int` 0,
     `money` unknown; `add`/`sub` the larger, an exact `mul` the sum, unknown past 255; a node with a
     `scale` that scale; `sum` its term's) and refuses (ZN-E270) a `decimal(p,s)` target unless the
-    result is known and at most `s`, and a `money` target unless it is known (`ZN-E471` since MO0, 7.20): a `numeric(p,s)` column
+    result is known and at most `s`, and a `money` target unless it is the currency's decimals or a whole
+    number (`ZN-E471`, 7.20 part 5; a fixed number of decimals since MO2c, #1086): a `numeric(p,s)` column
     rounds more decimals silently on store, which JavaScript and Rust would not, so the database never
     has to round. Precision (`p`) is checked at run time like every write (`22003`, `Overflow`, both
     `ZN-H409`). ZN-E271 keeps a formula inside one statement: at most 32 literals
@@ -7655,8 +7656,8 @@ measured unless marked as a guess.
     evaluated by guess, and `eval_into` adds the target `decimal(p,s)` check; the static scale is
     `ResultScale` because `manifest::formula::Scale` already names whether an operation takes a scale;
     `Compiler::for_formulas` builds the compiler without a caller; ZN-E230's two new refusals above.
-    Money keeps a fixed scale until R3's currency declaration brings `scale: "currency"` (open item,
-    section 11; status background item 10; designed in section 7.20).
+    Money kept a fixed scale until the currency declaration brought `scale: "currency"` (section 7.20; the
+    fixed scale is refused since MO2c, #1086).
   - Delta recompute (2026-12-11, C1b part 2, the scale amendment):
     a stored `sum` recomputed in full is O(children) per child write and serialises on the owner row
     (a balance over 50 M lines would read them all per posting). So a child's own write moves its
@@ -16593,8 +16594,8 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   reason:
   - *One `zn_guard` statement beside the write's first one.* `Tx::guard` (new in zn-sql) is awaited together
     with the create's insert or the update's version read, so it costs one statement and no round trip
-    (`roundtrips.rs`: a create of an order with a line 21 statements in 20 round trips, with two files 22 in
-    20; an update 7 in 6, with a file 8 in 6). One `Probe::Absent` check per model and field covers every id
+    (`roundtrips.rs`: a create of an order with a line 23 statements in 22 round trips, with two files 24 in
+    22; an update 7 in 6, with a file 8 in 6). One `Probe::Absent` check per model and field covers every id
     the write names of it, child rows included, so the count does not grow with the files. No probe for
     "unattached": one file referenced by two of the caller's own writes is readable through records the
     caller could write it to anyway, and collection removes only what no record references.
@@ -23667,8 +23668,8 @@ shipped with modules; screens format in the browser, documents and mail on the s
 - **The money target rule** (`ZN-E471`, taking over `ZN-E270`'s money clause): a money target's result scale is
   `Currency` or `Known(0)` (an integer fits every currency). `round(2)` into money is refused, because it fits EUR
   and fails JPY at run time; `sum(lines.amount).round("currency")` is the form (the cut changes nothing when the
-  terms already fit). MO0 moves the spec examples' `total` from `.round(2)` to `.round("currency")` and bumps their
-  versions (no owner approval needed, CLAUDE.md "Autopilot mode").
+  terms already fit). The spec examples' `total` moved from `.round(2)` to `.round("currency")` with its version
+  raised in MO2c (#1086), which also brought the refusal of a fixed number of decimals.
 - **Mixing, statically** (`ZN-E472`): a formula into a `money` or `decimal` target refuses money inputs of two
   different currency fields, and a money input reached through a `ref` path (it is in that record's currency).
   `decimal` and `int` inputs carry no currency and mix freely. Into money, the rows of one relation also keep one
@@ -23964,7 +23965,7 @@ pages, resumable and idempotent; the column is an unconstrained `numeric` (part 
   browser, accepted.
 
 **11. Round trips (rule 17).** Every count below is tested (`crates/zn-server/tests/roundtrips.rs` and the crates'
-statement meters); none raises a route's budget.
+statement meters); none raises a route's budget, but for the decimals a formula's cut reads (MO2c, below).
 
 - A screen's read: zero statements more. The currency's decimals, code and symbol come through the currency
   reference's join the read composes already; a page of 1,000 lines in three currencies is still one statement.
@@ -23972,6 +23973,17 @@ statement meters); none raises a route's budget.
   subquery probes the currency's key and the running change's partial unique index.
 - A formula, a `Recompute`, an `Adjust`: zero more (the `Related` hop and the currency comparison are inside them).
   These are the SQL formula path, not wired yet (2026-12-29, #938; part 5): the settle computes in the bundle.
+- A formula cut to the currency, computed in the bundle (MO2c, #1086): one statement and one round trip more per page
+  that computes it, whatever its records, since the loader reads `currency.decimals` as a relation of its own.
+  An order with its lines sends 23 statements in 22 round trips (21 in 20 with a fixed scale), by two reads:
+  - before the insert (`zn_logic::prepare`), where the new order has no lines yet and the decimals are all it reads;
+  - in the settle, beside the lines.
+  A model without such a formula sends what it sent (a test pins both). The settle's two relations are not read at
+  once here: the relations of one load share one read budget that counts as rows arrive, so that changes every load
+  and is a change of its own. What ends each: the settle's round trip, a load that reads the relations of one level
+  in one wave (#1059); the settle's statement too, the sums computed in SQL (#938: the decimals are read inside the
+  one `Recompute`). Neither ends the one before the insert, the only read of its level: #938 decides whether a total
+  the settle computes anyway is computed before the insert at all.
 - An aggregate: zero more (one group column). An action's money argument: zero more (inside the `ref` argument's
   check).
 - Languages: zero per request (principal cache); the principal reader stays one statement on a miss (one join
@@ -24097,12 +24109,12 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   `.round("currency")` (and `times`/`div` with it), checks the three options and the module language as `zn check`
   does, and refuses a second currency model in one module. Settled here:
   - D1: `ZN-E471` refuses only an unknown scale; a fixed number of digits passes until MO2 renders the cut (its
-    refusal of `Known(k > 0)` comes then). The spec examples keep `.round(2)` until then, since a cut neither compiles
+    refusal of `Known(k > 0)` comes then: built in MO2c, #1086). The spec examples keep `.round(2)` until then, since a cut neither compiles
     to SQL (the compiler answers it as internal) nor runs in a logic bundle (the glue refuses it, `ZN-M047`) before
     MO1 and MO2. So `zn check` refuses any cut to the currency until MO2 as well: into a money target `ZN-E471` at the
     cut's `scale` ("a currency cut lands with MO2"), elsewhere `ZN-E470`, since an install that answers internal is
     worse than an early refusal with a code (lead). MO2 removes the `ZN-E471` trigger, and the plan's move of the
-    examples to `.round("currency")` is MO2's.
+    examples to `.round("currency")` is MO2's (MO2c).
   - D2: `modules/base` declares the capability and `principal.language` in MO0b, its own pull request; here only the
     spec examples' base does (`base:currency` gains `decimals`, required, default 2; 0.2.0 to 0.3.0). That is an
     exception to 4.2 part 11.3, under which `spec/examples` write a new key only after the pull request that reads
@@ -24353,6 +24365,21 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   a same-record formula, each passing on the recomputed value and refused on a stale or recomputed one that does
   not fit); zn-install `tests/money.rs` (shipped amounts and decimals, the step over 10,000 rows in two tenants,
   resumed after a stop, nothing sent without money).
+- MO2c, no fixed number of decimals into money (#1086). `zn check` refuses a money formula whose result scale is
+  `Known(k > 0)` (`ZN-E471` at the formula), stored or not, in a model or an extension: `round(2)` fits a currency with
+  two decimals and was refused at the write (`ZN-H870`) in one with fewer. `Currency` and `Known(0)` pass, as part 5
+  says, and a `decimal` target keeps `ZN-E270`. The fix is `round("currency")`, or a `decimal` field where more digits
+  are wanted. The `ZN-M111` hint follows the same rule: it no longer prints a formula with a fixed number of decimals
+  for a money field. The evaluators, the vectors and the SQL are unchanged. The sales example's `total` is cut to the
+  order's currency (0.2.10), so an install recomputes every total once and a total that was stored keeps its value: it
+  fitted its currency already. A module outside this repository with the old form stops passing `zn check` at its next
+  build, with no warning a release before: the old form is a refused write in some currency.
+  A `get` compute, an action and an import can still hand a currency more decimals than it has, so the run-time
+  refusal stays, and the tests that reached it through a fixed cut reach it through a `get` or an action now.
+  Cost: part 11, "A formula cut to the currency".
+  Tests: zn-engine `findings.rs` (stored, not stored, a whole number, a `decimal` target) and every `formula.json`
+  vector into a `decimal` or a cut money target; zn-server `money.rs` (the total in currencies with 0, 2 and 3
+  decimals, a currency switch in a write set and in a PATCH, a settle group that writes the currency and an input).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
@@ -24374,12 +24401,12 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   round-trip budgets unchanged, refusals at 0 and 18 decimals, a null `d`, `NaN` and the infinities refused, two
   tenants with the same currency ids and different decimals, a sum of children's money into a `decimal` target
   over two currencies refused.
-- MO2c, a money formula's fixed scale (D1's deferred refusal): `ZN-E471` refuses `Known(k > 0)` into money, so a
+- MO2c, a money formula's fixed scale (D1's deferred refusal; built, #1086, above): `ZN-E471` refuses `Known(k > 0)` into money, so a
   money target's result scale is `Currency` or `Known(0)` as part 5 says; the spec examples' order `total` moves
   from `.round(2)` to `.round("currency")` with its version raised, and every crate fixture and test reading it
   (`crates/zn-engine/tests/findings.rs`, zn-server `tests/money.rs`'s computed amount) moves with it. It closes
-  the last formula that `zn check` admits into money but that fits one currency and fails another at run time
-  (today a write answers `ZN-H870` for it). A formula without a cut that keeps `Currency` or `Known(0)` stays
+  the last formula that `zn check` admitted into money but that fits one currency and fails another at run time
+  (a write answered `ZN-H870` for it). A formula without a cut that keeps `Currency` or `Known(0)` stays
   admitted, and a currency switch keeps re-fitting it (MO2b). Acceptance: the refusal at its pointer, the
   examples built `--frozen` with their new dists, the vectors unchanged.
 - MO3, reads and aggregates: padding, the `currencies` map, aggregates grouped by currency, the call hash's money
@@ -28357,7 +28384,7 @@ measurement asks for one).
   written record's scope is checked in one statement per model and scope (`Writer::check_scopes`,
   `id = ANY(...)`; any record outside still answers `403 ZN-H403`, also on actions and schedule pages).
   Measured with `zn_sql::meter`, before and after: an order created with 1 line 21 and 21 statements, with
-  100 lines 120 and 21; a contact created with 1 person (an owner and two tags each) 15 and 13, with 100
+  100 lines 120 and 21 (23 since its total reads its currency's decimals, 7.20 part 11, #1086); a contact created with 1 person (an owner and two tags each) 15 and 13, with 100
   people 411 and 13; the order create of the record cases 22 and 21 (keyed 24 and 23, round trips 21 and
   20); a confirm of one order 8 and 8, of 100 orders 305 and 206 (then 8, below).
   **Runs** (2026-12-19, status Next 24.1): back-to-back updates of one model and field set, or
@@ -29453,7 +29480,7 @@ Settled by this review:
 | `writes` for creates of other models (`ctx.create`) and the 2-round-trip plan it enables | the round-trip write path |
 | Recompute fan-out at scale: a benchmark of one change reaching 1,000,000 dependent rows, and a fan-out above 10,000 rows run as a job that marks the records stale until done (4 "Module authoring", round trips) | the round-trip write path, with the jobs queue |
 | The authored logic benchmark (2.1: formula, sum, check through a ref, action per 10,000 records) as a CI gate (CLAUDE.md rule 20): run on every pull request on a quiet runner and failing on a regression past a set margin; today it runs by hand | the CI benchmark job of the rule 20 gates |
-| Per-currency rounding of money formulas: an IR addition `scale: "currency"` that cuts to the record's currency decimals, replacing the fixed scale (`ZN-E471` asks a money formula for a known scale until then) | R3, the currency declaration (status background item 10, required): designed in section 7.20 (2026-12-23), built by its MO0 to MO2 |
+| Per-currency rounding of money formulas: an IR addition `scale: "currency"` that cuts to the record's currency decimals, replacing the fixed scale (`ZN-E471` refuses a fixed number of decimals into money since MO2c, #1086) | settled: designed in section 7.20 (2026-12-23), built by its MO0 to MO2 |
 | Formula engine deviations from contracts-next 1.5-1.6, accepted 2026-12-11 (section 4 "Formula scale checks, compile and the Rust evaluator"): `Dec` scale `u16` (money inputs hold any scale), `eval` returns `Fault` (`Overflow` or `Malformed`), `ResultScale` (name), `Compiler::for_formulas`, ZN-E230 for `created_at`/`updated_at` and non-stored `get` computes | settled; C4c builds on them |
 | A bounded synchronous wait for a call's answer inside an action (D3, section 2.3 "External calls in a business flow"; not now) | realtime |
 | Optimistic saves for records (decisions 4.1 part 9): deferred by the owner (2026-12-22), at most tiny safe clicks such as starring | the owner's discussion |

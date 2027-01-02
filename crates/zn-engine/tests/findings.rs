@@ -692,25 +692,27 @@ fn a_formula_keeps_at_most_the_decimals_of_its_field() {
 
 #[test]
 fn a_money_formula_needs_a_known_scale() {
-    // `total` is money: any known scale is kept as computed (`Known(k>0)` refused with MO2c), and
-    // an unknown one is `ZN-E471` (docs/decisions.md 7.20 part 5).
+    // `total` is money: an unknown scale is `ZN-E471` (docs/decisions.md 7.20 part 5), and cut to
+    // the currency it is known.
     let at = formula_at("total");
     let charges = json!({"op": "sum", "path": "lines", "of": field("charge")});
     assert_eq!(
         formula_findings(&[("total", charges.clone())]),
         vec![(code::MONEY_TARGET, at)]
     );
-    let rounded = json!({"op": "round", "args": [charges], "scale": 2});
+    let rounded = json!({"op": "round", "args": [charges], "scale": "currency"});
     assert_eq!(formula_findings(&[("total", rounded)]), vec![]);
-    let exact = json!({"op": "mul", "args": [field("price"), field("rate")]});
-    assert_eq!(formula_findings(&[("total", exact)]), vec![]);
 }
 
 #[test]
 fn a_formula_scale_is_at_most_255() {
     let at = formula_at("total");
     let cut = |scale: u32| json!({"op": "round", "args": [field("price")], "scale": scale});
-    assert_eq!(formula_findings(&[("total", cut(255))]), vec![]);
+    // 255 is a scale, one money refuses for its decimals; 256 is none.
+    assert_eq!(
+        formula_findings(&[("total", cut(255))]),
+        vec![(code::MONEY_TARGET, at.clone())]
+    );
     assert_eq!(
         formula_findings(&[("total", cut(256))]),
         vec![(code::FORMULA_SCALE_MAX, format!("{at}/scale"))]
@@ -726,7 +728,7 @@ fn a_formula_scale_is_at_most_255() {
         formula_findings(&[("total", product.clone())]),
         vec![(code::MONEY_TARGET, at.clone())]
     );
-    let cut_product = json!({"op": "round", "args": [product], "scale": 2});
+    let cut_product = json!({"op": "round", "args": [product], "scale": "currency"});
     assert_eq!(
         formula_findings(&[("total", cut_product)]),
         vec![(code::MONEY_TARGET, at)]
@@ -736,7 +738,7 @@ fn a_formula_scale_is_at_most_255() {
         json!({"value": format!("0.{}", "1".repeat(21))}),
         |acc, _| json!({"op": "mul", "args": [acc, {"value": wide}]}),
     );
-    let cut_at_limit = json!({"op": "round", "args": [at_limit], "scale": 2});
+    let cut_at_limit = json!({"op": "round", "args": [at_limit], "scale": "currency"});
     assert_eq!(formula_findings(&[("total", cut_at_limit)]), vec![]);
 }
 
@@ -1115,8 +1117,8 @@ fn a_window_in_every_declared_filter_is_one_f219_at_its_pointer() {
 }
 
 /// The `depends` the build derives for `formula` stored in the record's `field`: a sum of the
-/// lines' money compares their currency, and into money the record's
-/// (docs/decisions.md 7.20 part 5).
+/// lines' money compares their currency, and into money the record's; a cut to the currency reads
+/// its decimals last (docs/decisions.md 7.20 part 5).
 fn derived(formula: &zn_engine::manifest::Formula, field: &Json) -> Vec<String> {
     let mut paths = formula.paths();
     if paths.iter().any(|p| p == "lines.charge") {
@@ -1125,5 +1127,124 @@ fn derived(formula: &zn_engine::manifest::Formula, field: &Json) -> Vec<String> 
             paths.push("currency".to_owned());
         }
     }
+    if formula.has_currency_cut() && field["type"]["kind"] == "money" {
+        paths.push("currency.decimals".to_owned());
+    }
     paths
+}
+
+// ── A money formula with a fixed number of decimals | #1086 ──
+
+/// The `ZN-E471` findings of the fixture with `formula` in its money field `total`, whole.
+fn money_target_findings(formula: &Json) -> Vec<zn_engine::check::Finding> {
+    let mut m = formulas_json();
+    let parsed: zn_engine::manifest::Formula =
+        serde_json::from_value(formula.clone()).unwrap_or_else(|e| panic!("{formula}: {e}"));
+    let total = record_field(&mut m, "total");
+    total["compute"]["formula"] = formula.clone();
+    total["compute"]["depends"] = json!(derived(&parsed, total));
+    let found = check(&[manifest(m)]);
+    found
+        .into_iter()
+        .filter(|f| f.severity == Severity::Error)
+        .collect()
+}
+
+#[test]
+fn a_fixed_number_of_decimals_into_money_is_refused() {
+    let round = |arg: Json, scale: u32| json!({"op": "round", "args": [arg], "scale": scale});
+    let amounts = json!({"op": "sum", "path": "lines", "of": field("amount")});
+    let charges = json!({"op": "sum", "path": "lines", "of": field("charge")});
+    let cases = [
+        (round(amounts.clone(), 1), 1),
+        (round(amounts.clone(), 2), 2),
+        (round(amounts.clone(), 18), 18),
+        // Money too, and the record's own in the target's currency: two digits are not its decimals.
+        (round(charges, 2), 2),
+        (round(field("fee"), 2), 2),
+        // Uncut: a decimal keeps its own digits, a product of two adds them up.
+        (amounts, 2),
+        (field("amount"), 2),
+        (
+            json!({"op": "mul", "args": [field("price"), field("rate")]}),
+            6,
+        ),
+        (
+            json!({"op": "div", "args": [field("price"), field("quantity")], "scale": 3}),
+            3,
+        ),
+        (
+            json!({"op": "add", "args": [field("quantity"), {"value": "0.5"}]}),
+            1,
+        ),
+    ];
+    for (formula, decimals) in cases {
+        let found = money_target_findings(&formula);
+        let [one] = found.as_slice() else {
+            panic!("{formula}: {found:#?}");
+        };
+        assert_eq!(
+            (one.code, one.pointer.as_str()),
+            (code::MONEY_TARGET, formula_at("total").as_str()),
+            "{formula}"
+        );
+        assert!(
+            one.message
+                .contains(&format!("always gives {decimals} decimals")),
+            "{formula}: {}",
+            one.message
+        );
+        assert_eq!(
+            one.fix.as_deref(),
+            Some("end it with round(\"currency\")"),
+            "{formula}"
+        );
+    }
+    // Digits added after the cut are not the currency's any more, whatever their number.
+    let after = json!({"op": "add", "args": [
+        {"op": "round", "args": [field("price")], "scale": "currency"}, {"value": "0.001"}]});
+    assert_eq!(
+        formula_findings(&[("total", after)]),
+        vec![(code::MONEY_TARGET, formula_at("total"))]
+    );
+}
+
+#[test]
+fn a_money_field_not_stored_is_held_to_the_same_scale() {
+    let two = json!({"op": "round", "args": [field("price")], "scale": 2});
+    assert_eq!(
+        errors_with(&[("total", two)], &["total"]),
+        vec![(code::MONEY_TARGET, formula_at("total"))]
+    );
+}
+
+#[test]
+fn a_whole_number_into_money_passes() {
+    // Every currency holds it, whatever its decimals.
+    for formula in [
+        json!({"op": "round", "args": [field("price")], "scale": 0}),
+        json!({"op": "mul", "args": [field("quantity"), field("quantity")]}),
+        json!({"op": "sub", "args": [field("id"), field("quantity")]}),
+        json!({"op": "sum", "path": "lines", "of": field("count")}),
+        json!({"value": "5"}),
+    ] {
+        assert_eq!(
+            formula_findings(&[("total", formula.clone())]),
+            vec![],
+            "{formula}"
+        );
+    }
+}
+
+#[test]
+fn a_fixed_number_of_decimals_into_a_decimal_still_passes() {
+    // `taxed` is decimal(18,2): only the digits it does not keep are refused, as before.
+    let round = |scale: u32| json!({"op": "round", "args": [field("rate")], "scale": scale});
+    for scale in [0, 1, 2] {
+        assert_eq!(formula_findings(&[("taxed", round(scale))]), vec![]);
+    }
+    assert_eq!(
+        formula_findings(&[("taxed", round(3))]),
+        vec![(code::FORMULA_SCALE, formula_at("taxed"))]
+    );
 }

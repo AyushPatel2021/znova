@@ -230,10 +230,11 @@ pub(super) fn model_checks(
 
 /// `ZN-E270`: the result scale must be known and, for a `decimal(p,s)` field, at most `s`, so the
 /// database never rounds a formula's value on store (a `numeric(p,s)` column rounds silently).
-/// `ZN-E471`: a money field's result scale must be known: a cut to the currency or a money input in
-/// the target's own currency is (`ResultScale::Currency`), and so is a fixed number of digits until
-/// the currency cut renders (docs/decisions.md 7.20 part 5; the refusal of `Known(k > 0)` comes with
-/// it). A currency cut into a decimal is `ZN-E470`, reported on its own.
+/// `ZN-E471`: a money field's result scale must fit every currency: a cut to the currency or a money
+/// input in the target's own currency does (`ResultScale::Currency`), and so does a whole number. A
+/// fixed number of decimals does not: a currency with fewer refuses the value at the write
+/// (`ZN-H870`; docs/decisions.md 7.20 part 5). A currency cut into a decimal is `ZN-E470`, reported
+/// on its own.
 fn result_scale(
     reg: &Registry,
     model: &Model,
@@ -280,6 +281,14 @@ fn result_scale(
             code::MONEY_TARGET,
             format!("{:?} is money, but {unknown}", field.name),
             "cut it to the currency's decimals: round(\"currency\")".to_owned(),
+        ),
+        (FieldKind::Money { .. }, ResultScale::Known(k)) if k > 0 => (
+            code::MONEY_TARGET,
+            format!(
+                "{:?} is money, but its formula always gives {k} decimals: a currency with fewer refuses the value",
+                field.name
+            ),
+            "end it with round(\"currency\")".to_owned(),
         ),
         _ => return,
     };

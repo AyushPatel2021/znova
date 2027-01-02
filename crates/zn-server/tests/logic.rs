@@ -604,25 +604,26 @@ fn settle_trace_product_delete() -> Result {
         let warm = s.delete(ACME, mia, "sales:product", 7).await?;
         assert_eq!(warm.0, StatusCode::NO_CONTENT, "{}", warm.1);
         // Product 8: six orders and six contacts, one page per group: what the delete sent before
-        // pages, 17 statements after the walk's: the walk, its notes, the delete; `total` 5 (what
-        // exists, two loads: the orders, then their lines; the current values, the write), the
-        // contacts reached 1, `balance` 5, the constraint 3 (what exists, two loads). The walk's
-        // lock rides in its declare's round trip: one statement, no round trip (decisions 2.2).
+        // pages, 18 statements after the walk's: the walk, its notes, the delete; `total` 6 (what
+        // exists, three loads: the orders, their currencies, for the decimals of the cut (#1086),
+        // and their lines; the current values, the write), the contacts reached 1, `balance` 5, the
+        // constraint 3 (what exists, two loads). The walk's lock rides in its declare's round trip:
+        // one statement, no round trip (decisions 2.2).
         let (small, one_page) = zn_testkit::measure(s.delete(ACME, mia, "sales:product", 8)).await;
         assert_eq!(small?.0, StatusCode::NO_CONTENT);
         zn_testkit::Budget {
-            statements: 23,
-            round_trips: 20,
+            statements: 24,
+            round_trips: 21,
         }
         .check("a delete settling one page per group", one_page)?;
         // Product 9: 60 lines over 60 orders, `total` then `balance` over 12 contacts and the
-        // constraint on the 60 orders, in pages of 10: 67 statements after the walk's (1 + 1 + 1 +
-        // 6 x 5 + 6 + 2 x 5 + 6 x 3), 50 more than one page per group.
+        // constraint on the 60 orders, in pages of 10: 73 statements after the walk's (1 + 1 + 1 +
+        // 6 x 6 + 6 + 2 x 5 + 6 x 3), 55 more than one page per group.
         let (large, paged) = zn_testkit::measure(s.delete(ACME, mia, "sales:product", 9)).await;
         assert_eq!(large?.0, StatusCode::NO_CONTENT);
         zn_testkit::Budget {
-            statements: one_page.statements + 50,
-            round_trips: one_page.round_trips + 50,
+            statements: one_page.statements + 55,
+            round_trips: one_page.round_trips + 55,
         }
         .check("the delete trace in pages of 10", paged)?;
         // The values equal a fresh recompute.

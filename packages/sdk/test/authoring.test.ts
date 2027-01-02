@@ -313,7 +313,7 @@ const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "
  * base the currency capability (decisions 7.20 part 2).
  */
 const RAISED_VERSIONS: Readonly<Record<string, readonly [string, string]>> = {
-  "examples-sales.json": ["0.2.0", "0.2.9"],
+  "examples-sales.json": ["0.2.0", "0.2.10"],
   "examples-sales_invoicing.json": ["0.1.0", "0.1.1"],
   "modules-base.json": ["0.5.0", "0.6.7"],
   "examples-contacts.json": ["0.1.0", "0.1.1"],

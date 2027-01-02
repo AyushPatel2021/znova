@@ -184,7 +184,9 @@ decimals its currency argument's row holds, read with every `ref` argument of th
 (`ZN-H877`, logged). The data half re-cuts money stored before the fit check on every data-half run
 (`zn_install::money`, in `SOURCES`, `SYNC_VERSION` raised), to be removed once every installation ran it. A switch
 re-fits computed amounts after the recomputes, and the stored-values step locks only the rows it re-cuts (#937,
-#939). Next: MO2c.
+#939). `zn check` refuses a money formula with a fixed number of decimals (`ZN-E471`, MO2c, #1086), and the sales
+example's `total` (0.2.10) is cut to the order's currency: one read of the decimals more per page that computes it,
+so an order create sends 23 statements in 22 round trips until the sums run in SQL (#938).
 The SQL formula path (formulas in the write statement, `Recompute`, `Adjust` and their mix checks) is built but not
 wired: the bundle computes formulas and sums in the settle (#938). A built module refuses a formula total over
 two currencies (`ZN-H871`), since base 0.6.7 and the sales example 0.2.9: the build derives the currencies each sum

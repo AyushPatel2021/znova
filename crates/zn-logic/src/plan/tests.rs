@@ -43,7 +43,7 @@ fn computes_and_defaults_are_grouped_per_declaring_module_and_function() {
             module: "sales".into(),
             function: "sales$order$compute$total".into(),
             fields: vec!["total".into()],
-            depends: vec!["lines.amount".into()],
+            depends: vec!["lines.amount".into(), "currency.decimals".into()],
         }]
     );
     assert_eq!(
@@ -73,9 +73,14 @@ fn every_model_a_path_passes_through_is_watched() {
     assert_eq!(
         watched("sales:order"),
         [
-            "sales:order Compute(0) [] on lines",
+            "sales:order Compute(0) [] on currency,lines",
             "sales:order Constraint(1) [] on customer,total",
         ]
+    );
+    // The total is cut to its currency: a write of the decimals reaches it.
+    assert_eq!(
+        watched("base:currency"),
+        ["sales:order Compute(0) [currency] on decimals"]
     );
     assert_eq!(
         watched("sales:order_line"),
@@ -815,8 +820,8 @@ fn the_bench_probes_walk_without_growing_a_list() {
 }
 
 /// The examples with a line `currency` computed from its order's stored `billed`, itself computed
-/// from the order's currency, and `fee`, a line formula in it whose depends name only the price,
-/// declared before that currency. The line currency's own depends are `depends`.
+/// from the order's currency, and `fee`, a whole-number line formula in it whose depends name only
+/// the price, declared before that currency. The line currency's own depends are `depends`.
 fn with_a_computed_currency(depends: &[&str]) -> Registry {
     let read = |t: &str| -> serde_json::Value {
         serde_json::from_str(t).unwrap_or_else(|e| panic!("{e}"))
@@ -849,7 +854,7 @@ fn with_a_computed_currency(depends: &[&str]) -> Registry {
             "type": { "kind": "money", "currency": "currency" },
             "compute": {
                 "function": "fee", "depends": ["price"], "store": true,
-                "formula": { "op": "round", "args": [{ "field": "price" }], "scale": 2 },
+                "formula": { "op": "round", "args": [{ "field": "price" }], "scale": 0 },
             },
         }),
     );

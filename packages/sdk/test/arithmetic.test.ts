@@ -299,12 +299,16 @@ test("the manifest confirms a hint: decimal or money fields, columns only, a for
     [hint("t", "(o) => o.a.plus(o.c).round(2)", ["a", "c"]), true],
     [hint("t", '(o) => o.a.div("3", 2, "down")', ["a"]), true],
     [hint("t4", "(o) => o.a.plus(o.c)", ["a", "c"]), true],
-    [hint("tm", "(o) => o.a.plus(o.b)", ["a", "b"]), true],
+    [hint("tm", "(o) => o.a.plus(o.b).round(0)", ["a", "b"]), true],
+    [hint("tm", '(o) => o.a.plus(o.b).round("currency")', ["a", "b"]), true],
     [hint("t", "(o) => o.m.plus(o.a).round(2)", ["m", "a"]), true],
     [hint("tx", "(o) => o.x.plus(o.x)", ["x"], "base:thing"), true],
     // A scale-4 and a scale-2 field into a scale-2 total: zn check refuses that formula (ZN-E270).
     [hint("t", "(o) => o.a.plus(o.c)", ["a", "c"]), false],
     [hint("t", '(o) => o.a.plus("0.001")', ["a"]), false],
+    // A fixed number of decimals into money: a currency with fewer refuses the value (ZN-E471).
+    [hint("tm", "(o) => o.a.plus(o.b)", ["a", "b"]), false],
+    [hint("tm", "(o) => o.a.plus(o.c).round(2)", ["a", "c"]), false],
     // A money operand without a cut has no known scale.
     [hint("tm", "(o) => o.m.plus(o.a)", ["m", "a"]), false],
     [hint("t", "(o) => o.m.plus(o.a)", ["m", "a"]), false],

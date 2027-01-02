@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "sales",
-    "version": "0.2.9",
+    "version": "0.2.10",
     "framework": "^0.1",
     "label": "Sales",
     "summary": "Quotations and sales orders",
@@ -129,7 +129,8 @@
           "compute": {
             "function": "sales$order$compute$total",
             "depends": [
-              "lines.amount"
+              "lines.amount",
+              "currency.decimals"
             ],
             "store": true,
             "formula": {
@@ -143,7 +144,7 @@
                   }
                 }
               ],
-              "scale": 2
+              "scale": "currency"
             }
           }
         },
@@ -804,7 +805,7 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "a2947c2d718729f62f5633a8f25fc7a014f8e77408776d3cf5499895b717b7f2",
+    "sha256": "51861e886aa141e481bfe9fb1a30b2955a716c4dd98e9591cd6a838c08434263",
     "exports": [
       "expireQuotations",
       "sales$order$action$cancel",

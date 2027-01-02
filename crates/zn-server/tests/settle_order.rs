@@ -108,8 +108,8 @@ async fn orders(s: &Server, count: i64, currency: i64) -> Result {
     .await
 }
 
-/// A line `currency` (its order's), `copy` (its price in it, whose depends miss it), `net` (that
-/// less the `discount`) and `bill` (`net`, refused under 50 in currency 1), and what the order's
+/// A line `currency` (its order's), `copy` (its whole price in it, whose depends miss it), `net`
+/// (that less the `discount`) and `bill` (`net`, refused under 50 in currency 1), and what the order's
 /// lines are dealt in (`dealt`).
 fn billed(sales: &mut Json) -> Result {
     let decimal = json!({ "kind": "decimal", "precision": 16, "scale": 2 });
@@ -129,7 +129,7 @@ fn billed(sales: &mut Json) -> Result {
         &["price"],
     );
     copy["compute"]["formula"] =
-        json!({ "op": "round", "args": [{ "field": "price" }], "scale": 2 });
+        json!({ "op": "round", "args": [{ "field": "price" }], "scale": 0 });
     let line = vec![
         computed("bill", 44, &decimal, "lineBill", &["net", "currency"]),
         computed("net", 43, &decimal, "lineNet", &["copy", "discount"]),
