@@ -1186,3 +1186,54 @@ fn a_delete_that_deadlocks_with_a_move_answers_409_and_writes_nothing() -> Resul
         Ok(())
     })?
 }
+
+fn zz_psql(s: &Server, sql: &str) -> Result<String> {
+    let out = std::process::Command::new("psql")
+        .args([s.db.owner_url(), "-AtX", "-v", "ON_ERROR_STOP=1", "-c", sql])
+        .output()?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
+    }
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+#[test]
+fn zz_measure_a_large_delete() -> Result {
+    let number = |name: &str, or: u32| -> u32 {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(or)
+    };
+    let (cap, lines) = (number("ZZ_CAP", 10_000), number("ZZ_LINES", 100_000));
+    zn_sql::block_on(async {
+        let s = stocked_capped(cap).await?;
+        let a = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO sales_lot (tenant_id, name, shelf) SELECT {a}, 'M' || n, 1 FROM generate_series(1, 100) n;
+             INSERT INTO sales_order (tenant_id, number, customer, currency, salesperson, state, total, picked)
+               SELECT {a}, 'M' || n, 1, 1, 1, 'draft', 0, 0 FROM generate_series(1, 1000) n;
+             INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount, lot)
+               SELECT {a}, 3 + n % 1000, 'M', 1, 1, 1, 4 + n % 100 FROM generate_series(1, {lines}) n"
+        ))
+        .await?;
+        zz_psql(&s, "VACUUM ANALYZE")?;
+        zz_psql(&s, "CHECKPOINT")?;
+        // The first delete of a server warms its caches: a shelf of its own.
+        let (status, body) = s.delete(ACME, MIA, "sales:shelf", 2).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let from = zz_psql(&s, "SELECT pg_current_wal_insert_lsn()")?;
+        let start = std::time::Instant::now();
+        let (answer, sent) = measure(s.delete(ACME, MIA, "sales:shelf", 1)).await;
+        let ms = start.elapsed().as_millis();
+        let wal = zz_psql(
+            &s,
+            &format!("SELECT pg_current_wal_insert_lsn() - '{from}'::pg_lsn"),
+        )?;
+        let (status, body) = answer?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(zz_psql(&s, "SELECT count(*) FROM sales_order_line")?, "1");
+        println!("ZZ cap {cap} lines {lines}: {ms} ms, {wal} WAL bytes, {sent}");
+        Ok(())
+    })?
+}

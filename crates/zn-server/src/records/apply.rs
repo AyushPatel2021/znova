@@ -3040,9 +3040,21 @@ impl Writer<'_> {
             limit: Some(1),
             offset: None,
         };
-        let reads = if related { 2 } else { 1 };
+        let reads = if related && !zn_logic::zz("one-read") {
+            2
+        } else {
+            1
+        };
         for _ in 0..reads {
-            let found = self.tx.select_for_update(&read, RowLock::Update).await?;
+            let found = if zn_logic::zz("plain-read") {
+                self.tx.select(&read).await?
+            } else if zn_logic::zz("weaker-lock") {
+                self.tx
+                    .select_for_update(&read, RowLock::NoKeyUpdate)
+                    .await?
+            } else {
+                self.tx.select_for_update(&read, RowLock::Update).await?
+            };
             if !found.is_empty() {
                 return Ok(true);
             }

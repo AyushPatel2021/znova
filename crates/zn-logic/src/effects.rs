@@ -1485,6 +1485,9 @@ impl Effects<'_> {
     ) -> Result<(), LogicFault> {
         let page = self.reach_page.max(1);
         let mut read_first = judged_tags(meanings, kept)?;
+        if crate::zz("no-judged-tags") {
+            read_first.clear();
+        }
         read_first.extend(owner_tags(self.registry, self.plan, &reach.edges, meanings));
         read_first.sort_unstable();
         read_first.dedup();
@@ -1499,9 +1502,15 @@ impl Effects<'_> {
             loop {
                 walked.page(rows.len());
                 read += cursor.counted(&rows);
-                self.hold_page(&cursor, meanings, &read_first, &rows)
-                    .await?;
-                self.judge(reach, meanings, kept, &rows).await?;
+                if crate::zz("judge-first") {
+                    self.judge(reach, meanings, kept, &rows).await?;
+                    self.hold_page(&cursor, meanings, &read_first, &rows)
+                        .await?;
+                } else {
+                    self.hold_page(&cursor, meanings, &read_first, &rows)
+                        .await?;
+                    self.judge(reach, meanings, kept, &rows).await?;
+                }
                 self.noted(model, meanings, &rows).await?;
                 if rows.len() < page as usize {
                     break;
@@ -2425,7 +2434,10 @@ fn owner_tags(
                         .iter()
                         .filter(|w| applies(w, &change))
                         .filter_map(|w| owner_column(registry, w))
-                        .any(|column| *by != Some(column))
+                        .any(|column| {
+                            crate::zz("every-owner-tag")
+                                || (*by != Some(column) && !crate::zz("no-owner-tags"))
+                        })
                 })
         })
         .map(|(tag, _)| tag)
@@ -2456,7 +2468,12 @@ impl Effects<'_> {
         tags: &[i64],
         rows: &[(i64, i64)],
     ) -> Result<(), LogicFault> {
-        for (m, ids) in left_by_lock(meanings, tags, |tag| cursor.holds(tag), rows) {
+        for (m, ids) in left_by_lock(
+            meanings,
+            tags,
+            |tag| crate::zz("no-page-lock") || cursor.holds(tag),
+            rows,
+        ) {
             let model = model_of(self.registry, m)?;
             let id = ident("id")?;
             self.tx
@@ -2536,7 +2553,14 @@ impl Effects<'_> {
     ) -> Result<(), LogicFault> {
         let plan = self.plan;
         let m = model.handle();
-        for &k in plan.reparents(m, at) {
+        for &k in plan.reparents(
+            m,
+            if crate::zz("no-leaving") {
+                usize::MAX
+            } else {
+                at
+            },
+        ) {
             let Some(watch) = plan.watches(m).get(k) else {
                 continue;
             };
