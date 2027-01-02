@@ -7019,7 +7019,12 @@ measured unless marked as a guess.
       that is not an object literal, a section or entry that is a function, inherits from anything but
       `Object.prototype` (`null`, or `Array.prototype` for an array) or has a getter or setter (read from
       the descriptors, so no getter runs), then harden the definition, so no file swaps a compute's `get`
-      after the check read it (the glue reads `get` when it calls) or stores on one. The realm is frozen
+      after the check read it (the glue reads `get` when it calls) or stores on one. One kind of entry may be
+      a function: a condition the build has evaluated and nothing in the bundle calls, which today only
+      `capabilities` holds (`immutableWhen`; refused until #1060, so a model with it and any logic did not
+      build). Which sections those are is read off the types of `model()` and `extend()`: the runtime's table
+      does not compile when it names another set. Such a function must be a plain one (it inherits from
+      `Function.prototype`, no getter or setter) and is hardened like the rest. The realm is frozen
       before the bundle loads (decisions 2.1), so module code cannot patch a built-in a compute calls. A
       function built from text (`(() => 0).constructor("...")`) throws in the runtime, whose instances have
       no parser and no `eval`, and in the build's sandbox runs in the global scope, which holds no module
