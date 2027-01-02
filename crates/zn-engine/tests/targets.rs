@@ -474,7 +474,9 @@ fn the_module_that_broke_the_pair_is_blamed() {
     let with_ship = |ops: Json| {
         let mut m = with_form(&picked(), &ops);
         if let Some(actions) = m[SALES]["models"][ORDER]["actions"].as_array_mut() {
-            actions.push(action("ship", "confirmOrders"));
+            let mut ship = action("ship", "confirmOrders");
+            ship["writes"] = json!(["state"]);
+            actions.push(ship);
         }
         findings(m)
     };
@@ -554,6 +556,7 @@ fn a_target_is_judged_on_the_model_the_button_reads() {
             .unwrap_or_else(|| panic!("sales has order lines"));
         let mut own = action("confirm", "confirmOrders");
         own["targets"] = json!(["inline"]);
+        own["writes"] = json!(["quantity"]);
         line["actions"] = json!([own]);
         findings(m)
     };

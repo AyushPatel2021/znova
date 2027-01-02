@@ -22,3 +22,7 @@ pub mod money;
 pub mod targets;
 // Appended: the options of each view kind (docs/decisions.md 4.2 part 12).
 pub mod view_options;
+
+pub(crate) fn mutant(n: &str) -> bool {
+    std::env::var("MUTANT").is_ok_and(|v| v == n)
+}

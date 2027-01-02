@@ -104,7 +104,9 @@ impl OptionType {
     pub fn accepts(&self, value: &OptionScalar) -> bool {
         match (self, value) {
             (Self::Int { min, max }, OptionScalar::Int(n)) => (min..=max).contains(&n),
-            (Self::Size {}, OptionScalar::Int(n)) => (1..=i64::from(MAX_VIEW_PAGE)).contains(n),
+            (Self::Size {}, OptionScalar::Int(n)) => (1..=i64::from(MAX_VIEW_PAGE)
+                + i64::from(crate::mutant("size-one-more")))
+                .contains(n),
             (Self::Bool {}, OptionScalar::Bool(_)) => true,
             (Self::Enum { values }, OptionScalar::Text(text)) => values.contains(text),
             (Self::Name { max }, OptionScalar::Text(text)) => {
@@ -227,12 +229,15 @@ fn judge(
     if ROOT_ATTRIBUTES.contains(&name) || key.is_some_and(|k| !k.is_size()) {
         return Err("the name of an attribute every root or a kind key has".to_owned());
     }
-    if key.is_some() && option.value != (OptionType::Size {}) {
+    if key.is_some()
+        && option.value != (OptionType::Size {})
+        && !crate::mutant("judge-no-size-type")
+    {
         return Err("the name of a size, so its type is size".to_owned());
     }
     match &option.value {
         // The author writes a whole number without a sign.
-        OptionType::Int { min, .. } if *min < 0 => {
+        OptionType::Int { min, .. } if *min < 0 && !crate::mutant("judge-negative") => {
             return Err(format!(
                 "min {min} is below 0, which no attribute can write"
             ));

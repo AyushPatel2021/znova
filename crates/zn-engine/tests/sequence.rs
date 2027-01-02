@@ -957,3 +957,80 @@ fn a_date_is_filled_only_beside_a_null_number() {
         assert_eq!(fills(order, null), filled, "{null:?}");
     }
 }
+
+mod mutants {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const MUTANTS: [&str; 18] = [
+        "size-no-top",
+        "size-no-options",
+        "size-any-class",
+        "takes-any-type",
+        "takes-every-size",
+        "size-any-key",
+        "judge-no-size-type",
+        "judge-negative",
+        "size-one-more",
+        "fix-no-sizes",
+        "target-any",
+        "target-message",
+        "blame-target",
+        "blame-action",
+        "unseen-action",
+        "bound-code",
+        "model-allowed",
+        "not-a-reference",
+    ];
+
+    fn newest(dir: &Path, name: &str) -> PathBuf {
+        std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .filter_map(Result::ok)
+            .map(|f| f.path())
+            .filter(|p| {
+                let file = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                p.extension().is_none()
+                    && file.rsplit_once('-').is_some_and(|(stem, _)| stem == name)
+            })
+            .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
+            .unwrap_or_else(|| panic!("no binary {name}"))
+    }
+
+    #[test]
+    fn every_mutant_is_killed() {
+        let exe = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
+        let dir = exe.parent().unwrap_or_else(|| panic!("no folder"));
+        let bins: Vec<PathBuf> = ["zn_engine", "views", "targets", "view_tree", "view_patches"]
+            .iter()
+            .map(|name| newest(dir, name))
+            .collect();
+        let killers = |mutant: &str| -> Vec<String> {
+            let mut failed = Vec::new();
+            for bin in &bins {
+                let out = Command::new(bin)
+                    .env("MUTANT", mutant)
+                    .output()
+                    .unwrap_or_else(|e| panic!("{e}"));
+                let text = String::from_utf8_lossy(&out.stdout);
+                let lines = text
+                    .lines()
+                    .filter(|l| l.ends_with("FAILED") && l.starts_with("test "));
+                let names: Vec<String> = lines
+                    .filter(|l| !l.starts_with("test result"))
+                    .map(str::to_owned)
+                    .collect();
+                assert_eq!(names.is_empty(), out.status.success(), "{mutant}: {text}");
+                failed.extend(names);
+            }
+            failed
+        };
+        assert_eq!(killers("none"), Vec::<String>::new());
+        let report: Vec<String> = MUTANTS
+            .iter()
+            .map(|m| format!("{m}: {:?}", killers(m)))
+            .collect();
+        // Fails always, so that the report is in the log.
+        panic!("REPORT\n{}", report.join("\n"));
+    }
+}

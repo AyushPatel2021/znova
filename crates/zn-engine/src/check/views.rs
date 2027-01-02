@@ -148,7 +148,13 @@ impl<'a> Check<'a, '_> {
     fn keys(&mut self, kind: &ViewKind) {
         let declared = &self.view.declared;
         let takes = || {
-            let taken = ViewKey::ALL.into_iter().filter(|&k| kind.takes(k));
+            let taken = ViewKey::ALL.into_iter().filter(|&k| {
+                if crate::mutant("fix-no-sizes") {
+                    kind.takes.contains(&k)
+                } else {
+                    kind.takes(k)
+                }
+            });
             let keys: Vec<&str> = taken.map(ViewKey::written).collect();
             if keys.is_empty() {
                 "nothing but label".to_owned()

@@ -480,7 +480,13 @@ impl<'a> References<'a, '_> {
                     if let Some((message, fix)) = self.judge(prop.kind, value, module, model, pair)
                     {
                         let blamed = match beside {
-                            Some(b) if setter(b) > setter(attribute) => b,
+                            Some(b)
+                                if (setter(b) > setter(attribute)
+                                    && !crate::mutant("blame-target"))
+                                    || crate::mutant("blame-action") =>
+                            {
+                                b
+                            }
                             _ => attribute,
                         };
                         let pointer = match &blamed.1.by {
@@ -591,7 +597,7 @@ impl<'a> References<'a, '_> {
                 let (action, by) = beside?;
                 // An action unknown or unseen is its own finding.
                 let action = m.action(action)?;
-                if !reg.sees(by, &action.origin.module) {
+                if !reg.sees(by, &action.origin.module) && !crate::mutant("unseen-action") {
                     return None;
                 }
                 target(value, action)
@@ -692,22 +698,26 @@ fn judged_with(kind: PropKind) -> Option<PropKind> {
 
 /// Why `action` may not open its screen at `value`: no target, or one it does not declare.
 fn target(value: &str, action: &Action) -> Option<(String, String)> {
-    if action.targets.allows(value) {
+    if action.targets.allows(value) || crate::mutant("target-any") {
         return None;
     }
     let declared = action.targets.iter().collect::<Vec<_>>().join(", ");
     let name = &action.name;
-    Some(if targets::target(value).is_some() {
-        (
-            format!("the action {name:?} does not declare the target {value:?}"),
-            format!("use one it declares ({declared}), or add {value:?} to the action's targets"),
-        )
-    } else {
-        (
-            format!("{value:?} is not a target"),
-            format!("use one the action {name:?} declares: {declared}"),
-        )
-    })
+    Some(
+        if targets::target(value).is_some() || crate::mutant("target-message") {
+            (
+                format!("the action {name:?} does not declare the target {value:?}"),
+                format!(
+                    "use one it declares ({declared}), or add {value:?} to the action's targets"
+                ),
+            )
+        } else {
+            (
+                format!("{value:?} is not a target"),
+                format!("use one the action {name:?} declares: {declared}"),
+            )
+        },
+    )
 }
 
 fn visible_fields(reg: &Registry, m: &Model, module: &str) -> String {

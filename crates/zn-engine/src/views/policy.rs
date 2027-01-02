@@ -420,7 +420,9 @@ impl<'a> Policy<'a> {
                 "use v-model on a component",
             ),
             // `v-model:name` binds the prop it names, as `:name` does.
-            "model" => bound_reference(what, d.argument.as_deref()?, shown, at),
+            "model" if !crate::mutant("model-allowed") => {
+                bound_reference(what, d.argument.as_deref()?, shown, at)
+            }
             _ => None,
         }
     }
@@ -751,20 +753,15 @@ fn prop_kind(what: What<'_>, name: &str) -> Option<PropKind> {
 pub fn is_reference(kind: PropKind) -> bool {
     matches!(
         kind,
-        PropKind::Field
-            | PropKind::Widget
-            | PropKind::Action
-            | PropKind::Roles
-            | PropKind::View
-            | PropKind::Target
-    )
+        PropKind::Field | PropKind::Widget | PropKind::Action | PropKind::Roles | PropKind::View
+    ) || (kind == PropKind::Target && !crate::mutant("not-a-reference"))
 }
 
 /// The code of a reference of `kind` that does not hold: a target's is its own (decisions 4.5 part 7).
 #[must_use]
 pub fn reference_code(kind: PropKind) -> &'static str {
     match kind {
-        PropKind::Target => code::VIEW_TARGET,
+        PropKind::Target if !crate::mutant("bound-code") => code::VIEW_TARGET,
         _ => code::VIEW_REFERENCE,
     }
 }

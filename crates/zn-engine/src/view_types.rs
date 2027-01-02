@@ -165,7 +165,7 @@ impl ViewKind {
     #[must_use]
     pub fn takes(&self, key: ViewKey) -> bool {
         if key.is_size() {
-            self.size_option(key).is_some()
+            self.size_option(key).is_some() || crate::mutant("takes-every-size")
         } else {
             self.takes.contains(&key)
         }
@@ -194,15 +194,22 @@ impl ViewKind {
     pub fn size(&self, view: &View, key: ViewKey) -> Option<u32> {
         let option = self.size_option(key)?;
         key.size_of(view)
-            .or_else(|| view.options.get(key.name()).and_then(general))
+            .filter(|_| !crate::mutant("size-no-top"))
+            .or_else(|| {
+                view.options
+                    .get(key.name())
+                    .filter(|_| !crate::mutant("size-no-options"))
+                    .and_then(general)
+            })
             .or_else(|| general(&option.default))
     }
 
     /// The option that declares the size `key`, when the kind has it.
     fn size_option(&self, key: ViewKey) -> Option<&ViewOption> {
-        self.options
-            .get(key.name())
-            .filter(|option| key.is_size() && option.value == OptionType::Size {})
+        self.options.get(key.name()).filter(|option| {
+            (key.is_size() || crate::mutant("size-any-key"))
+                && (option.value == OptionType::Size {} || crate::mutant("takes-any-type"))
+        })
     }
 }
 
@@ -324,7 +331,12 @@ impl ViewTypes {
 fn general(value: &OptionValue) -> Option<u32> {
     let scalar = match value {
         OptionValue::General(scalar) => scalar,
-        OptionValue::Devices(by_class) => by_class.get(ALL)?,
+        OptionValue::Devices(by_class) => by_class.get(ALL).or_else(|| {
+            by_class
+                .values()
+                .next()
+                .filter(|_| crate::mutant("size-any-class"))
+        })?,
     };
     match scalar {
         OptionScalar::Int(size) => u32::try_from(*size).ok(),
