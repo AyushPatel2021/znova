@@ -12,8 +12,9 @@ such a ref and leaves clippy to the runner), starts `.github/workflows/branch-ch
 
 It is not a gate: CI on the pull request still runs everything. The run itself is green when a check failed (a
 red run emails the owner), so the verdict file is the only answer. Exit status: 0 every check asked for passed,
-1 one failed, 2 no usable verdict (the run broke, was cancelled or took too long, or its verdict is missing,
-unfinished, of another commit or of other arguments). Nothing missing ever reads as a pass.
+1 one failed, 2 no usable verdict (the run broke, was cancelled or took too long, a check was cut or not run because
+the run's time was up, or its verdict is missing, unfinished, of another commit or of other arguments). Nothing
+missing ever reads as a pass, and nothing cut as a failure.
 
 Crate names are the workspace members' and test targets the files of the crate's `tests/` (or `lib`, its unit
 tests): both are checked here and again on the runner, and reach cargo as an argument list, never a shell.
@@ -171,18 +172,20 @@ def run_command(args: list[str], root: Path, log: Path, budget: float) -> int | 
 
 def run_check(crate: str, check: str, tests: list[str], root: Path, out: Path, left: float) -> dict:
     if left <= 0:
-        return {"status": "failed", "details": ["not run: the checks before it used up the run's time"]}
+        return {"status": "cut", "details": ["not run: the checks before it used up the run's time"]}
     path = out / f"{crate}-{check}.log"
     code = run_command(command(crate, check, tests), root, path, left)
     log = path.read_text(errors="replace")
-    entry: dict = {"status": "passed" if code == 0 else "failed", "log": path.name, "details": []}
+    # A check cut by the clock says nothing about the code, so it is no failure: the verdict has no answer for it.
+    status = "cut" if code is None else "passed" if code == 0 else "failed"
+    entry: dict = {"status": status, "log": path.name, "details": []}
     if check == "tests":
         entry.update(test_report(log))
         # A green exit of a run that reported no test binary, or fewer than were named, proves nothing.
         if code == 0 and entry["binaries"] < max(1, len(tests)):
             entry["status"] = "failed"
             entry["details"].append(f"cargo ended well, but only {entry['binaries']} test binaries reported a result")
-    if entry["status"] == "failed":
+    if entry["status"] != "passed":
         entry["details"] = findings(log) + entry["details"]
         if code is None:
             entry["details"].append("cut: the checks of this run have a fixed time in all, and it was up")
@@ -245,7 +248,7 @@ def judge(verdict: object, sha: str, ask: dict) -> tuple[int, list[str]]:
             by_check = results.get(crate) if isinstance(results, dict) else None
             entry = by_check.get(check) if isinstance(by_check, dict) else None
             said = entry.get("status") if isinstance(entry, dict) else None
-            if said not in ("passed", "failed"):
+            if said not in ("passed", "failed", "cut"):
                 status = 2
                 lines.append(f"{crate}: {check} has no result")
                 continue
@@ -253,8 +256,8 @@ def judge(verdict: object, sha: str, ask: dict) -> tuple[int, list[str]]:
             if "passed" in entry:
                 counts = f" ({entry['passed']} passed, {entry.get('failed')} failed, {entry.get('ignored')} ignored)"
             lines.append(f"{crate}: {check} {said}{counts}")
-            if said == "failed":
-                status = max(status, 1)
+            if said != "passed":
+                status = 2 if said == "cut" else max(status, 1)
                 lines += [f"  FAILED {name}" for name in entry.get("failing", [])]
                 lines += ["\n".join("  " + line for line in str(text).splitlines())
                           for text in entry.get("details", [])]
@@ -559,6 +562,13 @@ def self_test_reading() -> None:
     status, lines = judge(verdict(), "s", ask)
     assert status == 0 and len(lines) == 4, (status, lines)
     bad = {"status": "failed", "failing": ["tests/files.rs: x"], "details": ["error: y"]}
+    # A cut check leaves no answer, whether it comes before a failed one or after it, and both are still printed.
+    cut = {"status": "cut", "details": ["cut: no time left"]}
+    for one, other in (({**passed, "tests": cut}, passed), ({**passed, "clippy": cut}, {**passed, "tests": bad}),
+                       ({**passed, "tests": bad}, {**passed, "clippy": cut})):
+        status, lines = judge(verdict(results={"zn-a": one, "zn-b": other}), "s", ask)
+        assert status == 2 and "  cut: no time left" in lines, (status, lines)
+        assert ("tests failed" in "\n".join(lines)) is (bad in (*one.values(), *other.values())), lines
     status, lines = judge(verdict(results={"zn-a": passed, "zn-b": {**passed, "tests": bad}}), "s", ask)
     assert status == 1 and "  FAILED tests/files.rs: x" in lines and "  error: y" in lines, (status, lines)
     # Nothing missing, unfinished or about something else reads as a pass, nor as a mere failure.
@@ -634,7 +644,8 @@ def self_test_runner(root: Path, fakes: Path) -> None:
     finally:
         RUN_BUDGET_S = budget
     said = {c: e["details"][-1] for c, e in hung["results"]["zn-b"].items()}
-    assert status(hung) == 1 and "cut" in said["clippy"] and "not run" in said["tests"], hung
+    assert status(hung) == 2 and "cut" in said["clippy"] and "not run" in said["tests"], hung
+    assert "Not a gate: no usable verdict" in (fakes / "summary").read_text()
     # An input that names nothing of the workspace is an error of the run, before anything runs.
     os.environ["CRATES"] = "zn-b $(id)"
     (fakes / "cargo-calls").unlink(missing_ok=True)

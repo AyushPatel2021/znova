@@ -58,6 +58,7 @@ znova/
   spec/vectors/views.json                                 ● shared cases of the views pipeline: sources, entries, expected findings (decisions 4.4 part 3)
   spec/vectors/url.json                                   ● static link cases of zn_template::url's mail and app modes (decisions 4.4 part 5)
   spec/vectors/grammars.json                              ● names the view policy's grammars take and refuse, Rust + TS; patterns outside the subset (decisions 4.4 part 3)
+  spec/vectors/conditions.json                            ● what a condition means: rows, filters and the rows each matches, run by the server (decisions 4 "Filters")
   spec/vectors/view-options.json                          ● values each type of view option takes and refuses, read by the SDK, by zn-engine from PR 3 (decisions 4.2 part 12)
   spec/vectors/checks.json                                ● caller checks: refusals with their findings and the meaning per caller kind, Rust + TS + server (decisions 2.2)
 
@@ -142,7 +143,9 @@ znova/
                                   `Sequences`), `tests/sequence.rs`; caller checks on the write path
                                   (`records/callers.rs`: which checks a written row runs, judged in
                                   the write's transaction, `422 ZN-H950`; decisions 2.2), unit tests
-                                  in `records/callers/tests.rs`, live in `tests/callers.rs`;
+                                  in `records/callers/tests.rs`, live in `tests/callers.rs`; what
+                                  a condition means (`spec/vectors/conditions.json`) in
+                                  `tests/conditions.rs`;
                                   the audit log's read model (`records/audit.rs`, `POST
                                   /audit/search` and `/audit/count`, decisions 7.7 "Reading";
                                   `tests/audit_read.rs`); the audit records of writes to user
@@ -198,6 +201,8 @@ znova/
                                   one list zn-schema's `path_index.rs` builds from) per
                                   model and `Model::held`, the leading order terms one holds (the
                                   runs a continued search page is split on);
+                                  `compile/flip.rs`: `!=`, `not_in` and `= null` through references as
+                                  `not` of their positive twin, read by `paths` too;
                                   `compile/formula.rs`: a formula compute to `zn_sql::query::Expr`
                                   (`Compiler::formula`, `Compiler::for_formulas`), its result scale
                                   and size checked by `zn check` in `check/formula.rs` (`ZN-E270`,
@@ -648,14 +653,16 @@ znova/
                                   the cross checks), `store` (the `Driver` interface, `Local` on disk
                                   under `t/<tenant>/<blob>` by hard link from the spool, `Store` with
                                   `ZN_FILES_STORE_TIMEOUT_MS`), `spool` (a private directory per
-                                  instance, files removed on drop), `upload` (`Slot`, `Upload` hashed
+                                  instance; `Held`: a file with its slot and bytes, all given back
+                                  by one removal step on the blocking pool), `upload` (`Slot`, `Upload` hashed
                                   as it is written, `Spooled`), `pace` (the minimum rate and total
                                   time), `rates` (uploads and bytes per tenant per minute), `sniff`
                                   (the type from the bytes, capped), `types` (the extension table,
                                   the field's `mime`, image sides), `name` (NFC and the name rules),
                                   `commit` (one round trip for known bytes, two for new ones; SQL in
                                   `zn_sql::files::blobs`), `steps` (`Steps`: every blocking file step
-                                  under a permit held until its thread is done); upload slots, spool
+                                  under a permit held until its thread is done; `Turns`: one step at a
+                                  time on a spool file, the removal last); upload slots, spool
                                   bytes and file steps on `zn-fair`;
                                   `tests/commit.rs` against Postgres; the route is zn-server's
                                   `files.rs`
@@ -1453,6 +1460,8 @@ ZN_FILES_UPLOAD_TIMEOUT_MS 5400000
 arrive in the timeout at it),
 ZN_FILES_UPLOADS 32 (1..4096),
 ZN_FILES_UPLOADS_PER_TENANT 8 (1..uploads),
+ZN_FILES_UPLOADS_PER_USER (1..per tenant; unset:
+half of it, at least 1, so 4),
 ZN_FILES_SPOOL_BYTES 4294967296 (67108864..
 17592186044416), ZN_FILES_SPOOL_TENANT_BYTES
 1073741824 (67108864..spool bytes, at least
@@ -2516,14 +2525,17 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   arrive there through the environment and reach cargo as arguments, never through a shell. The run is green when a
   check failed (a red run emails the owner) and red only on a real error, so `verdict.json` (sha, what was asked, each
   crate's checks) is the one answer: the tool exits 0 only when it is complete, for the pushed commit and the same
-  arguments, and every check passed; 1 when one failed; 2 when there is no usable verdict. It and the full logs are the
+  arguments, and every check passed; 1 when one failed; 2 when there is no usable verdict, which a check cut or left
+  out because the run's time was up is too, beside a failed one as well (both are printed). It and the full logs are the
   artifact `branch-check` (7 days), downloaded to `target/branch-check/<run id>/`. All checks of a run share 35
   minutes, under the step's 40 and the job's 65. `contents: read`, no secrets, caches restored and never saved.
   `tools/check_repo.py` (`check_branch_check`, self-tested) fails when its steps up to `cargo fetch`, its runner or its
   build settings differ from the `rust` job's (the `cargo fmt` step and time limits aside), when it gains another
-  trigger, a job name of `ci.yml` (a required check is matched by name alone) or a saved cache, and when the `repo` job
+  trigger, a second job, any job name but the one line `name: branch check (not a gate)` (a required check is matched by
+  name alone, and `ci.yml` may not use this one) or a saved cache, and when the `repo` job
   no longer refuses a pull request from a `try/` branch. Like the bench measurement it checks the branch itself, not
-  its merge with `main`, and the branch must hold the workflow file.
+  its merge with `main`, and the branch must hold the workflow file. The `try/` branches are left behind on purpose
+  (`--run` reads a run again) and go with the weekly housekeeping (routine RO3).
 - Tenants already up to date (CI, `cargo test -p zn-install`): every `.rs` file of `crates/zn-install/src`
   (test modules aside) is either in `zn_install::sync::SOURCES`, whose text is in the run's key so a change
   to it moves every tenant once, or in `sync/tests.rs` `OUTSIDE` with the reason it writes nothing a tenant

@@ -132,7 +132,17 @@ pub fn parse_date(s: &str) -> Option<Date> {
     )
 }
 
+/// The last day a relative date is checked from, 2199-12-31 ([`relative`]).
+const LAST_CHECKED: Date = Date {
+    year: 2199,
+    month: 12,
+    day: 31,
+};
+
 /// Evaluate `today`, `today+3d`, `today-2w`, `today+1m`, `today-1y` against `today`.
+///
+/// An offset that leaves the years 1 to 9999 from 1970-01-01 or from 2199-12-31 is refused whatever
+/// `today` is, so `zn check`, which reads it on its own day, and every later run give one answer.
 ///
 /// # Errors
 /// A message saying what is wrong with the expression.
@@ -160,14 +170,18 @@ pub(crate) fn relative(expr: &str, today: Date) -> Result<Date, String> {
         }
     };
     let n = i64::from(n) * sign;
-    let moved = match unit {
-        "d" => today.add_days(n),
-        "w" => today.add_days(n * 7),
-        "m" => today.add_months(n),
-        "y" => today.add_months(n * 12),
+    let (days, months) = match unit {
+        "d" => (n, 0),
+        "w" => (n * 7, 0),
+        "m" => (0, n),
+        "y" => (0, n * 12),
         other => return Err(format!("{expr:?}: unknown unit {other:?}")),
     };
-    moved.ok_or_else(|| format!("{expr:?} falls outside the years 1 to 9999"))
+    let from = |start: Date| start.add_days(days)?.add_months(months);
+    from(Date::UNIX_EPOCH)
+        .and_then(|_| from(LAST_CHECKED))
+        .and_then(|_| from(today))
+        .ok_or_else(|| format!("{expr:?} falls outside the years 1 to 9999"))
 }
 
 #[cfg(test)]
@@ -257,5 +271,40 @@ mod tests {
             assert!(relative(bad, today).is_err(), "{bad}");
         }
         assert!(d("9999-12-01").add_months(1).is_none());
+    }
+
+    #[test]
+    fn an_offset_is_refused_alike_on_every_day() {
+        // The largest offset each way still inside the years 1 to 9999 from both ends, per unit. In
+        // days and weeks the highest count an offset may have stays inside them.
+        for ok in [
+            "today+99999d",
+            "today-99999d",
+            "today+99999w",
+            "today-99999w",
+            "today+93600m",
+            "today-23628m",
+            "today+7800y",
+            "today-1969y",
+        ] {
+            for day in ["1970-01-01", "2026-12-31", "2199-12-31"] {
+                assert!(relative(ok, d(day)).is_ok(), "{ok} on {day}");
+            }
+        }
+        for bad in [
+            "today+93601m",
+            "today-23629m",
+            "today+7801y",
+            "today+8000y",
+            "today-1970y",
+        ] {
+            for day in ["1970-01-01", "2026-12-31", "2199-12-31"] {
+                assert_eq!(
+                    relative(bad, d(day)),
+                    Err(format!("{bad:?} falls outside the years 1 to 9999")),
+                    "{day}"
+                );
+            }
+        }
     }
 }

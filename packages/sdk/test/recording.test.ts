@@ -500,3 +500,10 @@ test("$ctx companies is compared with in or not_in only, never under another ope
   assert.throws(() => checkCondition("company", "=", { $ctx: "companies" }), /^DefinitionError: ZN-M174: /);
   assert.deepEqual(checkCondition("company", "in", { $ctx: "companies" }), { $ctx: "companies" });
 });
+
+test("a whole number past 2^53 is written as its decimal text, which the engine reads as the number", () => {
+  assert.deepEqual(record((o) => o.count.gt(9007199254740993n)), ["count", ">", "9007199254740993"]);
+  assert.deepEqual(record((o) => o.count.in([7n, -9223372036854775808n])), ["count", "in", [7, "-9223372036854775808"]]);
+  // An id given as text stays text: the engine takes its canonical form and refuses any other (ZN-F204).
+  assert.deepEqual(record((o) => o.customer.is("42")), ["customer", "=", "42"]);
+});

@@ -1562,6 +1562,11 @@ fn other_triggers() -> Vec<String> {
             trigger(reviewed, "FOR EACH ROW EXECUTE FUNCTION zn_t_else.same()")
         ),
         format!("CREATE TRIGGER zn_t_second BEFORE INSERT ON {KEYED} {runs}"),
+        // The right text in another language that can run it.
+        format!(
+            "CREATE LANGUAGE zn_t_other HANDLER plpgsql_call_handler VALIDATOR plpgsql_validator; {}",
+            function(KEY_NAME, text).replace("LANGUAGE plpgsql", "LANGUAGE zn_t_other")
+        ),
     ]);
     out
 }

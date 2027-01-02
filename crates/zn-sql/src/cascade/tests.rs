@@ -178,13 +178,12 @@ fn a_row_check_probes_the_work_key_of_the_row_itself() {
     let sql = probe_select(free_row(&table, id).unwrap());
     assert!(
         sql.contains(
-            "(EXISTS (SELECT 1 FROM \"zn_cascade_work\" AS \"zn_cw\" WHERE \"zn_cw\".\"tenant_id\" = $1::int8 \
+            "NOT EXISTS (SELECT 1 FROM \"zn_cascade_work\" AS \"zn_cw\" WHERE \"zn_cw\".\"tenant_id\" = $1::int8 \
              AND \"zn_cw\".\"tenant_id\" = \"t0\".\"tenant_id\" AND \"zn_cw\".\"id\" = \"t0\".\"id\" \
-             AND \"zn_cw\".\"model\" = $2::text)) IS NOT TRUE"
+             AND \"zn_cw\".\"model\" = $2::text)"
         ),
         "{sql}"
     );
-    assert!(sql.contains(") IS NOT TRUE"), "{sql}");
 }
 
 #[test]
@@ -194,7 +193,7 @@ fn a_target_check_probes_every_id_at_once_and_folds_away_without_ids() {
     assert!(
         sql.contains("\"zn_cw\".\"model\" = $")
             && sql.contains("\"zn_cw\".\"id\" = ANY($")
-            && sql.contains(") IS NOT TRUE"),
+            && sql.contains("NOT EXISTS (SELECT 1 FROM \"zn_cascade_work\""),
         "{sql}"
     );
     assert_eq!(free_targets(&table, &[]).unwrap(), Cond::True);

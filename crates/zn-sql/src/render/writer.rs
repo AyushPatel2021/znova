@@ -30,6 +30,8 @@ pub(crate) struct Writer {
     /// `numeric`) only miss a share. A map, so a lookup stays constant at any filter size (#666:
     /// the linear scan was arms times values squared at the largest `ZN_FILTER_NODES`).
     reused: HashMap<(&'static str, bool, String), usize>,
+    /// Whether the statement neither locks nor writes a row ([`Writer::for_read`]).
+    read_only: bool,
 }
 
 impl Writer {
@@ -41,6 +43,7 @@ impl Writer {
             fences: 0,
             reuse: false,
             reused: HashMap::new(),
+            read_only: false,
         }
     }
 
@@ -187,6 +190,21 @@ impl Writer {
         self.sql.push_str(&n.to_string());
         self.sql.push_str("::");
         self.sql.push_str(cast);
+    }
+
+    /// [`Writer::new`] for a statement that neither locks nor writes a row, whose negated `EXISTS`
+    /// may become a join (`render::cond`). Never for an `UPDATE`, a `DELETE` or a `SELECT ... FOR
+    /// UPDATE`: [`Writer::new`] is the safe one where in doubt.
+    pub(crate) fn for_read(tenant: i64) -> Self {
+        Self {
+            read_only: true,
+            ..Self::new(tenant)
+        }
+    }
+
+    /// Whether the statement neither locks nor writes a row.
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
     }
 }
 
