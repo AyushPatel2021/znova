@@ -747,7 +747,11 @@ fn only_a_create_that_writes_what_it_names_pays_for_its_first_lock() -> Result {
             assert_eq!(status, StatusCode::CREATED, "{shape:?}: {body}");
             Ok(sent)
         };
-        let line = Write::line("2");
+        // Order 2 has no invoice, so nothing is computed again for one.
+        let line = Write::Create(
+            "sales:order_line",
+            json!({"order": 2, "description": "New", "quantity": "2", "price": "1", "product": 1}),
+        );
         let plain = sent(Shape::Plain, &line).await?;
         let invoiced = sent(Shape::Invoice, &line).await?;
         // The order's lock and the product's share together, and later the look for the invoices, which
@@ -871,10 +875,11 @@ fn a_create_that_waited_for_a_record_a_job_took_is_refused() -> Result {
                 .find(|f| f["name"] == "customer")
                 .ok_or("no customer")?;
             customer["default_function"] = json!("hiddenCustomer");
-            sales["logic"]["exports"]
+            let exports = sales["logic"]["exports"]
                 .as_array_mut()
-                .ok_or("no exports")?
-                .push(json!("hiddenCustomer"));
+                .ok_or("no exports")?;
+            exports.push(json!("hiddenCustomer"));
+            exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
             Ok(())
         })
         .await?;

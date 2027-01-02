@@ -432,11 +432,7 @@ impl<'a> Writer<'a> {
             )
             .await?
         else {
-            if let Some(locked) = self.locked_refusal(model, &scope.rows, id).await? {
-                return Err(locked);
-            }
-            let refused = self.refusal(model, &scope.rows, id).await?;
-            return Err(refused.unwrap_or_else(|| ApiError::no_record(id)));
+            return Err(self.not_current(model, scope, id).await?);
         };
         let current = was.version;
         if version.is_some_and(|v| v != current) {
@@ -3114,6 +3110,21 @@ impl Writer<'_> {
     fn taken_alone(&self, model: &Model, written: &BTreeSet<String>) -> bool {
         let fields = written.iter().map(String::as_str);
         self.state.plan().read_through(model.handle(), fields)
+    }
+
+    /// The answer for an update whose read ([`Writer::current`]) found no record `id`: that it is locked,
+    /// that it left the guard, or that there is none.
+    async fn not_current(
+        &self,
+        model: &Model,
+        scope: &Scope,
+        id: i64,
+    ) -> Result<ApiError, ApiError> {
+        if let Some(locked) = self.locked_refusal(model, &scope.rows, id).await? {
+            return Ok(locked);
+        }
+        let refused = self.refusal(model, &scope.rows, id).await?;
+        Ok(refused.unwrap_or_else(|| ApiError::no_record(id)))
     }
 }
 
