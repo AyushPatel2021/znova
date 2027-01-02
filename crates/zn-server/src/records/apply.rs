@@ -90,6 +90,7 @@ pub(crate) fn params(caller: &Caller, now: SystemTime) -> Json {
         "now": u64::try_from(millis).unwrap_or(u64::MAX),
         "today": today,
         "tz": caller.tz(),
+        "extra": 1,
         "user": caller.user.map(|u| u.to_string()),
         "company": caller.ctx.company().map(|c| c.to_string()),
         "companies": match caller.ctx.companies() {

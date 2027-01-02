@@ -105,6 +105,7 @@ fn params() -> Json {
         "now": millis,
         "today": millis / 86_400_000,
         "tz": "UTC",
+        "extra": 1,
         "user": null,
         "company": null,
         "companies": [],

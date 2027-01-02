@@ -344,7 +344,14 @@ pub fn regexp_backtracking_times_out<E: LogicEngine>(engine: &E) {
     let code = engine.compile(&source("limits.js")).expect("compile");
     for function in ["regexp_backtracking", "regexp_backtracking_caught"] {
         let mut logic = engine.instantiate(&code, &limits()).expect("instantiate");
-        let call = Call::new(function, Batch::new(0), Expect::Json).cpu(Duration::from_millis(50));
+        let call = Call::new(function, Batch::new(0), Expect::Json).cpu(Duration::from_secs(900));
+        let started = std::time::Instant::now();
+        let out = ok(&mut logic, &call);
+        assert!(
+            started.elapsed().is_zero(),
+            "measured {out:?} after {:?}",
+            started.elapsed()
+        );
         fails(&mut logic, &call, LogicCode::Timeout);
         assert!(logic.poisoned(), "{function}");
         fails(
