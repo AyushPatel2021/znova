@@ -29303,6 +29303,27 @@ measurement asks for one).
   turned a run red. The check that each member's library builds alone is its own job, `members`, beside `rust`
   (2026-12-24, measured review: it took 56 s on the rust job's critical path). It restores the rust job's cargo
   cache and never saves it. It is a required check of `main` (owner, 2026-12-29).
+- **Branch checks: a hosted runner compiles for a branch before its pull request** (#1090, lead, 2027-01-02). The
+  builders' machine has room for two compiling Rust builders and one build lock, so finished branches waited hours for
+  a place, and a pull request opened only to compile costs a full CI run and an email to the owner when it is red. A
+  manual workflow (`branch-check.yml`) runs clippy and the tests of named crates on the branch it is started on, and
+  `tools/branch_check.py` starts it, waits and prints the answer. The choices:
+  - *Not a gate, and it cannot pass for one.* It starts by `workflow_dispatch` alone and its job has a name no job of
+    `ci.yml` has, because a required check is matched by name and a run by hand reports on the same commit as the pull
+    request. CI on pull requests and on `main` is unchanged, and nothing reads a branch check's verdict but the person
+    or agent who asked.
+  - *Green run, verdict in a file.* A failed test there is an answer, not an accident, and every red run emails the
+    owner. So the run is green, its name says "not a gate", and only the complete verdict of the pushed commit counts:
+    missing, unfinished, of another commit or of other arguments is a failure, never a pass.
+  - *`try/` branches skip the push hook's clippy*, which would take the lock this is there to free. Only when every
+    pushed ref goes to `refs/heads/try/`; the repository checks still run, and the `repo` job fails a pull request from
+    such a branch, so the work is pushed again under its own name, with clippy, before it can merge.
+  - *The same build as CI:* its steps are the `rust` job's, held equal by `tools/check_repo.py`. Rejected: one reusable
+    workflow for both, which would rename the required check "fmt, clippy, test" (`caller / called`) and put the
+    required job's steps behind inputs. Caches are restored and never saved, so these runs cannot push `main`'s out of
+    the repository's cache limit.
+  - Rejected: a draft pull request per branch (the whole suite, and red emails), a second machine (money and care), and
+    dropping the hook's clippy for every branch (it stopped red runs that happened twice).
 - **Scheduled whole-system reviews, read-only and measured in turns** (owner, 2026-12-14). Agents building
   one feature at a time each see only their part, so problems between parts and slow drift from these rules
   go unseen. Reviews run on a clock (owner, 2026-12-29): a read-only code review every 3 to 4 days and a measured
