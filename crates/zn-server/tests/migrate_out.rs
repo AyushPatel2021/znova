@@ -82,7 +82,7 @@ fn a_server_without_the_owner_url_waits_for_zn_migrate_and_then_serves() -> Resu
         let client = async {
             let waiting = until(port, "/health/ready", 503).await?;
             assert!(waiting.contains("\"code\":\"ZN-H495\""), "{waiting}");
-            assert!(waiting.contains("run zn migrate"), "{waiting}");
+            assert!(waiting.contains("the server's log says"), "{waiting}");
             assert!(
                 !waiting.contains("server-0002"),
                 "names no migration: {waiting}"
@@ -484,6 +484,97 @@ fn a_waiting_start_judges_the_control_role_again_once_the_schema_fits() -> Resul
                 Ok(())
             }
             done = client => Err(format!("served with the trigger right: {done:?}").into()),
+        }
+    })?
+}
+
+// ── an older binary on a newer database | #986 ──
+
+/// Records a framework migration no list of this binary has, as a newer `zn` would.
+async fn by_newer(db: &TestDb) -> Result {
+    Ok(Admin::connect(db.owner_url())
+        .await?
+        .script("INSERT INTO zn_migration (id) VALUES ('later-0001-x')")
+        .await?)
+}
+
+/// In both modes a start on a newer database serves the installed modules and records nothing. The
+/// start that migrates comes first: it is refused beside another server's connections (`ZN-H496`), and
+/// a server dropped here leaves its own open.
+#[test]
+fn a_start_on_a_newer_database_serves_the_installed_modules() -> Result {
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let path = module_path()?;
+        zn_migrate(&db, &config(&db, &path, free_port()?, &[])?).await?;
+        by_newer(&db).await?;
+        let on = [
+            ("ZN_MIGRATE_ON_START", "on"),
+            ("ZN_ADMIN_DATABASE_URL", db.owner_url()),
+        ];
+        for extra in [&on[..], &[][..]] {
+            let port = free_port()?;
+            let config = config(&db, &path, port, extra)?;
+            tokio::select! {
+                served = Box::pin(zn_server::serve(config)) => {
+                    return Err(format!("the server stopped: {served:?}").into());
+                }
+                done = until(port, "/health/ready", 200) => done?,
+            };
+            holds(
+                &db,
+                "one release",
+                "(SELECT count(*) FROM zn_schema_release) = 1",
+            )
+            .await?;
+        }
+        Ok(())
+    })?
+}
+
+/// Modules the newer database does not serve: a start that migrates is refused with `ZN-M114`, one
+/// that does not waits, and its answer names neither the code nor the unknown migration.
+#[test]
+fn a_start_on_a_newer_database_with_other_modules_waits_or_is_refused() -> Result {
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let empty = scratch()?;
+        let path = module_path()?;
+        zn_migrate(&db, &config(&db, &empty, free_port()?, &[])?).await?;
+        by_newer(&db).await?;
+        let on = [
+            ("ZN_MIGRATE_ON_START", "on"),
+            ("ZN_ADMIN_DATABASE_URL", db.owner_url()),
+        ];
+        let refused = Box::pin(zn_server::serve(config(&db, &path, free_port()?, &on)?)).await;
+        let text = refused
+            .err()
+            .ok_or("a start that migrates served")?
+            .to_string();
+        assert!(text.contains("ZN-M114: "), "{text}");
+        assert!(text.contains("later-0001-x"), "{text}");
+        holds(
+            &db,
+            "nothing planned",
+            "(SELECT count(*) FROM zn_schema_release) = 1 AND to_regclass('demo_item') IS NULL",
+        )
+        .await?;
+
+        let port = free_port()?;
+        let config = config(&db, &path, port, &[])?;
+        let client = async {
+            let waiting = until(port, "/health/ready", 503).await?;
+            assert!(waiting.contains("\"code\":\"ZN-H495\""), "{waiting}");
+            for named in ["ZN-M114", "later-0001", "zn migrate"] {
+                assert!(!waiting.contains(named), "{waiting}");
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
+        };
+        tokio::select! {
+            served = Box::pin(zn_server::serve(config)) => {
+                Err(format!("the server stopped: {served:?}").into())
+            }
+            done = client => done,
         }
     })?
 }

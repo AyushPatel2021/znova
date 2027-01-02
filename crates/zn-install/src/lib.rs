@@ -34,6 +34,7 @@ pub mod error;
 pub mod fit;
 pub mod hold;
 pub mod money;
+pub mod newer;
 pub mod pages;
 pub mod recompute;
 pub mod record;
@@ -43,6 +44,7 @@ pub mod roles;
 pub mod schema;
 pub mod shipped;
 pub mod source;
+mod stand;
 mod steps;
 pub mod sync;
 pub mod tenant;
@@ -68,6 +70,7 @@ pub use cascade::{CascadeWait, CascadeWaits};
 pub use error::{InstallError, RelaxCause};
 pub use fit::{Behind, Fit, fit};
 pub use hold::{Hold, Release, Released, held};
+pub use newer::{Newer, NewerCause};
 #[cfg(feature = "test-clock")]
 pub use pages::PageClock;
 pub use pages::{ComputeDeadline, PageBudget, PageLock, PageRows};
@@ -75,6 +78,7 @@ pub use recompute::Paging;
 pub use release::State;
 pub use schema::framework_migrations;
 pub use source::{Module, load_module, load_path};
+pub use stand::AsIs;
 pub use tenant::TenantReport;
 
 /// `lock_timeout` of every DDL statement (`zn_schema::LOCK_TIMEOUT_MS`).
@@ -94,8 +98,10 @@ pub struct Options {
     pub contract: bool,
     /// Accept a target that drops installed modules or lowers their version: an explicit decision
     /// (`zn migrate --downgrade`), never at startup. Without it such a target is refused (`ZN-M084`,
-    /// `ZN-M085`), except one that only lowers versions, which is an older release starting during a
-    /// rolling deploy: it plans and applies nothing.
+    /// `ZN-M085`), except the release directly before the installed one until its contract runs, an
+    /// older release starting during a rolling deploy: with or without this it plans and applies
+    /// nothing, since a downgrade would contract what that release needs (docs/decisions.md 5 "The
+    /// release before serves until the contract").
     pub downgrade: bool,
     /// Rows per recompute page ([`PageRows`]: `ZN_INSTALL_PAGE_ROWS`, `zn migrate --page-rows`).
     pub page_rows: PageRows,
@@ -219,10 +225,17 @@ pub struct Outcome {
     pub contracted: Option<i64>,
     /// DDL ops that ran (ops already in place are skipped).
     pub ran: usize,
-    /// The target is an older release than the one installed, or the settled release while a newer
-    /// one stopped part way: nothing was planned or applied and no tenant was touched; it serves
-    /// against the installed schema.
+    /// The target serves as it is: the release before the installed one (`one_behind`), the settled
+    /// release while a newer one stopped part way, or the installed one on a newer database
+    /// (`newer`): nothing was planned or applied and no tenant was touched; it serves against the
+    /// installed schema.
     pub older: bool,
+    /// The target is the release directly before the installed one, whose contract has not run.
+    pub one_behind: bool,
+    /// The framework migrations of the ledger this binary does not know, sorted: a newer zn migrated
+    /// (docs/decisions.md 5 "An older binary on a newer database"). Empty without
+    /// [`Executor::with_framework`].
+    pub newer: Vec<String>,
     pub tenants: Vec<TenantReport>,
     /// The tenants this run held: their shipped data failed, or one of their rows alone ran a
     /// compute past the logic deadline, so they stay where they were; or their numbers repeat
@@ -256,6 +269,8 @@ pub struct Executor {
     /// `ZN_AUDIT_BODY_BYTES`: the largest audit record the executor writes (a hold release, a
     /// module's `module.install`).
     audit_body: zn_sql::audit::BodyLimit,
+    /// The framework migrations this binary knows ([`Executor::with_framework`]).
+    framework: Option<Vec<String>>,
 }
 
 impl Executor {
@@ -269,6 +284,7 @@ impl Executor {
             db,
             partitioned: zn_sql::partition::TABLES,
             audit_body: zn_sql::audit::BodyLimit::DEFAULT,
+            framework: None,
         }
     }
 
@@ -342,7 +358,19 @@ impl Executor {
         options: &Options,
     ) -> Result<Outcome, InstallError> {
         let target = input.target;
-        let (installed, due, unbuilt) = self.first_read(m, options).await?;
+        let FirstRead {
+            installed,
+            due,
+            unbuilt,
+            newer,
+        } = self.first_read(m, options).await?;
+        if options.contract && !newer.is_empty() {
+            // Whatever the target: a contract drops what this planner may not know (#986).
+            return Err(InstallError::NewerFramework(Newer {
+                ids: newer,
+                cause: NewerCause::Contract,
+            }));
+        }
         let before =
             Registry::load(target, &installed.catalog()?).map_err(InstallError::Manifests)?;
         // Shipped data is checked before anything is applied; demo files are checked even unloaded.
@@ -361,20 +389,7 @@ impl Executor {
         // The held tenants outside the run hold back a contract too (#672): read when the run
         // would contract, unless the numbers' reads above read them already.
         let mut contract_holds = hold::ContractHolds::new(&self.db, &stale, &found, held_beyond);
-        let gate = apply::Gate {
-            allowed: options.allowed,
-            approved: options.approved.clone(),
-            contract: options.contract,
-            downgrade: options.downgrade,
-            retry: options.retry,
-            numbers_held,
-            relax_wait: options.relax_wait,
-            #[cfg(feature = "test-clock")]
-            relax_sleep: options.relax_sleep.clone(),
-            statement: options.partition_statement,
-            cascade_wait: options.cascade_wait.get(),
-            sync_key: input.key.to_owned(),
-        };
+        let gate = apply::Gate::of(options, input.key, numbers_held, newer);
         let mut holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
         let (schema, numbers) = self
             .schema_holding(m, input, &gate, &mut contract_holds)
@@ -385,7 +400,11 @@ impl Executor {
         let partitions = self.tables_ready(m, options, &stale, due).await?;
         let registry =
             Registry::load(target, &schema.state.catalog()?).map_err(InstallError::Manifests)?;
-        let todo = if schema.older { &[][..] } else { &stale[..] };
+        let todo = if schema.as_is.is_some() {
+            &[][..]
+        } else {
+            &stale[..]
+        };
         let mut moved = if todo.is_empty() {
             Moved::none(holds)
         } else {
@@ -433,7 +452,9 @@ impl Executor {
             release: schema.release,
             contracted: schema.contracted,
             ran: schema.ran,
-            older: schema.older,
+            older: schema.as_is.is_some(),
+            one_behind: schema.as_is == Some(AsIs::OneBehind),
+            newer: gate.newer,
             tenants: moved.reports,
             held: moved.held,
             holds: moved.holds,
@@ -839,6 +860,7 @@ impl Executor {
             "a numbered field's unique index was refused: the release is recorded and finished without it"
         );
         let mut gate = gate.clone();
+        gate.resumes = Some(remarked.release);
         if let Some(approved) = remarked.approved {
             gate.approved = Some(approved);
         }
@@ -1098,20 +1120,23 @@ impl Executor {
     /// The run's first statement after the lock: the installed state, the check that its backend
     /// holds the lock (`ZN-M166`), and whether the partition step has work, as the month it works
     /// from (`None`: nothing to do, so an idle run skips the step; rule 17, docs/decisions.md 5
-    /// "Tenants already up to date"), and whether the settled release did not build the numbered
-    /// fields' unique indexes (7.17 part 4).
-    async fn first_read(
-        &self,
-        m: &Migrator,
-        options: &Options,
-    ) -> Result<(release::State, Option<zn_sql::partition::Month>, bool), InstallError> {
+    /// "Tenants already up to date"), whether the settled release did not build the numbered
+    /// fields' unique indexes (7.17 part 4), and what the ledger holds that this binary does not
+    /// know ([`Executor::with_framework`]).
+    async fn first_read(&self, m: &Migrator, options: &Options) -> Result<FirstRead, InstallError> {
         let now = zn_sql::partition::Month::now();
         let due =
             zn_sql::control::migrator::Due::of(self.partitioned, options.partitions_ahead, now);
-        let (releases, partitions_due) = apply::held_releases(m, &due).await?;
+        let (releases, partitions_due, newer) =
+            apply::held_releases(m, &due, self.framework.as_deref()).await?;
         // The settled release did not build the numbered fields' indexes (7.17 part 4).
         let unbuilt = releases.settled.is_some() && !releases.numbered.settled;
-        Ok((releases.state, partitions_due.then_some(now), unbuilt))
+        Ok(FirstRead {
+            installed: releases.state,
+            due: partitions_due.then_some(now),
+            unbuilt,
+            newer,
+        })
     }
 
     /// The tenants of `tenants` whose data half has not reached `input.key`, and how many have: one
@@ -1187,7 +1212,8 @@ impl Executor {
             numbered_held: releases.numbered.settled,
             ids: apply::settled_ids(releases.ids.settled),
             pending: apply::pending_contract(&releases, &self.app_role),
-            state: releases.state,
+            state: releases.state.clone(),
+            releases: Some(releases),
         })
     }
 }
@@ -1207,6 +1233,8 @@ pub struct Installed {
     pub ids: zn_schema::Ids,
     /// The contract still waiting, which a new release runs first (#985).
     pub pending: Option<PendingContract>,
+    /// The releases as they were read, for [`Installed::answer`]; `None` before the first run.
+    releases: Option<apply::Releases>,
 }
 
 impl Installed {
@@ -1219,7 +1247,38 @@ impl Installed {
             numbered_held: false,
             ids: zn_schema::Ids::Adopt,
             pending: None,
+            releases: None,
         }
+    }
+
+    /// What `zn migrate` answers toward `target`, for `zn plan`: `Some` when the target serves with
+    /// nothing planned, `None` when it plans. `newer`: the framework migrations of the ledger this
+    /// binary does not know; `downgrade`: with `--downgrade`.
+    ///
+    /// # Errors
+    /// The refusal a run would answer: `ZN-M084`, `ZN-M085`, `ZN-M086`, `ZN-M114`.
+    pub fn answer(
+        &self,
+        target: &[Manifest],
+        newer: &[String],
+        downgrade: bool,
+    ) -> Result<Option<AsIs>, InstallError> {
+        let asked = stand::Asked {
+            newer,
+            downgrade,
+            resumes: None,
+        };
+        match &self.releases {
+            Some(r) => stand::answer(r, target, asked),
+            None => stand::answer(&apply::from_rows(Vec::new())?, target, asked),
+        }
+    }
+
+    /// The release still `expanding`: a run is at it, or one stopped part way.
+    #[must_use]
+    pub fn unfinished(&self) -> Option<i64> {
+        let releases = self.releases.as_ref()?;
+        releases.expanding.as_ref().map(|e| e.id)
     }
 }
 
@@ -1373,6 +1432,32 @@ enum Visit {
     /// Passed over for a reference its logic sets ([`InstallError::Frozen`]): the targets met,
     /// probed before the next visit ([`cascade::still_frozen`]).
     Frozen(Vec<Checked>),
+}
+
+// ── an older binary on a newer database (docs/decisions.md 5, #986) ──
+
+/// What a run reads first ([`Executor::first_read`]).
+struct FirstRead {
+    /// The settled release's state.
+    installed: release::State,
+    /// The month the partition step works from; `None` when it has nothing to do.
+    due: Option<zn_sql::partition::Month>,
+    /// The settled release did not build the numbered fields' unique indexes.
+    unbuilt: bool,
+    /// The ledger's framework migrations this binary does not know.
+    newer: Vec<String>,
+}
+
+impl Executor {
+    /// The framework migrations this binary knows, by id: a run then sees a database a newer zn
+    /// migrated and plans nothing there it was not told to (`ZN-M114`). Every caller outside this
+    /// crate's tests gives them (`zn_server::startup::executor` builds them all); without the list
+    /// nothing is compared.
+    #[must_use]
+    pub fn with_framework(mut self, ids: &[&str]) -> Self {
+        self.framework = Some(ids.iter().map(|&id| id.to_owned()).collect());
+        self
+    }
 }
 
 #[cfg(test)]

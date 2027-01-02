@@ -500,7 +500,10 @@ znova/
                                   checks (SHA-256, trial load, exports), the schema plan applied once per
                                   database (`zn_schema_release`, `zn_flag`), its steps recorded with
                                   the release and run from there (`steps.rs`, `install-0013-steps`,
-                                  `tests/steps.rs`), per tenant role records,
+                                  `tests/steps.rs`), what a target gets against the recorded releases,
+                                  for the executor and a server's start alike (`stand.rs`, `fit.rs`),
+                                  also on a database a newer `zn` migrated (`newer.rs`, `ZN-M114`,
+                                  `tests/newer.rs`), per tenant role records,
                                   shipped data (`src/shipped/`: read, check, load, store, value; the
                                   `zn_module_data` table), recomputes and `zn_module` records; each of
                                   these transactions retried after a lost deadlock (`retrying.rs`); a
@@ -1008,7 +1011,11 @@ zn test [dir] [--json]                          model, lib and logic tests in Qu
 zn plan [--json]                                schema plan of ZN_MODULE_PATH, risk levels, SHA-256,
                                                 and the contract a release still waits for
                                                 (pending_contract in --json); no plan while an
-                                                install migration is pending (unknown in --json)
+                                                install migration is pending (unknown in --json);
+                                                the framework migrations a newer zn applied
+                                                (framework_unknown), and whether zn migrate would
+                                                serve as it is or refuse (serves, refused;
+                                                downgrade_refused: --downgrade too, no plan)
 zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
            [--all-tenants] [--compute-ms N]     the production runner (a Job before the
            [--page-budget-ms N] [--lock-wait-ms N]
@@ -1016,6 +1023,12 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
            [--json]                             rollout): framework migrations, then install
                                                 or upgrade; needs ZN_ADMIN_DATABASE_URL
                                                 (ZN-C720, as plan and tenant create|release);
+                                                --contract: the release before cannot start any
+                                                more after it, said before it runs; --downgrade:
+                                                the release before only serves until then; on a
+                                                newer zn's database only what serves as it is or
+                                                a contracted downgrade, else ZN-M114 (one_behind,
+                                                framework_unknown in --json);
                                                 --page-rows: rows per recompute page, 1 to
                                                 10000 (ZN_INSTALL_PAGE_ROWS, 2000; ZN-M110);
                                                 --compute-ms: a page's compute deadline, 1 to
@@ -1068,7 +1081,9 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
                                                 while one of its servers is connected
 zn tenant create <name> --host H --admin LOGIN [--admin-name N] [--company N]
          [--company-values JSON] [--role R]     tenant, host, modules, company, first administrator
-                                                and a sign-in token (installed release only)
+                                                and a sign-in token (installed release only;
+                                                applies no framework migration: ZN-C708 while
+                                                one is pending, ZN-M114 on a newer database)
 zn tenant token <host> --admin LOGIN --reset-password [--role R]
                                                 a new sign-in token; replaces the password;
                                                 both take LOGIN trimmed and lower-cased as
@@ -1238,7 +1253,8 @@ a `node:test`/`node:assert/strict` stand-in from `test-engine.ts`, each test fil
 in QuickJS under the engine's limits, a fresh runtime after a case that hit one; frames map back to the
 test, model, lib or logic file. `zn check` points a finding at its source: roles at `roles.ts`, access
 and rules at the `access` section of the model's file, a generated function name at its section entry. `zn tenant create` (decisions 7.1 "First user of a tenant") checks the principal
-declaration and that the installed release is the one on `ZN_MODULE_PATH` (`zn migrate` first),
+declaration, that every framework migration is applied and none is a newer `zn`'s, and that the installed release is
+the one on `ZN_MODULE_PATH` (`zn migrate` first),
 creates the tenant and host in one statement, syncs the modules for that tenant, and creates the
 company (`{"$key": "<module>.<key>"}` values resolved to shipped records) and the administrator
 through the record API as user 0 with the administrator role (`tenant/bootstrap.rs`); a rerun resumes
