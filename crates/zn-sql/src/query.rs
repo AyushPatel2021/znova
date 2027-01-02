@@ -857,6 +857,9 @@ pub struct InsertLinks {
 /// waits for (or skips) exactly the rows that write would.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowLock {
+    /// `FOR KEY SHARE`: what the foreign key check of a row naming this one takes. It conflicts with
+    /// [`RowLock::Update`] only, so any number of rows may name one record at once.
+    KeyShare,
     /// `FOR NO KEY UPDATE`: what an `UPDATE` that changes no key column takes. A concurrent insert's
     /// foreign key check (`FOR KEY SHARE`) does not conflict with it.
     NoKeyUpdate,

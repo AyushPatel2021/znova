@@ -793,6 +793,61 @@ impl Tx {
     }
 }
 
+// ── Rows locked before a read that finds who names them | docs/decisions.md 2.2, #998 ──
+
+impl Tx {
+    /// Runs the locking reads `locks` in order ([`render::select_for_update`]) and then `q`, all sent
+    /// together: one round trip, `locks.len() + 1` statements. `q` takes its snapshot after the last
+    /// lock, so it sees what every transaction the locks waited for committed. The rows of `q`.
+    ///
+    /// # Errors
+    /// As [`Tx::select_for_update`]; the transaction is then aborted.
+    pub async fn lock_then_select(
+        &self,
+        locks: &[(Select, RowLock)],
+        q: &Select,
+    ) -> Result<Vec<Row>, DbError> {
+        if locks.is_empty() {
+            return self.select(q).await;
+        }
+        let firsts = self.locking(locks)?;
+        let read = render::select(q)?;
+        let (_, rows) = self.counts_then_rows(q.tenant, &firsts, 0, &read).await?;
+        Ok(rows)
+    }
+
+    /// Runs the locking reads `locks` in order, all sent together: one round trip, and nothing sent
+    /// for none. Their rows are dropped: only the locks are kept.
+    ///
+    /// # Errors
+    /// As [`Tx::select_for_update`]; the transaction is then aborted.
+    pub async fn lock_rows(&self, locks: &[(Select, RowLock)]) -> Result<(), DbError> {
+        let Some((last, firsts)) = locks.split_last() else {
+            return Ok(());
+        };
+        if firsts.is_empty() {
+            self.select_for_update(&last.0, last.1).await?;
+            return Ok(());
+        }
+        let firsts = self.locking(firsts)?;
+        let read = render::select_for_update(&last.0, last.1)?;
+        self.counts_then_rows(last.0.tenant, &firsts, 0, &read)
+            .await?;
+        Ok(())
+    }
+
+    /// The statements of `locks`, each refused unless it is this transaction's tenant's.
+    fn locking(&self, locks: &[(Select, RowLock)]) -> Result<Vec<Statement>, DbError> {
+        locks
+            .iter()
+            .map(|(q, lock)| {
+                self.client(q.tenant)?;
+                Ok(render::select_for_update(q, *lock)?)
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

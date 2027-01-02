@@ -12,7 +12,7 @@ use std::error::Error;
 
 use common::{col, table};
 use zn_sql::db::{MIN_ANSWER_BYTES, PERMIT, ReadBudget};
-use zn_sql::query::{Cond, Dir, OrderBy, Select, TenantId, Value};
+use zn_sql::query::{Cond, Dir, OrderBy, RowLock, Select, TenantId, Value};
 use zn_sql::{Db, DbConfig, DbError, Row};
 use zn_testkit::{TestDb, measure};
 
@@ -167,7 +167,7 @@ async fn a_budget_spans_statements_and_sends_nothing_once_past_its_limit() -> Re
     // A locking read under a budget: the rows it keeps are locked like select_for_update's.
     let mut locking = ReadBudget::new(2 * NOTE);
     let locked = tx
-        .select_for_update_within(&notes(1, 2), &mut locking, &body)
+        .select_for_update_within(&notes(1, 2), RowLock::NoKeyUpdate, &mut locking, &body)
         .await?;
     assert_eq!(len(locked.as_ref()), Some(2));
     tx.rollback().await?;

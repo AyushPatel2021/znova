@@ -485,6 +485,9 @@ fn a_select_for_update_locks_its_own_table_after_the_order() {
     let delete = select_for_update(&q, RowLock::Update).unwrap();
     assert_eq!(delete.sql, format!(r#"{HEAD} {tail} FOR UPDATE OF "l""#));
     assert_eq!(delete.params, s.params);
+    let share = select_for_update(&q, RowLock::KeyShare).unwrap();
+    assert_eq!(share.sql, format!(r#"{HEAD} {tail} FOR KEY SHARE OF "l""#));
+    assert_eq!(share.params, s.params);
     assert_eq!(
         s.params,
         vec![Some(Value::Int(7)), Some(Value::Text("a".into()))]
@@ -494,7 +497,7 @@ fn a_select_for_update_locks_its_own_table_after_the_order() {
     assert!(!scoped_select(&q).unwrap().sql.contains("FOR "));
     // It refuses what select refuses.
     q.columns.clear();
-    for lock in [RowLock::NoKeyUpdate, RowLock::Update] {
+    for lock in [RowLock::KeyShare, RowLock::NoKeyUpdate, RowLock::Update] {
         assert_eq!(
             select_for_update(&q, lock),
             Err(RenderError::Empty("select columns"))

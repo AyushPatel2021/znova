@@ -1131,3 +1131,80 @@ async fn a_keyed_delete_answers_only_its_own_deleted_keys_within_the_lock_cap() 
     assert_eq!(users_left(t.db(), 1).await?, 1_998, "rolled back");
     Ok(())
 }
+
+/// What a create takes of the records it names, and what a change others read through a reference
+/// takes of its own (docs/decisions.md 2.2 "Values read through references", #998): any number of
+/// transactions share a row by key, an update beside them still passes, and only `FOR UPDATE` keeps
+/// them out. Several locks and the read after them are one round trip.
+#[tokio::test]
+async fn a_key_share_keeps_out_only_the_lock_that_takes_the_row_alone() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let made = t.db().begin(TenantId(5)).await?;
+    let ids = ids_of(&made.insert(&insert(5, &["a@s", "b@s"])).await?);
+    made.commit().await?;
+    let [one, two] = ids[..] else {
+        return Err(format!("two rows: {ids:?}").into());
+    };
+    let only = |i: i64| {
+        let filter = Cond::In {
+            col: col("l", "id"),
+            values: vec![Value::Int(i)],
+            negated: false,
+        };
+        items(5, &["id"], filter)
+    };
+    let all = items(5, &["id"], Cond::True);
+    let first = t.db().begin(TenantId(5)).await?;
+    let (rows, sent) = zn_testkit::measure(first.lock_then_select(
+        &[
+            (only(one), RowLock::KeyShare),
+            (only(two), RowLock::KeyShare),
+        ],
+        &all,
+    ))
+    .await;
+    assert_eq!(firsts(rows?).len(), 2, "the read's rows, not the locks'");
+    assert_eq!((sent.statements, sent.round_trips), (3, 1), "{sent}");
+
+    // A second transaction shares both, and may even update one; alone it gets neither.
+    let second = t.db().begin(TenantId(5)).await?;
+    let (shared, sent) = zn_testkit::measure(second.lock_rows(&[
+        (only(one), RowLock::KeyShare),
+        (only(two), RowLock::NoKeyUpdate),
+    ]))
+    .await;
+    shared?;
+    assert_eq!((sent.statements, sent.round_trips), (2, 1), "{sent}");
+    let alone = second
+        .savepoint_then_select_skip_locked(&id("zn_run"), &all, RowLock::Update)
+        .await?;
+    assert_eq!(alone.map(|rows| rows.len()), Some(0), "both are shared");
+    first.rollback().await?;
+    let alone = second
+        .savepoint_then_select_skip_locked(&id("zn_run"), &all, RowLock::Update)
+        .await?;
+    assert_eq!(alone.map(|rows| rows.len()), Some(2), "its own locks pass");
+
+    // None sends nothing, one goes as it is, and another tenant's is refused unsent.
+    let (none, sent) = zn_testkit::measure(second.lock_rows(&[])).await;
+    none?;
+    assert_eq!(sent.statements, 0, "{sent}");
+    let (lone, sent) = zn_testkit::measure(second.lock_rows(&[(only(one), RowLock::Update)])).await;
+    lone?;
+    assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
+    let (read, sent) = zn_testkit::measure(second.lock_then_select(&[], &all)).await;
+    assert_eq!(read?.len(), 2);
+    assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
+    let other = (items(6, &["id"], Cond::True), RowLock::KeyShare);
+    let (refused, sent) = zn_testkit::measure(second.lock_then_select(&[other], &all)).await;
+    assert_eq!(
+        refused,
+        Err(DbError::TenantMismatch {
+            transaction: 5,
+            statement: 6
+        })
+    );
+    assert_eq!(sent.statements, 0, "{sent}");
+    second.rollback().await?;
+    Ok(())
+}

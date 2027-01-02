@@ -162,18 +162,19 @@ impl Tx {
             .await
     }
 
-    /// [`Tx::select_within`] that locks the rows it returns for an update, like [`Tx::select_for_update`]
-    /// with [`RowLock::NoKeyUpdate`].
+    /// [`Tx::select_within`] that locks the rows it returns in the mode `lock`, like
+    /// [`Tx::select_for_update`].
     ///
     /// # Errors
     /// As [`Tx::select_within`] and [`Tx::select_for_update`].
     pub async fn select_for_update_within(
         &self,
         q: &Select,
+        lock: RowLock,
         budget: &mut ReadBudget,
         cost: Cost<'_>,
     ) -> Result<Option<Vec<Row>>, DbError> {
-        let locking = render::select_for_update(q, RowLock::NoKeyUpdate);
+        let locking = render::select_for_update(q, lock);
         self.rows_within(q.tenant, locking, budget, cost).await
     }
 

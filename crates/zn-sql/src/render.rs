@@ -232,6 +232,7 @@ fn select_in(q: &Select, scoped: bool, lock: Lock) -> Result<Statement, RenderEr
     limit_offset(&mut w, q.limit, q.offset, scoped);
     if let Lock::Wait(row) | Lock::Skip(row) = lock {
         w.push(match row {
+            RowLock::KeyShare => " FOR KEY SHARE OF ",
             RowLock::NoKeyUpdate => " FOR NO KEY UPDATE OF ",
             RowLock::Update => " FOR UPDATE OF ",
         });
@@ -807,11 +808,11 @@ fn computed_insert(
 }
 
 /// A plain `SELECT` that also locks the rows it returns of its `from` table in the row lock mode `lock`
-/// (`FOR NO KEY UPDATE OF <alias>` or `FOR UPDATE OF <alias>`) until the transaction ends, for use
-/// inside a write transaction: rows another transaction is changing are waited for and then checked
-/// against the filter again (read committed), so a row returned matches the filter and cannot change
-/// before commit. Key-share locks (a foreign key check of an insert) conflict with
-/// [`RowLock::Update`] only. Order the select (by `id`) so two transactions lock shared rows in the
+/// (`FOR KEY SHARE OF <alias>`, `FOR NO KEY UPDATE OF <alias>` or `FOR UPDATE OF <alias>`) until the
+/// transaction ends, for use inside a write transaction: rows another transaction holds in a
+/// conflicting mode are waited for and then checked against the filter again (read committed). In the
+/// two update modes a row returned matches the filter and cannot change before commit. Key-share locks
+/// (a foreign key check of an insert) conflict with [`RowLock::Update`] only. Order the select (by `id`) so two transactions lock shared rows in the
 /// same order.
 ///
 /// Tables of `Exists` subqueries are not locked, and a row waited for is checked again with the rows
