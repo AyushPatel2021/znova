@@ -805,12 +805,12 @@ fn rust_keys<T: serde::de::DeserializeOwned>(tag: Option<(&str, &str)>) -> Vec<S
     keys
 }
 
-/// `spec/manifest.schema.json` lists exactly the keys of a manifest, a model, an extension, a file field,
-/// a compute, an action, a schedule and a logic check the Rust types take, the ones that are not built
-/// yet too: those take any value and say so (docs/decisions.md 4.2 part 11.3, `ZN-E625`).
+/// `spec/manifest.schema.json` lists exactly the keys of a manifest, a model, an extension, a field, a
+/// file field's type, a compute, an action, its argument, a schedule and a logic check the Rust types
+/// take, the ones that are not built yet too: those take any value and say so (docs/decisions.md 4.2 part 11.3, `ZN-E625`).
 #[test]
 fn the_schema_lists_the_rust_model_and_logic_keys() {
-    use zn_engine::manifest::{Action, Compute, Model, ModelExtension, Schedule};
+    use zn_engine::manifest::{Action, Compute, Field, Model, ModelExtension, Param, Schedule};
     let schema = read_json(&spec().join("manifest.schema.json"));
     let defs = &schema["$defs"];
     let logic = defs["constraint"]["oneOf"]
@@ -823,7 +823,7 @@ fn the_schema_lists_the_rust_model_and_logic_keys() {
     let step: &[&str] = &[
         "points", "runs", "batch", "finds", "then", "changes", "splits", "files", "form",
     ];
-    let cases: [(&str, &Value, Vec<String>, &[&str]); 8] = [
+    let cases: [(&str, &Value, Vec<String>, &[&str]); 10] = [
         (
             "manifest",
             &schema,
@@ -846,8 +846,22 @@ fn the_schema_lists_the_rust_model_and_logic_keys() {
             "extension",
             &defs["extension"],
             rust_keys::<ModelExtension>(None),
-            &["constraints", "overrides", "fills", "guards", "steps"],
+            &[
+                "constraints",
+                "overrides",
+                "fills",
+                "guards",
+                "steps",
+                "fits",
+            ],
         ),
+        (
+            "field",
+            &defs["field"],
+            rust_keys::<Field>(None),
+            &["fits", "default_reads"],
+        ),
+        ("param", &defs["param"], rust_keys::<Param>(None), &["fits"]),
         (
             "compute",
             &defs["compute"],

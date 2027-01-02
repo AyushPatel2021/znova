@@ -19,28 +19,41 @@ const UNBUILT: &str = code::UNBUILT_KEY;
 const KEYS: &[(&str, &[&str])] = &[
     ("", &["field_access", "migrations"]),
     ("/models/1", &["points", "guards"]),
+    ("/models/1/fields/1", FIELD),
+    ("/models/1/fields/3", FIELD),
     ("/models/1/fields/5/compute", &["points", "zones"]),
     ("/models/1/constraints/1", &["finds"]),
     ("/models/1/actions/0", ACTION),
-    (
-        "/extensions/0",
-        &["constraints", "overrides", "fills", "guards", "steps"],
-    ),
+    ("/models/1/actions/0/params/0", &["fits"]),
+    ("/extensions/0", EXTENSION),
+    ("/extensions/0/fields/2", FIELD),
     ("/extensions/0/fields/2/compute", &["points", "zones"]),
     ("/extensions/0/fields/3/type", &["encodings"]),
     ("/extensions/0/actions/0", ACTION),
+    ("/extensions/0/actions/0/params/0", &["fits"]),
     (
         "/schedules/0",
         &["runs", "finds", "then", "changes", "splits", "files"],
     ),
 ];
 
+const FIELD: &[&str] = &["fits", "default_reads"];
+
+const EXTENSION: &[&str] = &[
+    "constraints",
+    "overrides",
+    "fills",
+    "guards",
+    "steps",
+    "fits",
+];
+
 const ACTION: &[&str] = &[
     "points", "runs", "batch", "finds", "then", "changes", "splits", "files", "form",
 ];
 
-/// The fixture modules, `sales` with a schedule, and a computed field, a file field and an action on its
-/// extension; `sales` as the types write it, without the defaults the fixture spells out.
+/// The fixture modules, `sales` with a schedule, an argument on its action, and a computed field, a file
+/// field and an action on its extension; `sales` as the types write it, without the defaults the fixture spells out.
 fn modules() -> Vec<Json> {
     let mut m = all_json();
     let sales = &mut m[SALES];
@@ -49,6 +62,9 @@ fn modules() -> Vec<Json> {
         "cron": "0 2 * * *", "function": "confirmOrders", "run_as": "sales:manager",
         "model": "sales:order", "reads": ["state"]
     }]);
+    let params = json!([{"name": "payer", "label": "Payer", "help": "Who pays",
+                         "type": {"kind": "ref", "target": "contacts:contact"}}]);
+    sales["models"][1]["actions"][0]["params"] = params.clone();
     let extension = &mut sales["extensions"][0];
     let fields = extension["fields"]
         .as_array_mut()
@@ -65,7 +81,8 @@ fn modules() -> Vec<Json> {
     }));
     extension["actions"] = json!([{
         "name": "review", "label": "Review", "help": "Looks at a contact",
-        "function": "confirmOrders", "ai": "confirm", "records": "many", "reads": ["name"]
+        "function": "confirmOrders", "ai": "confirm", "records": "many", "reads": ["name"],
+        "params": params
     }]);
     let written = serde_json::to_value(manifest(m[SALES].clone()));
     m[SALES] = written.unwrap_or_else(|e| panic!("{e}"));
@@ -187,7 +204,7 @@ fn an_extension_with_only_an_unbuilt_key_is_not_empty() {
             .collect::<Vec<_>>()
     };
     assert_eq!(bare(None), ["ZN-E153"]);
-    for key in ["constraints", "overrides", "fills", "guards", "steps"] {
+    for key in EXTENSION {
         assert_eq!(bare(Some(key)), [UNBUILT], "{key}");
     }
 }
@@ -212,6 +229,11 @@ fn a_key_outside_the_table_is_still_unknown() {
         ("/models/1/fields/5/compute", "finds"),
         ("/models/1/fields/0/type", "encodings"),
         ("/models/1", "migrations"),
+        ("/models/1", "fits"),
+        ("/models/1", "suggest"),
+        ("/models/1/actions/0", "fits"),
+        ("/models/1/actions/0/params/0", "default_reads"),
+        ("/extensions/0", "default_reads"),
         ("/models/1/constraints/0", "finds"),
         ("/models/1/constraints/1", "runs"),
         ("/models/1/actions/0", "steps"),

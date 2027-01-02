@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use super::code;
 use super::local::Local;
 use super::names::list;
-use crate::manifest::{Action, Field, FieldKind, MAX_ACTION_PARAMS, OnDelete, Param};
+use crate::manifest::{Action, Field, FieldKind, MAX_ACTION_PARAMS, OnDelete, Param, Unbuilt};
 
 impl Local<'_> {
     pub(super) fn params(&mut self, action: &Action, at: &str) {
@@ -122,6 +122,9 @@ fn as_field(param: &Param) -> Field {
         compute: None,
         default_function: None,
         sequence: None,
+        // A key not built yet is refused on the argument itself (`ZN-E625`).
+        fits: Unbuilt::default(),
+        default_reads: Unbuilt::default(),
     }
 }
 

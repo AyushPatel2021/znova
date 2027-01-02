@@ -144,6 +144,9 @@ pub struct Param {
     /// The value used when the caller omits the argument; must match the kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<serde_json::Value>,
+    /// Not built yet (`ZN-E625`): which records a reference given as this argument may be.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub fits: Unbuilt,
 }
 
 /// What AI may do with an action (docs/decisions.md section 6).

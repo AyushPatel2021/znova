@@ -8,8 +8,8 @@ use std::fmt;
 
 use super::{Finding, code};
 use crate::manifest::{
-    Action, Compute, Constraint, Field, FieldKind, Manifest, Model, ModelExtension, Schedule,
-    Unbuilt,
+    Action, Compute, Constraint, Field, FieldKind, Manifest, Model, ModelExtension, Param,
+    Schedule, Unbuilt,
 };
 
 /// A key and its value: a key of an object is one entry of the object's list below.
@@ -34,8 +34,17 @@ fn extension(e: &ModelExtension) -> impl Iterator<Item = Key<'_>> {
         ("fills", &e.fills),
         ("guards", &e.guards),
         ("steps", &e.steps),
+        ("fits", &e.fits),
     ]
     .into_iter()
+}
+
+fn field(f: &Field) -> impl Iterator<Item = Key<'_>> {
+    [("fits", &f.fits), ("default_reads", &f.default_reads)].into_iter()
+}
+
+fn param(p: &Param) -> impl Iterator<Item = Key<'_>> {
+    [("fits", &p.fits)].into_iter()
 }
 
 fn compute(c: &Compute) -> impl Iterator<Item = Key<'_>> {
@@ -112,11 +121,12 @@ struct Refusals<'a> {
 
 impl Refusals<'_> {
     fn fields(&mut self, fields: &[Field], at: fmt::Arguments<'_>) {
-        for (j, field) in fields.iter().enumerate() {
-            if let Some(entry) = &field.compute {
+        for (j, entry) in fields.iter().enumerate() {
+            self.refuse(field(entry), format_args!("{at}/fields/{j}"));
+            if let Some(entry) = &entry.compute {
                 self.refuse(compute(entry), format_args!("{at}/fields/{j}/compute"));
             }
-            if let FieldKind::File { encodings, .. } = &field.kind {
+            if let FieldKind::File { encodings, .. } = &entry.kind {
                 self.refuse(
                     [("encodings", encodings)].into_iter(),
                     format_args!("{at}/fields/{j}/type"),
@@ -128,6 +138,9 @@ impl Refusals<'_> {
     fn actions(&mut self, actions: &[Action], at: fmt::Arguments<'_>) {
         for (j, entry) in actions.iter().enumerate() {
             self.refuse(action(entry), format_args!("{at}/actions/{j}"));
+            for (k, argument) in entry.params.iter().enumerate() {
+                self.refuse(param(argument), format_args!("{at}/actions/{j}/params/{k}"));
+            }
         }
     }
 

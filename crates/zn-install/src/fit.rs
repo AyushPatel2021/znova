@@ -263,7 +263,9 @@ mod tests {
             "name": "confirm", "label": "Confirm", "help": "Confirms orders", "function": "run",
             "ai": "confirm", "records": "many", "points": value, "runs": value, "batch": {"of": [true]},
             "finds": value, "then": value, "changes": {"shop:line": {"set": ["price"]}},
-            "splits": false, "files": {"reads": ["scan"]}, "form": value
+            "splits": false, "files": {"reads": ["scan"]}, "form": value,
+            "params": [{"name": "payer", "label": "Payer", "help": "Who pays",
+                        "type": {"kind": "int"}, "fits": ["$as", "payer"]}]
         });
         let compute = json!({"function": "sum", "depends": ["price"], "points": value,
                              "zones": true});
@@ -274,7 +276,8 @@ mod tests {
             "models": [{
                 "id": "shop:order", "stable_id": 1, "label": "Order", "help": "An order",
                 "fields": [{"name": "total", "stable_id": 1, "label": "Total", "help": "Sum",
-                            "type": {"kind": "int"}, "compute": compute},
+                            "type": {"kind": "int"}, "compute": compute, "fits": value,
+                            "default_reads": ["product.price"]},
                            {"name": "scan", "stable_id": 2, "label": "Scan", "help": "The paper order",
                             "type": {"kind": "file", "encodings": ["iso-8859-1"]}}],
                 "constraints": [{"kind": "logic", "name": "limit", "function": "limit",
@@ -285,7 +288,8 @@ mod tests {
             "extensions": [{
                 "target": "mail:message", "fields": [],
                 "constraints": value, "overrides": value, "fills": value, "guards": value,
-                "steps": [{"after": "send", "runAs": "shop:clerk", "then": null}]
+                "steps": [{"after": "send", "runAs": "shop:clerk", "then": null}],
+                "fits": {"payer": value}
             }],
             "schedules": [{"name": "nightly", "label": "Nightly", "help": "Every night",
                            "cron": "0 2 * * *", "function": "run", "run_as": "shop:clerk",

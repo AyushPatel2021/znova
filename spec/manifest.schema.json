@@ -124,7 +124,8 @@
         "overrides": { "description": "Not built yet, zn check refuses it (ZN-E625): changes of its stored computes." },
         "fills": { "description": "Not built yet, zn check refuses it (ZN-E625): what this module adds to the target's points." },
         "guards": { "description": "Not built yet, zn check refuses it (ZN-E625): checks before one of the target's actions." },
-        "steps": { "description": "Not built yet, zn check refuses it (ZN-E625): what runs after one of the target's actions." }
+        "steps": { "description": "Not built yet, zn check refuses it (ZN-E625): what runs after one of the target's actions." },
+        "fits": { "description": "Not built yet, zn check refuses it (ZN-E625): narrower conditions on what the target's references may choose." }
       }
     },
     "field": {
@@ -154,7 +155,9 @@
           "description": "Exported logic function giving new records the value when the create omits the field; called once per batch of new rows. Exclusive with default and compute.",
           "$ref": "#/$defs/function"
         },
-        "sequence": { "$ref": "#/$defs/sequence" }
+        "sequence": { "$ref": "#/$defs/sequence" },
+        "fits": { "description": "Not built yet, zn check refuses it (ZN-E625): which records a reference of this record may choose." },
+        "default_reads": { "description": "Not built yet, zn check refuses it (ZN-E625): the field paths default_function reads." }
       }
     },
     "field_type": {
@@ -463,7 +466,8 @@
         "type": { "$ref": "#/$defs/field_type" },
         "required": { "type": "boolean" },
         "pii": { "description": "Personal data; mandatory on the same kinds as on a field.", "type": "boolean" },
-        "default": { "description": "Used when the caller omits the argument; must match the kind.", "not": { "type": "null" } }
+        "default": { "description": "Used when the caller omits the argument; must match the kind.", "not": { "type": "null" } },
+        "fits": { "description": "Not built yet, zn check refuses it (ZN-E625): which records a reference given as this argument may be." }
       }
     },
     "logic": {

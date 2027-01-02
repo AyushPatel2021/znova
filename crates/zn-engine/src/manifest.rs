@@ -222,6 +222,9 @@ pub struct ModelExtension {
     /// Not built yet (`ZN-E625`): what runs after one of the target's actions.
     #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
     pub steps: Unbuilt,
+    /// Not built yet (`ZN-E625`): narrower conditions on what the target's references may choose.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub fits: Unbuilt,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -289,6 +292,12 @@ pub struct Field {
     /// On a stored `string` field: the framework numbers the record (docs/decisions.md 7.17).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<Sequence>,
+    /// Not built yet (`ZN-E625`): which records a reference of this record may choose.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub fits: Unbuilt,
+    /// Not built yet (`ZN-E625`): the field paths `default_function` reads.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub default_reads: Unbuilt,
 }
 
 /// The storage and behaviour of a field: `{"kind": "<name>", ...options}`.

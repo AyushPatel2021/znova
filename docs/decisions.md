@@ -9015,7 +9015,7 @@ by part 10. Nothing here is built.
   their writer comes after the reader.
 - **Keys read ahead of their build** (#1059 lookups, #1063 logic across modules, #326 large runs, #1062 time zones,
   #1073 files in logic, #1076 and #987 data steps of a release, #1061 and #1069 the form of an action, #1080 field
-  rights). One reader for all: each key below is read by its name
+  rights, #1074 what a reference may choose, #1075 defaults that read). One reader for all: each key below is read by its name
   alone, its value kept as JSON and written back as the same value (`null` and `false` too), so the shape of a value
   may still change without a second reader. A name added later needs its own reader first. The same value is not the
   same text: the order of an object's keys is not kept, a whole number outside the 64-bit range becomes a double, and a
@@ -9026,10 +9026,12 @@ by part 10. Nothing here is built.
   |---|---|
   | the manifest | `field_access`, `migrations` |
   | model | `points`, `guards` |
-  | extension | `constraints`, `overrides`, `fills`, `guards`, `steps` |
+  | extension | `constraints`, `overrides`, `fills`, `guards`, `steps`, `fits` |
+  | field | `fits`, `default_reads` |
   | `file` field's type | `encodings` |
   | compute | `points`, `zones` |
   | action | `points`, `runs`, `batch`, `finds`, `then`, `changes`, `splits`, `files`, `form` |
+  | argument of an action | `fits` |
   | schedule | `runs`, `finds`, `then`, `changes`, `splits`, `files` |
   | logic check | `finds` |
 
