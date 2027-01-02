@@ -268,6 +268,9 @@ row-level security a `numeric` comparison is never an index condition, so such a
 `numeric` as open. The upgrade fixture has a decimal amount in an order and a rule, and the upgrade gate compares numbers
 exactly. Next: PR 2 (the key function, its trigger and the start's check), after #986, then PR 3 (the key columns and
 their fill) and PR 4 (the reads).
+Uploads (#1007, #1008; decisions 7.8 "Limits" and *File steps hold a permit to the end*): the spool file is made and
+removed on the blocking pool under a file step's permit, so a stalled disk stops no other request, and one user holds at
+most `ZN_FILES_UPLOADS_PER_USER` of their tenant's upload slots (half of them unless set).
 The server's outbound client (EG1, #943; decisions 7.2 "Shared bounds"): the start builds one `zn_egress::Egress`
 from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; out of range `ZN-H430` with `ZN-G819`,
 root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).
@@ -281,7 +284,9 @@ registry reads its sizes from the file), then PR 4 drops the top-level sizes, th
 Deletes judged on settled values and one settle order (#984, #992; decisions 2.3): a delete settles the stored values
 its rule reads before it is judged, an unreadable record answers like a missing one there too, and every settle runs the
 compute groups by the plan's rank, so each reads final values and is written once
-(`crates/zn-server/tests/settle_order.rs`).
+(`crates/zn-server/tests/settle_order.rs`). A unique rule on a stored compute that the settle breaks answers the
+rule's `409 ZN-H416` like any other, and the answer names only fields the request gave (#1089; decisions 3 "A rule the
+settle breaks"; `crates/zn-server/tests/unique_settle.rs`).
 What reads the date a numbering fills runs in the same write (#1010; decisions 7.17 "As built"): an update that fills it
 names it as written on those records only, and a create gives it to its own computes before the insert. Next on
 sequences: #1011.

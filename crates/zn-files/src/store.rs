@@ -13,7 +13,7 @@ use zn_sql::query::TenantId;
 
 use crate::error::FilesError;
 use crate::spool::{device, private_dir};
-use crate::steps::Steps;
+use crate::steps::{Steps, Turns};
 
 /// A blob's id (`zn_blob.id`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -55,6 +55,9 @@ pub struct Source<'a> {
     pub path: &'a Path,
     pub len: u64,
     pub sha256: &'a [u8; 32],
+    /// The turns at the file: a driver holds one until nothing of its write reads the file any more, also
+    /// past the caller's timeout, so the file is never removed under a write.
+    pub turns: &'a Turns,
 }
 
 /// What the store holds under a key.
@@ -258,9 +261,12 @@ impl Driver for Local {
     async fn put(&self, key: Key, source: Source<'_>) -> Result<(), FilesError> {
         let (tenant_dir, target) = (self.tenant_dir(key.tenant), self.path(key));
         let (path, len) = (source.path.to_owned(), source.len);
+        let turn = source.turns.take().await;
         self.steps
             .run(key.tenant, move || {
-                put_local(key, &tenant_dir, &target, &path, len)
+                let done = put_local(key, &tenant_dir, &target, &path, len);
+                drop(turn);
+                done
             })
             .await
     }
