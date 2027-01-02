@@ -13,8 +13,9 @@ use zn_sql::Tx;
 use zn_sql::query::Value;
 
 use crate::effects::{returned, specs};
+use crate::empty::{Unfilled, required};
 use crate::error::LogicFault;
-use crate::load::{Loader, NewRow, Tree, Trusted};
+use crate::load::{Empty, Loader, NewRow, Tree, Trusted, others};
 use crate::plan::{Group, Plan};
 use crate::runtime::Runtime;
 
@@ -59,19 +60,22 @@ async fn columns(
 
 /// Fills `rows` of `model` with their function defaults, the series dates their computes read and
 /// their stored computes. `today` keeps the tenant's day once read, for the other creates of the
-/// same transaction.
+/// same transaction. A row whose compute reads a required field of a record it names, where that
+/// record holds no value, is not computed: its optional computes stay empty, and the answer names
+/// each by the index of its group in [`Plan::computes`], for [`crate::Effects::created_without`].
 ///
 /// # Errors
-/// A logic failure (frames mapped), a returned value that does not fit its field (`logic.contract`),
+/// [`LogicFault::Unfilled`] when such a compute is required. A logic failure (frames mapped), a returned value that does not fit its field (`logic.contract`),
 /// or a database error reading what a `ref` path names.
 pub async fn prepare(
     c: &Create<'_>,
     model: &Model,
     rows: &mut [NewRow],
     today: &mut Option<Value>,
-) -> Result<(), LogicFault> {
+) -> Result<Vec<(usize, Empty)>, LogicFault> {
+    let mut left = Vec::new();
     if rows.is_empty() {
-        return Ok(());
+        return Ok(left);
     }
     for group in c.plan.defaults(model.handle()) {
         let result = columns(c, group, model, Batch::new(rows.len()), c.params.clone()).await?;
@@ -82,7 +86,7 @@ pub async fn prepare(
         }
     }
     fill_dates(c, model, rows, today).await?;
-    for group in c.plan.computes(model.handle()) {
+    for (at, group) in c.plan.computes(model.handle()).iter().enumerate() {
         let tree = Tree::of(group.depends.iter().map(String::as_str));
         let loader = Loader {
             tx: c.tx,
@@ -91,15 +95,56 @@ pub async fn prepare(
             input_bytes: c.runtime.input_bytes(),
             hidden: c.jobs,
         };
-        let batch = loader.new_rows(model, rows, &tree).await?;
+        let (mut batch, mut empty) = loader.new_rows(model, rows, &tree).await?;
+        let mut computed: Vec<usize> = (0..rows.len()).collect();
+        while let Some(first) = empty.first() {
+            if let Some((field, _)) = required(model, group).first() {
+                return Err(LogicFault::Unfilled(Box::new(Unfilled {
+                    model: model.id.clone(),
+                    field: (*field).to_owned(),
+                    id: None,
+                    input: Empty {
+                        row: computed.get(first.row).copied().unwrap_or(first.row),
+                        ..first.clone()
+                    },
+                })));
+            }
+            let rest: Vec<usize> = others(&computed, &empty).copied().collect();
+            for found in empty {
+                let Some(row) = computed.get(found.row).copied() else {
+                    continue;
+                };
+                if let Some(new) = rows.get_mut(row) {
+                    let fields = group.fields.iter();
+                    new.values.extend(fields.map(|f| (f.clone(), None)));
+                }
+                left.push((at, Empty { row, ..found }));
+            }
+            computed = rest;
+            if computed.is_empty() {
+                break;
+            }
+            // The others are loaded again together, on this path only.
+            let some: Vec<NewRow> = computed
+                .iter()
+                .filter_map(|&i| rows.get(i).cloned())
+                .collect();
+            (batch, empty) = loader.new_rows(model, &some, &tree).await?;
+        }
+        if computed.is_empty() {
+            continue;
+        }
         let result = columns(c, group, model, batch, json!({})).await?;
-        for (i, row) in rows.iter_mut().enumerate() {
+        for (i, &row) in computed.iter().enumerate() {
+            let Some(row) = rows.get_mut(row) else {
+                continue;
+            };
             for (name, value) in returned(group, model, &result, i)? {
                 row.values.insert(name, value);
             }
         }
     }
-    Ok(())
+    Ok(left)
 }
 
 /// Gives each of `rows` that draws a number at its insert, and has no series date yet, the tenant's

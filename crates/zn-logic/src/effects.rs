@@ -15,15 +15,16 @@ use zn_engine::encoding::system_encoding;
 use zn_engine::manifest::{Constraint, FieldKind, OnDelete};
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Model, ModelRef, Registry, Storage};
-use zn_runtime::{Call, Expect, LogicCode, LogicError, Output};
+use zn_runtime::{Batch, Call, Expect, LogicCode, LogicError, Output};
 use zn_sql::query::{
     CascadeTerm, Col, Cond, Fit, NotRelied, Reach, ReachEdge, Reliance, Select, TableRef, Update,
     Value,
 };
 use zn_sql::{Ident, Tx};
 
+use crate::empty;
 use crate::error::LogicFault;
-use crate::load::{Loader, Locked, Tree, Trusted};
+use crate::load::{Empty, Judged, Loader, Locked, Tree, Trusted, others};
 use crate::mixed;
 use crate::plan::{Group, Hop, Plan, Target, Watch};
 use crate::runtime::Runtime;
@@ -107,6 +108,9 @@ pub struct Effects<'a> {
     /// What an install does with a total whose rows mix currencies ([`Effects::keep_mixed`]);
     /// `None` anywhere else, where such a total refuses the write.
     mixed: Option<mixed::Install<'a>>,
+    /// The records whose computes read a required field without a value, so they were left as they
+    /// are ([`empty::Left`]).
+    left: empty::Left,
 }
 
 pub(crate) fn ident(s: &str) -> Result<Ident, LogicFault> {
@@ -227,6 +231,7 @@ impl<'a> Effects<'a> {
             round: BTreeMap::new(),
             waiting: BTreeSet::new(),
             mixed: None,
+            left: empty::Left::default(),
         }
     }
 
@@ -263,6 +268,21 @@ impl<'a> Effects<'a> {
         if let (Some(mixed), Change::Created) = (&mut self.mixed, change) {
             mixed.created.extend(ids.iter().map(|&id| (model, id)));
         }
+        let plan = self.plan;
+        if *change != Change::Deleted && plan.required(model) {
+            self.dues.save(model, ids);
+        }
+        self.noting(model, ids, change, filled).await
+    }
+
+    /// [`Effects::note_filling`] of what a recompute wrote as well as of what the write did.
+    async fn noting(
+        &mut self,
+        model: ModelRef,
+        ids: &[i64],
+        change: &Change,
+        filled: &Filled<'_>,
+    ) -> Result<(), LogicFault> {
         let plan = self.plan;
         for watch in plan.watches(model) {
             let rows: BTreeSet<i64> = if applies(watch, change) {
@@ -519,6 +539,7 @@ impl<'a> Effects<'a> {
     pub async fn settle(&mut self) -> Result<Vec<Broken>, LogicFault> {
         self.settle_rounds(Only::Every, Refitting::Settled).await?;
         self.refit_left().await?;
+        self.judge_left().await?;
         self.check_due().await
     }
 
@@ -587,7 +608,10 @@ impl<'a> Effects<'a> {
                                 self.refits.add(m, &currency, &rows, &fits);
                             }
                             let fields = group.fields.iter().cloned().collect();
-                            self.note(m, &changed, &Change::Fields(fields)).await?;
+                            if !changed.is_empty() {
+                                let (wrote, none) = (Change::Fields(fields), Filled::new());
+                                self.noting(m, &changed, &wrote, &none).await?;
+                            }
                         }
                         // Nothing of the page was written: the next run of the rank judges it.
                         Err(PageFault::Waits(_)) => {
@@ -630,17 +654,18 @@ impl<'a> Effects<'a> {
     /// Recomputes `group` for `ids` and writes the values that changed; returns those rows and,
     /// for a currency column the group writes, what the settle hands [`Refits`] ([`refit_rows`]).
     /// A fault names whether it came before the page's `UPDATE` or after it ([`PageFault`]). On an
-    /// install `mixes` takes the records whose rows mix currencies ([`mixed::found`]).
+    /// install `out` takes the records whose rows mix currencies ([`mixed::found`]), and always the
+    /// ones that read a required field without a value, which are not computed.
     async fn recompute(
         &self,
         model: &Model,
         group: &Group,
         ids: &[i64],
         refitting: Refitting,
-        mixes: &mut Vec<i64>,
+        out: &mut Out,
     ) -> Result<(Vec<i64>, Vec<Refit>), PageFault> {
         let (columns, rows, current) = self
-            .computed(model, group, ids, mixes)
+            .computed(model, group, ids, out)
             .await
             .map_err(PageFault::Unwritten)?;
         if rows.is_empty() {
@@ -652,23 +677,29 @@ impl<'a> Effects<'a> {
     }
 
     /// The values `group` computes for `ids` that differ from the stored ones: the group's
-    /// columns, those rows with their new values, and the stored values. Writes nothing. `mixes` as
-    /// in [`Effects::recompute`].
+    /// columns, those rows with their new values, and the stored values. Writes nothing. `out` as in
+    /// [`Effects::recompute`]: a batch with a record to leave out is loaded once more without it.
     async fn computed(
         &self,
         model: &Model,
         group: &Group,
         ids: &[i64],
-        mixes: &mut Vec<i64>,
+        out: &mut Out,
     ) -> Result<Computed, LogicFault> {
         if ids.is_empty() {
             return Ok((Vec::new(), Vec::new(), HashMap::new()));
         }
         let tree = Tree::of(group.depends.iter().map(String::as_str));
-        let batch = self.loader().load(model, ids, &tree, false).await?;
+        let (batch, kept) = self
+            .filled(model, ids, &tree, false, &mut out.empty)
+            .await?;
+        let ids = kept.as_deref().unwrap_or(ids);
+        if ids.is_empty() {
+            return Ok((Vec::new(), Vec::new(), HashMap::new()));
+        }
         // Read here because the call takes the batch; only an install asks, so no request pays it.
         if self.mixed.is_some() {
-            *mixes = mixed::found(self.registry, model, group, ids, &batch);
+            out.mixes = mixed::found(self.registry, model, group, ids, &batch);
         }
         let call = Call::new(
             &group.function,
@@ -841,9 +872,11 @@ impl<'a> Effects<'a> {
             .collect())
     }
 
-    /// Checks logic constraint `index` of `model` on `ids`.
+    /// Checks logic constraint `index` of `model` on `ids`; a record that reads a required field
+    /// without a value is not judged, only counted: refusing would keep a caller from filling two
+    /// such records one after the other.
     async fn check(
-        &self,
+        &mut self,
         model: &Model,
         index: usize,
         ids: &[i64],
@@ -859,11 +892,13 @@ impl<'a> Effects<'a> {
         }
         let module = model.origin.module.as_str();
         let tree = Tree::of(depends.iter().map(String::as_str));
-        let batch = if self.jobs {
-            self.unrelied(model, ids, &tree).await?
-        } else {
-            self.loader().load(model, ids, &tree, false).await?
-        };
+        let mut left = Vec::new();
+        let (batch, kept) = self.filled(model, ids, &tree, self.jobs, &mut left).await?;
+        self.left.unjudged((model.handle(), index), &left);
+        let ids = kept.as_deref().unwrap_or(ids);
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let call = Call::new(function, batch, Expect::Violations).params(self.params.clone());
         let Output::Violations(found) = self.runtime.call(self.tx.tenant().0, module, call).await?
         else {
@@ -920,6 +955,11 @@ type Noted<O> = (Target, O, i64);
 struct Dues<O> {
     computes: BTreeMap<(O, usize), BTreeSet<i64>>,
     constraints: BTreeMap<(O, usize), BTreeSet<i64>>,
+    /// The records the write itself made or changed, of the models with a required stored compute
+    /// ([`Effects::judge_left`]).
+    saved: BTreeSet<(O, i64)>,
+    /// The ones saved since [`Dues::mark`], while recorded with the notes.
+    saved_since: Vec<(O, i64)>,
     /// The rows notes made due since [`Dues::mark`] that were not due before, while recorded.
     noted: Option<Vec<Noted<O>>>,
 }
@@ -929,6 +969,8 @@ impl<O> Default for Dues<O> {
         Self {
             computes: BTreeMap::new(),
             constraints: BTreeMap::new(),
+            saved: BTreeSet::new(),
+            saved_since: Vec::new(),
             noted: None,
         }
     }
@@ -944,6 +986,15 @@ impl<O: Ord + Copy> Dues<O> {
         let fresh = due_add(due, owners, self.noted.is_some());
         if let Some(noted) = &mut self.noted {
             noted.extend(fresh.into_iter().map(|id| (target, owner, id)));
+        }
+    }
+
+    /// Records the records `ids` of `owner` as the write's own.
+    fn save(&mut self, owner: O, ids: &[i64]) {
+        for &id in ids {
+            if self.saved.insert((owner, id)) && self.noted.is_some() {
+                self.saved_since.push((owner, id));
+            }
         }
     }
 
@@ -983,13 +1034,18 @@ impl<O: Ord + Copy> Dues<O> {
 
     fn mark(&mut self) {
         self.noted = Some(Vec::new());
+        self.saved_since.clear();
     }
 
     fn keep(&mut self) {
         self.noted = None;
+        self.saved_since.clear();
     }
 
     fn undo(&mut self) {
+        for saved in self.saved_since.drain(..) {
+            self.saved.remove(&saved);
+        }
         for (target, owner, id) in self.noted.take().unwrap_or_default() {
             match target {
                 Target::Compute(i) => forget(&mut self.computes, &(owner, i), id),
@@ -1584,14 +1640,14 @@ impl Effects<'_> {
         model: &Model,
         ids: &[i64],
         tree: &Tree,
-    ) -> Result<zn_runtime::Batch, LogicFault> {
+    ) -> Result<Judged, LogicFault> {
         let probe = Cond::Cascade(Box::new(CascadeTerm::NotRelied(NotRelied {
             table: model.table.clone(),
             id: col(&ident("id")?)?,
             own_job: None,
         })));
         match self.loader().locked(model, ids, tree, &probe).await? {
-            Locked::Loaded(batch) => Ok(batch),
+            Locked::Loaded { batch, empty } => Ok((batch, empty)),
             Locked::Left(left) => {
                 let rows = self
                     .tx
@@ -2138,15 +2194,16 @@ impl<'a> Effects<'a> {
         let Some(group) = self.plan.computes(model.handle()).get(at) else {
             return Ok((Vec::new(), Vec::new()));
         };
-        let mut mixes = Vec::new();
+        let mut out = Out::default();
         let fault = match self
-            .recompute(model, group, live, refitting, &mut mixes)
+            .recompute(model, group, live, refitting, &mut out)
             .await
         {
             Ok(done) => {
                 if let Some(install) = &mut self.mixed {
                     install.kept.computed(model, group, live);
                 }
+                self.left.ran((model.handle(), at), live, out.empty);
                 return Ok(done);
             }
             Err(fault) => fault,
@@ -2162,16 +2219,17 @@ impl<'a> Effects<'a> {
         let Some(install) = &mut self.mixed else {
             return Err(fault);
         };
-        if !install.keeps(model, group, &mixes) {
+        if !install.keeps(model, group, &out.mixes) {
             return Err(fault);
         }
-        let rest = mixed::without(live, &mixes);
+        let rest = mixed::without(live, &out.mixes);
         let done = self
-            .recompute(model, group, &rest, refitting, &mut mixes)
+            .recompute(model, group, &rest, refitting, &mut out)
             .await?;
         if let Some(install) = &mut self.mixed {
             install.kept.computed(model, group, &rest);
         }
+        self.left.ran((model.handle(), at), &rest, out.empty);
         Ok(done)
     }
 
@@ -2211,6 +2269,107 @@ impl mixed::Install<'_> {
             self.kept.add(model, group, mixes);
         }
         true
+    }
+}
+
+// ── Records that read a required field without a value | docs/decisions.md 5, #1083 ──
+
+/// What a page of a recompute found in its batch besides the values.
+#[derive(Debug, Default)]
+struct Out {
+    /// The records whose rows mix currencies.
+    mixes: Vec<i64>,
+    /// The records that read a required field without a value, with that field: not computed.
+    empty: Vec<(i64, Empty)>,
+}
+
+impl Effects<'_> {
+    /// The batch of `tree` for the records `ids` of `model` but the ones that read a required field
+    /// without a value, which go to `empty`; with the ids it holds when they are not all of `ids`.
+    /// Such a record is found by the load itself, so a batch without one costs nothing more; with
+    /// one, the others are loaded again together. `probe`: the load of a constraint beside delete
+    /// jobs ([`Effects::unrelied`]).
+    async fn filled(
+        &self,
+        model: &Model,
+        ids: &[i64],
+        tree: &Tree,
+        probe: bool,
+        empty: &mut Vec<(i64, Empty)>,
+    ) -> Result<(Batch, Option<Vec<i64>>), LogicFault> {
+        empty.clear();
+        let mut kept: Option<Vec<i64>> = None;
+        loop {
+            let now = kept.as_deref().unwrap_or(ids);
+            if now.is_empty() {
+                return Ok((Batch::new(0), kept));
+            }
+            let (batch, found) = if probe {
+                self.unrelied(model, now, tree).await?
+            } else {
+                self.loader().judged(model, now, tree, false).await?
+            };
+            if found.is_empty() {
+                return Ok((batch, kept));
+            }
+            let rest = others(now, &found).copied().collect();
+            let found = found.into_iter();
+            empty.extend(found.filter_map(|e| now.get(e.row).map(|&id| (id, e))));
+            kept = Some(rest);
+        }
+    }
+
+    /// Refuses the write when it would leave a record it made or changed itself without a value in a
+    /// required stored compute ([`LogicFault::Unfilled`]). Any other record left out keeps what is
+    /// stored: whoever wrote this one did not touch it. An install refuses none, since its records
+    /// are the tenant's. One statement per group that left such a record, none otherwise.
+    async fn judge_left(&self) -> Result<(), LogicFault> {
+        if self.mixed.is_some() {
+            return Ok(());
+        }
+        for (&(m, at), rows) in self.left.computes() {
+            let saved = |id: &&i64| self.dues.saved.contains(&(m, **id));
+            let ids: Vec<i64> = rows.keys().filter(saved).copied().collect();
+            let model = model_of(self.registry, m)?;
+            let Some(group) = self.plan.computes(m).get(at) else {
+                continue;
+            };
+            let (names, columns): (Vec<&str>, Vec<&Ident>) =
+                empty::required(model, group).into_iter().unzip();
+            if ids.is_empty() || names.is_empty() {
+                continue;
+            }
+            let columns: Vec<Ident> = columns.into_iter().cloned().collect();
+            let now = self.current(model, &columns, &ids).await?;
+            for id in ids {
+                let field = now.get(&id).and_then(|row| empty::unfilled(&names, row));
+                if let (Some(field), Some(input)) = (field, rows.get(&id)) {
+                    return Err(LogicFault::Unfilled(Box::new(empty::Unfilled {
+                        model: model.id.clone(),
+                        field: field.to_owned(),
+                        id: Some(id),
+                        input: input.clone(),
+                    })));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The records `ids` of `model` were created without a value in the optional computes of `left`,
+    /// as [`crate::prepare()`] answered it: counted with what the settle leaves out.
+    pub fn created_without(&mut self, model: ModelRef, left: Vec<(usize, Empty)>, ids: &[i64]) {
+        for (at, empty) in left {
+            if let Some(&id) = ids.get(empty.row) {
+                self.left.ran((model, at), &[], vec![(id, empty)]);
+            }
+        }
+    }
+
+    /// The records this write left as they were, since a required field their computes or constraints
+    /// read holds no value, taken. Call it after the settle.
+    pub fn skipped(&mut self) -> empty::Skipped {
+        self.left.take(self.registry, self.plan)
     }
 }
 

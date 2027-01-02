@@ -547,7 +547,9 @@ znova/
                                   equals a full recompute over 1,000 random child writes, with
                                   currencies too; `hide` (the hiding terms an outside write's loads
                                   ride while a delete job deletes, `Loader::hidden`,
-                                  `Effects::meets_jobs`; decisions 2.2 part 3b)
+                                  `Effects::meets_jobs`; decisions 2.2 part 3b); `empty` (the
+                                  records whose logic reads a required field without a value:
+                                  passed over and counted, decisions 5 "Logic over an empty value")
     zn-jobs/                    ● background jobs and schedules: `enqueue` (idempotency keys), the
                                   `Worker` (lease with SKIP LOCKED, one transaction per job with its
                                   completion, retry with backoff, dead letter, timeout, panic left to
@@ -1053,6 +1055,10 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
                                                 after a stopped run only the records of the
                                                 pages this run read, the rest in the log of
                                                 the run before),
+                                                the records passed over because a required
+                                                field their logic reads holds no value
+                                                (decisions 5 "Logic over an empty value";
+                                                --json: empty_inputs per tenant),
                                                 each tenant held with its install error, and
                                                 how many tenants were already up to date,
                                                 and the time waited for delete jobs and the

@@ -23,6 +23,7 @@ use zn_engine::manifest::{Constraint, FieldKind};
 use zn_engine::money::Write;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{DateFill, Field, Model, ModelRef, Storage};
+use zn_logic::empty;
 use zn_logic::mixed::{Had, Kept, KeptTotals};
 use zn_logic::{Broken, Change, Create, Effects, Halving, LogicFault, NewRow, prepare, values};
 use zn_sql::query::{
@@ -61,17 +62,20 @@ struct Entry {
 ///
 /// A total the tenant `had` whose rows mix currencies keeps its stored value and is returned beside
 /// the report ([`Effects::keep_mixed`]), once however many modules' data reach it; a new one is
-/// left to its recompute pass, and of a record the data itself creates it is `ZN-M160`.
+/// left to its recompute pass, and of a record the data itself creates it is `ZN-M160`. The records
+/// whose logic reads a required field without a value are returned too, as each module's data met
+/// them ([`Effects::skipped`]).
 ///
 /// # Errors
-/// `ZN-M089` broken logic constraints or a batch over the logic input limit, `ZN-M090` records the
+/// `ZN-M089` broken logic constraints, a batch over the logic input limit or a shipped record whose
+/// required compute reads a field without a value, `ZN-M090` records the
 /// database refuses, `ZN-M096` ([`InstallError::Frozen`]), `ZN-M080`, `ZN-M081`.
 pub(crate) async fn run(
     c: &Context<'_>,
     tenant: TenantId,
     frozen_refs: bool,
     had: &Had,
-) -> Result<(Loaded, KeptTotals), InstallError> {
+) -> Result<(Loaded, KeptTotals, empty::Totals), InstallError> {
     let kinds: &[Kind] = if c.demo {
         &[Kind::Data, Kind::Demo]
     } else {
@@ -79,6 +83,7 @@ pub(crate) async fn run(
     };
     let mut total = Loaded::default();
     let mut mixed = Kept::default();
+    let mut skipped = empty::Skipped::default();
     for module in c.registry.modules() {
         let files: Vec<&File> = c.files.iter().filter(|f| f.module == module.name).collect();
         let step = format!("loading the shipped data of {}", module.name);
@@ -87,12 +92,13 @@ pub(crate) async fn run(
             let from = (frozen_refs, had, &mixed);
             load_module(c, tenant, &module.name, &files, kinds, &step, from).await
         };
-        let (loaded, kept) = retrying(c.retry, &step, attempt).await?;
+        let (loaded, kept, passed) = retrying(c.retry, &step, attempt).await?;
+        skipped.extend(passed);
         total.add(loaded);
         // What it was given and what it met: a later module's data may have settled an earlier one.
         mixed = kept;
     }
-    Ok((total, mixed.totals()))
+    Ok((total, mixed.totals(), skipped.totals()))
 }
 
 /// The params logic receives for a framework write: no user, no company, UTC.
@@ -532,7 +538,7 @@ impl<'a> Load<'a> {
         } else {
             Vec::new()
         };
-        prepare(&create, model, &mut rows, &mut self.today)
+        let left = prepare(&create, model, &mut rows, &mut self.today)
             .await
             .map_err(limited(self.module))?;
         if self.frozen_refs {
@@ -598,6 +604,7 @@ impl<'a> Load<'a> {
         self.effects
             .note(model.handle(), &ids, &Change::Created)
             .await?;
+        self.effects.created_without(model.handle(), left, &ids);
         self.report.created += ids.len() as u64;
         Ok(())
     }
@@ -1036,7 +1043,7 @@ async fn load_module(
     kinds: &[Kind],
     step: &str,
     from: (bool, &Had, &Kept),
-) -> Result<(Loaded, Kept), InstallError> {
+) -> Result<(Loaded, Kept, empty::Skipped), InstallError> {
     let tx = c.db.begin(tenant).await.map_err(InstallError::db(step))?;
     let rows = store::read(&tx).await?;
     let live = rows
@@ -1044,7 +1051,8 @@ async fn load_module(
         .any(|r| r.module == module && !r.retired && kinds.contains(&r.kind));
     if files.is_empty() && !live {
         tx.rollback().await.map_err(InstallError::db(step))?;
-        return Ok((Loaded::default(), from.2.clone()));
+        let none = empty::Skipped::default();
+        return Ok((Loaded::default(), from.2.clone(), none));
     }
     let mut load = Load::new(c, &tx, module, rows, from);
     for &file in files {
@@ -1072,6 +1080,7 @@ async fn load_module(
     let mut report = load.report;
     report.halvings = load.effects.halvings();
     let mixed = load.effects.kept_totals();
+    let skipped = load.effects.skipped();
     let numbering = std::mem::take(&mut load.numbering);
     drop(load);
     // The draw goes last, after every lock the load took, and commits with it.
@@ -1081,17 +1090,18 @@ async fn load_module(
             .map_err(InstallError::db(step))?;
     }
     tx.commit().await.map_err(InstallError::db(step))?;
-    Ok((report, mixed))
+    Ok((report, mixed, skipped))
 }
 
 /// The error of a logic fault while loading `module`'s records: a batch over the logic input limit
 /// (`ZN-L612`), or one its answer memory refuses (`ZN-S335`), depends on the tenant's own records
 /// (the shipped records' computes and constraints read them), so it holds the tenant (`ZN-M089`)
-/// like a broken constraint; any other fault stops the run.
+/// like a broken constraint; and so does a shipped record whose required compute reads a field the
+/// tenant's record holds no value in ([`LogicFault::Unfilled`]). Any other fault stops the run.
 fn limited(module: &str) -> impl FnOnce(LogicFault) -> InstallError + '_ {
     move |fault| {
         let line = match fault {
-            LogicFault::Budget { .. } => fault.to_string(),
+            LogicFault::Budget { .. } | LogicFault::Unfilled(_) => fault.to_string(),
             LogicFault::Db {
                 step,
                 error: error @ DbError::AnswerMemory { .. },

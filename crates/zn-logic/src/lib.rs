@@ -44,3 +44,7 @@ mod hide;
 
 // Appended: the settle before a delete (docs/decisions.md 2.3 "Writes in runs").
 pub use effects::{Filled, Only, delete_sets_off};
+
+// Appended: records whose logic reads a required field without a value (#1083).
+pub mod empty;
+pub use runtime::EmptyStats;

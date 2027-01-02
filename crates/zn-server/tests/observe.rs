@@ -1053,6 +1053,10 @@ fn settle_scraped(text: &str) {
         !text.contains("zn_settle_halvings_total{lane=\"install\"}"),
         "{text}"
     );
+    for kind in ["compute", "constraint"] {
+        let series = format!("zn_logic_empty_inputs_total{{kind=\"{kind}\"}} 0");
+        assert!(text.contains(&series), "{series}: {text}");
+    }
 }
 
 /// A delete's walk run again and a delete refused for a walk that never settled (#772): both

@@ -429,6 +429,19 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
                 first.join(", ")
             )?;
         }
+        for (what, left) in [("field", &t.empty.computes), ("rule", &t.empty.constraints)] {
+            for (model, name, records) in left.iter() {
+                let first: Vec<String> = records.first.iter().map(i64::to_string).collect();
+                writeln!(
+                    out,
+                    "tenant {}: {} {model} record(s) passed over for the {what} {name}: a required \
+                     field it reads holds no value: first {}",
+                    t.tenant.0,
+                    records.count,
+                    first.join(", ")
+                )?;
+            }
+        }
     }
     for h in &o.holds {
         writeln!(
@@ -540,19 +553,22 @@ pub fn migrate_json(applied: &[&str], dev: bool, o: &Outcome, sent: zn_obs::Stat
         .tenants
         .iter()
         .map(|t| {
-            let mixed: Vec<Value> = t
-                .mixed
-                .iter()
-                .map(|(model, field, r)| {
-                    json!({"model": model, "field": field, "count": r.count, "first": r.first})
-                })
-                .collect();
+            let listed = |name: &str, kept: &zn_logic::mixed::KeptTotals| -> Vec<Value> {
+                kept.iter()
+                    .map(|(model, of, r)| {
+                        json!({"model": model, name: of, "count": r.count, "first": r.first})
+                    })
+                    .collect()
+            };
+            let mut empty = listed("field", &t.empty.computes);
+            empty.extend(listed("constraint", &t.empty.constraints));
             json!({
                 "tenant": t.tenant.0,
                 "modules": t.modules.len(),
                 "recomputed": t.recomputed,
                 "pages": t.paging.pages,
-                "mixed_totals": mixed,
+                "mixed_totals": listed("field", &t.mixed),
+                "empty_inputs": empty,
             })
         })
         .collect();
@@ -773,6 +789,24 @@ mod tests {
                     first: vec![4, 9],
                 },
             ),
+            empty: zn_logic::empty::Totals {
+                computes: zn_logic::mixed::KeptTotals::of(
+                    "shop:item",
+                    "label",
+                    zn_logic::mixed::Records {
+                        count: 2,
+                        first: vec![5, 6],
+                    },
+                ),
+                constraints: zn_logic::mixed::KeptTotals::of(
+                    "shop:item",
+                    "priced",
+                    zn_logic::mixed::Records {
+                        count: 1,
+                        first: vec![5],
+                    },
+                ),
+            },
         };
         let hold = zn_install::Hold {
             tenant: TenantId(1),
@@ -865,6 +899,30 @@ mod tests {
             ),
             "{text}"
         );
+        Ok(())
+    }
+    #[test]
+    fn a_run_prints_the_records_passed_over_for_a_field_without_a_value() -> Result<(), CliError> {
+        let outcome = moved_and_held();
+        let json = migrate_json(&[], false, &outcome, zn_obs::Stats::default());
+        assert_eq!(
+            json["tenants"][0]["empty_inputs"],
+            serde_json::json!([
+                {"model": "shop:item", "field": "label", "count": 2, "first": [5, 6]},
+                {"model": "shop:item", "constraint": "priced", "count": 1, "first": [5]}
+            ])
+        );
+        let mut out = Vec::new();
+        write_outcome(&mut out, &outcome)?;
+        let text = String::from_utf8_lossy(&out);
+        for line in [
+            "tenant 2: 2 shop:item record(s) passed over for the field label: a required field it \
+             reads holds no value: first 5, 6",
+            "tenant 2: 1 shop:item record(s) passed over for the rule priced: a required field it \
+             reads holds no value: first 5\n",
+        ] {
+            assert!(text.contains(line), "{text}");
+        }
         Ok(())
     }
 }

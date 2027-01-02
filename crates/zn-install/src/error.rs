@@ -409,6 +409,13 @@ impl From<zn_logic::LogicFault> for InstallError {
                           delete jobs (a framework bug)"
                     .to_owned(),
             },
+            // Outside the shipped data (which holds the tenant): an install refuses no record of a
+            // tenant for this, it counts them (docs/decisions.md 5 "A held bridge").
+            zn_logic::LogicFault::Unfilled(ref u) => Self::Value {
+                model: u.model.clone(),
+                field: u.field.clone(),
+                message: e.to_string(),
+            },
             // Never on the install, which settles whole tenants, never a part of a write set.
             zn_logic::LogicFault::Marked => Self::Value {
                 model: String::new(),

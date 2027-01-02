@@ -196,9 +196,9 @@ struct Page {
 }
 
 impl Page {
-    /// Takes the records `mixed` out, which are in the page's order.
-    fn leave_out(&mut self, mixed: &[i64]) {
-        let mut left = mixed.iter().peekable();
+    /// Takes the records `out` out, which are in the page's order.
+    fn leave_out(&mut self, out: &[i64]) {
+        let mut left = out.iter().peekable();
         let (ids, current) = (
             std::mem::take(&mut self.ids),
             std::mem::take(&mut self.current),
@@ -349,16 +349,27 @@ pub(crate) async fn run(
     due: Due,
     later: &[Due],
     paging: &mut Paging,
-    kept: &mut mixed::KeptTotals,
+    (kept, empty): (&mut mixed::KeptTotals, &mut mixed::KeptTotals),
 ) -> Result<u64, InstallError> {
-    let mut found = mixed::KeptTotals::default();
+    let mut found = Stayed::default();
     let ran = pass(job, due, later, paging, &mut found).await;
     // Said also when the pass stopped: its committed pages are not read again.
-    log_kept(job.tenant, &found);
+    log_kept(job.tenant, &found.mixed);
+    log_empty(job.tenant, "compute", &found.empty);
     if let (Some(model), Some(group)) = (job.registry.get(due.model), due.group(job.plan)) {
-        kept.replace(model, group, found);
+        kept.replace(model, group, found.mixed);
+        empty.replace(model, group, found.empty);
     }
     ran
+}
+
+/// The records a pass left with their stored value.
+#[derive(Default)]
+struct Stayed {
+    /// Their total mixes currencies.
+    mixed: mixed::KeptTotals,
+    /// A required field the compute reads holds no value (docs/decisions.md 5 "A held bridge").
+    empty: mixed::KeptTotals,
 }
 
 /// [`run`] without the log of what it kept.
@@ -367,7 +378,7 @@ async fn pass(
     due: Due,
     later: &[Due],
     paging: &mut Paging,
-    kept: &mut mixed::KeptTotals,
+    kept: &mut Stayed,
 ) -> Result<u64, InstallError> {
     let (Some(model), Some(group)) = (job.registry.get(due.model), due.group(job.plan)) else {
         return Err(InstallError::Record(
@@ -454,7 +465,8 @@ async fn pass(
                 written += page.written;
                 cursor = page.last;
                 here = Tried::default();
-                kept.add(model, group, &page.kept);
+                kept.mixed.add(model, group, &page.kept);
+                kept.empty.add(model, group, &page.empty);
                 committed(job, &step, &page, &mut pacer, paging);
             }
             Ok(None) => return Ok(written),
@@ -596,6 +608,8 @@ struct Paged {
     held: Duration,
     /// Its records whose total mixes currencies and kept the stored value.
     kept: Vec<i64>,
+    /// Its records whose compute reads a required field without a value: not computed.
+    empty: Vec<i64>,
 }
 
 /// Recomputes the page after `cursor` in one transaction, advancing the step's cursor with it;
@@ -637,6 +651,7 @@ async fn one_page(
         page,
         to_write,
         kept,
+        empty,
         took: compute_took,
     } = match compute_page(job, p, meter, &tx, page, rows).await {
         Ok(computed) => computed,
@@ -676,15 +691,18 @@ async fn one_page(
         rows: read,
         held,
         kept,
+        empty,
     }))
 }
 
 /// A page's computed values: the page without the records it keeps as stored, the rows to write,
-/// those records and how long the compute calls took.
+/// those records (their total mixes currencies, or a required field they read holds no value) and
+/// how long the compute calls took.
 struct Computed {
     page: Page,
     to_write: Vec<Changed>,
     kept: Vec<i64>,
+    empty: Vec<i64>,
     took: Duration,
 }
 
@@ -693,7 +711,8 @@ struct Computed {
 /// total the tenant had keeps its stored value for them, and the others are loaded and computed
 /// once more, together, in the same transaction (one batch and one call more for a page that mixes,
 /// however many of its records do); a new total has nothing to keep and is the hold's error, naming
-/// the first of them.
+/// the first of them. A record that reads a required field without a value is not computed either,
+/// whether the value is new or not: the batch says which, and the others are loaded again together.
 async fn compute_page(
     job: &Job<'_>,
     p: &Pass<'_>,
@@ -711,15 +730,23 @@ async fn compute_page(
         hidden: false,
     };
     let mut kept: Vec<i64> = Vec::new();
+    let mut without: Vec<i64> = Vec::new();
     let mut took = Duration::ZERO;
     let to_write = loop {
         if page.ids.is_empty() {
             break Vec::new();
         }
-        let batch = loader
-            .load(model, &page.ids, p.tree, false)
+        let (batch, empty) = loader
+            .judged(model, &page.ids, p.tree, false)
             .await
             .map_err(|e| over_input(e, group, model, &page, rows))?;
+        if !empty.is_empty() {
+            let found = empty.iter().filter_map(|e| page.ids.get(e.row).copied());
+            let found: Vec<i64> = found.collect();
+            page.leave_out(&found);
+            without.extend(found);
+            continue;
+        }
         let mixes = mixed::found(job.registry, model, group, &page.ids, &batch);
         let computing = Instant::now();
         let computed = match meter.refused(group) {
@@ -747,6 +774,7 @@ async fn compute_page(
         page,
         to_write,
         kept,
+        empty: without,
         took,
     })
 }
@@ -1435,6 +1463,28 @@ pub(crate) fn log_kept(tenant: zn_sql::query::TenantId, kept: &mixed::KeptTotals
             count = records.count,
             first = ?records.first,
             "totals kept as stored: their rows are in two currencies"
+        );
+    }
+}
+
+// ── Records that read a required field without a value (docs/decisions.md 5) | #1083 ──
+
+/// Logs the records whose `what` (a compute or a constraint) was passed over, with their count and
+/// the first of them, never a value.
+pub(crate) fn log_empty(
+    tenant: zn_sql::query::TenantId,
+    what: &'static str,
+    left: &mixed::KeptTotals,
+) {
+    for (model, name, records) in left.iter() {
+        tracing::warn!(
+            tenant = tenant.0,
+            model,
+            what,
+            name,
+            count = records.count,
+            first = ?records.first,
+            "records passed over: a required field their logic reads holds no value"
         );
     }
 }

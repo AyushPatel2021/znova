@@ -11125,6 +11125,25 @@ election (nothing stored).
     loose column), because an older `zn` empties the whole list and leaves no trace of it. *Going back* to the
     older `zn` while a bridge with a required plain field without a default waits is refused (`ZN-M020`) and
     changes nothing: that planner takes the bridge for a new one.
+  - **Logic over an empty value** (2027-01-02, #1083). A function's type promises a value for a required field,
+    and a loose column may hold none. So a stored compute or a constraint never runs on a record that reads
+    such a field empty, whether the field is its own, on a path or on its children. The load itself finds these
+    records while it builds the batch, and says which (`Loader::judged`): no statement more, and the others are
+    loaded once more together only when there is one. Judged is the column's own value on a record that was read,
+    so an optional reference without a target is nothing, and neither is a required one whose target a delete job
+    is taking.
+    - *Passed over:* the compute's stored value stays and the constraint is not judged. The write that fills the
+      value runs both. Refusing instead would lock a user out as soon as two lines are empty: neither could be
+      filled first.
+    - *Refused,* `422 ZN-H410`: only a write that would leave the record it made or changed itself without a value
+      in a required stored compute. The answer names that compute's field, and the record and field to fill only
+      when the caller may read them.
+    - *Not touched:* function defaults, actions and schedules take their records as they are. They hand nothing
+      back that is stored without a check, and one record would stop a whole page.
+    - *Said:* a server counts them (`zn_logic_empty_inputs_total{kind}`) and logs model, field or constraint and
+      count; an install refuses no record of a tenant and reports count and first ten ids per tenant (`--json`:
+      `empty_inputs`). Never a value. A record the install ships is its own: one whose required compute cannot run
+      holds the tenant (`ZN-M089`).
   - **The columns of a release row** (2027-01-02, #1083). What a release says beyond the state is a column of
     `zn_schema_release`, never a key of `state`: the release before refuses an unknown key, and selects its columns
     by name. Each new column adds its row here. "Copied" says whether the next release starts from the value of

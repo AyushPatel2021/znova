@@ -110,6 +110,8 @@ pub struct Runtime {
     bundles: HashMap<String, Bundle>,
     /// Settle pages tried again at half their ids, by lane ([`Runtime::settle_stats`]).
     halvings: Halvings,
+    /// Records passed over for a required field without a value ([`Runtime::empty_stats`]).
+    passed: Passed,
 }
 
 fn fault(module: &str, function: &str, error: LogicError) -> LogicFault {
@@ -171,6 +173,7 @@ impl Runtime {
             pool: Some(pool),
             bundles: compiled,
             halvings: Halvings::default(),
+            passed: Passed::default(),
         })
     }
 
@@ -182,6 +185,7 @@ impl Runtime {
             pool: None,
             bundles: HashMap::new(),
             halvings: Halvings::default(),
+            passed: Passed::default(),
         }
     }
 
@@ -532,6 +536,45 @@ impl Runtime {
         SettleStats {
             request: read(&self.halvings.request),
             job: read(&self.halvings.job),
+        }
+    }
+}
+
+// ── Records passed over | docs/decisions.md 5 "A held bridge", #1083 ──
+
+/// Records a server's writes left as they were since the process started, because a required field
+/// their logic reads holds no value (rule 20; the server's metrics listener reads it as
+/// `zn_logic_empty_inputs_total`). An install reports its own, per tenant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EmptyStats {
+    /// Stored computes not run, one per record and field.
+    pub computes: u64,
+    /// Constraints not judged, one per record and constraint.
+    pub constraints: u64,
+}
+
+/// The counters behind [`EmptyStats`].
+#[derive(Debug, Default)]
+struct Passed {
+    computes: AtomicU64,
+    constraints: AtomicU64,
+}
+
+impl Runtime {
+    /// Counts what one write left ([`crate::Effects::skipped`]).
+    pub fn passed_over(&self, skipped: EmptyStats) {
+        let add = |c: &AtomicU64, n: u64| c.fetch_add(n, Ordering::Relaxed);
+        add(&self.passed.computes, skipped.computes);
+        add(&self.passed.constraints, skipped.constraints);
+    }
+
+    /// The records passed over so far.
+    #[must_use]
+    pub fn empty_stats(&self) -> EmptyStats {
+        let read = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        EmptyStats {
+            computes: read(&self.passed.computes),
+            constraints: read(&self.passed.constraints),
         }
     }
 }

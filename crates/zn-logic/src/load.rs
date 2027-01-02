@@ -22,6 +22,10 @@
 //! batch built is checked exactly at the end. Rows the caller cannot see are never read, so never
 //! counted. The rows read hold the pool's answer memory until the load returns; memory refused is
 //! `ZN-S335` (a [`LogicFault::Db`]), which can come before the limit.
+//!
+//! A load also says which of its rows read a required field without a value ([`Empty`]): only a loose
+//! column holds one (docs/decisions.md 5 "A held bridge"). It decides nothing: what runs stored
+//! computes and constraints leaves those rows out, actions and schedules take them as they are.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -75,7 +79,7 @@ impl Visible for Trusted {
     }
 }
 
-type Loading<'a> = Pin<Box<dyn Future<Output = Result<Batch, LogicFault>> + Send + 'a>>;
+type Loading<'a> = Pin<Box<dyn Future<Output = Result<Judged, LogicFault>> + Send + 'a>>;
 
 fn shape(model: &Model, field: &str, message: impl Into<String>) -> LogicFault {
     LogicFault::Value {
@@ -359,7 +363,7 @@ struct Root<'a> {
 }
 
 /// The batch of `tree` over the root rows read: own columns from them, relations loaded under
-/// `budget`.
+/// `budget`; with its rows that read a required field without a value, in order, each once.
 async fn assemble(
     l: &Loader<'_>,
     budget: &mut ReadBudget,
@@ -367,7 +371,7 @@ async fn assemble(
     root: &Root<'_>,
     tree: &Tree,
     with_id: bool,
-) -> Result<Batch, LogicFault> {
+) -> Result<Judged, LogicFault> {
     let Root {
         ids,
         unique,
@@ -380,6 +384,7 @@ async fn assemble(
         rows.get(&id).and_then(|r| r.get(at).cloned().flatten())
     };
     let mut batch = Batch::new(ids.len());
+    let mut empty = Vec::new();
     let push = |batch: &mut Batch, name: &str, column: Column| {
         batch
             .push(name, column)
@@ -402,6 +407,10 @@ async fn assemble(
             );
         if !nested {
             let vals: Vec<Option<Value>> = ids.iter().map(|&id| value_of(id, name)).collect();
+            if field.is_some_and(|f| f.required && f.column().is_some()) {
+                let held = vals.iter().map(Option::is_some);
+                unfilled(&mut empty, (model, name), (ids, rows), held);
+            }
             let column = values::column(values::encoding_of(kind, name), &vals)
                 .map_err(|m| shape(model, name, m))?;
             push(&mut batch, name, column)?;
@@ -420,6 +429,11 @@ async fn assemble(
                 _ => None,
             })
             .collect();
+        // Judged on the column itself: one whose target a delete job takes is not without a value.
+        if f.required && f.column().is_some() {
+            let held = refs.iter().map(Option::is_some);
+            unfilled(&mut empty, (model, name), (ids, rows), held);
+        }
         let rel = Relation {
             model,
             target,
@@ -446,11 +460,12 @@ async fn assemble(
             }
             _ => None,
         };
-        let child = l.level(budget, target, &child_ids, sub, true, read).await?;
+        let (child, below) = l.level(budget, target, &child_ids, sub, true, read).await?;
+        lift(&mut empty, below, &offsets);
         let children = Children::new(offsets, child).map_err(|e| shape(model, name, e.message))?;
         push(&mut batch, name, Column::new(Values::Children(children)))?;
     }
-    Ok(batch)
+    Ok((batch, one_each(empty)))
 }
 
 /// The ids among `ids` of `model` rows `visible` lets the load see; `None` when it sees every row
@@ -558,8 +573,9 @@ mod tests {
 /// What [`Loader::locked`] found.
 #[derive(Debug)]
 pub enum Locked {
-    /// Every id met the condition; its rows are locked until the transaction ends.
-    Loaded(Batch),
+    /// Every id met the condition; its rows are locked until the transaction ends. `empty` as
+    /// [`Loader::judged`] says it.
+    Loaded { batch: Batch, empty: Vec<Empty> },
     /// The ids (in id order) that no longer meet the condition (or are gone); nothing was loaded.
     Left(Vec<i64>),
 }
@@ -634,6 +650,21 @@ impl Loader<'_> {
         tree: &Tree,
         with_id: bool,
     ) -> Result<Batch, LogicFault> {
+        let (batch, _) = self.judged(model, ids, tree, with_id).await?;
+        Ok(batch)
+    }
+
+    /// [`Loader::load`] with the rows that read a required field without a value, in order.
+    ///
+    /// # Errors
+    /// As [`Loader::load`].
+    pub async fn judged(
+        &self,
+        model: &Model,
+        ids: &[i64],
+        tree: &Tree,
+        with_id: bool,
+    ) -> Result<Judged, LogicFault> {
         let mut budget = self.budget();
         if with_id {
             count(model, &mut budget, bytes_of(ids.len(), ID_BYTES))?;
@@ -694,12 +725,15 @@ impl Loader<'_> {
             rows: &rows,
         };
         let batch = assemble(self, &mut budget, model, &root, tree, true).await;
-        Ok(Locked::Loaded(self.fits(model, batch)?))
+        let (batch, empty) = self.fits(model, batch)?;
+        Ok(Locked::Loaded { batch, empty })
     }
 
     /// The batch of `tree` for rows not inserted yet: own columns from their values, a `ref` path
     /// through the row it names, a `ref_many` through the targets given, and `children` empty
-    /// (nothing can point at a row before it exists). No `id` column.
+    /// (nothing can point at a row before it exists). No `id` column. With the rows that read a
+    /// required field of a record they name without a value; their own fields are judged by the write
+    /// itself, which fills some of them only in its insert.
     ///
     /// # Errors
     /// As [`Loader::load`].
@@ -708,7 +742,7 @@ impl Loader<'_> {
         model: &Model,
         rows: &[NewRow],
         tree: &Tree,
-    ) -> Result<Batch, LogicFault> {
+    ) -> Result<Judged, LogicFault> {
         let mut budget = self.budget();
         let batch = self.new_batch(&mut budget, model, rows, tree).await;
         self.fits(model, batch)
@@ -720,8 +754,12 @@ impl Loader<'_> {
 
     /// `batch` when it is within the input limit exactly as the engine measures it; a budget
     /// refusal from inside the load named after `model`, the model of the call.
-    fn fits(&self, model: &Model, batch: Result<Batch, LogicFault>) -> Result<Batch, LogicFault> {
-        let batch = batch.map_err(|e| root_fault(model, e))?;
+    fn fits(
+        &self,
+        model: &Model,
+        judged: Result<Judged, LogicFault>,
+    ) -> Result<Judged, LogicFault> {
+        let (batch, empty) = judged.map_err(|e| root_fault(model, e))?;
         let size = u64::try_from(batch.byte_size()).unwrap_or(u64::MAX);
         if size > self.input_bytes {
             return Err(LogicFault::Budget {
@@ -730,7 +768,7 @@ impl Loader<'_> {
                 read: size,
             });
         }
-        Ok(batch)
+        Ok((batch, empty))
     }
 
     /// One level of a load: [`Loader::load`] under the load's `budget`, its own columns from `read`
@@ -774,8 +812,9 @@ impl Loader<'_> {
         model: &Model,
         rows: &[NewRow],
         tree: &Tree,
-    ) -> Result<Batch, LogicFault> {
+    ) -> Result<Judged, LogicFault> {
         let mut batch = Batch::new(rows.len());
+        let mut empty = Vec::new();
         let push = |batch: &mut Batch, name: &str, column: Column| {
             batch
                 .push(name, column)
@@ -825,14 +864,15 @@ impl Loader<'_> {
             }
             count(model, budget, bytes_of(offsets.len(), OFFSET_BYTES))?;
             count(model, budget, bytes_of(child_ids.len(), ID_BYTES))?;
-            let child = self
+            let (child, below) = self
                 .level(budget, target, &child_ids, sub, true, None)
                 .await?;
+            lift(&mut empty, below, &offsets);
             let children =
                 Children::new(offsets, child).map_err(|e| shape(model, name, e.message))?;
             push(&mut batch, name, Column::new(Values::Children(children)))?;
         }
-        Ok(batch)
+        Ok((batch, one_each(empty)))
     }
 }
 
@@ -1063,4 +1103,70 @@ impl Loader<'_> {
         .await
         .map(Some)
     }
+}
+
+// ── Required fields without a value (docs/decisions.md 5 "A held bridge") | #1083 ──
+
+/// A batch and its rows that read a required field without a value, in order, each once.
+pub type Judged = (Batch, Vec<Empty>);
+
+/// A row of a batch that reads a required field without a value: one of its own, or one of a record
+/// it reads through a relation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Empty {
+    /// The row of the batch.
+    pub row: usize,
+    /// The record without the value, the first one met when there are several.
+    pub model: String,
+    pub id: i64,
+    /// The field.
+    pub field: String,
+}
+
+/// Adds the rows of `ids` whose `field` of `model` is not `held`. A record that was not read (gone,
+/// or taken by a hiding delete job) is none of them.
+fn unfilled(
+    empty: &mut Vec<Empty>,
+    (model, field): (&Model, &str),
+    (ids, rows): (&[i64], &HashMap<i64, Vec<Option<Value>>>),
+    held: impl Iterator<Item = bool>,
+) {
+    for (row, (&id, held)) in ids.iter().zip(held).enumerate() {
+        if !held && rows.contains_key(&id) {
+            empty.push(Empty {
+                row,
+                model: model.id.clone(),
+                id,
+                field: field.to_owned(),
+            });
+        }
+    }
+}
+
+/// Adds `below`, the findings of a nested batch, to the rows its `offsets` give its rows to.
+fn lift(empty: &mut Vec<Empty>, below: Vec<Empty>, offsets: &[u32]) {
+    empty.extend(below.into_iter().map(|found| {
+        let upto = offsets.partition_point(|&o| usize::try_from(o).is_ok_and(|o| o <= found.row));
+        Empty {
+            row: upto.saturating_sub(1),
+            ..found
+        }
+    }));
+}
+
+/// The first finding of each row, in row order.
+fn one_each(mut empty: Vec<Empty>) -> Vec<Empty> {
+    empty.sort_by_key(|e| e.row);
+    empty.dedup_by_key(|e| e.row);
+    empty
+}
+
+/// `items` without the ones at the rows of `empty`, which are in order.
+pub(crate) fn others<'a, T>(items: &'a [T], empty: &'a [Empty]) -> impl Iterator<Item = &'a T> {
+    let mut left = empty.iter().map(|e| e.row).peekable();
+    items
+        .iter()
+        .enumerate()
+        .filter(move |(row, _)| left.next_if_eq(row).is_none())
+        .map(|(_, item)| item)
 }

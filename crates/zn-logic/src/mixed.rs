@@ -221,6 +221,24 @@ impl Kept {
         }
     }
 
+    /// Adds the records `ids` of `model` under `name`, which is no field: a constraint.
+    pub fn named(&mut self, model: &Model, name: &str, ids: BTreeSet<i64>) {
+        let at = (model.id.clone(), name.to_owned());
+        self.0.entry(at).or_default().extend(ids);
+    }
+
+    /// Takes in every record of `later`.
+    pub fn extend(&mut self, later: Self) {
+        for (at, ids) in later.0 {
+            self.0.entry(at).or_default().extend(ids);
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Takes out the records `ids`, whose totals were computed after all: a later write of the data
     /// step put their rows in one currency.
     pub fn computed(&mut self, model: &Model, group: &Group, ids: &[i64]) {

@@ -98,6 +98,8 @@ pub struct Plan {
     ranks: Vec<usize>,
     /// Where the ranks of a model's groups start in `ranks`; no entry without groups.
     rank_starts: HashMap<ModelRef, usize, FixedSeed>,
+    /// The models with a required stored compute ([`Plan::required`]).
+    required: HashSet<ModelRef, FixedSeed>,
 }
 
 /// The hasher of the plan's maps: std's `SipHash` with its fixed keys (`DefaultHasher::new`), so
@@ -199,6 +201,13 @@ impl Plan {
                     }
                 }
             }
+            if model
+                .fields()
+                .iter()
+                .any(|f| f.required && f.compute.as_ref().is_some_and(|c| c.store))
+            {
+                plan.required.insert(model.handle());
+            }
             if !computes.is_empty() {
                 plan.computes.insert(model.handle(), computes);
             }
@@ -223,6 +232,13 @@ impl Plan {
     #[must_use]
     pub fn computes(&self, model: ModelRef) -> &[Group] {
         self.computes.get(&model).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `model` has a required stored compute: a write may not leave its record without a
+    /// value there.
+    #[must_use]
+    pub fn required(&self, model: ModelRef) -> bool {
+        self.required.contains(&model)
     }
 
     /// The model's function defaults, grouped.

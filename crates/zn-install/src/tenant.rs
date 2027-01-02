@@ -43,6 +43,9 @@ pub struct TenantReport {
     pub paging: recompute::Paging,
     /// The totals left as stored because their rows mix currencies (`ZN-H871`), with their records.
     pub mixed: zn_logic::mixed::KeptTotals,
+    /// The records left as stored because a required field their computes or constraints read holds
+    /// no value (docs/decisions.md 5 "A held bridge").
+    pub empty: zn_logic::empty::Totals,
 }
 
 /// The SHA-256 of a manifest as installed: of its JSON text (struct fields in declaration order, maps
@@ -118,8 +121,10 @@ pub(crate) async fn sync(
     })
     .await?;
     let had = recompute::had_before(c.target, &before);
-    let (data, mixed) = Box::pin(shipped::load::run(c, tenant, !held, &had)).await?;
+    let (data, mixed, empty) = Box::pin(shipped::load::run(c, tenant, !held, &had)).await?;
     recompute::log_kept(tenant, &mixed);
+    recompute::log_empty(tenant, "compute", &empty.computes);
+    recompute::log_empty(tenant, "constraint", &empty.constraints);
     let mut report = TenantReport {
         tenant,
         roles,
@@ -129,6 +134,7 @@ pub(crate) async fn sync(
         recomputed: 0,
         paging: recompute::Paging::default(),
         mixed,
+        empty,
     };
     let ordered = in_order(c);
     let mut changed = Vec::new();
@@ -174,7 +180,8 @@ pub(crate) async fn sync(
     };
     for (i, &call) in scheduled.iter().enumerate() {
         let later = scheduled.get(i + 1..).unwrap_or_default();
-        report.recomputed += recompute::run(&job, call, later, paging, &mut report.mixed).await?;
+        let left = (&mut report.mixed, &mut report.empty.computes);
+        report.recomputed += recompute::run(&job, call, later, paging, left).await?;
     }
     report.paging = *paging;
     // Money stored before the fit check, once the recomputes wrote theirs (7.20 part 15).

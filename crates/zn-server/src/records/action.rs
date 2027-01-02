@@ -305,7 +305,8 @@ async fn execute(
             .await
             .map_err(fault)?
         {
-            Locked::Loaded(batch) => batch,
+            // An action takes its records as they are, a required field without a value included.
+            Locked::Loaded { batch, .. } => batch,
             Locked::Left(left) => {
                 return Err(left.first().map_or_else(
                     || ApiError::internal("a locked load left out no record"),

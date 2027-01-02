@@ -61,6 +61,10 @@ pub enum LogicFault {
     /// `keep` or `undo`: a framework bug. An `undo` would take back what is due and leave the values
     /// written, so nothing was written.
     Marked,
+    /// A record the write made or changed would be left without a value in a required stored
+    /// compute, since a required field the compute reads holds none (docs/decisions.md 5 "A held
+    /// bridge"; the server answers `422 ZN-H410`). Nothing of it is written.
+    Unfilled(Box<crate::empty::Unfilled>),
 }
 
 impl LogicFault {
@@ -101,6 +105,11 @@ impl fmt::Display for LogicFault {
                 write!(f, "a delete job relies on a value of {model}")
             }
             Self::Marked => f.write_str("a settle inside a mark"),
+            Self::Unfilled(u) => write!(
+                f,
+                "{}.{} cannot be computed: {} of {} {} holds no value",
+                u.model, u.field, u.input.field, u.input.model, u.input.id
+            ),
         }
     }
 }

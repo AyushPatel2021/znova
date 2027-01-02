@@ -27,9 +27,12 @@ use zn_engine::manifest::{Constraint, FieldKind, OnDelete};
 use zn_engine::money::Write as MoneyWrite;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{DateFill, Field, Model, ModelRef, Operation, Registry, Storage};
+use zn_logic::empty::Unfilled;
+use zn_logic::mixed::KeptTotals;
 use zn_logic::plan::{FieldAt, Plan, Watch};
 use zn_logic::{
-    Broken, Change, Create, Effects, Filled, LogicFault, NewRow, Only, delete_sets_off, prepare,
+    Broken, Change, Create, Effects, EmptyStats, Filled, LogicFault, NewRow, Only, delete_sets_off,
+    prepare,
 };
 use zn_sql::query::{
     Agg, Aggregate, CmpOp, Col, Cond, Delete, DeleteLinks, Dir, Fit, Insert, InsertLinks,
@@ -128,6 +131,8 @@ pub(crate) fn fault(e: LogicFault) -> ApiError {
             field.map(|f| format!("/values/{}", super::body::escape(&f))),
         ),
         LogicFault::Relied { job, .. } => relied_answer(job),
+        // [`Writer::unfilled`] adds what the caller may read.
+        LogicFault::Unfilled(u) => uncomputed(&u.field),
         LogicFault::Logic {
             module,
             function,
@@ -317,9 +322,14 @@ impl<'a> Writer<'a> {
             params: &self.params,
             jobs: true,
         };
-        prepare(&create, model, &mut rows, &mut self.today)
-            .await
-            .map_err(fault)?;
+        let left = match prepare(&create, model, &mut rows, &mut self.today).await {
+            Ok(left) => left,
+            Err(LogicFault::Unfilled(u)) => {
+                let at = drafts.get(u.input.row).map(|d| d.at.as_str());
+                return Err(self.unfilled(&u, at).await?);
+            }
+            Err(e) => return Err(fault(e)),
+        };
         let (numbered, due, fills) = self.numbering_rows(model, &drafts, &mut rows)?;
         // Only the references the request supplied were read-checked: those are checked with the
         // scopes and may be named; the ones the create's defaults or computes set are checked inside
@@ -388,6 +398,7 @@ impl<'a> Writer<'a> {
             .note(model.handle(), &ids, &Change::Created)
             .await
             .map_err(fault)?;
+        self.effects.created_without(model.handle(), left, &ids);
         Ok(ids)
     }
 
@@ -581,13 +592,24 @@ impl<'a> Writer<'a> {
     }
 
     /// Runs the logic the writes made due; `422 ZN-H422` with every broken logic constraint. When the
-    /// first broken row is `root` (the record the request wrote), the pointer names its field.
+    /// first broken row is `root` (the record the request wrote), the pointer names its field. The
+    /// records passed over for a required field without a value are counted and logged.
     ///
     /// # Errors
-    /// `ZN-H422`, logic failures, database errors.
+    /// `ZN-H422`, `ZN-H410` a written record left without a value in a required stored compute
+    /// ([`Writer::unfilled`]), logic failures, database errors.
     pub async fn settle(&mut self, root: Option<(ModelRef, i64)>) -> Result<(), ApiError> {
-        let broken = self.effects.settle().await.map_err(fault)?;
+        let broken = match self.effects.settle().await {
+            Ok(broken) => broken,
+            Err(LogicFault::Unfilled(u)) => {
+                let written = self.state.registry().model(&u.model).map(Model::handle);
+                let own = root.is_some_and(|(m, id)| written == Some(m) && u.id == Some(id));
+                return Err(self.unfilled(&u, own.then_some("/values")).await?);
+            }
+            Err(e) => return Err(fault(e)),
+        };
         if broken.is_empty() {
+            self.passed_over();
             return Ok(());
         }
         Err(self.violations(&broken, root).await?)
@@ -2936,12 +2958,108 @@ impl Writer<'_> {
     }
 }
 
+// ── A required field without a value | docs/decisions.md 5 "A held bridge", #1083 ──
+
+/// The answer for a required stored compute of a written record that cannot run: it names the
+/// compute's own field and nothing of the record it reads.
+fn uncomputed(field: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        code::REQUIRED,
+        format!("{field:?} is required and cannot be computed: a field it reads holds no value"),
+    )
+}
+
+impl Writer<'_> {
+    /// The answer for [`LogicFault::Unfilled`]: [`uncomputed`], and which record holds no value in
+    /// which field when the caller may read both. `at` is where the written record's values stand in
+    /// the request: the pointer names the empty field when it is that record's own, else the
+    /// compute's.
+    async fn unfilled(&self, u: &Unfilled, at: Option<&str>) -> Result<ApiError, ApiError> {
+        let mut err = uncomputed(&u.field);
+        let mut named = &u.field;
+        let input = self.state.registry().model(&u.input.model);
+        if let Some(model) = input
+            && model.field(&u.input.field).is_some_and(|f| !f.secret)
+            && !self
+                .readable(model.handle(), &[u.input.id])
+                .await?
+                .is_empty()
+        {
+            let (field, id) = (&u.input.field, u.input.id);
+            err = err.fix(format!(
+                "fill {field:?} of record {id} of {}, which holds no value",
+                model.id
+            ));
+            if u.input.model == u.model && u.id == Some(id) {
+                named = field;
+            }
+        }
+        if let Some(at) = at {
+            err = err.at(format!("{at}/{}", super::body::escape(named)));
+        }
+        Ok(err)
+    }
+
+    /// Counts and logs the records the settles left as they were since a required field their logic
+    /// reads holds no value: the model and the field or constraint, never a record's value.
+    fn passed_over(&mut self) {
+        let skipped = self.effects.skipped().totals();
+        if skipped.is_empty() {
+            return;
+        }
+        let logged = |what: &'static str, left: &KeptTotals| {
+            let mut all = 0;
+            for (model, name, records) in left.iter() {
+                all += records.count;
+                tracing::warn!(
+                    tenant = self.caller.tenant().0,
+                    model,
+                    what,
+                    name,
+                    count = records.count,
+                    "records passed over: a required field their logic reads holds no value"
+                );
+            }
+            all
+        };
+        let stats = EmptyStats {
+            computes: logged("compute", &skipped.computes),
+            constraints: logged("constraint", &skipped.constraints),
+        };
+        self.state.runtime().passed_over(stats);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::grouped;
     use super::{now_failed, now_items};
+
+    #[test]
+    fn a_compute_without_its_input_answers_as_a_required_field_and_names_no_record() {
+        let e = super::fault(zn_logic::LogicFault::Unfilled(Box::new(
+            zn_logic::empty::Unfilled {
+                model: "shop:item".into(),
+                field: "label".into(),
+                id: Some(7),
+                input: zn_logic::load::Empty {
+                    row: 0,
+                    model: "shop:secret_note".into(),
+                    id: 4711,
+                    field: "hidden".into(),
+                },
+            },
+        )));
+        assert_eq!((e.status.as_u16(), e.code), (422, "ZN-H410"));
+        assert!(e.message.contains("\"label\""), "{}", e.message);
+        let all = format!("{e:?}");
+        for told in ["4711", "secret_note", "hidden"] {
+            assert!(!all.contains(told), "{all}");
+        }
+    }
 
     #[test]
     fn checks_group_by_key_in_first_order_with_each_id_once() {
