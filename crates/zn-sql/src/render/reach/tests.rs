@@ -490,18 +490,18 @@ fn the_lock_answers_one_row_of_three_numbers() {
     };
     assert_eq!(
         reached(&three(6), 10),
-        Ok(Some(Tally { rows: 6, mark: -9 }))
+        Ok((Some(Tally { rows: 6, mark: -9 }), false))
     );
     // At the cap the walk is locked and checked; one row past it (the lock counts at most cap + 1),
     // nothing was locked.
     assert_eq!(
         reached(&three(10), 10),
-        Ok(Some(Tally { rows: 10, mark: -9 }))
+        Ok((Some(Tally { rows: 10, mark: -9 }), false))
     );
-    assert_eq!(reached(&three(11), 10), Ok(None));
+    assert_eq!(reached(&three(11), 10), Ok((None, false)));
     assert_eq!(
         reached(&three(0), 10),
-        Ok(Some(Tally { rows: 0, mark: -9 }))
+        Ok((Some(Tally { rows: 0, mark: -9 }), false))
     );
     for (rows, why) in [
         (vec![], "a walk's lock that is not one row"),
