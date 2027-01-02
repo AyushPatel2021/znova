@@ -4828,9 +4828,26 @@ only wake a worker sooner.
   DISTINCT`); arrays are cast to the values' type, so `1.0` = `1.00`. `409 ZN-H416` gains `conflicts`:
   `{pointer, rule, fields, with}` per row, `with` `"existing"` or the pointer of the first earlier row
   holding the values; the pointer names the row's first rule field the request gave (not a child's
-  inverse the server fills). Never the other record's id or any value (rule 9). No row to blame (it went
+  inverse the server fills; "A rule the settle breaks" below). Never the other record's id or any value (rule 9). No row to blame (it went
   away meanwhile): an empty list and the fix "try again". The happy path sends nothing more; the failure
   path one statement.
+- **A rule the settle breaks** (#1089; lead, 2027-01-02). A unique rule may hold a stored compute, and a later
+  statement of the write sets that: on an update, for the record's own compute; on any write, for one of another
+  model (an order's total over its lines). That error had no rule looked up and answered `500`.
+  - *One lookup.* `changes::broken_rule` finds the rule by its index among every installed model, for the write's own
+    statement (`Writer::write_error`) and for the settle (`Writer::settle_error`), so the answer is the same: `409
+    ZN-H416` with the rule's message. The model is the index's, which is often not the written one. The lookup runs
+    only on the failure and is linear in the unique rules.
+  - *What the answer names* (`changes::Given`). `pointer` and the `fields` of `conflicts` name only fields the request
+    gave: a create's or an update's own values, at `/values`, and for an action its own parameter, at `/args`, when
+    one has the name, the kind and the target of the rule's field. What an action's logic wrote is not the
+    request's, so a write set that no parameter matches answers without a pointer (before: a field of the record, as
+    if the request had sent it). A row of the request that gave none of the rule's fields is pointed at itself
+    (`/values/lines/1`). A delete names nothing.
+  - *No probe.* A clash of the settle does not start the conflict probe: the created rows do not hold the settled
+    values, so it would find nothing and say "try again". It answers without `conflicts`.
+  - A schedule's page keeps the database's answer for such a clash, which its job tries again, as before; an install's
+    recompute holds the tenant (`ZN-M160`), as before.
 - **The page first** (2026-12-17, P1 of the measured review of 2026-12-16). A screen's read cuts its page of
   root rows before it joins anything: `FROM (SELECT "t0".* FROM <root> AS "t0" WHERE <tenant, filter> ORDER BY
   ... LIMIT ... OFFSET ...) AS "t0"`, then the `ref` joins, the nested arrays and the select list over that
@@ -16223,8 +16240,8 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
      writable, not computed or secret), all from caches: no statement. An upload to an unknown model or field, to one the caller cannot read, or to one
      they cannot write answers one way: `404 ZN-F246` with one text naming nothing (rule 9), the same code and
      timing as an unknown one, checked before the body is read. An upload slot (`ZN_FILES_UPLOADS`, a
-     share per tenant `ZN_FILES_UPLOADS_PER_TENANT`, through `zn-fair`) or `503 ZN-F236` with `Retry-After` at
-     once, never queued. A `Content-Encoding` on the body is refused (`415 ZN-F239`): nothing decompresses a
+     share per tenant `ZN_FILES_UPLOADS_PER_TENANT` and, inside it, one per user `ZN_FILES_UPLOADS_PER_USER`,
+     through `zn-fair`) or `503 ZN-F236` with `Retry-After` at once, never queued. A `Content-Encoding` on the body is refused (`415 ZN-F239`): nothing decompresses a
      request. The name is checked (below). A declared `Content-Length` above the limit is refused before a
      byte is read (`413 ZN-F231`).
   2. The body streams into a spool file (a directory of its own per instance under `ZN_FILES_SPOOL_DIR`, named by a random instance id made at start, `0600` files with random names) through a 64 KiB buffer,
@@ -16236,7 +16253,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
      `application/octet-stream` and the check worker decides, rejecting it (`type`) when the field's `mime`
      list does not hold what it finds. Spool bytes are reserved in 1 MiB steps against `ZN_FILES_SPOOL_BYTES`
      and its tenant share (`503 ZN-F237` when full). The spool file is removed on every exit path (a drop
-     guard) and the instance's own directory emptied at start and removed at stop; the sweep never reads another instance's
+     guard; on the blocking pool, "As built, step 3" *File steps hold a permit to the end*) and the instance's own directory emptied at start and removed at stop; the sweep never reads another instance's
      directory, so a spool dir on a shared mount is safe. The instance id is random at each start, so a restart
      leaves its old directory behind: only `zn maintain` clears the directories of dead instances (untouched for
      the upload timeout plus an hour).
@@ -16313,15 +16330,22 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   is never limited, only one request's size and the resources in flight):
   - `ZN_FILES_MAX_BYTES` 268435456 (256 MiB; 1024 to 5 TiB): one file, and a field's `max_bytes` lowers it.
   - `ZN_FILES_UPLOAD_TIMEOUT_MS` 5400000 (90 minutes; 10000 to 86400000) for the whole upload request, and
-    `ZN_FILES_UPLOAD_MIN_RATE` 65536 bytes a second over each 30 s window (1024 to 1073741824): slower is
-    `408 ZN-F235`. The files route is exempt from `ZN_BODY_LIMIT_BYTES` and `ZN_REQUEST_TIMEOUT_MS` and
+    `ZN_FILES_UPLOAD_MIN_RATE` 65536 bytes a second over each 30 s window (1024 to 1073741824), counting only the
+    time the server waits for the client's bytes: slower is `408 ZN-F235`. The files route is exempt from `ZN_BODY_LIMIT_BYTES` and `ZN_REQUEST_TIMEOUT_MS` and
     bounded by these instead. Why 64 KiB/s and 90 minutes: a weak mobile or rural uplink sits near or below 2
     Mbit/s (256 KiB/s), and cutting off an honest user for a slow link is a data cap in effect (rule 18), so the
     rate stays low and the total timeout admits the largest default upload at that rate (256 MiB at 64 KiB/s is
     68 minutes, inside 90). Abuse stays bounded by the minimum rate, the tenant's upload rate and the
     concurrency limits.
-  - `ZN_FILES_UPLOADS` 32 (1 to 4096) and `ZN_FILES_UPLOADS_PER_TENANT` 8 (1 to 4096, at most
-    `ZN_FILES_UPLOADS`); `ZN_FILES_DOWNLOADS` 256 (1 to 65536) and `ZN_FILES_DOWNLOADS_PER_TENANT` 64 (1 to 65536,
+  - `ZN_FILES_UPLOADS` 32 (1 to 4096), `ZN_FILES_UPLOADS_PER_TENANT` 8 (1 to 4096, at most
+    `ZN_FILES_UPLOADS`) and `ZN_FILES_UPLOADS_PER_USER` (1 to `ZN_FILES_UPLOADS_PER_TENANT`; unset, half of the
+    tenant's share and at least one, so 4, which follows a lowered tenant share). Why a share per user
+    (2027-01-01, #1008): an upload may take 90 minutes, so eight slow ones by one person kept every colleague at
+    `503 ZN-F236` that long. Half leaves one person several files at once and always leaves slots to the others;
+    a tenant share of one cannot be split, so there the first to come holds it. The user's share is taken first,
+    so a user at it never takes a slot of the tenant, not even for a moment. The pool by user has twice
+    `ZN_FILES_UPLOADS` permits: with the same total, a full process would be refused there first and never
+    counted for `files_uploads`, where an operator looks for it. `ZN_FILES_DOWNLOADS` 256 (1 to 65536) and `ZN_FILES_DOWNLOADS_PER_TENANT` 64 (1 to 65536,
     at most `ZN_FILES_DOWNLOADS`).
   - `ZN_FILES_SPOOL_BYTES` 4 GiB (64 MiB to 16 TiB) and `ZN_FILES_SPOOL_TENANT_BYTES` 1 GiB (64 MiB to
     `ZN_FILES_SPOOL_BYTES`), a tenant's share.
@@ -16670,12 +16694,16 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     `file` field, and a model the caller cannot read and create or update are one answer, `404 ZN-F246`, before
     the body is read (rule 9).
   - *Every step under a bound.* The body's frames wait at most to the pace's deadline; each spool write,
-    the flush and the sniff run within the request's end (`ZN_FILES_UPLOAD_TIMEOUT_MS`, then `408 ZN-F235`);
+    the file's creation and the sniff run within the request's end (`ZN_FILES_UPLOAD_TIMEOUT_MS`, then `408 ZN-F235`);
+    only the time spent waiting for the client's bytes counts in a rate window (2027-01-01; `zn_files::Pace::step`),
+    since each of these steps may wait half the store timeout for its permit, as long as a window, and a client
+    that sent at once would be told it was too slow; it all counts toward the request's end, so a stalled disk
+    holds an upload no longer than that;
     each store call within `ZN_FILES_STORE_TIMEOUT_MS` (`503 ZN-F244`). A local store call runs on the
-    blocking pool, which cannot cancel it: past its timeout the upload answers and gives back its slot while
-    the thread finishes the `fsync` or link on its own.
+    blocking pool, which cannot cancel it: past its timeout the upload answers while the thread
+    finishes the `fsync` or link on its own, and its slot comes back with its spool file's removal (next point).
   - *File steps hold a permit to the end* (2026-12-25, rule 18). Every blocking file step (each local store
-    call, each chunk read, each spool write and the sniff) first takes a permit of `ZN_FILES_STORE_STEPS` 64
+    call, each chunk read, a spool file made, written, sniffed or removed) first takes a permit of `ZN_FILES_STORE_STEPS` 64
     (1 to 4096) and of its tenant's `ZN_FILES_STORE_STEPS_PER_TENANT` 16 (1 to `ZN_FILES_STORE_STEPS`)
     (`zn_files::Steps`, on `zn-fair`), waiting at most half of `ZN_FILES_STORE_TIMEOUT_MS`, else `503 ZN-F250`
     with `Retry-After` and nothing run. The permit moves into the blocking thread and comes back only when the
@@ -16684,9 +16712,27 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     `ZN_BLOCKING_THREADS` 512 (16 to 65536, the runtime's own default; both binaries read it before they build
     their runtime), and with a filestore `ZN_FILES_STORE_STEPS` must be at most half of it (`ZN-H430` at
     start): password hashing (its own `zn-fair` share), sandbox builds and name lookups keep the other half.
-    Uploads do not count apart: an upload holds a thread only inside one of these steps. Spool writes are awaited
+    Uploads do not count apart: an upload holds a thread only inside one of these steps. *Making and removing
+    the spool file are such steps too* (2027-01-01, #1007): on an async thread, a hung spool disk stopped as many
+    threads as there were uploads, and with them every other request. The open file, its path, the spool bytes
+    and the upload slot are one value that moves into both steps, so a request cut while its file is made never
+    gives the slot back while the file exists. The steps on one spool file (each write, the sniff, the store's
+    `fsync` and link, the removal) take turns (`zn_files::steps::Turns`), and the turn goes with the blocking
+    thread as the permit does, so after a cut in the middle of a write the removal first waits for that write to
+    end: the slot and the bytes never come back while a step still has the file open. The turn is taken before
+    the permit, so nobody waits for a turn holding one. A stored upload's removal is awaited before the answer, so the
+    client's next file finds its slot free, but for one second at most (`zn_files::spool::REMOVE_WAIT`, a constant
+    and no setting: it only decides when a stored file's answer stops waiting), and it never changes the answer;
+    past that, and after a refusal or a cut, the removal is a task of its own that asks for its permit until it
+    has one. Each such task holds an upload slot, so they are never more than `ZN_FILES_UPLOADS`; each try that
+    gets none (one per half store timeout) is one more refusal of the pool `files_steps`, so on a stalled disk that
+    count grows with no request refused. What a stop leaves goes with the instance's directory, which
+    `Files::close` removes on the thread that stops the server, outside the steps: serving has ended by then, so
+    it holds up no request. The cost: on a stalled disk a refused upload's slot comes back
+    when the disk does, which is the bound we want. Spool writes are awaited
     one at a time, and every spool write runs as one of these steps, so every write is inside the bound. Metrics:
-    the pool `files_steps`. Design toolkit (section 12): bulkhead (the file work's half of the pool and a share
+    the pool `files_steps`, and `files_uploads` and `files_uploads_user` for the upload slots by tenant and by user
+    (no user id is a label). Design toolkit (section 12): bulkhead (the file work's half of the pool and a share
     per tenant), timeouts (the permit wait under the store timeout), fair share; no cache, queue or retry added.
   - *Not yet.* `ZN_FILES_ORIGIN`, link keys and downloads (step 4); `ZN_FILES_STORE=s3` is refused at start until
     its driver (step 5). A breaker for the store (open after repeated `ZN-F244`, so uploads fail fast while the

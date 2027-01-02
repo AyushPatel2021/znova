@@ -5,15 +5,20 @@
 //!    with no statement: read and create or update on the model, the field a stored, writable,
 //!    non-secret `file` field. Anything else, an unknown model or field included, is one `404
 //!    ZN-F246` naming nothing (rule 9), before the body is read.
-//! 2. An upload slot (`503 ZN-F236`, never queued), no `Content-Encoding` (`415 ZN-F239`), the name
-//!    (`400 ZN-F233`), a declared `Content-Length` within the limit (`413 ZN-F231`), the tenant's
-//!    uploads per minute (`429 ZN-F249`).
+//! 2. An upload slot within the user's and the tenant's share (`503 ZN-F236`, never queued), no
+//!    `Content-Encoding` (`415 ZN-F239`), the name (`400 ZN-F233`), a declared `Content-Length` within
+//!    the limit (`413 ZN-F231`), the tenant's uploads per minute (`429 ZN-F249`).
 //! 3. The body into the spool under the pace (`408 ZN-F235`): counted (`413 ZN-F231`), the tenant's
 //!    bytes per minute (`429 ZN-F249`), the spool's shares (`503 ZN-F237`).
 //! 4. The type from the content: the extension's family (`415 ZN-F234`), the field's `mime`
 //!    (`415 ZN-F232`), an image's sides and pixels (`422 ZN-F238`).
 //! 5. The commit: 1 round trip for bytes the tenant holds already, 2 for new ones (rule 17;
 //!    `tests/roundtrips.rs`), a rejected blob `409 ZN-F241`, a store failure `503 ZN-F244`.
+//! 6. The spool file goes and the slot comes back before the answer, so a client's next file finds it
+//!    free; an upload that ends anywhere else gives both back on its own.
+//!
+//! Every touch of the spool file runs on the blocking pool under a file step's permit
+//! (`503 ZN-F250` when none comes free), so a stalled disk never holds up another request.
 //!
 //! The answer is `201` with the file as a record read shows it: `{"id", "name", "previews", "size",
 //! "state", "type"}`. The route takes no request slot (`inflight.rs`): an upload holds its own slot of
@@ -66,7 +71,7 @@ fn no_target() -> ApiError {
 fn api(e: &FilesError) -> ApiError {
     let status = match e {
         FilesError::NotConfigured
-        | FilesError::Busy { .. }
+        | FilesError::Busy(_)
         | FilesError::SpoolFull
         | FilesError::Steps { .. }
         | FilesError::Store(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -255,7 +260,7 @@ async fn upload(
     };
     let user = caller.user.ok_or_else(no_target)?;
     let settings = files.settings();
-    let slot = files.admit(caller.tenant())?;
+    let slot = files.admit(caller.tenant(), user)?;
     if headers.contains_key(CONTENT_ENCODING) {
         return Err(api(&FilesError::Encoded));
     }
@@ -269,8 +274,11 @@ async fn upload(
         return Err(api(&FilesError::TooLarge { limit }));
     }
     let started = Instant::now();
-    let mut upload = files.begin(slot, limit, started)?;
     let mut pace = Pace::new(started, settings);
+    // Making, writing and sniffing the spool file are steps of the pace: bounded by the upload's time
+    // (`408 ZN-F235` past it) and never counted in the client's rate. The store's own calls are bounded
+    // by `ZN_FILES_STORE_TIMEOUT_MS` inside the commit.
+    let mut upload = pace.step(files.begin(slot, limit, started)).await?;
     let mut body = body;
     loop {
         let deadline = tokio::time::Instant::from_std(pace.deadline());
@@ -293,12 +301,12 @@ async fn upload(
                 if let Ok(data) = frame.into_data() {
                     let now = Instant::now();
                     pace.arrived(now, data.len() as u64)?;
-                    by(pace.ends(), upload.push(&data, now)).await?;
+                    pace.step(upload.push(&data, now)).await?;
                 }
             }
         }
     }
-    let spooled = by(pace.ends(), upload.finish()).await?;
+    let spooled = pace.step(upload.finish()).await?;
     let served = types::served(&spooled.sniffed, name::extension(&name).as_deref())?;
     types::allowed(&spooled.sniffed, served, mime)?;
     types::image_fits(&spooled.sniffed, settings.image_side, settings.image_pixels)?;
@@ -311,30 +319,17 @@ async fn upload(
         created_by: user,
     };
     let stored = files.commit(state.db(), &spooled, &meta).await?;
+    let size = spooled.len;
+    spooled.remove().await;
     let answer = json!({
         "id": stored.file,
         "name": name,
         "previews": [],
-        "size": spooled.len,
+        "size": size,
         "state": stored.state,
         "type": served,
     });
     Ok(crate::error::json(StatusCode::CREATED, &answer))
-}
-
-/// `step` (a spool write, its flush and sniffing) within the request's time: past `ends` it is
-/// `408 ZN-F235` like a slow body, so a stalled spool disk never holds an upload slot for longer
-/// than `ZN_FILES_UPLOAD_TIMEOUT_MS`. The store's own calls are bounded by
-/// `ZN_FILES_STORE_TIMEOUT_MS` inside the commit.
-async fn by<T>(
-    ends: Instant,
-    step: impl Future<Output = Result<T, FilesError>>,
-) -> Result<T, FilesError> {
-    tokio::time::timeout_at(tokio::time::Instant::from_std(ends), step)
-        .await
-        .map_err(|_| FilesError::TooSlow {
-            setting: "ZN_FILES_UPLOAD_TIMEOUT_MS",
-        })?
 }
 
 impl From<FilesError> for ApiError {
