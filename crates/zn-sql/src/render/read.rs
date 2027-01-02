@@ -66,7 +66,7 @@ fn read_in(q: &Read, scoped: bool, guard: Option<&str>) -> Result<Statement, Ren
     if q.root.columns.is_empty() {
         return Err(RenderError::Empty("read columns"));
     }
-    let mut w = Writer::new(q.root.tenant.0);
+    let mut w = Writer::for_read(q.root.tenant.0);
     w.push("SELECT ");
     if q.count.is_some() {
         w.push("\"zn$c\".\"n\", ");

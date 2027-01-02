@@ -118,7 +118,7 @@ the hour.
   "Routines": dependency and advisory scan daily (CI schedule) and an action and crate update pass weekly inside
   the 7-day cooldown; the upgrade test (previous release to current, with data, a second run changes nothing) on
   every PR that touches manifests, migrations or install; a security review by the strongest model monthly and
-  before the first real customer; VM housekeeping weekly (disk, scratch databases, worktrees, stale branches);
+  before the first real customer; VM housekeeping weekly (disk, scratch databases, worktrees, stale branches, every `try/` branch);
   the autopilot usage report weekly (it also flags a last scheduled scan older than 36 h); a repeated mistake becomes a gate (`tools/guard.sh`,
   `tools/check_repo.py` or the pre_bash hook) only when it did real damage (a broken or red main, a leaked secret,
   lost data or lost work, a wrong merge), otherwise the lesson goes in the notes and memory, and the pre_bash hook's

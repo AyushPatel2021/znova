@@ -69,7 +69,7 @@ impl<'k> Class<'k> {
         match self {
             Class::Text | Class::Enum(_) => "a string",
             Class::Bool => "true or false",
-            Class::Int | Class::Id => "a whole number (or $ctx)",
+            Class::Int | Class::Id => "a whole number, or its decimal text (or $ctx)",
             Class::Decimal => {
                 "a decimal such as \"12.50\" (write large or precise values as strings)"
             }
@@ -179,6 +179,10 @@ impl Compiler<'_> {
             (Class::Bool, FilterValue::Bool(b)) => Value::Bool(*b),
             (Class::Int | Class::Id, FilterValue::Number(n)) if n.is_i64() => {
                 Value::Int(n.as_i64()?)
+            }
+            // What the SDK writes for a bigint past 2^53 and tells authors to write for an id.
+            (Class::Int | Class::Id, FilterValue::String(s)) if int_text(s).is_some() => {
+                Value::Int(int_text(s)?)
             }
             (Class::Int | Class::Id, FilterValue::Ctx(key)) => match key {
                 // No user: nothing to bind. `node` replaces the whole condition by its no-user
@@ -304,23 +308,13 @@ impl Compiler<'_> {
 
     /// The condition `col <op> value` for a column of `class`.
     pub(crate) fn leaf(&mut self, class: Class, col: Col, w: Walk<'_>) -> Cond {
-        let (c, at) = (w.c, w.at);
-        if !class.ops().contains(&c.op) {
-            let valid = list(class.ops().iter().map(|o| o.as_str()));
-            let message = format!(
-                "\"{}\" does not apply to a {} field",
-                c.op.as_str(),
-                class.name()
-            );
-            self.error(
-                code::OPERATOR,
-                format!("{at}/1"),
-                message,
-                Some(format!("use one of: {valid}")),
-            );
+        // The operator as written is the one checked and named, before any flip ([`Walk::compiled`]).
+        if !self.takes(class, w.c.op, w.at) {
             return Cond::False;
         }
-        let vat = format!("{at}/2");
+        let compiled = w.compiled();
+        let c = &*compiled;
+        let vat = format!("{}/2", w.at);
         // Before any arm, the enum's among them, that would echo the value (#844).
         if let Some(pointer) = nul_at(&c.value, &vat) {
             self.error(
@@ -536,6 +530,26 @@ impl Compiler<'_> {
             Cond::True,
         ))
     }
+
+    /// Whether a column of `class` takes the operator `op`, the one written at `at`; reported when not.
+    fn takes(&mut self, class: Class, op: Op, at: &str) -> bool {
+        if class.ops().contains(&op) {
+            return true;
+        }
+        let valid = list(class.ops().iter().map(|o| o.as_str()));
+        let message = format!(
+            "\"{}\" does not apply to a {} field",
+            op.as_str(),
+            class.name()
+        );
+        self.error(
+            code::OPERATOR,
+            format!("{at}/1"),
+            message,
+            Some(format!("use one of: {valid}")),
+        );
+        false
+    }
 }
 
 // ── values Postgres would refuse | #844 ──
@@ -594,9 +608,54 @@ fn rounds_up(rest: &str) -> bool {
     digits > 6 && frac.starts_with("999999")
 }
 
+/// The whole number `s` is the canonical decimal text of: `0`, or an optional `-` and digits that
+/// do not start with a zero, within an int8. Anything else (`+1`, `01`, `-0`, a space, a fraction,
+/// an exponent) is `None`, so a number has one text.
+pub(crate) fn int_text(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    let canonical = s == "0"
+        || (!digits.starts_with('0')
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit()));
+    if canonical { s.parse().ok() } else { None }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_canonical_text_of_an_int8_is_a_whole_number() {
+        for (text, want) in [
+            ("0", 0),
+            ("-1", -1),
+            ("10", 10),
+            ("9007199254740993", 9_007_199_254_740_993),
+            ("9223372036854775807", i64::MAX),
+            ("-9223372036854775808", i64::MIN),
+        ] {
+            assert_eq!(int_text(text), Some(want), "{text}");
+        }
+        for bad in [
+            "9223372036854775808",
+            "-9223372036854775809",
+            "+1",
+            "01",
+            "-01",
+            "00",
+            "-0",
+            " 1",
+            "1 ",
+            "1.0",
+            "1e3",
+            "-",
+            "--1",
+            "",
+            "\u{661}",
+        ] {
+            assert_eq!(int_text(bad), None, "{bad:?}");
+        }
+    }
 
     #[test]
     fn escapes_like_wildcards() {
