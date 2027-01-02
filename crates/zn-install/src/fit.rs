@@ -459,33 +459,25 @@ mod tests {
             "target": [newer], "installed": [newer], "retired_models": [], "retired_fields": [],
             "tables": [], "columns": []
         });
-        let recorded = Release {
-            id: 2,
-            phase: ReleasePhase::Expanded,
-            plan_sha256: String::new(),
-            state: state.clone(),
-            numbered_indexes: true,
-            ids_always: true,
-            steps: None,
+        let v1 = [manifest("shop", "1.0.0")];
+        // The release before, then the newer one that recorded `state`.
+        let upgraded = |state| {
+            vec![
+                Release {
+                    state,
+                    ..release(2, ReleasePhase::Expanded, &[])
+                },
+                release(1, ReleasePhase::Contracted, &v1),
+            ]
         };
-        let (found, read) = fit(vec![recorded], &[manifest("shop", "1.0.0")], &[])
-            .unwrap_or_else(|e| panic!("{e}"));
+        let (found, read) =
+            fit(upgraded(state.clone()), &v1, &[]).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(found, Fit::Older);
         assert_eq!(read.to_json().unwrap_or_else(|e| panic!("{e}")), state);
 
         let mut unknown = state;
         unknown["target"][0]["models"][0]["pionts"] = json!([]);
-        let recorded = Release {
-            id: 2,
-            phase: ReleasePhase::Expanded,
-            plan_sha256: String::new(),
-            state: unknown,
-            numbered_indexes: true,
-            ids_always: true,
-            steps: None,
-        };
-        let refused =
-            fit(vec![recorded], &[manifest("shop", "1.0.0")], &[]).map_err(|e| e.to_string());
+        let refused = fit(upgraded(unknown), &v1, &[]).map_err(|e| e.to_string());
         assert!(
             refused.is_err_and(|e| e.contains("pionts")),
             "a key nobody declared"

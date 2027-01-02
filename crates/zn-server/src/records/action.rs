@@ -46,7 +46,7 @@ use zn_sql::request_key::Stored;
 use super::apply::{Refused, Writer, fault, int};
 use super::args::args;
 use super::callers::{Judged, Written};
-use super::changes;
+use super::changes::{self, Given};
 use super::key::{self, Keyed, Opened, Route};
 use super::open::Screen;
 use super::ops::{self, Origin};
@@ -138,6 +138,7 @@ struct Acting<'a> {
     action: &'a Action,
     ids: Vec<i64>,
     args: Json,
+    given: Given,
     when: Option<Cond>,
 }
 
@@ -156,6 +157,7 @@ async fn acting<'a>(
     let b = body::object(&json, &["ids", "args"])?;
     let ids = record_ids(action.records, b.get("ids"))?;
     let args = args(state, caller, action, b.get("args")).await?;
+    let given = Given::args(&action.params, b.get("args"));
     let when = if ids.is_empty() {
         None
     } else {
@@ -183,6 +185,7 @@ async fn acting<'a>(
         action,
         ids,
         args,
+        given,
         when,
     })
 }
@@ -220,6 +223,7 @@ pub async fn run(
     };
     let (model, action) = (a.model, a.action);
     let mut w = Writer::new(&state, &tx, &caller, &meter);
+    w.given = a.given;
     if let Some(when) = &a.when {
         // Carried by the first write of each record too, inside this transaction.
         let name = action.name.clone();
@@ -228,6 +232,7 @@ pub async fn run(
     }
     let done = execute(&mut w, model, action, &a.ids, a.args, a.when.as_ref()).await;
     let created = w.collided();
+    let given = std::mem::take(&mut w.given);
     let numbering = w.numbering();
     let audits = w.audits("action");
     let touched = w.touched();
@@ -256,7 +261,7 @@ pub async fn run(
         }
         Err(e) => {
             let e = rollback(tx, e).await;
-            Err(changes::conflicts(&state, caller.tenant(), created, e).await)
+            Err(changes::conflicts(&state, caller.tenant(), created, &given, e).await)
         }
     }
 }
