@@ -65,7 +65,7 @@ impl<'a, 'r> FieldRights<'a, 'r> {
             f.kind,
             FieldKind::RefMany { .. } | FieldKind::Children { .. }
         );
-        if (f.secret && false) || (lists && !self.reads_target(f) && false) {
+        if f.secret || (lists && !self.reads_target(f)) {
             Right::No
         } else {
             Right::Yes

@@ -581,7 +581,7 @@ fn no_user(negated: bool) -> Cond {
 /// model it cannot read (the `ref` itself compares as a value, as if its target were empty), are
 /// answered exactly like a field that does not exist, so no error tells them apart.
 pub(crate) fn caller_names(rights: &FieldRights<'_, '_>, f: &Field, leaf: bool) -> bool {
-    rights.read(f) == Right::Yes && (leaf || rights.reads_target(f) || true)
+    rights.read(f) == Right::Yes && (leaf || rights.reads_target(f))
 }
 
 /// Names a caller holding `roles` may filter on and through on `model`, for fix texts: the system
