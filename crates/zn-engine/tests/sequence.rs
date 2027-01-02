@@ -983,11 +983,17 @@ mod mutants {
         "not-a-reference",
     ];
 
+    /// The newest `<dir>/<hash>/out/<name>-<hash>`.
     fn newest(dir: &Path, name: &str) -> PathBuf {
-        std::fs::read_dir(dir)
-            .unwrap_or_else(|e| panic!("{e}"))
-            .filter_map(Result::ok)
-            .map(|f| f.path())
+        let list = |d: &Path| -> Vec<PathBuf> {
+            std::fs::read_dir(d).map_or_else(
+                |_| Vec::new(),
+                |r| r.filter_map(Result::ok).map(|f| f.path()).collect(),
+            )
+        };
+        list(dir)
+            .iter()
+            .flat_map(|unit| list(&unit.join("out")))
             .filter(|p| {
                 let file = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
                 p.extension().is_none()
@@ -1000,7 +1006,10 @@ mod mutants {
     #[test]
     fn every_mutant_is_killed() {
         let exe = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
-        let dir = exe.parent().unwrap_or_else(|| panic!("no folder"));
+        let dir = exe
+            .ancestors()
+            .nth(3)
+            .unwrap_or_else(|| panic!("no folder"));
         let bins: Vec<PathBuf> = ["zn_engine", "views", "targets", "view_tree", "view_patches"]
             .iter()
             .map(|name| newest(dir, name))
