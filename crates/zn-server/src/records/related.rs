@@ -61,12 +61,16 @@ pub async fn page(
     let b = body::object(&json, &["fields", "limit", "after"])?;
     let reg = state.registry();
     let rights = reg.rights(model, &caller.roles);
-    let listed = rights.field(&field).filter(|f| {
-        matches!(
-            f.kind,
-            FieldKind::RefMany { .. } | FieldKind::Children { .. }
-        )
-    });
+    let listed = rights
+        .model()
+        .field(&field)
+        .filter(|f| rights.read(f) == zn_engine::rights::Right::Yes || f.target.is_some())
+        .filter(|f| {
+            matches!(
+                f.kind,
+                FieldKind::RefMany { .. } | FieldKind::Children { .. }
+            )
+        });
     if listed.is_none() {
         return Err(not_a_list(&model.id, &field));
     }

@@ -648,7 +648,9 @@ fn deleted_again(
 /// caller reads it now.
 fn replay_fields<'m>(rights: &FieldRights<'m, '_>, made: &[&str]) -> Vec<&'m str> {
     rights
+        .model()
         .fields()
+        .iter()
         .filter(|f| {
             matches!(f.storage, Storage::Column(_) | Storage::Link(_))
                 || made.contains(&f.name.as_str())
