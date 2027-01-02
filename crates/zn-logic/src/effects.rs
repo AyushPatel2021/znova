@@ -60,6 +60,10 @@ pub enum Change {
     Fields(BTreeSet<String>),
 }
 
+/// The series dates an update fills with the tenant's today, each with the rows whose date was null
+/// before (docs/decisions.md 7.17 part 2): fields it writes on those rows only.
+pub type Filled<'m> = BTreeMap<&'m str, BTreeSet<i64>>;
+
 /// A logic constraint a row breaks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Broken {
@@ -237,6 +241,23 @@ impl<'a> Effects<'a> {
         ids: &[i64],
         change: &Change,
     ) -> Result<(), LogicFault> {
+        self.note_filling(model, ids, change, &Filled::new()).await
+    }
+
+    /// [`Effects::note`] for a change that also fills the series dates `filled`: what `change` sets
+    /// off takes every row of `ids`, what only a filled date sets off the rows it is filled on, so a
+    /// row that keeps its date is neither recomputed nor judged for it. Each watch is walked at most
+    /// once, as without them.
+    ///
+    /// # Errors
+    /// As [`Effects::note`].
+    pub async fn note_filling(
+        &mut self,
+        model: ModelRef,
+        ids: &[i64],
+        change: &Change,
+        filled: &Filled<'_>,
+    ) -> Result<(), LogicFault> {
         if ids.is_empty() {
             return Ok(());
         }
@@ -245,12 +266,19 @@ impl<'a> Effects<'a> {
         }
         let plan = self.plan;
         for watch in plan.watches(model) {
-            if !applies(watch, change) {
+            let rows: BTreeSet<i64> = if applies(watch, change) {
+                ids.iter().copied().collect()
+            } else {
+                filled
+                    .iter()
+                    .filter(|(date, _)| watch.triggers.contains(**date))
+                    .flat_map(|(_, rows)| rows.iter().copied())
+                    .collect()
+            };
+            if rows.is_empty() {
                 continue;
             }
-            let owners = self
-                .walk(&watch.hops, ids.iter().copied().collect())
-                .await?;
+            let owners = self.walk(&watch.hops, rows).await?;
             if owners.is_empty() {
                 continue;
             }

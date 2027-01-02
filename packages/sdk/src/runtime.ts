@@ -5,6 +5,7 @@
 //
 // An SDK library (`libraries.ts`): inlined in its own scope, no imports but types and the hardener.
 
+import type { ChainFields, ExtendSections, ModelSections } from "./define.ts";
 import { hardener } from "./harden.ts";
 
 /** The value bound in the bundle for each name a model file may import from `@znova/sdk`. */
@@ -15,10 +16,11 @@ export const BUNDLED = ["always", "extend", "f", "me", "model", "never", "today"
 // level runs before the next file's `model()` and before every glue call, and could replace
 // `Map.prototype.get` or `Object.freeze` by then; `model()`, `extend()` and `definition()` call only these
 // (decisions 4 "Module code cannot replace what the bundle's libraries call", as in `records.ts`).
-const { freeze, getOwnPropertyDescriptors, getPrototypeOf, hasOwn, values } = Object;
+const { freeze, getOwnPropertyDescriptors, getPrototypeOf, hasOwn, keys } = Object;
 const isArray = Array.isArray;
 const objectPrototype = Object.prototype;
 const arrayPrototype = Array.prototype;
+const functionPrototype = Function.prototype;
 const ErrorOf = Error;
 const callOf = Function.prototype.call;
 const bindOf = Function.prototype.bind;
@@ -34,6 +36,18 @@ const mapHas = uncurry(Map.prototype.has) as <K, V>(map: Map<K, V>, key: K) => b
  * every object: each graph here is made once per load (round 4 of the review of #119).
  */
 const harden = hardener(true);
+
+/** The sections of each of `S` with an entry that is itself a function, as their types have it. */
+type HoldsFunction<S> = S extends unknown ? {
+  [K in keyof S]-?: NonNullable<S[K]> extends infer V ? (V extends object ? (Extract<V[keyof V], (...args: never[]) => unknown> extends never ? never : K) : never) : never;
+}[keyof S] : never;
+
+/**
+ * The sections whose entries may be functions: the builder callbacks the build has evaluated, which nothing
+ * in the bundle calls. The types of `model()` and `extend()` say which they are, so a section that gains or
+ * loses one does not compile until this table says the same (#1060).
+ */
+const HOLDS_FUNCTION = freeze<{ [K in HoldsFunction<ModelSections<ChainFields> | ExtendSections<ChainFields, string>>]: true }>({ capabilities: true });
 
 const sections = new Map<string, unknown>();
 
@@ -51,15 +65,20 @@ function keep(id: string, def: unknown): void {
  * literal or an array (its prototype `Object.prototype`, `null` or, for an array, `Array.prototype`) whose
  * own properties are values, not getters or setters, read from their descriptors so no getter runs: an
  * inherited section or entry, a getter that answers differently later, or a function holding them would
- * each let a file change what the glue reads after the freeze.
+ * each let a file change what the glue reads after the freeze. An entry may be a function only in a section of
+ * {@link HOLDS_FUNCTION}, and then a plain one: it inherits from `Function.prototype` and has no getter or setter.
  */
 function freezeSections(def: unknown): void {
   if (typeof def !== "object" || def === null || isArray(def)) throw new ErrorOf("a definition is not an object literal");
-  for (const section of plainValues(def, "a definition")) {
+  for (const { name, value: section } of plainValues(def, "a definition")) {
     if (typeof section === "function") throw new ErrorOf("a section of a definition is a function, not plain data");
     if (typeof section !== "object" || section === null) continue;
-    for (const entry of plainValues(section, "a section of a definition")) {
-      if (typeof entry === "function") throw new ErrorOf("an entry of a section is a function, not plain data");
+    for (const { value: entry } of plainValues(section, "a section of a definition")) {
+      if (typeof entry === "function") {
+        if (!hasOwn(HOLDS_FUNCTION, name)) throw new ErrorOf("an entry of a section is a function, not plain data");
+        plainValues(entry, "a function of a section");
+        continue;
+      }
       if (typeof entry !== "object" || entry === null) continue;
       plainValues(entry, "an entry of a section");
     }
@@ -67,14 +86,24 @@ function freezeSections(def: unknown): void {
   harden(def);
 }
 
-/** The own values of `value` (`what` in an error) when it is plain data (see {@link freezeSections}); throws otherwise. */
-function plainValues(value: object, what: string): unknown[] {
+/**
+ * The own values of `value` (`what` in an error) with their names, when it is plain data (see {@link freezeSections})
+ * or, for a function, a plain function; throws otherwise.
+ */
+function plainValues(value: object, what: string): { readonly name: string; readonly value: unknown }[] {
   const prototype: unknown = getPrototypeOf(value);
-  if (prototype !== null && prototype !== objectPrototype && !(prototype === arrayPrototype && isArray(value))) throw new ErrorOf(`${what} inherits from something other than a plain object`);
-  const out: unknown[] = [];
-  for (const descriptor of values(getOwnPropertyDescriptors(value))) {
+  if (typeof value === "function") {
+    if (prototype !== functionPrototype) throw new ErrorOf(`${what} inherits from something other than a plain function`);
+  } else if (prototype !== null && prototype !== objectPrototype && !(prototype === arrayPrototype && isArray(value))) {
+    throw new ErrorOf(`${what} inherits from something other than a plain object`);
+  }
+  const out: { readonly name: string; readonly value: unknown }[] = [];
+  const descriptors: Readonly<Record<string, PropertyDescriptor>> = getOwnPropertyDescriptors(value);
+  for (const name of keys(descriptors)) {
+    const descriptor = descriptors[name];
+    if (descriptor === undefined) continue;
     if (hasOwn(descriptor, "get") || hasOwn(descriptor, "set")) throw new ErrorOf(`${what} has a getter or a setter, not plain data`);
-    out.push(descriptor.value);
+    out.push({ name, value: descriptor.value });
   }
   return out;
 }

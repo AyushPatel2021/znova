@@ -309,13 +309,13 @@ const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "
  * sales example gained its views (decisions 4.2 part 11.3) and their templates, sales_invoicing its view patch
  * (decisions 4.4 part 11), modules/base its glue (#784) and then the currency capability and the principal's
  * language (decisions 7.20 parts 2 and 8, #428), modules/base and the sales example the money evaluator in their
- * bundle's formula library (decisions 7.20 part 5, #429), then the glue resolving each entry once (#950), then the glue's `ctx.open` and the sales example's `duplicate` (#919), then the licence comment their bundles open with (decisions 9), the contacts example its caller check (decisions 2.2), and the spec
+ * bundle's formula library (decisions 7.20 part 5, #429), then the glue resolving each entry once (#950), then the glue's `ctx.open` and the sales example's `duplicate` (#919), then the licence comment their bundles open with (decisions 9), then the runtime keeping a condition in `capabilities` (#1060), the contacts example its caller check (decisions 2.2), and the spec
  * base the currency capability (decisions 7.20 part 2).
  */
 const RAISED_VERSIONS: Readonly<Record<string, readonly [string, string]>> = {
-  "examples-sales.json": ["0.2.0", "0.2.9"],
+  "examples-sales.json": ["0.2.0", "0.2.10"],
   "examples-sales_invoicing.json": ["0.1.0", "0.1.1"],
-  "modules-base.json": ["0.5.0", "0.6.7"],
+  "modules-base.json": ["0.5.0", "0.6.9"],
   "examples-contacts.json": ["0.1.0", "0.1.1"],
   "examples-base.json": ["0.2.0", "0.3.0"],
 };
