@@ -167,7 +167,7 @@ pub async fn plan(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
     let answer = Answer::of(&installed, &manifests, &unknown, diverged.as_ref());
     let catalog = installed.state.catalog()?;
     Registry::load(&manifests, &catalog).map_err(zn_install::InstallError::Manifests)?;
-    let bridges = installed.waiting(&manifests);
+    let bridges = installed.waiting(&manifests, answer.serves);
     let plan = if answer.plans() {
         // On a newer database only --downgrade plans, and it keeps the indexes it does not know.
         let retired = zn_install::source::retired(&modules);

@@ -642,6 +642,14 @@ async fn a_run_on_a_newer_zns_database_leaves_the_loose_list_alone() -> Result {
     let older =
         Executor::new(t.owner_url(), common::app_role()?, t.db().clone()).with_framework(&known);
     let served = move_to(&older, &without()).await?;
+    let (_path, modules) = path(&without())?;
+    let manifests: Vec<_> = modules.iter().map(|m| m.manifest.clone()).collect();
+    let shown = older.installed_numbered().await?;
+    assert_eq!(
+        shown.waiting(&manifests, Some(zn_install::AsIs::Settled)),
+        served.waiting,
+        "as zn plan shows them"
+    );
     assert!(served.older && served.ran == 0, "{:?}", served.plan.steps);
     let waiting: Vec<_> = served
         .waiting

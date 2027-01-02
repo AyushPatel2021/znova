@@ -469,10 +469,7 @@ pub(crate) async fn schema(
         // (asked to contract) runs it because it was asked for.
         let new_target = changed && state.target != target;
         refuse_behind(holds, release.id, new_target, listed.take()).await?;
-        let (previous, again) = pending_plan(&r, release, app_role)?;
-        if let Some(why) = again {
-            warn_again(release.id, &why);
-        }
+        let previous = to_contract(&r, release, app_role)?;
         // Under the contract lock on every path (review of #768, lead FINAL): asked for, or run
         // first by a new target, whose expand needs it (one release expanded at a time), so a
         // live job refuses the whole run there, nothing changed and the release still expanded.
@@ -1800,14 +1797,19 @@ fn resumed_plan(
     }
 }
 
-/// Says that `release` is planned again, and why.
-fn warn_again(release: i64, why: &NotRecorded) {
-    tracing::warn!(
-        release,
-        cause = %why.0,
-        "the release's own steps cannot be run as recorded; its plan is made again and must be the \
-         one it recorded"
-    );
+/// The plan of `release` a run contracts ([`pending_plan`]); said in the log when it was planned
+/// again, and why.
+fn to_contract(r: &Releases, release: &Release, app_role: &AppRole) -> Result<Plan, InstallError> {
+    let (plan, again) = pending_plan(r, release, app_role)?;
+    if let Some(why) = again {
+        tracing::warn!(
+            release = release.id,
+            cause = %why.0,
+            "the release's own steps cannot be run as recorded; its plan is made again and must \
+             be the one it recorded"
+        );
+    }
+    Ok(plan)
 }
 
 /// Whether `op` builds the unique index of a numbered field `installed` holds already: the build

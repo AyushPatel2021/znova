@@ -1274,10 +1274,17 @@ impl Installed {
     }
 
     /// The bridges of `target` that wait, each with the modules it waits for, as a run would take
-    /// them (docs/decisions.md 5 "A held bridge").
+    /// them (docs/decisions.md 5 "A held bridge"). `serves`: [`Installed::answer`]'s, since the
+    /// release before takes them from its own record.
     #[must_use]
-    pub fn waiting(&self, target: &[Manifest]) -> Vec<zn_schema::Held> {
-        self.kept().modules(&self.state, target).held().to_vec()
+    pub fn waiting(&self, target: &[Manifest], serves: Option<AsIs>) -> Vec<zn_schema::Held> {
+        match &self.releases {
+            Some(r) => r.waiting(target, serves == Some(AsIs::OneBehind)),
+            None => {
+                let none = bridges::Recorded::default();
+                none.modules(&self.state, target).held().to_vec()
+            }
+        }
     }
 
     /// What the settled release recorded of the bridges that waited, and its loose columns.

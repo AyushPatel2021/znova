@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use common::{Result, Shop, database, run};
 use zn_install::release::State;
 use zn_install::{Executor, InstallError, Module, Outcome};
-use zn_schema::{Ids, PlanInput};
+use zn_schema::PlanInput;
 use zn_sql::admin::Admin;
 use zn_sql::control::{Migrator, Release, ReleasePhase};
 use zn_testkit::TestDb;
@@ -368,7 +368,7 @@ async fn the_shown_plan_is_the_one_the_run_records() -> Result {
             None => executor.installed_numbered().await?,
         };
         let retired = zn_install::source::retired(&modules);
-        let shown = installed.plan(&manifests(&modules), &retired, &role)?;
+        let shown = installed.plan(&manifests(&modules), &retired, &role, false)?;
         assert!(!shown.steps.is_empty());
         run(&executor, &modules).await?;
         assert_eq!(
