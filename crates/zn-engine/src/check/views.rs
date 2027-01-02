@@ -148,7 +148,8 @@ impl<'a> Check<'a, '_> {
     fn keys(&mut self, kind: &ViewKind) {
         let declared = &self.view.declared;
         let takes = || {
-            let keys: Vec<&str> = kind.takes.iter().map(|k| k.written()).collect();
+            let taken = ViewKey::ALL.into_iter().filter(|&k| kind.takes(k));
+            let keys: Vec<&str> = taken.map(ViewKey::written).collect();
             if keys.is_empty() {
                 "nothing but label".to_owned()
             } else {

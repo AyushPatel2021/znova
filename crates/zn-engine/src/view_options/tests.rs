@@ -195,6 +195,9 @@ fn a_type_that_takes_nothing_or_repeats_itself_is_refused() {
     refused("min above max", "min 9 is above max 8", |v| {
         v["kinds"]["list"]["sticky_columns"]["type"]["min"] = json!(9);
     });
+    refused("a negative min", "min -1 is below 0", |v| {
+        v["kinds"]["list"]["sticky_columns"]["type"]["min"] = json!(-1);
+    });
     for values in [json!([]), json!(["month", "month"])] {
         refused("an enum", "lists each of its values once", |v| {
             v["kinds"]["calendar"]["mode"]["type"]["values"] = values;
@@ -341,4 +344,52 @@ fn each_type_takes_its_own_values_alone() {
             "a name of at most 4 characters (lowercase letters, digits and _, a letter first)"
         ]
     );
+}
+
+#[test]
+fn an_option_named_like_a_size_is_a_size() {
+    for size in ViewKey::ALL.into_iter().filter(|k| k.is_size()) {
+        for kind in [
+            json!({"kind": "int", "min": 1, "max": 100}),
+            json!({"kind": "bool"}),
+        ] {
+            refused(
+                size.name(),
+                &format!("list {:?}: the name of a size", size.name()),
+                |v| {
+                    v["kinds"]["list"][size.name()] = json!({"type": kind, "default": 20,
+                        "devices": false, "prefer": "none"});
+                },
+            );
+        }
+    }
+}
+
+/// `spec/vectors/view-options.json`, which the SDK's `accepts` runs too: both languages take the
+/// same values of every type.
+#[test]
+fn the_shared_cases_take_the_same_values_as_the_sdk() {
+    let text = include_str!("../../../../spec/vectors/view-options.json");
+    let vectors: Value = serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}"));
+    let cases = vectors["cases"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no cases"));
+    for kind in ["int", "size", "bool", "enum", "name"] {
+        for takes in [true, false] {
+            let held = |c: &Value| c["type"]["kind"] == kind && c["takes"] == takes;
+            assert!(cases.iter().any(held), "{kind}: no case for {takes}");
+        }
+    }
+    let wrong: Vec<&Value> = cases
+        .iter()
+        .filter(|case| {
+            let of: OptionType = serde_json::from_value(case["type"].clone())
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            // A value that is no scalar is one no option takes.
+            let takes = serde_json::from_value::<OptionScalar>(case["value"].clone())
+                .is_ok_and(|value| of.accepts(&value));
+            case["takes"] != takes
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

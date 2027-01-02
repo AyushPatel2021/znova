@@ -1,8 +1,9 @@
 //! The view types registry (docs/decisions.md 4.2 part 11.4): every kind of view, the framework's
 //! and, from 4.1 build step 3, the kinds modules declare. An entry says where the kind shows records
 //! (`place`), whether it is built or reserved for a later step, which kind keys it takes and needs,
-//! the sizes it uses when a view sets none, whether a group term may carry an axis, how many
-//! group terms it shows and the options it declares (part 12, [`crate::view_options`]).
+//! whether a group term may carry an axis, how many group terms it shows and the options it declares
+//! (part 12, [`crate::view_options`]). Its sizes and their defaults are options of the type `size`,
+//! so the kind takes a size exactly when it declares that option, and no list here repeats them.
 //!
 //! Names and entries are owned values, never a closed enum of kinds: a module's kind will be an entry
 //! like the framework's, so no path that accepts a view matches over a fixed list. Each entry has a
@@ -13,8 +14,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::manifest::View;
-use crate::view_options::{KindOptions, view_options};
+use crate::manifest::{ALL, OptionScalar, OptionValue, View};
+use crate::view_options::{KindOptions, OptionType, ViewOption, view_options};
 
 /// Where a kind shows its records (11.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,12 +71,10 @@ pub struct ViewKind {
     pub version: u32,
     pub place: Place,
     pub state: KindState,
-    /// The kind keys a view of it may set.
+    /// The kind keys a view of it may set, the sizes aside: those are `options`. Ask [`Self::takes`].
     pub takes: Vec<ViewKey>,
     /// The kind keys a view of it must set.
     pub needs: Vec<ViewKey>,
-    /// A size's value when the view sets none.
-    pub defaults: Vec<(ViewKey, u32)>,
     /// Whether a group term may carry an axis (a pivot's columns).
     pub axis: bool,
     pub shown: Shown,
@@ -162,9 +161,14 @@ impl ViewKey {
 }
 
 impl ViewKind {
+    /// Whether a view of the kind may set `key`: a size when the kind declares it as an option.
     #[must_use]
     pub fn takes(&self, key: ViewKey) -> bool {
-        self.takes.contains(&key)
+        if key.is_size() {
+            self.size_option(key).is_some()
+        } else {
+            self.takes.contains(&key)
+        }
     }
 
     #[must_use]
@@ -172,12 +176,10 @@ impl ViewKind {
         self.needs.contains(&key)
     }
 
-    /// The kind's size for `key` when a view sets none.
+    /// The kind's size for `key` when a view sets none: its option's general default.
     #[must_use]
     pub fn default_of(&self, key: ViewKey) -> Option<u32> {
-        self.defaults
-            .iter()
-            .find_map(|&(k, value)| (k == key).then_some(value))
+        general(&self.size_option(key)?.default)
     }
 
     #[must_use]
@@ -185,10 +187,22 @@ impl ViewKind {
         self.state == KindState::Built
     }
 
-    /// The size a view of this kind uses for `key`: its own, else the kind's default.
+    /// The size a view of this kind uses for `key` where no device is known: the one at its top level,
+    /// else the general one of its options, else the kind's default. `None` for a key that is no size
+    /// or that the kind does not take.
     #[must_use]
     pub fn size(&self, view: &View, key: ViewKey) -> Option<u32> {
-        key.size_of(view).or_else(|| self.default_of(key))
+        let option = self.size_option(key)?;
+        key.size_of(view)
+            .or_else(|| view.options.get(key.name()).and_then(general))
+            .or_else(|| general(&option.default))
+    }
+
+    /// The option that declares the size `key`, when the kind has it.
+    fn size_option(&self, key: ViewKey) -> Option<&ViewOption> {
+        self.options
+            .get(key.name())
+            .filter(|option| key.is_size() && option.value == OptionType::Size {})
     }
 }
 
@@ -215,7 +229,7 @@ impl ViewTypes {
 
     /// The framework's kinds before their options join: what the options' file is checked against.
     pub(crate) fn without_options() -> Vec<ViewKind> {
-        use ViewKey::{Columns, End, GroupBy, LanePage, Lanes, Page, Rows, Start};
+        use ViewKey::{End, GroupBy, Start};
         let built = |name: &str, place: Place, takes: &[ViewKey], shown: Shown| ViewKind {
             name: name.to_owned(),
             version: 1,
@@ -223,7 +237,6 @@ impl ViewTypes {
             state: KindState::Built,
             takes: takes.to_vec(),
             needs: Vec::new(),
-            defaults: Vec::new(),
             axis: false,
             shown,
             options: Cow::Owned(KindOptions::new()),
@@ -234,18 +247,12 @@ impl ViewTypes {
         };
         vec![
             ViewKind {
-                version: 2,
+                version: 3,
                 ..built("list", Place::Records, &[GroupBy], Shown::All)
             },
             ViewKind {
                 version: 2,
-                defaults: vec![(Page, 20), (Columns, 20), (Lanes, 10), (LanePage, 5)],
-                ..built(
-                    "board",
-                    Place::Records,
-                    &[GroupBy, Page, Columns, Lanes, LanePage],
-                    Shown::FirstTwo,
-                )
+                ..built("board", Place::Records, &[GroupBy], Shown::FirstTwo)
             },
             ViewKind {
                 version: 2,
@@ -260,11 +267,10 @@ impl ViewTypes {
             ViewKind {
                 version: 2,
                 needs: vec![Start],
-                defaults: vec![(Page, 20), (Rows, 20)],
                 ..built(
                     "timeline",
                     Place::Records,
-                    &[GroupBy, Start, End, Page, Rows],
+                    &[GroupBy, Start, End],
                     Shown::First,
                 )
             },
@@ -310,5 +316,18 @@ impl ViewTypes {
             .filter(|k| k.is_built())
             .map(|k| k.name.as_str())
             .collect()
+    }
+}
+
+/// The size an option's value gives where no device is known: one value for every device, or the
+/// general one beside values per device class.
+fn general(value: &OptionValue) -> Option<u32> {
+    let scalar = match value {
+        OptionValue::General(scalar) => scalar,
+        OptionValue::Devices(by_class) => by_class.get(ALL)?,
+    };
+    match scalar {
+        OptionScalar::Int(size) => u32::try_from(*size).ok(),
+        OptionScalar::Bool(_) | OptionScalar::Text(_) => None,
     }
 }

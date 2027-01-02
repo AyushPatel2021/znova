@@ -59,7 +59,7 @@ znova/
   spec/vectors/url.json                                   ● static link cases of zn_template::url's mail and app modes (decisions 4.4 part 5)
   spec/vectors/grammars.json                              ● names the view policy's grammars take and refuse, Rust + TS; patterns outside the subset (decisions 4.4 part 3)
   spec/vectors/conditions.json                            ● what a condition means: rows, filters and the rows each matches, run by the server (decisions 4 "Filters")
-  spec/vectors/view-options.json                          ● values each type of view option takes and refuses, read by the SDK, by zn-engine from PR 3 (decisions 4.2 part 12)
+  spec/vectors/view-options.json                          ● values each type of view option takes and refuses, read by the SDK and zn-engine (decisions 4.2 part 12)
   spec/vectors/checks.json                                ● caller checks: refusals with their findings and the meaning per caller kind, Rust + TS + server (decisions 2.2)
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
@@ -279,7 +279,8 @@ znova/
                                   `view-options.json`; its rules in `view_options/tests.rs`),
                                   `manifest/view/option.rs` (`OptionValue`: a view's `options` as
                                   written), `check/view_options.rs` (`ZN-E571`-`E574`, called by
-                                  `check/views.rs`), `ViewKind::options` in `view_types.rs`
+                                  `check/views.rs`), `ViewKind::options` in `view_types.rs`, which
+                                  takes a kind's sizes and their defaults from there
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in

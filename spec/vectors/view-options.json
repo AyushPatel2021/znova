@@ -1,5 +1,5 @@
 {
-  "description": "Whether an option of a type takes a value (docs/decisions.md 4.2 part 12): `type` as packages/sdk/src/view-options.json writes it, `value` as a manifest or a layout may hold it. Runners: the SDK's `accepts` (packages/sdk/test/view-options.test.ts) and, from PR 3 of that part, zn-engine's `OptionType::accepts`, where a value that is no option scalar is one it does not take. A whole number written with a fraction or an exponent (1.0, 1e3) and -0 are left out: JavaScript reads the number they stand for, and neither side writes one.",
+  "description": "Whether an option of a type takes a value (docs/decisions.md 4.2 part 12): `type` as packages/sdk/src/view-options.json writes it, `value` as a manifest or a layout may hold it. Runners: the SDK's `accepts` (packages/sdk/test/view-options.test.ts) and zn-engine's `OptionType::accepts` (crates/zn-engine/src/view_options/tests.rs), where a value that is no option scalar is one it does not take. A whole number written with a fraction or an exponent (1.0, 1e3) and -0 are left out: JavaScript reads the number they stand for, and neither side writes one.",
   "cases": [
     { "type": { "kind": "int", "min": 2, "max": 8 }, "value": 2, "takes": true, "why": "the least" },
     { "type": { "kind": "int", "min": 2, "max": 8 }, "value": 8, "takes": true, "why": "the most" },

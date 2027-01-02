@@ -11,9 +11,7 @@ use common::{all_json, handle, manifest};
 use serde_json::{Value as Json, json};
 use zn_engine::check::{Finding, check, code};
 use zn_engine::compile::group::{Ungroupable, term};
-use zn_engine::manifest::{
-    ALL, MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_PAGE, MAX_VIEWS, OptionScalar, OptionValue,
-};
+use zn_engine::manifest::{MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_PAGE, MAX_VIEWS, View};
 use zn_engine::physical::Catalog;
 use zn_engine::registry::{Offer, Registry};
 use zn_engine::view_options::{OptionType, view_options};
@@ -145,10 +143,10 @@ fn the_framework_kinds_are_the_decided_ones() {
     assert_eq!(
         rows,
         [
-            "list v2 Records built takes=group_by needs= defaults= axis=false shown=All",
-            "board v2 Records built takes=group_by,page,columns,lanes,lane_page needs= defaults=page:20,columns:20,lanes:10,lane_page:5 axis=false shown=FirstTwo",
-            "calendar v2 Records built takes=group_by,start,end needs=start defaults= axis=false shown=FirstAsColours",
-            "timeline v2 Records built takes=group_by,start,end,page,rows needs=start defaults=page:20,rows:20 axis=false shown=First",
+            "list v3 Records built takes=group_by,page needs= axis=false shown=All",
+            "board v2 Records built takes=group_by,page,columns,lanes,lane_page needs= axis=false shown=FirstTwo",
+            "calendar v2 Records built takes=group_by,start,end needs=start axis=false shown=FirstAsColours",
+            "timeline v2 Records built takes=group_by,page,rows,start,end needs=start axis=false shown=First",
             "chart v2 Records built takes=group_by needs= defaults= axis=false shown=All",
             "pivot v1 Records built takes=group_by needs= defaults= axis=true shown=All",
             "map v1 Records reserved: VK9 (decisions 4.2 part 7) takes= needs= defaults= axis=false shown=None",
@@ -187,26 +185,24 @@ fn the_framework_kinds_are_the_decided_ones() {
     );
 }
 
-/// One kind on one line: name, version, place, state, keys, defaults, axis and terms shown.
+/// One kind on one line: name, version, place, state, keys, axis and terms shown. Its sizes' defaults
+/// are its options', in their own golden test.
 fn golden_row(k: &ViewKind) -> String {
-    let keys = |keys: &[ViewKey]| keys.iter().map(|k| k.name()).collect::<Vec<_>>().join(",");
+    let keys = |has: &dyn Fn(ViewKey) -> bool| {
+        let keys = ViewKey::ALL.into_iter().filter(|&key| has(key));
+        keys.map(ViewKey::name).collect::<Vec<_>>().join(",")
+    };
     let state = match &k.state {
         KindState::Built => "built".to_owned(),
         KindState::Reserved(step) => format!("reserved: {step}"),
     };
-    let defaults: Vec<String> = k
-        .defaults
-        .iter()
-        .map(|(key, v)| format!("{}:{v}", key.name()))
-        .collect();
     format!(
-        "{} v{} {:?} {state} takes={} needs={} defaults={} axis={} shown={:?}",
+        "{} v{} {:?} {state} takes={} needs={} axis={} shown={:?}",
         k.name,
         k.version,
         k.place,
-        keys(&k.takes),
-        keys(&k.needs),
-        defaults.join(","),
+        keys(&|key| k.takes(key)),
+        keys(&|key| k.needs(key)),
         k.axis,
         k.shown
     )
@@ -488,9 +484,14 @@ fn reserved_and_module_kinds_are_refused() {
 
 #[test]
 fn a_key_the_kind_does_not_take_or_needs_is_refused() {
-    let (f, k) = only(edited(|m| set(m, CONTACTS, "/views/3/page", json!(10))));
-    assert_eq!(k, key(code::VIEW_KIND, "contacts", "/views/3/page"));
-    assert!(f.message.contains("a list view takes no page"));
+    let (f, k) = only(edited(|m| set(m, CONTACTS, "/views/3/lanes", json!(10))));
+    assert_eq!(k, key(code::VIEW_KIND, "contacts", "/views/3/lanes"));
+    assert!(f.message.contains("a list view takes no lanes"));
+    // The sizes it takes are its options of the type `size` that are kind keys.
+    assert_eq!(
+        f.fix.as_deref(),
+        Some("remove lanes; a list view takes group-by, page")
+    );
     let (f, k) = only(edited(|m| set(m, CONTACTS, "/views/2/lane_page", json!(3))));
     assert_eq!(k, key(code::VIEW_KIND, "contacts", "/views/2/lane_page"));
     assert!(
@@ -897,33 +898,118 @@ fn the_framework_kinds_options_are_the_decided_ones() {
     }
 }
 
-/// Until a size is read from the options alone, each top-level size is an option of the type `size`
-/// and the registry's own default is the option's general one.
+/// The size keys of the registry and the options of the type `size` are one thing: a kind takes a
+/// size exactly when it declares that option, which gives it its default.
 #[test]
-fn a_kinds_size_defaults_are_its_options_defaults() {
+fn a_kind_takes_a_size_exactly_when_it_declares_the_option() {
+    let mut sizes = Vec::new();
     for kind in ViewTypes::framework().kinds() {
         for key in ViewKey::ALL {
-            if !key.is_size() || !kind.takes(key) {
-                assert_eq!(kind.default_of(key), None, "{} {}", kind.name, key.name());
+            let at = format!("{} {}", kind.name, key.name());
+            let declared = key.is_size() && kind.options.contains_key(key.name());
+            if !declared {
+                assert_eq!(kind.default_of(key), None, "{at}");
+                assert!(!(key.is_size() && kind.takes(key)), "{at}");
                 continue;
             }
-            let at = format!("{} {}", kind.name, key.name());
-            let option = kind
-                .options
-                .get(key.name())
-                .unwrap_or_else(|| panic!("{at}"));
-            assert_eq!(option.value, OptionType::Size {}, "{at}");
-            let general = match &option.default {
-                OptionValue::General(value) => Some(value),
-                OptionValue::Devices(by_class) => by_class.get(ALL),
-            };
-            let own = kind
-                .default_of(key)
-                .map(|n| OptionScalar::Int(i64::from(n)));
-            assert!(own.is_some(), "{at}");
-            assert_eq!(general, own.as_ref(), "{at}");
+            assert!(kind.takes(key), "{at}");
+            assert_eq!(kind.options[key.name()].value, OptionType::Size {}, "{at}");
+            let size = kind.default_of(key).unwrap_or_else(|| panic!("{at}"));
+            sizes.push(format!("{at} {size}"));
         }
     }
+    assert_eq!(
+        sizes,
+        [
+            "list page 80",
+            "board page 20",
+            "board columns 20",
+            "board lanes 10",
+            "board lane_page 5",
+            "timeline page 20",
+            "timeline rows 20",
+        ]
+    );
+}
+
+/// An option of another type under a size's name is no size: the kind takes no such key.
+#[test]
+fn an_option_of_another_type_gives_the_kind_no_size() {
+    let mut kind = framework_kind("list");
+    let options = kind.options.to_mut();
+    let page = options.get_mut("page").unwrap_or_else(|| panic!("page"));
+    page.value = OptionType::Int { min: 1, max: 100 };
+    assert!(!kind.takes(ViewKey::Page));
+    assert_eq!(kind.default_of(ViewKey::Page), None);
+    let view = view_of(json!({"page": 30}), Some(40));
+    assert_eq!(kind.size(&view, ViewKey::Page), None);
+}
+
+#[test]
+fn a_size_is_the_top_level_one_then_the_options_general_one_then_the_kinds() {
+    let board = framework_kind("board");
+    let page = |options: Json, top: Option<u32>| board.size(&view_of(options, top), ViewKey::Page);
+    assert_eq!(page(json!({}), None), Some(20));
+    assert_eq!(page(json!({"page": 30}), None), Some(30));
+    assert_eq!(
+        page(json!({"page": {"all": 30, "phone": 5}}), None),
+        Some(30)
+    );
+    // A value for a phone alone says nothing of the others: the kind's own.
+    assert_eq!(page(json!({"page": {"phone": 5}}), None), Some(20));
+    // Both is `ZN-E572`; read anyway, the top level stands.
+    assert_eq!(page(json!({"page": 30}), Some(40)), Some(40));
+    // Another option of the view is not this size.
+    assert_eq!(page(json!({"columns": 30}), None), Some(20));
+    // No size, and a size the kind does not take, whatever the view holds.
+    let list = framework_kind("list");
+    let view = view_of(json!({"lanes": 7}), None);
+    assert_eq!(board.size(&view, ViewKey::Start), None);
+    assert_eq!(list.size(&view, ViewKey::Lanes), None);
+    let mut top = view_of(json!({}), None);
+    top.lanes = Some(7);
+    assert_eq!(list.size(&top, ViewKey::Lanes), None);
+}
+
+#[test]
+fn a_list_sets_its_page_at_its_top_level_or_in_its_options() {
+    for at in ["/views/3/page", "/views/3/options"] {
+        let value = if at.ends_with("page") {
+            json!(40)
+        } else {
+            json!({"page": {"all": 40, "phone": 15}})
+        };
+        let m = edited(|m| set(m, CONTACTS, at, value));
+        assert_eq!(run(m.clone()), Vec::<Finding>::new(), "{at}");
+        let reg = load(m);
+        let list = reg
+            .view("contacts:contact_list")
+            .unwrap_or_else(|| panic!("the list is stored"));
+        let kind = reg
+            .view_types()
+            .get("list")
+            .unwrap_or_else(|| panic!("list is a kind"));
+        assert_eq!(kind.size(&list.declared, ViewKey::Page), Some(40), "{at}");
+    }
+}
+
+fn framework_kind(name: &str) -> ViewKind {
+    ViewTypes::framework()
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| panic!("{name} is a kind"))
+}
+
+/// A view with `options`, left out when empty, and `page` at its top level.
+fn view_of(options: Json, page: Option<u32>) -> View {
+    let mut written = json!({"id": "sales:order_any", "kind": "board", "model": "sales:order"});
+    if options.as_object().is_some_and(|o| !o.is_empty()) {
+        written["options"] = options;
+    }
+    if let Some(page) = page {
+        written["page"] = json!(page);
+    }
+    serde_json::from_value(written).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// The fixtures with `options` on the view at `pointer` of the contacts module.
@@ -1121,12 +1207,27 @@ fn a_size_is_set_at_the_top_level_or_in_the_options_never_both() {
         );
         assert!(f.message.contains("page is set twice"), "{}", f.message);
     }
-    // A list takes no top-level page: that key's own refusal alone, not this one beside it.
     let (_, k) = only(edited(|m| {
         set(m, CONTACTS, "/views/3/page", json!(10));
         set(m, CONTACTS, "/views/3/options", json!({"page": 10}));
     }));
-    assert_eq!(k, key(code::VIEW_KIND, "contacts", "/views/3/page"));
+    assert_eq!(
+        k,
+        key(code::VIEW_OPTION_VALUE, "contacts", "/views/3/options/page")
+    );
+    // A list takes no lanes: each place's own refusal, not "set twice" beside them.
+    let found = run(edited(|m| {
+        set(m, CONTACTS, "/views/3/lanes", json!(10));
+        set(m, CONTACTS, "/views/3/options", json!({"lanes": 10}));
+    }));
+    let at: Vec<_> = found.iter().map(|f| (f.code, f.pointer.as_str())).collect();
+    assert_eq!(
+        at,
+        [
+            (code::VIEW_KIND, "/views/3/lanes"),
+            (code::VIEW_OPTION, "/views/3/options/lanes")
+        ]
+    );
 }
 
 #[test]

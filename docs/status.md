@@ -277,11 +277,12 @@ from `ZN_EGRESS_*` (every field of `zn_egress::Settings`, `config/egress.rs`; ou
 root certificates missing `ZN-G820`), held as `AppState::egress` and scraped as `EgressShares`; it is for AI1b (#437).
 View options (#924 PR 1, the contract; decisions 4.2 part 12): each view kind's named, typed options with their
 defaults and the device classes in one file both sides read (`packages/sdk/src/view-options.json`), the manifest key
-`views[i].options` (one value, or a value per device class), `ViewKind.options` in the registry (list, board, calendar,
-timeline and chart at version 2) and `zn check` `ZN-E571`-`ZN-E574`. PR 2: zn-build writes the key from the root's
+`views[i].options` (one value, or a value per device class), `ViewKind.options` in the registry (board, calendar,
+timeline and chart at version 2, list at 3) and `zn check` `ZN-E571`-`ZN-E574`. PR 2: zn-build writes the key from the root's
 attributes (`sticky-columns="1, phone: 2"`, `ZN-M225`-`ZN-M227`) and `@znova/sdk/api` resolves an option for a device
-(`view-resolve.ts`). No view uses an option yet, so no dist moved; the top-level sizes work as before. Next: PR 3 (the
-registry reads its sizes from the file), then PR 4 drops the top-level sizes, then the layout keys with the client.
+(`view-resolve.ts`). PR 3: the registry takes each kind's sizes and their defaults from the file, so a list takes `page` at
+its top level too, and `ViewKind::size` reads a view's options. No view uses an option yet, so no dist moved. Next: PR 4
+drops the top-level sizes, then the layout keys with the client.
 Deletes judged on settled values and one settle order (#984, #992; decisions 2.3): a delete settles the stored values
 its rule reads before it is judged, an unreadable record answers like a missing one there too, and every settle runs the
 compute groups by the plan's rank, so each reads final values and is written once

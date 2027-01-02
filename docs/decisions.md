@@ -9179,10 +9179,10 @@ by part 10. Nothing here is built.
   key). An entry holds `name` (`board`; a module's kind `<module>:<name>`), `version` (from 1), `place` (`records`:
   the kinds a screen shows its records in and the kind switcher offers; `record`: the form; `search`; `part`: 4.1's
   parts), `state` (`built`, or `reserved` with the step that builds it), `takes` (the kind keys it accepts),
-  `needs` (the keys it requires), `defaults` (a size's value when the view sets none), `axis` (whether a group term
+  `needs` (the keys it requires), `axis` (whether a group term
   may carry an axis), `shown` (how many group terms the kind shows: none, all, the first two, the first one, or
   the first one as colours; part 2) and `options` (the options the kind declares, from the file both sides read:
-  part 12). Names and entries are owned values, not a closed Rust enum, so a module's kind is an entry like the
+  part 12; its sizes and their defaults are options, so `takes` lists the other keys alone). Names and entries are owned values, not a closed Rust enum, so a module's kind is an entry like the
   framework's and no path that accepts a view matches over a fixed list of kinds. A module declares only kinds
   named after itself (`ZN-E517` otherwise), so none takes a framework name or another module's.
   So 4.1 part 1's discussion kinds are `mail:timeline` and `mail:activities` (roots `<mail-timeline-view>` and
@@ -9190,13 +9190,13 @@ by part 10. Nothing here is built.
 - `version` is the kind's contract version, raised when its keys or their meaning change. The client's component
   for a kind will state the version it implements, and the compiled client refuses a mismatch when it is built (the
   views pipeline). At VK1 a golden test in `crates/zn-engine/tests/views.rs` holds each framework kind's name,
-  version, place, keys and defaults, so a kind cannot change without that test and its version moving in the same
+  version, place, keys and options with their defaults, so a kind cannot change without that test and its version moving in the same
   diff, where the reviewer sees it.
-- The framework's kinds at VK1, in this order, which is also the kind switcher's order for `records` (4.3 part 4):
+- The framework's kinds (the sizes and their defaults from part 12's file), in this order, which is also the kind switcher's order for `records` (4.3 part 4):
 
   | Kind | Place | State | Takes (needs) | Defaults | Terms shown |
   |---|---|---|---|---|---|
-  | `list` | records | built | `group_by` | | all |
+  | `list` | records | built | `group_by`, `page` | `page` 80 | all |
   | `board` | records | built | `group_by`, `page`, `columns`, `lanes`, `lane_page` | `page` 20, `columns` 20, `lanes` 10, `lane_page` 5 | the first two |
   | `calendar` | records | built | `group_by`, `start` (needed), `end` | | the first, as colours |
   | `timeline` | records | built | `group_by`, `start` (needed), `end`, `page`, `rows` | `page` 20, `rows` 20 | the first |
@@ -9403,8 +9403,9 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
   `view-policy.json` precedent, 4.4 part 3), once per process. The Rust reader refuses a malformed file, and its tests
   hold each rule: unknown keys, a kind or an option written twice, a kind the registry lacks, a name that is not
   snake case, a name every root or a kind key has already (`model`, `name`, `label`, `group_by`, `start`, `end`:
-  on the root both would be one attribute; the sizes are options, so theirs are free), `min` above `max`, an enum
-  that is empty, repeats a value or has one outside `[a-z][a-z0-9_]*` (so a value never holds the `,`, `:` or space
+  on the root both would be one attribute; the sizes are options, so theirs are free), `min` above `max` or below 0 (the
+  root writes no sign), an option named like a size (`page`, `columns`, `lanes`, `lane_page`, `rows`) of another type
+  than `size`, an enum that is empty, repeats a value or has one outside `[a-z][a-z0-9_]*` (so a value never holds the `,`, `:` or space
   that separates values per device class on the root), a type that takes a text of more than `MAX_VIEW_OPTION_TEXT`
   (64) characters, a default outside its type, a retired option whose replacement is not an option in use of the
   kind.
@@ -9439,8 +9440,8 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
   page setting gets a full page and `next`.
 - **A size may differ per device class** (lead, 2026-12-30; it replaces "the same on every device"). The client sends
   the page as its read's limit and knows its device, so nothing on the server depends on one value, and every read
-  stays bounded by its page. A phone shows one board column at a time, so its page there is 10. `ViewKind::size` takes
-  the general value (PR 3).
+  stays bounded by its page. A phone shows one board column at a time, so its page there is 10. `ViewKind::size` knows
+  no device and takes the general value.
 - **In the manifest** a view gains one optional key, `options`, after `end`: option name to value, sorted, left out
   when the author set none, so no manifest moves until a view writes one. A value is a scalar (a whole number, a
   boolean or a text), or an object from device class to scalar with the general value, when there is one, under `all`:
@@ -9450,7 +9451,8 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
   more of one. On the root the author writes `sticky-columns="1, phone: 2"`.
 - **The registry.** `ViewKind.options` holds a kind's options, borrowed from the table, so a registry load copies none
   and a view without options costs nothing. The kinds that gained options (`list`, `board`, `calendar`, `timeline`,
-  `chart`) are at version 2 (11.4: the version rises when a kind's keys change). A module's kind declares no options
+  `chart`) are at version 2 (11.4: the version rises when a kind's keys change), the `list` at 3 since it takes `page`
+  (PR 3). A module's kind declares no options
   until 4.1 build step 3.
 - **`zn check`** (`check/view_options.rs`), in the registry load too, for a view of a built kind; a view of an unknown
   or reserved kind keeps its one `ZN-E517`. The pointer is `/views/<i>/options/<name>`, with `/<class>` for one class's
@@ -9461,11 +9463,11 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
   - `ZN-E573`: a value per device class on an option with one value for every device (`resize`, `mode`, `zoom`, a
     chart's `type`); its values are not judged beside it.
   - `ZN-E574`, a warning: the option is retired; the message names its replacement, and its value is still checked.
-- **The old top-level sizes keep working** until PR 4: no key, check or row of theirs changes in PR 1. A size is
-  written at the top level or in `options`, never both on one view (`ZN-E572`). Until PR 3 `ViewKind::size` does not
-  read `options`: it takes the top-level size, then the kind's default. So no module writes a size in `options` before
-  PR 3 is in, also when PR 2 lands first. A test holds the registry's own size defaults equal to the file's general
-  ones until they go.
+- **The old top-level sizes keep working** until PR 4. A size is written at the top level or in `options`, never both
+  on one view (`ZN-E572`). A kind takes a size exactly when it declares the option of that name and of the type `size`
+  (`ViewKind::takes`), so the registry repeats no size and no default, and a list takes `page` at its top level too.
+  `ViewKind::size` is the top-level size, else the general value of the view's option, else the general default of the
+  kind's; a view that gives values for some device classes alone has no general value, so the kind's default answers.
 - **The file only grows.** Release N-1 refuses at its start what its own file does not hold (11.3), so a new option,
   value or device class or a wider range lands alone and modules use it from a later release. An option is retired,
   never removed, and a value, a class or a range never shrinks without a contract step (section 5), since installed
@@ -9490,8 +9492,8 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
   - A retired option is `ZN-M227`, one of the build's warnings, kept in the build cache with the others. None is retired
     today, so the build's table is a parameter and the tests hand in one that has it. The change that retires the first
     option also makes the reader fall back to the old name, which installed views and layouts still hold.
-  - What a type takes is written once for both sides in `spec/vectors/view-options.json`; the SDK's `accepts` is tested
-    against it, and zn-engine's in PR 3.
+  - What a type takes is written once for both sides in `spec/vectors/view-options.json`; the SDK's `accepts` and
+    zn-engine's are both tested against it.
   - `resolveOption`, `resolveOptions` and `deviceOf` are exported from `@znova/sdk/api`, the entry the client reads,
     always against the SDK's own table. They load nothing of Node. Inside a layer the class's value comes first, then
     the general one, then the next layer. A value per device class on an option without them is skipped whole. The
@@ -9506,7 +9508,7 @@ user's own preference. The sizes (`page`, `columns`, `lanes`, `lane_page`, `rows
   the file as JSON, since the client has no file system. 3, Rust: the registry takes its sizes and their defaults
   from the file and `ViewKind::size` reads the options. 4, a second contract: the top-level sizes leave the manifest,
   the schema and `ZN-E517`, with a one-release upcast of installed views (section 5). 5, the layout keys (`prefer`
-  `layout` and `device`), with the client. PR 2 is built (2026-12-31). PR 2 and PR 3 may run beside each other; PR 4 follows both. A view patch
+  `layout` and `device`), with the client. PR 2 is built (2026-12-31), PR 3 too (2027-01-02); PR 4 is next. A view patch
   cannot set a root option yet.
 - **Not chosen:** options as closed Rust enums with a TypeScript copy (two lists to keep equal, and a module's kind
   could not declare its own); fixed device classes in code; a list of `{class, value}` pairs (two forms for one value).

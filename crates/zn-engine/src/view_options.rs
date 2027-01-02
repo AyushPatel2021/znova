@@ -221,15 +221,22 @@ fn judge(
     if !is_snake(name) {
         return Err("not a snake_case name".to_owned());
     }
-    // On the root both would be one attribute. A size is an option already, so its key is no clash.
-    let taken = ROOT_ATTRIBUTES.contains(&name)
-        || ViewKey::ALL
-            .iter()
-            .any(|k| !k.is_size() && k.name() == name);
-    if taken {
+    // On the root both would be one attribute. A size is an option already, so its key is no clash;
+    // the registry finds it by that name and its type.
+    let key = ViewKey::ALL.into_iter().find(|k| k.name() == name);
+    if ROOT_ATTRIBUTES.contains(&name) || key.is_some_and(|k| !k.is_size()) {
         return Err("the name of an attribute every root or a kind key has".to_owned());
     }
+    if key.is_some() && option.value != (OptionType::Size {}) {
+        return Err("the name of a size, so its type is size".to_owned());
+    }
     match &option.value {
+        // The author writes a whole number without a sign.
+        OptionType::Int { min, .. } if *min < 0 => {
+            return Err(format!(
+                "min {min} is below 0, which no attribute can write"
+            ));
+        }
         OptionType::Int { min, max } if min > max => {
             return Err(format!("min {min} is above max {max}"));
         }
