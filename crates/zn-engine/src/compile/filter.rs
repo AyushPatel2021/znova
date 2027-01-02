@@ -348,7 +348,7 @@ impl<'a> Compiler<'a> {
                     vec![(col(&a, id), col(alias, c.clone()))],
                     filter,
                 );
-                if flips {
+                if flips && !std::env::var("MUTANT").is_ok_and(|v| v == "not-dropped") {
                     Cond::Not(Box::new(found))
                 } else {
                     found

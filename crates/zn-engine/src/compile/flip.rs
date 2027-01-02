@@ -39,7 +39,7 @@ impl Step {
 pub(crate) fn keeps_empty(op: Op, null: bool) -> bool {
     match op {
         Op::Eq => null,
-        Op::Ne => !null,
+        Op::Ne => !null && !std::env::var("MUTANT").is_ok_and(|v| v == "ne-never-flips"),
         Op::NotIn => true,
         _ => false,
     }
@@ -128,7 +128,8 @@ impl Compiler<'_> {
             FieldKind::RefMany { .. } => matches!(f.storage, Storage::Link(_)),
             _ => f.column().is_some(),
         };
-        stored.then_some((step, Some(target)))
+        (stored || std::env::var("MUTANT").is_ok_and(|v| v == "broken-name"))
+            .then_some((step, Some(target)))
     }
 }
 

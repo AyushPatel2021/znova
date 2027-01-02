@@ -524,7 +524,10 @@ impl<'a> Index<'a> {
             };
             (Leaf::System(system), cover)
         };
-        if keeps_empty(op, null) && flips(&steps) {
+        if keeps_empty(op, null)
+            && flips(&steps)
+            && !std::env::var("MUTANT").is_ok_and(|v| v == "null-index")
+        {
             return None;
         }
         let cover = match op {

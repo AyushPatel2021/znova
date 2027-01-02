@@ -150,7 +150,13 @@ pub(crate) fn cond(w: &mut Writer, c: &Cond) -> Result<(), RenderError> {
         Cond::And(cs) => list(w, cs, " AND ")?,
         Cond::Or(cs) => list(w, cs, " OR ")?,
         Cond::Not(inner) => match &**inner {
-            Cond::Exists(e) if w.is_read_only() => not_exists(w, e)?,
+            Cond::Exists(e)
+                if (w.is_read_only()
+                    || std::env::var("MUTANT").is_ok_and(|v| v == "write-join"))
+                    && !std::env::var("MUTANT").is_ok_and(|v| v == "read-subplan") =>
+            {
+                not_exists(w, e)?
+            }
             inner => negation(w, true, |w| cond(w, inner))?,
         },
         Cond::Exists(e) => exists(w, e)?,

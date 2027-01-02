@@ -614,7 +614,8 @@ fn rounds_up(rest: &str) -> bool {
 pub(crate) fn int_text(s: &str) -> Option<i64> {
     let digits = s.strip_prefix('-').unwrap_or(s);
     let canonical = s == "0"
-        || (!digits.starts_with('0')
+        || ((std::env::var("MUTANT").is_ok_and(|v| v == "leading-zero")
+            || !digits.starts_with('0'))
             && !digits.is_empty()
             && digits.bytes().all(|b| b.is_ascii_digit()));
     if canonical { s.parse().ok() } else { None }

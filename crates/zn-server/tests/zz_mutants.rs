@@ -1,0 +1,50 @@
+//! Throwaway, never merged: runs the other test binaries of this build once per mutant and always fails with the table.
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::process::Command;
+
+const RUNS: &[(&str, &str, &str)] = &[
+    ("none", "conditions", ""),
+    ("ne-never-flips", "conditions", ""),
+    ("not-dropped", "conditions", ""),
+];
+
+fn binary(name: &str) -> PathBuf {
+    let me = std::env::current_exe().unwrap();
+    let start = format!("{name}-");
+    std::fs::read_dir(me.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_none())
+        .filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with(&start))
+        .max_by_key(|p| p.metadata().unwrap().modified().unwrap())
+        .unwrap()
+}
+
+#[test]
+fn every_mutant_against_its_tests() {
+    let mut out = String::new();
+    for (mutant, bin, filter) in RUNS {
+        let mut cmd = Command::new(binary(bin));
+        cmd.env("MUTANT", mutant);
+        if !filter.is_empty() {
+            cmd.arg(filter);
+        }
+        let done = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&done.stdout);
+        write!(
+            out,
+            "\nRUN {mutant} {bin} {filter} status={:?}",
+            done.status.code()
+        )
+        .unwrap();
+        for line in text.lines() {
+            if line.starts_with("test result")
+                || (line.starts_with("test ") && line.contains("FAILED"))
+            {
+                write!(out, "\n    {line}").unwrap();
+            }
+        }
+    }
+    panic!("{out}\nEND-OF-RUNS");
+}
