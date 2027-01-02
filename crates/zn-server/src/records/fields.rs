@@ -119,7 +119,7 @@ pub fn select<'a>(
         out.columns.push(sys(name)?);
     }
     let Some(requested) = requested else {
-        for f in rights.model().fields() {
+        for f in rights.fields() {
             match &f.storage {
                 Storage::Column(c) => out.push(f, c)?,
                 Storage::Link(_) if defaults == Defaults::WithLinks => out.related.push(Related {
@@ -205,10 +205,7 @@ fn child_rows<'a>(
         return Err(ApiError::internal(&format!("{} has no target", field.name)));
     };
     for (at, name) in asked {
-        let stored = rights
-            .model()
-            .field(name)
-            .is_some_and(|f| f.column().is_some());
+        let stored = rights.field(name).is_some_and(|f| f.column().is_some());
         if !stored && !SYSTEM.contains(name) {
             return Err(unknown(at.clone(), rights.model(), name).fix(
                 "a child row returns its stored fields; read related fields of it by its id",

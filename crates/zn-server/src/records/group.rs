@@ -332,9 +332,7 @@ fn group_field<'a>(
     let Some(name) = json.as_str() else {
         return Err(ApiError::shape(pointer, "expected a field name"));
     };
-    match group::term(rights.model(), name, |f| {
-        rights.read(f) == Right::Yes || true
-    }) {
+    match group::term(rights.model(), name, |f| rights.read(f) == Right::Yes) {
         Ok(f) => Ok(f),
         Err(Ungroupable::Unreadable) => Err(unusable(
             pointer.to_owned(),
