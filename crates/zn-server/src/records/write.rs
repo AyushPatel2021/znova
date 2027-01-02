@@ -29,7 +29,7 @@ use super::apply::{Draft, Writer, account_gate};
 use super::attach::{self, Attaching, Keep};
 use super::body::escape;
 use super::callers::{self, Spot, Written};
-use super::changes::{self, Changes, Place};
+use super::changes::{self, Changes, Given, Place};
 use super::key::{self, Keyed, Opened, Route};
 use super::read::one;
 use super::{body, links, model, path_id, scope};
@@ -230,8 +230,10 @@ pub async fn create(
     };
     let mut w = Writer::new(&state, &tx, &caller, &meter);
     w.attach(c.attaching.take());
+    w.given = Given::values(c.model, &c.changes);
     let done = create_in(&mut w, c.model, &c.scope, &c.changes, &c.children).await;
     let created = w.collided();
+    let given = std::mem::take(&mut w.given);
     let numbering = w.numbering();
     let audits = w.audits("api");
     let touched = w.touched();
@@ -240,7 +242,7 @@ pub async fn create(
         Ok(done) => done,
         Err(e) => {
             let e = rollback(tx, e).await;
-            return Err(changes::conflicts(&state, caller.tenant(), created, e).await);
+            return Err(changes::conflicts(&state, caller.tenant(), created, &given, e).await);
         }
     };
     // ponytail: the outbox row for this change is written here once the outbox table lands.
@@ -480,6 +482,7 @@ pub async fn update(
     };
     let mut w = Writer::new(&state, &tx, &caller, &meter);
     w.attach(u.attaching);
+    w.given = Given::values(model, &u.changes);
     let mut fires = callers::on_update(model, &u.changes);
     let done = async {
         let filled = w

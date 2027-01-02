@@ -17,7 +17,9 @@
 //! these indexes existed gets them on its next plan.
 //!
 //! An index whose model or field is retired, belongs to a bridge that waits, or whose file a dev
-//! build switched off, stays: retiring touches nothing physical, and the others plan nothing.
+//! build switched off, stays: retiring touches nothing physical, and the others plan nothing. A downgrade on a newer
+//! database keeps every one whose fields are still bounded (`PlanInput::keep_path_indexes`): this
+//! planner may not know the rule that made it.
 
 use std::collections::BTreeMap;
 
@@ -121,7 +123,10 @@ impl Planner<'_> {
         }
         for key in installed {
             let kept = recorded.map_or_else(|| wanted.contains_key(key), |r| r.contains(key));
-            if !kept && let Some(bounded) = self.still_declared(key) {
+            if !kept
+                && let Some(bounded) = self.still_declared(key)
+                && !(bounded && self.keep_path_indexes)
+            {
                 self.drop_path_index(key, bounded);
             }
         }

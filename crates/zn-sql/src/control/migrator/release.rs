@@ -272,10 +272,10 @@ impl Migrator {
     /// # Errors
     /// `ZN-S321` (`42P01` before the table exists); `ZN-S322` for a row of another shape.
     pub async fn latest_releases_held(&self, n: i64) -> Result<(Vec<Release>, bool), DbError> {
-        let (releases, held, _) = self
-            .latest_releases_held_due(n, &super::Due::none())
+        let start = self
+            .latest_releases_held_due(n, &super::Due::none(), None)
             .await?;
-        Ok((releases, held))
+        Ok((start.releases, start.held))
     }
 }
 
@@ -324,10 +324,36 @@ fn json_of(cell: &Option<Value>) -> Option<serde_json::Value> {
 
 // ── the run's first statement, with whether its partition step has work (AUDIT-1, rule 17) ──
 
+/// What a run's first statement answers ([`Migrator::latest_releases_held_due`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunStart {
+    /// The newest releases, newest first; empty when none is recorded.
+    pub releases: Vec<Release>,
+    /// Whether the backend that answered holds [`super::MIGRATION_LOCK`].
+    pub held: bool,
+    /// Whether the partition step has anything to do.
+    pub due: bool,
+    /// The framework migrations the ledger holds and this binary does not know, sorted: a newer
+    /// release migrated (docs/decisions.md 5 "An older binary on a newer database"). Empty when the
+    /// caller gave no list to compare with.
+    pub unknown: Vec<String>,
+}
+
+/// The ledger's ids that the JSON array `$n` does not hold, sorted, as one JSON array.
+fn unknown_expr(n: usize) -> String {
+    format!(
+        "(SELECT coalesce(jsonb_agg(l.\"id\" ORDER BY l.\"id\"), '[]'::jsonb) \
+         FROM \"zn_migration\" AS l WHERE NOT EXISTS \
+         (SELECT 1 FROM jsonb_array_elements_text(${n}::jsonb) AS y(id) WHERE y.id = l.\"id\"))"
+    )
+}
+
 impl Migrator {
     /// [`Migrator::latest_releases_held`] and, in the same statement, whether the partition step
     /// of the run has anything to do for `due` ([`super::Due`]), so an idle run skips it without a
-    /// round trip more.
+    /// round trip more, and with `known` (the framework migrations this binary knows) the ids of
+    /// the ledger it does not. Under the lock, so no newer release migrates between this answer and
+    /// the plan made from it. Without `known` the ledger is not read.
     ///
     /// # Errors
     /// As [`Migrator::latest_releases_held`].
@@ -335,41 +361,59 @@ impl Migrator {
         &self,
         n: i64,
         due: &super::Due,
-    ) -> Result<(Vec<Release>, bool, bool), DbError> {
+        known: Option<&[String]>,
+    ) -> Result<RunStart, DbError> {
         let sql = format!(
             "SELECT \"r\".\"id\", \"r\".\"phase\", \"r\".\"plan_sha256\", \"r\".\"state\", \
              \"r\".\"numbered_indexes\", \"r\".\"ids_always\", \"r\".\"steps\", \"r\".\"held\", \
-             \"r\".\"loose\", {}, {} \
+             \"r\".\"loose\", {}, {}, {} \
              FROM (SELECT 1) AS \"one\" LEFT JOIN LATERAL ({LATEST}) AS \"r\" ON true \
              ORDER BY \"r\".\"id\" DESC",
             super::instances::holds_lock(2),
             super::partitions::due_expr(3),
+            known.map_or_else(|| "'[]'::jsonb".to_owned(), |_| unknown_expr(4)),
         );
-        let params = vec![
+        let mut params = vec![
             Value::Int(n),
             Value::Int(super::MIGRATION_LOCK),
             due.value(),
         ];
+        if let Some(known) = known {
+            params.push(Value::Json(known.into()));
+        }
         let rows = run(&self.client, &stmt(&sql, params)).await?;
         let mut seen = None;
         let mut releases = Vec::with_capacity(rows.len());
         for row in rows {
-            let Some((release, [Some(Value::Bool(h)), Some(Value::Bool(d))])) =
-                row.split_at_checked(RELEASE_COLUMNS)
+            let Some((
+                release,
+                [
+                    Some(Value::Bool(h)),
+                    Some(Value::Bool(d)),
+                    Some(Value::Json(ids)),
+                ],
+            )) = row.split_at_checked(RELEASE_COLUMNS)
             else {
                 return Err(DbError::Decode(
                     "a release row beside the lock has another shape".to_owned(),
                 ));
             };
-            seen = Some((*h, *d));
+            if seen.is_none() {
+                seen = Some((*h, *d, super::super::schema_version::ids_of(ids)?));
+            }
             if release.iter().all(Option::is_none) {
                 continue;
             }
             releases.push(release_of(release)?);
         }
-        let (held, due) =
+        let (held, due, unknown) =
             seen.ok_or_else(|| DbError::Decode("no row came back beside the lock".to_owned()))?;
-        Ok((releases, held, due))
+        Ok(RunStart {
+            releases,
+            held,
+            due,
+            unknown,
+        })
     }
 }
 

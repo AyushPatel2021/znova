@@ -485,7 +485,7 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
                         &control,
                         &config.control_role,
                         &config.app_role,
-                        served.newer,
+                        !served.newer.is_empty(),
                     ),
                 )?;
                 (served, Some(bound), ledger)
@@ -498,7 +498,7 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
         &config,
         &control,
         &ledger.writers,
-        served.newer,
+        !served.newer.is_empty(),
     ))
     .await?;
     let installed = Box::pin(startup::attach(&control, &pool.db, modules, served)).await?;
@@ -712,6 +712,7 @@ async fn run(
     state.set_cascade_revivals(config.cascade_revivals);
     state.set_bulk_pace(config.bulk_pace);
     state.set_cascade_schema(schema);
+    state.set_held_keys(installed.held_keys);
     state.set_in_flight(
         inflight::InFlight::new(config.listeners.in_flight()).map_err(|e| {
             StartError::Config(config::ConfigError {

@@ -59,6 +59,8 @@ pub(crate) struct Planner<'a> {
     pub ids: Ids,
     /// The loose columns (`PlanInput::loose`), and the ones this plan adds.
     pub loose: BTreeMap<FieldKey, Loose>,
+    /// Unwanted path indexes stay (`PlanInput::keep_path_indexes`).
+    pub keep_path_indexes: bool,
 }
 
 pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
@@ -103,6 +105,7 @@ pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
             .iter()
             .map(|l| (l.field.clone(), l.clone()))
             .collect(),
+        keep_path_indexes: input.keep_path_indexes,
     };
     planner
         .findings

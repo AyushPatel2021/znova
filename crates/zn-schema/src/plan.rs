@@ -57,6 +57,13 @@ pub struct PlanInput<'a> {
     pub bridges: Bridges<'a>,
     /// The loose columns the newest release recorded ([`Loose`]).
     pub loose: &'a [Loose],
+    /// Keeps every installed path index no declared path needs instead of dropping it in the
+    /// contract phase: a downgrade by an older binary on a newer database, whose planner may not
+    /// know the rule that made the index (docs/decisions.md 5 "An older binary on a newer
+    /// database"). The installed state goes on listing them, so the newer binary finds them held.
+    /// One whose field lost its bound is still dropped first in expand: a long value would make an
+    /// insert fail.
+    pub keep_path_indexes: bool,
 }
 
 /// How a plan takes the bridges that wait (docs/decisions.md 5 "A held bridge", #1083).
@@ -442,6 +449,7 @@ impl<'a> PlanInput<'a> {
             ids: Ids::Held,
             bridges: Bridges::Judged(&[]),
             loose: &[],
+            keep_path_indexes: false,
         }
     }
 }

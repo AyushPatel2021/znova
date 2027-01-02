@@ -68,7 +68,7 @@ fn planned(state: &State, target: &[Manifest], retired: &Retired, ids: Ids) -> (
         ..PlanInput::new(&state.installed, &catalog, target, retired, &role("zn_app"))
     })
     .unwrap_or_else(|e| panic!("{e}"));
-    let next = state.next(target, retired, &plan.catalog);
+    let next = state.next(target, target.to_vec(), retired, &plan.catalog);
     (plan, next)
 }
 

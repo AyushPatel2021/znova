@@ -30,7 +30,7 @@ pub fn listed(q: &Listed) -> Result<Statement, RenderError> {
     if q.tables.is_empty() {
         return Err(RenderError::Empty("the tables of a listed read"));
     }
-    let mut w = Writer::new(q.tenant.0);
+    let mut w = Writer::for_read(q.tenant.0);
     open_scope(&mut w);
     for (k, t) in q.tables.iter().enumerate() {
         if k > 0 {

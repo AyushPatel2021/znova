@@ -183,9 +183,18 @@ A release whose contract is still pending is shown first, with the steps the nex
 migrate --contract runs: as it recorded them, or planned again, with the reason; or why no run of
 this zn can run them. --json: pending_contract {release, steps, planned_again, refused}, null when
 none is pending.
+A bridge module whose modules are not all there waits, and is listed with the ones it waits for;
+what the database holds of it is kept. --json: waiting [{module, missing}].
 When an install migration is still to apply on a database that has releases, what is installed and
-the pending contract are unknown until zn migrate has applied it: no plan then. --json: every key
-but framework_pending is null and unknown holds the reason (null otherwise).
+the pending contract are unknown until zn migrate has applied it: no plan then. --json: unknown
+holds the reason (null otherwise), and every other key but framework_pending, framework_unknown,
+refused and downgrade_refused is null.
+On a database a newer zn migrated, the framework migrations this zn does not know come first
+(--json: framework_unknown). When zn migrate without a flag would plan nothing because the modules
+serve as they are, that is said instead of a plan (--json: serves, installed or release_before);
+when it would refuse, its refusal comes before the plan --downgrade starts from (--json: refused).
+When --downgrade is refused too, that is said and no plan is shown (--json: downgrade_refused, and
+steps is empty).
 Reads the configuration zn migrate reads (ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL,
 ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH): the migration ledger over ZN_ADMIN_DATABASE_URL, the
 installed release over ZN_DATABASE_URL. Writes nothing.
@@ -201,15 +210,22 @@ installs or upgrades the modules on ZN_MODULE_PATH for every tenant through the 
 Servers do not migrate (unless ZN_MIGRATE_ON_START=on): they wait, not ready with ZN-H495, until
 this ran. Needs ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it):
   --json              print one object at the end instead of the lines: {framework_applied,
-                      dev_flagged, older, release, steps_planned, steps_ran, contracted, tenants,
-                      held, holds, skipped, statements, round_trips}; the last two count every
+                      dev_flagged, older, one_behind, framework_unknown, release, steps_planned,
+                      steps_ran, contracted, tenants, held, holds, skipped, waiting (the bridge
+                      modules that wait, each with the modules it waits for), cascade_waited_ms,
+                      cascade_refused, statements, round_trips}; the last two count every
                       statement and round trip of the whole run (the upgrade gate compares them)
   --confirm-risk SHA  approve exactly the plan with this SHA-256 (from zn plan) when its risk is
                       above R1
-  --contract          also run the contract steps now (no older release is still serving);
-                      refused with ZN-M091, nothing changed, while a tenant of the run has a
-                      delete job checking or deleting its records
-  --downgrade         accept a target that removes installed modules or lowers their version
+  --contract          also run the contract steps now (no older release is still serving): after
+                      it, servers of the release before cannot start on this database any more
+                      (said before it runs, on stderr with --json); refused with ZN-M091, nothing
+                      changed, while a tenant of the run has a delete job checking or deleting its
+                      records, and with ZN-M114 on a database a newer zn migrated
+  --downgrade         accept a target that removes installed modules or lowers their version. The
+                      release directly before the installed one still only serves, nothing planned:
+                      to go back to it for good, run zn migrate --contract with the installed
+                      release and its zn first, then this
   --mark-dev          flag the database as a dev database first, the only kind a dev build (files
                       switched off in module.ts) is applied to; never do this in production
   --page-rows N       rows per recompute page for this run, 1 to 10000 (default
@@ -261,6 +277,12 @@ this ran. Needs ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it):
                       ZN_DB_LOCK_TIMEOUT_MS; each statement of a page of more than one row
                       stops at the page lock wait plus this (below ZN_DB_LOCK_TIMEOUT_MS), and
                       the page is then tried at half its rows
+Until its contract runs, a release keeps the one before it servable: those modules plan nothing here
+and serve. Modules older than that are refused (ZN-M085). On a database a newer zn migrated, this zn
+serves the installed modules and the release before them, plans nothing for either and names the
+framework migrations it does not know; other modules are refused (ZN-M114) unless --downgrade, which
+needs the pending contract run by the newer zn first, never contracts and keeps the path indexes it
+does not know; framework migrations of its own still to apply are refused too.
 Prints the release recorded, the steps run and what each tenant's data steps did (with its recompute
 pages: how many, the longest page and compute call, the lock retries, the halvings of a page whose
 compute ran past the logic deadline or memory limit, the second tries of a page of one row, the
@@ -319,7 +341,9 @@ zn tenant token <host> --admin <login> --reset-password [--role <role id>]
 zn tenant release <host> --reason <text>
 
 create: a tenant and its first administrator, on the installed release only (run zn migrate first;
-an older release on ZN_MODULE_PATH is refused, ZN-C708):
+an older release on ZN_MODULE_PATH is refused, ZN-C708). It applies no framework migration: one still
+to apply is refused (ZN-C708), and so are a release that is not finished (ZN-C708: finish it with zn
+migrate first) and a database a newer zn migrated (ZN-M114), before anything is written:
   1. the tenant and its host together (ZN-C707 when the host is taken or not a host name);
   2. the modules synced for it (zn migrate's executor, this tenant only: roles, shipped data);
   3. through the record API, as that administrator: a company (the model the principal's companies

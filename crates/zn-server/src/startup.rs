@@ -135,12 +135,17 @@ pub struct Installed {
     pub release: Option<i64>,
     /// The tenants held after their data could not be moved ([`crate::admission`]).
     pub holds: Holds,
+    /// The references the database holds for bridges that wait, which a delete follows
+    /// ([`AppState::set_held_keys`]).
+    pub held_keys: Vec<zn_schema::HeldKey>,
 }
 
 /// Installs or upgrades the modules on the module path for every tenant through the install executor
 /// (expand only: the contract of a release runs when the next one is applied, since an older release
-/// may still be serving), then loads the registry of what is installed. An older release starting
-/// while a newer one is installed (a rolling deploy) plans nothing and serves against the newer schema.
+/// may still be serving), then loads the registry of what is installed. The release before the
+/// installed one (a rolling deploy) plans nothing and serves against the newer schema, and so do the
+/// installed modules on a database a newer zn migrated; any other target there is refused
+/// (`ZN-M114`).
 ///
 /// A tenant whose data could not be moved (its shipped data failed, or a row alone ran a compute past
 /// the logic deadline) is held (its requests refused, [`crate::admission`]) and the others serve; when there is at least one tenant and every one is held the start is refused
@@ -157,15 +162,16 @@ pub async fn install(
 ) -> Result<Installed, StartError> {
     let modules = zn_install::load_path(&config.module_path).map_err(StartError::Install)?;
     let tenants = control.tenant_ids().await.map_err(StartError::Db)?;
-    let executor = Executor::new(owner.as_str(), config.app_role.clone(), db.clone())
-        .with_audit_body(config.audit.body);
-    let outcome = executor
+    let outcome = executor(config, owner.as_str(), db.clone())?
         .run(&modules, &tenants, &config.install_options())
         .await
         .map_err(StartError::Install)?;
-    if outcome.older {
+    if outcome.one_behind {
         tracing::warn!("a newer release of the modules is installed; serving without installing");
+    } else if outcome.older && outcome.newer.is_empty() {
+        tracing::warn!("a newer release stopped part way; serving without installing");
     }
+    warn_newer(&outcome.newer);
     // The run's own holds: read once for the tenants it had to move (one already up to date is never
     // held), so a start with nothing to do reads none.
     let held = outcome.holds.clone();
@@ -213,6 +219,7 @@ pub async fn install(
         bundles,
         release: outcome.release,
         holds,
+        held_keys: held_keys(&outcome.waiting, &catalog)?,
     })
 }
 
@@ -301,6 +308,7 @@ pub async fn attach(
     if served.older {
         tracing::warn!("a newer release of the modules is installed; serving against it");
     }
+    warn_newer(&served.newer);
     // A held tenant never has a finished run; the others without one serve on what they finished.
     // The count stops at UNSYNCED_CAP; zn migrate moves every one and names each.
     let unsynced = served.unsynced;
@@ -357,6 +365,7 @@ pub async fn attach(
         bundles,
         release: None,
         holds,
+        held_keys: held_keys(&served.waiting, &catalog)?,
     })
 }
 
@@ -585,6 +594,52 @@ fn audit_verdict(
             why: problem.to_string(),
         }),
     }
+}
+
+// ── the executor every run uses, and a newer database (docs/decisions.md 5, #986) ──
+
+/// The install executor as the owner at `owner_url` over `db`, with the audit body limit of `config`
+/// and the framework migrations this binary knows ([`crate::migrate::lists`]), so every run sees a
+/// database a newer zn migrated. The one place a run's executor is built: the server's start, `zn
+/// migrate` and `zn tenant create`.
+///
+/// # Errors
+/// `ZN-H431` when a list cannot be built (a framework bug).
+pub fn executor(config: &Config, owner_url: &str, db: Db) -> Result<Executor, StartError> {
+    let lists = crate::migrate::lists(config).map_err(StartError::Migrate)?;
+    Ok(Executor::new(owner_url, config.app_role.clone(), db)
+        .with_audit_body(config.audit.body)
+        .with_framework(&crate::migrate::ids(&lists)))
+}
+
+/// Logs that a newer zn migrated the database this binary serves: the ids it does not know (the
+/// first five and a count).
+fn warn_newer(ids: &[String]) {
+    if !ids.is_empty() {
+        tracing::warn!(
+            count = ids.len(),
+            ids = %zn_install::newer::named(ids),
+            "a newer zn migrated this database: serving beside framework migrations this release \
+             does not know; this release plans nothing here"
+        );
+    }
+}
+
+// ── the references of the bridges that wait | docs/decisions.md 5 "A held bridge" (#1083) ──
+
+/// The references the database holds for the bridges of `waiting`, by the names of `catalog`.
+///
+/// # Errors
+/// `ZN-M079` when a recorded name is no identifier.
+fn held_keys(
+    waiting: &[zn_schema::Held],
+    catalog: &zn_engine::physical::Catalog,
+) -> Result<Vec<zn_schema::HeldKey>, StartError> {
+    zn_schema::held_keys(waiting, catalog).map_err(|e| {
+        StartError::Install(zn_install::InstallError::Record(format!(
+            "a waiting bridge's reference: {e}"
+        )))
+    })
 }
 
 #[cfg(test)]

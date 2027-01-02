@@ -165,8 +165,10 @@ async fn a_stopped_expand_finishes_as_recorded() -> Result {
     let state = State::from_json(recorded.state)?;
     assert_eq!(done.state, state, "the state it recorded");
     let mut planned = plan(&State::default(), &path.shop(Shop::V1)?, None)?;
+    let first = manifests(&path.shop(Shop::V1)?);
     let v1 = State::default().next(
-        &manifests(&path.shop(Shop::V1)?),
+        &first,
+        first.clone(),
         &zn_schema::Retired::default(),
         &planned.catalog,
     );

@@ -34,6 +34,7 @@ mod access;
 mod date;
 mod days;
 mod filter;
+mod flip;
 mod formula;
 mod limits;
 mod order;
@@ -52,8 +53,10 @@ pub use date::{Date, parse_date};
 pub(crate) use filter::field_names;
 pub(crate) use filter::window_refused;
 pub use filter::{sensitive_refused, sensitive_unusable};
+// Which conditions compile as `not` of their positive twin, also for the declared paths' indexes.
+pub(crate) use flip::{Step, flips, keeps_empty};
 pub(crate) use formula::money_read;
-pub(crate) use value::is_decimal;
+pub(crate) use value::{int_text, is_decimal};
 // The RFC 3339 instant check, also for the audit read's time range (docs/decisions.md 7.7).
 pub use value::is_timestamp;
 

@@ -972,14 +972,16 @@ async fn the_probe_of_an_install_runs_first_statement_says_when_the_step_has_wor
     .await?;
     let ahead = Ahead::new(3)?;
     let due = async |table: Table| -> Result<bool> {
-        let (_, held, due) = m
-            .latest_releases_held_due(3, &Due::of(&[table], ahead, now))
+        let start = m
+            .latest_releases_held_due(3, &Due::of(&[table], ahead, now), None)
             .await?;
-        assert!(held, "the run holds its lock");
-        Ok(due)
+        assert!(start.held, "the run holds its lock");
+        assert!(start.unknown.is_empty(), "no list, nothing compared");
+        Ok(start.due)
     };
     // No table, nothing to do; then the parent alone has no partition and no index.
-    assert!(!m.latest_releases_held_due(3, &Due::none()).await?.2);
+    let none = m.latest_releases_held_due(3, &Due::none(), None).await?;
+    assert!(!none.due);
     assert!(
         due(Table {
             name: "zn_t_none",
@@ -1003,7 +1005,7 @@ async fn the_probe_of_an_install_runs_first_statement_says_when_the_step_has_wor
     // A month further ahead than the run made, the index missing or not valid, a DEFAULT.
     let further = Due::of(&[LOG], Ahead::new(4)?, now);
     assert!(
-        m.latest_releases_held_due(3, &further).await?.2,
+        m.latest_releases_held_due(3, &further, None).await?.due,
         "a month missing"
     );
     owner.script("DROP INDEX zn_t_log__kind__ix").await?;
