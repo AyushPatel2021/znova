@@ -515,8 +515,14 @@ async fn a_credential_is_written_only_while_the_users_record_is_as_read() -> cra
 
     // As read again: the closing guard still tells an own set from the others.
     let own = |hash: &'static str, now| new(hash, now, Setter::Own, "ada.new@example.org");
-    let set = write_password(db, &n, T1, Some(cred.clone()), own("own", 4));
-    let (landed, sent) = measure(set).await;
+    let (landed, sent) = measure(write_password(
+        db,
+        &n,
+        T1,
+        Some(cred.clone()),
+        own("own", 4),
+    ))
+    .await;
     assert_eq!(landed, Ok(true));
     assert_eq!((sent.statements, sent.round_trips), (8, 1), "{sent}");
     let again = write_password(db, &n, T1, Some(cred), own("again", 5)).await;

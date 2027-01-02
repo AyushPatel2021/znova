@@ -102,7 +102,10 @@ async fn each_password_change_commits_with_its_record() -> Result {
 
     // The operator's setup creates the credential, marked setup.
     let operator = by(None, Via::cli("ops on desk")?);
-    let (set, created) = measure(a.set_setup_password(T1, 7, login, PASSWORD, &operator)).await;
+    let (set, created) = measure(Box::pin(
+        a.set_setup_password(T1, 7, login, PASSWORD, &operator),
+    ))
+    .await;
     set?;
     Budget {
         statements: 6,
@@ -111,7 +114,7 @@ async fn each_password_change_commits_with_its_record() -> Result {
     .check("creating a credential", created)?;
     // The user replaces it once: the update, its guard, the record and COMMIT in one round trip.
     let own = by(Some(7), Via::named("api")?);
-    let (set, replaced) = measure(a.set_own_password(T1, 7, login, OTHER, &own)).await;
+    let (set, replaced) = measure(Box::pin(a.set_own_password(T1, 7, login, OTHER, &own))).await;
     assert_eq!(set, Ok(true));
     Budget {
         statements: 7,
@@ -122,7 +125,7 @@ async fn each_password_change_commits_with_its_record() -> Result {
     a.set_password(T1, 7, login, PASSWORD, false, &other)
         .await?;
     // An own set past the setup one stops at the credential read, before the hash: no record.
-    let (set, refused) = measure(a.set_own_password(T1, 7, login, OTHER, &own)).await;
+    let (set, refused) = measure(Box::pin(a.set_own_password(T1, 7, login, OTHER, &own))).await;
     assert_eq!(set, Ok(false));
     Budget {
         statements: 1,
@@ -242,8 +245,15 @@ async fn a_set_whose_kind_does_not_match_its_actor_is_refused() -> Result {
     let login = "ada@example.org";
     let api = |actor| -> Result<SetBy<'static>> { Ok(by(actor, Via::named("api")?)) };
 
-    let (admin_own, sent) =
-        measure(a.set_password(T1, 7, login, PASSWORD, false, &api(Some(7))?)).await;
+    let (admin_own, sent) = measure(Box::pin(a.set_password(
+        T1,
+        7,
+        login,
+        PASSWORD,
+        false,
+        &api(Some(7))?,
+    )))
+    .await;
     assert_eq!(admin_own.map_err(|e| e.code()), Err("ZN-A562"));
     Budget {
         statements: 0,
