@@ -2999,31 +2999,6 @@ impl Writer<'_> {
     }
 }
 
-// ── A rule broken by the write's own statement or by its settle | #1089 ──
-
-impl Writer<'_> {
-    /// The answer to a failed statement of this write on `model`: the rule it broke, whichever
-    /// model that rule stands on, else the values that caused it.
-    fn write_error(&self, e: &zn_sql::DbError, model: &Model, deleting: bool) -> ApiError {
-        changes::broken_rule(e, self.state.registry()).map_or_else(
-            || changes::db_error(e, model, deleting),
-            |rule| rule.answer(&self.given),
-        )
-    }
-
-    /// The answer to a failed settle: a rule broken by a value the settle wrote answers as one the
-    /// write's own statement breaks. It never marks the write [`Writer::collided`]: the created
-    /// rows lack the settled values, so the conflict probe would find nothing and say "try again".
-    fn settle_error(&self, e: LogicFault) -> ApiError {
-        if let LogicFault::Db { error, .. } = &e
-            && let Some(answer) = changes::settle_refused(error, self.state.registry(), &self.given)
-        {
-            return answer;
-        }
-        fault(e)
-    }
-}
-
 // ── What an update that met no row answers ──
 
 impl Writer<'_> {
@@ -3048,6 +3023,31 @@ impl Writer<'_> {
         }
         let refused = self.refusal(model, &scope.rows, id).await?;
         Ok(refused.unwrap_or_else(|| conflict(id)))
+    }
+}
+
+// ── A rule broken by the write's own statement or by its settle | #1089 ──
+
+impl Writer<'_> {
+    /// The answer to a failed statement of this write on `model`: the rule it broke, whichever
+    /// model that rule stands on, else the values that caused it.
+    fn write_error(&self, e: &zn_sql::DbError, model: &Model, deleting: bool) -> ApiError {
+        changes::broken_rule(e, self.state.registry()).map_or_else(
+            || changes::db_error(e, model, deleting),
+            |rule| rule.answer(&self.given),
+        )
+    }
+
+    /// The answer to a failed settle: a rule broken by a value the settle wrote answers as one the
+    /// write's own statement breaks. It never marks the write [`Writer::collided`]: the created
+    /// rows lack the settled values, so the conflict probe would find nothing and say "try again".
+    fn settle_error(&self, e: LogicFault) -> ApiError {
+        if let LogicFault::Db { error, .. } = &e
+            && let Some(answer) = changes::settle_refused(error, self.state.registry(), &self.given)
+        {
+            return answer;
+        }
+        fault(e)
     }
 }
 
