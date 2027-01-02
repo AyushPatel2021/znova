@@ -65,6 +65,7 @@ async fn recorded_with_a_handle(t: &zn_testkit::TestDb, owner: &Admin, files: &[
         older_files: true,
         numbered_held: true,
         ids: zn_schema::Ids::Held,
+        keep_path_indexes: false,
     })?;
     let sha = zn_install::plan_sha256(&before);
     owner
@@ -177,6 +178,7 @@ async fn a_release_an_older_framework_left_expanding_keeps_its_file_handle() -> 
         older_files: true,
         numbered_held: true,
         ids: zn_schema::Ids::Held,
+        keep_path_indexes: false,
     })?;
     let recorded = state.next(&target, &retired, &older.catalog);
     assert!(recorded.file_handles());

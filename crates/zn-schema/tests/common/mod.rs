@@ -109,6 +109,7 @@ pub fn run_with(
         older_files: false,
         numbered_held: true,
         ids: zn_schema::Ids::Held,
+        keep_path_indexes: false,
     })
 }
 

@@ -257,7 +257,12 @@ sales example 0.2.8.
 A release runs the steps it recorded (#985; decisions 5 "The install executor", *The recorded steps*): `zn_schema_release.steps`
 (`install-0013-steps`, `zn_install::steps`) holds its plan's steps, so a later planner no longer strands a pending contract
 or a stopped upgrade; `zn plan` shows the pending contract, and the upgrade gate finishes a stopped run of the release
-before and runs the contract it left. #982, #987 and #906 build on it; an older `zn` planning on a newer database is #986.
+before and runs the contract it left. #982, #987 and #906 build on it.
+An older `zn` on a newer database (#986, with #265; decisions 5 "An older binary on a newer database" and "The release
+before serves until the contract"): it names the ledger ids it does not know, serves the installed modules and the
+release before them with nothing planned, and refuses the rest (`ZN-M114`; `zn_install::newer`, `stand.rs`); only the
+release directly before the installed one serves, until the contract (`ZN-M085` past it); `zn tenant create` applies no
+framework migration and waits for a release that is not finished. A framework migration id is never removed or renamed.
 The build's check (#956; decisions 4): its parser ends itself and its compiler when the build is gone, however it went
 (`shadow-request.ts`), and the startup probe gets the built-ins to find absent from `PROBE_ABSENT`, the one list.
 Decimal and money paths (#982 PR 1, the gate; decisions 5 "Indexes for declared paths", *Leakproof comparisons*): under

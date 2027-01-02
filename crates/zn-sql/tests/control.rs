@@ -1407,3 +1407,57 @@ async fn a_release_marked_without_its_numbered_indexes_is_marked_once_and_again_
     m.unlock().await?;
     Ok(())
 }
+
+// ── the ledger's ids a binary does not know | #986 ──
+
+/// The run's first statement names, sorted, what the ledger holds and the given list does not;
+/// without a list nothing is compared.
+#[tokio::test]
+async fn the_first_statement_names_the_ledger_ids_a_binary_does_not_know() -> Result {
+    let (t, m) = migrated().await?;
+    m.apply(&FrameworkMigration {
+        id: "test-0002-release",
+        ops: [
+            control::release_tables()?,
+            control::migrator::release_numbered_column()?,
+            control::migrator::release_ids_column()?,
+            control::migrator::release_steps_column()?,
+        ]
+        .concat(),
+    })
+    .await?;
+    Admin::connect(t.owner_url())
+        .await?
+        .script("INSERT INTO zn_migration (id) VALUES ('later-0002-b'), ('later-0001-a')")
+        .await?;
+    let due = control::migrator::Due::none();
+    let none = m.latest_releases_held_due(3, &due, None).await?;
+    assert_eq!(none.unknown, Vec::<String>::new(), "no list, no answer");
+    let known = [
+        "test-0001-tenants".to_owned(),
+        "test-0002-release".to_owned(),
+        "test-0003-not-applied".to_owned(),
+    ];
+    let start = m.latest_releases_held_due(3, &due, Some(&known)).await?;
+    assert_eq!(start.unknown, ["later-0001-a", "later-0002-b"]);
+    assert!(start.held && start.releases.is_empty() && !start.due);
+    // Beside releases the answer is the same on every row.
+    for plan in ["a", "b"] {
+        m.insert_release(
+            control::ReleasePhase::Expanded,
+            plan,
+            serde_json::json!({"n": 1}),
+        )
+        .await?;
+    }
+    let start = m
+        .latest_releases_held_due(3, &due, Some(&known[..1]))
+        .await?;
+    assert_eq!(start.releases.len(), 2);
+    assert_eq!(
+        start.unknown,
+        ["later-0001-a", "later-0002-b", "test-0002-release"]
+    );
+    m.unlock().await?;
+    Ok(())
+}
