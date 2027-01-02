@@ -333,8 +333,9 @@ fn the_change_log_upgrades_a_database_with_tenants_in_place() -> Result {
         let older = control
             .schema_version(&zn_server::migrate::ids(&previous))
             .await?;
-        assert!(
+        assert_eq!(
             older.newer,
+            [CHANGES_MIGRATION],
             "the ledger holds an id the older binary does not know"
         );
         let across = AppRole::new(zn_sql::Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;

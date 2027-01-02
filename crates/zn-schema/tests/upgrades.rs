@@ -826,6 +826,7 @@ fn numbered_plan(installed: &Value, target: &Value, held: bool) -> Result<Plan, 
         older_files: false,
         numbered_held: held,
         ids: zn_schema::Ids::Held,
+        keep_path_indexes: false,
     })
 }
 
@@ -939,6 +940,7 @@ fn an_installed_numbered_fields_index_name_is_taken_whether_or_not_it_is_built()
             older_files: false,
             numbered_held: held,
             ids: zn_schema::Ids::Held,
+            keep_path_indexes: false,
         })
         .expect_err("the name is the numbered field's");
         assert_eq!(codes(&err), [code::NAME_TAKEN], "held {held}");
@@ -1076,6 +1078,7 @@ fn ids_plan(
         older_files: false,
         numbered_held: true,
         ids,
+        keep_path_indexes: false,
     })
     .expect("plans")
 }
