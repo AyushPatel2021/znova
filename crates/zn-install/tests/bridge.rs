@@ -620,3 +620,35 @@ async fn a_shipped_record_whose_required_compute_cannot_run_holds_its_tenant() -
     assert_eq!(tags(&t, T2).await?, words(&["AA", "BB", "AA"]));
     Ok(())
 }
+
+// ── a newer zn's database | #986 ──
+
+/// The list of loose columns is the newer `zn`'s there, as everything else: a run that serves as it
+/// is does not write it, and still says which bridge waits.
+#[tokio::test]
+async fn a_run_on_a_newer_zns_database_leaves_the_loose_list_alone() -> Result {
+    let (t, executor) = database().await?;
+    move_to(&executor, &all()).await?;
+    move_to(&executor, &without()).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script(
+            "DELETE FROM zn_relaxed_column; INSERT INTO zn_migration (id) VALUES ('later-0001-x')",
+        )
+        .await?;
+    let mut known = zn_install::framework_migrations(&common::app_role()?)?;
+    known.extend(common::listings()?);
+    let known: Vec<&str> = known.iter().map(|m| m.id).collect();
+    let older =
+        Executor::new(t.owner_url(), common::app_role()?, t.db().clone()).with_framework(&known);
+    let served = move_to(&older, &without()).await?;
+    assert!(served.older && served.ran == 0, "{:?}", served.plan.steps);
+    let waiting: Vec<_> = served
+        .waiting
+        .iter()
+        .map(|h| (h.name.as_str(), h.missing.as_slice(), h.kept.is_some()))
+        .collect();
+    assert_eq!(waiting, [("joined", ["sales".to_owned()].as_slice(), true)]);
+    assert_eq!(relaxed(&t).await?, [] as [String; 0]);
+    Ok(())
+}

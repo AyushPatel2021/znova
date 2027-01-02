@@ -378,7 +378,7 @@ mod tests {
             vec![
                 [
                     vec![None, None, None, None, None],
-                    vec![None, None, None, None],
+                    vec![None, None, None, None, None],
                 ]
                 .concat(),
             ],
@@ -406,7 +406,7 @@ mod tests {
                         Some(Value::Int(0)),
                         Some(Value::Json(serde_json::json!([]))),
                     ],
-                    vec![None, None, None, None],
+                    vec![None, None, None, None, None],
                 ]
                 .concat(),
             ],
@@ -419,7 +419,7 @@ mod tests {
                         Some(Value::Int(0)),
                         Some(Value::Json(serde_json::json!([2]))),
                     ],
-                    vec![None, None, None, None],
+                    vec![None, None, None, None, None],
                 ]
                 .concat(),
             ],
@@ -434,7 +434,7 @@ mod tests {
                 Some(Value::Int(0)),
                 Some(Value::Json(serde_json::json!([]))),
             ],
-            vec![None, None, None, None],
+            vec![None, None, None, None, None],
         ]
         .concat();
         assert!(
@@ -448,7 +448,7 @@ mod tests {
         let at = |n: i64| {
             let mut row = head(&[], false).to_vec();
             row[3] = Some(Value::Int(n));
-            row.extend([None, None, None, None]);
+            row.extend([None, None, None, None, None]);
             decode(vec![row]).map(|v| v.unsynced)
         };
         assert_eq!(

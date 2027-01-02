@@ -1048,17 +1048,16 @@ fn unwanted_path_indexes_are_kept_for_a_newer_binary_but_not_unbound_ones() {
     let keeping = |target: &[Manifest], installed: &BTreeSet<PathIndex>| {
         let (_, catalog) = plan(&full(), &full(), Some(installed));
         zn_schema::plan(&zn_schema::PlanInput {
-            installed: &full(),
-            catalog: &catalog,
-            target,
-            retired: &Retired::default(),
-            app_role: &common::app_role(),
             path_indexes: Some(installed),
-            path_indexes_recorded: None,
-            older_files: false,
             numbered_held: true,
-            ids: zn_schema::Ids::Held,
             keep_path_indexes: true,
+            ..zn_schema::PlanInput::new(
+                &full(),
+                &catalog,
+                target,
+                &Retired::default(),
+                &common::app_role(),
+            )
         })
         .unwrap_or_else(|e| panic!("{e}"))
     };

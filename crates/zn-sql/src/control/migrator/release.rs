@@ -304,9 +304,9 @@ pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
             state: state.clone(),
             numbered_indexes: *numbered,
             ids_always: *ids,
-            steps: json_of(steps),
-            held: json_of(held),
-            loose: json_of(loose),
+            steps: json_of(steps.as_ref()),
+            held: json_of(held.as_ref()),
+            loose: json_of(loose.as_ref()),
         }),
         _ => Err(DbError::Decode(
             "a release row has another shape".to_owned(),
@@ -315,7 +315,7 @@ pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
 }
 
 /// The document of a nullable `jsonb` cell.
-fn json_of(cell: &Option<Value>) -> Option<serde_json::Value> {
+fn json_of(cell: Option<&Value>) -> Option<serde_json::Value> {
     match cell {
         Some(Value::Json(document)) => Some(document.clone()),
         _ => None,

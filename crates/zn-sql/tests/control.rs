@@ -1425,6 +1425,7 @@ async fn the_first_statement_names_the_ledger_ids_a_binary_does_not_know() -> Re
             control::migrator::release_numbered_column()?,
             control::migrator::release_ids_column()?,
             control::migrator::release_steps_column()?,
+            control::migrator::release_held_columns()?,
         ]
         .concat(),
     })

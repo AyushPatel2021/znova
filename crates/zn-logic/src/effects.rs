@@ -1392,6 +1392,7 @@ fn halves(fault: &PageFault, room: bool) -> bool {
         | LogicFault::Deleting { .. }
         | LogicFault::Relied { .. }
         | LogicFault::Money { .. }
+        | LogicFault::Unfilled(_)
         | LogicFault::Marked => false,
     }
 }
