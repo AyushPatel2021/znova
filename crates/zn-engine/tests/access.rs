@@ -819,3 +819,62 @@ fn a_filter_logic_gives_is_capped_parsed_and_compiled_as_its_module_wrote_it() {
         Err(vec![(code::UNKNOWN_FIELD, "/0".to_owned())])
     );
 }
+
+// ── a caller's path through a reference, and a related record's id | #989 ──
+
+/// The read rules of a related record stand inside the `EXISTS`, so one the caller cannot read
+/// answers as none: an unreadable customer matches `!=` like an empty one, and a condition on a
+/// related record's id means what the SDK says.
+#[test]
+fn a_callers_negation_through_a_relation_keeps_the_read_rules_inside() {
+    let reg = registry();
+    let user = |model: &str, filter: Json| {
+        scoped(&reg, &["sales:user"], model, Operation::Read, Some(&filter))
+            .unwrap_or_else(|e| panic!("{e:?}"))
+    };
+    let rules = "EXISTS(contacts_contact t1 ON t1.id = t0.customer WHERE t1.owner = 7)";
+    let seen = "(t2.company IN [3, 4] AND t2.owner = 7)";
+    for (filter, leaf) in [
+        (json!(["customer.name", "!=", "Acme"]), "t2.name = 'Acme'"),
+        (json!(["customer.name", "=", null]), "t2.name IS NOT NULL"),
+        (json!(["customer.owner", "not_in", [1]]), "t2.owner IN [1]"),
+    ] {
+        assert_eq!(
+            user("sales:order", filter.clone()),
+            format!(
+                "({rules} AND NOT EXISTS(contacts_contact t2 ON t2.id = t0.customer WHERE ({seen} AND {leaf})))"
+            ),
+            "{filter}"
+        );
+    }
+    // A reference at the end of the path: guarded inside, by the opposite operator.
+    assert_eq!(
+        user("sales:order_line", json!(["order.customer", "!=", 5])),
+        "NOT EXISTS(sales_order t1 ON t1.id = t0.order WHERE (EXISTS(contacts_contact t3 ON t3.id = t1.customer WHERE t3.owner = 7) AND (EXISTS(contacts_contact t2 ON t2.id = t1.customer WHERE (t2.company IN [3, 4] AND t2.owner = 7)) AND t1.customer = 5)))"
+    );
+    let contact = |filter: Json| {
+        scoped(
+            &reg,
+            &["contacts:user"],
+            "contacts:contact",
+            Operation::Read,
+            Some(&filter),
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"))
+    };
+    let own = "(t0.company IN [3, 4] AND t0.owner = 7)";
+    assert_eq!(
+        contact(json!(["employees.id", "!=", 5])),
+        format!(
+            "({own} AND EXISTS(contacts_contact t1 ON t1.employer = t0.id WHERE (t1.id != 5 AND (t1.company IN [3, 4] AND t1.owner = 7))))"
+        )
+    );
+    // Tags have no read rule: the link alone answers.
+    assert_eq!(
+        contact(json!(["tags.id", "!=", 5])),
+        format!(
+            "({own} AND EXISTS(contacts_contact__tags t1 ON t1.source = t0.id WHERE t1.target != 5))"
+        )
+    );
+    assert_eq!(contact(json!(["tags.id", "=", null])), "FALSE");
+}

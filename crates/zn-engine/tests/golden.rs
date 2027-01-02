@@ -3,7 +3,7 @@
 mod common;
 
 use common::{compile, ctx, errors, registry};
-use serde_json::json;
+use serde_json::{Value as Json, json};
 use zn_engine::check::code;
 use zn_engine::compile::Compiler;
 use zn_engine::filter::Filter;
@@ -431,4 +431,218 @@ fn a_delete_job_term_shows_every_column_it_reads() {
         refs: vec![(col("parent"), id("contacts_contact"))],
     })));
     assert_eq!(common::show(&term), "CASCADE(t0.id, t0.parent)");
+}
+
+// ── an empty reference on the path, and the id of a related record | #989 ──
+
+/// What `filter` on the contact compiles to, each beside the text it must have.
+fn on_contact(cases: &[(Json, &str)]) {
+    let reg = registry();
+    for (filter, want) in cases {
+        let got = compile(&reg, "contacts:contact", filter, "sales");
+        assert_eq!(got, *want, "{filter}");
+    }
+}
+
+#[test]
+fn through_references_an_operator_that_keeps_empty_values_is_not_of_its_opposite() {
+    on_contact(&[
+        (
+            json!(["employer.name", "!=", "Acme"]),
+            "NOT EXISTS(contacts_contact t1 ON t1.id = t0.employer WHERE t1.name = 'Acme')",
+        ),
+        (
+            json!(["employer.owner", "not_in", [1, 2]]),
+            "NOT EXISTS(contacts_contact t1 ON t1.id = t0.employer WHERE t1.owner IN [1, 2])",
+        ),
+        // True: the renderer folds it.
+        (
+            json!(["employer.owner", "not_in", []]),
+            "NOT EXISTS(contacts_contact t1 ON t1.id = t0.employer WHERE FALSE)",
+        ),
+        (
+            json!(["employer.name", "=", null]),
+            "NOT EXISTS(contacts_contact t1 ON t1.id = t0.employer WHERE t1.name IS NOT NULL)",
+        ),
+        (
+            json!(["employer.name", "!=", null]),
+            "EXISTS(contacts_contact t1 ON t1.id = t0.employer WHERE t1.name IS NOT NULL)",
+        ),
+        (
+            json!(["employer.last_contacted", "!=", "2024-01-10"]),
+            "NOT EXISTS(contacts_contact t1 ON t1.id = t0.employer WHERE (t1.last_contacted >= local 2024-01-10 Europe/Brussels AND t1.last_contacted < local 2024-01-11 Europe/Brussels))",
+        ),
+        // Once, at the first reference: deeper hops stay positive.
+        (
+            json!(["employer.employer.name", "!=", "X"]),
+            "NOT EXISTS(contacts_contact t1 ON t1.id = t0.employer WHERE EXISTS(contacts_contact t2 ON t2.id = t1.employer WHERE t2.name = 'X'))",
+        ),
+        (
+            json!(["employer.employer", "!=", 5]),
+            "NOT EXISTS(contacts_contact t1 ON t1.id = t0.employer WHERE t1.employer = 5)",
+        ),
+        (
+            json!(["employer.employer.id", "=", null]),
+            "NOT EXISTS(contacts_contact t1 ON t1.id = t0.employer WHERE t1.employer IS NOT NULL)",
+        ),
+        // The reference's own column is no hop.
+        (json!(["employer", "!=", 5]), "t0.employer != 5"),
+        (json!(["employer.id", "!=", 5]), "t0.employer != 5"),
+        (json!(["employer.id", "=", null]), "t0.employer IS NULL"),
+        (
+            json!({"not": ["employer.name", "!=", "Acme"]}),
+            "NOT NOT EXISTS(contacts_contact t1 ON t1.id = t0.employer WHERE t1.name = 'Acme')",
+        ),
+    ]);
+}
+
+#[test]
+fn a_reference_before_a_relation_flips_only_when_the_relation_ends_the_path() {
+    on_contact(&[
+        (
+            json!(["employer.tags", "!=", 5]),
+            "NOT EXISTS(contacts_contact t1 ON t1.id = t0.employer WHERE EXISTS(contacts_contact__tags t2 ON t2.source = t1.id WHERE t2.target = 5))",
+        ),
+        (
+            json!(["employer.tags", "not_in", [5]]),
+            "NOT EXISTS(contacts_contact t1 ON t1.id = t0.employer WHERE EXISTS(contacts_contact__tags t2 ON t2.source = t1.id WHERE t2.target IN [5]))",
+        ),
+        (
+            json!(["employer.tags", "=", null]),
+            "NOT EXISTS(contacts_contact t1 ON t1.id = t0.employer WHERE EXISTS(contacts_contact__tags t2 ON t2.source = t1.id WHERE TRUE))",
+        ),
+        (
+            json!(["employer.employees", "=", null]),
+            "NOT EXISTS(contacts_contact t1 ON t1.id = t0.employer WHERE EXISTS(contacts_contact t2 ON t2.employer = t1.id WHERE TRUE))",
+        ),
+        // Some related record: an empty reference has none.
+        (
+            json!(["employer.tags.name", "!=", "x"]),
+            "EXISTS(contacts_contact t1 ON t1.id = t0.employer WHERE EXISTS(contacts_contact__tags t2 ON t2.source = t1.id WHERE EXISTS(contacts_tag t3 ON t3.id = t2.target WHERE t3.name != 'x')))",
+        ),
+        (
+            json!(["employer.tags.id", "!=", 5]),
+            "EXISTS(contacts_contact t1 ON t1.id = t0.employer WHERE EXISTS(contacts_contact__tags t2 ON t2.source = t1.id WHERE t2.target != 5))",
+        ),
+        // Inside the related record.
+        (
+            json!(["orders.customer.name", "!=", "X"]),
+            "EXISTS(sales_order t1 ON t1.customer = t0.id WHERE NOT EXISTS(contacts_contact t2 ON t2.id = t1.customer WHERE t2.name = 'X'))",
+        ),
+    ]);
+}
+
+#[test]
+fn the_id_of_a_related_record_is_compared_as_written() {
+    on_contact(&[
+        (
+            json!(["tags.id", "!=", 5]),
+            "EXISTS(contacts_contact__tags t1 ON t1.source = t0.id WHERE t1.target != 5)",
+        ),
+        (
+            json!(["tags.id", "not_in", [5]]),
+            "EXISTS(contacts_contact__tags t1 ON t1.source = t0.id WHERE (t1.target NOT IN [5] OR t1.target IS NULL))",
+        ),
+        (json!(["tags.id", "=", null]), "FALSE"),
+        (
+            json!(["tags.id", "!=", null]),
+            "EXISTS(contacts_contact__tags t1 ON t1.source = t0.id WHERE TRUE)",
+        ),
+        (
+            json!(["employees.id", "!=", 5]),
+            "EXISTS(contacts_contact t1 ON t1.employer = t0.id WHERE t1.id != 5)",
+        ),
+        (
+            json!(["employees.id", "not_in", [5]]),
+            "EXISTS(contacts_contact t1 ON t1.employer = t0.id WHERE (t1.id NOT IN [5] OR t1.id IS NULL))",
+        ),
+        (json!(["employees.id", "=", null]), "FALSE"),
+        // The bare relation is the whole set.
+        (
+            json!(["employees", "!=", 5]),
+            "NOT EXISTS(contacts_contact t1 ON t1.employer = t0.id WHERE t1.id = 5)",
+        ),
+    ]);
+}
+
+/// The operator a message names is the one the author wrote, never the opposite it compiles with.
+#[test]
+fn a_refused_operator_is_named_as_it_was_written() {
+    let reg = registry();
+    let ctx = ctx();
+    let filter = Filter::from_json(&json!(["employer.is_company", "not_in", [true]]))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let refused = Compiler::new(&reg, &ctx)
+        .filter(common::handle(&reg, "contacts:contact"), &filter, "sales")
+        .err()
+        .unwrap_or_default();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].code, code::OPERATOR);
+    assert!(
+        refused[0].message.contains("\"not_in\""),
+        "{}",
+        refused[0].message
+    );
+}
+
+/// A filter whose match refuses follows the same meaning: an order with no customer is locked by a
+/// condition that is not met through the customer.
+#[test]
+fn a_denying_filter_locks_a_record_with_an_empty_reference() {
+    let reg = registry();
+    let ctx = ctx();
+    let filter = Filter::from_json(&json!(["customer.is_company", "!=", true]))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let locked = Compiler::new(&reg, &ctx)
+        .denying_filter(common::handle(&reg, "sales:order"), &filter, "sales")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        common::show(&locked),
+        "NOT EXISTS(contacts_contact t1 ON t1.id = t0.customer WHERE t1.is_company = true)"
+    );
+}
+
+/// The decimal text of a whole number binds the number (#990); any other text is refused.
+#[test]
+fn a_whole_number_may_be_written_as_its_decimal_text() {
+    on_contact(&[
+        (json!(["owner", "=", "7"]), "t0.owner = 7"),
+        (
+            json!(["owner", ">", "-9223372036854775808"]),
+            "t0.owner > -9223372036854775808",
+        ),
+        (
+            json!(["owner", "in", ["9007199254740993", 2]]),
+            "t0.owner IN [9007199254740993, 2]",
+        ),
+        (json!(["employer", "=", "5"]), "t0.employer = 5"),
+        (json!(["id", "!=", "0"]), "t0.id != 0"),
+        (
+            json!(["tags", "in", ["4"]]),
+            "EXISTS(contacts_contact__tags t1 ON t1.source = t0.id WHERE t1.target IN [4])",
+        ),
+    ]);
+    let reg = registry();
+    for bad in [
+        "01",
+        "+1",
+        " 1",
+        "1.0",
+        "1e3",
+        "-0",
+        "",
+        "9223372036854775808",
+    ] {
+        for (filter, at) in [
+            (json!(["owner", "=", bad]), "/2"),
+            (json!(["employer", "=", bad]), "/2"),
+            (json!(["owner", "not_in", ["1", bad]]), "/2/1"),
+        ] {
+            assert_eq!(
+                errors(&reg, "contacts:contact", &filter, "sales"),
+                [(code::VALUE_TYPE, at.to_owned())],
+                "{filter}"
+            );
+        }
+    }
 }

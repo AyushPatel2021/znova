@@ -287,10 +287,17 @@ registry reads its sizes from the file), then PR 4 drops the top-level sizes, th
 Deletes judged on settled values and one settle order (#984, #992; decisions 2.3): a delete settles the stored values
 its rule reads before it is judged, an unreadable record answers like a missing one there too, and every settle runs the
 compute groups by the plan's rank, so each reads final values and is written once
-(`crates/zn-server/tests/settle_order.rs`).
+(`crates/zn-server/tests/settle_order.rs`). A unique rule on a stored compute that the settle breaks answers the
+rule's `409 ZN-H416` like any other, and the answer names only fields the request gave (#1089; decisions 3 "A rule the
+settle breaks"; `crates/zn-server/tests/unique_settle.rs`).
 What reads the date a numbering fills runs in the same write (#1010; decisions 7.17 "As built"): an update that fills it
 names it as written on those records only, and a create gives it to its own computes before the insert. Next on
 sequences: #1011.
+Conditions mean the same everywhere (#989, #990, #991; decisions 4 "Filters"): through references `!=`, `not_in` and
+`= null` answer as `not` of their opposite, so an empty reference matches; a related record's `id` is compared as written;
+ids and ints also take their decimal text; `spec/vectors/conditions.json` holds the meaning, run against Postgres
+(`crates/zn-server/tests/conditions.rs`). A negated `EXISTS` is an anti join in reads and stays a subplan in statements
+that lock or write, which judge a changed row again.
 
 ## Tooling, private research, release checklist
 
