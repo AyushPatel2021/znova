@@ -996,8 +996,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
       read waits can miss twice and answer "not found"; a third read would only move that limit, and the caller's
       next try finds it. A model that follows its parent's rules always has such a rule; a delete job's term is none:
       it looks up the job's rows by the values the record has after the wait (tried on Postgres 18 too). The other
-      way round, a rule that asks for no related row can pass for a moved record: the
-      `DELETE` judges it again, as a later statement on a row now held, and deletes nothing.
+      way round, a rule that asks for no related row is judged on the moved record itself (section 4 "Filters", "A
+      negated `EXISTS`", #989), though with the related rows of before the wait: what changed in those, the
+      `DELETE` judges again, as a later statement on a row now held, and deletes nothing.
     - *Rows below the record.* The walk's lock also takes the rows of each tag whose rows name an owner in a
       reference other than the one edge that leads to the tag (`owner_tags` in `zn_logic::effects`): a shelf's
       delete reaches order lines by their shelf, and another request can move such a line to another order

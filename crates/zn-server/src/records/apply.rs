@@ -3094,8 +3094,9 @@ impl Writer<'_> {
     /// when its new owner passes. A miss is then read once more, by a new statement that sees what was
     /// committed meanwhile. The second read follows from the rule alone, so a record the caller cannot
     /// reach and one that is not there answer after the same statements (rule 19). The other way round, a
-    /// rule that asks for no related row can pass for a record moved to an owner that has one: the
-    /// `DELETE`, a later statement on a row now held, judges it again and deletes nothing.
+    /// rule that asks for no related row is judged on the record as it is after the wait, though with the
+    /// related rows of before it: the `DELETE`, a later statement on a row now held, judges it again and
+    /// deletes nothing when one of those changed.
     async fn take(
         &self,
         model: &Model,
