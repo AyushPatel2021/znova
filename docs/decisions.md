@@ -1805,8 +1805,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
   - *When it runs.* On every created row. On an update or a write-set op, only for rows whose op sets a field
     the condition names: the verdict depends on who writes, and judging untouched fields again would stop a
     colleague with fewer companies from editing a note. A field is set when the op names it, even with the value
-    it already holds, so no old value is read (lead, 2026-12-26). System columns count when the write path sets
-    them: `created_by` and `created_at` on a create, `version`, `updated_at` and `updated_by` on every update, so
+    it already holds, so no old value is read (lead, 2026-12-26). A series date counts on a record whose date the
+    write fills (7.17 part 2, #1010), never one that had it: that date is an untouched field, and the read of
+    the record's version tells which it is. System columns count when the write path sets them: `created_by` and
+    `created_at` on a create, `version`, `updated_at` and `updated_by` on every update, so
     a check naming `updated_by` runs on every update. A relation delta that sets a child's inverse field sets it on the
     child. Shipped data, demo data, generators and the install's recomputes have no caller, so caller checks
     never run there. Every channel with a caller (UI, API, import, AI proposals, actions, jobs) runs them
@@ -4197,7 +4199,8 @@ only wake a worker sooner.
       groups with nothing between them. A settle runs what is due of the lowest rank, notes at once what that
       made due, and takes the lowest rank again. So a group runs after everything that can still change what it
       reads, whatever was due from the start and however long the chain, and outside a loop it runs once. A loop
-      runs its groups together until none of them is due, and what reads the loop runs after it. Every settle
+      runs its groups together until none of them is due, and what reads the loop runs after it; a total in it
+      whose rows mix currencies waits for the others (7.20 part 5 "Mixing, at run time"). Every settle
       uses it: the end of a set, before a delete, a schedule and a module's shipped data.
       Before, a settle ran all due groups at once in (model, group) order, round by round. A compute due from
       the start then ran on a value about to change: it could fail there and refuse a set that ends right, it
@@ -7642,7 +7645,8 @@ measured unless marked as a guess.
     **Built, not wired (2026-12-29, #938).** No production code runs this SQL path, nor the delta recompute below:
     nothing outside tests reads `Plan::formulas`, every write sends `computed` empty, and `Recompute` and `Adjust`
     run only in tests and benches. Until it is wired, the bundle computes formulas and sums in the settle: each
-    child write recomputes the whole sum, and a mixed sum answers `422 ZN-H423` (`ZN-H871` in its message).
+    child write recomputes the whole sum, and a mixed sum answers `422 ZN-H423` (`ZN-H871` in its message; in a
+    built module since #996, 7.20 part 5 "Mixing, at run time").
   - Formula rounding modes and the shared vectors (2026-12-06, C1b part 1): `mul` with a `scale`, `div` and `round` take an optional `mode` (the six names of
     `@znova/sdk/decimal` `Rounding`), written into the manifest only when it is not `half_up`, so every
     manifest without one keeps its bytes and each formula has one form; the schema refuses it on `add`, `sub` and an exact `mul`, and an explicit `half_up` anywhere. SDK:
@@ -21442,7 +21446,8 @@ time zone.
   sets `<date> = COALESCE(<date>, <today>)` on the rows it leaves at a `when` value whose number is still null (a
   `CASE` in its `SET`, so other rows keep their date), so the fill is an
   ordinary value of the caller's own statement, written before the recomputes. A stored compute that reads the date
-  (a due date 30 days on, a period label) therefore sees the filled value in the same transaction, and the change
+  (a due date 30 days on, a period label) therefore sees the filled value in the same transaction ("As built",
+  "What reads a filled date", #1010), and the change
   log, the version and realtime see the fill as one more field of that write (part 3 "What the draw writes"). Chosen
   over refusing the write: a quotation saved without a date can still be confirmed, and the record then shows the
   date its number's period came from, so an auditor never sees `ORD-2612-0001` beside an empty date or a date in
@@ -21465,7 +21470,8 @@ time zone.
   adds no column and no setting of its own, and validating a zone name is 7.20's. Until 7.20 is built, the zone is
   UTC. `<today>` is read inside the writing statement itself (the insert or update that fills a date, and the draw):
   the scalar subquery `(now() AT TIME ZONE COALESCE((SELECT tz FROM zn_tenant_locale WHERE tenant_id = $tenant),
-  'UTC'))::date` on the table's tenant-led key, `now()` being the transaction's start. So it costs 0 statements, is
+  'UTC'))::date` on the table's tenant-led key, `now()` being the transaction's start. So it costs 0 statements
+  (but one on a create whose own stored computes read the date: "As built", "What reads a filled date"), is
   the same for every writer (a person, a role run, a job, an import page, shipped data, a 7.14 or 7.18 run, with a
   principal or without one), and two instances never disagree: no cached zone, no TTL skew (review of 2026-12-23,
   replacing a zone carried by the principal, which role runs, imports and shipped data do not have). Control tables (7.10) are not used: they are
@@ -22034,6 +22040,37 @@ counts, the measured contention, the names of the functions and settings it adde
   a second run plans nothing); consistency (what the releases record is the planner's only input); limits and timeouts (each count statement bounded, pages of
   500 tenants, two round trips each); scale (O(tenants) only on this failure path, the concurrent build never
   blocks writers); cache, queue, shard, replication: none.
+- What reads a filled date (#1010; lead, 2026-12-31). A write that fills a date names it as a field it wrote, so
+  everything that reads it runs; before, a due date computed from it stayed empty for good.
+  - *An update* (the record API, an op of a write set, a run, shipped data) that sets the `when` field to one of
+    its values (`Model::date_fills`) reads the date and the number in the statement that reads the record's version
+    (a run's locking read), which the version compare or the lock keeps true until the write. Both null, the write
+    fills the date (the same test as the fill in its SQL, `DateFill::fills`), and stored computes, logic constraints
+    and the caller checks (2.2) that read it follow on that record. Otherwise the date is a field the write did not
+    touch, and nothing is recomputed or judged for it: one that was set, and an empty one beside a number outside the
+    format that an administrator gave (`LEGACY-7`), which the draw skips. Refused (lead, 2026-12-31): naming the
+    date whatever it held. A clerk confirming an order a manager had dated would then be refused for a date the
+    clerk never touched, and so would sending `confirmed` again to a numbered order. In a run each record is taken
+    alone, and a relation is still walked once for the run (`Effects::note_filling`).
+  - Two questions are asked before that read and count a date the write may fill: whether a run's records go
+    together (2.3 "Writes in runs") and whether a later op may still change an amount (7.20 part 4). Their only
+    cost is a run that goes op by op, or a re-fit that waits for the settle.
+  - *A create* gives the date before its stored computes run, inside `zn_logic::prepare`, after the function
+    defaults: a default of the date wins, and a default of the `when` field makes the row due. A row that gives no
+    number, draws at this insert and has no date gets the day `Tx::today` reads with the expression the insert fills
+    with, never a time zone rule in Rust; `now()` is fixed in a transaction, so both agree. So a required computed
+    date, or a compute that refuses an empty one, works on a create straight into the numbered state. Constraints,
+    caller checks and other models' computes run after the insert and read the stored date. The insert's own fill
+    stays: it keeps a value and fills the rest. Refused: noting the filled rows after the insert (a required value
+    would have failed already, and every relation would be walked twice).
+  - *Statements* (rule 17): none where nothing reads the date. A create whose own stored computes read it: one,
+    for the day, once per transaction whatever the number of creates. A confirm that fills a date a caller check
+    reads: that check's one; none when the order had its date. Else the recompute that was missing. A bulk confirm
+    goes op by op when a logic path from the date passes the model twice (2.3 "Writes in runs"), as for any written
+    field.
+  - Shipped data records only what the module ships, so a filled date stays the tenant's own. Values left stale
+    before this change are not repaired: they heal when an input changes. No `SYNC_VERSION` raise by hand:
+    `load.rs` is one of the sources its key hashes.
 - Repeated numbers name their tenants, and hold them (2026-12-25, lead under autopilot; hardening). (1) Built:
   the run logs each tenant whose rows repeat numbers with its count (a warning with the tenant id, the field and
   the count, never a value), from the same per-tenant read (`Migrator::numbered_duplicates` returns the tenants
@@ -23723,7 +23760,14 @@ shipped with modules; screens format in the browser, documents and mail on the s
   versions (no owner approval needed, CLAUDE.md "Autopilot mode").
 - **Mixing, statically** (`ZN-E472`): a formula into a `money` or `decimal` target refuses money inputs of two
   different currency fields, and a money input reached through a `ref` path (it is in that record's currency).
-  `decimal` and `int` inputs carry no currency and mix freely.
+  `decimal` and `int` inputs carry no currency and mix freely. Into money, the rows of one relation also keep one
+  currency field, in one `sum` or in several (#996): the run-time check compares one per relation, so a second one
+  would go unchecked. For example a line with `cost` in `cost_in` and `fee` in `fee_in`: `o.lines.sum((l) =>
+  l.cost).plus(o.lines.sum((l) => l.fee))` into the order's money is refused at the second sum. The way out is to
+  store each sum in its own money field, then add the two: `costs` sums `l.cost`, `fees` sums `l.fee`, and the total is
+  `o.costs.plus(o.fees)`. Each sum is then checked against the order's currency on its own. Comparing a list of
+  currencies per relation instead would touch both evaluators, both derivations, the SQL `Mix` and the vectors, for a
+  case the two fields already cover.
 - **Mixing, at run time** (`ZN-H871`): a `sum` of a child's money field checks, in the same statement, that the
   terms do not mix currencies. Into a money target every term's currency is the owner's: the `Recompute` renders
   `bool_and(term currency = owner currency)` beside the `sum` and calls `zn_money_mixed(owner)`, which raises
@@ -23733,9 +23777,64 @@ shipped with modules; screens format in the browser, documents and mail on the s
   `count(DISTINCT term currency) > 1` raises `ZNM02`; such a sum takes the full `Recompute`, never the delta path
   (a delta cannot see the other children's currencies). Zero statements more. A `sum` of a `decimal` term has no
   check. Both statement checks here are built but not wired (2026-12-29, #938): today the bundle refuses a mixed
-  sum, `422 ZN-H423` with `ZN-H871` in its message, and recomputes the whole sum on each child write. The delta
+  sum, `422 ZN-H423` with `ZN-H871` in its message, and recomputes the whole sum on each child write. A built module
+  does so since #996: before it, the build passed the evaluator only the decimals, so its check never ran. The build
+  now derives, for a stored formula into money or a decimal, what each `sum` of its rows' money compares: the rows'
+  currency (`lines.currency`), in the order the sums are read, and into money the record's own `currency`. These
+  paths are in `depends`, after the formula's own and before a cut's decimals, so a line that changes only its
+  currency, or an order that changes its own, recomputes and checks the total; `zn check` derives the same list
+  (`ZN-E230`). The money context holds only the keys that apply. They cost no statement: one small column per row of
+  a batch already read, and they count toward the 64 paths of `ZN-E236`. The check judges what the settle has written
+  when it computes the total, so a currency a line computes from its order settles before it (2.3 "One settle
+  order": it ranks lower), and switching the order alone passes. One function that writes the line's currency
+  and also reads the order's total is a loop with it, whose groups share a rank, so the total may come first, over
+  lines still in the old currency. It waits then (2027-01-01; `Effects::may_agree_later`): a page refused for a mix
+  is put back, nothing of it written, while another group of its rank is still to run, later in the run or due
+  again by what the run wrote. Once a run wrote nothing since and only such totals are left, the total is judged on
+  what is stored, and refused if it still mixes. The 256 runs of a rank bound it as they do every loop. A page that
+  agrees pays nothing, and one that waits pays its load and call once more per run. Refusing the switch and asking
+  for a function each was written down first and dropped: the values the write leaves are valid, and nothing in
+  the answer said what to change. It judges
+  what the whole write leaves: an order with two lines in dollars is put right in one write that changes
+  both, while one that changes or deletes only one of them is refused, since the other still mixes. A delete is judged
+  on settled values (2.3), so when its rule reads a total whose rows do not agree yet, the write is refused at the
+  delete (`ZN-H871`), though a later op would have made them agree: the rule would be judged on a number that does not
+  exist. The way out is to put the delete first, or every currency change before it, that of the deleted row too: it
+  still counts at its delete. Only a formula is
+  checked: a total a `get` computes is free code, which `zn check` cannot see into, so its author compares the
+  currencies. The delta
   path stays open for `sum(lines.amount).round("currency")`: a term in the owner's currency holds
   at most its decimals, so the cut changes nothing, which the currency check guarantees.
+- **A mixed total an install meets** (#996). Before the check a stored total could add two currencies, and only a
+  person can say which one is right. The bundle refuses the whole page and names no record, but the batch the page
+  was given holds the currencies the check compares, so the install reads the records that mix from it
+  (`zn_logic::mixed::found`, the evaluators' rules over the pairs `zn_engine::money::compared` lists): no statement.
+  It then loads and computes the page's other records once more, together, in the same transaction. A page that mixes
+  costs one batch and one call more however many of its records do, and a tenant whose every record mixes costs no
+  transaction more. Halving the page down to each record was built first and dropped: 1,000,000 records that all mix
+  would have been about 2,000,000 page tries under the migration lock. Then, as for an amount that does not fit its
+  currency (`ZN-H870`, part 15):
+  - a total the tenant had before this release keeps its stored value, whatever formula gave it. The record is
+    counted, the first ten ids are logged (code `ZN-H871`) and `zn migrate` prints them (`mixed_totals` in `--json`);
+    the tenant moves. A record that the data of two modules or two rounds of one settle reach counts once
+    (`mixed::Kept`). The next write that reaches such a total answers `ZN-H871` until its rows agree.
+  - a total whose column is new has no value to keep, so the tenant is held (`ZN-M160`, naming the record), and the
+    others carry on. Its recompute pass decides that. The data step, which runs before the passes, leaves such a
+    total as it is: the release may also compute the currencies of its rows, and a hold there would repeat on every
+    run, with a computed currency nobody can edit. Only a total of a record the data itself creates holds there.
+    For the same reason a pass replaces what the data step kept of its totals, with nothing too: a total it then
+    computed is not reported as kept. During an install this holds outside a loop only: each group gets one pass, so a
+    total in a loop may be judged before the pass that computes its rows' currencies (#1001 is about those passes).
+    The hold drops the progress of the tenant's recompute steps in its own transaction (`record::clear_recomputes`):
+    an older total over the same rows may have ended its pass with the mixed value kept, and the run after the fix
+    must read it again.
+
+  Whether the column is new comes from the tenant's own record of each module (`recompute::had_before`: the field's
+  stable id was there with a column; a model or an extension's target the release renames is followed by its stable
+  id), read before the data step anyway. A stored value alone does not tell: a new
+  required field starts at its default, and that `0` would read like a total. Only a formula's refusal counts
+  (`zn_logic::mixed::refused`): a module's own function that throws the same text stops the run, like any other error
+  of its logic.
 - **SQL rendering of a currency cut.** `half_up` is `round(x, d)` and `down` `trunc(x, d)`, both taking an integer
   expression. The other four modes and `div` take `10^d` from `zn_pow10(d int)`, created by a framework migration:
   one `LANGUAGE sql IMMUTABLE PARALLEL SAFE` expression, not `STRICT` and with no `SET` clause, so the planner can
@@ -24161,8 +24260,9 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   formula that cuts to the currency gets `{ decimals: "<ref>.<decimals field>" }` as its context and that path in
   its shape, and `finish` adds the path to its `depends`, last, unless the formula reads it already (it stays where
   it is), reading the dependencies' manifests only when a formula cuts to the currency. No capability, or a money
-  field whose reference does not reach the capability's model, is `ZN-E473` at the build. The glue passes no `terms`
-  yet: the children's currencies, their recompute trigger and the SQL check come with MO2. No shipped module cuts
+  field whose reference does not reach the capability's model, is `ZN-E473` at the build. The glue passed no `terms`
+  until #996, which derives them with their recompute trigger (part 5 "Mixing, at run time"); a decimal target's
+  context names no `currency`, and both evaluators check its rows without one; the SQL check came with MO2. No shipped module cuts
   to the currency before MO2 (`ZN-E470`/`ZN-E471` still refuse one), so no shipped depends change; `modules/base`
   0.6.1 and the sales example 0.2.3 only carry the new library in their bundles. zn-engine's `ZN-E230` comparison
   (`check/authoring.rs`, a formula's `depends` equal to `Formula::paths()`) must accept this derived list, the paths
@@ -29259,6 +29359,27 @@ measurement asks for one).
   turned a run red. The check that each member's library builds alone is its own job, `members`, beside `rust`
   (2026-12-24, measured review: it took 56 s on the rust job's critical path). It restores the rust job's cargo
   cache and never saves it. It is a required check of `main` (owner, 2026-12-29).
+- **Branch checks: a hosted runner compiles for a branch before its pull request** (#1090, lead, 2027-01-02). The
+  builders' machine has room for two compiling Rust builders and one build lock, so finished branches waited hours for
+  a place, and a pull request opened only to compile costs a full CI run and an email to the owner when it is red. A
+  manual workflow (`branch-check.yml`) runs clippy and the tests of named crates on the branch it is started on, and
+  `tools/branch_check.py` starts it, waits and prints the answer. The choices:
+  - *Not a gate, and it cannot pass for one.* It starts by `workflow_dispatch` alone and its job has a name no job of
+    `ci.yml` has, because a required check is matched by name and a run by hand reports on the same commit as the pull
+    request. CI on pull requests and on `main` is unchanged, and nothing reads a branch check's verdict but the person
+    or agent who asked.
+  - *Green run, verdict in a file.* A failed test there is an answer, not an accident, and every red run emails the
+    owner. So the run is green, its name says "not a gate", and only the complete verdict of the pushed commit counts:
+    missing, unfinished, of another commit or of other arguments is a failure, never a pass.
+  - *`try/` branches skip the push hook's clippy*, which would take the lock this is there to free. Only when every
+    pushed ref goes to `refs/heads/try/`; the repository checks still run, and the `repo` job fails a pull request from
+    such a branch, so the work is pushed again under its own name, with clippy, before it can merge.
+  - *The same build as CI:* its steps are the `rust` job's, held equal by `tools/check_repo.py`. Rejected: one reusable
+    workflow for both, which would rename the required check "fmt, clippy, test" (`caller / called`) and put the
+    required job's steps behind inputs. Caches are restored and never saved, so these runs cannot push `main`'s out of
+    the repository's cache limit.
+  - Rejected: a draft pull request per branch (the whole suite, and red emails), a second machine (money and care), and
+    dropping the hook's clippy for every branch (it stopped red runs that happened twice).
 - **Scheduled whole-system reviews, read-only and measured in turns** (owner, 2026-12-14). Agents building
   one feature at a time each see only their part, so problems between parts and slow drift from these rules
   go unseen. Reviews run on a clock (owner, 2026-12-29): a read-only code review every 3 to 4 days and a measured
