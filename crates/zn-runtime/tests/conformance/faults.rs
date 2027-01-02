@@ -337,3 +337,69 @@ pub fn stack_overflow_at_the_maximum_limit<E: LogicEngine>(engine: &E) {
         std::panic::resume_unwind(panic);
     }
 }
+
+/// A regular expression that backtracks far past the deadline runs inside one builtin, and the engine asks for the
+/// deadline there too: `logic.timeout`, which logic cannot catch, and the runtime is retired.
+pub fn regexp_backtracking_times_out<E: LogicEngine>(engine: &E) {
+    let code = engine.compile(&source("limits.js")).expect("compile");
+    for function in ["regexp_backtracking", "regexp_backtracking_caught"] {
+        let mut logic = engine.instantiate(&code, &limits()).expect("instantiate");
+        let call = Call::new(function, Batch::new(0), Expect::Json).cpu(Duration::from_millis(50));
+        fails(&mut logic, &call, LogicCode::Timeout);
+        assert!(logic.poisoned(), "{function}");
+        fails(
+            &mut logic,
+            &Call::new("ok", Batch::new(0), Expect::Json),
+            LogicCode::Unavailable,
+        );
+    }
+}
+
+/// Recursion inside the engine's own builtins stops at the stack limit like recursion of logic does: an
+/// error logic can catch, and the runtime stays usable. The thread has twice the engine's limit, the
+/// least a pool accepts (`PoolConfig::thread_stack_bytes`), so a builtin that recursed without the
+/// engine's check would overflow it and abort the whole test process.
+pub fn native_recursion_ends_catchable<E: LogicEngine>(engine: &E) {
+    const RANGE: (&str, &str) = ("RangeError", "Maximum call stack size exceeded");
+    let joined = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("native-recursion".into())
+            .stack_size(2 * limits().stack_bytes)
+            .spawn_scoped(scope, || {
+                let mut logic = load(engine, "limits.js");
+                for (kind, (name, message)) in [
+                    ("parse", RANGE),
+                    ("stringify", RANGE),
+                    ("proxy", RANGE),
+                    ("bound", RANGE),
+                    ("join", RANGE),
+                    ("flat", RANGE),
+                    ("regexp", ("SyntaxError", "stack overflow")),
+                ] {
+                    let call = |caught: bool| {
+                        Call::new("native_recursion", Batch::new(0), Expect::Json)
+                            .params(json!({ "kind": kind, "caught": caught }))
+                    };
+                    let err = fails(&mut logic, &call(false), LogicCode::Error);
+                    assert_eq!(err.message, message, "{kind}");
+                    assert!(!logic.poisoned(), "{kind}");
+                    assert_eq!(
+                        ok(&mut logic, &call(true)),
+                        Output::Json(json!(format!("{name}: {message}"))),
+                        "{kind}"
+                    );
+                    assert!(!logic.poisoned(), "{kind}, caught");
+                    assert_eq!(
+                        ok(&mut logic, &Call::new("ok", Batch::new(0), Expect::Json)),
+                        Output::Json(json!("still alive")),
+                        "{kind}"
+                    );
+                }
+            })
+            .expect("a thread with twice the stack limit")
+            .join()
+    });
+    if let Err(panic) = joined {
+        std::panic::resume_unwind(panic);
+    }
+}
