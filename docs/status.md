@@ -281,6 +281,9 @@ Module tests (#1033; decisions 4 "Module authoring", structure 3): a module's te
 (`tests/models/user.test.ts`), and nowhere else. `zn-build` leaves `tests/` out of its copy and refuses a test in another
 folder, `zn test` runs `tests/{lib,models,logic}/` and refuses what no runner reads, `zn new model` writes the new place,
 `check_repo.py` holds the mirror both ways, and the nine tests of `modules/base` moved with no dist change.
+What reads the date a numbering fills runs in the same write (#1010; decisions 7.17 "As built"): an update that fills it
+names it as written on those records only, and a create gives it to its own computes before the insert. Next on
+sequences: #1011.
 
 ## Tooling, private research, release checklist
 

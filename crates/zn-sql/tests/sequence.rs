@@ -1398,3 +1398,16 @@ async fn a_draw_that_only_keeps_numbers_counts_none() -> Result {
     );
     Ok(())
 }
+
+/// The day read ahead of an insert is the one its fill writes, in the same transaction (#1010).
+#[tokio::test]
+async fn the_day_read_ahead_is_the_one_the_fill_writes() -> Result {
+    let test = migrated().await?;
+    let tx = test.db().begin(TenantId(1)).await?;
+    let day = tx.today().await?;
+    insert_docs(&tx, &[(1, None, None)], true).await?;
+    tx.commit().await?;
+    let rows = docs(test.db(), 1).await?;
+    assert_eq!(rows[0].3.clone().map(Value::Date), Some(day));
+    Ok(())
+}
