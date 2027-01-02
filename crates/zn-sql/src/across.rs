@@ -24,8 +24,8 @@
 //!   which creates the table).
 //! - [`Db::parked_tenants`] (`zn_parked_tenants`): the ids of the tenants holding parked jobs (a
 //!   suspended tenant's jobs set aside, #753), nothing else, a keyset page in tenant order over
-//!   `zn_job__parked__ix`, so a worker finds the tenants to make due again without a read per tenant
-//!   (decisions 7.1 "Parked jobs listed across tenants"). [`parked_migrations`] creates it
+//!   `zn_job__parked_kind__ix`, so a worker finds the tenants to make due again without a read per
+//!   tenant (decisions 7.1 "Parked jobs listed across tenants"). [`parked_migrations`] creates it
 //!   (`sql-0016-parked-tenants`, after zn-jobs' list, which creates the index).
 //! - [`Db::behind_tenants`] (`zn_behind_tenants`): the ids of the tenants, held or not, that have
 //!   not finished the data steps of a release (no finished data half recorded since it was, nor one
@@ -1100,9 +1100,9 @@ pub const MAX_PARKED_LIMIT: u32 = 10_000;
 /// The body of `zn_parked_tenants(after int8, "limit" int4)`: the ids of the tenants after `after`
 /// (from the first when it is null), in tenant order, holding a parked job, at most `limit` (clamped
 /// to `1..=MAX_PARKED_LIMIT` again), and nothing else (CLAUDE.md rule 8). A loose index scan over the
-/// partial index `zn_job__parked__ix (tenant_id) WHERE state = 'parked'`: one descent per listed
-/// tenant, whatever its number of parked jobs; no other row of the queue is in the index, so with
-/// nothing parked it is one empty probe.
+/// partial index `zn_job__parked_kind__ix (tenant_id, kind) WHERE state = 'parked'`: one descent per
+/// listed tenant, whatever its number of parked jobs; no other row of the queue is in the index, so
+/// with nothing parked it is one empty probe.
 pub const PARKED_TENANTS_BODY: &str = "WITH RECURSIVE walk (tenant_id) AS (
   (SELECT j.tenant_id FROM zn_job AS j
    WHERE j.state = 'parked' AND j.tenant_id > coalesce($1, (-9223372036854775807 - 1))
@@ -1162,8 +1162,8 @@ pub fn parked_function(app_role: &AppRole, across_role: &AppRole) -> Result<DdlO
 }
 
 /// `sql-0016-parked-tenants`: the listing of tenants holding parked jobs ([`parked_function`]). It
-/// binds `zn_job` when created and walks `zn_job__parked__ix` (`jobs-0010-parked`), so it applies
-/// after zn-jobs' list. Risk R0: a new function.
+/// binds `zn_job` when created and walks `zn_job__parked_kind__ix` (`jobs-0014-parked-kind`), so it
+/// applies after zn-jobs' list. Risk R0: a new function.
 ///
 /// # Errors
 /// Never in practice (see [`parked_function`]).

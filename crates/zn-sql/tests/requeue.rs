@@ -1,7 +1,9 @@
 //! The requeue's statements against Postgres 18 as `zn_app` (docs/decisions.md 2.3 "Requeue of a dead
 //! job", #660): the pick waits on a row another transaction holds and, when that one made it ready,
 //! takes the next row in its place; the guarded update raises on another count and changes nothing;
-//! and the purge, waiting on a row a requeue makes ready, keeps it (its repeated conditions).
+//! and the purge, waiting on a row a requeue makes ready, keeps it (its lock checks the row again).
+//! The pages written by place (#1028): a row changed but still due is left to the next purge, and two
+//! unpark pages at once share no job.
 
 mod common;
 
@@ -11,8 +13,10 @@ use std::time::Duration;
 use common::id;
 use zn_sql::admin::Admin;
 use zn_sql::ddl::AppRole;
-use zn_sql::query::{CmpOp, Col, Cond, Select, TableRef, TenantId, Value};
-use zn_sql::queue::{RequeueScope, pick_item, picked_of, purge, requeue_item};
+use zn_sql::query::{CmpOp, Col, Cond, Select, TableRef, TenantId, Update, Value};
+use zn_sql::queue::{
+    RequeueScope, pick_item, picked_of, purge, requeue_item, unpark_item, unparked_of,
+};
 use zn_sql::{Db, DbError, End, Item, Opening, Tx, Wave};
 use zn_testkit::TestDb;
 
@@ -175,7 +179,7 @@ async fn the_purge_keeps_a_row_a_requeue_made_ready_while_it_waited() -> Result 
     // The purge has chosen job 1 and waits on its lock before the requeue commits.
     waiting_on_a_lock(&t).await?;
     take(requeue, &[1]).await?;
-    // Its repeated conditions fail on the ready row: kept. The other two were due and are gone.
+    // The lock checks the ready row again and drops it: kept. The other two were due and are gone.
     let deleted = purging.await?.map_err(|e| e.to_string())?;
     assert_eq!(deleted, 2);
     assert_eq!(state(&db, 1).await?.as_deref(), Some("ready"));
@@ -205,4 +209,124 @@ async fn waiting_on_a_lock(t: &TestDb) -> Result {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     Err("no backend waited on a lock".into())
+}
+
+// ── pages written by place | #1028 ──
+
+/// A due row another transaction changed while the purge waited is still due, but its new place is
+/// later than the purge's snapshot: that page leaves it whole and the next one deletes it.
+#[tokio::test]
+async fn a_due_row_changed_while_the_purge_waited_goes_with_the_next_page() -> Result {
+    let t = queue().await?;
+    let db = t.db().clone();
+    let writer = db.begin(T1).await?;
+    let written = writer
+        .update(&Update {
+            tenant: T1,
+            from: TableRef {
+                table: id("zn_job"),
+                alias: id("j"),
+            },
+            columns: vec![id("last_error")],
+            computed: Vec::new(),
+            rows: vec![(1, vec![Some(Value::Text("seen".into()))])],
+            filter: Cond::True,
+            old: Vec::new(),
+            money: Vec::new(),
+        })
+        .await?;
+    assert_eq!(written, 1);
+    let page = async |db: &Db| -> Result<u64> {
+        let tx = db.begin(T1).await?;
+        let deleted = purge(&tx, KEEP, 24 * 3600, 10).await?;
+        tx.commit().await?;
+        Ok(deleted)
+    };
+    let behind_it = async {
+        waiting_on_a_lock(&t).await?;
+        writer.commit().await?;
+        Result::Ok(())
+    };
+    let (deleted, committed) = tokio::join!(page(&db), behind_it);
+    committed?;
+    assert_eq!(deleted?, 2);
+    assert_eq!(state(&db, 1).await?.as_deref(), Some("dead"));
+    assert_eq!(page(&db).await?, 1, "the next page takes it");
+    assert_eq!(state(&db, 1).await?, None);
+    Ok(())
+}
+
+/// One finished job among the ids refuses the whole requeue with the guard's verdict: the dead one
+/// stays dead and the finished one is not written.
+#[tokio::test]
+async fn a_requeue_of_a_job_not_dead_fails_whole() -> Result {
+    let t = queue().await?;
+    let db = t.db();
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script("UPDATE zn_job SET state = 'done' WHERE id = 2")
+        .await?;
+    let (tx, held) = pick(db, &RequeueScope::Id(1), KEEP, 1).await?;
+    assert_eq!(held, [1]);
+    let refused = take(tx, &[1, 2]).await;
+    assert!(
+        matches!(&refused, Err(DbError::Verdict { ids, .. }) if ids == &[1]),
+        "{refused:?}"
+    );
+    for (job, want) in [(1, "dead"), (2, "done")] {
+        assert_eq!(state(db, job).await?.as_deref(), Some(want), "job {job}");
+    }
+    Ok(())
+}
+
+/// One unpark page of at most `page` jobs of tenant 1, as a wave.
+fn unpark(page: u32) -> Wave<'static> {
+    let mut wave = Wave::new();
+    wave.push(Item::Fixed(unpark_item(T1, page)));
+    wave
+}
+
+/// While one page is open, another takes the parked jobs it did not take and waits for nothing: each
+/// job is made ready once.
+#[tokio::test]
+async fn two_unpark_pages_at_once_share_no_job() -> Result {
+    let t = queue().await?;
+    let db = t.db();
+    let owner = Admin::connect(t.owner_url()).await?;
+    for op in zn_sql::queue::parked_states()?
+        .into_iter()
+        .chain(zn_sql::queue::parked_kind_index()?)
+        .chain(zn_sql::queue::parked_index_drop()?)
+    {
+        owner.script(&op.unit()).await?;
+    }
+    // Jobs 4 to 13, beside the three dead ones.
+    owner
+        .script(
+            "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state) \
+             SELECT 1, 'work', '{}', 2, 'parked' FROM generate_series(1, 10)",
+        )
+        .await?;
+    let (first, answers) = db
+        .open(T1, Opening::default(), unpark(4))
+        .await
+        .map_err(|e| e.error)?;
+    assert_eq!(unparked_of(answers.get(0))?, 4);
+    let answers = db
+        .write(T1, Opening::default(), unpark(100), End::Commit)
+        .await
+        .map_err(|e| e.error)?;
+    assert_eq!(
+        unparked_of(answers.get(0))?,
+        6,
+        "the ones the first page left"
+    );
+    first.commit().await?;
+    for job in 4..=13 {
+        assert_eq!(state(db, job).await?.as_deref(), Some("ready"), "job {job}");
+    }
+    for job in 1..=3 {
+        assert_eq!(state(db, job).await?.as_deref(), Some("dead"), "job {job}");
+    }
+    Ok(())
 }
