@@ -81,6 +81,8 @@
 //!   `quotedEarly` (an order quoted before 2020, or not yet) and `quotedLate` (one quoted from 2020
 //!   on, or not yet) and the default functions `quotedInMay` (2010-05-01) and `bornConfirmed` (the
 //!   state `confirmed`).
+//! - the compute `datedOrders`, how many of a contact's orders have a `quoted_on`, for a test that
+//!   locks orders by it (`tests/immutable.rs`, #1060).
 //!
 //! - the computes `sales$order$compute$costs`, the sum of the lines' `cost` to two digits as the
 //!   build writes it for money: its last argument is the currencies the sum compares
@@ -411,6 +413,14 @@ export function quotedInMay(batch, params) {
 }
 export function bornConfirmed(batch, params) {
   return __znRecords.defaults(() => "confirmed", "state", { k: "enum" }, batch, params);
+}
+const __datedS = __znRecords.frozenJson("{\"orders\":{\"k\":\"children\",\"s\":{\"quoted_on\":{\"k\":\"date\"}}}}");
+export function datedOrders(batch) {
+  return __znRecords.compute((r) => {
+    let n = 0;
+    for (const o of r.orders) if (o.quoted_on !== null) n += 1;
+    return n;
+  }, "dated_orders", { k: "int" }, __datedS, batch);
 }
 const __parentDayS = __znRecords.frozenJson("{\"parent\":{\"k\":\"ref\",\"s\":{\"quoted_on\":{\"k\":\"date\"}}}}");
 export function parentDay(batch) {

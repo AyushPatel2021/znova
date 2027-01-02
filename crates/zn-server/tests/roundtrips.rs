@@ -2189,3 +2189,51 @@ fn an_actions_ref_arguments_are_one_statement() -> Result {
         Ok(())
     })?
 }
+
+/// An update and a delete of a locked record (docs/decisions.md 2.2 "Locked records"): the opening of
+/// the transaction (two statements in one round trip), the read before the write, the one statement
+/// that says why it found nothing, and the rollback. A record that is not there sends the same.
+#[test]
+fn a_refused_write_of_a_locked_record_stays_within_its_budget() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
+            sales["models"]
+                .as_array_mut()
+                .and_then(|models| models.iter_mut().find(|m| m["id"] == "sales:order"))
+                .ok_or("no order model")?["capabilities"]["immutable_when"] =
+                json!(["terms", "=", "Final"]);
+            Ok(())
+        })
+        .await?;
+        let id = s
+            .create(ACME, ALICE, "sales:order", &order("L1", RICH, &[]))
+            .await?;
+        s.owner("UPDATE sales_order SET terms = 'Final'").await?;
+        // Also the warm-up: fills the host and time-zone caches.
+        let (_, read) = s.get(ACME, ALICE, "sales:order", id).await?;
+        let version = read["record"]["version"].clone();
+        let case = |what, route, id: i64, want| {
+            let update = route == PATCH;
+            Case {
+                what,
+                route,
+                budget: budget(5, 4),
+                method: if update {
+                    Method::PATCH
+                } else {
+                    Method::DELETE
+                },
+                path: api(&format!("{ORDERS}/records/{id}")),
+                user: MIA.to_owned(),
+                body: update.then(|| json!({ "version": version, "values": { "terms": "x" } })),
+                want,
+            }
+        };
+        let cases = [
+            case("update a locked order", PATCH, id, StatusCode::CONFLICT),
+            case("delete a locked order", DELETE, id, StatusCode::CONFLICT),
+            case("update no order", PATCH, 9999, StatusCode::NOT_FOUND),
+        ];
+        run(&s, &cases, false).await.map(drop)
+    })?
+}

@@ -12,7 +12,7 @@ then read only that part. The index names headings, never line numbers, which mo
 - 1. What znova is: the product in short: AI-native both ways (authorable by agents, acting for users).
 - 2. Stack: the layer choices and the logic engine.
   - 2.1 Module logic engine: QuickJS runtime, tiers, call shape, deadlines, frozen realm, runtime cache, formulas, limits.
-  - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify; deletes too big for one request (the delete jobs' tables, the checks for records being deleted), caller checks (a write-time test against the caller's context), actions an extension adds, where an action's screen opens.
+  - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify; deletes too big for one request (the delete jobs' tables, the checks for records being deleted), caller checks (a write-time test against the caller's context), actions an extension adds, where an action's screen opens, locked records (`immutable_when`).
   - 2.3 Jobs and schedules: `zn-jobs`, leases, effect jobs, fairness, external calls in a business flow, writes in runs.
 - 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys, the answer of a delete that starts a job.
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
@@ -2004,6 +2004,53 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
   bytes) for now. Reason: the client must
   never guess where a screen goes, and a declared set lets the answer choose by result without the client
   trusting it beyond what the module wrote at build time.
+- **Locked records** (lead under autopilot, 2027-01-01, #1060; `crates/zn-server/src/records/locked.rs`). The records
+  a model's `immutable_when` matches refuse updates and deletes with `409 ZN-H449`.
+  - *Where.* "Not locked" is part of the filters the write path sends anyway: the read before a write, the
+    `UPDATE` or `DELETE` itself, and the locking read and the write of a run (2.3 "Writes in runs"). So a write
+    that succeeds sends the statements it sent before, and a record another request locks while this one
+    waits for its row is judged again on the new row by Postgres. A condition through a relation is judged on the
+    statement's snapshot. The condition is compiled once per write and model as its declaring module wrote
+    it, through `denying_filter` (4 "Filters"): a run as a role is refused wherever the condition asks for a user
+    or a company, and a condition that is unknown for a row (a null compared) does not lock it.
+  - *Which row decides.* The record as it stands before the write set's first write of it. So the change that
+    locks a record passes, changing it back is refused, and the later ops of the same set on that record pass. A
+    create is not judged: a record may be created locked, and the set that made it may still write it. A
+    condition through a relation is judged in op order: a set that changes an entry's lines and locks the entry
+    writes the lines first.
+  - *Not covered yet.* Records that a delete of another record reaches, and lines of a locked record, follow in the
+    next pull requests (#1060).
+  - *Stored computes* the condition reads are settled first when one is due, before an update as before a delete
+    (2.3 "Deletes judged on settled values"); nothing is sent when none is. A run of updates that
+    can change what the condition reads of another record of the run goes op by op.
+  - *Who is judged:*
+
+    | Writer | Judged |
+    |---|---|
+    | record routes, actions, schedules, a change of links only | yes |
+    | settles: stored computes and re-fitted amounts | no: they follow their inputs, and refusing would fail a write on records its caller may not read |
+    | a number drawn at the commit (7.17) | no: it belongs to the write that locked the record |
+    | installs, shipped data and recomputes (5) | no: the framework writes, for no caller |
+    | erasure and retention (7.11), when built | no: a module cannot refuse an erasure |
+    | imports and their undo (3.1), trash (7.13), when built | yes; an undo keeps and lists a locked record like any other it may not change |
+    | the write-back of an external call (2.3), when built | the one exception, in `Writer::unlocked` |
+
+  - *Answers.* `ZN-H449` names the record's id and nothing of the condition, a field or a value. Only a record
+    the caller may read, inside the write's own scope, gets it; any other answers like a missing one after the
+    same statements. It is asked before every other reason of a missed write, so a locked record never answers
+    with an action's `when` (`ZN-H427`), a series (`ZN-H812`) or a stale version (`ZN-H415`). Whoever may read and
+    write a record therefore learns that it is locked, whatever the condition reads. In a schedule it is a
+    conflict worth a retry, like `ZN-H406`: a record locked while the page ran is left out by the next read, and a
+    schedule whose own filter keeps locked records ends after its attempts.
+  - *Cost* (rule 17): a successful write unchanged; a refused or missing one of a model that declares a
+    condition one statement more, on that path only. No setting, cap or index: every statement reads rows by id.
+  - *Not chosen:* a trigger in the database (it would judge the framework's own writes too, and compile a condition
+    that reads `$ctx` away from its caller); a read of its own before each write (a round trip for every write, and a
+    record could change between the two).
+  - *Toolkit* (section 12): transactions and row locks (the write's own), caching (the compiled condition, for one
+    write). Not used: queues, replicas, rate limits, new indexes.
+  - Tests: `crates/zn-server/tests/immutable.rs`, the refused calls in `roundtrips.rs`, unit tests of
+    `records/locked.rs`.
 
 ### 2.3 Jobs and schedules (2026-11-22)
 
@@ -4003,7 +4050,7 @@ only wake a worker sooner.
     `zn_write_run_ops_alone_total` counts the ops a static reason sent op by op, and
     `zn_write_run_ops_unsettled_total` those of delete runs whose own deletes change a stored value their
     rule reads. Runs of one op are not counted. `zn_write_settles_total{of}` counts the settles before a
-    delete, also one that failed (`read`: the computes its rules read and what feeds them; `every`: all that is due, for a
+    delete, or before an update of a record a condition may lock, also one that failed (`read`: the computes its rules read and what feeds them; `every`: all that is due, for a
     column the write path cannot place).
   - **Measured** (`zn_sql::meter`, before runs, then now): a schedule page of 100 updates 216
     statements in 211 round trips, now 19 in 11 (18 in 11 for one record: the savepoint is one
@@ -4116,7 +4163,7 @@ only wake a worker sooner.
       own values of a row the caller reads is never refused by what is due of other rows only, and pays one
       statement for it (the next point). For an id it does not read, a failure on another row's due value, such as
       `ZN-H444`, does answer at the delete: the price of answering like a missing id.
-    - *An unreadable record answers like a missing one* (rule 19; `Writer::settle_delete`). Whether the deleted
+    - *An unreadable record answers like a missing one* (rule 19; `Writer::settle_judged`). Whether the deleted
       row's own value is due depends on that row, so a settle for it alone, its statements and its failures
       would tell a hidden record from a missing one. While a stored value the rule reads of the row itself, or
       one feeding it, is due for any row, one statement first asks which of the ids the caller reads. When it
@@ -4193,7 +4240,8 @@ only wake a worker sooner.
       first delete, on settled values, also when that run's deletes change what their scope reads; their
       own delete is then judged in its turn.
     - *Updates* are matched on the stored values before their write as before, and `check_scopes` judges
-      them after the settle.
+      them after the settle. Only what a model's `immutable_when` reads is settled before an update too (2.2
+      "Locked records"), by the same settle; a model without one sends and settles nothing more.
     - *Cost* (rule 17): no statement when nothing the condition reads is due, the usual case (a map
       lookup, then a walk of the condition and the plan). Otherwise the due groups' own statements run before
       the delete instead of at the end, plus those of a group a later op makes due again, plus the
@@ -7057,7 +7105,14 @@ measured unless marked as a guess.
       that is not an object literal, a section or entry that is a function, inherits from anything but
       `Object.prototype` (`null`, or `Array.prototype` for an array) or has a getter or setter (read from
       the descriptors, so no getter runs), then harden the definition, so no file swaps a compute's `get`
-      after the check read it (the glue reads `get` when it calls) or stores on one. The realm is frozen
+      after the check read it (the glue reads `get` when it calls) or stores on one. One kind of entry may be
+      a function: a condition the build has evaluated and nothing in the bundle calls, which today only
+      `capabilities` holds (`immutableWhen`; refused until #1060, so a model with it and any logic did not
+      build). Which sections those are is read off the types of `model()` and `extend()`: the runtime's table
+      does not compile when it leaves one out or names one that holds none. The types see only an entry typed
+      as a function: one typed `unknown` or `object` stays refused in the bundle until its type says so, and a
+      table left over when no section holds a function any more would still compile. Such a function must be a plain one (it inherits from
+      `Function.prototype`, no getter or setter) and is hardened like the rest. The realm is frozen
       before the bundle loads (decisions 2.1), so module code cannot patch a built-in a compute calls. A
       function built from text (`(() => 0).constructor("...")`) throws in the runtime, whose instances have
       no parser and no `eval`, and in the build's sandbox runs in the global scope, which holds no module

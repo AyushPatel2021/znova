@@ -427,6 +427,7 @@ const __znRuntime = (() => {
 
 
 
+
 const hardener = __znHardener;
 
 
@@ -437,10 +438,11 @@ const hardener = __znHardener;
 
 
 
-const { freeze, getOwnPropertyDescriptors, getPrototypeOf, hasOwn, values } = Object;
+const { freeze, getOwnPropertyDescriptors, getPrototypeOf, hasOwn, keys } = Object;
 const isArray = Array.isArray;
 const objectPrototype = Object.prototype;
 const arrayPrototype = Array.prototype;
+const functionPrototype = Function.prototype;
 const ErrorOf = Error;
 const callOf = Function.prototype.call;
 const bindOf = Function.prototype.bind;
@@ -456,6 +458,18 @@ const mapHas = uncurry(Map.prototype.has)                                       
 
 
 const harden = hardener(true);
+
+
+
+
+
+
+
+
+
+
+
+const HOLDS_FUNCTION = freeze                                                                                                  ({ capabilities: true });
 
 const sections = new Map                 ();
 
@@ -475,13 +489,18 @@ function keep(id        , def         )       {
 
 
 
+
 function freezeSections(def         )       {
   if (typeof def !== "object" || def === null || isArray(def)) throw new ErrorOf("a definition is not an object literal");
-  for (const section of plainValues(def, "a definition")) {
+  for (const { name, value: section } of plainValues(def, "a definition")) {
     if (typeof section === "function") throw new ErrorOf("a section of a definition is a function, not plain data");
     if (typeof section !== "object" || section === null) continue;
-    for (const entry of plainValues(section, "a section of a definition")) {
-      if (typeof entry === "function") throw new ErrorOf("an entry of a section is a function, not plain data");
+    for (const { value: entry } of plainValues(section, "a section of a definition")) {
+      if (typeof entry === "function") {
+        if (!hasOwn(HOLDS_FUNCTION, name)) throw new ErrorOf("an entry of a section is a function, not plain data");
+        plainValues(entry, "a function of a section");
+        continue;
+      }
       if (typeof entry !== "object" || entry === null) continue;
       plainValues(entry, "an entry of a section");
     }
@@ -490,13 +509,23 @@ function freezeSections(def         )       {
 }
 
 
-function plainValues(value        , what        )            {
+
+
+
+function plainValues(value        , what        )                                                       {
   const prototype          = getPrototypeOf(value);
-  if (prototype !== null && prototype !== objectPrototype && !(prototype === arrayPrototype && isArray(value))) throw new ErrorOf(`${what} inherits from something other than a plain object`);
-  const out            = [];
-  for (const descriptor of values(getOwnPropertyDescriptors(value))) {
+  if (typeof value === "function") {
+    if (prototype !== functionPrototype) throw new ErrorOf(`${what} inherits from something other than a plain function`);
+  } else if (prototype !== null && prototype !== objectPrototype && !(prototype === arrayPrototype && isArray(value))) {
+    throw new ErrorOf(`${what} inherits from something other than a plain object`);
+  }
+  const out                                                       = [];
+  const descriptors                                               = getOwnPropertyDescriptors(value);
+  for (const name of keys(descriptors)) {
+    const descriptor = descriptors[name];
+    if (descriptor === undefined) continue;
     if (hasOwn(descriptor, "get") || hasOwn(descriptor, "set")) throw new ErrorOf(`${what} has a getter or a setter, not plain data`);
-    out.push(descriptor.value);
+    out.push({ name, value: descriptor.value });
   }
   return out;
 }
