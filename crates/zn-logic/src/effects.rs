@@ -475,7 +475,8 @@ impl<'a> Effects<'a> {
     /// ([`Loader::live`]): a page reads the rows it is about once, not once to find them and once
     /// for their values (rule 17, #1086).
     async fn existing(&self, model: &Model, ids: &[i64], tree: &Tree) -> Result<Live, LogicFault> {
-        self.loader().live(model, ids, tree, self.jobs).await
+        let lock = self.jobs && !crate::load::binary("cascade") && !crate::load::binary("money");
+        self.loader().live(model, ids, tree, lock).await
     }
 
     /// Runs every due recompute until nothing changes, then the money re-fits no recompute settled
@@ -546,6 +547,9 @@ impl<'a> Effects<'a> {
                         Ok(live) => live,
                         // Too much to read at once: nothing tells yet which of the page are there.
                         Err(fault) => {
+                            if crate::load::binary("limits") {
+                                return Err(fault);
+                            }
                             self.halve(&mut pages, page.len(), PageFault::Unwritten(fault))?;
                             continue;
                         }

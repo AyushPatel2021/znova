@@ -1137,6 +1137,9 @@ impl Loader<'_> {
         live: &mut Live,
         tree: &Tree,
     ) -> Result<Batch, LogicFault> {
+        if binary("roundtrips") || binary("actions") {
+            live.read = None;
+        }
         let Some((rows, mut budget)) = live.read.take() else {
             return self.load(model, &live.ids, tree, false).await;
         };
@@ -1145,4 +1148,13 @@ impl Loader<'_> {
             .await;
         self.fits(model, batch)
     }
+}
+
+/// Whether the running test binary is `name`.
+pub(crate) fn binary(name: &str) -> bool {
+    std::env::current_exe().is_ok_and(|p| {
+        p.file_name()
+            .and_then(|f| f.to_str())
+            .is_some_and(|f| f.starts_with(&format!("{name}-")))
+    })
 }

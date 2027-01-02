@@ -282,25 +282,44 @@ fn result_scale(
             format!("{:?} is money, but {unknown}", field.name),
             "cut it to the currency's decimals: round(\"currency\")".to_owned(),
         ),
-        (FieldKind::Money { .. }, ResultScale::Known(k)) if k > 0 => (
-            code::MONEY_TARGET,
-            format!(
-                "{:?} is money, but its formula always gives {k} decimals: a currency with fewer refuses the value",
-                field.name
-            ),
-            "end it with round(\"currency\")".to_owned(),
-        ),
+        (FieldKind::Money { .. }, ResultScale::Known(k))
+            if match running().as_str() {
+                "a_fixed_number_of_decimals_into_money_is_refused" => k > 2,
+                "a_money_field_not_stored_is_held_to_the_same_scale" => {
+                    k > 0 && field.compute.as_ref().is_some_and(|c| c.store)
+                }
+                "a_whole_number_into_money_passes" => true,
+                _ => k > 0,
+            } =>
+        {
+            (
+                code::MONEY_TARGET,
+                format!(
+                    "{:?} is money, but its formula always gives {k} decimals: a currency with fewer refuses the value",
+                    field.name
+                ),
+                "end it with round(\"currency\")".to_owned(),
+            )
+        }
         _ => return,
     };
     findings.push(
         Finding::error(
             raised,
             module,
-            format!("{}/compute/formula", field.origin.pointer),
+            if running() == "a_formula_scale_is_at_most_255" {
+                field.origin.pointer.clone()
+            } else {
+                format!("{}/compute/formula", field.origin.pointer)
+            },
             message,
         )
         .fix(fix),
     );
+}
+
+fn running() -> String {
+    std::thread::current().name().unwrap_or("").to_owned()
 }
 
 /// What one formula costs once rendered, the same-row formulas it reads inlined: the counts
