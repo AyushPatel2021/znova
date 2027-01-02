@@ -138,3 +138,78 @@ fn a_runner_gives_up_with_a_code_when_another_holds_the_migration_lock() -> Resu
         Ok(())
     })?
 }
+
+// ── a ledger a newer zn wrote | #986 ──
+
+/// A ledger that holds an id this binary does not know and lacks one of its own: nothing is applied
+/// (`ZN-M114`). With every one of its own applied the runner has nothing to do and passes; `standing`
+/// reads the same without creating or applying anything.
+#[test]
+fn histories_that_differ_apply_nothing() -> Result {
+    use zn_server::migrate::{MigrateError, Standing, run_alone, run_waiting, standing};
+    use zn_sql::control::{ConcurrentLock, LockWait};
+    let entry = |id: &'static str, table: &str| -> Result<FrameworkMigration> {
+        Ok(FrameworkMigration {
+            id,
+            ops: vec![add_column(table)?],
+        })
+    };
+    zn_sql::block_on(async {
+        let t = TestDb::new(
+            "migrate",
+            "CREATE TABLE dv_first (id bigint); CREATE TABLE dv_second (id bigint);",
+        )
+        .await?;
+        let owner = Admin::connect(t.owner_url()).await?;
+        let first = vec![vec![entry("test-0001-first", "dv_first")?]];
+        let both = vec![
+            vec![entry("test-0001-first", "dv_first")?],
+            vec![entry("test-0002-second", "dv_second")?],
+        ];
+        let stands = async |lists: &[Vec<FrameworkMigration>]| {
+            standing(t.owner_url(), lists, LockWait::DEFAULT).await
+        };
+        let whole = async |lists: &[Vec<FrameworkMigration>]| {
+            let (wait, concurrent) = (LockWait::DEFAULT, ConcurrentLock::DEFAULT);
+            run_waiting(t.owner_url(), lists, wait, concurrent).await
+        };
+        assert_eq!(stands(&first).await?, Standing::Never);
+        let ledger = owner.script("SELECT id FROM zn_migration LIMIT 0").await;
+        assert!(ledger.is_err(), "reading made no ledger");
+
+        whole(&first).await?;
+        assert_eq!(stands(&first).await?, Standing::Current);
+        assert_eq!(
+            stands(&both).await?,
+            Standing::Pending(vec!["test-0002-second"])
+        );
+        owner
+            .script("INSERT INTO zn_migration (id) VALUES ('later-0001-x')")
+            .await?;
+        assert_eq!(
+            stands(&first).await?,
+            Standing::Newer(vec!["later-0001-x".to_owned()])
+        );
+        assert_eq!(whole(&first).await?, Vec::<&str>::new());
+
+        let (wait, concurrent) = (LockWait::DEFAULT, ConcurrentLock::DEFAULT);
+        let alone = run_alone(t.owner_url(), &both, wait, concurrent).await;
+        for refused in [
+            whole(&both).await.err(),
+            alone.err(),
+            stands(&both).await.err(),
+        ] {
+            let e = refused.ok_or("two histories were accepted")?;
+            assert!(matches!(e, MigrateError::Diverged(_)), "{e:?}");
+            assert_eq!(e.code(), "ZN-M114");
+            let text = e.to_string();
+            assert!(
+                text.contains("later-0001-x") && text.contains("test-0002-second"),
+                "{text}"
+            );
+        }
+        let added = owner.script("SELECT added FROM dv_second").await;
+        assert!(added.is_err(), "nothing was applied");
+        Ok(())
+    })?
+}

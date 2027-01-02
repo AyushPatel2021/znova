@@ -61,9 +61,9 @@
 //!   refusals the `503 ZN-H441` answers).
 //!
 //! - [`FilesShares`]: the filestore (`zn_files::Files::stats` through `AppState::files`): its upload
-//!   slots, spool and blocking file steps (`Fair::new`: `crates/zn-files/src/lib.rs` -> pools
-//!   `files_uploads`, `files_spool` and `files_steps`), uploads by outcome, bytes received, store
-//!   writes and their time.
+//!   slots by tenant and by user, spool and blocking file steps (`Fair::new`:
+//!   `crates/zn-files/src/lib.rs` -> pools `files_uploads`, `files_uploads_user`, `files_spool` and
+//!   `files_steps`), uploads by outcome, bytes received, store writes and their time.
 //! - [`WriteAllowance`]: the write allowances per principal (`crate::writes::Writes::stats`
 //!   through `AppState::writes`, with `zn_auth::allowance::Allowance::stats`): takes by channel,
 //!   lane and outcome, rows charged and unbilled, buckets and ledgers held by class, evictions by
@@ -585,11 +585,11 @@ const FAIR_WAITERS: Family = Family {
 };
 const FAIR_KEYS: Family = Family {
     name: "zn_fair_keys",
-    help: "Tenants holding permits or waiting for some now.",
+    help: "Keys holding permits or waiting for some now: tenants, or users of a tenant in the pool files_uploads_user.",
 };
 const FAIR_REFUSED: Family = Family {
     name: "zn_fair_refused_total",
-    help: "Refusals because every permit was in use (bound total) or the tenant held its share (key).",
+    help: "Refusals because every permit was in use (bound total) or the key (a tenant, or a user in the pool files_uploads_user) held its share (key).",
 };
 
 /// The job worker's fair shares (the `zn_fair::Fair`s of crates/zn-jobs/src/worker.rs): its job
@@ -1460,8 +1460,8 @@ const WRITE_RUN_OPS_UNSETTLED: Family = Family {
 };
 const WRITE_SETTLES: Family = Family {
     name: "zn_write_settles_total",
-    help: "Settles of stored computes in the middle of a write, before a delete whose rules read \
-           one that is due, by what they settle: read (the computes the rules read and what feeds \
+    help: "Settles of stored computes in the middle of a write, before a delete, or an update of a \
+           record a condition may lock, whose rules read one that is due, by what they settle: read (the computes the rules read and what feeds \
            them) or every (all that is due, for a rule with a column the write path cannot place).",
 };
 
@@ -1580,10 +1580,12 @@ const FILES_STORE_SECONDS: Family = Family {
     help: "Time spent writing blobs to the store.",
 };
 
-/// The filestore (`zn_files::Files::stats` through `AppState::files`): the upload slots, the
-/// spool in 1 MiB permits and the blocking file steps (the `Fair::new` of
-/// `crates/zn-files/src/lib.rs` -> pools `files_uploads`, `files_spool` and `files_steps`), the
-/// uploads by outcome, the bytes received and the store's writes. Nothing without `ZN_FILES_STORE`.
+/// The filestore (`zn_files::Files::stats` through `AppState::files`): the upload slots, counted by
+/// tenant and by user, the spool in 1 MiB permits and the blocking file steps (the `Fair::new` of
+/// `crates/zn-files/src/lib.rs` -> pools `files_uploads`, `files_uploads_user`, `files_spool` and
+/// `files_steps`), the uploads by outcome, the bytes received and the store's writes. The pool by user
+/// has twice the permits of `files_uploads`, where a full process is counted (`bound="total"`). Nothing
+/// without `ZN_FILES_STORE`.
 pub struct FilesShares(pub AppState);
 
 impl Source for FilesShares {
@@ -1595,6 +1597,7 @@ impl Source for FilesShares {
         };
         let s: zn_files::FilesStats = files.stats();
         fair_samples(out, "files_uploads", &s.uploads);
+        fair_samples(out, "files_uploads_user", &s.uploads_user);
         fair_samples(out, "files_spool", &s.spool);
         fair_samples(out, "files_steps", &s.steps);
         out.counter(FILES_UPLOADS, &[("outcome", "hit")], s.hits as f64);

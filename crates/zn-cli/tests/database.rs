@@ -298,10 +298,152 @@ fn plan_says_unknown_while_a_release_column_is_pending() -> Result {
         };
         assert_eq!(keys(&unknown), keys(&known));
         for key in keys(&known) {
-            if !["framework_pending", "unknown"].contains(&key.as_str()) {
+            if !["framework_pending", "framework_unknown", "unknown"].contains(&key.as_str()) {
                 assert_eq!(unknown[&key], Value::Null, "{key}");
             }
         }
+        Ok(())
+    })?
+}
+
+// ── an older zn on a newer database, and the release before | #986, #265 ──
+
+/// The upgrade fixture's `version` beside `modules/`.
+fn at(db: &zn_testkit::TestDb, version: u8) -> Result<zn_cli::Env> {
+    let fixture = modules().join(format!("../spec/upgrade/fixture/{version}"));
+    let path = std::env::join_paths([modules(), fixture])?;
+    env(db, std::path::Path::new(&path))
+}
+
+/// `zn args --json`, which must pass without a word on stderr.
+async fn json_of(args: &[&str], env: &zn_cli::Env) -> Result<Value> {
+    let mut all = args.to_vec();
+    all.push("--json");
+    let (status, out, err) = zn(&all, env).await;
+    assert_eq!((status, err.as_str()), (0, ""), "{out}");
+    Ok(serde_json::from_str(&out)?)
+}
+
+async fn by_newer(db: &zn_testkit::TestDb) -> Result {
+    Ok(zn_sql::admin::Admin::connect(db.owner_url())
+        .await?
+        .script("INSERT INTO zn_migration (id) VALUES ('later-0001-x')")
+        .await?)
+}
+
+/// `zn plan` and `zn migrate` on a database a newer `zn` migrated: the installed modules and the
+/// release before serve, with the unknown id named; other modules and `--contract` are refused
+/// (`ZN-M114`). The plan shows what `--downgrade` starts from once the installed release is
+/// contracted; before, `--downgrade` is refused too and no plan is shown.
+#[test]
+fn an_older_zn_on_a_newer_database_serves_or_says_why_not() -> Result {
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let (one, two, three) = (at(&db, 1)?, at(&db, 2)?, at(&db, 3)?);
+        for env in [&one, &two] {
+            let (status, out, err) = zn(&["migrate"], env).await;
+            assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        }
+        let later = serde_json::json!(["later-0001-x"]);
+        by_newer(&db).await?;
+        for (env, serves) in [(&two, "installed"), (&one, "release_before")] {
+            let plan = json_of(&["plan"], env).await?;
+            assert_eq!(plan["framework_unknown"], later, "{plan}");
+            assert_eq!(plan["framework_pending"], serde_json::json!([]), "{plan}");
+            assert_eq!(plan["serves"], serves, "{plan}");
+            assert_eq!(plan["refused"], Value::Null, "{plan}");
+            assert_eq!(plan["steps"], serde_json::json!([]), "{plan}");
+            let (_, out, _) = zn(&["plan"], env).await;
+            assert!(out.contains("later-0001-x"), "{out}");
+            assert!(!out.contains("schema plan:"), "{out}");
+
+            let ran = json_of(&["migrate"], env).await?;
+            assert_eq!(ran["framework_unknown"], later, "{ran}");
+            assert_eq!(ran["older"], true, "{ran}");
+            assert_eq!(ran["one_behind"], serves == "release_before", "{ran}");
+            assert_eq!(ran["release"], Value::Null, "{ran}");
+            let (status, out, _) = zn(&["migrate"], env).await;
+            assert_eq!(status, 0, "{out}");
+            assert!(out.contains("later-0001-x"), "{out}");
+        }
+
+        let plan = json_of(&["plan"], &three).await?;
+        assert_eq!(plan["serves"], Value::Null, "{plan}");
+        let refused = plan["refused"].as_str().ok_or("refused")?;
+        assert!(refused.starts_with("ZN-M114: "), "{refused}");
+        let downgrade = plan["downgrade_refused"].as_str().ok_or("downgrade")?;
+        assert!(
+            downgrade.contains("the contract of release 2 first"),
+            "{plan}"
+        );
+        assert_eq!(plan["steps"], serde_json::json!([]), "{plan}");
+        let (_, out, _) = zn(&["plan"], &three).await;
+        assert!(out.contains("zn migrate refuses: ZN-M114: "), "{out}");
+        assert!(
+            out.contains("zn migrate --downgrade refuses: ZN-M114: "),
+            "{out}"
+        );
+        assert!(!out.contains("schema plan:"), "{out}");
+        for args in [&["migrate"][..], &["migrate", "--contract"]] {
+            let (status, out, err) = zn(args, &three).await;
+            assert_eq!(status, 1, "{out}");
+            assert!(err.starts_with("ZN-M114: "), "{err}");
+        }
+        let (status, out, err) = zn(&["migrate", "--contract"], &two).await;
+        assert_eq!(status, 1, "{out}");
+        assert!(err.contains("only the newer zn contracts"), "{err}");
+
+        // The newer zn contracts: its id is known to it.
+        let owner = zn_sql::admin::Admin::connect(db.owner_url()).await?;
+        owner
+            .script("DELETE FROM zn_migration WHERE id = 'later-0001-x'")
+            .await?;
+        let (status, out, err) = zn(&["migrate", "--contract"], &two).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        by_newer(&db).await?;
+        let plan = json_of(&["plan"], &three).await?;
+        assert!(plan["refused"].is_string(), "{plan}");
+        assert_eq!(plan["downgrade_refused"], Value::Null, "{plan}");
+        let (_, out, _) = zn(&["plan"], &three).await;
+        assert!(out.contains("zn migrate refuses: ZN-M114: "), "{out}");
+        assert!(out.contains("schema plan:"), "{out}");
+        Ok(())
+    })?
+}
+
+/// One step back serves with and without `--downgrade`, and says how to go back for good; the
+/// contract says before it runs that it ends that, on stderr with `--json`; after it the release
+/// before is refused.
+#[test]
+fn the_contract_ends_the_way_back_and_says_so_first() -> Result {
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let (one, two) = (at(&db, 1)?, at(&db, 2)?);
+        for env in [&one, &two] {
+            let (status, out, err) = zn(&["migrate"], env).await;
+            assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        }
+        for args in [&["migrate"][..], &["migrate", "--downgrade"]] {
+            let (status, out, err) = zn(args, &one).await;
+            assert_eq!((status, err.as_str()), (0, ""), "{out}");
+            assert!(out.contains("zn migrate --contract"), "{out}");
+            assert!(out.contains("zn migrate --downgrade"), "{out}");
+        }
+        let (status, out, err) = zn(&["migrate", "--contract", "--json"], &two).await;
+        assert_eq!(status, 0, "{err}");
+        assert!(err.contains("the release before"), "{err}");
+        let ran: Value = serde_json::from_str(&out)?;
+        assert_eq!(ran["contracted"], 2, "{out}");
+        let (status, out, err) = zn(&["migrate", "--contract"], &two).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        assert!(out.contains("the release before"), "{out}");
+
+        let plan = json_of(&["plan"], &one).await?;
+        let refused = plan["refused"].as_str().ok_or("refused")?;
+        assert!(refused.starts_with("ZN-M085: "), "{refused}");
+        let (status, _, err) = zn(&["migrate"], &one).await;
+        assert_eq!(status, 1);
+        assert!(err.starts_with("ZN-M085: "), "{err}");
         Ok(())
     })?
 }

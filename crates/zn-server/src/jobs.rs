@@ -251,8 +251,8 @@ impl Handler for ModuleSchedule {
 }
 
 /// An answer of the write path as a job failure, by its code: what another transaction or a busy
-/// server caused is worth a retry (a version conflict, a record changed or gone since the page read
-/// it, the database or the logic engine out of reach or out of time, a database fault), and so is
+/// server caused is worth a retry (a version conflict, a record changed, locked or gone since the
+/// page read it, the database or the logic engine out of reach or out of time, a database fault), and so is
 /// every answer that tells a client when to try again ([`ApiError::retry_after`]: a busy pool, a lock
 /// wait, a lost deadlock or serialization, a statement past its bound; #993), so a job and a client
 /// never disagree on what may pass; anything the schedule itself got wrong is not (its logic threw
@@ -279,7 +279,9 @@ pub(crate) fn failure(e: &ApiError) -> Failure {
         return Failure::Later(relied_wait());
     }
     let retry = match e.code {
-        c::VERSION | c::NO_RECORD | c::UNAVAILABLE | c::TIMEOUT | c::INTERNAL => true,
+        c::VERSION | c::NO_RECORD | c::IMMUTABLE | c::UNAVAILABLE | c::TIMEOUT | c::INTERNAL => {
+            true
+        }
         // `503` is the engine out of time, memory or threads; `422` threw, `500` broke the contract.
         c::LOGIC => e.status == axum::http::StatusCode::SERVICE_UNAVAILABLE,
         _ => e.retry_after.is_some(),
@@ -583,6 +585,7 @@ mod tests {
         let retried = [
             (StatusCode::CONFLICT, c::VERSION),
             (StatusCode::NOT_FOUND, c::NO_RECORD),
+            (StatusCode::CONFLICT, c::IMMUTABLE),
             (StatusCode::SERVICE_UNAVAILABLE, c::UNAVAILABLE),
             (StatusCode::SERVICE_UNAVAILABLE, c::TIMEOUT),
             (StatusCode::INTERNAL_SERVER_ERROR, c::INTERNAL),

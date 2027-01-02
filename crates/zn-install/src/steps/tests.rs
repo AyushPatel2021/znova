@@ -72,6 +72,7 @@ fn planned(state: &State, target: &[Manifest], retired: &Retired, ids: Ids) -> (
         older_files: false,
         numbered_held: false,
         ids,
+        keep_path_indexes: false,
     })
     .unwrap_or_else(|e| panic!("{e}"));
     let next = state.next(target, retired, &plan.catalog);
