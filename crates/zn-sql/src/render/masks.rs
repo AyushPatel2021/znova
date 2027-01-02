@@ -56,11 +56,14 @@ impl<'m> Masked<'m> {
             let text = w.sql.split_off(mark);
             if reads_rows(&shown) {
                 lateral.push_str(if lateral.is_empty() {
-                    " CROSS JOIN LATERAL (SELECT "
+                    " CROSS JOIN LATERAL (SELECT ("
                 } else {
-                    ", "
+                    ", ("
                 });
-                lateral.push_str(&format!("({text}) IS TRUE AS \"m{i}\""));
+                lateral.push_str(&text);
+                lateral.push_str(") IS TRUE AS \"m");
+                lateral.push_str(&i.to_string());
+                lateral.push('"');
                 flags.push(format!("{FLAGS}.\"m{i}\""));
             } else {
                 flags.push(format!("(({text}) IS TRUE)"));

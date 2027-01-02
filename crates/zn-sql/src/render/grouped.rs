@@ -573,10 +573,10 @@ fn branch_text(
         shown.col(w, c)?;
         inner.push(w.sql.split_off(mark));
         w.col(c)?;
-        let shows = shown.shows(c).map(|flag| format!(" AND {flag}")).collect();
-        set.push((w.sql.split_off(mark), shows));
+        let only: String = shown.shows(c).map(|flag| format!(" AND {flag}")).collect();
+        set.push((w.sql.split_off(mark), only));
     }
-    let beside = if set.iter().any(|(_, shows)| !shows.is_empty()) {
+    let beside = if set.iter().any(|(_, only)| !only.is_empty()) {
         shown.lateral().to_owned()
     } else {
         String::new()
