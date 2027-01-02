@@ -282,6 +282,9 @@ matches answers `409 ZN-H449` to a write of it, at no statement more for a write
 declares the condition sees the answer from now on (`crates/zn-server/tests/immutable.rs`, the refused budgets in
 `roundtrips.rs`). A delete that would take such a record with it, or empty a reference of one, answers `409 ZN-H417`,
 at one statement more per page of what it reaches. Lines of a locked record follow in the next pull request.
+Values read through references (#998; decisions 2.2 "Values read through references"): a create locks the records it
+names before it reads them, and a change of a field others read through a reference locks its rows alone, so a stored
+value never keeps what its record held before (`crates/zn-server/tests/value_races.rs`).
 
 ## Tooling, private research, release checklist
 

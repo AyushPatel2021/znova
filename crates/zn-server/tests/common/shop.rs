@@ -80,6 +80,15 @@
 //!   `partyTotal` (a contact's sum over the lines whose computed `party` it is) and `groupTotal` (a
 //!   contact's sum over those of its people), for the tests that add those fields (`tests/cascade.rs`).
 //!
+//! - for values read through references (`tests/value_races.rs`, #998): on a line `costOf` (quantity
+//!   times its product's price), `dutyOf` (quantity times the rate of its product's category),
+//!   `alsoCost` (the prices of the products it links), `namedProduct` (the product its order's terms
+//!   name, a computed reference), `namedCost` (that product's price), `amountShare` (its amount over its
+//!   order's total) and the check `lineAllowed` (at most its product's `most`); `spentOn` (an order's sum
+//!   of its lines' costs), `creditOf` (an order's copy of its customer's `balance`), `owedBy` (a contact's
+//!   sum of its orders' `spent`), `volumeOf` (a contact's sum of its orders' lines' amounts) and `openOf`
+//!   (an invoice's copy of its order's total).
+//!
 //! - the computes `sales$order$compute$costs`, the sum of the lines' `cost` to two digits as the
 //!   build writes it for money: its last argument is the currencies the sum compares
 //!   (`packages/sdk/test/money.test.ts` pins that form); `costs_cut` cuts it to the order's
@@ -443,6 +452,75 @@ export function groupTotal(batch) {
     for (const p of r.people) for (const l of p.party_lines) total += Number(l.amount ?? 0);
     return String(total);
   }, "group_total", { k: "decimal" }, __groupTotalS, batch);
+}
+const __costS = __znRecords.frozenJson("{\"quantity\":{\"k\":\"decimal\"},\"product\":{\"k\":\"ref\",\"s\":{\"price\":{\"k\":\"decimal\"}}}}");
+export function costOf(batch) {
+  return __znRecords.compute((r) => String(r.product === null ? 0 : Number(r.quantity ?? 0) * Number(r.product.price ?? 0)), "cost", { k: "decimal" }, __costS, batch);
+}
+const __dutyS = __znRecords.frozenJson("{\"quantity\":{\"k\":\"decimal\"},\"product\":{\"k\":\"ref\",\"s\":{\"category\":{\"k\":\"ref\",\"s\":{\"rate\":{\"k\":\"decimal\"}}}}}}");
+export function dutyOf(batch) {
+  return __znRecords.compute((r) => String(r.product === null || r.product.category === null ? 0 : Number(r.quantity ?? 0) * Number(r.product.category.rate ?? 0)), "duty", { k: "decimal" }, __dutyS, batch);
+}
+const __alsoS = __znRecords.frozenJson("{\"also\":{\"k\":\"ref_many\",\"s\":{\"price\":{\"k\":\"decimal\"}}}}");
+export function alsoCost(batch) {
+  return __znRecords.compute((r) => {
+    let total = 0;
+    for (const p of r.also) total += Number(p.price ?? 0);
+    return String(total);
+  }, "also_cost", { k: "decimal" }, __alsoS, batch);
+}
+export function namedProduct(batch) {
+  return __znRecords.compute((r) => {
+    const t = r.order === null ? null : r.order.terms;
+    return typeof t === "string" && /^[0-9]+$/.test(t) ? t : null;
+  }, "named", { k: "ref" }, __partyS, batch);
+}
+const __namedCostS = __znRecords.frozenJson("{\"named\":{\"k\":\"ref\",\"s\":{\"price\":{\"k\":\"decimal\"}}}}");
+export function namedCost(batch) {
+  return __znRecords.compute((r) => String(r.named === null ? 0 : Number(r.named.price ?? 0)), "named_cost", { k: "decimal" }, __namedCostS, batch);
+}
+const __amountShareS = __znRecords.frozenJson("{\"amount\":{\"k\":\"decimal\"},\"order\":{\"k\":\"ref\",\"s\":{\"total\":{\"k\":\"money\"}}}}");
+export function amountShare(batch) {
+  return __znRecords.compute((r) => {
+    const total = r.order === null ? 0 : Number(r.order.total ?? 0);
+    return total === 0 ? "0" : (Number(r.amount ?? 0) / total).toFixed(4);
+  }, "share", { k: "decimal" }, __amountShareS, batch);
+}
+const __allowedS = __znRecords.frozenJson("{\"quantity\":{\"k\":\"decimal\"},\"product\":{\"k\":\"ref\",\"s\":{\"most\":{\"k\":\"decimal\"}}}}");
+export function lineAllowed(batch, params) {
+  return __znRecords.check((r) => r.product === null || Number(r.quantity ?? 0) <= Number(r.product.most ?? 0), "More than the product allows", "quantity", __allowedS, batch, params, []);
+}
+const __spentS = __znRecords.frozenJson("{\"lines\":{\"k\":\"children\",\"s\":{\"cost\":{\"k\":\"decimal\"},\"duty\":{\"k\":\"decimal\"},\"also_cost\":{\"k\":\"decimal\"},\"named_cost\":{\"k\":\"decimal\"}}}}");
+export function spentOn(batch) {
+  return __znRecords.compute((r) => {
+    let total = 0;
+    for (const l of r.lines) total += Number(l.cost ?? 0) + Number(l.duty ?? 0) + Number(l.also_cost ?? 0) + Number(l.named_cost ?? 0);
+    return String(total);
+  }, "spent", { k: "decimal" }, __spentS, batch);
+}
+const __creditS = __znRecords.frozenJson("{\"customer\":{\"k\":\"ref\",\"s\":{\"balance\":{\"k\":\"decimal\"}}}}");
+export function creditOf(batch) {
+  return __znRecords.compute((r) => String(r.customer === null ? 0 : Number(r.customer.balance ?? 0)), "credit", { k: "decimal" }, __creditS, batch);
+}
+const __owedS = __znRecords.frozenJson("{\"orders\":{\"k\":\"children\",\"s\":{\"spent\":{\"k\":\"decimal\"}}}}");
+export function owedBy(batch) {
+  return __znRecords.compute((r) => {
+    let total = 0;
+    for (const o of r.orders) total += Number(o.spent ?? 0);
+    return String(total);
+  }, "owed", { k: "decimal" }, __owedS, batch);
+}
+const __volumeS = __znRecords.frozenJson("{\"orders\":{\"k\":\"children\",\"s\":{\"lines\":{\"k\":\"children\",\"s\":{\"amount\":{\"k\":\"decimal\"}}}}}}");
+export function volumeOf(batch) {
+  return __znRecords.compute((r) => {
+    let total = 0;
+    for (const o of r.orders) for (const l of o.lines) total += Number(l.amount ?? 0);
+    return String(total);
+  }, "volume", { k: "decimal" }, __volumeS, batch);
+}
+const __openS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"total\":{\"k\":\"money\"}}}}");
+export function openOf(batch) {
+  return __znRecords.compute((r) => String(r.order === null ? 0 : Number(r.order.total ?? 0)), "open", { k: "decimal" }, __openS, batch);
 }
 "#;
 
