@@ -299,6 +299,7 @@ fn plan(
         older_files: false,
         numbered_held: true,
         ids: Ids::Held,
+        keep_path_indexes: false,
     })?)
 }
 

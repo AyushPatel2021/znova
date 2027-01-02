@@ -313,7 +313,7 @@ a finished item moves to `docs/status-history.md`.
       need the owner URL (`ZN-C720`). The first `zn migrate` after it moves every tenant's data half once
       (zn-install's `lib.rs` is in the sync key).
     - Follow-up of #56: `zn_install::fit` serves an older binary against any newer installed versions, wider
-      than N-1 (it copies the executor's rule, `apply.rs` `serves_as_is`); bound both to N-1 together.
+      than N-1 (it copied the executor's rule); both are bound to N-1 by one function, `stand.rs` (#265).
     - Follow-up of #56: a start read holds one tenant transaction per tenant without a finished run: fixed with
       the hold refresh (`fix/holds-refresh`, pull request #60): the start reads them in one statement through `zn_held_tenants`
       (decisions 7.1 "Held tenants listed across tenants").

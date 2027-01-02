@@ -255,7 +255,12 @@ sales example 0.2.8.
 A release runs the steps it recorded (#985; decisions 5 "The install executor", *The recorded steps*): `zn_schema_release.steps`
 (`install-0013-steps`, `zn_install::steps`) holds its plan's steps, so a later planner no longer strands a pending contract
 or a stopped upgrade; `zn plan` shows the pending contract, and the upgrade gate finishes a stopped run of the release
-before and runs the contract it left. #982, #987 and #906 build on it; an older `zn` planning on a newer database is #986.
+before and runs the contract it left. #982, #987 and #906 build on it.
+An older `zn` on a newer database (#986, with #265; decisions 5 "An older binary on a newer database" and "The release
+before serves until the contract"): it names the ledger ids it does not know, serves the installed modules and the
+release before them with nothing planned, and refuses the rest (`ZN-M114`; `zn_install::newer`, `stand.rs`); only the
+release directly before the installed one serves, until the contract (`ZN-M085` past it); `zn tenant create` applies no
+framework migration and waits for a release that is not finished. A framework migration id is never removed or renamed.
 The build's check (#956; decisions 4): its parser ends itself and its compiler when the build is gone, however it went
 (`shadow-request.ts`), and the startup probe gets the built-ins to find absent from `PROBE_ABSENT`, the one list.
 Decimal and money paths (#982 PR 1, the gate; decisions 5 "Indexes for declared paths", *Leakproof comparisons*): under
@@ -283,8 +288,8 @@ matches answers `409 ZN-H449` to a write of it, at no statement more for a write
 declares the condition sees the answer from now on (`crates/zn-server/tests/immutable.rs`, the refused budgets in
 `roundtrips.rs`). A model that declares it builds with logic beside it, since base 0.6.9 and the sales example 0.2.10
 (the bundle runtime refused the condition; `packages/sdk/test/purity.test.ts`). A delete that would take such a record
-with it, or empty a reference of one, answers `409 ZN-H417`, at one statement more per page of what it reaches. Lines of
-a locked record follow in the next pull request.
+with it, or empty a reference of one, answers `409 ZN-H417`, at one statement more per page of what it reaches. Lines
+of a locked record follow in the next pull request.
 What reads the date a numbering fills runs in the same write (#1010; decisions 7.17 "As built"): an update that fills it
 names it as written on those records only, and a create gives it to its own computes before the insert. Next on
 sequences: #1011.

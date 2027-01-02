@@ -8,7 +8,7 @@ use common::{LOGIC, Result, Shop, T1, T2, database, people, run, shop, shop_lock
 use zn_install::{InstallError, Options};
 use zn_schema::Risk;
 use zn_sql::admin::Admin;
-use zn_sql::control::Migrator;
+use zn_sql::control::{Migrator, ReleasePhase};
 
 async fn releases(owner_url: &str) -> Result<usize> {
     let m = Migrator::connect(owner_url, 2000).await?;
@@ -154,6 +154,7 @@ async fn a_plan_above_the_allowed_risk_needs_its_approval() -> Result {
 async fn dropping_or_lowering_modules_needs_an_explicit_downgrade() -> Result {
     let (t, executor) = database().await?;
     let path = common::ModulePath::new()?;
+    run(&executor, &path.shop(Shop::V1)?).await?;
     run(&executor, &path.shop(Shop::V2)?).await?;
     let people_only: Vec<zn_install::Module> = path
         .load()?
@@ -165,10 +166,11 @@ async fn dropping_or_lowering_modules_needs_an_explicit_downgrade() -> Result {
         other => panic!("expected ZN-M084, got {other:?}"),
     }
 
-    // An older release starting while V2 is installed plans and applies nothing.
+    // The release before, starting while V2 is installed, plans and applies nothing.
     let v1 = path.shop(Shop::V1)?;
     let older = run(&executor, &v1).await?;
-    assert!(older.older);
+    assert!(older.older && older.one_behind);
+    assert_eq!(older.newer, Vec::<String>::new());
     assert_eq!(
         (older.release, older.ran, older.tenants.len()),
         (None, 0, 0)
@@ -184,7 +186,7 @@ async fn dropping_or_lowering_modules_needs_an_explicit_downgrade() -> Result {
         Err(InstallError::Downgrade { modules }) => assert_eq!(modules, ["shop"]),
         other => panic!("expected ZN-M085, got {other:?}"),
     }
-    assert_eq!(releases(t.owner_url()).await?, 1);
+    assert_eq!(releases(t.owner_url()).await?, 2);
 
     // Explicitly, a module may go: its tables stay, each tenant forgets it.
     path.write(&people(), None, Some(&common::empty_lock()))?;
@@ -244,5 +246,82 @@ async fn a_run_gives_up_with_a_code_while_another_session_holds_the_migration_lo
     assert_eq!(releases(t.owner_url()).await?, 0);
     holder.unlock().await?;
     assert!(run(&executor, &modules).await?.release.is_some());
+    Ok(())
+}
+
+// ── the release before serves until the contract | #265 ──
+
+/// The phases of the releases, newest first.
+async fn phases(owner_url: &str) -> Result<Vec<ReleasePhase>> {
+    let m = Migrator::connect(owner_url, 2000).await?;
+    let rows = m.latest_releases(10).await?;
+    Ok(rows.iter().map(|r| r.phase).collect())
+}
+
+fn explicit() -> Options {
+    Options {
+        downgrade: true,
+        ..Options::default()
+    }
+}
+
+#[tokio::test]
+async fn the_release_before_serves_with_or_without_the_flag_and_the_newer_one_comes_back() -> Result
+{
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    run(&executor, &path.shop(Shop::V1)?).await?;
+    run(&executor, &path.shop(Shop::V2)?).await?;
+    let open = [ReleasePhase::Expanded, ReleasePhase::Contracted];
+    let v1 = path.shop(Shop::V1)?;
+    // A rollback never forces the contract of what it needs: the flag changes nothing here.
+    for options in [Options::default(), explicit()] {
+        let serving = executor.run(&v1, &[T1, T2], &options).await?;
+        assert!(serving.older && serving.one_behind, "{options:?}");
+        assert_eq!((serving.release, serving.contracted), (None, None));
+        assert_eq!((serving.ran, serving.tenants.len()), (0, 0));
+        assert_eq!(phases(t.owner_url()).await?, open);
+    }
+    // V2 deployed again finds itself installed; V3 plans and contracts V2 as ever.
+    let again = run(&executor, &path.shop(Shop::V2)?).await?;
+    assert!(!again.older && again.release.is_none());
+    let next = run(&executor, &path.shop(Shop::V3)?).await?;
+    assert_eq!((next.release, next.contracted), (Some(3), Some(2)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_releases_behind_or_past_the_contract_is_refused() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let too_old = |ran: std::result::Result<zn_install::Outcome, InstallError>| match ran {
+        Err(e @ InstallError::TooOld { .. }) => {
+            assert_eq!(e.code(), "ZN-M085");
+            assert!(e.to_string().contains("zn migrate --downgrade"), "{e}");
+        }
+        other => panic!("expected ZN-M085, got {other:?}"),
+    };
+    run(&executor, &path.shop(Shop::V1)?).await?;
+    let contract = Options {
+        contract: true,
+        ..Options::default()
+    };
+    executor
+        .run(&path.shop(Shop::V2)?, &[T1, T2], &contract)
+        .await?;
+    too_old(run(&executor, &path.shop(Shop::V1)?).await);
+    run(&executor, &path.shop(Shop::V3)?).await?;
+    too_old(run(&executor, &path.shop(Shop::V1)?).await);
+    assert_eq!(releases(t.owner_url()).await?, 3, "nothing recorded");
+    // Asked for, it plans, and V2 deployed again after it plans too: it is newer, not the release
+    // before.
+    let down = executor
+        .run(&path.shop(Shop::V1)?, &[T1, T2], &explicit())
+        .await?;
+    assert_eq!((down.release, down.contracted), (Some(4), Some(3)));
+    assert!(!down.older);
+    let up = run(&executor, &path.shop(Shop::V2)?).await?;
+    assert_eq!((up.release, up.contracted), (Some(5), Some(4)));
+    assert!(has_table(t.owner_url(), "shop_tag").await?);
     Ok(())
 }

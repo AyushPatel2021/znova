@@ -1,5 +1,5 @@
 //! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M102`,
-//! `ZN-M110`, `ZN-M112`, `ZN-M130`-`ZN-M134`, `ZN-M145`, `ZN-M160`, `ZN-M162`, `ZN-M163`, `ZN-M166` or
+//! `ZN-M110`, `ZN-M112`, `ZN-M114`, `ZN-M130`-`ZN-M134`, `ZN-M145`, `ZN-M160`, `ZN-M162`, `ZN-M163`, `ZN-M166` or
 //! `ZN-H819` code (`docs/error-codes.md`).
 
 use std::fmt;
@@ -243,6 +243,14 @@ pub enum InstallError {
         tenants: Vec<i64>,
         new_target: bool,
     },
+    /// `ZN-M085`: the target only lowers versions (`modules`), but it is not the release directly
+    /// before the installed one, or that one ran its contract, or a later release is expanding: the
+    /// schema may no longer hold what it needs (docs/decisions.md 5 "The release before serves until
+    /// the contract", #265).
+    TooOld { modules: Vec<String> },
+    /// `ZN-M114`: a newer zn migrated the database, and this one plans nothing there it was not told
+    /// to (docs/decisions.md 5 "An older binary on a newer database", #986). Nothing was changed.
+    NewerFramework(crate::newer::Newer),
 }
 
 /// Why a relax was refused (`ZN-M162`).
@@ -316,7 +324,7 @@ impl InstallError {
             Self::Lockfile { .. } => "ZN-M082",
             Self::Value { .. } => "ZN-M083",
             Self::Removed { .. } => "ZN-M084",
-            Self::Downgrade { .. } => "ZN-M085",
+            Self::Downgrade { .. } | Self::TooOld { .. } => "ZN-M085",
             Self::Unfinished { .. } => "ZN-M086",
             Self::DataRole(_) => "ZN-M087",
             Self::Data(_) => "ZN-M088",
@@ -342,6 +350,7 @@ impl InstallError {
             Self::NumberedDuplicates { .. } | Self::NumbersHeld { .. } => "ZN-H819",
             Self::DeleteJobs { .. } | Self::Frozen { .. } => "ZN-M096",
             Self::CascadeWaitMs { .. } => "ZN-M102",
+            Self::NewerFramework(_) => "ZN-M114",
         }
     }
 
@@ -492,9 +501,11 @@ impl fmt::Display for InstallError {
                 field,
                 message,
             } => write!(f, "recomputed {model}.{field}: {message}"),
-            Self::Removed { .. } | Self::Downgrade { .. } | Self::Unfinished { .. } => {
-                self.fmt_target(f)
-            }
+            Self::Removed { .. }
+            | Self::Downgrade { .. }
+            | Self::Unfinished { .. }
+            | Self::TooOld { .. }
+            | Self::NewerFramework(_) => self.fmt_target(f),
             Self::DataRole(m) => write!(
                 f,
                 "the data steps must run as a role row-level security filters: {m}"
@@ -952,7 +963,7 @@ fn partition_text(
 // ── a numbered field's unique index | docs/decisions.md 7.17 part 4, #573 ──
 
 impl InstallError {
-    /// The text of a target the installed release refuses (`ZN-M084`-`ZN-M086`); moved out of
+    /// The text of a target the installed release refuses (`ZN-M084`-`ZN-M086`, `ZN-M114`); moved out of
     /// `fmt` to keep it within the line limit when `ZN-H819` joined it.
     fn fmt_target(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -974,6 +985,14 @@ impl InstallError {
                  retired ids or planned otherwise by the zn that recorded it; run the install of \
                  those modules again to finish it first, with that zn when these are its modules"
             ),
+            Self::TooOld { modules } => write!(
+                f,
+                "the target lowers the version of {} and is not the release before the installed \
+                 one, or that one has run its contract, so the schema may not hold what it needs; \
+                 deploy the installed release, or downgrade explicitly (zn migrate --downgrade)",
+                modules.join(", ")
+            ),
+            Self::NewerFramework(newer) => write!(f, "{newer}"),
             _ => Ok(()),
         }
     }
@@ -1628,5 +1647,35 @@ mod tests {
         })
         .to_string();
         assert!(!waited.contains("waited"), "{waited}");
+    }
+
+    // ── a target the database no longer serves | #986, #265 ──
+
+    #[test]
+    fn a_target_too_old_or_on_a_newer_database_has_its_code_and_a_way_on() {
+        let refused = [
+            (
+                InstallError::TooOld {
+                    modules: vec!["shop".into()],
+                },
+                "ZN-M085",
+                "lowers the version of shop and is not the release before",
+            ),
+            (
+                InstallError::NewerFramework(crate::newer::Newer {
+                    ids: vec!["later-0001-x".into()],
+                    cause: crate::newer::NewerCause::Target,
+                }),
+                "ZN-M114",
+                "does not know: later-0001-x",
+            ),
+        ];
+        for (e, code, named) in refused {
+            let text = e.to_string();
+            assert_eq!(e.code(), code);
+            assert!(text.starts_with(&format!("{code}: ")), "{text}");
+            assert!(text.contains(named), "{text}");
+            assert!(text.contains("zn migrate --downgrade"), "{text}");
+        }
     }
 }
