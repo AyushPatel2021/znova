@@ -17,27 +17,65 @@ const UNBUILT: &str = code::UNBUILT_KEY;
 
 /// Every key, by the pointer of the object that takes it (the objects of [`modules`]).
 const KEYS: &[(&str, &[&str])] = &[
-    ("", &["field_access", "migrations"]),
-    ("/models/1", &["points", "guards"]),
+    (
+        "",
+        &[
+            "field_access",
+            "migrations",
+            "apps",
+            "app_extensions",
+            "setting_defaults",
+        ],
+    ),
+    (
+        "/models/1",
+        &[
+            "points",
+            "guards",
+            "database_rules",
+            "archive",
+            "duplicate",
+            "tree",
+            "settings",
+        ],
+    ),
+    ("/models/1/capabilities", &["company"]),
     ("/models/1/fields/1", FIELD),
     ("/models/1/fields/3", FIELD),
-    ("/models/1/fields/5/compute", &["points", "zones"]),
-    ("/models/1/constraints/1", &["finds"]),
+    (
+        "/models/1/fields/5/compute",
+        &["points", "zones", "on_read"],
+    ),
+    (
+        "/models/1/constraints/1",
+        &["finds", "settings", "settings_of"],
+    ),
     ("/models/1/actions/0", ACTION),
     ("/models/1/actions/0/params/0", &["fits"]),
     ("/extensions/0", EXTENSION),
     ("/extensions/0/fields/2", FIELD),
-    ("/extensions/0/fields/2/compute", &["points", "zones"]),
+    (
+        "/extensions/0/fields/2/compute",
+        &["points", "zones", "on_read"],
+    ),
     ("/extensions/0/fields/3/type", &["encodings"]),
     ("/extensions/0/actions/0", ACTION),
     ("/extensions/0/actions/0/params/0", &["fits"]),
     (
         "/schedules/0",
-        &["runs", "finds", "then", "changes", "splits", "files"],
+        &[
+            "runs", "finds", "then", "changes", "splits", "files", "archived",
+        ],
     ),
 ];
 
-const FIELD: &[&str] = &["fits", "default_reads"];
+const FIELD: &[&str] = &[
+    "fits",
+    "default_reads",
+    "duplicate",
+    "default_settings",
+    "by",
+];
 
 const EXTENSION: &[&str] = &[
     "constraints",
@@ -46,10 +84,21 @@ const EXTENSION: &[&str] = &[
     "guards",
     "steps",
     "fits",
+    "database_rules",
 ];
 
 const ACTION: &[&str] = &[
-    "points", "runs", "batch", "finds", "then", "changes", "splits", "files", "form",
+    "points",
+    "runs",
+    "batch",
+    "finds",
+    "then",
+    "changes",
+    "splits",
+    "files",
+    "form",
+    "settings",
+    "settings_of",
 ];
 
 /// The fixture modules, `sales` with a schedule, an argument on its action, and a computed field, a file
@@ -241,7 +290,64 @@ fn a_key_outside_the_table_is_still_unknown() {
         ("/schedules/0", "batch"),
         ("/schedules/0", "points"),
         ("", "finds"),
+        ("", "settings"),
+        ("/models/1", "by"),
+        ("/models/1", "company"),
+        ("/models/1", "archived"),
+        ("/models/1", "on_read"),
+        ("/models/1/capabilities", "settings"),
+        ("/models/1/fields/1", "archive"),
+        ("/models/1/fields/5", "on_read"),
+        ("/models/1/actions/0", "default_settings"),
+        ("/models/1/constraints/0", "settings"),
+        ("/extensions/0", "tree"),
+        ("/extensions/0", "duplicate"),
+        ("/schedules/0", "archive"),
+        ("/schedules/0", "settings"),
     ] {
         refused(at, key);
+    }
+}
+
+/// A compute worked out on read has no function in the bundle: it is read without one, written back
+/// without one, and refused for that key alone. Without either it is refused as before.
+#[test]
+fn a_compute_on_read_needs_no_function() {
+    for at in [
+        "/models/1/fields/5/compute",
+        "/extensions/0/fields/2/compute",
+    ] {
+        let bare = |on_read: Option<Json>| {
+            let mut m = modules();
+            let compute = m[SALES]
+                .pointer_mut(at)
+                .and_then(Json::as_object_mut)
+                .unwrap_or_else(|| panic!("no compute at {at}"));
+            assert!(compute.remove("function").is_some(), "{at}");
+            if let Some(on_read) = on_read {
+                compute.insert("on_read".to_owned(), on_read);
+            }
+            m
+        };
+        let clean = findings(modules());
+        let added = |m: Vec<Json>| {
+            let mut found = findings(m);
+            found.retain(|f| !clean.contains(f));
+            found
+        };
+        for value in values() {
+            let m = bare(Some(value.clone()));
+            let read = manifest(m[SALES].clone());
+            let back = serde_json::to_value(&read).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(back, m[SALES], "{at} {value}");
+            let want = [(UNBUILT, "sales".to_owned(), format!("{at}/on_read"))];
+            assert_eq!(added(m), want, "{value}");
+        }
+        let want = [(
+            code::COMPUTE_FUNCTION,
+            "sales".to_owned(),
+            format!("{at}/function"),
+        )];
+        assert_eq!(added(bare(None)), want);
     }
 }

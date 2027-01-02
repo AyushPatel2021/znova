@@ -395,22 +395,24 @@ mod tests {
         }
     }
 
-    /// A newer release's state holds keys this release does not build (docs/decisions.md 4.2 part 11.3): it is
-    /// still read, serves as [`Fit::Older`] and is written back with every value as it was.
-    #[test]
-    fn a_newer_state_with_keys_not_built_yet_is_read_and_written_back() {
+    /// A module of a newer release with every key this release reads and does not build.
+    fn with_every_unbuilt_key() -> serde_json::Value {
         let value = json!([{"name": "rule", "where": ["id", "=", {"$row": "product"}], "take": 1}]);
         let action = json!({
             "name": "confirm", "label": "Confirm", "help": "Confirms orders", "function": "run",
             "ai": "confirm", "records": "many", "points": value, "runs": value, "batch": {"of": [true]},
             "finds": value, "then": value, "changes": {"shop:line": {"set": ["price"]}},
             "splits": false, "files": {"reads": ["scan"]}, "form": value,
+            "settings": ["quote_days"], "settings_of": "company",
             "params": [{"name": "payer", "label": "Payer", "help": "Who pays",
                         "type": {"kind": "int"}, "fits": ["$as", "payer"]}]
         });
         let compute = json!({"function": "sum", "depends": ["price"], "points": value,
                              "zones": true});
-        let newer = json!({
+        // Worked out on read, with no function.
+        let on_read =
+            json!({"depends": [], "on_read": {"where": ["due", "<", {"$date": "today"}]}});
+        json!({
             "format": 1,
             "module": {"name": "shop", "version": "1.1.0", "framework": "^0.1", "label": "Shop",
                        "summary": "Shop"},
@@ -418,26 +420,41 @@ mod tests {
                 "id": "shop:order", "stable_id": 1, "label": "Order", "help": "An order",
                 "fields": [{"name": "total", "stable_id": 1, "label": "Total", "help": "Sum",
                             "type": {"kind": "int"}, "compute": compute, "fits": value,
-                            "default_reads": ["product.price"]},
+                            "default_reads": ["product.price"], "duplicate": false,
+                            "default_settings": ["quote_days"], "by": "company"},
+                           {"name": "late", "stable_id": 3, "label": "Late", "help": "Past its day",
+                            "type": {"kind": "bool"}, "compute": on_read},
                            {"name": "scan", "stable_id": 2, "label": "Scan", "help": "The paper order",
                             "type": {"kind": "file", "encodings": ["iso-8859-1"]}}],
                 "constraints": [{"kind": "logic", "name": "limit", "function": "limit",
-                                 "depends": ["total"], "message": "Too much", "finds": value}],
+                                 "depends": ["total"], "message": "Too much", "finds": value,
+                                 "settings": ["limit"], "settings_of": null}],
                 "actions": [action],
-                "points": value, "guards": value
+                "capabilities": {"company": "company"},
+                "points": value, "guards": value, "database_rules": value, "archive": "active",
+                "duplicate": false, "tree": "parent", "settings": {"defaults": {"quote_days": 14}}
             }],
             "extensions": [{
                 "target": "mail:message", "fields": [],
                 "constraints": value, "overrides": value, "fills": value, "guards": value,
                 "steps": [{"after": "send", "runAs": "shop:clerk", "then": null}],
-                "fits": {"payer": value}
+                "fits": {"payer": value}, "database_rules": value
             }],
             "schedules": [{"name": "nightly", "label": "Nightly", "help": "Every night",
                            "cron": "0 2 * * *", "function": "run", "run_as": "shop:clerk",
                            "runs": value, "finds": value, "then": value, "changes": {"shop:line": {}},
-                           "splits": value, "files": {"writes": ["scan"]}}],
-            "field_access": value, "migrations": value
-        });
+                           "splits": value, "files": {"writes": ["scan"]},
+                           "archived": "with"}],
+            "field_access": value, "migrations": value, "apps": value, "app_extensions": value,
+            "setting_defaults": [{"target": "sales:settings", "values": {"quote_days": null}}]
+        })
+    }
+
+    /// A newer release's state holds keys this release does not build (docs/decisions.md 4.2 part 11.3): it is
+    /// still read, serves as [`Fit::Older`] and is written back with every value as it was.
+    #[test]
+    fn a_newer_state_with_keys_not_built_yet_is_read_and_written_back() {
+        let newer = with_every_unbuilt_key();
         let state = json!({
             "target": [newer], "installed": [newer], "retired_models": [], "retired_fields": [],
             "tables": [], "columns": []

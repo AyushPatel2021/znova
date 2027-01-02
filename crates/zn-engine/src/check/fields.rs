@@ -60,6 +60,8 @@ impl Local<'_> {
         self.sequence(f, at);
         if let Some(compute) = &f.compute
             && !is_js_ident(&compute.function)
+            // Worked out on read it has no function, and is refused for that key (`ZN-E625`).
+            && (compute.on_read.is_absent() || !compute.function.is_empty())
         {
             self.error(
                 code::COMPUTE_FUNCTION,

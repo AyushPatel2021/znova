@@ -111,6 +111,12 @@ pub struct Action {
     /// Not built yet (`ZN-E625`): the form that asks for the parameters of the action.
     #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
     pub form: Unbuilt,
+    /// Not built yet (`ZN-E625`): the settings the function reads.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub settings: Unbuilt,
+    /// Not built yet (`ZN-E625`): the record whose company's settings the function reads.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub settings_of: Unbuilt,
 }
 
 /// Most arguments one action may declare (`ZN-E194`, CLAUDE.md rule 18): as many as the paths of its
@@ -258,6 +264,9 @@ pub struct Schedule {
     /// Not built yet (`ZN-E625`): the file fields the host reads for each page and the ones it may create.
     #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
     pub files: Unbuilt,
+    /// Not built yet (`ZN-E625`): whether the page holds archived records.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub archived: Unbuilt,
 }
 
 #[cfg(test)]

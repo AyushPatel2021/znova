@@ -9017,25 +9017,28 @@ by part 10. Nothing here is built.
   their writer comes after the reader.
 - **Keys read ahead of their build** (#1059 lookups, #1063 logic across modules, #326 large runs, #1062 time zones,
   #1073 files in logic, #1076 and #987 data steps of a release, #1061 and #1069 the form of an action, #1080 field
-  rights, #1074 what a reference may choose, #1075 defaults that read). One reader for all: each key below is read by its name
-  alone, its value kept as JSON and written back as the same value (`null` and `false` too), so the shape of a value
-  may still change without a second reader. A name added later needs its own reader first. The same value is not the
-  same text: the order of an object's keys is not kept, a whole number outside the 64-bit range becomes a double, and a
-  fraction of 17 digits may change its last one. That is harmless: a server never writes a state a newer release
-  recorded back, and the build writes JavaScript numbers.
+  rights, #1074 what a reference may choose, #1075 defaults that read; and, read since a second change, #1068 computes
+  worked out on read, #1078 database rules, #1034 archived records, #1035 copies, #1036 trees, #1038 apps and menus,
+  #1039 settings, #1040 and #1037 values per company or language). Each key below is read by its name alone, its value
+  kept as JSON and written back as the same value (`null` and `false` too), so the shape of a value may still change
+  without a second reader. A name added later needs its own reader first. The same value is not the same text: the
+  order of an object's keys is not kept, a whole number outside the 64-bit range becomes a double, and a fraction of
+  17 digits may change its last one. That is harmless: a server never writes a state a newer release recorded back,
+  and the build writes JavaScript numbers.
 
   | Object | Keys |
   |---|---|
-  | the manifest | `field_access`, `migrations` |
-  | model | `points`, `guards` |
-  | extension | `constraints`, `overrides`, `fills`, `guards`, `steps`, `fits` |
-  | field | `fits`, `default_reads` |
+  | the manifest | `field_access`, `migrations`, `apps`, `app_extensions`, `setting_defaults` |
+  | model | `points`, `guards`, `database_rules`, `archive`, `duplicate`, `tree`, `settings` |
+  | a model's `capabilities` | `company` |
+  | extension | `constraints`, `overrides`, `fills`, `guards`, `steps`, `fits`, `database_rules` |
+  | field | `fits`, `default_reads`, `duplicate`, `default_settings`, `by` |
   | `file` field's type | `encodings` |
-  | compute | `points`, `zones` |
-  | action | `points`, `runs`, `batch`, `finds`, `then`, `changes`, `splits`, `files`, `form` |
+  | compute | `points`, `zones`, `on_read` |
+  | action | `points`, `runs`, `batch`, `finds`, `then`, `changes`, `splits`, `files`, `form`, `settings`, `settings_of` |
   | argument of an action | `fits` |
-  | schedule | `runs`, `finds`, `then`, `changes`, `splits`, `files` |
-  | logic check | `finds` |
+  | schedule | `runs`, `finds`, `then`, `changes`, `splits`, `files`, `archived` |
+  | logic check | `finds`, `settings`, `settings_of` |
 
   `zn check` and the registry load refuse every one in a module on the module path (`ZN-E625`,
   `check/unbuilt.rs`), so no module is served with a rule of its own left out. A server beside a newer release is
@@ -9047,6 +9050,15 @@ by part 10. Nothing here is built.
   Rust types'; the SDK has no type for them and writes none. The pull request that builds a key gives it its type,
   takes it out of `check/unbuilt.rs` and this table, and may use it in the fixture's `/2` at once; once releases are
   cut, its reader is one release older.
+  - *A compute with `on_read` has no `function`*, so `function` may be missing in the manifest. One without both is still
+    refused (`ZN-E136`, and by the schema). The words such a compute needs stand under this one key and not in `formula`,
+    which is a closed type: a new word in it would make the whole manifest unreadable for the release before.
+  - *`database_rules` is a list of its own* and no new kind in `constraints`, for the same reason, and so that code that
+    looks for a unique rule over all rows never takes one under a condition for it.
+  - *Giving a key its type closes it again.* A later key inside it needs a reader like any other, so the change that
+    types a key reads the keys planned inside it by name too, still refused.
+  - *Only keys are covered.* A new value of a closed list, such as an operator of a filter, needs an arm where the list
+    is read, and a release that reads it before a module uses it.
 - **The same holds for a value an older release's check refuses.** `check/views.rs` runs in the registry load at
   the server's start (11.5, `ZN-H432`), so release N-1 stops serving once release N's modules hold a value N-1
   refuses, even under a key it knows: a bucket or a `|` in a default before VK2 or VK6, a view of a kind going from

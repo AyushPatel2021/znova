@@ -25,7 +25,10 @@
     "views": { "description": "From views/<name>.vue, each root's declaration, sorted by id (decisions 4.2 part 11). Left out when empty.", "type": "array", "items": { "$ref": "#/$defs/view" }, "minItems": 1, "maxItems": 512 },
     "view_patches": { "description": "From views/<name>.vue files whose root is <patch>, sorted by id (decisions 4.4 parts 1 and 6). Left out when empty.", "type": "array", "items": { "$ref": "#/$defs/view_patch" }, "minItems": 1, "maxItems": 512 },
     "migrations": { "description": "Not built yet, zn check refuses it (ZN-E625): the data steps of a release of the module." },
-    "logic": { "$ref": "#/$defs/logic" }
+    "logic": { "$ref": "#/$defs/logic" },
+    "apps": { "description": "Not built yet, zn check refuses it (ZN-E625): the apps of the launcher, with their menus." },
+    "app_extensions": { "description": "Not built yet, zn check refuses it (ZN-E625): what this module adds to another module's app." },
+    "setting_defaults": { "description": "Not built yet, zn check refuses it (ZN-E625): other defaults for the settings of a module this one depends on." }
   },
   "$defs": {
     "snake": { "type": "string", "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$" },
@@ -88,7 +91,12 @@
         "person": { "description": "The model represents a person: an erasure starts at one of its records (decisions 7.11).", "type": "boolean" },
         "retention": { "$ref": "#/$defs/retention" },
         "points": { "description": "Not built yet, zn check refuses it (ZN-E625): values this model's logic asks other modules to add to." },
-        "guards": { "description": "Not built yet, zn check refuses it (ZN-E625): checks before one of the actions." }
+        "guards": { "description": "Not built yet, zn check refuses it (ZN-E625): checks before one of the actions." },
+        "database_rules": { "description": "Not built yet, zn check refuses it (ZN-E625): rules the database holds under a condition or over a range." },
+        "archive": { "description": "Not built yet, zn check refuses it (ZN-E625): the bool field that says whether a record is in use." },
+        "duplicate": { "description": "Not built yet, zn check refuses it (ZN-E625): whether a record may be copied." },
+        "tree": { "description": "Not built yet, zn check refuses it (ZN-E625): the reference to the record's parent." },
+        "settings": { "description": "Not built yet, zn check refuses it (ZN-E625): the model holds the module's settings." }
       }
     },
     "subject": {
@@ -125,7 +133,8 @@
         "fills": { "description": "Not built yet, zn check refuses it (ZN-E625): what this module adds to the target's points." },
         "guards": { "description": "Not built yet, zn check refuses it (ZN-E625): checks before one of the target's actions." },
         "steps": { "description": "Not built yet, zn check refuses it (ZN-E625): what runs after one of the target's actions." },
-        "fits": { "description": "Not built yet, zn check refuses it (ZN-E625): narrower conditions on what the target's references may choose." }
+        "fits": { "description": "Not built yet, zn check refuses it (ZN-E625): narrower conditions on what the target's references may choose." },
+        "database_rules": { "description": "Not built yet, zn check refuses it (ZN-E625): rules the database holds under a condition or over a range." }
       }
     },
     "field": {
@@ -157,7 +166,10 @@
         },
         "sequence": { "$ref": "#/$defs/sequence" },
         "fits": { "description": "Not built yet, zn check refuses it (ZN-E625): which records a reference of this record may choose." },
-        "default_reads": { "description": "Not built yet, zn check refuses it (ZN-E625): the field paths default_function reads." }
+        "default_reads": { "description": "Not built yet, zn check refuses it (ZN-E625): the field paths default_function reads." },
+        "duplicate": { "description": "Not built yet, zn check refuses it (ZN-E625): whether a copy of the record takes the value." },
+        "default_settings": { "description": "Not built yet, zn check refuses it (ZN-E625): the settings the default reads." },
+        "by": { "description": "Not built yet, zn check refuses it (ZN-E625): what the field holds a value of its own for, such as a company." }
       }
     },
     "field_type": {
@@ -254,7 +266,8 @@
     },
     "compute": {
       "type": "object",
-      "required": ["function", "depends"],
+      "required": ["depends"],
+      "oneOf": [{ "required": ["function"] }, { "required": ["on_read"] }],
       "additionalProperties": false,
       "properties": {
         "function": { "description": "Exported function of the module's logic; takes the whole batch.", "type": "string", "minLength": 1 },
@@ -262,7 +275,8 @@
         "store": { "type": "boolean" },
         "formula": { "description": "A formula compute's recorded expression (decimal arithmetic on fields, sums over relations); function is the bundle's evaluation of it.", "$ref": "#/$defs/formula" },
         "points": { "description": "Not built yet, zn check refuses it (ZN-E625): the points the function reads." },
-        "zones": { "description": "Not built yet, zn check refuses it (ZN-E625): whether the function converts between time zones." }
+        "zones": { "description": "Not built yet, zn check refuses it (ZN-E625): whether the function converts between time zones." },
+        "on_read": { "description": "Not built yet, zn check refuses it (ZN-E625): how the value is worked out when it is read, with no function." }
       }
     },
     "formula": {
@@ -337,7 +351,8 @@
         "analytics": { "type": "boolean" },
         "immutable_when": { "$ref": "filter-ast.schema.json" },
         "brand": { "$ref": "#/$defs/brand" },
-        "currency": { "$ref": "#/$defs/currency_capability" }
+        "currency": { "$ref": "#/$defs/currency_capability" },
+        "company": { "description": "Not built yet, zn check refuses it (ZN-E625): the reference to the record's company." }
       }
     },
     "brand": {
@@ -397,7 +412,9 @@
             "function": { "$ref": "#/$defs/function" },
             "depends": { "description": "Field paths the function receives; a change to one checks the row again.", "$ref": "#/$defs/names" },
             "message": { "type": "string" },
-            "finds": { "description": "Not built yet, zn check refuses it (ZN-E625): the lookups the function reads." }
+            "finds": { "description": "Not built yet, zn check refuses it (ZN-E625): the lookups the function reads." },
+            "settings": { "description": "Not built yet, zn check refuses it (ZN-E625): the settings the function reads." },
+            "settings_of": { "description": "Not built yet, zn check refuses it (ZN-E625): the record whose company's settings the function reads." }
           }
         },
         {
@@ -447,7 +464,9 @@
         "changes": { "description": "Not built yet, zn check refuses it (ZN-E625): the other models the function writes." },
         "splits": { "description": "Not built yet, zn check refuses it (ZN-E625): whether the host may run this over any part of the records and commit each part by itself." },
         "files": { "description": "Not built yet, zn check refuses it (ZN-E625): the file fields the host reads for the call and the ones it may create." },
-        "form": { "description": "Not built yet, zn check refuses it (ZN-E625): the form that asks for the parameters of the action." }
+        "form": { "description": "Not built yet, zn check refuses it (ZN-E625): the form that asks for the parameters of the action." },
+        "settings": { "description": "Not built yet, zn check refuses it (ZN-E625): the settings the function reads." },
+        "settings_of": { "description": "Not built yet, zn check refuses it (ZN-E625): the record whose company's settings the function reads." }
       }
     },
     "target": {
@@ -597,7 +616,8 @@
         "then": { "description": "Not built yet, zn check refuses it (ZN-E625): the steps after this one." },
         "changes": { "description": "Not built yet, zn check refuses it (ZN-E625): the other models the function writes." },
         "splits": { "description": "Not built yet, zn check refuses it (ZN-E625): whether the host may run this over any part of the records and commit each part by itself." },
-        "files": { "description": "Not built yet, zn check refuses it (ZN-E625): the file fields the host reads for each page and the ones it may create." }
+        "files": { "description": "Not built yet, zn check refuses it (ZN-E625): the file fields the host reads for each page and the ones it may create." },
+        "archived": { "description": "Not built yet, zn check refuses it (ZN-E625): whether the page holds archived records." }
       }
     },
     "timeline": {

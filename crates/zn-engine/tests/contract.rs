@@ -806,11 +806,13 @@ fn rust_keys<T: serde::de::DeserializeOwned>(tag: Option<(&str, &str)>) -> Vec<S
 }
 
 /// `spec/manifest.schema.json` lists exactly the keys of a manifest, a model, an extension, a field, a
-/// file field's type, a compute, an action, its argument, a schedule and a logic check the Rust types
+/// file field's type, a model's capabilities, a compute, an action, its argument, a schedule and a logic check the Rust types
 /// take, the ones that are not built yet too: those take any value and say so (docs/decisions.md 4.2 part 11.3, `ZN-E625`).
 #[test]
 fn the_schema_lists_the_rust_model_and_logic_keys() {
-    use zn_engine::manifest::{Action, Compute, Field, Model, ModelExtension, Param, Schedule};
+    use zn_engine::manifest::{
+        Action, Capabilities, Compute, Field, Model, ModelExtension, Param, Schedule,
+    };
     let schema = read_json(&spec().join("manifest.schema.json"));
     let defs = &schema["$defs"];
     let logic = defs["constraint"]["oneOf"]
@@ -821,14 +823,30 @@ fn the_schema_lists_the_rust_model_and_logic_keys() {
         })
         .unwrap_or_else(|| panic!("the schema has a logic branch"));
     let step: &[&str] = &[
-        "points", "runs", "batch", "finds", "then", "changes", "splits", "files", "form",
+        "points",
+        "runs",
+        "batch",
+        "finds",
+        "then",
+        "changes",
+        "splits",
+        "files",
+        "form",
+        "settings",
+        "settings_of",
     ];
-    let cases: [(&str, &Value, Vec<String>, &[&str]); 10] = [
+    let cases: [(&str, &Value, Vec<String>, &[&str]); 11] = [
         (
             "manifest",
             &schema,
             rust_keys::<Manifest>(None),
-            &["field_access", "migrations"],
+            &[
+                "field_access",
+                "migrations",
+                "apps",
+                "app_extensions",
+                "setting_defaults",
+            ],
         ),
         (
             "file field",
@@ -840,7 +858,15 @@ fn the_schema_lists_the_rust_model_and_logic_keys() {
             "model",
             &defs["model"],
             rust_keys::<Model>(None),
-            &["points", "guards"],
+            &[
+                "points",
+                "guards",
+                "database_rules",
+                "archive",
+                "duplicate",
+                "tree",
+                "settings",
+            ],
         ),
         (
             "extension",
@@ -853,33 +879,48 @@ fn the_schema_lists_the_rust_model_and_logic_keys() {
                 "guards",
                 "steps",
                 "fits",
+                "database_rules",
             ],
         ),
         (
             "field",
             &defs["field"],
             rust_keys::<Field>(None),
-            &["fits", "default_reads"],
+            &[
+                "fits",
+                "default_reads",
+                "duplicate",
+                "default_settings",
+                "by",
+            ],
+        ),
+        (
+            "capabilities",
+            &defs["capabilities"],
+            rust_keys::<Capabilities>(None),
+            &["company"],
         ),
         ("param", &defs["param"], rust_keys::<Param>(None), &["fits"]),
         (
             "compute",
             &defs["compute"],
             rust_keys::<Compute>(None),
-            &["points", "zones"],
+            &["points", "zones", "on_read"],
         ),
         ("action", &defs["action"], rust_keys::<Action>(None), step),
         (
             "schedule",
             &defs["schedule"],
             rust_keys::<Schedule>(None),
-            &["runs", "finds", "then", "changes", "splits", "files"],
+            &[
+                "runs", "finds", "then", "changes", "splits", "files", "archived",
+            ],
         ),
         (
             "logic constraint",
             logic,
             rust_keys::<Constraint>(Some(("kind", "logic"))),
-            &["finds"],
+            &["finds", "settings", "settings_of"],
         ),
     ];
     for (name, def, rust, unbuilt) in cases {

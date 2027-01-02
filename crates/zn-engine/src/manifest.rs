@@ -123,6 +123,15 @@ pub struct Manifest {
     /// The module's logic bundle, written by the build when the module has `logic/*.ts` files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logic: Option<Logic>,
+    /// Not built yet (`ZN-E625`): the apps of the launcher, with their menus.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub apps: Unbuilt,
+    /// Not built yet (`ZN-E625`): what this module adds to another module's app.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub app_extensions: Unbuilt,
+    /// Not built yet (`ZN-E625`): other defaults for the settings of a module this one depends on.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub setting_defaults: Unbuilt,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -191,6 +200,21 @@ pub struct Model {
     /// Not built yet (`ZN-E625`): checks before one of the actions.
     #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
     pub guards: Unbuilt,
+    /// Not built yet (`ZN-E625`): rules the database holds under a condition or over a range.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub database_rules: Unbuilt,
+    /// Not built yet (`ZN-E625`): the `bool` field that says whether a record is in use.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub archive: Unbuilt,
+    /// Not built yet (`ZN-E625`): whether a record may be copied.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub duplicate: Unbuilt,
+    /// Not built yet (`ZN-E625`): the reference to the record's parent.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub tree: Unbuilt,
+    /// Not built yet (`ZN-E625`): the model holds the module's settings.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub settings: Unbuilt,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -225,6 +249,9 @@ pub struct ModelExtension {
     /// Not built yet (`ZN-E625`): narrower conditions on what the target's references may choose.
     #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
     pub fits: Unbuilt,
+    /// Not built yet (`ZN-E625`): rules the database holds under a condition or over a range.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub database_rules: Unbuilt,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -298,6 +325,15 @@ pub struct Field {
     /// Not built yet (`ZN-E625`): the field paths `default_function` reads.
     #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
     pub default_reads: Unbuilt,
+    /// Not built yet (`ZN-E625`): whether a copy of the record takes the value.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub duplicate: Unbuilt,
+    /// Not built yet (`ZN-E625`): the settings the default reads.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub default_settings: Unbuilt,
+    /// Not built yet (`ZN-E625`): what the field holds a value of its own for, such as a company.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub by: Unbuilt,
 }
 
 /// The storage and behaviour of a field: `{"kind": "<name>", ...options}`.
@@ -376,7 +412,9 @@ pub enum OnDelete {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Compute {
-    /// Exported function in the module's logic bundle; takes the whole batch.
+    /// Exported function in the module's logic bundle; takes the whole batch. Empty, and not written,
+    /// only beside `on_read`, which has none; `zn check` refuses it empty elsewhere (`ZN-E136`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub function: String,
     /// Field paths (`lines.amount`) whose change triggers recomputation.
     pub depends: Vec<String>,
@@ -392,6 +430,9 @@ pub struct Compute {
     /// Not built yet (`ZN-E625`): whether the function converts between time zones.
     #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
     pub zones: Unbuilt,
+    /// Not built yet (`ZN-E625`): how the value is worked out when it is read, with no function.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub on_read: Unbuilt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,6 +483,9 @@ pub struct Capabilities {
     /// symbol (docs/decisions.md 7.20 part 2; `ZN-E474`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub currency: Option<CurrencyCapability>,
+    /// Not built yet (`ZN-E625`): the reference to the record's company.
+    #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+    pub company: Unbuilt,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -469,6 +513,12 @@ pub enum Constraint {
         /// Not built yet (`ZN-E625`): the lookups the function reads.
         #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
         finds: Unbuilt,
+        /// Not built yet (`ZN-E625`): the settings the function reads.
+        #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+        settings: Unbuilt,
+        /// Not built yet (`ZN-E625`): the record whose company's settings the function reads.
+        #[serde(default, skip_serializing_if = "Unbuilt::is_absent")]
+        settings_of: Unbuilt,
     },
     /// A condition on the written row that names the caller (`$ctx user`, `company` or `companies`),
     /// judged under the caller's context on every created row and on an update when the op or the write

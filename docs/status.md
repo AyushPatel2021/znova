@@ -293,6 +293,9 @@ this release runs beside a newer one; a module that uses one is refused (`ZN-E62
 decisions 4.2 part 11.3). No SDK type and no dist moved. `contract.rs` now holds the schema's keys of the manifest,
 models, extensions, fields, file fields, computes, actions, arguments, schedules and logic checks equal to the Rust
 types'. Next: checks on another module's model, which lifts `constraints` on an extension.
+The second reader: the keys of computes worked out on read, database rules, archived records, copies, trees, apps and
+menus, settings, and values per company or language (#1068, #1078, #1034, #1035, #1036, #1038, #1039, #1040, #1037) are
+read and refused the same way; a compute with `on_read` needs no `function`. Each of those features can now land.
 
 ## Tooling, private research, release checklist
 

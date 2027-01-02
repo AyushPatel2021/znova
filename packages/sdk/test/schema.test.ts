@@ -67,6 +67,20 @@ test("the schema rejects malformed manifests", () => {
   }
 });
 
+test("a compute names a function or is worked out on read, one of the two", () => {
+  const manifest = readJson(join(SPEC, "examples", "contacts", "dist/manifest.json")) as Record<string, unknown>;
+  const errors = (compute: unknown): string[] =>
+    schemas.validate("manifest.schema.json", {
+      ...manifest,
+      models: [{ id: "contacts:x", stable_id: 1, label: "X", help: "h", fields: [{ name: "a", stable_id: 1, label: "A", help: "h", type: { kind: "int" }, compute }] }],
+    });
+  assert.deepEqual(errors({ function: "total", depends: [] }), []);
+  // Any value, `null` too: the key is read, and refused by `zn check` (ZN-E625).
+  for (const value of [{ where: ["a", "=", 1] }, null]) assert.deepEqual(errors({ on_read: value, depends: [] }), []);
+  assert.notEqual(errors({ depends: [] }).length, 0);
+  assert.notEqual(errors({ function: "total", on_read: {}, depends: [] }).length, 0);
+});
+
 test("every valid filter vector matches filter-ast.schema.json", () => {
   const vectors = readJson(join(SPEC, "vectors/filters.json")) as { valid: unknown[] };
   for (const filter of vectors.valid) {

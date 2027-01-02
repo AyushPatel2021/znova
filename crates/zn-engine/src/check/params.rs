@@ -125,6 +125,9 @@ fn as_field(param: &Param) -> Field {
         // A key not built yet is refused on the argument itself (`ZN-E625`).
         fits: Unbuilt::default(),
         default_reads: Unbuilt::default(),
+        duplicate: Unbuilt::default(),
+        default_settings: Unbuilt::default(),
+        by: Unbuilt::default(),
     }
 }
 

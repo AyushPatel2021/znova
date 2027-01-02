@@ -8,8 +8,8 @@ use std::fmt;
 
 use super::{Finding, code};
 use crate::manifest::{
-    Action, Compute, Constraint, Field, FieldKind, Manifest, Model, ModelExtension, Param,
-    Schedule, Unbuilt,
+    Action, Capabilities, Compute, Constraint, Field, FieldKind, Manifest, Model, ModelExtension,
+    Param, Schedule, Unbuilt,
 };
 
 /// A key and its value: a key of an object is one entry of the object's list below.
@@ -19,12 +19,24 @@ fn manifest(m: &Manifest) -> impl Iterator<Item = Key<'_>> {
     [
         ("field_access", &m.field_access),
         ("migrations", &m.migrations),
+        ("apps", &m.apps),
+        ("app_extensions", &m.app_extensions),
+        ("setting_defaults", &m.setting_defaults),
     ]
     .into_iter()
 }
 
 fn model(m: &Model) -> impl Iterator<Item = Key<'_>> {
-    [("points", &m.points), ("guards", &m.guards)].into_iter()
+    [
+        ("points", &m.points),
+        ("guards", &m.guards),
+        ("database_rules", &m.database_rules),
+        ("archive", &m.archive),
+        ("duplicate", &m.duplicate),
+        ("tree", &m.tree),
+        ("settings", &m.settings),
+    ]
+    .into_iter()
 }
 
 fn extension(e: &ModelExtension) -> impl Iterator<Item = Key<'_>> {
@@ -35,12 +47,24 @@ fn extension(e: &ModelExtension) -> impl Iterator<Item = Key<'_>> {
         ("guards", &e.guards),
         ("steps", &e.steps),
         ("fits", &e.fits),
+        ("database_rules", &e.database_rules),
     ]
     .into_iter()
 }
 
 fn field(f: &Field) -> impl Iterator<Item = Key<'_>> {
-    [("fits", &f.fits), ("default_reads", &f.default_reads)].into_iter()
+    [
+        ("fits", &f.fits),
+        ("default_reads", &f.default_reads),
+        ("duplicate", &f.duplicate),
+        ("default_settings", &f.default_settings),
+        ("by", &f.by),
+    ]
+    .into_iter()
+}
+
+fn capabilities(c: &Capabilities) -> impl Iterator<Item = Key<'_>> {
+    [("company", &c.company)].into_iter()
 }
 
 fn param(p: &Param) -> impl Iterator<Item = Key<'_>> {
@@ -48,7 +72,12 @@ fn param(p: &Param) -> impl Iterator<Item = Key<'_>> {
 }
 
 fn compute(c: &Compute) -> impl Iterator<Item = Key<'_>> {
-    [("points", &c.points), ("zones", &c.zones)].into_iter()
+    [
+        ("points", &c.points),
+        ("zones", &c.zones),
+        ("on_read", &c.on_read),
+    ]
+    .into_iter()
 }
 
 fn action(a: &Action) -> impl Iterator<Item = Key<'_>> {
@@ -62,6 +91,8 @@ fn action(a: &Action) -> impl Iterator<Item = Key<'_>> {
         ("splits", &a.splits),
         ("files", &a.files),
         ("form", &a.form),
+        ("settings", &a.settings),
+        ("settings_of", &a.settings_of),
     ]
     .into_iter()
 }
@@ -74,6 +105,7 @@ fn schedule(s: &Schedule) -> impl Iterator<Item = Key<'_>> {
         ("changes", &s.changes),
         ("splits", &s.splits),
         ("files", &s.files),
+        ("archived", &s.archived),
     ]
     .into_iter()
 }
@@ -93,11 +125,26 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
     c.refuse(manifest(m), format_args!(""));
     for (i, entry) in m.models.iter().enumerate() {
         c.refuse(model(entry), format_args!("/models/{i}"));
+        c.refuse(
+            capabilities(&entry.capabilities),
+            format_args!("/models/{i}/capabilities"),
+        );
         c.fields(&entry.fields, format_args!("/models/{i}"));
         for (k, constraint) in entry.constraints.iter().enumerate() {
-            if let Constraint::Logic { finds, .. } = constraint {
+            if let Constraint::Logic {
+                finds,
+                settings,
+                settings_of,
+                ..
+            } = constraint
+            {
                 c.refuse(
-                    [("finds", finds)].into_iter(),
+                    [
+                        ("finds", finds),
+                        ("settings", settings),
+                        ("settings_of", settings_of),
+                    ]
+                    .into_iter(),
                     format_args!("/models/{i}/constraints/{k}"),
                 );
             }
