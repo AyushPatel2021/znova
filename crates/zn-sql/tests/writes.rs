@@ -1208,3 +1208,105 @@ async fn a_key_share_keeps_out_only_the_lock_that_takes_the_row_alone() -> Resul
     second.rollback().await?;
     Ok(())
 }
+
+// ── A negated `EXISTS` judged again after a wait (docs/decisions.md section 4 "Filters", #989) ──
+
+/// Waits until a session of this test's database waits for a lock.
+async fn until_one_waits(watch: &tokio_postgres::Client) -> Result {
+    for _ in 0..1_000 {
+        let waiting: i64 = watch
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                 AND wait_event_type = 'Lock'",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        if waiting > 0 {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Err("nothing ever waited for the row".into())
+}
+
+/// A rule "the group is not blue" on item 1, in the red group. Another transaction moves the item to
+/// the blue group while an update, a delete and a locking read of it wait; once it commits, each judges
+/// the item's new version and leaves it alone. As `NOT EXISTS` all three went through: Postgres keeps an
+/// anti join's "no match" of the old version when it judges the new one.
+#[tokio::test]
+async fn a_write_that_waited_judges_a_negated_exists_on_the_new_version_of_the_row() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let (watch, conn) = tokio_postgres::connect(t.owner_url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let not_blue = || {
+        Cond::Not(Box::new(Cond::Exists(Box::new(zn_sql::query::Exists {
+            from: table("demo_group", "s"),
+            join: vec![(col("s", "id"), col("l", "group"))],
+            filter: Cond::Cmp {
+                col: col("s", "name"),
+                op: CmpOp::Eq,
+                value: Value::Text("blue".into()),
+            },
+        }))))
+    };
+    let set = |column: &str, value: Option<Value>, filter: Cond| Update {
+        tenant: TenantId(1),
+        from: table("demo_item", "l"),
+        columns: vec![id(column)],
+        computed: Vec::new(),
+        rows: vec![(1, vec![value])],
+        filter,
+        old: Vec::new(),
+        money: Vec::new(),
+    };
+    for what in ["update", "delete", "locking read"] {
+        let red = t.db().begin(TenantId(1)).await?;
+        let back = set("group", Some(Value::Int(1)), Cond::True);
+        assert_eq!(red.update(&back).await?, 1);
+        red.commit().await?;
+
+        let mover = t.db().begin(TenantId(1)).await?;
+        let blue = set("group", Some(Value::Int(2)), Cond::True);
+        assert_eq!(mover.update(&blue).await?, 1);
+        let tx = t.db().begin(TenantId(1)).await?;
+        let waits = async {
+            Ok::<u64, DbError>(match what {
+                "update" => tx.update(&set("name", text("late"), not_blue())).await?,
+                "delete" => {
+                    tx.delete(&Delete {
+                        tenant: TenantId(1),
+                        from: table("demo_item", "l"),
+                        ids: vec![1],
+                        filter: not_blue(),
+                    })
+                    .await?
+                }
+                _ => {
+                    let only = Cond::And(vec![
+                        Cond::Cmp {
+                            col: col("l", "id"),
+                            op: CmpOp::Eq,
+                            value: Value::Int(1),
+                        },
+                        not_blue(),
+                    ]);
+                    let rows = tx.select_for_update(&items(1, &["id"], only)).await?;
+                    u64::try_from(rows.len()).unwrap_or(u64::MAX)
+                }
+            })
+        };
+        let commits = async {
+            until_one_waits(&watch).await?;
+            mover.commit().await?;
+            Ok::<(), Box<dyn Error>>(())
+        };
+        let (touched, committed) = tokio::join!(waits, commits);
+        committed?;
+        assert_eq!(touched?, 0, "{what}: a row that left the rule");
+        tx.rollback().await?;
+    }
+    Ok(())
+}

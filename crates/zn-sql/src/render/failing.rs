@@ -36,7 +36,7 @@ pub fn failing(q: &Failing) -> Result<Statement, RenderError> {
             "a check number above 2147483647 (it is read as int4)",
         ));
     }
-    let mut w = Writer::new(q.tenant.0);
+    let mut w = Writer::for_read(q.tenant.0);
     for (k, c) in q.checks.iter().enumerate() {
         if k > 0 {
             w.push(" UNION ALL ");

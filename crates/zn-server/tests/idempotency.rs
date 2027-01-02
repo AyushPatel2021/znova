@@ -443,7 +443,7 @@ fn unique_conflicts_are_reported_per_row_without_values() -> Result {
         );
         assert_eq!(body["pointer"], json!("/values/notes/2/text"));
         assert_eq!(body["message"], json!("This note is already on the item"));
-        let rule = |pointer: &str, with: &str| json!({ "pointer": pointer, "rule": "text", "fields": ["item", "text"], "with": with });
+        let rule = |pointer: &str, with: &str| json!({ "pointer": pointer, "rule": "text", "fields": ["text"], "with": with });
         assert_eq!(
             body["conflicts"],
             json!([

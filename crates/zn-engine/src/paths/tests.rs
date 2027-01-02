@@ -1112,3 +1112,45 @@ fn a_refused_term_ends_the_terms() {
     let manifests = grouping(&order, &[("board", json!(["flag", "token"]))]);
     assert_eq!(grouping_keys(&manifests), ["flag, title, id"]);
 }
+
+// ── `= null` through references is a negation | #989 ──
+
+/// Through references `= null` compiles to a `NOT EXISTS`, which no index of the column serves, so
+/// it asks for none; through a relation it finds some related record, and keeps its index.
+#[test]
+fn no_value_through_references_needs_no_index() {
+    let needed = |path: &str, op: &str, value: Json| {
+        let mut all = manifests();
+        if let Some(rule) = all.get_mut(1).and_then(|m| m.rules.get_mut(1)) {
+            rule.model = "demo:item".into();
+            rule.filter =
+                serde_json::from_value(json!([path, op, value])).unwrap_or_else(|e| panic!("{e}"));
+        }
+        needs(&all)
+            .into_iter()
+            .find(|n| n.pointer == "/rules/1/filter/0")
+            .map(|n| n.cover)
+    };
+    for (path, cover) in [
+        // The row's own columns, a reference's own among them.
+        ("state", Some(Cover::Derived)),
+        ("contact", Some(Cover::Planned)),
+        ("contact.id", Some(Cover::Planned)),
+        // References to the end, or to a bare relation.
+        ("contact.region", None),
+        ("contact.parent.region", None),
+        ("contact.parent", None),
+        ("contact.created_at", None),
+        ("contact.tags", None),
+        // Some related record, and a reference inside it.
+        ("contact.tags.label", Some(Cover::Derived)),
+        ("contact.children.rank", Some(Cover::Derived)),
+        ("contact.children.parent.rank", None),
+    ] {
+        assert_eq!(needed(path, "=", Json::Null), cover, "{path}");
+    }
+    assert_eq!(
+        needed("contact.region", "=", json!("north")),
+        Some(Cover::Derived)
+    );
+}

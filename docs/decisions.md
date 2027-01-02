@@ -1264,7 +1264,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E194`, `ZN-
     write, as Postgres does by itself (a visit that finds nothing uses none); the jobs they add check their
     records when they run, in a transaction that takes its id first. The read-only snapshot of the audit
     verification opens without one (`render::begin_read`).
-  - *Where the checks ride* (`zn_sql::cascade::free_row`, `free_targets`, each a `NOT EXISTS` on the work key):
+  - *Where the checks ride* (`zn_sql::cascade::free_row`, `free_targets`, each a negated `EXISTS` on the work key,
+    section 4 "Filters" *A negated `EXISTS`*):
     creates and updates in the scope check every write already ends with (`Writer::check_scopes`, so actions and
     schedules too, and import pages through the same writer once 3.1 builds them): the written row, every
     reference the write newly points at (set by a create;
@@ -5051,9 +5052,26 @@ only wake a worker sooner.
   DISTINCT`); arrays are cast to the values' type, so `1.0` = `1.00`. `409 ZN-H416` gains `conflicts`:
   `{pointer, rule, fields, with}` per row, `with` `"existing"` or the pointer of the first earlier row
   holding the values; the pointer names the row's first rule field the request gave (not a child's
-  inverse the server fills). Never the other record's id or any value (rule 9). No row to blame (it went
+  inverse the server fills; "A rule the settle breaks" below). Never the other record's id or any value (rule 9). No row to blame (it went
   away meanwhile): an empty list and the fix "try again". The happy path sends nothing more; the failure
   path one statement.
+- **A rule the settle breaks** (#1089; lead, 2027-01-02). A unique rule may hold a stored compute, and a later
+  statement of the write sets that: on an update, for the record's own compute; on any write, for one of another
+  model (an order's total over its lines). That error had no rule looked up and answered `500`.
+  - *One lookup.* `changes::broken_rule` finds the rule by its index among every installed model, for the write's own
+    statement (`Writer::write_error`) and for the settle (`Writer::settle_error`), so the answer is the same: `409
+    ZN-H416` with the rule's message. The model is the index's, which is often not the written one. The lookup runs
+    only on the failure and is linear in the unique rules.
+  - *What the answer names* (`changes::Given`). `pointer` and the `fields` of `conflicts` name only fields the request
+    gave: a create's or an update's own values, at `/values`, and for an action its own parameter, at `/args`, when
+    one has the name, the kind and the target of the rule's field. What an action's logic wrote is not the
+    request's, so a write set that no parameter matches answers without a pointer (before: a field of the record, as
+    if the request had sent it). A row of the request that gave none of the rule's fields is pointed at itself
+    (`/values/lines/1`). A delete names nothing.
+  - *No probe.* A clash of the settle does not start the conflict probe: the created rows do not hold the settled
+    values, so it would find nothing and say "try again". It answers without `conflicts`.
+  - A schedule's page keeps the database's answer for such a clash, which its job tries again, as before; an install's
+    recompute holds the tenant (`ZN-M160`), as before.
 - **The page first** (2026-12-17, P1 of the measured review of 2026-12-16). A screen's read cuts its page of
   root rows before it joins anything: `FROM (SELECT "t0".* FROM <root> AS "t0" WHERE <tenant, filter> ORDER BY
   ... LIMIT ... OFFSET ...) AS "t0"`, then the `ref` joins, the nested arrays and the select list over that
@@ -6779,16 +6797,84 @@ measured unless marked as a guess.
   `ZN-F203` / `ZN-F204` for an operator the field never takes: `o.owner.gt(me.companies)` is `ZN-F203`,
   `o.name.contains(me.companies)` `ZN-F204`).
   Compiled semantics (`zn-engine::compile`): `!=`, `not_in` and `not` are two-valued, so a row
-  without a value matches them (`not` renders `(...) IS NOT TRUE`; `not_in` always adds `OR IS NULL`,
+  without a value matches them (`not` renders `(...) IS NOT TRUE`, and `NOT EXISTS` directly around an
+  `EXISTS` of a read: *A negated `EXISTS`*, below; `not_in` always adds `OR IS NULL`,
   also on required columns, which may hold nulls while a release makes them required); `in []` is false
   and `not_in []` true; a dotted path through `ref`, `ref_many` or `children` is an `EXISTS` (at most
   four hops); on `ref_many` and `children`, `=`/`in` mean "contains", `!=`/`not_in` "does not contain",
-  `= null` "has none"; `contains`/`starts_with` escape `%`, `_` and `\` and render with `ESCAPE '\'`;
+  `= null` "has none" (*An empty reference on the path* and *The id of a related record*, below);
+  `contains`/`starts_with` escape `%`, `_` and `\` and render with `ESCAPE '\'`;
   `$date` is `today[+|-]<n><d|w|m|y>` and months clamp to the month end; a date (or `$date`) compared
   with a datetime means that whole day in the user's time zone (`=` is `[midnight, next midnight)`),
   each midnight in the offset of its own date, resolved by Postgres (`Cond::Local`; section 7.1 "A
   date's midnight in its own offset", #810), and a list may mix days and instants (an instant matches
   itself).
+  *An empty reference on the path* (2027-01-01, #989). A path through single references answers as `not`
+  of its positive twin: `!=`, `not_in` and `= null` also match a row whose reference on the way is empty,
+  as the SDK's text for `isNot`, `notIn` and `isEmpty` says. The compiler flips the operator at the first
+  reference hop (`!=` to `=`, `not_in` to `in`, `= null` to `!= null`), compiles the rest of the path with
+  it and answers `NOT EXISTS` (`compile/flip.rs`). It flips only when the rest is references to the end, or
+  references and then one bare `ref_many` or `children`; a relation with more of the path after it keeps
+  its meaning of some related record:
+
+  | Path | Matches |
+  |---|---|
+  | `customer.company.region != x` | no customer, no company, no region, or another region |
+  | `customer.tags != 5` | not (the customer has tag 5), so a row without a customer too |
+  | `customer.tags = null` | no customer, or a customer with no tags |
+  | `customer.tags.name != x` | some tag of the customer has another name, so never a row without a customer |
+  | `customer.tags.id != 5` | some tag of the customer is not 5 |
+  | `lines.product.kind != x` | some line whose product is empty or of another kind: the flip is inside the line |
+
+  `customer` and `customer.id` are the reference's own column and compile as before; `!= null` never
+  flips. Checks and messages read the operator as it was written, so a sensitive field still refuses `!=`
+  (`ZN-H687`) and a bool still names `not_in` (`ZN-F203`). A path with a name that did not resolve never
+  flips: it compiles to `FALSE` with its error reported elsewhere, and a `NOT` around it would match every
+  row. A reference the caller may not read answers as an empty one, since the read rules stand inside the
+  `EXISTS`, as the bare reference already did.
+  What this changes in a declared filter: a record rule lets such a row in, a schedule visits it, an
+  action's `when` offers it, and an `immutable_when` locks it. A module that wants only rows with the
+  reference set says so (`o.customer.isSet().and(...)`). No shipped module, example or fixture has such a
+  filter.
+  Reason: `not` and the SDK's text already said this, and one path that disagrees with `not` cannot be
+  reasoned about. Not chosen: `customer IS NULL OR EXISTS(...)`, which needs one more arm per hop and one
+  for a target the caller cannot read, where one `NOT EXISTS` holds them all.
+  *A negated `EXISTS`* (2027-01-01, #989). A `Not` directly around an `Exists` renders `NOT EXISTS (...)` in
+  every statement that neither locks nor writes a row, and keeps `(EXISTS (...)) IS NOT TRUE` in every one
+  that does (`UPDATE`, `DELETE`, `SELECT ... FOR UPDATE` in any form). The renderer decides it once per
+  statement (`Writer::for_read` in `zn-sql`'s `render/writer.rs`, `not_exists` in `render/cond.rs`), for every
+  condition alike: a filter, a rule, a delete job's check.
+  Reason for the read form: an `EXISTS` is never null, so the two mean the same there, and only `NOT EXISTS`
+  becomes an anti join. The other form is a hashed subplan that reads every matching target before the first
+  row. Measured once as `zn_app` with row-level security (50,000 rows, 20,000 targets, half of them matching): a page
+  of 50 took 14.6 ms and takes 0.3 ms, the whole list 278 ms and now 51 ms. Gate: `zn-sql/tests/plans.rs`.
+  Reason for keeping the other form in writes: a statement that waited for another writer judges the row's new
+  version again. Postgres runs a subplan again for that version, but an anti join keeps the "no match" it found
+  for the old one. Measured: another transaction moves an order to a blocked customer while an update under the
+  rule `customer.state != "blocked"` waits for it. With `NOT EXISTS` the update, the delete and the locking read
+  all went through; with `IS NOT TRUE` each finds no row. Gate: `zn-sql/tests/writes.rs`. A new statement
+  starts from `Writer::new`, the safe form, and opts into the other.
+  Neither form helps a `Recompute`: it reads its rows in a subquery of the `UPDATE`, and after a wait Postgres
+  keeps the version that subquery read (measured with both). Its caller locks the rows first, as its doc asks.
+  Cost: the scope check at the end of every write holds one negated `EXISTS` for the written row and one per
+  table it newly points at (2.2 "Where the checks ride"). Postgres plans up to four as fast as before; eight take
+  0.7 to 1.6 ms more to plan, sixteen about 1.2 ms more.
+  *The id of a related record* (2027-01-01, #989): a condition on a related record's id means what the SDK
+  says: `tags.id != 5` and `o.tags.any((t) => t.id.isNot(5))` ask for some tag other than 5, compared inside
+  the `EXISTS` like any other field of a related record. `tags.id = null` holds on no row (an id is never
+  null) and `tags.id != null` on a row with any. Only the bare relation is the whole set: `tags != 5` is
+  "does not contain 5".
+  The meaning is held by `spec/vectors/conditions.json`: rows, filters and the rows each one matches, run
+  against Postgres with `not` of every filter matching exactly the other rows
+  (`crates/zn-server/tests/conditions.rs`).
+  *A whole number as text* (2027-01-01, #990): an id or an int compares with a JSON number or with its
+  canonical decimal text inside an int8 (`0`, or an optional `-` and digits that do not start with a zero),
+  which is what the SDK writes for a bigint past 2^53 and tells authors to write for an id in `ctx.open`.
+  It binds the same value, so the SQL is the same. Any other text (`01`, `+1`, a space, `1.0`, `1e3`, a
+  number out of range) stays `ZN-F204`: one number has one text.
+  *Relative dates* (2027-01-01, #991): an offset that leaves the years 1 to 9999 from 1970-01-01 or from
+  2199-12-31 is `ZN-F206` whatever day it is read on, so `zn check` refuses `today+8000y` where a request
+  would have. A constant and no setting: it checks a declaration and caps no data.
   With no user (`Ctx.user` is `None`: a job or schedule run as a role, section 7.1) a condition
   comparing with `$ctx user`, or a list holding it, binds no value and fails closed whatever its
   operator. In a filter whose match lets rows in (record rules, check constraints, caller filters;
@@ -10762,7 +10848,10 @@ election (nothing stored).
     `order` (a page in it is read in that order, ties included); every condition of a record rule's or a schedule's filter
     whose operator a B-tree serves (`=`, `<`, `<=`, `>`, `>=`, `in`, `= null`) outside any `not`; the
     principal's `login`; every `ref` and `ref_many` field. Not declared: a negation (`!=`, `not_in`,
-    a `not`, rendered `IS NOT TRUE`) selects most rows and no index serves it; search fields get their
+    a `not`, rendered `IS NOT TRUE`) selects most rows and no index serves it, and `= null` through
+    references (`customer.region = null`) is one too, since it also matches an empty reference and compiles
+    to a `NOT EXISTS` (section 4 "Filters", *An empty reference on the path*; the planner and the compiler
+    share the rule, `compile/flip.rs`); search fields get their
     text index with text search; `immutable_when`, action `when`, check constraints and compute
     `depends` read rows by id. A substring match (`contains`, `icontains`, `starts_with`) on a declared
     filter is warned (`ZN-E331`): no B-tree serves it.
@@ -16423,8 +16512,8 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
      writable, not computed or secret), all from caches: no statement. An upload to an unknown model or field, to one the caller cannot read, or to one
      they cannot write answers one way: `404 ZN-F246` with one text naming nothing (rule 9), the same code and
      timing as an unknown one, checked before the body is read. An upload slot (`ZN_FILES_UPLOADS`, a
-     share per tenant `ZN_FILES_UPLOADS_PER_TENANT`, through `zn-fair`) or `503 ZN-F236` with `Retry-After` at
-     once, never queued. A `Content-Encoding` on the body is refused (`415 ZN-F239`): nothing decompresses a
+     share per tenant `ZN_FILES_UPLOADS_PER_TENANT` and, inside it, one per user `ZN_FILES_UPLOADS_PER_USER`,
+     through `zn-fair`) or `503 ZN-F236` with `Retry-After` at once, never queued. A `Content-Encoding` on the body is refused (`415 ZN-F239`): nothing decompresses a
      request. The name is checked (below). A declared `Content-Length` above the limit is refused before a
      byte is read (`413 ZN-F231`).
   2. The body streams into a spool file (a directory of its own per instance under `ZN_FILES_SPOOL_DIR`, named by a random instance id made at start, `0600` files with random names) through a 64 KiB buffer,
@@ -16436,7 +16525,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
      `application/octet-stream` and the check worker decides, rejecting it (`type`) when the field's `mime`
      list does not hold what it finds. Spool bytes are reserved in 1 MiB steps against `ZN_FILES_SPOOL_BYTES`
      and its tenant share (`503 ZN-F237` when full). The spool file is removed on every exit path (a drop
-     guard) and the instance's own directory emptied at start and removed at stop; the sweep never reads another instance's
+     guard; on the blocking pool, "As built, step 3" *File steps hold a permit to the end*) and the instance's own directory emptied at start and removed at stop; the sweep never reads another instance's
      directory, so a spool dir on a shared mount is safe. The instance id is random at each start, so a restart
      leaves its old directory behind: only `zn maintain` clears the directories of dead instances (untouched for
      the upload timeout plus an hour).
@@ -16513,15 +16602,22 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   is never limited, only one request's size and the resources in flight):
   - `ZN_FILES_MAX_BYTES` 268435456 (256 MiB; 1024 to 5 TiB): one file, and a field's `max_bytes` lowers it.
   - `ZN_FILES_UPLOAD_TIMEOUT_MS` 5400000 (90 minutes; 10000 to 86400000) for the whole upload request, and
-    `ZN_FILES_UPLOAD_MIN_RATE` 65536 bytes a second over each 30 s window (1024 to 1073741824): slower is
-    `408 ZN-F235`. The files route is exempt from `ZN_BODY_LIMIT_BYTES` and `ZN_REQUEST_TIMEOUT_MS` and
+    `ZN_FILES_UPLOAD_MIN_RATE` 65536 bytes a second over each 30 s window (1024 to 1073741824), counting only the
+    time the server waits for the client's bytes: slower is `408 ZN-F235`. The files route is exempt from `ZN_BODY_LIMIT_BYTES` and `ZN_REQUEST_TIMEOUT_MS` and
     bounded by these instead. Why 64 KiB/s and 90 minutes: a weak mobile or rural uplink sits near or below 2
     Mbit/s (256 KiB/s), and cutting off an honest user for a slow link is a data cap in effect (rule 18), so the
     rate stays low and the total timeout admits the largest default upload at that rate (256 MiB at 64 KiB/s is
     68 minutes, inside 90). Abuse stays bounded by the minimum rate, the tenant's upload rate and the
     concurrency limits.
-  - `ZN_FILES_UPLOADS` 32 (1 to 4096) and `ZN_FILES_UPLOADS_PER_TENANT` 8 (1 to 4096, at most
-    `ZN_FILES_UPLOADS`); `ZN_FILES_DOWNLOADS` 256 (1 to 65536) and `ZN_FILES_DOWNLOADS_PER_TENANT` 64 (1 to 65536,
+  - `ZN_FILES_UPLOADS` 32 (1 to 4096), `ZN_FILES_UPLOADS_PER_TENANT` 8 (1 to 4096, at most
+    `ZN_FILES_UPLOADS`) and `ZN_FILES_UPLOADS_PER_USER` (1 to `ZN_FILES_UPLOADS_PER_TENANT`; unset, half of the
+    tenant's share and at least one, so 4, which follows a lowered tenant share). Why a share per user
+    (2027-01-01, #1008): an upload may take 90 minutes, so eight slow ones by one person kept every colleague at
+    `503 ZN-F236` that long. Half leaves one person several files at once and always leaves slots to the others;
+    a tenant share of one cannot be split, so there the first to come holds it. The user's share is taken first,
+    so a user at it never takes a slot of the tenant, not even for a moment. The pool by user has twice
+    `ZN_FILES_UPLOADS` permits: with the same total, a full process would be refused there first and never
+    counted for `files_uploads`, where an operator looks for it. `ZN_FILES_DOWNLOADS` 256 (1 to 65536) and `ZN_FILES_DOWNLOADS_PER_TENANT` 64 (1 to 65536,
     at most `ZN_FILES_DOWNLOADS`).
   - `ZN_FILES_SPOOL_BYTES` 4 GiB (64 MiB to 16 TiB) and `ZN_FILES_SPOOL_TENANT_BYTES` 1 GiB (64 MiB to
     `ZN_FILES_SPOOL_BYTES`), a tenant's share.
@@ -16870,12 +16966,16 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     `file` field, and a model the caller cannot read and create or update are one answer, `404 ZN-F246`, before
     the body is read (rule 9).
   - *Every step under a bound.* The body's frames wait at most to the pace's deadline; each spool write,
-    the flush and the sniff run within the request's end (`ZN_FILES_UPLOAD_TIMEOUT_MS`, then `408 ZN-F235`);
+    the file's creation and the sniff run within the request's end (`ZN_FILES_UPLOAD_TIMEOUT_MS`, then `408 ZN-F235`);
+    only the time spent waiting for the client's bytes counts in a rate window (2027-01-01; `zn_files::Pace::step`),
+    since each of these steps may wait half the store timeout for its permit, as long as a window, and a client
+    that sent at once would be told it was too slow; it all counts toward the request's end, so a stalled disk
+    holds an upload no longer than that;
     each store call within `ZN_FILES_STORE_TIMEOUT_MS` (`503 ZN-F244`). A local store call runs on the
-    blocking pool, which cannot cancel it: past its timeout the upload answers and gives back its slot while
-    the thread finishes the `fsync` or link on its own.
+    blocking pool, which cannot cancel it: past its timeout the upload answers while the thread
+    finishes the `fsync` or link on its own, and its slot comes back with its spool file's removal (next point).
   - *File steps hold a permit to the end* (2026-12-25, rule 18). Every blocking file step (each local store
-    call, each chunk read, each spool write and the sniff) first takes a permit of `ZN_FILES_STORE_STEPS` 64
+    call, each chunk read, a spool file made, written, sniffed or removed) first takes a permit of `ZN_FILES_STORE_STEPS` 64
     (1 to 4096) and of its tenant's `ZN_FILES_STORE_STEPS_PER_TENANT` 16 (1 to `ZN_FILES_STORE_STEPS`)
     (`zn_files::Steps`, on `zn-fair`), waiting at most half of `ZN_FILES_STORE_TIMEOUT_MS`, else `503 ZN-F250`
     with `Retry-After` and nothing run. The permit moves into the blocking thread and comes back only when the
@@ -16884,9 +16984,27 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     `ZN_BLOCKING_THREADS` 512 (16 to 65536, the runtime's own default; both binaries read it before they build
     their runtime), and with a filestore `ZN_FILES_STORE_STEPS` must be at most half of it (`ZN-H430` at
     start): password hashing (its own `zn-fair` share), sandbox builds and name lookups keep the other half.
-    Uploads do not count apart: an upload holds a thread only inside one of these steps. Spool writes are awaited
+    Uploads do not count apart: an upload holds a thread only inside one of these steps. *Making and removing
+    the spool file are such steps too* (2027-01-01, #1007): on an async thread, a hung spool disk stopped as many
+    threads as there were uploads, and with them every other request. The open file, its path, the spool bytes
+    and the upload slot are one value that moves into both steps, so a request cut while its file is made never
+    gives the slot back while the file exists. The steps on one spool file (each write, the sniff, the store's
+    `fsync` and link, the removal) take turns (`zn_files::steps::Turns`), and the turn goes with the blocking
+    thread as the permit does, so after a cut in the middle of a write the removal first waits for that write to
+    end: the slot and the bytes never come back while a step still has the file open. The turn is taken before
+    the permit, so nobody waits for a turn holding one. A stored upload's removal is awaited before the answer, so the
+    client's next file finds its slot free, but for one second at most (`zn_files::spool::REMOVE_WAIT`, a constant
+    and no setting: it only decides when a stored file's answer stops waiting), and it never changes the answer;
+    past that, and after a refusal or a cut, the removal is a task of its own that asks for its permit until it
+    has one. Each such task holds an upload slot, so they are never more than `ZN_FILES_UPLOADS`; each try that
+    gets none (one per half store timeout) is one more refusal of the pool `files_steps`, so on a stalled disk that
+    count grows with no request refused. What a stop leaves goes with the instance's directory, which
+    `Files::close` removes on the thread that stops the server, outside the steps: serving has ended by then, so
+    it holds up no request. The cost: on a stalled disk a refused upload's slot comes back
+    when the disk does, which is the bound we want. Spool writes are awaited
     one at a time, and every spool write runs as one of these steps, so every write is inside the bound. Metrics:
-    the pool `files_steps`. Design toolkit (section 12): bulkhead (the file work's half of the pool and a share
+    the pool `files_steps`, and `files_uploads` and `files_uploads_user` for the upload slots by tenant and by user
+    (no user id is a label). Design toolkit (section 12): bulkhead (the file work's half of the pool and a share
     per tenant), timeouts (the permit wait under the store timeout), fair share; no cache, queue or retry added.
   - *Not yet.* `ZN_FILES_ORIGIN`, link keys and downloads (step 4); `ZN_FILES_STORE=s3` is refused at start until
     its driver (step 5). A breaker for the store (open after repeated `ZN-F244`, so uploads fail fast while the
@@ -29611,13 +29729,15 @@ measurement asks for one).
   a place, and a pull request opened only to compile costs a full CI run and an email to the owner when it is red. A
   manual workflow (`branch-check.yml`) runs clippy and the tests of named crates on the branch it is started on, and
   `tools/branch_check.py` starts it, waits and prints the answer. The choices:
-  - *Not a gate, and it cannot pass for one.* It starts by `workflow_dispatch` alone and its job has a name no job of
-    `ci.yml` has, because a required check is matched by name and a run by hand reports on the same commit as the pull
+  - *Not a gate, and it cannot pass for one.* It starts by `workflow_dispatch` alone and has one job under one fixed
+    name that no job of `ci.yml` has, because a required check is matched by name and a run by hand reports on the same commit as the pull
     request. CI on pull requests and on `main` is unchanged, and nothing reads a branch check's verdict but the person
     or agent who asked.
   - *Green run, verdict in a file.* A failed test there is an answer, not an accident, and every red run emails the
     owner. So the run is green, its name says "not a gate", and only the complete verdict of the pushed commit counts:
-    missing, unfinished, of another commit or of other arguments is a failure, never a pass.
+    a missing or unfinished one, or one of another commit or of other arguments, is no verdict (exit 2), never a pass.
+    So is a run whose time was up before every check ended: a cut check says nothing about the code, and read as a
+    failure it would send the reader looking for a bug that may not be there.
   - *`try/` branches skip the push hook's clippy*, which would take the lock this is there to free. Only when every
     pushed ref goes to `refs/heads/try/`; the repository checks still run, and the `repo` job fails a pull request from
     such a branch, so the work is pushed again under its own name, with clippy, before it can merge.

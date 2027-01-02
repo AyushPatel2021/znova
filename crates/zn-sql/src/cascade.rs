@@ -9,7 +9,7 @@
 //! role only. A work row is keyed `(tenant_id, model, id, job)`, the prefix the checks probe, so two
 //! jobs reaching one record are harmless.
 //!
-//! A check is a `NOT EXISTS` on that key prefix ([`free_row`] for the written row itself,
+//! A check is a negated `EXISTS` on that key prefix ([`free_row`] for the written row itself,
 //! [`free_targets`] for the records a write newly points at). It adds no statement: the caller
 //! composes it into its filter. While no work row exists every probe is one index descent on an
 //! empty index.
@@ -370,8 +370,8 @@ pub fn free_row(table: &Ident, id: Col) -> Result<Cond, IdentError> {
 }
 
 /// `EXISTS` a work row for any of `ids` of the model whose table is `table`: one of them is being
-/// deleted. Uncorrelated but for the tenant (Postgres runs it once per statement); `FALSE` for no
-/// ids.
+/// deleted. Uncorrelated but for the tenant; `FALSE` for no ids. Postgres joins it where it can, and a
+/// read's negation of it ([`free_targets`]) is an anti join.
 ///
 /// # Errors
 /// As [`frozen_row`].

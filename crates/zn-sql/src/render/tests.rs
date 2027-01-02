@@ -322,11 +322,11 @@ fn exists_carries_the_tenant_on_the_inner_table() {
     assert!(sql.ends_with(r#""t"."id" = "s"."team"))"#), "{sql}");
     assert_eq!(where_of(group_exists(Cond::False)).0, " AND FALSE");
     assert_eq!(
-        where_of(Cond::Not(Box::new(group_exists(Cond::True))))
-            .0
-            .matches("IS NOT TRUE")
-            .count(),
-        1
+        where_of(Cond::Not(Box::new(group_exists(Cond::True)))).0,
+        concat!(
+            r#" AND NOT EXISTS (SELECT 1 FROM "demo_group" AS "s" WHERE "s"."tenant_id" = $1::int8"#,
+            r#" AND "s"."tenant_id" = "l"."tenant_id" AND "s"."id" = "l"."group")"#
+        )
     );
 }
 
@@ -450,10 +450,10 @@ fn a_hidden_reference_compares_as_empty() {
     assert_eq!(
         sql,
         concat!(
-            r#" AND ("l"."unit" IS DISTINCT FROM $2::int8 OR (EXISTS (SELECT 1 FROM "demo_unit" "#,
+            r#" AND ("l"."unit" IS DISTINCT FROM $2::int8 OR NOT EXISTS (SELECT 1 FROM "demo_unit" "#,
             r#"AS "t1" WHERE "t1"."tenant_id" = $1::int8 AND "t1"."tenant_id" = "l"."tenant_id" "#,
             r#"AND "t1"."id" = "l"."unit" "#,
-            r#"AND "t1"."owner" = $3::int8)) IS NOT TRUE)"#
+            r#"AND "t1"."owner" = $3::int8))"#
         )
     );
     assert_eq!(params, [Some(Value::Int(5)), Some(Value::Int(7))]);
@@ -788,3 +788,6 @@ mod bulk;
 
 // Appended: the readable ones of listed ids of several tables (#955).
 mod listed;
+
+// Appended: a negated `EXISTS` in reads and in writes (#989).
+mod negated;

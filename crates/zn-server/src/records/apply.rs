@@ -39,7 +39,7 @@ use zn_sql::{Ident, Tx};
 
 use super::attach::Attaching;
 use super::callers::{self, Written};
-use super::changes::{self, Changes, Links};
+use super::changes::{self, Changes, Given, Links};
 use super::locked::Locks;
 use super::ops::Reads;
 use super::sequence;
@@ -183,7 +183,7 @@ pub(crate) struct Draft<'a> {
     /// Where its values stand in the request (`/values`, `/values/lines/2`, `/ops/3/values`), for
     /// the per-row conflicts of a failed create.
     pub at: String,
-    /// The field the server fills (a child's inverse), never named by a conflict's pointer.
+    /// The field the server fills (a child's inverse), never named by a conflict.
     pub filled: Option<String>,
 }
 
@@ -220,6 +220,8 @@ pub(crate) struct Writer<'a> {
     /// unique rule (`23505`): what [`Writer::collided`] hands to the conflict probe.
     created: Vec<Created>,
     collided: bool,
+    /// What the request gave: the only fields the answer to a broken rule names.
+    pub given: Given,
     /// The records this write numbers at its commit (docs/decisions.md 7.17).
     numbering: Numbering,
     /// The attach guard of the file ids this write sets ([`Writer::attach`]), sent with the next
@@ -249,11 +251,12 @@ pub(crate) struct Writer<'a> {
     today: Option<Value>,
 }
 
-/// A row this write created, with its values as sent, where the request gave it.
+/// A row this write created, where the request gave it, the fields it gave and the values inserted
+/// (defaults and own computes included).
 pub(crate) struct Created {
     pub model: ModelRef,
     pub at: String,
-    pub filled: Option<String>,
+    pub given: Vec<String>,
     pub values: BTreeMap<String, Option<Value>>,
 }
 
@@ -280,6 +283,7 @@ impl<'a> Writer<'a> {
             guard: None,
             created: Vec::new(),
             collided: false,
+            given: Given::default(),
             numbering: Numbering::default(),
             attaching: None,
             audits: UserAudits::new(caller.user).for_operator(caller.operator()),
@@ -343,13 +347,17 @@ impl<'a> Writer<'a> {
             .iter()
             .any(|c| matches!(c, Constraint::Unique { .. }))
         {
-            self.created
-                .extend(drafts.iter().zip(&rows).map(|(d, r)| Created {
+            self.created.extend(drafts.iter().zip(&rows).map(|(d, r)| {
+                Created {
                     model: model.handle(),
                     at: d.at.clone(),
-                    filled: d.filled.clone(),
+                    given: (d.values.keys())
+                        .filter(|name| d.filled.as_ref() != Some(*name))
+                        .cloned()
+                        .collect(),
                     values: r.values.clone(),
-                }));
+                }
+            }));
         }
         let guards = own_guards(
             self.state.registry(),
@@ -378,8 +386,8 @@ impl<'a> Writer<'a> {
             .map_err(|e| {
                 // Only a unique rule's index: another `23505` (a primary key, a link table) is
                 // answered as it is, without the per-row probe.
-                self.collided |= changes::unique_rule(&e, model).is_some();
-                changes::db_error(&e, model, false)
+                self.collided |= changes::broken_rule(&e, self.state.registry()).is_some();
+                self.write_error(&e, model, false)
             })?;
         self.meter.answer(held, wide(inserted.len()));
         // In insert order: `Tx::insert` matches each returned row to its row by number.
@@ -479,7 +487,7 @@ impl<'a> Writer<'a> {
             .tx
             .update_filling(&update, &fills)
             .await
-            .map_err(|e| changes::db_error(&e, model, false))?;
+            .map_err(|e| self.write_error(&e, model, false))?;
         self.meter.answer(held, affected);
         if affected == 0 {
             let at = (current, series_guarded);
@@ -575,7 +583,7 @@ impl<'a> Writer<'a> {
                 filter: rows,
             })
             .await
-            .map_err(|e| changes::db_error(&e, model, true))?;
+            .map_err(|e| self.write_error(&e, model, true))?;
         self.meter.answer(held, answered(deleted, cascaded));
         if deleted == 0 {
             // The record is held since the check above, but a related record its rule reads is not, and
@@ -602,7 +610,11 @@ impl<'a> Writer<'a> {
     /// # Errors
     /// `ZN-H422`, logic failures, database errors.
     pub async fn settle(&mut self, root: Option<(ModelRef, i64)>) -> Result<(), ApiError> {
-        let broken = self.effects.settle().await.map_err(fault)?;
+        let broken = self
+            .effects
+            .settle()
+            .await
+            .map_err(|e| self.settle_error(e))?;
         if broken.is_empty() {
             return Ok(());
         }
@@ -1513,7 +1525,7 @@ impl Writer<'_> {
             .tx
             .update_filling(&q, &fills)
             .await
-            .map_err(|e| changes::db_error(&e, model, false))?;
+            .map_err(|e| self.write_error(&e, model, false))?;
         self.meter.answer(held, affected);
         if usize::try_from(affected).ok() != Some(ids.len()) {
             return Ok(Err(self.unwrite().await?));
@@ -1605,7 +1617,7 @@ impl Writer<'_> {
                 filter,
             })
             .await
-            .map_err(|e| changes::db_error(&e, model, true))?;
+            .map_err(|e| self.write_error(&e, model, true))?;
         self.meter.answer(held, answered(deleted, cascaded));
         if usize::try_from(deleted).ok() != Some(ids.len()) {
             return self.unwrite().await;
@@ -2600,8 +2612,9 @@ fn every_target_checked(checks: usize, targets: &Cond) -> Result<(), ApiError> {
 
 impl Writer<'_> {
     /// Marks this write as a job's: its settle halvings count under the job lane
-    /// (`zn_settle_halvings_total{lane="job"}`).
+    /// (`zn_settle_halvings_total{lane="job"}`), and no request gave its values.
     pub fn in_job(&mut self) {
+        self.given = Given::Page;
         self.effects.halving(zn_logic::Halving::Job);
     }
 
@@ -2964,7 +2977,10 @@ impl Writer<'_> {
             Only::Groups(&groups)
         };
         self.state.run_meter().settled(read.unknown);
-        self.effects.settle_upstream(only).await.map_err(fault)
+        self.effects
+            .settle_upstream(only)
+            .await
+            .map_err(|e| self.settle_error(e))
     }
 
     /// Whether compute group `group` or one feeding it is due for any row.
@@ -3039,6 +3055,31 @@ impl Writer<'_> {
         }
         let refused = self.refusal(model, &scope.rows, id).await?;
         Ok(refused.unwrap_or_else(|| conflict(id)))
+    }
+}
+
+// ── A rule broken by the write's own statement or by its settle | #1089 ──
+
+impl Writer<'_> {
+    /// The answer to a failed statement of this write on `model`: the rule it broke, whichever
+    /// model that rule stands on, else the values that caused it.
+    fn write_error(&self, e: &zn_sql::DbError, model: &Model, deleting: bool) -> ApiError {
+        changes::broken_rule(e, self.state.registry()).map_or_else(
+            || changes::db_error(e, model, deleting),
+            |rule| rule.answer(&self.given),
+        )
+    }
+
+    /// The answer to a failed settle: a rule broken by a value the settle wrote answers as one the
+    /// write's own statement breaks. It never marks the write [`Writer::collided`]: the created
+    /// rows lack the settled values, so the conflict probe would find nothing and say "try again".
+    fn settle_error(&self, e: LogicFault) -> ApiError {
+        if let LogicFault::Db { error, .. } = &e
+            && let Some(answer) = changes::settle_refused(error, self.state.registry(), &self.given)
+        {
+            return answer;
+        }
+        fault(e)
     }
 }
 
