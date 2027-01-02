@@ -296,7 +296,14 @@ export interface Capabilities<F> {
   readonly embed?: readonly string[];
   readonly files?: boolean;
   readonly analytics?: boolean;
-  /** Rows cannot change once this holds (posted entries). */
+  /**
+   * Rows cannot change once this holds (posted entries): an update or a delete of one is refused with
+   * `ZN-H449`. The row as it stood before the write decides, so the change that makes it hold passes, and
+   * so does the rest of that write on the same row. A condition through a relation is judged in the order
+   * of the write: change an entry's lines first and post the entry last. A create is not judged. Whoever
+   * may read and write the row learns that it is locked, whatever the condition reads. Not covered yet:
+   * records that a delete of another record reaches, and lines of a locked record.
+   */
   readonly immutableWhen?: ConditionOf<F>;
   /**
    * On the company model (the one the principal's `company` points to): the `file` field holding the

@@ -288,6 +288,12 @@ compute groups by the plan's rank, so each reads final values and is written onc
 (`crates/zn-server/tests/settle_order.rs`). A unique rule on a stored compute that the settle breaks answers the
 rule's `409 ZN-H416` like any other, and the answer names only fields the request gave (#1089; decisions 3 "A rule the
 settle breaks"; `crates/zn-server/tests/unique_settle.rs`).
+Immutable rows refuse updates and deletes (#1060; decisions 2.2 "Locked records"): a record a model's `immutable_when`
+matches answers `409 ZN-H449` to a write of it, at no statement more for a write that succeeds. A module that
+declares the condition sees the answer from now on (`crates/zn-server/tests/immutable.rs`, the refused budgets in
+`roundtrips.rs`). A model that declares it builds with logic beside it, since base 0.6.9 and the sales example 0.2.10
+(the bundle runtime refused the condition; `packages/sdk/test/purity.test.ts`). Records that a delete of another
+record reaches, and lines of a locked record, follow in the next pull requests.
 Module tests (#1033; decisions 4 "Module authoring", structure 3): a module's tests are in `tests/`, which mirrors the module
 (`tests/models/user.test.ts`), and nowhere else. `zn-build` leaves `tests/` out of its copy and refuses a test in another
 folder, `zn test` runs `tests/{lib,models,logic}/` and refuses what no runner reads, `zn new model` writes the new place,
