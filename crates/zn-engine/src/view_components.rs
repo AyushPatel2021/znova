@@ -36,6 +36,9 @@ pub enum PropKind {
     View,
     /// A link, checked as the element policy checks a URL attribute.
     Url,
+    /// Where the screen of the element's action opens: one of the targets that action declares
+    /// (decisions 4.5 part 3).
+    Target,
 }
 
 /// One prop of a component.
@@ -200,11 +203,18 @@ impl Components {
             },
             component("tabs", Vec::new(), only("tab")),
             component("tab", vec![label()], Children::Any),
-            component(
-                "action-button",
-                vec![prop("action", true, PropKind::Action), label()],
-                Children::Any,
-            ),
+            Component {
+                version: 2,
+                ..component(
+                    "action-button",
+                    vec![
+                        prop("action", true, PropKind::Action),
+                        label(),
+                        prop("target", false, PropKind::Target),
+                    ],
+                    Children::Any,
+                )
+            },
             component(
                 "role-only",
                 vec![prop("roles", true, PropKind::Roles)],

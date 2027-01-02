@@ -1050,6 +1050,7 @@ mod tests {
         "jobs-0009-drop-state-ix",
         "jobs-0010-parked",
         "jobs-0014-parked-kind",
+        "jobs-0015-drop-parked-ix",
         "server-0001-tenants",
         "server-0002-control-reads",
         "server-0003-tenant-changes",

@@ -13,7 +13,8 @@
 // Codes: ZN-E519 the folder, the file, the blocks, the root, the tree's bounds and the forms rule 3 refuses;
 // ZN-E530 and ZN-E533 the template's policy and ids; ZN-E535 a patch file; ZN-E518 the default grouping;
 // ZN-E517 a malformed kind key; ZN-E119 a blank label; ZN-M225 an attribute that is no option of the root's kind,
-// ZN-M226 an option's value, ZN-M227 (a warning) a retired option (part 12, `view-options.ts`).
+// ZN-M226 an option's value, ZN-M227 (a warning) a retired option (part 12, `view-options.ts`); ZN-M223 the
+// target an element picks for an action of this module (4.5 part 3, `view-targets.ts`).
 
 import { lstatSync, readdirSync, type Stats } from "node:fs";
 import { join } from "node:path";
@@ -27,6 +28,7 @@ import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_ATTRS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH
 import { accepts, own, VIEW_OPTIONS, type ViewOption, type ViewOptions } from "./view-options.ts";
 import { type ViewAttribute, type ViewElement, type ViewNode, parseView, type ViewParseCaps, ViewParseError } from "./view-parse.ts";
 import { patchOf } from "./view-patch.ts";
+import { requireDeclaredTargets } from "./view-targets.ts";
 import { bounded, treeOf, type TreeScope } from "./view-tree.ts";
 import { type Env, VIEW_HEAP_MB, VIEW_MS, wholeSetting } from "./settings.ts";
 
@@ -203,7 +205,9 @@ export function withViews(dir: string, manifest: ManifestJson, caps: ViewParseCa
   views.sort(byId);
   patches.sort(byId);
   const { views: _views, view_patches: _patches, logic, ...rest } = manifest;
-  return { ...rest, ...(views.length > 0 ? { views } : {}), ...(patches.length > 0 ? { view_patches: patches } : {}), ...(logic === undefined ? {} : { logic }) };
+  const out: ManifestJson = { ...rest, ...(views.length > 0 ? { views } : {}), ...(patches.length > 0 ? { view_patches: patches } : {}), ...(logic === undefined ? {} : { logic }) };
+  requireDeclaredTargets(out);
+  return out;
 }
 
 /**

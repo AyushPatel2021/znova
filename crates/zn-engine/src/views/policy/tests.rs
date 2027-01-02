@@ -119,6 +119,7 @@ fn reference_kinds_and_held_keys() {
         (PropKind::Action, true),
         (PropKind::Roles, true),
         (PropKind::View, true),
+        (PropKind::Target, true),
         (PropKind::Text, false),
         (PropKind::Flag, false),
         (PropKind::Url, false),

@@ -353,6 +353,9 @@ pub mod code {
     pub const TARGET_NAME: &str = "ZN-E564";
     /// A declared `targets` list that is empty or names a target twice.
     pub const TARGETS_SET: &str = "ZN-E565";
+    /// The target a view picks for an action (an `action-button`'s `target`): none of the action's
+    /// declared targets, or bound.
+    pub const VIEW_TARGET: &str = "ZN-E566";
     // View options (docs/decisions.md 4.2 part 12); `ZN-E570` stays reserved.
     /// An option the view's kind does not declare.
     pub const VIEW_OPTION: &str = "ZN-E571";

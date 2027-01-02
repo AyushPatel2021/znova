@@ -138,6 +138,8 @@ export const CODES = {
   targetName: "ZN-M221",
   /** An action's `target` is neither a target nor a non-empty list of targets, or names one twice (mirror of `ZN-E565`). */
   targetsSet: "ZN-M222",
+  /** An element of a view picks a target its action, one of this module, does not declare, or binds it (decisions 4.5 part 3; mirror of `ZN-E566`). */
+  viewTarget: "ZN-M223",
   /** An attribute on a view's root that is neither the root's own nor an option its kind declares (decisions 4.2 part 12; mirror of `ZN-E571`). */
   viewAttribute: "ZN-M225",
   /** A view option's attribute that does not parse, or whose value or device class the option does not take (mirror of `ZN-E572` and `ZN-E573`). */

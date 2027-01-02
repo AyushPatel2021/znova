@@ -12,8 +12,10 @@
 //!    the element's origin, or for a key a `set` wrote, its setter. A `field` names a field of the
 //!    model in scope (the view's, or the target of a scoping `field` on a `children` or `ref_many`
 //!    field) that the module sees; a `widget` fits the field's kind; an `action-button` names an
-//!    action of the model in scope the module sees; a `role-only` names roles the module sees; a
-//!    `part` names a view the module sees.
+//!    action of the model in scope the module sees, and its `target` one that action declares
+//!    (`ZN-E566`); a `role-only` names roles the module sees; a `part` names a view the module sees.
+//!    A widget is judged with its field and a target with its action: when the two are not by one
+//!    writer, the later one, whose `set` broke the pair, is blamed.
 //!
 //! A view without patches is merged too (it is itself), so its references are checked the same way.
 
@@ -25,10 +27,13 @@ use crate::manifest::{
     FieldKind, MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS,
     MAX_VIEW_NODES, Op, OpKind, Place, ViewPolicy, view_policy,
 };
-use crate::registry::{Model, ModelRef, Registry, View, ViewPatch};
+use crate::registry::{Action, Model, ModelRef, Registry, View, ViewPatch};
+use crate::targets;
 use crate::view_components::{Components, PropKind, Scope as ChildScope};
-use crate::views::merge::{self, Base, Context, Kind, Merged, State, node_count};
-use crate::views::policy::{Policy, escape, hyphenate, is_reference};
+use crate::views::merge::{
+    self, ANode, Base, Context, El, Kind, Merged, State, Written, node_count,
+};
+use crate::views::policy::{Policy, escape, hyphenate, is_reference, reference_code};
 
 pub(super) fn check(reg: &Registry, clean_views: &HashSet<String>, findings: &mut Vec<Finding>) {
     let Ok(rules) = view_policy() else {
@@ -433,7 +438,7 @@ fn set_keys(rules: &ViewPolicy, op: &Op) -> Vec<(String, String)> {
     out
 }
 
-/// The references of a merged tree (`ZN-E532`).
+/// The references of a merged tree (`ZN-E532`, a target's `ZN-E566`).
 struct References<'a, 'f> {
     reg: &'a Registry,
     components: &'a Components,
@@ -441,7 +446,7 @@ struct References<'a, 'f> {
     findings: &'f mut Vec<Finding>,
 }
 
-impl References<'_, '_> {
+impl<'a> References<'a, '_> {
     /// The children of `ix`, read against `model` (`None` when a scoping field did not resolve: its
     /// children are not judged again).
     fn walk(&mut self, ix: usize, model: Option<ModelRef>) {
@@ -463,26 +468,29 @@ impl References<'_, '_> {
             let mut inner = model;
             if let (Some(component), Some(model)) = (self.components.get(&e.tag), model) {
                 for prop in component.props.iter().filter(|p| is_reference(p.kind)) {
-                    let Some((key, written)) =
-                        e.attributes.iter().find(|(k, _)| hyphenate(k) == prop.name)
-                    else {
+                    let Some(attribute) = written(e, &prop.name) else {
                         continue;
                     };
-                    let (module, pointer) = match &written.by {
-                        Some(by) => (self.merged.module(by.module).to_owned(), by.pointer.clone()),
-                        None => (
-                            self.merged.module(node.origin).to_owned(),
-                            format!("{}/attributes/{}", node.pointer, escape(key)),
-                        ),
-                    };
-                    let field = e.attributes.get("name").map(|w| w.value.as_str());
-                    if let Some((message, fix)) =
-                        self.judge(prop.kind, &written.value, &module, model, field)
+                    let beside = judged_with(prop.kind)
+                        .and_then(|kind| component.props.iter().find(|p| p.kind == kind))
+                        .and_then(|p| written(e, &p.name));
+                    let module = self.writer(node, attribute);
+                    let pair = beside.map(|b| (b.1.value.as_str(), self.writer(node, b)));
+                    let value = &attribute.1.value;
+                    if let Some((message, fix)) = self.judge(prop.kind, value, module, model, pair)
                     {
-                        self.findings.push(
-                            Finding::error(code::VIEW_REFERENCE, &module, pointer, message)
-                                .fix(fix),
-                        );
+                        let blamed = match beside {
+                            Some(b) if setter(b) > setter(attribute) => b,
+                            _ => attribute,
+                        };
+                        let pointer = match &blamed.1.by {
+                            Some(by) => by.pointer.clone(),
+                            None => format!("{}/attributes/{}", node.pointer, escape(blamed.0)),
+                        };
+                        let module = self.writer(node, blamed);
+                        let code = reference_code(prop.kind);
+                        self.findings
+                            .push(Finding::error(code, module, pointer, message).fix(fix));
                     }
                 }
                 if component.scope == ChildScope::FieldTarget {
@@ -500,14 +508,21 @@ impl References<'_, '_> {
         }
     }
 
-    /// Why `value` of a reference prop of `kind`, written by `module`, does not hold.
+    /// The module that wrote an attribute of `node`: its setter, else the element's.
+    fn writer(&self, node: &ANode, (_, written): Attribute<'_>) -> &'a str {
+        let by = written.by.as_ref().map_or(node.origin, |by| by.module);
+        self.merged.module(by)
+    }
+
+    /// Why `value` of a reference prop of `kind`, written by `module`, does not hold. `beside` is the
+    /// value it is judged with ([`judged_with`]) and that one's writer.
     fn judge(
         &self,
         kind: PropKind,
         value: &str,
         module: &str,
         model: ModelRef,
-        field: Option<&str>,
+        beside: Option<(&str, &str)>,
     ) -> Option<(String, String)> {
         let reg = self.reg;
         let m = reg.get(model)?;
@@ -534,7 +549,7 @@ impl References<'_, '_> {
                 )),
                 Some(_) => None,
             },
-            PropKind::Widget => self.widget(value, m, field),
+            PropKind::Widget => self.widget(value, m, beside.map(|(field, _)| field)),
             PropKind::Action => match m.actions.iter().find(|a| a.name == value) {
                 None => Some((
                     format!("{:?} has no action {value:?}", m.id),
@@ -572,6 +587,15 @@ impl References<'_, '_> {
                 )),
                 Some(_) => None,
             },
+            PropKind::Target => {
+                let (action, by) = beside?;
+                // An action unknown or unseen is its own finding.
+                let action = m.action(action)?;
+                if !reg.sees(by, &action.origin.module) {
+                    return None;
+                }
+                target(value, action)
+            }
             PropKind::Text | PropKind::Flag | PropKind::Url => None,
         }
     }
@@ -638,6 +662,52 @@ impl References<'_, '_> {
             )
         })
     }
+}
+
+/// An element's attribute: its key as written, its value and who set it.
+type Attribute<'a> = (&'a str, &'a Written<String>);
+
+/// The attribute of `e` that writes the prop `name`, in either of a prop's two forms.
+fn written<'a>(e: &'a El, name: &str) -> Option<Attribute<'a>> {
+    let mut attributes = e.attributes.iter();
+    let (key, value) = attributes.find(|(k, _)| hyphenate(k) == name)?;
+    Some((key, value))
+}
+
+/// The place in the merge's module order of the `set` that wrote an attribute, `None` (before every
+/// `set`) for one its element was written with.
+fn setter((_, written): Attribute<'_>) -> Option<usize> {
+    written.by.as_ref().map(|by| by.module)
+}
+
+/// The prop of the same element a reference is judged with: a widget fits a field, a target is one of
+/// an action's.
+fn judged_with(kind: PropKind) -> Option<PropKind> {
+    match kind {
+        PropKind::Widget => Some(PropKind::Field),
+        PropKind::Target => Some(PropKind::Action),
+        _ => None,
+    }
+}
+
+/// Why `action` may not open its screen at `value`: no target, or one it does not declare.
+fn target(value: &str, action: &Action) -> Option<(String, String)> {
+    if action.targets.allows(value) {
+        return None;
+    }
+    let declared = action.targets.iter().collect::<Vec<_>>().join(", ");
+    let name = &action.name;
+    Some(if targets::target(value).is_some() {
+        (
+            format!("the action {name:?} does not declare the target {value:?}"),
+            format!("use one it declares ({declared}), or add {value:?} to the action's targets"),
+        )
+    } else {
+        (
+            format!("{value:?} is not a target"),
+            format!("use one the action {name:?} declares: {declared}"),
+        )
+    })
 }
 
 fn visible_fields(reg: &Registry, m: &Model, module: &str) -> String {

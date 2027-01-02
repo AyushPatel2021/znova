@@ -2,7 +2,8 @@
 //! "Actions"): an action's `targets` are checked against the table while the registry is built
 //! (`ZN-E564`, `ZN-E565`), left out they are `["current"]`, and an action on another module's model is
 //! the extending module's: its function in that module's bundle, its paths and `when` as that module
-//! sees the model, its name unique on the model across modules (`ZN-E179`).
+//! sees the model, its name unique on the model across modules (`ZN-E179`). A view's `action-button`
+//! picks one of its action's targets (`ZN-E566`, 4.5 part 3).
 
 mod common;
 
@@ -11,7 +12,8 @@ use serde_json::{Value as Json, json};
 use zn_engine::check::{check, code};
 use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
-use zn_engine::targets::Targets;
+use zn_engine::targets::{TARGETS, Targets};
+use zn_engine::view_components::{Components, PropKind, Scope};
 
 const SALES: usize = 1;
 const INVOICING: usize = 2;
@@ -312,4 +314,299 @@ fn an_extension_holding_only_disable_is_not_empty() {
                 .collect()
         });
     assert_eq!(names, ["number_unique"]);
+}
+
+// ── the target a view picks (ZN-E566) ──
+
+/// The fixtures, `confirm` declaring `new` and `pane`, with the order form holding `template`, and a
+/// module `extra` after sales that patches the form with `ops` (none when empty).
+fn with_form(template: &Json, ops: &Json) -> Vec<Json> {
+    let mut m = with_targets(&json!(["new", "pane"]));
+    m[SALES]["views"] = json!([{"id": "sales:order_form", "kind": "form", "model": "sales:order",
+        "template": template}]);
+    if ops.as_array().is_some_and(|ops| !ops.is_empty()) {
+        m.push(json!({"format": 1,
+            "module": {"name": "extra", "version": "0.1.0", "framework": "^0.1", "label": "Extra",
+                "summary": "Patches the order form", "depends": ["sales"]},
+            "view_patches": [{"id": "extra:order_form_extra", "view": "sales:order_form", "line": 2,
+                "ops": ops}]}));
+    }
+    m
+}
+
+fn button(attributes: &Json) -> Json {
+    json!({"tag": "action-button", "line": 3, "attributes": attributes})
+}
+
+/// The `ZN-E566` at `pointer` of `module`, alone.
+fn refused(module: &str, pointer: &str) -> Vec<(&'static str, String, String)> {
+    vec![(code::VIEW_TARGET, module.to_owned(), pointer.to_owned())]
+}
+
+#[test]
+fn a_button_picks_a_target_its_action_declares() {
+    let at = "/views/0/template/0/attributes/target";
+    for t in TARGETS {
+        let picked = button(&json!({"action": "confirm", "target": t.name}));
+        let found = findings(with_form(&json!([picked]), &json!([])));
+        if ["new", "pane"].contains(&t.name) {
+            assert_eq!(found, vec![], "{}", t.name);
+        } else {
+            assert_eq!(found, refused("sales", at), "{}", t.name);
+        }
+    }
+    for miss in ["popup", "New", "", "new pane", " new"] {
+        let picked = button(&json!({"action": "confirm", "target": miss}));
+        let found = findings(with_form(&json!([picked]), &json!([])));
+        assert_eq!(found, refused("sales", at), "{miss:?}");
+    }
+    // None picked: the action's own first.
+    let plain = button(&json!({"action": "confirm"}));
+    assert_eq!(findings(with_form(&json!([plain]), &json!([]))), vec![]);
+}
+
+#[test]
+fn an_action_that_declares_no_targets_allows_current_alone() {
+    for (target, allowed) in [("current", true), ("new", false)] {
+        let picked = button(&json!({"action": "confirm", "target": target}));
+        let mut m = with_form(&json!([picked]), &json!([]));
+        if let Some(action) = m[SALES]["models"][ORDER]["actions"][0].as_object_mut() {
+            action.remove("targets");
+        }
+        assert_eq!(findings(m).is_empty(), allowed, "{target}");
+    }
+}
+
+#[test]
+fn a_refused_target_says_what_the_action_declares() {
+    let said = |target: &str| {
+        let picked = button(&json!({"action": "confirm", "target": target}));
+        let manifests: Vec<_> = with_form(&json!([picked]), &json!([]))
+            .into_iter()
+            .map(manifest)
+            .collect();
+        let found = check(&manifests)
+            .into_iter()
+            .find(|f| f.code == code::VIEW_TARGET)
+            .unwrap_or_else(|| panic!("{target} is refused"));
+        assert!(found.is_error());
+        (found.message, found.fix.unwrap_or_default())
+    };
+    assert_eq!(
+        said("main"),
+        (
+            "the action \"confirm\" does not declare the target \"main\"".to_owned(),
+            "use one it declares (new, pane), or add \"main\" to the action's targets".to_owned()
+        )
+    );
+    assert_eq!(
+        said("popup"),
+        (
+            "\"popup\" is not a target".to_owned(),
+            "use one the action \"confirm\" declares: new, pane".to_owned()
+        )
+    );
+}
+
+#[test]
+fn a_bound_target_is_refused_in_a_view_in_added_content_and_in_a_set() {
+    for (name, argument) in [("bind", "target"), ("model", "target")] {
+        let bound = json!({"tag": "action-button", "line": 3, "attributes": {"action": "confirm"},
+            "directives": [{"name": name, "argument": argument, "expression": "where", "line": 3}]});
+        assert_eq!(
+            findings(with_form(&json!([bound]), &json!([]))),
+            refused("sales", "/views/0/template/0/directives/0"),
+            "v-{name}"
+        );
+        let group = json!([{"tag": "group", "line": 3, "attributes": {"id": "main"}}]);
+        let add =
+            json!([{"op": "add", "target": "main", "place": "end", "content": [bound], "line": 3}]);
+        assert_eq!(
+            findings(with_form(&group, &add)),
+            refused("extra", "/view_patches/0/ops/0/content/0/directives/0"),
+            "v-{name}"
+        );
+    }
+    let go = json!([button(&json!({"id": "go", "action": "confirm"}))]);
+    let set = json!([{"op": "set", "target": "go", "line": 3, "directives": [
+        {"name": "bind", "argument": "target", "expression": "where", "line": 3}]}]);
+    assert_eq!(
+        findings(with_form(&go, &set)),
+        refused("extra", "/view_patches/0/ops/0/directives/0")
+    );
+    // Another reference bound through v-model is that reference's code.
+    let bound = json!([{"tag": "action-button", "line": 3, "attributes": {"action": "confirm"},
+        "directives": [{"name": "model", "argument": "label", "expression": "x", "line": 3}]}]);
+    assert_eq!(findings(with_form(&bound, &json!([]))), vec![]);
+    let field = json!([{"tag": "field", "line": 3, "attributes": {"name": "number"},
+        "directives": [{"name": "model", "argument": "widget", "expression": "x", "line": 3}]}]);
+    assert_eq!(
+        findings(with_form(&field, &json!([]))),
+        vec![(
+            code::VIEW_REFERENCE,
+            "sales".to_owned(),
+            "/views/0/template/0/directives/0".to_owned()
+        )]
+    );
+}
+
+/// The module that broke the pair is blamed: the one that wrote the target, or the later one whose
+/// `set` named another action beside a target that was right until then.
+#[test]
+fn the_module_that_broke_the_pair_is_blamed() {
+    let go = |attributes: Json| {
+        let mut b = button(&attributes);
+        b["attributes"]["id"] = json!("go");
+        json!([b])
+    };
+    let set = |attributes: Json| json!([{"op": "set", "target": "go", "attributes": attributes, "line": 3}]);
+    let plain = || go(json!({"action": "confirm"}));
+    let picked = || go(json!({"action": "confirm", "target": "pane"}));
+    assert_eq!(
+        findings(with_form(&plain(), &set(json!({"target": "pane"})))),
+        vec![]
+    );
+    assert_eq!(
+        findings(with_form(&plain(), &set(json!({"target": "main"})))),
+        refused("extra", "/view_patches/0/ops/0/attributes/target")
+    );
+    // Another action of the model, which declares no targets.
+    let with_ship = |ops: Json| {
+        let mut m = with_form(&picked(), &ops);
+        if let Some(actions) = m[SALES]["models"][ORDER]["actions"].as_array_mut() {
+            actions.push(action("ship", "confirmOrders"));
+        }
+        findings(m)
+    };
+    assert_eq!(
+        with_ship(set(json!({"action": "ship"}))),
+        refused("extra", "/view_patches/0/ops/0/attributes/action")
+    );
+    assert_eq!(
+        with_ship(set(json!({"action": "ship", "target": "current"}))),
+        vec![]
+    );
+    assert_eq!(
+        with_ship(set(json!({"action": "ship", "target": "new"}))),
+        refused("extra", "/view_patches/0/ops/0/attributes/target")
+    );
+    assert_eq!(
+        with_ship(
+            json!([{"op": "set", "target": "go", "attributes": {"action": "ship"},
+            "unset": ["target"], "line": 3}])
+        ),
+        vec![]
+    );
+}
+
+/// An action that is unknown, unseen or missing is its own finding, with none for the target beside it.
+#[test]
+fn a_target_beside_an_action_that_does_not_hold_is_one_finding() {
+    let action_at = "/views/0/template/0/attributes/action";
+    let unknown = button(&json!({"action": "ship", "target": "main"}));
+    assert_eq!(
+        findings(with_form(&json!([unknown]), &json!([]))),
+        vec![(
+            code::VIEW_REFERENCE,
+            "sales".to_owned(),
+            action_at.to_owned()
+        )]
+    );
+    let missing = button(&json!({"target": "main"}));
+    assert_eq!(
+        findings(with_form(&json!([missing]), &json!([]))),
+        vec![(
+            code::VIEW_COMPONENT,
+            "sales".to_owned(),
+            "/views/0/template/0".to_owned()
+        )]
+    );
+    // `flag` is an action of sales_invoicing, which sales does not see.
+    let unseen = button(&json!({"action": "flag", "target": "main"}));
+    let mut m = with_form(&json!([unseen]), &json!([]));
+    m[SALES_INVOICING]["extensions"][0]["actions"] = json!([action("flag", "priceInvoices")]);
+    let found: Vec<_> = findings(m)
+        .into_iter()
+        .filter(|(_, module, _)| module == "sales")
+        .collect();
+    assert_eq!(
+        found,
+        vec![(
+            code::VIEW_REFERENCE,
+            "sales".to_owned(),
+            action_at.to_owned()
+        )]
+    );
+}
+
+#[test]
+fn a_target_is_judged_on_the_model_the_button_reads() {
+    let inside = |target: &str| {
+        let lines = json!([{"tag": "field", "line": 3, "attributes": {"name": "lines"},
+            "children": [button(&json!({"action": "confirm", "target": target}))]}]);
+        let mut m = with_form(&lines, &json!([]));
+        let models = m[SALES]["models"]
+            .as_array_mut()
+            .unwrap_or_else(|| panic!("sales has models"));
+        let line = models
+            .iter_mut()
+            .find(|model| model["id"] == "sales:order_line")
+            .unwrap_or_else(|| panic!("sales has order lines"));
+        let mut own = action("confirm", "confirmOrders");
+        own["targets"] = json!(["inline"]);
+        line["actions"] = json!([own]);
+        findings(m)
+    };
+    assert_eq!(inside("inline"), vec![]);
+    assert_eq!(
+        inside("pane"),
+        refused("sales", "/views/0/template/0/children/0/attributes/target")
+    );
+}
+
+/// The SDK judges its own module's actions with the same components (`packages/sdk/src/view-targets.ts`):
+/// every component with a prop of the kind `Target` with the prop that names its action, and every one
+/// whose children read its field's target.
+#[test]
+fn the_sdk_knows_the_components_that_pick_a_target() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packages/sdk/src/view-targets.ts"
+    );
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let named = |c: &zn_engine::view_components::Component, kind: PropKind| {
+        let mut props = c.props.iter().filter(|p| p.kind == kind);
+        let name = props.next().map(|p| p.name.clone());
+        assert!(props.next().is_none(), "{} has two {kind:?} props", c.name);
+        name
+    };
+    let mut picking = Vec::new();
+    let mut scoping = Vec::new();
+    for c in Components::framework_once().components() {
+        if let Some(target) = named(c, PropKind::Target) {
+            let action = named(c, PropKind::Action)
+                .unwrap_or_else(|| panic!("{} picks a target of no action", c.name));
+            picking.push(format!(
+                "\"{}\": {{ action: \"{action}\", target: \"{target}\" }}",
+                c.name
+            ));
+        }
+        if c.scope == Scope::FieldTarget {
+            let field = named(c, PropKind::Field)
+                .unwrap_or_else(|| panic!("{} scopes by no field", c.name));
+            scoping.push(format!("{}: \"{field}\"", c.name));
+        }
+    }
+    for (constant, entries) in [
+        ("TARGET_COMPONENTS", picking),
+        ("SCOPE_COMPONENTS", scoping),
+    ] {
+        assert!(!entries.is_empty(), "{constant}");
+        let line = text
+            .lines()
+            .find(|l| l.starts_with(&format!("export const {constant}:")))
+            .unwrap_or_else(|| panic!("{path} declares no {constant}"));
+        let value = format!("= {{ {} }};", entries.join(", "));
+        assert!(line.ends_with(&value), "{line}\nis not\n{value}");
+    }
 }
