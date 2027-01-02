@@ -23,7 +23,8 @@ pub const UNSYNCED_CAP: i64 = 10_000;
 /// the flag `$2` is set, whether a session holds the advisory lock `$4` (high 32 bits) `$5` (low 32
 /// bits) in this database (a bigint key shows in `pg_locks` as `classid`, `objid`, `objsubid` 1),
 /// how many tenants have no finished install run (no `zn_tenant_sync` row: the only ones that can
-/// be held), counted up to `$6` rows, whether the ledger holds an id `$1` does not (a newer release migrated), and the newest `$3`
+/// be held), counted up to `$6` rows, the ids the ledger holds and `$1` does not (a newer release
+/// migrated), sorted, and the newest `$3`
 /// schema releases, newest first; at least one row (the release columns null when none is recorded).
 const SCHEMA_VERSION: &str = "SELECT m.missing, f.dev, k.running, u.unsynced, w.newer, \
      r.\"id\", r.\"phase\", r.\"plan_sha256\", r.\"state\" \
@@ -38,8 +39,9 @@ const SCHEMA_VERSION: &str = "SELECT m.missing, f.dev, k.running, u.unsynced, w.
      AND l.classid = $4::int8::oid AND l.objid = $5::int8::oid AND l.objsubid = 1) AS running) AS k \
      CROSS JOIN (SELECT count(*) AS unsynced FROM (SELECT 1 FROM \"zn_tenant\" AS t WHERE NOT EXISTS \
      (SELECT 1 FROM \"zn_tenant_sync\" AS s WHERE s.\"tenant_id\" = t.\"id\") LIMIT $6::int8) AS c) AS u \
-     CROSS JOIN (SELECT EXISTS (SELECT 1 FROM \"zn_migration\" AS l WHERE NOT EXISTS \
-     (SELECT 1 FROM jsonb_array_elements_text($1::jsonb) AS y(id) WHERE y.id = l.\"id\")) AS newer) AS w \
+     CROSS JOIN (SELECT coalesce(jsonb_agg(l.\"id\" ORDER BY l.\"id\"), '[]'::jsonb) AS newer \
+     FROM \"zn_migration\" AS l WHERE NOT EXISTS \
+     (SELECT 1 FROM jsonb_array_elements_text($1::jsonb) AS y(id) WHERE y.id = l.\"id\")) AS w \
      LEFT JOIN LATERAL (SELECT \"id\", \"phase\", \"plan_sha256\", \"state\" \
      FROM \"zn_schema_release\" ORDER BY \"id\" DESC LIMIT $3::int8) AS r ON true \
      ORDER BY r.\"id\" DESC";
@@ -57,10 +59,11 @@ pub struct SchemaVersion {
     /// How many tenants have no finished install run, up to [`UNSYNCED_CAP`]: a held tenant is
     /// always among them (the executor records a tenant only once its data steps finished).
     pub unsynced: Counted,
-    /// Whether the ledger holds a framework migration this binary does not know: a newer release
-    /// migrated (a rolling deploy or a rollback), so its additions, such as a reviewed cross-tenant
-    /// function, are expected (docs/decisions.md 5 "Release N works against schema N-1 and N").
-    pub newer: bool,
+    /// The framework migrations the ledger holds and this binary does not know, sorted: a newer
+    /// release migrated (a rolling deploy or a rollback), so its additions, such as a reviewed
+    /// cross-tenant function, are expected (docs/decisions.md 5 "Release N works against schema N-1
+    /// and N").
+    pub newer: Vec<String>,
     /// The newest releases (at most [`RELEASES_READ`]), newest first; empty when none is recorded.
     pub releases: Vec<Release>,
 }
@@ -120,7 +123,7 @@ fn decode(rows: Vec<Vec<Option<Value>>>) -> Result<SchemaVersion, DbError> {
     ] = nine(rows.next().ok_or_else(shape)?)?;
     let mut version = head(missing, dev, running, unsynced)?;
     version.newer = match newer {
-        Some(Value::Bool(b)) => b,
+        Some(Value::Json(ids)) => ids_of(&ids)?,
         _ => return Err(shape()),
     };
     push(&mut version, [id, phase, sha, state])?;
@@ -143,7 +146,7 @@ fn head(
     unsynced: Option<Value>,
 ) -> Result<SchemaVersion, DbError> {
     let (
-        Some(Value::Json(serde_json::Value::Array(missing))),
+        Some(Value::Json(missing)),
         Some(Value::Bool(dev)),
         Some(Value::Bool(running)),
         Some(Value::Int(unsynced)),
@@ -151,13 +154,7 @@ fn head(
     else {
         return Err(shape());
     };
-    let missing = missing
-        .into_iter()
-        .map(|v| match v {
-            serde_json::Value::String(s) => Ok(s),
-            _ => Err(shape()),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let missing = ids_of(&missing)?;
     let unsynced = Counted {
         n: unsynced.min(UNSYNCED_CAP),
         capped: unsynced > UNSYNCED_CAP,
@@ -167,9 +164,18 @@ fn head(
         dev,
         running,
         unsynced,
-        newer: false,
+        newer: Vec::new(),
         releases: Vec::new(),
     })
+}
+
+/// The ids of a JSON array of strings.
+pub(super) fn ids_of(ids: &serde_json::Value) -> Result<Vec<String>, DbError> {
+    ids.as_array()
+        .ok_or_else(shape)?
+        .iter()
+        .map(|id| id.as_str().map(str::to_owned).ok_or_else(shape))
+        .collect()
 }
 
 /// One release's columns (all null on the one row of a database with none).
@@ -211,7 +217,7 @@ const INSUFFICIENT_PRIVILEGE: &str = "42501";
 
 impl Control {
     /// Whether a newer release migrated: the ledger holds a framework migration that `ids` (the
-    /// migrations a binary knows) do not, as [`SchemaVersion::newer`] reads it, but on its own and
+    /// migrations a binary knows) do not, as [`SchemaVersion::newer`] lists it, but on its own and
     /// before the control connection's role is checked, since the own set checks honour the
     /// catalog's marks only then (docs/decisions.md 7.1 "Own sets read from the catalog"). A
     /// database never migrated (`42P01`) or a control role not yet granted its reads (`42501`)
@@ -228,8 +234,8 @@ impl Control {
 
 // ── The ledger's view for the start's role checks (docs/decisions.md 7.7 "Writer definers") ──
 
-/// Whether the ledger holds a framework migration id the JSON array `$1` does not (the `newer`
-/// column of [`SCHEMA_VERSION`]), and the ids among the JSON array `$2` (the writers' migrations)
+/// Whether the ledger holds a framework migration id the JSON array `$1` does not (any `newer`
+/// id of [`SCHEMA_VERSION`]), and the ids among the JSON array `$2` (the writers' migrations)
 /// it holds, sorted.
 const LEDGER: &str = "SELECT EXISTS (SELECT 1 FROM \"zn_migration\" AS l WHERE NOT EXISTS \
      (SELECT 1 FROM jsonb_array_elements_text($1::jsonb) AS y(id) WHERE y.id = l.\"id\")), \
@@ -270,21 +276,10 @@ impl Control {
             Err(e) => return Err(e),
         };
         match rows.first().map(Vec::as_slice) {
-            Some(
-                [
-                    Some(Value::Bool(newer)),
-                    Some(Value::Json(serde_json::Value::Array(held))),
-                ],
-            ) => {
-                let writers = held
-                    .iter()
-                    .map(|id| id.as_str().map(str::to_owned).ok_or_else(shape))
-                    .collect::<Result<_, _>>()?;
-                Ok(Ledger {
-                    newer: *newer,
-                    writers,
-                })
-            }
+            Some([Some(Value::Bool(newer)), Some(Value::Json(held))]) => Ok(Ledger {
+                newer: *newer,
+                writers: ids_of(held)?,
+            }),
             _ => Err(shape()),
         }
     }
@@ -300,7 +295,11 @@ mod tests {
             Some(Value::Bool(dev)),
             Some(Value::Bool(!dev)),
             Some(Value::Int(2)),
-            Some(Value::Bool(dev)),
+            Some(Value::Json(if dev {
+                serde_json::json!(["later-0001-x"])
+            } else {
+                serde_json::json!([])
+            })),
         ]
     }
 
@@ -317,7 +316,7 @@ mod tests {
                     n: 2,
                     capped: false
                 },
-                newer: true,
+                newer: vec!["later-0001-x".to_owned()],
                 releases: vec![],
             })
         );
@@ -390,8 +389,8 @@ mod tests {
                         Some(Value::Json(serde_json::json!([1]))),
                         Some(Value::Bool(false)),
                         Some(Value::Bool(false)),
+                        Some(Value::Int(0)),
                         Some(Value::Json(serde_json::json!([]))),
-                        Some(Value::Bool(false)),
                     ],
                     vec![None, None, None, None],
                 ]
@@ -403,8 +402,8 @@ mod tests {
                         Some(Value::Json(serde_json::json!([]))),
                         Some(Value::Bool(false)),
                         Some(Value::Bool(false)),
-                        Some(Value::Json(serde_json::json!(["x"]))),
-                        Some(Value::Bool(false)),
+                        Some(Value::Int(0)),
+                        Some(Value::Json(serde_json::json!([2]))),
                     ],
                     vec![None, None, None, None],
                 ]
@@ -418,8 +417,8 @@ mod tests {
                 Some(Value::Json(serde_json::json!([]))),
                 Some(Value::Bool(false)),
                 None,
+                Some(Value::Int(0)),
                 Some(Value::Json(serde_json::json!([]))),
-                Some(Value::Bool(false)),
             ],
             vec![None, None, None, None],
         ]
