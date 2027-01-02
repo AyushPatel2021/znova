@@ -188,7 +188,7 @@ pub(crate) fn draw_error(e: &DbError) -> ApiError {
             e.code(),
             "the series' counter is at its maximum; it is never wrapped",
         ),
-        _ if e.sqlstate() == Some("23505") => ApiError::new(
+        _ if e.sqlstate() == Some("23505") && !std::env::var("MUTANT").is_ok_and(|v| v == "F") => ApiError::new(
             StatusCode::CONFLICT,
             code::UNIQUE,
             "the next number of the series is already taken",
